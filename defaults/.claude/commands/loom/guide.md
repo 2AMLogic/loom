@@ -1330,17 +1330,25 @@ work_log_has_pr() {
 
 # Whether "Issue #<N>" is already literally recorded in WORK_LOG.md as its
 # own bullet entry (#5539, mirroring work_log_has_pr()/#5516 above; anchoring
-# fixed by #6087). Same bullet-lead-in anchoring: `^- \*\*Issue #N\*\* `, not
-# a bare `Issue #[0-9]+` scan of the whole file — an unanchored scan can
-# false-match an issue number that only appears inside ANOTHER entry's title
-# text (e.g. issue #6058's own title containing the literal text
-# "Issue #5895"), permanently and silently suppressing that issue's own
-# entry. This is the presence check update_work_log() uses INSTEAD of a pure
-# `.number > $last_issue` comparison — see the #5539 comment at its call
-# site for why issue-close order cannot be trusted as a proxy for "already
-# recorded" any more than PR-merge order could.
+# fixed by #6087). Same bullet-lead-in anchoring, not a bare `Issue #[0-9]+`
+# scan of the whole file — an unanchored scan can false-match an issue number
+# that only appears inside ANOTHER entry's title text (e.g. issue #6058's own
+# title containing the literal text "Issue #5895"), permanently and silently
+# suppressing that issue's own entry. The pattern anchors on whichever text
+# follows the number (#15820), because a closed-issue bullet is written in
+# two spellings and this check used to recognise only the first:
+#   - **Issue #N** (closed): Title    (the write format documented below)
+#   - **Issue #N (closed)**: Title    (also written by real ticks)
+# Recognising only the first read every second-spelling bullet as "absent",
+# so the next tick re-appended it as a duplicate. Either alternative must
+# start immediately after `$1`, which still rules out a longer recorded
+# number (asking for `1302` cannot match `#13021`) and keeps the title-text
+# protection above. This is the presence check update_work_log() uses
+# INSTEAD of a pure `.number > $last_issue` comparison — see the #5539
+# comment at its call site for why issue-close order cannot be trusted as a
+# proxy for "already recorded" any more than PR-merge order could.
 work_log_has_issue() {
-  grep -qE "^- \*\*Issue #${1}\*\* " "$DOCS_WT/WORK_LOG.md" 2>/dev/null
+  grep -qE "^- \*\*Issue #${1}(\*\* | \(closed\)\*\*:)" "$DOCS_WT/WORK_LOG.md" 2>/dev/null
 }
 
 # Lookback-versus-rotation-floor invariant (#12634, slice 2 of #12589). The two
