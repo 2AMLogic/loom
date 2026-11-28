@@ -1692,6 +1692,21 @@ jobs:
       - name: skip-labels (#8255)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-skip-labels.sh
+      # Moved out of shell-suite-tests by #15851: Guide's Step 5 is the verb
+      # `loom-daemon guide create-docs-pr`, so what these three suites pin —
+      # the docs-PR body with its WORK_PLAN receipt line, the post-stage hook,
+      # the cross-host recheck — is produced by the binary this job downloads.
+      # All three pin it via loom_test_require_daemon_bin and FAIL rather
+      # than skip without one.
+      - name: guide create-docs-pr renders the WORK_PLAN receipt line (#14204, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-work-plan-receipt.sh
+      - name: guide create-docs-pr post-stage hook, fail-closed (#13892, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-post-stage-hook.sh
+      - name: guide docs-PR race, Step 1 line + real Step 5 verb (#6327, #7354, #15851)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-guide-docs-pr-race.sh
       # Moved out of shell-suite-tests by #8195 slice 2: worktree.sh's three
       # WIP-shelving verbs (`snapshot`, `stash-push`, `stash-pop`) are now thin
       # stubs over `loom-daemon worktree-wip`, so these two suites' 67

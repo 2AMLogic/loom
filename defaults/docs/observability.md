@@ -1548,7 +1548,8 @@ local telemetry surface — deliberately **not** wired into the
 `SweepRegistry` machinery would be a much larger change than this issue's
 visibility-only scope:
 
-- **Emission**: `create_docs_pr()` (Step 5) calls
+- **Emission**: `loom-daemon guide create-docs-pr` (Step 5, #15851; until
+  then the role prompt's `create_docs_pr()`) calls
   `./.loom/scripts/guide-docs-telemetry.sh record --pr <N> --duration-sec <N>
   --files <csv>` right before releasing the docs-guide lock, appending one
   JSON line — `{schema_version, emitted_at, emitted_at_epoch, host_id,
