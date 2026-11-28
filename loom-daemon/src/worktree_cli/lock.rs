@@ -27,6 +27,16 @@
 //! - **Stale-PID recovery happens exactly once per acquisition.** A lock whose
 //!   recorded owner is dead is broken and retried; but only one retry, so two
 //!   processes racing to break the same stale lock cannot livelock.
+//! - **A stale verdict is acted on only under the break guard (#15838).** The
+//!   verdict is reached on one read of `owner.json` and used a moment later to
+//!   remove the lock directory. Two waiters that read the same dead record
+//!   could both act on it: the first breaks the stale lock and takes it, and
+//!   the second then removes the first's LIVE lock — two holders, two
+//!   concurrent `git worktree add`. So a breaker first takes a sibling
+//!   `<lock>.break` directory with the same atomic `create_dir`, re-reads the
+//!   record under it, and removes only a lock that still records exactly the
+//!   acquisition it judged stale. Only a guard holder breaks a lock, so the
+//!   lock cannot be broken and re-taken between that re-read and the remove.
 
 use crate::script_helpers::now_iso;
 use std::path::{Path, PathBuf};
@@ -57,6 +67,22 @@ pub struct Owner {
     pub script: String,
     #[serde(default)]
     pub acquired_at: String,
+}
+
+impl Owner {
+    /// The pid this record names, or `None` when it names none. 0 is serde's
+    /// default, i.e. "the file did not say" — not a pid.
+    fn pid(&self) -> Option<u32> {
+        (self.owner_pid != 0).then_some(self.owner_pid)
+    }
+
+    /// Whether this record and `other` describe the same acquisition: same
+    /// pid AND same token (#15838). The token is what keeps a lock re-created
+    /// by a holder that merely reused the dead pid from passing for the
+    /// stale one.
+    fn is_same_acquisition(&self, other: &Owner) -> bool {
+        self.owner_pid == other.owner_pid && self.token == other.token
+    }
 }
 
 /// Why an acquisition failed.
@@ -140,6 +166,98 @@ fn recorded(lock: &Path) -> Option<Owner> {
     serde_json::from_str(&text).ok()
 }
 
+/// How long ago `path` was last modified, or `None` when that cannot be read
+/// or lies in the future. `None` is the fail-closed answer: a guard that
+/// cannot be aged is never reclaimed.
+fn age_of(path: &Path) -> Option<Duration> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
+/// How long a break guard must have existed before a waiter treats it as
+/// abandoned and takes it over (#15838).
+///
+/// A guard is held for microseconds — the re-read and the remove — so one
+/// that has been there for seconds was left by a breaker that was killed
+/// mid-break. Reclaiming it is the same read-then-remove shape one level
+/// down, and is deliberately not closed: two waiters that both find an
+/// abandoned guard can each remove it and each re-create it, and both then
+/// believe they hold it, which re-opens the window in the module docs for as
+/// long as they overlap. That takes a breaker killed inside a microsecond
+/// hold, a wait of at least this long, and a second collision inside another
+/// microsecond hold, so it is accepted rather than stacked with a third
+/// guard.
+const BREAK_GUARD_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// The break guard of `lock` (#15838): a sibling directory, never a child,
+/// so that removing the lock cannot remove the guard with it.
+fn break_guard_path(lock: &Path) -> PathBuf {
+    let mut guard = lock.as_os_str().to_owned();
+    guard.push(".break");
+    PathBuf::from(guard)
+}
+
+/// What a waiter found once it had judged a lock stale and tried to take the
+/// break guard (#15838).
+#[derive(Debug, Clone, Copy)]
+enum Break {
+    /// It removed the lock: the one break this acquisition is allowed.
+    Broken,
+    /// Under the guard the lock no longer recorded the acquisition it had
+    /// judged stale — another waiter broke that lock first, or it was
+    /// released. Nothing was removed.
+    Reassigned,
+    /// Another breaker holds the guard. Nothing was read or removed.
+    GuardBusy,
+}
+
+/// Deletes a directory when dropped, so a guard is released on every path
+/// out of the code that holds it.
+struct RemoveOnDrop<'a>(&'a Path);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0);
+    }
+}
+
+/// Take the break guard at `guard`: `true` when this caller holds it.
+fn take_break_guard(guard: &Path) -> bool {
+    if std::fs::create_dir(guard).is_ok() {
+        return true;
+    }
+    // It exists: a breaker is inside its microsecond hold, or was killed
+    // there. Age is the only evidence between the two. An owner pid written
+    // into the guard would not remove the need for it — a guard whose owner
+    // is not written yet reads the same as one whose owner never will be —
+    // and a guard that cannot be aged is never reclaimed.
+    if !age_of(guard).is_some_and(|age| age >= BREAK_GUARD_STALE_AFTER) {
+        return false;
+    }
+    let _ = std::fs::remove_dir_all(guard);
+    std::fs::create_dir(guard).is_ok()
+}
+
+/// Break the lock whose record `judged` — read a moment ago, its owner found
+/// dead — is the one this waiter judged stale (#15838).
+///
+/// The guard comes first and the record is re-read under it: only a lock
+/// that still records exactly that acquisition is removed. While the guard
+/// is held no other breaker can remove the lock, so it cannot be broken and
+/// re-taken between the re-read and the remove.
+fn break_stale(lock: &Path, judged: &Owner) -> Break {
+    let guard = break_guard_path(lock);
+    if !take_break_guard(&guard) {
+        return Break::GuardBusy;
+    }
+    let _held = RemoveOnDrop(&guard);
+    if !recorded(lock).is_some_and(|now| now.is_same_acquisition(judged)) {
+        return Break::Reassigned;
+    }
+    let _ = std::fs::remove_dir_all(lock);
+    Break::Broken
+}
+
 /// Take the lock on behalf of `owner_pid`, or fail when `timeout` elapses.
 ///
 /// # Why the owner pid is a PARAMETER
@@ -171,6 +289,24 @@ pub fn acquire(
     timeout: Duration,
     poll: Duration,
 ) -> Result<String, AcquireError> {
+    acquire_with(repo, issue, owner_pid, timeout, poll, &|| {})
+}
+
+/// What [`acquire_with`] does in the gap #15838 is about: after it has read a
+/// record and judged its lock stale, and before it acts on that. A parameter
+/// for one reason — a unit test can let a second waiter break the same stale
+/// lock and take it inside the gap, which no arrangement of two threads can
+/// be relied on to produce.
+type StaleVerdictHook<'a> = &'a dyn Fn();
+
+fn acquire_with(
+    repo: &Path,
+    issue: u32,
+    owner_pid: u32,
+    timeout: Duration,
+    poll: Duration,
+    after_stale_verdict: StaleVerdictHook,
+) -> Result<String, AcquireError> {
     let dir = locks_dir(repo);
     std::fs::create_dir_all(&dir).map_err(|e| AcquireError::Unusable(e.to_string()))?;
     let lock = lock_path(repo);
@@ -201,17 +337,38 @@ pub fn acquire(
             return Ok(token);
         }
 
-        let holder = recorded(&lock);
-        // 0 is serde's default, i.e. "the file did not say" — not a pid.
-        let holder_pid = holder.as_ref().map(|o| o.owner_pid).filter(|p| *p != 0);
+        let mut holder = recorded(&lock);
+        let mut holder_pid = holder.as_ref().and_then(Owner::pid);
 
         // Stale-lock recovery, ONCE. Two processes racing to break the same
         // dead lock must not livelock breaking each other's fresh one.
-        if let Some(pid) = holder_pid {
-            if !stale_retry_done && !crate::sweep_registry::is_pid_alive(pid) {
-                let _ = std::fs::remove_dir_all(&lock);
-                stale_retry_done = true;
-                continue;
+        //
+        // #15838: the verdict is about a record read a moment ago, and
+        // another waiter may have broken that lock and taken it since. It is
+        // acted on only under the break guard, against a re-read.
+        if !stale_retry_done {
+            let judged_stale = holder.as_ref().filter(|o| {
+                o.pid()
+                    .is_some_and(|pid| !crate::sweep_registry::is_pid_alive(pid))
+            });
+            if let Some(judged) = judged_stale {
+                after_stale_verdict();
+                match break_stale(&lock, judged) {
+                    Break::Broken => {
+                        stale_retry_done = true;
+                        continue;
+                    }
+                    Break::Reassigned => {
+                        // The lock is somebody else's now. Name them, not the
+                        // dead pid, should this be the iteration that runs
+                        // out of time.
+                        holder = recorded(&lock);
+                        holder_pid = holder.as_ref().and_then(Owner::pid);
+                    }
+                    // Another breaker is mid-break. Wait like any other
+                    // waiter rather than spin on the guard.
+                    Break::GuardBusy => {}
+                }
             }
         }
 
