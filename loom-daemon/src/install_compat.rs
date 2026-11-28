@@ -22,7 +22,6 @@
 use serde::Deserialize;
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 
 /// The oldest installed Loom (`install-metadata.json` `loom_version`) this
 /// daemon works with.
@@ -362,11 +361,7 @@ fn default_branch_ref(repo_root: &Path) -> Option<String> {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
+    crate::git_utils::git_run(repo_root, args)
         .map_err(|e| anyhow::anyhow!("could not run git: {e}"))
 }
 
