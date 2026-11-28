@@ -1313,6 +1313,68 @@ fn test_handle_request_dispatch_sweep_exports_claim_ownership_marker() {
     );
 }
 
+/// #15850: `handle_request`'s synchronous `Request::DispatchSweep` arm maps
+/// its failures through `dispatch_result_to_response` — the mapper
+/// `dispatch_sweep_nonblocking` already uses — so a dispatch refused into a
+/// held workspace is logged at the hold's own level (#11928): a
+/// `maintain-only` hold is policy, logged at `Info`; a fault-class hold stays
+/// at `Warn`. Until #15850 the arm inlined its own mapping and logged every
+/// failure at `Warn`.
+#[test]
+#[serial_test::serial]
+fn test_handle_request_dispatch_sweep_logs_a_held_workspace_at_the_hold_level() {
+    use crate::workspace_hold::{set_for_test, HeldCopy, HoldKind, WorkspaceHold};
+
+    let ctx = setup_test_context();
+    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let _registry_guard = seed_temp_registry(&[]);
+    let root = sr.lock().unwrap().config().workspace_root.clone();
+
+    for (hold_kind, level) in [
+        (HoldKind::MaintainOnly, log::Level::Info),
+        (HoldKind::InstallIncompatible, log::Level::Warn),
+    ] {
+        set_for_test(
+            &root,
+            Some(WorkspaceHold {
+                kind: hold_kind,
+                copy: HeldCopy::Registry,
+                since: Utc::now(),
+                detail: "test fixture hold (#15850)".to_string(),
+                verdict_at: Utc::now(),
+            }),
+        );
+
+        let mut response = None;
+        let logs = crate::test_log_capture::capture_logs(|| {
+            response = Some(handle_request(
+                issue_dispatch(15_850, None),
+                &ctx.terminal_manager,
+                &ctx.db,
+                &sr,
+                &ctx.bus,
+                &test_pool(),
+            ));
+        });
+        set_for_test(&root, None);
+
+        match response.expect("a response") {
+            Response::Error { message } => assert!(
+                message.starts_with("dispatch_sweep failed: refusing to dispatch"),
+                "{message}"
+            ),
+            other => panic!("expected the held workspace to refuse the dispatch, got {other:?}"),
+        }
+        let failure_line = format!("dispatch_sweep: {:?} failed: ", SweepKind::Issue(15_850));
+        let failures: Vec<_> = logs
+            .iter()
+            .filter(|(_, message)| message.starts_with(&failure_line))
+            .collect();
+        assert_eq!(failures.len(), 1, "exactly one failure line: {logs:?}");
+        assert_eq!(failures[0].0, level, "{hold_kind:?} hold: {logs:?}");
+    }
+}
+
 /// Issue #5340: `Request::DispatchSweep` — routed through `handle_client`,
 /// not `handle_request` — is the one dispatch producer whose admission was
 /// never actually gated on `DrainState`'s flag, unlike the work-finder,
