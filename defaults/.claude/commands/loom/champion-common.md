@@ -284,8 +284,24 @@ because the two callers need different confidence:
 
 | Tier | Sources | Who may act on it |
 |---|---|---|
-| **Strong** (containment) | (a) `loom:epic-phase` children carrying the phase marker, (b) native GitHub sub-issues, (c) `- [ ] #N` task-list entries in the epic body, (e) issues carrying `<!-- loom:parent #N -->` (`create-issue.sh --parent`), (f) same-repo `#N` refs in a `<!-- loom:park Blocked by: #N … -->` record in the epic body | Step 2's classification, and `champion-epic.md` → "Step 0" **including its autonomous close** |
+| **Strong** (containment) | (a) `loom:epic-phase` children carrying the phase marker **or** an anchored `[Epic #N] Phase M` title (#15856), (b) native GitHub sub-issues, (c) `- [ ] #N` task-list entries in the epic body, (e) issues carrying `<!-- loom:parent #N -->` (`create-issue.sh --parent`), (f) same-repo `#N` refs in a `<!-- loom:park Blocked by: #N … -->` record in the epic body | Step 2's classification, and `champion-epic.md` → "Step 0" **including its autonomous close** |
 | **Weak** (prose reference) | (d) issues whose body merely names `Epic #N`; `#N` cells in an epic-body table are deliberately **not** read at all (too loose to promote, #10935) | Never on its own — it may only downgrade `champion-epic.md`'s Step 0 to an operator ask, and it never affects Step 2 |
+
+**Source (a) reads a title as well as a marker (#15856).** A phase issue
+filed directly — by the operator or another role — commonly carries the
+`loom:epic-phase` label and the title convention `[Epic #N] Phase M: …` but
+was never given the body marker. Marker-only discovery returned 0 closed
+children for kicad-tools#5784, whose four phase children carry the label and
+the title and no marker, so the finished epic read as `blocked-not-started`.
+The title match is **containment only because the label is required too**:
+source (a) lists `loom:epic-phase` issues, so a matching title without the
+label is never read, and a title anyone can type never promotes itself.
+The match is anchored — the title must *start* with `[Epic #<full epic
+number>] Phase <digits>`, so `#12` never matches epic `#1`, a mid-title prose
+mention never matches, and `Phase 1A` / `Phase B` stay marker-only. Source (a)
+is reported as `phase-marker` in `EPIC_CHILD_SOURCES` whichever form matched;
+`champion-epic-standdown.md` carves on that token so "Phase Progression" keeps
+owning an epic whose phase children are identified by title.
 
 ```bash
 # Sets EPIC_CHILD_STRONG_{OPEN,CLOSED}, EPIC_CHILD_WEAK_{OPEN,CLOSED},
@@ -299,17 +315,28 @@ discover_epic_children() {
 
   page_full() { [ "$(printf '%s' "$1" | jq 'length' 2>/dev/null || echo 0)" -ge "$2" ]; }
   local a a_raw
-  # (a) phase-marker children — the historical source (champion-epic.md Step 3).
+  # (a) phase children — the historical source (champion-epic.md Step 3):
+  # `loom:epic-phase` issues carrying the phase marker OR an anchored
+  # `[Epic #N] Phase M` title (#15856; the "Source (a) reads a title as well
+  # as a marker" note above the function says why the label is required).
   # Every `gh issue list` below is fetched UNFILTERED and filtered locally with
   # jq: the truncation check must see the raw page, because a full page whose
   # marker matches are few would otherwise look short (#10935). Includes
   # loom:frozen children (discovery, not work).
   a_raw=$(${GH_READ:-gh} issue list --repo "$repo" --label="loom:epic-phase" --state=all --limit=500 \
-    --json number,state,body 2>/dev/null) \
+    --json number,state,body,title 2>/dev/null) \
     || { a_raw='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
   # A full page means the list was cut at --limit: more children may exist.
   page_full "$a_raw" 500 && EPIC_CHILD_DISCOVERY_COMPLETE=no
-  a=$(printf '%s' "$a_raw" | jq --arg m "$marker" '[.[] | select(.body | contains($m)) | {number, state}]')
+  # The title test rides the same page — no second API call. `^` anchors the
+  # match to the start of the title and `\]` closes the parent number, so
+  # `[Epic #12] …` never matches epic #1; `\b` ends the phase at a non-word
+  # character, so `Phase 1A` is not a digits-only phase. A missing title key
+  # reads as "" rather than aborting the filter (an aborted filter would drop
+  # every marker child after it too). One issue is selected at most once, so a
+  # child carrying both forms counts once.
+  a=$(printf '%s' "$a_raw" | jq --arg m "$marker" --arg t "^\\[Epic #$num\\] Phase [0-9]+\\b" \
+    '[.[] | select((.body | contains($m)) or ((.title // "") | test($t))) | {number, state}]')
 
   # (b) native sub-issues. 404s (→ `[]`) on forges/repos without the API, which
   # is a legitimate "no evidence", never "no children". Any OTHER failure (rate
