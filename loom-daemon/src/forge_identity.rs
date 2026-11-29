@@ -63,9 +63,9 @@ use crate::forge_read_pool::{self, PoolMember};
 mod withdrawal;
 pub use withdrawal::{
     classify_failure, classify_failure_in, epoch_time, plan_withdrawal, probed_reset,
-    probed_reset_with, withdraw_after, withdraw_after_in, Failure, ProbeReset, ResetSource,
-    RoutingMode, Withdrawal, CREDENTIAL_WITHDRAWAL, MAX_SCOPED_WITHDRAWAL, MIN_SCOPED_WITHDRAWAL,
-    READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
+    probed_reset_with, scoped_note, withdraw_after, withdraw_after_in, Evidence, Failure,
+    ProbeReset, ResetSource, RoutingMode, Withdrawal, CREDENTIAL_WITHDRAWAL, MAX_SCOPED_WITHDRAWAL,
+    MIN_SCOPED_WITHDRAWAL, READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
 };
 
 #[path = "forge_identity/served.rs"]

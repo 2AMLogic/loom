@@ -8,11 +8,9 @@
 //! under; [`crate::work_finder::dispatch_plan_merge::merge_plans`] folds a
 //! slice of them into a [`FleetPlan`].
 //!
-//! Nothing here ranks anything either: the merge is a pure fold over rows the
-//! hosts already ranked. The rule itself is documented once, in
-//! `defaults/docs/dispatch-plan.md`, and implemented once, in
-//! `work_finder/dispatch_plan_merge.rs`; the dashboard's `workQueue.ts` is a
-//! port of that one rule, pinned to the same JSON fixture.
+//! The merge folds the rankings supplied by the hosts. Its rule is documented
+//! in `defaults/docs/dispatch-plan.md` and implemented in
+//! `work_finder/dispatch_plan_merge.rs`.
 //!
 //! Every field is `#[serde(default)]` for the same reason the Phase A types
 //! are: a payload from an older daemon still parses.

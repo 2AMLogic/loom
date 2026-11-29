@@ -77,6 +77,48 @@ const UNATTENDED_ENV: &[&str] = &[
     "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
 ];
 
+/// Why a session is not attended: [`require_attended`]'s refusal as a kind,
+/// not prose, so a caller can tell a shell with no terminal (the operator is
+/// there; tell them what to paste) from a dispatched run (never coach it)
+/// without matching on the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattended {
+    /// A dispatched-run marker is set; the variable's name.
+    Dispatched(&'static str),
+    /// stdin or stderr is not a terminal.
+    NoTerminal,
+}
+
+impl std::fmt::Display for Unattended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dispatched(v) => {
+                write!(f, "{v} is set: this is a dispatched run, not an attended session")
+            }
+            Self::NoTerminal => f.write_str(
+                "stdin/stderr is not a terminal: an operator must run this interactively",
+            ),
+        }
+    }
+}
+
+/// [`require_attended`] over explicit inputs, so its precedence needs no
+/// process environment to test: a dispatched marker is reported even when the
+/// run also lacks a terminal.
+fn check_attended(
+    dispatched: Option<&'static str>,
+    stdin_terminal: bool,
+    stderr_terminal: bool,
+) -> Result<(), Unattended> {
+    if let Some(v) = dispatched {
+        return Err(Unattended::Dispatched(v));
+    }
+    if !(stdin_terminal && stderr_terminal) {
+        return Err(Unattended::NoTerminal);
+    }
+    Ok(())
+}
+
 /// `Ok` only for an attended terminal session: stdin and stderr are TTYs and
 /// no dispatched-run marker is set. A recommending agent, a sweep and a pipe
 /// all fail it.
@@ -84,20 +126,16 @@ const UNATTENDED_ENV: &[&str] = &[
 /// # Errors
 ///
 /// Why the session is not attended.
-pub fn require_attended() -> Result<(), String> {
+pub fn require_attended() -> Result<(), Unattended> {
     use std::io::IsTerminal;
-    if let Some(v) = UNATTENDED_ENV
-        .iter()
-        .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
-    {
-        return Err(format!("{v} is set: this is a dispatched run, not an attended session"));
-    }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(
-            "stdin/stderr is not a terminal: an operator must run this interactively".to_string()
-        );
-    }
-    Ok(())
+    check_attended(
+        UNATTENDED_ENV
+            .iter()
+            .copied()
+            .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty())),
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
 }
 
 fn one_line(s: &str) -> String {

@@ -1028,3 +1028,44 @@ fn a_batch_preserves_first_nonzero_exit_code_across_review_and_record_failures()
         multi_items(&[("acme/beta", 8, "keep"), ("acme/alpha", 7, "ghost")])
     );
 }
+
+#[test]
+fn an_attended_terminal_session_passes() {
+    assert_eq!(check_attended(None, true, true), Ok(()));
+}
+
+#[test]
+fn a_dispatched_marker_is_reported_even_in_a_terminal() {
+    assert_eq!(
+        check_attended(Some("LOOM_SWEEP_ID"), true, true),
+        Err(Unattended::Dispatched("LOOM_SWEEP_ID"))
+    );
+}
+
+#[test]
+fn a_dispatched_marker_outranks_a_missing_terminal() {
+    // A sweep child has no terminal either; it must read as dispatched, so
+    // the CLI never offers it the paste-into-a-terminal hint (#15973).
+    assert_eq!(
+        check_attended(Some("LOOM_AGENT_SESSION_PID"), false, false),
+        Err(Unattended::Dispatched("LOOM_AGENT_SESSION_PID"))
+    );
+}
+
+#[test]
+fn a_missing_terminal_on_either_stream_is_reported() {
+    assert_eq!(check_attended(None, false, true), Err(Unattended::NoTerminal));
+    assert_eq!(check_attended(None, true, false), Err(Unattended::NoTerminal));
+}
+
+#[test]
+fn both_refusal_reasons_keep_their_wording() {
+    assert_eq!(
+        Unattended::Dispatched("LOOM_SWEEP_ID").to_string(),
+        "LOOM_SWEEP_ID is set: this is a dispatched run, not an attended session"
+    );
+    assert_eq!(
+        Unattended::NoTerminal.to_string(),
+        "stdin/stderr is not a terminal: an operator must run this interactively"
+    );
+}
