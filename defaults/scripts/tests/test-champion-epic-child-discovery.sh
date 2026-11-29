@@ -47,7 +47,9 @@ awk '/^discover_epic_children\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$COMMON" > 
 # `Epic #23` search may return, served the way GitHub's `in:` qualifier narrows
 # a search: a row matches when its title or its body names the epic, whichever
 # of the two the query asks for), EMPTY_CONTAINMENT=1 (epic body has no
-# task-list/park refs and no parent-marker children), GH_CALL_LOG=<file> (one
+# task-list/park refs and no parent-marker children), VERIFY_STATE_STUB=<state>
+# (the verification-child search returns one marker-carrying child whose jq-mapped
+# state is that word: open | completed | not-planned), GH_CALL_LOG=<file> (one
 # line per call), GH_WRITE_LOG=<file> (records write invocations such as
 # `issue close`).
 cat > "$TMP/gh" <<'STUB'
@@ -70,6 +72,12 @@ case "$1 $2" in
       [[ "$prev" == "--json" ]] && fields="$a"
       prev="$a"
     done
+    if [[ -n "${VERIFY_STATE_STUB:-}" && "$args" == *champion:epic-verification-child:* ]]; then
+      # One marker-carrying verification child; the block's own jq maps its state.
+      st=COMPLETED; state=CLOSED
+      case "$VERIFY_STATE_STUB" in open) state=OPEN ;; not-planned) st=NOT_PLANNED ;; esac
+      emit "[{\"number\":77,\"state\":\"$state\",\"stateReason\":\"$st\",\"body\":\"<!-- champion:epic-verification-child:23 -->\",\"createdAt\":\"2026-10-01T00:00:00Z\"}]"
+    else
     case "$args" in
       *'loom:epic-phase'*)
         if [[ -n "${BIG_PAGE:-}" ]]; then   # full 500-row page; only the LAST row carries the marker
@@ -94,7 +102,8 @@ case "$1 $2" in
         if [[ -n "${EMPTY_CONTAINMENT:-}" ]]; then emit '[]'
         else emit '[{"number":103,"state":"OPEN","body":"x\n<!-- loom:parent #23 -->"},{"number":104,"state":"OPEN","body":"<!-- loom:parent #230 -->"}]'; fi ;;
       *) emit '[]' ;;
-    esac ;;
+    esac
+    fi ;;
   "issue view")
     n="$3"
     if [[ "$n" == "23" ]]; then
@@ -368,15 +377,21 @@ run_step0c() { # run_step0c <case-name> <env assignments...>
             GH_WRITE_LOG="$TMP/writes-$cname.log" \
             DECISION_CAPTURE="$TMP/decision-$cname.json" \
             COMMENT_CAPTURE="$TMP/comment-$cname.txt" \
+            OUTCOME_FILE="$TMP/outcome-$cname.txt" \
             "$@" bash -c '
                 EPIC_NUMBER=23
                 EPIC_JSON='\''{"body":"","comments":[]}'\''
-                MISSING=""
-                UNCERTAINTY=""
+                MISSING="${MISSING:-}"
+                UNCERTAINTY="${UNCERTAINTY:-}"
                 source "$1"
                 discover_epic_children o/r 23
+                # 0a routes, 0c enforces, in ONE shell — the order
+                # champion-epic.md runs them. SKIP_STEP0A=1 models a 0c run in
+                # a shell where the 0a block never ran (#15887).
+                if [[ "${SKIP_STEP0A:-}" == "1" ]]; then unset STEP0A_OUTCOME; else source "$3"; fi
+                printf "%s" "${STEP0A_OUTCOME:-<unset>}" > "$OUTCOME_FILE"
                 source "$2"
-            ' _ "$TMP/fn.sh" "$TMP/step0c.sh"
+            ' _ "$TMP/fn.sh" "$TMP/step0c.sh" "$TMP/step0a.sh"
     )
 }
 
@@ -449,6 +464,99 @@ run_step0c incomplete-discovery \
     BIG_PAGE_D=1
 eq "0c (incomplete discovery): produces zero writes" \
     "$(wc -l < "$TMP/writes-incomplete-discovery.log" | tr -d ' ')" "0"
+
+echo "Test 8: Step 0c writes only for the outcomes Step 0a routes to it (#15887)"
+# 0a's table sends undecomposed / incomplete / open-containment epics
+# elsewhere (Step 0.5 -> Step 1; never 0c). Before #15887 the 0c block did not
+# read STEP0A_OUTCOME, so running it on an all-zero epic posted a ranked
+# operator ask — and `operator-decision apply` adds loom:operator, a hold only
+# a human removes, on an epic whose decomposition that hold then blocks.
+writes() { wc -l < "$TMP/writes-$1.log" | tr -d ' '; }
+outcome() { cat "$TMP/outcome-$1.txt"; }
+
+# Case F: all four counts zero, discovery complete (0a: undecomposed).
+run_step0c undecomposed EMPTY_CONTAINMENT=1
+eq "0c (all-zero): 0a classified it undecomposed" "$(outcome undecomposed)" "undecomposed"
+eq "0c (all-zero): produces zero writes" "$(writes undecomposed)" "0"
+if grep -qF "operator-decision" "$TMP/writes-undecomposed.log"; then
+    fail "0c (all-zero): must NOT call operator-decision apply"
+else
+    pass "0c (all-zero): did not call operator-decision apply"
+fi
+
+# Case G: an open containment child (0a: open-containment) — Step 0.5 owns it.
+# Strong-closed > 0 and WEAK_OPEN == 0, so nothing but the guard keeps this
+# from a close.
+run_step0c open-containment
+eq "0c (open containment child #103): 0a classified it open-containment" \
+    "$(outcome open-containment)" "open-containment"
+eq "0c (open containment child #103): produces zero writes" "$(writes open-containment)" "0"
+
+# Case H: STEP0A_OUTCOME unset — 0a's block did not run in this shell. Fail
+# closed: no writes, whatever the counts say.
+run_step0c unset-all-zero EMPTY_CONTAINMENT=1 SKIP_STEP0A=1
+eq "0c (unset, all-zero): STEP0A_OUTCOME was unset" "$(outcome unset-all-zero)" "<unset>"
+eq "0c (unset, all-zero): produces zero writes" "$(writes unset-all-zero)" "0"
+run_step0c unset-would-close \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    SKIP_STEP0A=1
+eq "0c (unset, 7 closed strong): produces zero writes — no close without 0a" \
+    "$(writes unset-would-close)" "0"
+
+# Case I: only closed weak references (0a: low-confidence-weak-closed) — 0c
+# owns it, so the ask still goes out.
+run_step0c weak-closed-only EMPTY_CONTAINMENT=1 WEAK_FIXTURE="$TMP/weak-closed-only.json"
+eq "0c (closed weak only): 0a classified it low-confidence-weak-closed" \
+    "$(outcome weak-closed-only)" "low-confidence-weak-closed"
+check "0c (closed weak only): invoked operator-decision apply" \
+    "$TMP/writes-weak-closed-only.log" "loom-daemon operator-decision apply 23"
+check "0c (closed weak only): posted the completion-ask comment" \
+    "$TMP/writes-weak-closed-only.log" "post-comment.sh 23"
+eq "0c (closed weak only): recommends closing (a)" \
+    "$(jq -r '.recommended' "$TMP/decision-weak-closed-only.json")" "a"
+
+# Case J: a completion candidate whose deliverable is missing and has no
+# verification child yet still files that child (#10935).
+run_step0c missing-deliverable \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    MISSING="x/y.spice"
+eq "0c (missing deliverable): 0a classified it completion-candidate" \
+    "$(outcome missing-deliverable)" "completion-candidate"
+check "0c (missing deliverable): files the verification child" \
+    "$TMP/writes-missing-deliverable.log" "create-issue.sh --parent 23 --label loom:triage"
+if grep -qE "gh issue close|operator-decision" "$TMP/writes-missing-deliverable.log"; then
+    fail "0c (missing deliverable): must neither close nor ask"
+else
+    pass "0c (missing deliverable): neither closed nor asked"
+fi
+
+# Case K: that verification child closed as completed -> criteria 2 and 4 are
+# waived for the residue it covered, so the epic closes. The guard must not
+# stand in front of that close.
+run_step0c verification-completed \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    VERIFY_STATE_STUB=completed \
+    MISSING="x/y.spice"
+eq "0c (verification completed): 0a classified it completion-candidate" \
+    "$(outcome verification-completed)" "completion-candidate"
+check "0c (verification completed): calls gh issue close 23" \
+    "$TMP/writes-verification-completed.log" "gh issue close 23"
+if grep -qE "operator-decision|create-issue" "$TMP/writes-verification-completed.log"; then
+    fail "0c (verification completed): must NOT ask or file another child"
+else
+    pass "0c (verification completed): neither asked nor filed another child"
+fi
+
+echo "Test 8b: champion-epic.md states the 0a -> 0c contract"
+check "0c gates its writes on 0a's published outcome" "$EPIC" 'case "${STEP0A_OUTCOME:-}" in'
+check "0c prose: 0a and 0c run in the same shell" "$EPIC" 'Run 0a'"'"'s block and this one in the **same shell**'
+check "0d invariant: 0c writes only on 0a's say-so" "$EPIC" '**0c writes only on 0a'"'"'s say-so.**'
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"

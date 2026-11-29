@@ -438,6 +438,17 @@ and `EPIC_CHILD_DISCOVERY_COMPLETE=yes` still apply) and the epic closes;
 decision as `judgement`. Without this rule the verification child would dedupe on
 `EXISTING` forever and the epic would stall with no close, no ask and no hold.
 
+**0a routes; 0c writes only on 0a's say-so.** The block gates every write on
+`$STEP0A_OUTCOME`, the variable 0a's block publishes, and writes nothing unless
+it is one of the three outcomes 0a's table sends here (`completion-candidate`,
+`downgraded-weak-open`, `low-confidence-weak-closed`). `undecomposed`,
+`incomplete` and `open-containment` belong to other steps, so an agent that runs
+0c on such an epic anyway gets no close, no operator ask and no child — an ask
+there would add `loom:operator` and hold the very decomposition the epic still
+needs (#15887). Run 0a's block and this one in the **same shell**: with
+`STEP0A_OUTCOME` unset — 0a's block did not run there — this block fails closed
+and writes nothing.
+
 ```bash
 VERIFY_MARKER="<!-- champion:epic-verification-child:$EPIC_NUMBER -->"
 # none | open | completed | not-planned — the newest marker-carrying child decides.
@@ -484,8 +495,19 @@ if [ "$VERIFY_STATE" = "open" ] || [ "$VERIFY_STATE" = "not-planned" ]; then
   CLOSE_DIRECTLY=no
 fi
 
-if [ "${EPIC_CHILD_DISCOVERY_COMPLETE:-no}" != "yes" ] || [ "${EPIC_CHILD_STRONG_OPEN:-0}" -gt 0 ]; then
-  # 0a: incomplete discovery (no writes) or open containment children (Step 0.5 owns it).
+# 0a routes, 0c enforces (#15887): the outcome 0a publishes is the single
+# routing source, so this block cannot drift from 0a's table. Only the three
+# outcomes that table sends here may write; incomplete / open-containment /
+# undecomposed are another step's, and an unset value (0a's block did not run
+# in this shell) fails closed.
+case "${STEP0A_OUTCOME:-}" in
+  completion-candidate|downgraded-weak-open|low-confidence-weak-closed) STEP0C_MAY_WRITE=yes ;;
+  *) STEP0C_MAY_WRITE=no ;;
+esac
+
+if [ "$STEP0C_MAY_WRITE" = "no" ]; then
+  # Incomplete discovery, an open containment child (Step 0.5 owns it) or an
+  # undecomposed epic (Step 0.5 → Step 1): no close, no ask, no child.
   :
 elif [ "$CLOSE_DIRECTLY" = "yes" ]; then
   # Same close as "Epic Completion" below, reached without a phase marker.
@@ -593,7 +615,7 @@ defined by:
 | No open containment child (every containment child closed, or none at all), and an open issue names `Epic #N` without containment — an unlabelled `[Epic #N] Phase M` child (#15861, including when it is the epic's only child or alongside closed weak references) or a prose mention (`STRONG_OPEN == 0`, `WEAK_OPEN > 0`) | Ranked `operator-decision`, `judgement` residue, naming the open references (`$EPIC_CHILD_WEAK_OPEN_NUMS`). **No** close |
 | Open child linked only by `<!-- loom:parent #N -->` or the epic's park record (the sky130-sar-adc#23 shape) | Counted as a strong open child → no completion ask; Step 0.5 stands down |
 | A discovery source read failed, or the task list exceeds the cap (`EPIC_CHILD_DISCOVERY_COMPLETE=no`) | No close, no ask, no label this pass; retried next pass |
-| No children found by any source (all four counts zero — undecomposed epic) | Falls through Step 0.5 (no children, does not fire) → Step 1 → Step 2's 6 criteria, byte-for-byte the pre-existing behavior |
+| No children found by any source (all four counts zero — undecomposed epic) | Falls through Step 0.5 (no children, does not fire) → Step 1 → Step 2's 6 criteria, byte-for-byte the pre-existing behavior. Running 0c's block on it anyway writes nothing (`undecomposed`, #15887) |
 | One `loom:epic-phase` child still open, **carrying a phase marker or an `[Epic #N] Phase M` title** (a Champion-style phase issue, #15856; without `loom:epic-phase`, a title-only match is weak — see the `WEAK_OPEN > 0` row above) | Falls through Step 0.5 to Step 1; "Phase Progression" unaffected |
 | One strong child still open, **discovered without a `loom:epic-phase` phase marker or labelled `[Epic #N] Phase M` title** (Curator decomposition / sub-issues / task list) | Step 0.5's tracking-umbrella stand-down: one comment per body hash, then silence. **No** structural evaluation, no `loom:operator` (#7666) |
 
@@ -617,6 +639,10 @@ defined by:
   through `operator-decision apply`. A bare `loom:operator` is neither.
 - **Absence of children is undecomposed, not done.** All-zero counts must route
   to Step 0.5 (which declines) and on to Step 1, never to 0c.
+- **0c writes only on 0a's say-so.** 0c's block gates its writes on
+  `$STEP0A_OUTCOME`, never on a predicate it re-derives from the counts, so
+  0a's table and 0c's enforcement are one list (#15887). An unset value fails
+  closed.
 
 ### Step 0.5: Tracking-Umbrella Stand-Down — an already-decomposed epic is not awaiting decomposition (#7666)
 
