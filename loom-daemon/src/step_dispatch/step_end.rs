@@ -32,7 +32,10 @@
 //! `loom:review-requested`), a Builder's PR is open (the release's open-PR
 //! hold), or a merge step's PR left `loom:pr`. A claim label still on an item
 //! that did not move is held: the step died mid-work, which classifies as
-//! `failed` and takes the fast-fail ladder, never a verdict.
+//! `failed` and takes the fast-fail ladder, never a verdict. The one held
+//! claim that is not a death is a Builder's own `.no-changes-needed` marker
+//! (#15818): the release finds it, releases the claim on the marker's behalf
+//! and notes the post-state with `noop_marker`, which classifies as `noop`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -48,10 +51,10 @@ use crate::sweep_registry::SweepRegistry;
 /// The role's post-state from one read of the item: the claim release's own
 /// rule ([`SweepRegistry::step_post_state`]). A read taken here, after
 /// nothing released the claim, cannot see a Builder's PR, so a Builder read
-/// here moved only by its labels. Pure.
+/// here moved only by its labels; nor did a release find its marker. Pure.
 #[must_use]
 pub fn post_state(role: StepRole, labels: &[String], closed: bool) -> PostState {
-    SweepRegistry::step_post_state(role, labels, closed, false)
+    SweepRegistry::step_post_state(role, labels, closed, false, false)
 }
 
 /// The item's labels and closed state from a REST issue object (a PR is an
@@ -388,16 +391,18 @@ mod tests {
             &labels(&["loom:building"]),
             false,
             true,
+            false,
         );
         assert!(p.moved && !p.claim_held);
     }
 
     /// A crashed or timed-out step left its claim label where its ready label
-    /// was: not a verdict, a held claim, which classifies as `failed`.
+    /// was, and no marker in its worktree: not a verdict, a held claim, which
+    /// classifies as `failed`.
     #[test]
     fn a_crashed_builder_and_a_crashed_judge_classify_as_failed() {
         let builder = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
-        assert!(!builder.moved && builder.claim_held);
+        assert!(!builder.moved && builder.claim_held && !builder.noop_marker);
         let judge = post_state(StepRole::Judge, &labels(&["loom:reviewing"]), false);
         assert!(!judge.moved && judge.claim_held);
         let line = outcome_ledger::StepOutcome::new(OutcomeClass::Verdict, "approved");
@@ -411,6 +416,97 @@ mod tests {
         // Closed is closed, never a held claim.
         let p = post_state(StepRole::Judge, &labels(&["loom:reviewing"]), true);
         assert!(p.closed && !p.moved && !p.claim_held);
+    }
+
+    /// #15818: a Builder that concluded "no changes needed" the way
+    /// `builder.md` prescribes wrote its marker and exited, leaving
+    /// `loom:building` for the engine and writing no outcome line. The
+    /// issue's labels are exactly a crash's; what its release adds is the
+    /// marker. On `2AMLogic/gf180-parasynth#1895` this pass ran 21 min, was
+    /// recorded `failed` / `unclassified`, and the investigation was
+    /// re-dispatched in full.
+    #[test]
+    fn a_marker_only_builder_exit_records_a_noop_not_a_failure() {
+        let ls = labels(&["loom:building"]);
+        let crashed = post_state(StepRole::Builder, &ls, false);
+        assert!(crashed.claim_held, "fixture: the same labels, no marker");
+        let released = SweepRegistry::step_post_state(StepRole::Builder, &ls, false, false, true);
+        assert!(!released.moved && !released.closed);
+        assert!(!released.claim_held && released.noop_marker);
+        let step = EndedStep {
+            sweep_id: "step-builder-1895-1795871936".into(),
+            item: 1895,
+            role: StepRole::Builder,
+            log_path: "/nonexistent".into(),
+            ran_for: std::time::Duration::from_secs(21 * 60),
+            timed_out: false,
+            provider_exhausted: false,
+            launch_rejection: None,
+            attempt: ended::AttemptEvidence::default(),
+        };
+        let run = run_of(&step, None, Some(released));
+        assert_eq!(run.outcome.class, OutcomeClass::Noop);
+        assert_eq!(run.outcome.reason, outcome_ledger::NO_CHANGES_NEEDED);
+        assert!(outcome_ledger::counts_as_run(&run.outcome));
+        // The same exit without the marker: the failed pass it used to be.
+        let crash = run_of(&step, None, Some(crashed));
+        assert_eq!(crash.outcome.class, OutcomeClass::Failed);
+        assert_eq!(crash.outcome.reason, outcome_ledger::UNCLASSIFIED);
+        // However fast the pass was, a marker no-op takes the no-op cooldown,
+        // never the ladder the same exit takes without the marker.
+        let cfg = outcome_ledger::LedgerConfig::default();
+        let fast = std::time::Duration::from_secs(40);
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &run.outcome, fast, &cfg),
+            outcome_ledger::Effect::Cooldown(cfg.noop_cooldown)
+        );
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &crash.outcome, fast, &cfg),
+            outcome_ledger::Effect::FastFailLadder
+        );
+    }
+
+    /// #15818: the marker stands in for the line the session never wrote. A
+    /// line it did write is its own word, and an item that moved or closed is
+    /// a verdict whatever its worktree holds.
+    #[test]
+    fn the_marker_never_overrides_a_line_or_a_move() {
+        let at = |closed, pr_open| {
+            SweepRegistry::step_post_state(
+                StepRole::Builder,
+                &labels(&["loom:building"]),
+                closed,
+                pr_open,
+                true,
+            )
+        };
+        for (class, reason) in [
+            (OutcomeClass::Noop, "already_fixed"),
+            (OutcomeClass::Failed, "no_pr"),
+            (OutcomeClass::Refused, "claimed"),
+        ] {
+            let line = outcome_ledger::StepOutcome::new(class, reason);
+            let kept = outcome_ledger::classify(Some(&line), Some(at(false, false)));
+            assert_eq!((kept.class, kept.reason.as_str()), (class, reason));
+        }
+        // A verdict claim the forge does not show stays `failed`.
+        let claimed = outcome_ledger::StepOutcome::new(OutcomeClass::Verdict, "pr_opened");
+        let kept = outcome_ledger::classify(Some(&claimed), Some(at(false, false)));
+        assert_eq!(
+            (kept.class, kept.reason.as_str()),
+            (OutcomeClass::Failed, outcome_ledger::UNCLASSIFIED)
+        );
+        // An open PR or a closed issue is a verdict, marker or not.
+        for post in [at(false, true), at(true, false)] {
+            assert!(!post.claim_held);
+            assert_eq!(outcome_ledger::classify(None, Some(post)).class, OutcomeClass::Verdict);
+        }
+        // No post-state at all: the marker is not trusted alone either.
+        let alone = outcome_ledger::classify(None, None);
+        assert_eq!(
+            (alone.class, alone.reason.as_str()),
+            (OutcomeClass::Failed, outcome_ledger::PROBE_FAILED)
+        );
     }
 
     #[test]
@@ -806,6 +902,25 @@ mod tests {
                 outcome_ledger::Effect::FastFailLadder
             );
         }
+        // A profile-selection sub-boundary (the refused launch argument) is a
+        // typed reason of the same family: same class, same ladder.
+        for reason in [
+            "preflight_profile_selection_effort",
+            "preflight_profile_selection_model",
+        ] {
+            let split = run_of(&step(Some(reason)), None, Some(post));
+            assert_eq!(split.outcome.class, OutcomeClass::Failed);
+            assert_eq!(split.outcome.reason, reason);
+            assert_eq!(
+                outcome_ledger::effect_of(
+                    StepRole::Builder,
+                    &split.outcome,
+                    split.ran_for,
+                    &outcome_ledger::LedgerConfig::default(),
+                ),
+                outcome_ledger::Effect::FastFailLadder
+            );
+        }
     }
 
     /// #15413: an untyped fast exit 78 with no outcome line reports the coarse
@@ -912,6 +1027,7 @@ mod tests {
             moved: true,
             closed: false,
             claim_held: false,
+            noop_marker: false,
         };
         assert!(!moved.moved, "fixture: claim-held is not a move");
         let verdict = run_of(&base, None, Some(open_pr));
