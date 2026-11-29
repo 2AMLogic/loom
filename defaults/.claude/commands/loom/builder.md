@@ -557,7 +557,10 @@ echo "Bug is already fixed on main — verified by running the test suite" > .no
 
 **Why this matters:** Without this marker file, sweep orchestration cannot distinguish between "builder deliberately decided no changes are needed" and "builder crashed/was killed before doing anything." An empty worktree without the marker is treated as a builder failure, not a deliberate decision.
 
-**What sweep orchestration does with it:** on your exit, `/loom:sweep`'s Builder phase checks for this marker before treating a PR-less exit as a failure (see `sweep.md` → "Genuine no-op conclusion vs. builder failure", #6670/#6740) — it records a self-reported no-op release (`loom-daemon noop-cooldown record`, via `./.loom/scripts/record-noop-release.sh`) so the work finder does not immediately re-offer the same issue, then releases your `loom:building` claim back to `loom:issue` without closing it. You do not need to do any of that yourself — writing the marker and exiting is your entire responsibility here.
+**What orchestration does with it:** on your exit, whichever orchestration dispatched you checks for this marker before treating a PR-less exit as a failure. You do not need to do any of that yourself — on both paths, writing the marker and exiting is your entire responsibility here:
+
+- **`/loom:sweep`** (its Builder phase; see `sweep.md` → "Genuine no-op conclusion vs. builder failure", #6670/#6740): it records a self-reported no-op release (`loom-daemon noop-cooldown record`, via `./.loom/scripts/record-noop-release.sh`) so the work finder does not immediately re-offer the same issue, then releases your `loom:building` claim back to `loom:issue` without closing it.
+- **The daemon's step engine** (a `/loom:builder <N>` the daemon dispatched as one step; `LOOM_SWEEP_ID` is `step-builder-<N>-…`): its claim release reads the marker, records the no-op release for that dispatch, releases your `loom:building` claim back to `loom:issue`, and records the step as `noop` / `no_changes_needed`, with or without a `LOOM_STEP_OUTCOME` line (#15818). Only a marker written during this step counts — one an earlier pass left in the worktree does not — so write it afresh.
 
 **Do NOT create this file if:**
 - You made code changes (even if you later reverted them)
