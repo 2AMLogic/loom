@@ -60,6 +60,15 @@
 //!   in one workspace. OpenCode's id is the whole key; Codex's ids are still
 //!   ANDed with the workspace directory and window (see
 //!   [`crate::usage_source::role_tick_tokens_by_model`]).
+//! - **A spawned tick always says what its usage was (#15911).** The close
+//!   pass journals a `loom.runtime.usage` span when the read found a row and
+//!   a `loom.runtime.usage_missing` span naming the reason when it did not —
+//!   including a Claude transcript that was read and held no token row
+//!   (`no_usage_tokens`) and a read that found nothing attributable
+//!   (`no_attributable_usage`), which before this journaled neither. With no
+//!   resolvable trace there is nowhere to hang a span, so the daemon warns,
+//!   naming the run. A step's outcome record carries its trace context too,
+//!   so it joins the step's trace as a role tick's does.
 //!
 //! # Attribution is time-and-role scoped, and says so
 //!
@@ -79,6 +88,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::observability::runtime_usage::missing::UsageMissing;
 use crate::role_runner::RoleTickOutcome;
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
 use crate::telemetry::trace::TraceContext;
@@ -976,6 +986,38 @@ fn apply_runtime_attribution(
     record
 }
 
+/// Why a spawned tick's usage read produced no row, when the reader itself
+/// named no reason (#15911).
+///
+/// Before this the close pass journalled a `usage_missing` span only for a
+/// reason the reader volunteered, so a Claude transcript that was read and
+/// held no token row in the window, and a read that found nothing attributable
+/// at all, both left neither a `loom.runtime.usage` nor a
+/// `loom.runtime.usage_missing` span — a run whose usage was unknown looked
+/// exactly like one that was never read. A reader's own reason (a store that
+/// could not be opened, a session the store does not hold) always wins over
+/// these; they only name what it left unnamed. `None` when `scan` holds a row.
+fn unnamed_missing(scan: Option<&TranscriptScan>, no_step_log: bool) -> Option<UsageMissing> {
+    match scan {
+        Some(scan) if !scan.tokens_by_model.is_empty() => None,
+        // Something was read, and it recorded no tokens.
+        Some(_) => Some(UsageMissing::NoUsageTokens),
+        None if no_step_log => Some(UsageMissing::NoStepLog),
+        // Nothing attributable was read at all.
+        None => Some(UsageMissing::NoAttributableUsage),
+    }
+}
+
+/// The execution a no-trace warning names (#15911): a step's sweep id, else
+/// the tick's own start instant — a role tick that opened no span has no
+/// execution id to offer, so this line is its only record.
+fn untraced_label(tick: &RoleTickTelemetry) -> String {
+    match tick.step_sweep_id.as_deref() {
+        Some(sweep_id) => format!("sweep_id={sweep_id}"),
+        None => format!("started_at={}", tick.started_at.to_rfc3339()),
+    }
+}
+
 /// Append one `role_tick.outcome` envelope for `tick` to the role-tick
 /// journal under its workspace root.
 ///
@@ -1083,7 +1125,6 @@ fn emit_correlated(
         },
         None => crate::usage_source::NativeSessionIds::default(),
     };
-    use crate::observability::runtime_usage::missing::UsageMissing;
     let no_step_log = tick.step_log.is_some() && step_log.is_none();
     let capture_usage = || {
         if source.is_native_store() {
@@ -1099,14 +1140,17 @@ fn emit_correlated(
                 Some((tick.started_at, tick.ended_at)),
                 &session_ids,
             ) {
-                // Native stores expose model totals, not Claude actions.
-                Ok(tokens_by_model) => (
+                // Native stores expose model totals, not Claude actions. No
+                // reader returns an empty row set (#15911), but a spawned run
+                // that read one still says so rather than journal nothing.
+                Ok(tokens_by_model) if !tokens_by_model.is_empty() => (
                     Some(TranscriptScan {
                         tokens_by_model,
                         actions: None,
                     }),
                     None,
                 ),
+                Ok(_) => (None, Some(UsageMissing::NoUsageTokens)),
                 Err(reason) => (None, Some(reason)),
             };
         }
@@ -1121,7 +1165,7 @@ fn emit_correlated(
             );
             scan_transcripts(&transcripts, tick.started_at, tick.ended_at)
         });
-        let missing = (no_step_log && scan.is_none()).then_some(UsageMissing::NoStepLog);
+        let missing = unnamed_missing(scan.as_ref(), no_step_log);
         (scan, missing)
     };
     let (scan, missing_reason) = tick
@@ -1144,6 +1188,12 @@ fn emit_correlated(
         .as_ref()
         .map(|scan| scan.tokens_by_model.clone())
         .filter(|rows| !rows.is_empty());
+    // #14406: a step has no `RoleTrace` of a tick's kind — its root is the
+    // `loom.sweep` span the spawn opened under its own sweep id — but its usage
+    // belongs on that root exactly as a tick's does. Without this every
+    // step-dispatched Builder/Judge/Curator/Doctor spent tokens and journalled
+    // no `loom.runtime.usage` span.
+    let usage_trace = trace.clone().or_else(|| step_trace(tick, step_context));
     let record = build_record(tick, repo, visibility, scan);
     let record = apply_runtime_attribution(record, runtime_attribution);
     let path = crate::sweep_outcomes::default_role_tick_telemetry_path(&tick.root);
@@ -1151,7 +1201,11 @@ fn emit_correlated(
         crate::sweep_registry::host_identity(),
         TelemetryRecord::RoleTickOutcome(record),
     );
-    envelope.trace_context = trace.as_ref().map(|t| t.context.clone());
+    // #15911: a step's record joins its own trace too. The context rides the
+    // envelope whether or not usage was measured, so an exported
+    // `role_tick.outcome` with tokens is never an orphan a trace-first reader
+    // cannot see.
+    envelope.trace_context = usage_trace.as_ref().map(|t| t.context.clone());
     if let Err(e) = crate::sweep_outcomes::append_role_tick_telemetry(&path, &envelope) {
         log::warn!(
             "role_tick_telemetry: failed to append {} tick record for {} at {}: {e} — \
@@ -1165,49 +1219,45 @@ fn emit_correlated(
     // a tick that never spawned (pool exhausted, runtime rejected, queue
     // empty) is visible there. The journal above stays the local copy.
     export(&envelope);
-    // #14406: a step has no `RoleTrace` of a tick's kind — its root is the
-    // `loom.sweep` span the spawn opened under its own sweep id — but its usage
-    // belongs on that root exactly as a tick's does. Without this every
-    // step-dispatched Builder/Judge/Curator/Doctor spent tokens and journalled
-    // no `loom.runtime.usage` span.
-    let usage_trace = trace.clone().or_else(|| step_trace(tick, step_context));
-    if let (Some(trace), Some(rows)) = (&usage_trace, &tokens_by_model) {
-        usage::journal_execution(
-            &tick.root,
-            trace,
-            &tick.role,
-            tick.ended_at,
-            usage::span_runtime(usage_runtime_name.as_deref(), source),
-            llm_billing.as_ref(),
-            rows,
-        );
-    }
-    // #14566: say why the same usage read found nothing. An absent log
-    // keeps the runtime known at launch without guessing a Claude runtime.
-    if let Some(reason) = missing_reason {
-        match &usage_trace {
-            Some(trace) => {
-                let runtime = if reason == UsageMissing::NoStepLog {
-                    usage_runtime_name.as_deref()
-                } else {
-                    usage::span_runtime(usage_runtime_name.as_deref(), source)
-                };
-                usage::journal_missing(
-                    &tick.root,
-                    trace,
-                    &tick.role,
-                    tick.ended_at,
-                    runtime,
-                    reason,
-                );
-            }
-            None => log::warn!(
-                "role_tick_telemetry: {} usage is missing ({}) and the run has no trace to \
-                 say so on (#14566)",
-                tick.role,
-                reason.as_str()
-            ),
+    match (&usage_trace, &tokens_by_model, missing_reason) {
+        (Some(trace), Some(rows), _) => {
+            usage::journal_execution(
+                &tick.root,
+                trace,
+                &tick.role,
+                tick.ended_at,
+                usage::span_runtime(usage_runtime_name.as_deref(), source),
+                llm_billing.as_ref(),
+                rows,
+            );
         }
+        // #14566: say why the same usage read found nothing. An absent log
+        // keeps the runtime known at launch without guessing a Claude runtime.
+        (Some(trace), None, Some(reason)) => {
+            let runtime = if reason == UsageMissing::NoStepLog {
+                usage_runtime_name.as_deref()
+            } else {
+                usage::span_runtime(usage_runtime_name.as_deref(), source)
+            };
+            usage::journal_missing(&tick.root, trace, &tick.role, tick.ended_at, runtime, reason);
+        }
+        // #15911: with no resolvable trace there is nowhere to hang a span,
+        // so the daemon says what it could not write, naming the run.
+        (None, _, Some(reason)) => log::warn!(
+            "role_tick_telemetry: {} {} usage is missing ({}) and the run has no resolvable \
+             trace to say so on (#14566, #15911)",
+            tick.role,
+            untraced_label(tick),
+            reason.as_str()
+        ),
+        (None, Some(rows), None) => log::warn!(
+            "role_tick_telemetry: {} {} measured usage for {} model(s) and the run has no \
+             resolvable trace to journal it on (#15911); the outcome record still carries it",
+            tick.role,
+            untraced_label(tick),
+            rows.len()
+        ),
+        (_, None, None) => {}
     }
     // #9231: the tick's terminal transition, mirroring
     // `runtime_usage::finish_sweep` — the usage spans above, then the close of
