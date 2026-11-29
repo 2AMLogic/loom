@@ -9872,10 +9872,15 @@ the "unknown != zero" contract of #4164) never triggers it.
 **Empty passes alert and back off (#11192).** A pass that removed nothing logs
 an `eager_reclaim: ALERT … pass reclaimed nothing (N in a row …)` line at
 `ERROR`: the automatic passes have run out of candidates and what fills the
-disk is not something the daemon removes on its own. While passes keep coming
-back empty, the merged-PR worktree reap backs off to 2x, 4x, then at most 8x
-`minIntervalSecs` between runs. The local sub-passes keep their once-per-window
-cadence.
+disk is not something the daemon removes on its own. One reading is ruled out
+when the evidence says so (#15968): if the most recent private-workspace seat
+walk could not reach a single seat — every one skipped for a stale session
+image or another failure, never a busy or stopped seat — the alert says the
+seat pass could not run and names the cause (see
+[`private-session-dispatch.md`](private-session-dispatch.md)). While passes
+keep coming back empty, the merged-PR worktree reap backs off to 2x, 4x, then at
+most 8x `minIntervalSecs` between runs. The local sub-passes keep their
+once-per-window cadence.
 
 **Scope.** The dispatch loop's free-space check is one machine-level probe
 against one root (`fallback_root` in the production multi-workspace loop), so
