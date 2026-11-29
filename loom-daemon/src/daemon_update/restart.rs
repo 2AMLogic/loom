@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use super::out;
 use super::supervisor::Detected;
 use super::util;
+use crate::restart_verify::redact_environment_blocks;
 
 /// `build_restart_invoke_args` — `restart`, plus the drain passthrough.
 ///
@@ -183,11 +184,27 @@ pub fn is_transitional(state: &str) -> bool {
 
 /// `log_launchd_diagnostics` — the breadcrumb that tells "launchd never
 /// relaunched" apart from "the daemon crashed immediately after relaunching".
+///
+/// Every `environment = { ... }` block is withheld before a line reaches
+/// stderr (#14175): the job's environment carries the forge tokens `daemon
+/// start` forwards into the plist, and this snapshot is printed exactly when a
+/// roll has gone wrong and an operator is about to paste it into an issue.
 pub fn log_launchd_diagnostics(sup: &Detected) {
-    out::warn(&format!("launchctl print {} diagnostic snapshot:", sup.launchd_service));
-    for line in sup.launchctl_print_combined().lines() {
-        out::warn(&format!("  {line}"));
+    for line in launchd_diagnostic_lines(&sup.launchd_service, &sup.launchctl_print_combined()) {
+        out::warn(&line);
     }
+}
+
+/// The lines `log_launchd_diagnostics` logs, with the probe's text injected so
+/// they are testable without a `launchctl` on the host.
+fn launchd_diagnostic_lines(service: &str, print_output: &str) -> Vec<String> {
+    let mut lines = vec![format!("launchctl print {service} diagnostic snapshot:")];
+    lines.extend(
+        redact_environment_blocks(print_output)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    lines
 }
 
 /// `log_systemd_diagnostics` — including the `Active:`/`Result:` line the
@@ -296,6 +313,74 @@ mod tests {
                 "--force-after-timeout"
             ]
         );
+    }
+
+    #[test]
+    fn launchd_diagnostics_withhold_every_environment_block() {
+        // The sink #14175 missed (#15853): `launchctl print` reports the job's
+        // environment, which carries the forge tokens `daemon start` forwards
+        // into the plist.
+        let snapshot = "\
+gui/501/com.rjwalters.loom-daemon = {
+\tstate = running
+\tlast exit status = 0
+
+\tinherited environment = {
+\t\tGH_TOKEN => ghp_inherited_secret
+\t}
+
+\tdefault environment = {
+\t\tFORGE_TOKEN => forge_default_secret
+\t}
+
+\tenvironment = {
+\t\tPATH => /usr/bin
+\t\tGH_TOKEN => ghp_job_secret
+\t\tGITEA_TOKEN => gitea_job_secret
+\t\tFORGE_TOKEN => forge_job_secret
+\t}
+
+\tpid = 4242
+\tlast exit status = 0
+}
+";
+        let logged =
+            launchd_diagnostic_lines("gui/501/com.rjwalters.loom-daemon", snapshot).join("\n");
+        for secret in [
+            "ghp_inherited_secret",
+            "forge_default_secret",
+            "ghp_job_secret",
+            "gitea_job_secret",
+            "forge_job_secret",
+        ] {
+            assert!(!logged.contains(secret), "credential reached the snapshot: {logged}");
+        }
+        assert!(!logged.contains(" => "), "an environment entry survived: {logged}");
+        assert!(logged.contains("values withheld"), "{logged}");
+        // The breadcrumb only tells "never relaunched" from "crashed right
+        // after relaunching" if the status lines are still there.
+        assert!(
+            logged
+                .contains("launchctl print gui/501/com.rjwalters.loom-daemon diagnostic snapshot:"),
+            "{logged}"
+        );
+        assert!(logged.contains("state = running"), "{logged}");
+        assert!(logged.contains("pid = 4242"), "{logged}");
+        assert!(logged.contains("last exit status = 0"), "{logged}");
+    }
+
+    #[test]
+    fn launchd_diagnostics_fail_closed_on_an_unterminated_environment_block() {
+        let snapshot = "\
+\tstate = running
+\tenvironment = {
+\t\tGH_TOKEN => ghp_unterminated_secret
+\t\tFORGE_TOKEN => forge_unterminated_secret
+";
+        let logged =
+            launchd_diagnostic_lines("gui/501/com.rjwalters.loom-daemon", snapshot).join("\n");
+        assert!(!logged.contains("ghp_unterminated_secret"), "{logged}");
+        assert!(!logged.contains("forge_unterminated_secret"), "{logged}");
     }
 
     #[test]
