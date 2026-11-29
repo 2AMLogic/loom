@@ -43,7 +43,10 @@ awk '/^discover_epic_children\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$COMMON" > 
 # BIG_PAGE=1 (full 500-row loom:epic-phase page), PHASE_FIXTURE=<json file>
 # (`loom:epic-phase` rows [{number,state,body,title,labels}], served the way gh
 # serves a real list: --label keeps only rows carrying that label, --json
-# projects only the requested fields), GH_CALL_LOG=<file> (one line per call).
+# projects only the requested fields), WEAK_FIXTURE=<json file> (rows the
+# `Epic #23` search may return, served the way GitHub's `in:` qualifier narrows
+# a search: a row matches when its title or its body names the epic, whichever
+# of the two the query asks for), GH_CALL_LOG=<file> (one line per call).
 cat > "$TMP/gh" <<'STUB'
 #!/usr/bin/env bash
 args="$*"
@@ -71,7 +74,16 @@ case "$1 $2" in
             [.[] | select($l == "" or (.labels | index($l)))
               | with_entries(select(.key as $k | ($f | split(",") | index($k)) != null))]' "$PHASE_FIXTURE")"
         else emit '[]'; fi ;;
-      *'Epic #23'*) [[ -n "${BIG_PAGE_D:-}" ]] && emit "$(jq -nc '[range(200) | {number: (2000 + .), state: "CLOSED"}]')" || emit '[]' ;;
+      *'Epic #23'*)
+        if [[ -n "${BIG_PAGE_D:-}" ]]; then emit "$(jq -nc '[range(200) | {number: (2000 + .), state: "CLOSED"}]')"
+        elif [[ -n "${WEAK_FIXTURE:-}" ]]; then   # GitHub's `in:title,body` is a union; the epic number is a whole token, so #230 never matches #23
+          scope=body; [[ " $args " == *' in:title'* ]] && scope="title,body"
+          emit "$(jq -c --arg s "$scope" --arg f "$fields" '
+            [.[] | select(
+                ((($s | split(",") | index("title")) != null) and ((.title // "") | test("Epic #23([^0-9]|$)"))) or
+                ((($s | split(",") | index("body"))  != null) and ((.body  // "") | test("Epic #23([^0-9]|$)"))))
+              | with_entries(select(.key as $k | ($f | split(",") | index($k)) != null))]' "$WEAK_FIXTURE")"
+        else emit '[]'; fi ;;
       *'loom:parent #23'*) emit '[{"number":103,"state":"OPEN","body":"x\n<!-- loom:parent #23 -->"},{"number":104,"state":"OPEN","body":"<!-- loom:parent #230 -->"}]' ;;
       *) emit '[]' ;;
     esac ;;
@@ -194,6 +206,41 @@ eq "closed: baseline + #300 (title), #302 (title + marker, once), #303 (marker)"
 eq "title matching leaves discovery complete" "$complete" "yes"
 [[ "$srcs" == *phase-marker* ]] && pass "source (a) still reports as phase-marker, the token champion-epic-standdown.md carves out on" || fail "phase-marker missing from sources ($srcs)"
 eq "title matching adds no API call" "$(grep -c . "$TMP/calls-title")" "$(grep -c . "$TMP/calls-baseline")"
+
+echo "Test 6: an unlabelled \"[Epic #N] Phase M\" child is a weak reference, never a strong one (#15861)"
+# Source (a) is a `loom:epic-phase` listing, so a titled child without the label
+# can only be reached through source (d)'s search. The fixture mirrors
+# kicad-tools#6441's three unlabelled titled children (#7856 open, #6836 and
+# #6837 closed) with bodies that do not name the epic — the shape neither
+# source (a) nor a body search can see. #24 is a strong child the search
+# returns too; it must not be counted a second time.
+run_weak() { # run_weak <env assignments...> -> "weak_open weak_closed strong_open strong_closed complete sources"
+    env PATH="$TMP:$PATH" "$@" bash -c '
+        source "$1"; discover_epic_children o/r 23
+        echo "$EPIC_CHILD_WEAK_OPEN $EPIC_CHILD_WEAK_CLOSED $EPIC_CHILD_STRONG_OPEN $EPIC_CHILD_STRONG_CLOSED $EPIC_CHILD_DISCOVERY_COMPLETE $EPIC_CHILD_SOURCES"
+    ' _ "$TMP/fn.sh" 2>/dev/null
+}
+cat > "$TMP/unlabeled.json" <<'FX'
+[
+  {"number":400,"state":"OPEN","title":"[Epic #23] Phase 5 measurement: coupled-trunk retention","body":"","labels":["loom:triage"]},
+  {"number":401,"state":"CLOSED","title":"[Epic #23] Phase 2b: dual-row USB-C end","body":"","labels":[]},
+  {"number":402,"state":"CLOSED","title":"[Epic #23] Phase 2c: extract engine-free package","body":"","labels":[]},
+  {"number":24,"state":"CLOSED","title":"task-list child","body":"Part of Epic #23","labels":[]}
+]
+FX
+read -r wopen wclosed sopen sclosed complete srcs <<<"$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json")"
+eq "unlabelled titled child, open: weak-open" "$wopen" "1"
+eq "unlabelled titled children, closed: weak-closed" "$wclosed" "2"
+eq "strong-open unchanged (an unlabelled title is not containment)" "$sopen" "1"
+eq "strong-closed unchanged (the searched task-list child #24 is not double-counted)" "$sclosed" "2"
+eq "finding an unlabelled titled child leaves discovery complete" "$complete" "yes"
+[[ "$srcs" == *prose-reference* ]] && pass "listed under prose-reference" || fail "prose-reference missing from sources ($srcs)"
+check "source (d) searches titles as well as bodies" "$COMMON" 'Epic #$num\" in:title,body'
+check "0a: a completion candidate needs WEAK_OPEN == 0" "$EPIC" '`STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (discovery complete)'
+check "0a: an open weak reference downgrades a completion candidate to the operator ask" "$EPIC" 'but `WEAK_OPEN > 0`'
+check "0c: the autonomous close requires WEAK_OPEN == 0" "$EPIC" '`STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (0a'"'"'s completion candidate'
+read -r _ _ _ _ complete _ <<<"$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json" BIG_PAGE_D=1)"
+eq "a full weak page still marks discovery incomplete" "$complete" "no"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"
