@@ -373,6 +373,7 @@ fn blocked_with_exhaustion_bad_tokens_entry_is_exhausted() {
 }
 
 #[test]
+#[serial_test::serial]
 fn settings_block_and_defaults() {
     let d = Settings::from_block(None);
     assert!(!d.enabled);
