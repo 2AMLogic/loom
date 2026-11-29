@@ -23,12 +23,17 @@
 //! (#15864): what selection positively read about a PR at its head and base
 //! is kept between ticks, so a PR that has not changed costs no forge read.
 //!
-//! Every forge read is booked under its inventoried operation (#15877): the
-//! open-PR listing as `pr.list-open` (`ratification.pr_list`), each changed
-//! files page as `pr.diff-and-files` (`ratification.pr_files`) and each
-//! comment page as `comment.list` (`ratification.pr_comments`) — both through
-//! the shared conditional reader, so an unchanged page answers `304` — and
-//! each head-content read as `git.read-objects` (`ratification.raw`).
+//! Every forge read is booked under its inventoried operation (#15877,
+//! #15912): the open-PR listing as `pr.list-open` (`ratification.pr_list`),
+//! each changed files page as `pr.diff-and-files` (`ratification.pr_files`)
+//! and each comment page as `comment.list` (`ratification.pr_comments`) —
+//! both through the shared conditional reader, so an unchanged page answers
+//! `304` — the formal review history as `review.list-formal`
+//! (`ratification.pr_reviews`), each head-content read as `git.read-objects`
+//! (`ratification.raw`), the PR's own record as `pr.view-state`
+//! (`ratification.pr_head`), an instruction pin's commit resolution as
+//! `git.read-objects` (`ratification.pin_commit`) and the target repo's
+//! visibility as `repo.view` (`ratification.repo_private`).
 //!
 //! # Key marker (wire format, emitted by [`post_markers`], #15870)
 //!
@@ -2977,6 +2982,100 @@ cat "${{0%/*}}/$body"
         assert_eq!(rows.len(), 3, "exactly the three per-PR reads: {rows:?}");
         // The raw read is attributed by name, where the facade books it.
         assert_eq!(forge_op_for("ratification.raw"), Some(ops::GIT_READ_OBJECTS));
+    }
+
+    /// A `gh` stand-in for the lane's three remaining reads (#15912): the PR
+    /// record (`GET pulls/{n}`), the pin's commit (`GET commits/{sha}`) and
+    /// the repo's visibility (`GET repos/{o}/{r}`), plus the instruction
+    /// content a resolved pin goes on to read. A `fail` file fails them all.
+    fn write_record_gh(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(dir.join("instructions.md"), "Review the key.").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
+case "$*" in
+  *'Accept: application/vnd.github.raw'*) cat '{instructions}'; exit 0 ;;
+esac
+case "$2" in
+  repos/o/r/pulls/7) printf '%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}' ;;
+  repos/o/instructions/commits/{sha}) printf '%s' '{sha}' ;;
+  repos/o/r) printf 'false' ;;
+  *) exit 64 ;;
+esac
+"#,
+            fail = dir.join("fail").display(),
+            instructions = dir.join("instructions.md").display(),
+            sha = SHA,
+        );
+        let gh = dir.join("fake-record-gh.sh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gh
+    }
+
+    /// #15912: the PR record read, the pin's commit resolution and the repo
+    /// visibility check are each booked under their inventoried forge
+    /// operation — charged on success, failed when the forge fails — never
+    /// `unknown`.
+    #[cfg(unix)]
+    #[test]
+    fn the_remaining_reads_are_booked_under_their_forge_operations() {
+        use super::super::ratification_dispatch::{GhInstructionSource, InstructionSource};
+        use crate::forge_call_stats::{set_test_sink_dir, status_report, UNKNOWN_OPERATION};
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_record_gh(dir.path());
+        let _routing = lane_routing(dir.path(), program);
+        let policy = lane_policy();
+        let source = GhPrSource::new(dir.path(), "o/r", &policy);
+        let instructions = GhInstructionSource { root: dir.path() };
+        let pin = Pin {
+            repo: "o/instructions".into(),
+            path: "ratification/ee.md".into(),
+            commit: SHA.into(),
+        };
+
+        let sink = tempfile::tempdir().unwrap();
+        set_test_sink_dir(Some(sink.path().to_path_buf()));
+        // Charged: every read answers.
+        assert_eq!(source.pr_record(7).expect("record").head_sha, SHA);
+        assert_eq!(instructions.fetch(&pin).expect("instructions"), "Review the key.");
+        assert_eq!(instructions.repo_is_private("o/r"), Some(false));
+        // Failed: the forge refuses each read.
+        std::fs::write(dir.path().join("fail"), "").unwrap();
+        assert!(source.pr_record(7).unwrap_err().contains("502"));
+        assert!(instructions.fetch(&pin).unwrap_err().contains("502"));
+        assert_eq!(
+            instructions.repo_is_private("o/r"),
+            None,
+            "an unreadable visibility is not a guess"
+        );
+        let report = status_report(chrono::Utc::now(), None);
+        set_test_sink_dir(None);
+
+        let operations = report.operations.expect("sink opted in on this thread");
+        let rows: Vec<_> = operations.iter().collect();
+        let row = |op: &str| {
+            rows.iter()
+                .find(|r| r.operation == op)
+                .unwrap_or_else(|| panic!("no {op} row in {rows:?}"))
+        };
+        let counts = |op: &str| (row(op).ok, row(op).not_modified, row(op).error);
+        assert_eq!(counts("pr.view-state"), (1, 0, 1), "PR record: charged, then failed");
+        assert_eq!(row("pr.view-state").repo.as_deref(), Some("o/r"));
+        assert_eq!(
+            counts("git.read-objects"),
+            (2, 0, 1),
+            "pin: its commit and the instruction content, then a failed resolution"
+        );
+        assert_eq!(row("git.read-objects").repo.as_deref(), Some("o/instructions"));
+        assert_eq!(counts("repo.view"), (1, 0, 1), "visibility: charged, then failed");
+        assert_eq!(row("repo.view").repo.as_deref(), Some("o/r"));
+        assert!(
+            rows.iter().all(|r| r.operation != UNKNOWN_OPERATION),
+            "an unattributed read: {rows:?}"
+        );
+        assert_eq!(rows.len(), 3, "exactly the three reads: {rows:?}");
     }
 
     /// #15877: the trust filter runs on every row a cached page serves, not
