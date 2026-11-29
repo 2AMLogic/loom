@@ -9030,7 +9030,12 @@ exports a `safehouse.forge_lookup.failed` span on every occurrence
 `timed_out`/`unavailable`/`shed`), while the log stays one-shot (#13156).
 Classified sites:
 Hygiene — `worktree.issue_state`, `worktree.has_open_pr`, `clean.pr_list`,
-`clean.pr_status_rest`, `worktree.landed_pulls`, `intake.list_open`, and
+`clean.pr_status_rest`, `worktree.landed_pulls`, `intake.list_open`, the
+background ratification lane's reads (#15928: `ratification.pr_list`,
+`ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
+`ratification.pin_commit` and `ratification.repo_private`, each failing
+closed on a shed — nothing selected, settled or posted — while
+`ratification-lane status` reads the same endpoints as `Gate`), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
@@ -9038,7 +9043,10 @@ page walk's `stage_entry.events` (#11924),
 `telemetry.repo_identity`. `visibility.repo`, and
 the single-item hygiene reads on a root with a repo fact, are conditional
 reads through the shared ETag store (#10512, W6) and route as `Gate` — not
-shed, but mostly free `304`s. Nothing under `sweep_registry/`,
+shed, but mostly free `304`s. The ratification lane's three conditional
+reads (`pr_list`, `pr_files`, `pr_comments`) are conditional reads through
+that store too, routed `Hygiene` by the lane's source and `Gate` by the
+status report's. Nothing under `sweep_registry/`,
 `claim_reconciliation`, `merge_*`, verdict, quarantine or reclaim, nor
 `forge_check_claim`, `cli/lease_co_occupancy`, `role_runner/roster`,
 `worktree_reaper` or `primary_checkout_reaper`, is ever anything but `Gate`

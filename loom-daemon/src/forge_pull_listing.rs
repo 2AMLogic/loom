@@ -36,6 +36,16 @@
 //! [`open_pulls_for_head_as`] is the by-head lookup (`pulls?head=owner:branch`,
 //! #10382) — a plain REST read: its callers are rare, and a per-branch ETag
 //! key would grow the cache without bound.
+//!
+//! Every read here is a [`ReadClass::Gate`] read by default: the per-PR reads
+//! are the write gates of the reconciliation passes (#12315). A background
+//! caller whose pass may skip a tick routes its listing, file or comment read
+//! as [`ReadClass::Hygiene`] instead, through the `*_deferrable` entry points
+//! ([`list_open_pulls_cached_deferrable`], [`pull_file_records_cached_deferrable`],
+//! [`pull_comments_cached_deferrable`], #15928): the router then sheds it at
+//! its headroom reserve (`forge.readPool.routing.shedPct`) before the last of
+//! a reader's budget is spent, and the read fails with [`store::ReadShed`]
+//! (downcast the error) rather than answering.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -46,6 +56,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::forge_etag_store as store;
+use crate::forge_identity::ReadClass;
 
 /// Rows per page — GitHub's REST maximum.
 pub const PER_PAGE: usize = 100;
@@ -169,6 +180,28 @@ pub fn list_open_pulls_cached_as(
     max_pages: usize,
 ) -> Result<Vec<RestPull>> {
     list_open_pulls_cached_within(caller, gh_bin, cwd, repo_override, max_pages, None)
+}
+
+/// [`list_open_pulls_cached_as`] routed as `class` (W4-C). A deferrable
+/// class ([`ReadClass::Hygiene`]) is shed — no request — when every reader
+/// that can see the repo is projected at or above the headroom reserve, so
+/// the rest of the bucket stays for [`ReadClass::Gate`] reads; a caller that
+/// can skip its pass uses it and treats the shed as "no listing this tick".
+///
+/// # Errors
+/// As [`list_open_pulls_cached_as`]; a shed listing is
+/// [`store::ReadShed`] (downcast the error to tell it from a failure).
+pub fn list_open_pulls_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    max_pages: usize,
+    class: ReadClass,
+) -> Result<Vec<RestPull>> {
+    let refresh = crate::credential_preflight::force_refresh_owner_credential;
+    let site = store::ConditionalRead::new(caller, PR_LIST_OPEN).deferrable(class);
+    list_open_pulls_at(site, gh_bin, cwd, repo_override, max_pages, &refresh)
 }
 
 /// [`list_open_pulls_cached_as`] on `forge` (#12312): Gitea's `/pulls`
@@ -367,7 +400,25 @@ pub fn pull_file_records_cached_as(
     repo_override: Option<&str>,
     number: u32,
 ) -> Result<Vec<FileRecord>> {
-    walk_file_pages(caller, gh_bin, cwd, repo_override, number, parse_file_records)
+    pull_file_records_cached_deferrable(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate)
+}
+
+/// [`pull_file_records_cached_as`] routed as `class` (W4-C), for a
+/// background caller that fails closed on a shed: at the headroom reserve
+/// every page is shed — no request — and the walk fails with
+/// [`store::ReadShed`], never a shorter list.
+///
+/// # Errors
+/// As [`pull_file_records_cached_as`].
+pub fn pull_file_records_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+    class: ReadClass,
+) -> Result<Vec<FileRecord>> {
+    walk_file_pages(caller, gh_bin, cwd, repo_override, number, class, parse_file_records)
 }
 
 /// The changed-file paths of PR `number`: the same pages reduced to names
@@ -385,20 +436,23 @@ pub fn pull_files_cached_as(
     repo_override: Option<&str>,
     number: u32,
 ) -> Result<BTreeSet<String>> {
-    Ok(walk_file_pages(caller, gh_bin, cwd, repo_override, number, parse_files)?
-        .into_iter()
-        .collect())
+    Ok(
+        walk_file_pages(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate, parse_files)?
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// `GET pulls/{n}/files` page by page, each page through `parse`: a full
 /// page is followed by the next, a short one ends the walk, and a page
-/// `parse` refuses fails the whole read.
+/// `parse` refuses fails the whole read. Each page is routed as `class`.
 fn walk_file_pages<T>(
     caller: &'static str,
     gh_bin: &Path,
     cwd: Option<&Path>,
     repo_override: Option<&str>,
     number: u32,
+    class: ReadClass,
     parse: impl Fn(&str) -> Result<Vec<T>>,
 ) -> Result<Vec<T>> {
     let target = resolve(cwd, repo_override);
@@ -406,7 +460,7 @@ fn walk_file_pages<T>(
     let mut files = Vec::new();
     for page in 1..=MAX_FILE_PAGES {
         let url = format!("repos/{repo_path}/pulls/{number}/files?per_page={PER_PAGE}&page={page}");
-        let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES);
+        let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES).deferrable(class);
         let body = conditional_get(site, gh_bin, cwd, &target, &url, Kind::Files)?;
         let batch = parse(&body).with_context(|| format!("parse REST files JSON from {url}"))?;
         let full = batch.len() >= PER_PAGE;
@@ -487,13 +541,31 @@ pub fn pull_comments_cached_as(
     repo_override: Option<&str>,
     number: u32,
 ) -> Result<Vec<serde_json::Value>> {
+    pull_comments_cached_deferrable(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate)
+}
+
+/// [`pull_comments_cached_as`] routed as `class` (W4-C), for a background
+/// caller that fails closed on a shed: at the headroom reserve every page is
+/// shed — no request — and the walk fails with [`store::ReadShed`], never a
+/// shorter history.
+///
+/// # Errors
+/// As [`pull_comments_cached_as`].
+pub fn pull_comments_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+    class: ReadClass,
+) -> Result<Vec<serde_json::Value>> {
     let target = resolve(cwd, repo_override);
     let repo_path = target.repo.as_deref().unwrap_or("{owner}/{repo}");
     let mut rows = Vec::new();
     for page in 1..=MAX_COMMENT_PAGES {
         let url =
             format!("repos/{repo_path}/issues/{number}/comments?per_page={PER_PAGE}&page={page}");
-        let site = store::ConditionalRead::new(caller, ops::COMMENT_LIST);
+        let site = store::ConditionalRead::new(caller, ops::COMMENT_LIST).deferrable(class);
         let body = conditional_get(site, gh_bin, cwd, &target, &url, Kind::Comments)?;
         let batch = parse_comment_page(&body)
             .with_context(|| format!("parse REST comments JSON from {url}"))?;

@@ -169,6 +169,22 @@ revalidates its earlier pages once more) and nothing per PR. A listing that
 cannot be read, or that has more than ten pages, selects nothing and forgets
 nothing.
 
+Every read a tick makes is a **Hygiene** read of the reader router
+([`daemon-reference.md`](daemon-reference.md) → "Read classes", #15928): the
+lane is a background reviewer, so when the readers that serve the repo are
+projected at or above the headroom reserve
+(`forge.readPool.routing.shedPct`, default 80%) the router sheds the read —
+no request is sent — and the rest of the bucket stays for the `Gate` reads a
+verdict or a merge rests on (`lease pr claim/check`, `check-review-feedback.sh`).
+A shed is one more unread read, with the fail-closed shape above: a shed
+listing selects nothing and forgets nothing, a shed file list or comment
+history counts the PR unread and settles nothing, a shed head content leaves
+its file unread, a shed pin's commit or instruction file fails that key
+closed as a pin failure (no session, not counted against the attempt cap),
+and a shed visibility check is treated as public. The next tick reads again.
+`ratification-lane status` reads the same endpoints as **Gate**: it is a
+report an operator acts on, not a pass, and takes any usable reader.
+
 The memory is per daemon. Every host that manages a repo still runs the lane
 over it, so each host reads a new head once.
 
@@ -443,6 +459,11 @@ performs only reads: it never dispatches, posts, edits, minimises or deletes
 anything, and it never releases a hold. If the PR head, the comment history or
 the review history cannot be read (including a torn later page or a malformed
 record), it reports the error and exits non-zero rather than guessing.
+
+Its three reads (`ratification.pr_head`, `ratification.pr_comments`,
+`ratification.pr_reviews`) are **Gate** reads of the reader router, unlike the
+lane's own: the headroom reserve (`shedPct`) never sheds them, only a reader
+that is actually out of budget or withdrawn does (#15928).
 
 After the gate it prints this host's [attempt bound](#attempt-bound-15315)
 for that head, read from the workspace's ledger with the same rule the lane
