@@ -21,12 +21,12 @@
 use super::*;
 use crate::env_test_support::EnvGuard;
 use crate::merge_pr::post_merge_cleanup as cleanup;
+use crate::test_git_helpers::run as git;
 use crate::worktree_ops::clean;
 use crate::worktree_reaper::{self, WorktreeReaperConfig};
 use serial_test::serial;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 
 const BRANCH: &str = "feature/issue-42";
 const ISSUE_WT: &str = ".loom/worktrees/issue-42";
@@ -40,30 +40,6 @@ fn clean_env() -> EnvGuard {
         "LOOM_WORKTREE_ROOT",
         "LOOM_PRESERVE_WORKTREE",
     ])
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Loom Test",
-            "-c",
-            "user.email=loom@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-C",
-        ])
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} in {} failed: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// A bare `origin.git`, the merged PR's head and merge commit, and the `gh`
@@ -656,7 +632,7 @@ fn a_failed_removal_keeps_the_merge_record_and_writes_no_false_ledger_line() {
         merged_at: MERGED_AT.into(),
         branch: BRANCH.into(),
         body: "Closes #42".into(),
-        observed_at: MERGED_AT.into(),
+        observed_at: now_timestamp(),
         done: [PARTIAL_RESET, CLOSE_CHECK, BRANCH_CLOSE, STRIP]
             .iter()
             .map(ToString::to_string)
@@ -708,12 +684,12 @@ fn a_failed_removal_keeps_the_merge_record_and_writes_no_false_ledger_line() {
         assert!(after.done.contains(pass), "{pass} was lost from {:?}", after.done);
     }
     assert!(after.complete());
-    assert!(
-        !root
-            .join(".loom/state/merge-bookkeeping/.pr-9.json.tmp")
-            .exists(),
-        "a temp record was left behind"
-    );
+    let stray: Vec<_> = std::fs::read_dir(root.join(".loom/state/merge-bookkeeping"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| crate::fs_util::is_staging_name(name))
+        .collect();
+    assert!(stray.is_empty(), "a temp record was left behind: {stray:?}");
     // The branch is still checked out in the locked worktree, so it stays.
     assert_eq!(git(&root, &["rev-parse", BRANCH]), fx.head);
 }

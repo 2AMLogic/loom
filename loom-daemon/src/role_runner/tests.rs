@@ -3346,6 +3346,295 @@ fn test_observe_and_fire_idle_cross_config_disabled_target_root_warns_and_suppre
 }
 
 // ===================================================================
+// run_idle_invocation — the idle path closes its tick's telemetry (#15910)
+// ===================================================================
+
+/// A scripted idle tick standing in for `ScriptRoleInvocationRunner`. What
+/// `invoke` leaves behind is what a launched tick hands back from
+/// `lifecycle::role_invocation_classified`: a `RoleTrace` on the root's
+/// persisted `loom.role_attempt` context, with the role-keyed join entry that
+/// span's open wrote. An unlaunched tick is one refused before its launch —
+/// no trace, and the class its site noted instead.
+struct IdleTickRunner {
+    root: PathBuf,
+    launched: bool,
+    /// Whether `invoke` lands a Claude transcript, as a session does during
+    /// the tick — stamped inside `invoke`, so it falls in the tick's window.
+    transcript: bool,
+    outcome: RoleTickOutcome,
+    trace: Option<crate::observability::lifecycle::RoleTrace>,
+}
+
+impl IdleTickRunner {
+    fn launched(root: &Path, transcript: bool) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            launched: true,
+            transcript,
+            outcome: RoleTickOutcome::Success,
+            trace: None,
+        }
+    }
+
+    fn unlaunched(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            launched: false,
+            transcript: false,
+            outcome: RoleTickOutcome::Failure("spawn-bin unresolved: spawn-claude.sh".to_string()),
+            trace: None,
+        }
+    }
+}
+
+impl RoleInvocationRunner for IdleTickRunner {
+    fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+        use crate::observability::runtime_usage::join::{open_keyed_at, JoinKey};
+        if self.transcript {
+            let projects = crate::transcript_tokens::claude_projects_dir()
+                .expect("CLAUDE_CONFIG_DIR names the staged projects dir");
+            let project = projects.join(crate::transcript_tokens::project_slug(&self.root));
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join("hermit-tick-session.jsonl"),
+                hermit_transcript(chrono::Utc::now()),
+            )
+            .unwrap();
+        }
+        if self.launched {
+            let started_at = chrono::Utc::now();
+            let execution = crate::observability::lifecycle::role_execution_id(role, started_at);
+            let context = crate::telemetry::trace::store::TraceStore::new(&self.root)
+                .load_or_create(&self.root, &execution)
+                .unwrap()
+                .context;
+            open_keyed_at(&self.root, &execution, JoinKey::Role(role), started_at).unwrap();
+            self.trace = Some(crate::observability::lifecycle::RoleTrace {
+                context,
+                execution,
+                started_at,
+                failure: None,
+                judge: None,
+            });
+        }
+        self.outcome.clone()
+    }
+
+    fn resolved_launch(&self) -> Option<crate::role_tick_telemetry::ResolvedLaunch> {
+        self.trace
+            .as_ref()
+            .map(|_| crate::role_tick_telemetry::ResolvedLaunch::new("claude-sonnet-5", "high"))
+    }
+
+    fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
+        self.trace.clone()
+    }
+
+    fn unlaunched_failure(&self) -> Option<crate::observability::lifecycle::RoleFailure> {
+        (!self.launched).then(|| {
+            let site = crate::observability::lifecycle::pre_launch::SPAWN_BIN_UNRESOLVED;
+            crate::observability::lifecycle::RoleFailure::new(site.class, None, site.message)
+        })
+    }
+}
+
+/// A `/loom:hermit` session transcript stamped at `at`: the head names the
+/// role, and one assistant record carries usage.
+fn hermit_transcript(at: chrono::DateTime<chrono::Utc>) -> String {
+    let ts = at.to_rfc3339();
+    format!(
+        "{{\"type\":\"user\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"user\",\"content\":\
+         \"<command-message>loom:hermit</command-message>\\n<command-name>/loom:hermit</command-name>\\n\
+         <command-args></command-args>\"}}}}\n\
+         {{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"message\":{{\"model\":\"claude-sonnet-5\",\
+         \"usage\":{{\"input_tokens\":900,\"output_tokens\":120}}}}}}\n"
+    )
+}
+
+/// Point the tick's reads at `dir`: a private Claude projects dir, and the
+/// role-tick journal at its default path under the root (no host override).
+fn stage_idle_tick_env(dir: &Path) -> crate::env_test_support::EnvGuard {
+    let config = dir.join("claude-config");
+    fs::create_dir_all(&config).unwrap();
+    crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", &config)
+        .and_set(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV, None)
+}
+
+/// The completed spans journalled under `trace`'s `loom.role_attempt` root.
+fn spans_under(
+    root: &Path,
+    trace: &crate::observability::lifecycle::RoleTrace,
+) -> Vec<crate::telemetry::trace::SpanRecord> {
+    crate::telemetry::trace::journal::Journal::for_context(
+        &crate::telemetry::trace::store::TraceStore::new(root).path(root, &trace.execution),
+    )
+    .completed()
+    .unwrap()
+}
+
+/// The `role_tick.outcome` records the idle tick wrote to `root`'s journal.
+fn idle_tick_records(root: &Path) -> Vec<crate::telemetry::RoleTickOutcomeRecord> {
+    crate::sweep_outcomes::read_all_role_tick_outcomes(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(root),
+    )
+}
+
+const HERMIT_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// #15910: a hermit tick fired on the idle edge closes its telemetry the way
+/// an interval tick does — a `role_tick.outcome` record joined to the tick's
+/// trace, a `loom.runtime.usage` span under its `loom.role_attempt` root, and
+/// the join entry the launch opened, closed. Before the fix the idle path kept
+/// only `.outcome` and dropped the trace, so hermit reached the store as roots
+/// and `loom.runtime.run` spans that no record of either kind ever named.
+#[test]
+#[serial]
+fn test_idle_invocation_emits_hermit_tick_outcome_and_usage_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    let mut runner = IdleTickRunner::launched(&root, true);
+
+    let outcome =
+        run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    assert_eq!(outcome, RoleTickOutcome::Success, "the caller still gets its outcome to log");
+    let trace = runner
+        .trace_context()
+        .expect("a launched tick hands back its trace");
+
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    let record = &records[0];
+    assert_eq!(record.role, "hermit");
+    assert_eq!(record.result, crate::telemetry::RoleTickResult::Success);
+    assert_eq!(record.model.as_deref(), Some("claude-sonnet-5"));
+    let usage = record
+        .tokens_by_model
+        .as_deref()
+        .expect("the tick's own tokens are attributed to it");
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input, usage[0].output), (900, 120));
+    let joined = crate::sweep_outcomes::read_all_outcome_telemetry(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(&root),
+    )
+    .into_iter()
+    .find_map(|envelope| match envelope.record {
+        crate::telemetry::TelemetryRecord::RoleTickOutcome(_) => envelope.trace_context,
+        _ => None,
+    });
+    assert_eq!(
+        joined,
+        Some(trace.context.clone()),
+        "the record is correlated to the tick's root span"
+    );
+
+    let usage_spans: Vec<_> = spans_under(&root, &trace)
+        .into_iter()
+        .filter(|span| span.name == crate::telemetry::trace::SpanName::RuntimeUsage)
+        .collect();
+    assert_eq!(usage_spans.len(), 1, "one loom.runtime.usage span under the tick root");
+    let span = &usage_spans[0];
+    assert_eq!(span.context.trace_id, trace.context.trace_id);
+    assert_eq!(span.parent_span_id.as_ref(), Some(&trace.context.span_id));
+    assert_eq!(span.attributes["loom.role"], "hermit");
+    assert_eq!(span.attributes["loom.sweep_id"], trace.execution);
+    assert_eq!(span.attributes["loom.tokens.total"], "1020");
+
+    let entry: crate::observability::runtime_usage::join::JoinEntry = serde_json::from_slice(
+        &fs::read(
+            root.join(crate::observability::runtime_usage::join::JOIN_DIR)
+                .join(format!(
+                    "{}-{}.json",
+                    trace.context.trace_id.as_str(),
+                    trace.context.span_id.as_str()
+                )),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry.role.as_deref(), Some("hermit"));
+    assert!(
+        entry.ended_at.is_some(),
+        "the same emit closes the join entry the launch opened"
+    );
+}
+
+/// #15910: the other half of the gap — `loom.runtime.usage_missing`, the
+/// record #14566 added so an unreadable usage read stays countable, never
+/// fired for hermit either. An idle hermit tick on a native-store runtime
+/// whose store holds nothing for it journals that span under the tick root,
+/// naming the reason.
+#[test]
+#[serial]
+#[serial(opencode_db_env, codex_home_env)]
+fn test_idle_invocation_emits_hermit_usage_missing_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    // No store to read: pinned to a path that is not a file, so the host's
+    // own OpenCode databases are never consulted.
+    let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(dir.path().join("absent.db"));
+    let logs = root.join(".loom").join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        role_log_path(&logs, "hermit"),
+        format!("{}opencode\n", crate::launch_record::RUNTIME_RESOLVED_MARKER),
+    )
+    .unwrap();
+    let mut runner = IdleTickRunner::launched(&root, false);
+
+    run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    let trace = runner
+        .trace_context()
+        .expect("a launched tick hands back its trace");
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "hermit");
+    assert_eq!(records[0].tokens_by_model, None, "nothing was read, so nothing is claimed");
+    let missing: Vec<_> = spans_under(&root, &trace)
+        .into_iter()
+        .filter(|span| span.name == crate::telemetry::trace::SpanName::RuntimeUsageMissing)
+        .collect();
+    assert_eq!(missing.len(), 1, "one loom.runtime.usage_missing span under the tick root");
+    let span = &missing[0];
+    assert_eq!(span.context.trace_id, trace.context.trace_id);
+    assert_eq!(span.parent_span_id.as_ref(), Some(&trace.context.span_id));
+    assert_eq!(span.attributes["loom.role"], "hermit");
+    assert_eq!(span.attributes["loom.runtime"], "opencode");
+    assert_eq!(span.attributes["loom.usage.missing_reason"], "no_session_id");
+}
+
+/// #15910: a tick refused before its launch never opened a root span, so it
+/// has nothing to journal a usage span under — but its `role_tick.outcome`
+/// record still lands, carrying the class its site noted (#12028), and the
+/// idle path returns its failure to the caller without panicking.
+#[test]
+#[serial]
+fn test_idle_invocation_unlaunched_failure_still_emits_outcome_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    let mut runner = IdleTickRunner::unlaunched(&root);
+
+    let outcome =
+        run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    assert_eq!(outcome, runner.outcome, "the failure reaches log_outcome_for_root");
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "hermit");
+    assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Failure);
+    assert_eq!(records[0].failure_class.as_deref(), Some("spawn-bin-unresolved"));
+    assert_eq!(records[0].model, None, "no launch was resolved");
+    assert_eq!(records[0].tokens_by_model, None);
+}
+
+// ===================================================================
 // #4377 — interval-path disabled-root warn-once dedup
 // ===================================================================
 
@@ -4518,7 +4807,9 @@ mod model_resolution;
 mod prompt_cache_prefix;
 mod ratification_attempts;
 mod ratification_dispatch;
+mod ratification_gate;
 mod ratification_markers;
+mod ratification_settled;
 mod residue_teardown;
 mod roster_fence;
 mod run_target_dir;
