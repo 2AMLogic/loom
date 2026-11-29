@@ -262,8 +262,7 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
     let registry = Arc::new(Mutex::new(reg));
     let refusal =
         SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
-            .err()
-            .expect("a Judge step whose head's CI is running must not spawn")
+            .expect_err("a Judge step whose head's CI is running must not spawn")
             .downcast::<StepRefusal>()
             .unwrap();
     assert_eq!(refusal.reason, CI_PENDING_REASON);
