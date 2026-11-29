@@ -361,7 +361,7 @@ fn prose_a_legacy_marker_or_another_prs_marker_never_releases_the_gate() {
 #[test]
 fn an_operator_authored_pr_explains_its_hold_and_an_independent_companion_at_the_same_sha_passes_only_when_complete(
 ) {
-    // The reported case (2AMLogic/gf180-cryo-char#9): the sole operator's
+    // The reported case (example-org/spec-repo#9): the sole operator's
     // account opened the PR, both keys are in at the head, and GitHub
     // refused the operator's approving review with HTTP 422.
     let sha = HEAD;

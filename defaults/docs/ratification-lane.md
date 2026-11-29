@@ -454,7 +454,7 @@ GitHub refuses an approving review on the reviewer's own pull request
 a spec PR from their own account, fact 3 can never be recorded on it — and
 with a sole operator, nobody else can record it either. Both keys can be in
 and every hosted check green, and the approval still fails
-(2AMLogic/gf180-cryo-char#9).
+(example-org/spec-repo#9).
 
 - **Route spec PRs through the normal, non-operator authoring lane.** A PR the
   Builder lane opens is authored by the fleet App, and the operator's approval
