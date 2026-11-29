@@ -5,8 +5,9 @@ The daemon-side lane that gives a ratification PR two independent key reviews
 Champion hold that consumes the result is in [`ratification-hold.md`](ratification-hold.md).
 
 Code: `loom-daemon/src/role_runner/ratification_lane.rs` (selection, markers,
-tick), `ratification_dispatch.rs` (the two sessions) and
-`ratification_attempts.rs` (the attempt bound).
+tick), `ratification_dispatch.rs` (the two sessions),
+`ratification_attempts.rs` (the attempt bound) and `ratification_gate.rs`
+(the gate `ratification-lane status` reads).
 
 ## Config
 
@@ -317,15 +318,45 @@ FROM decoded;
 
 ## Marker format
 
+The first line of the comment is the marker, in the one grammar every reader
+parses — `ratification/protocol.md` §1 in 2AMLogic/2am, which the central
+`2am/ratification` status check
+(`infra/cloudflare/github-write/src/ratification.js`) and
+`scripts/ratify-key.sh release` both read (#15870):
+
 ```
-<!-- ratify:key=<ee|market> sha=<40-hex head> -->
+<!-- RATIFY-KEY: <ee|market> verdict=<token> block=<owner/name#pr> sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->
 reviewer=<ratification-ee|ratification-market>
+Reviewed head: <40-hex head>
 ```
 
-The first line is the wire format `keys_marked` parses; `reviewer=` is a visible
-line beside it and is not part of the regex. The `sha` is the head captured at
-selection, not re-read at post time: a push mid-review leaves the new head
-without markers, so the PR is selected again. After the marker the comment
+| Field | What the lane writes |
+|-------|----------------------|
+| `verdict=` | The review's verdict token: `approve` / `request-changes` for `ee`; `competitive` / `adequate-for-catalog` / `uncompetitive` / `escalate` for `market`. Positive or negative, it is in the marker, so a reader learns the verdict from the marker itself and never from prose beside it. |
+| `block=` | `owner/name#<pr>`, the PR under review. A marker naming another PR is no marker for this one. |
+| `sha=` | The head captured at selection, not re-read at post time, lowercase. A push mid-review leaves the new head without markers, so the PR is selected again. |
+| `reviewer=` | The role run that applied the key, `ratification-ee` or `ratification-market`: the marker's provenance. |
+| `date=` | When the lane posted, `YYYY-MM-DDTHH:MM:SSZ`. |
+
+Fields appear in exactly that order, each a single token, and the whole line
+is one HTML comment. That is the grammar, not a style: a line that drifts from
+it is "no key posted" to the central check and to `release`, and Loom reads it
+the same way, so the readers never disagree about whether a key is in or what
+it concluded. Before #15870 the lane wrote `<!-- ratify:key=<k> sha=<head> -->`
+with no verdict: `ratification-lane status` saw both keys and the central check
+saw none.
+
+**Legacy markers.** A daemon older than #15870 posted
+`<!-- ratify:key=<ee|market> sha=<40-hex head> -->` as the first line. Loom
+still reads it: it completes its key (the review happened, so nothing is
+re-dispatched), but it carries no verdict, so it never approves and never
+supersedes a marker that carries one. Those markers stay on held PRs until
+their heads are pushed past. During a roll a daemon older than #15870 does not
+read the `RATIFY-KEY` grammar and may review a held PR once more at the same
+head; the legacy marker it then posts shows as superseded and changes no
+verdict.
+
+After the marker the comment
 carries a `Verdict:` section: the extracted review text, never the session's
 log. The review is delimited by the reviewer's own heading — `## EE-key
 review:` or `## Market-key review:` — and runs from that heading's **last**
@@ -376,20 +407,24 @@ every tick — and the markers exist in two formats. The read-only report
 loom-daemon ratification-lane status <PR> [--repo owner/name] [--root PATH]
 ```
 
-fetches the PR's current head and its complete, paginated comment history
-(trusted authors only, `.loom/docs/comment-trust.md`), then prints the
-reviewed head and one row per key: the **effective** marker — the review to
-read first — with a link, one indented `superseded` link for every other
-eligible marker at the same head, and an explicit `MISSING` line when a
-complete read finds no marker for a key. An on-demand report also works for
-historical PR threads where both keys are already present and the lane has
-stopped posting. The command performs only reads: it never dispatches,
-posts, edits, minimises or deletes anything, and it never releases a hold —
-the human retains the ratification decision. If the PR head or the comment
-history cannot be read (including a torn later page or a malformed record),
-it reports the error and exits non-zero rather than guessing.
+fetches the PR's current head and author, its complete, paginated comment
+history (trusted authors only, `.loom/docs/comment-trust.md`) and its review
+history, then prints the reviewed head, the author, and one row per key: the
+**effective** marker — the review to read first — with a link, its verdict and
+its reviewer, one indented `superseded` link for every other eligible marker
+at the same head, and an explicit `MISSING` line when a complete read finds no
+marker for a key. Then it reads [the gate](#the-gate) off them: the operator
+approval it counts on this head, `GATE: PASS` or `GATE: HOLD` with what it
+waits on, and — when the author is an operator — the
+[author/operator collision](#authoroperator-identity-collision) and the path
+past it. An on-demand report also works for historical PR threads where both
+keys are already present and the lane has stopped posting. The command
+performs only reads: it never dispatches, posts, edits, minimises or deletes
+anything, and it never releases a hold. If the PR head, the comment history or
+the review history cannot be read (including a torn later page or a malformed
+record), it reports the error and exits non-zero rather than guessing.
 
-After the key rows it prints this host's [attempt bound](#attempt-bound-15315)
+After the gate it prints this host's [attempt bound](#attempt-bound-15315)
 for that head, read from the workspace's ledger with the same rule the lane
 applies:
 
@@ -414,45 +449,128 @@ and are not shown. Run it on the host whose lane you are asking about.
   names the PR's current head with a full 40-hex SHA, and — when the marker
   carries a `block=owner/repo#<n>` identity — that identity names exactly
   this PR. Markers for another head or another PR are neither effective nor
-  superseded: they are not this head's markers.
+  superseded: they are not this head's markers. Selection reads exactly the
+  same rule, so a key the report calls complete is a key the lane will not
+  dispatch again.
 - The **effective** marker for a key is the newest eligible one by the forge
   comment's **creation time**, with the numeric comment id as the
-  tie-breaker. Both formats compete on exactly the same terms; an edit, a
-  date written inside the review, or a more favourable verdict gives a
-  comment no priority. Every other eligible comment for that key is listed
-  as **superseded** and linked once. No review text is deleted.
+  tie-breaker — except that a marker which carries a verdict always outranks
+  a legacy one, which carries none, whatever their times. An edit, a date
+  written inside the review, or a more favourable verdict gives a comment no
+  priority: the newest verdict wins, whether it approves or not. Every other
+  eligible comment for that key is listed as **superseded** and linked once.
+  No review text is deleted.
 - A marker inside a fenced code block or on a block-quote line is a quoted
   example, not a marker: review prose cannot establish a head or a key.
+- A canonical marker is read only in the full grammar of the table above, in
+  its field order, with a lowercase `sha=`. A hand-applied marker that drifts
+  from it — a missing `reviewer=`, a reordered field, an uppercase SHA — is
+  "no key posted" here exactly as it is to the central check, so the key
+  reads as missing and the lane applies it again.
 
 Both wire formats are recognized:
 
 | Format | Shape | Posted by |
 |--------|-------|-----------|
-| Lane | `<!-- ratify:key=<ee\|market> sha=<40-hex head> -->` | the lane (`marker_body`) |
-| Hand | `<!-- RATIFY-KEY: <ee\|market> verdict=… block=owner/repo#<pr> sha=<40-hex head> reviewer=… date=… -->` | a hand-run key-apply |
+| `RATIFY-KEY` | `<!-- RATIFY-KEY: <ee\|market> verdict=<token> block=owner/name#<pr> sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->` | the lane (`marker_body`) and a hand-run key-apply (`scripts/ratify-key.sh apply`) |
+| legacy `ratify:key` | `<!-- ratify:key=<ee\|market> sha=<40-hex head> -->` | a daemon older than #15870; no verdict |
 
 ### A mixed-format example
 
 Suppose a part repo's PR #98 carried both Market formats at head `6a3cd2c4…`
-(#14834): the lane posted
+(#14834): an older daemon posted the legacy
 `<!-- ratify:key=market sha=6a3cd2c43c31821fe93bbc18828c0eb6e06aa063 -->`
 (created 19:00:37Z), then a hand-applied
 `<!-- RATIFY-KEY: market verdict=adequate-for-catalog
-block=example-org/part-repo#98 sha=6a3cd2c… -->`
-followed (created 19:14:25Z). The report prints:
+block=example-org/part-repo#98 sha=6a3cd2c4… -->`
+(created 19:14:25Z). The report prints:
 
 ```
 example-org/part-repo#98
 Reviewed head: 6a3cd2c43c31821fe93bbc18828c0eb6e06aa063
+PR author: @example-org-builder[bot]
 
 ee: MISSING — no trusted ee marker names this head
 
-market: effective 2026-11-20T19:14:25Z https://github.com/example-org/part-repo/pull/98#issuecomment-7048390167 (RATIFY-KEY)
-  superseded 2026-11-20T19:00:37Z https://github.com/example-org/part-repo/pull/98#issuecomment-7048105117 (ratify:key)
+market: effective 2026-11-20T19:14:25Z https://github.com/example-org/part-repo/pull/98#issuecomment-7048390167 (RATIFY-KEY) verdict=adequate-for-catalog reviewer=01a1fa5f-0873-7071-a338-184a562cfa55
+  superseded 2026-11-20T19:00:37Z https://github.com/example-org/part-repo/pull/98#issuecomment-7048105117 (ratify:key, legacy)
+
+Operator approval: none on this head — no operator other than the author has a standing APPROVED review here.
+GATE: HOLD — waiting on: ee key, operator approval.
 ```
 
-The RATIFY-KEY review is the one to read first; the earlier `ratify:key`
-review is still linked, still complete, just superseded.
+The RATIFY-KEY review is the one to read first; the earlier legacy review is
+still linked, still complete, just superseded — and it would be superseded
+even if it were the newer of the two, since it cannot say what it concluded.
+
+## The gate
+
+Both keys in is two facts. Whether a PR is **ratified** at a head is three,
+and `ratification-lane status` reads all three off the PR — the same three
+the central `2am/ratification` check evaluates:
+
+1. the ee key's effective marker carries `verdict=approve`;
+2. the market key's carries `competitive` or `adequate-for-catalog`;
+3. an **operator** other than the PR's author has a standing `APPROVED`
+   **GitHub review** on that head.
+
+The report prints `GATE: PASS` when all three hold, and `GATE: HOLD — waiting
+on: …` naming what is missing, with a non-approving verdict quoted. It is a
+report, not a merge check: the command exits non-zero only when something
+could not be read, and the human retains the decision.
+
+- **A prose "approve" is nothing.** A key is a marker in the full grammar and
+  the operator's approval is a review; a comment that says approve, from
+  anyone, is neither.
+- **An untrusted account is nothing.** Comments are filtered by
+  `.loom/docs/comment-trust.md` before any marker is read, so a well-formed
+  marker from anyone else is prose.
+- **Operator approval is a review, never a comment.** Only `APPROVED`,
+  `CHANGES_REQUESTED` and `DISMISSED` change an operator's standing review
+  (`COMMENTED` and `PENDING` do not, as on GitHub); the newest of those in
+  the forge's listing counts, and only while it is `APPROVED` *and* names the
+  head.
+- **Who is an operator** is the existing comment-trust rule
+  ([`comment-trust.md`](comment-trust.md)): a non-App account whose
+  association is `OWNER`/`MEMBER`/`COLLABORATOR`, or one on the fleet admin
+  roster. Nothing here changes who may approve.
+- **A negative verdict is still a key.** `request-changes`, `uncompetitive`
+  and `escalate` are reviews that were performed: the key is complete, the
+  lane does not repeat it, and the gate holds naming that verdict until a
+  newer review supersedes it.
+- **A new commit invalidates all of it.** The markers name the old head and
+  the approval the old commit, so the gate holds on every fact again; the lane
+  re-applies both keys at the new head and the operator approves once more.
+
+## Author/operator identity collision
+
+GitHub refuses an approving review on the reviewer's own pull request
+(`HTTP 422: Can not approve your own pull request`). So when an operator opens
+a spec PR from their own account, fact 3 can never be recorded on it — and
+with a sole operator, nobody else can record it either. Both keys can be in
+and every hosted check green, and the approval still fails
+(example-org/spec-repo#9).
+
+- **Route spec PRs through the normal, non-operator authoring lane.** A PR the
+  Builder lane opens is authored by the fleet App, and the operator's approval
+  is then an ordinary review. A spec PR opened by hand from an operator account
+  is the collision.
+- **`status` says so before anyone asks GitHub for a review it will refuse.**
+  It prints `PR author: @<login>`, and when that account is an operator, the
+  `Author/operator collision` block. The author's own review never counts as
+  the operator approval, whoever the author is.
+- **Path for an affected PR.** The original PR and its evidence stay as they
+  are: nothing is closed, rewritten or re-posted.
+  1. Open a companion PR at the same commit `<sha>` from a non-operator
+     identity — the Builder lane opens PRs as the fleet App. Name the original
+     PR and `<sha>` in its body, so the audit trail leads back.
+  2. Let the lane apply both keys on the companion. A marker is bound to its
+     PR by `block=`, so the original's keys do not carry over.
+  3. Approve the companion's head with a GitHub review (Approve), not a
+     comment. The gate counts it only while it names `<sha>`.
+
+  Another operator may instead approve the original's head directly; the
+  collision is still reported, since it is still true of the author.
 
 ## Trust model
 

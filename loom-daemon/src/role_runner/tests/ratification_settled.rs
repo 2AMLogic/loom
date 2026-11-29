@@ -179,6 +179,11 @@ impl PrSource for Forge {
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
     }
+    // Posted markers carry `block=<nwo>#<pr>`; the source must name its repo
+    // for read-back to match them.
+    fn nwo(&self) -> Option<&str> {
+        Some(REPO)
+    }
 }
 
 impl CommentSink for Forge {

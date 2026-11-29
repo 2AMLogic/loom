@@ -208,3 +208,260 @@ pub(crate) fn recover(gh_bin: &Path, root: &Path, pr: u32, expected: &str) -> Ou
     let _ = std::fs::remove_dir(lock);
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env_test_support::EnvGuard;
+    use serial_test::serial;
+    use std::ffi::OsStr;
+
+    type Identity = pr_lease::Identity;
+
+    fn isolated_env() -> EnvGuard {
+        EnvGuard::clear(&[
+            "LOOM_SWEEP_RUN_ID",
+            "LOOM_TERMINAL_ID",
+            "LOOM_AGENT_SESSION_PID",
+            "CLAUDE_PID",
+        ])
+        .and_set(crate::claim_reconciliation::LEASE_TTL_MINUTES_ENV, Some(OsStr::new("15")))
+    }
+
+    fn holder(role: Role, host: &str, sweep: &str) -> Identity {
+        Identity {
+            role,
+            host: host.to_string(),
+            sweep: sweep.to_string(),
+            step: None,
+        }
+    }
+
+    fn stamp(age: chrono::Duration) -> String {
+        (Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn comment(id: u64, age: chrono::Duration, body: &str) -> Value {
+        serde_json::json!({ "id": id, "updated_at": stamp(age), "body": body })
+    }
+
+    fn record(id: u64, age: chrono::Duration, marker: &str) -> Value {
+        comment(id, age, &format!("{marker}\nprose"))
+    }
+
+    fn fresh(id: u64, who: &Identity) -> Value {
+        record(id, chrono::Duration::zero(), &who.lease_marker())
+    }
+
+    fn expired(id: u64, who: &Identity) -> Value {
+        record(id, chrono::Duration::hours(24), &who.lease_marker())
+    }
+
+    fn without(mut row: Value, key: &str) -> Value {
+        row.as_object_mut().unwrap().remove(key);
+        row
+    }
+
+    fn pid_sweep() -> String {
+        pr_lease::resolve_sweep(None, Some(std::process::id()), |_| None)
+    }
+
+    fn own() -> Identity {
+        holder(Role::Doctor, &pr_lease::published_host(), &pid_sweep())
+    }
+
+    fn own_pid() -> Option<u32> {
+        Some(std::process::id())
+    }
+
+    fn other(who: &Identity, role: Role) -> Identity {
+        holder(role, &format!("{}-x", who.host), &format!("{}-x", who.sweep))
+    }
+
+    #[test]
+    #[serial]
+    fn attended_doctor_owns_only_when_every_live_doctor_lease_matches_its_sweep_and_host() {
+        let _env = isolated_env();
+        let me = own();
+        assert_ne!(me.sweep, "pr-lease-unknown");
+        let other_host = holder(Role::Doctor, &format!("{}-x", me.host), &me.sweep);
+        let other_sweep = holder(Role::Doctor, &me.host, &format!("{}-x", me.sweep));
+        let pid = own_pid();
+        let prose = comment(1, chrono::Duration::zero(), "LGTM");
+
+        assert_eq!(can_act(&[prose, fresh(10, &me)], Mode::Doctor, pid), Some(true));
+        assert_eq!(can_act(&[], Mode::Doctor, pid), Some(false));
+        assert_eq!(can_act(&[fresh(10, &other_host)], Mode::Doctor, pid), Some(false));
+        assert_eq!(can_act(&[fresh(10, &other_sweep)], Mode::Doctor, pid), Some(false));
+        assert_eq!(
+            can_act(&[fresh(10, &me), fresh(20, &other_host)], Mode::Doctor, pid),
+            Some(false)
+        );
+        assert_eq!(
+            can_act(&[fresh(20, &other_sweep), fresh(10, &me)], Mode::Doctor, pid),
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_session_pid_in_the_environment_stands_in_for_the_explicit_one() {
+        let me = own();
+        let pid_text = std::process::id().to_string();
+
+        {
+            let _env =
+                isolated_env().and_set("LOOM_AGENT_SESSION_PID", Some(OsStr::new(&pid_text)));
+            assert_eq!(can_act(&[fresh(10, &me)], Mode::Doctor, None), Some(true));
+        }
+        {
+            let _env = isolated_env()
+                .and_set("LOOM_AGENT_SESSION_PID", Some(OsStr::new("not-a-pid")))
+                .and_set("CLAUDE_PID", Some(OsStr::new(&pid_text)));
+            assert_eq!(can_act(&[fresh(10, &me)], Mode::Doctor, None), Some(true));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_sweep_run_id_in_the_environment_outranks_the_explicit_pid() {
+        let me = own();
+        let _env = isolated_env().and_set("LOOM_SWEEP_RUN_ID", Some(OsStr::new("step-doctor-7")));
+        let by_env = holder(Role::Doctor, &me.host, "step-doctor-7");
+
+        assert_eq!(can_act(&[fresh(10, &by_env)], Mode::Doctor, None), Some(true));
+        assert_eq!(can_act(&[fresh(10, &by_env)], Mode::Doctor, own_pid()), Some(true));
+        assert_eq!(can_act(&[fresh(10, &me)], Mode::Doctor, own_pid()), Some(false));
+    }
+
+    #[test]
+    #[serial]
+    fn doctor_without_a_resolvable_identity_refuses_even_a_lease_bearing_the_unknown_sentinel() {
+        let _env = isolated_env();
+        let me = own();
+        let sentinel = holder(Role::Doctor, &me.host, "pr-lease-unknown");
+
+        assert_eq!(can_act(&[fresh(10, &me)], Mode::Doctor, None), Some(false));
+        assert_eq!(can_act(&[fresh(10, &sentinel)], Mode::Doctor, None), Some(false));
+        assert_eq!(
+            can_act(&[fresh(10, &me), fresh(20, &sentinel)], Mode::Doctor, None),
+            Some(false)
+        );
+        assert_eq!(can_act(&[fresh(10, &me)], Mode::Doctor, own_pid()), Some(true));
+    }
+
+    #[test]
+    #[serial]
+    fn a_live_judge_or_champion_lease_vetoes_both_modes() {
+        let _env = isolated_env();
+        let me = own();
+        for role in [Role::Judge, Role::Champion] {
+            let peer = other(&me, role);
+            let beside_own = [fresh(10, &me), fresh(20, &peer)];
+            let peer_only = [fresh(20, &peer)];
+
+            assert_eq!(can_act(&beside_own, Mode::Doctor, own_pid()), Some(false), "{role:?}");
+            assert_eq!(can_act(&beside_own, Mode::Recover, own_pid()), Some(false), "{role:?}");
+            assert_eq!(can_act(&peer_only, Mode::Doctor, None), Some(false), "{role:?}");
+            assert_eq!(can_act(&peer_only, Mode::Recover, None), Some(false), "{role:?}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn recover_acts_only_when_no_doctor_lease_is_live_whatever_pid_it_is_given() {
+        let _env = isolated_env();
+        let me = own();
+
+        assert_eq!(can_act(&[], Mode::Recover, None), Some(true));
+        assert_eq!(can_act(&[], Mode::Recover, own_pid()), Some(true));
+        assert_eq!(can_act(&[fresh(10, &me)], Mode::Recover, own_pid()), Some(false));
+        assert_eq!(
+            can_act(&[fresh(10, &other(&me, Role::Doctor))], Mode::Recover, None),
+            Some(false)
+        );
+        assert_eq!(can_act(&[expired(10, &me)], Mode::Recover, None), Some(true));
+    }
+
+    #[test]
+    #[serial]
+    fn a_lease_older_than_the_resolved_ttl_is_not_live() {
+        let me = own();
+        let foreign = other(&me, Role::Doctor);
+        let peers = [other(&me, Role::Judge), other(&me, Role::Champion)];
+
+        {
+            let _env = isolated_env();
+            assert_eq!(can_act(&[expired(10, &me)], Mode::Doctor, own_pid()), Some(false));
+            assert_eq!(
+                can_act(&[fresh(10, &me), expired(20, &foreign)], Mode::Doctor, own_pid()),
+                Some(true)
+            );
+            for peer in &peers {
+                assert_eq!(
+                    can_act(&[fresh(10, &me), expired(20, peer)], Mode::Doctor, own_pid()),
+                    Some(true)
+                );
+                assert_eq!(can_act(&[expired(20, peer)], Mode::Recover, None), Some(true));
+            }
+        }
+        let _env = isolated_env()
+            .and_set(crate::claim_reconciliation::LEASE_TTL_MINUTES_ENV, Some(OsStr::new("2880")));
+        assert_eq!(can_act(&[expired(10, &me)], Mode::Doctor, own_pid()), Some(true));
+        assert_eq!(
+            can_act(&[fresh(10, &me), expired(20, &foreign)], Mode::Doctor, own_pid()),
+            Some(false)
+        );
+        for peer in &peers {
+            assert_eq!(
+                can_act(&[fresh(10, &me), expired(20, peer)], Mode::Doctor, own_pid()),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_malformed_row_fails_closed_in_both_modes_even_beside_an_owned_lease() {
+        let _env = isolated_env();
+        let me = own();
+        let owned = fresh(10, &me);
+        assert_eq!(can_act(std::slice::from_ref(&owned), Mode::Doctor, own_pid()), Some(true));
+
+        let malformed = [
+            without(fresh(20, &me), "id"),
+            without(fresh(20, &me), "updated_at"),
+            without(comment(20, chrono::Duration::zero(), "prose"), "body"),
+            serde_json::json!({ "id": 20, "updated_at": "yesterday", "body": me.lease_marker() }),
+            serde_json::json!({ "id": 20, "updated_at": stamp(chrono::Duration::zero()), "body": null }),
+            comment(20, chrono::Duration::zero(), "<!-- loom:pr-lease doctor host= sweep=s -->"),
+        ];
+
+        for row in &malformed {
+            assert_eq!(can_act(std::slice::from_ref(row), Mode::Recover, None), None, "{row}");
+            let beside_owned = [owned.clone(), row.clone()];
+            assert_eq!(can_act(&beside_owned, Mode::Doctor, own_pid()), None, "{row}");
+            assert_eq!(can_act(&beside_owned, Mode::Recover, own_pid()), None, "{row}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn released_and_yielded_records_neither_fail_closed_nor_count_as_live() {
+        let _env = isolated_env();
+        let me = own();
+        let foreign = other(&me, Role::Doctor);
+        let released = record(10, chrono::Duration::zero(), &foreign.released_marker());
+        let yielded = record(30, chrono::Duration::zero(), &foreign.yield_marker(&me));
+
+        assert_eq!(can_act(&[released, fresh(40, &me)], Mode::Doctor, own_pid()), Some(true));
+        assert_eq!(
+            can_act(&[fresh(20, &foreign), yielded, fresh(40, &me)], Mode::Doctor, own_pid()),
+            Some(true)
+        );
+        assert_eq!(
+            can_act(&[fresh(20, &foreign), fresh(40, &me)], Mode::Doctor, own_pid()),
+            Some(false)
+        );
+    }
+}

@@ -285,7 +285,7 @@ because the two callers need different confidence:
 | Tier | Sources | Who may act on it |
 |---|---|---|
 | **Strong** (containment) | (a) `loom:epic-phase` children carrying the phase marker **or** an anchored `[Epic #N] Phase M` title (#15856), (b) native GitHub sub-issues, (c) `- [ ] #N` task-list entries in the epic body, (e) issues carrying `<!-- loom:parent #N -->` (`create-issue.sh --parent`), (f) same-repo `#N` refs in a `<!-- loom:park Blocked by: #N … -->` record in the epic body | Step 2's classification, and `champion-epic.md` → "Step 0" **including its autonomous close** |
-| **Weak** (prose reference) | (d) issues whose body merely names `Epic #N`; `#N` cells in an epic-body table are deliberately **not** read at all (too loose to promote, #10935) | Never on its own — it may only downgrade `champion-epic.md`'s Step 0 to an operator ask, and it never affects Step 2 |
+| **Weak** (reference, not containment) | (d) issues whose title or body merely names `Epic #N` — including a `[Epic #N] Phase M`-titled child without the `loom:epic-phase` label, which the label listing of (a) can never return (#15861); `#N` cells in an epic-body table are deliberately **not** read at all (too loose to promote, #10935) | Never on its own — it may only route `champion-epic.md`'s Step 0 to an operator ask (a closed weak child makes a candidate low-confidence; any open one `WEAK_OPEN > 0` with `STRONG_OPEN == 0` routes Step 0 to that same ask, whether containment children are closed or absent), and it never affects Step 2 |
 
 **Source (a) reads a title as well as a marker (#15856).** A phase issue
 filed directly — by the operator or another role — commonly carries the
@@ -295,7 +295,10 @@ children for kicad-tools#5784, whose four phase children carry the label and
 the title and no marker, so the finished epic read as `blocked-not-started`.
 The title match is **containment only because the label is required too**:
 source (a) lists `loom:epic-phase` issues, so a matching title without the
-label is never read, and a title anyone can type never promotes itself.
+label is never read *there*, and a title anyone can type never promotes
+itself. Such a child is not invisible, though: its title names `Epic #N`, so
+source (d) returns it as a **weak** reference (#15861), where an open one
+downgrades Step 0 to an operator ask and never lets the epic close.
 The match is anchored — the title must *start* with `[Epic #<full epic
 number>] Phase <digits>`, so `#12` never matches epic `#1`, a mid-title prose
 mention never matches, and `Phase 1A` / `Phase B` stay marker-only. Source (a)
@@ -303,11 +306,21 @@ is reported as `phase-marker` in `EPIC_CHILD_SOURCES` whichever form matched;
 `champion-epic-standdown.md` carves on that token so "Phase Progression" keeps
 owning an epic whose phase children are identified by title.
 
+**Source (d) searches titles as well as bodies (#15861).** `in:title,body` is
+a union, so it costs no extra read: the same `gh issue list --search` that
+already returned prose references now also returns a `[Epic #N] Phase M`
+child with no label. It is a phrase match on GitHub's own tokenizer, not the
+anchored rule of source (a) — a body's `**Epic**: #N` matches it too, and
+`Epic #12` does not match `Epic #123` — and its rows are not re-checked
+locally: a stray match can only add a weak child, never a strong one.
+
 ```bash
 # Sets EPIC_CHILD_STRONG_{OPEN,CLOSED}, EPIC_CHILD_WEAK_{OPEN,CLOSED},
-# EPIC_CHILD_SOURCES (comma list of the sources that actually contributed),
-# EPIC_CHILD_DISCOVERY_COMPLETE (yes|no — "no" when any source read failed or a
-# list was truncated; the counts are then a lower bound, #10935).
+# EPIC_CHILD_WEAK_OPEN_NUMS (sorted comma-separated "#N" list of open weak
+# references, empty when none), EPIC_CHILD_SOURCES (comma list of the sources
+# that actually contributed), EPIC_CHILD_DISCOVERY_COMPLETE (yes|no — "no" when
+# any source read failed or a list was truncated; the counts are then a lower
+# bound, #10935).
 # $1 = "owner/repo", $2 = epic number.
 discover_epic_children() {
   local repo="$1" num="$2" marker="loom:epic:$2:phase:" srcs=""
@@ -387,10 +400,14 @@ discover_epic_children() {
   page_full "$e_raw" 200 && EPIC_CHILD_DISCOVERY_COMPLETE=no
   e=$(printf '%s' "$e_raw" | jq --arg m "<!-- loom:parent #$num -->" '[.[] | select(.body | contains($m)) | {number, state}]')
 
-  # (d) weak: prose references to this epic, no containment claimed.
+  # (d) weak: references to this epic in a title or a body, no containment
+  # claimed. `in:title,body` is a union (#15861): it also returns a
+  # `[Epic #N] Phase M` child that carries no `loom:epic-phase` label, which
+  # the label listing of source (a) can never see. The rows are not re-checked
+  # locally — a stray match can only add a weak child.
   local d
   d=$(${GH_READ:-gh} issue list --repo "$repo" --state=all --limit=200 \
-    --search "\"Epic #$num\" in:body" --json number,state 2>/dev/null) \
+    --search "\"Epic #$num\" in:title,body" --json number,state 2>/dev/null) \
     || { d='[]'; EPIC_CHILD_DISCOVERY_COMPLETE=no; }
   page_full "$d" 200 && EPIC_CHILD_DISCOVERY_COMPLETE=no
 
@@ -405,6 +422,7 @@ discover_epic_children() {
   EPIC_CHILD_STRONG_CLOSED=$(printf '%s' "$strong" | jq '[.[] | select(.state=="CLOSED")] | length')
   EPIC_CHILD_WEAK_OPEN=$(printf '%s' "$weak" | jq '[.[] | select(.state=="OPEN")] | length')
   EPIC_CHILD_WEAK_CLOSED=$(printf '%s' "$weak" | jq '[.[] | select(.state=="CLOSED")] | length')
+  EPIC_CHILD_WEAK_OPEN_NUMS=$(printf '%s' "$weak" | jq -r '[.[] | select(.state=="OPEN") | .number] | sort | map("#\(.)") | join(", ")')
   [ "$(printf '%s' "$a" | jq 'length')" -gt 0 ] && srcs="$srcs,phase-marker"
   [ "$(printf '%s' "$b" | jq 'length')" -gt 0 ] && srcs="$srcs,sub-issues"
   [ "$(printf '%s' "$c" | jq 'length')" -gt 0 ] && srcs="$srcs,task-list"

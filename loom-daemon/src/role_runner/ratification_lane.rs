@@ -30,19 +30,30 @@
 //! the shared conditional reader, so an unchanged page answers `304` — and
 //! each head-content read as `git.read-objects` (`ratification.raw`).
 //!
-//! # Key marker (wire format, emitted by [`post_markers`])
+//! # Key marker (wire format, emitted by [`post_markers`], #15870)
 //!
-//! `<!-- ratify:key=<ee|market> sha=<40-hex head> -->`. A key is complete for
-//! a head when a trusted comment author (the source returns trusted comments
-//! only; a marker from an untrusted author is prose,
-//! `.loom/docs/comment-trust.md`) posted that marker for the **current**
-//! head — whatever verdict it records. A PR is selected while any key is
-//! incomplete, and a tick dispatches and posts **only the incomplete keys**
-//! (#14797): the completed key consumes no instruction read, session or post
-//! and no withheld count. A marker is
-//! posted only when the session's output parses as that key's review
-//! ([`parse_review`], #13762): a session that stops without a verdict posts
-//! nothing, so its head stays marker-less for that key and it is retried.
+//! `<!-- RATIFY-KEY: <ee|market> verdict=<token> block=<owner/name#pr>
+//! sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->` — one line, in that
+//! field order, the grammar of 2AMLogic/2am `ratification/protocol.md` §1.
+//! It is the one shape the central `2am/ratification` gate and
+//! `scripts/ratify-key.sh release` parse ([`scan_markers`] is its mirror), so
+//! a verdict the lane posts is the verdict they read.
+//!
+//! A key is complete for a head when a trusted comment author (the source
+//! returns trusted comments only; a marker from an untrusted author is prose,
+//! `.loom/docs/comment-trust.md`) posted a marker for the **current** head —
+//! whatever verdict it records. A PR is selected while any key is incomplete,
+//! and a tick dispatches and posts **only the incomplete keys** (#14797): the
+//! completed key consumes no instruction read, session or post and no
+//! withheld count. A marker is posted only when the session's output parses
+//! as that key's review ([`parse_review`], #13762): a session that stops
+//! without a verdict posts nothing, so its head stays marker-less for that
+//! key and it is retried.
+//!
+//! The lane's earlier `<!-- ratify:key=<k> sha=<sha> -->` line is **legacy**
+//! ([`MarkerFormat::Legacy`]): still read, never written. It completes its
+//! key (the review happened) but carries no verdict, so it never approves and
+//! never supersedes a marker that carries one.
 
 use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
@@ -146,6 +157,12 @@ pub trait PrSource {
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String>;
+    /// The `owner/name` this source serves, when it knows it: with a PR
+    /// number it is the identity a marker's `block=` must name
+    /// ([`keys_marked`]).
+    fn nwo(&self) -> Option<&str> {
+        None
+    }
     /// Why the head content of `path` on `pr` could not be read (the `gh`
     /// exit status and bounded stderr), when the last [`PrSource::files`] call
     /// recorded one.
@@ -272,24 +289,17 @@ pub fn builder_sessions(comments: &[Comment]) -> Vec<String> {
         .collect()
 }
 
-/// Which keys carry a marker for `head_sha` in `comments`.
+/// Which keys carry a marker for `head_sha` in `comments`, on the PR that
+/// `block_id` (`owner/name#<pr>`) names. The parser and the eligibility rule
+/// are [`marker_for`] — the same one the status report uses
+/// ([`resolve_status`]), so selection and the report cannot disagree.
 #[must_use]
-pub fn keys_marked(comments: &[Comment], head_sha: &str) -> Vec<Key> {
-    let re =
-        Regex::new(r"<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->").expect("static");
+pub fn keys_marked(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec<Key> {
     let mut keys = Vec::new();
     for c in comments {
-        for cap in re.captures_iter(&c.body) {
-            if !cap[2].eq_ignore_ascii_case(head_sha) {
-                continue;
-            }
-            let k = if &cap[1] == "ee" {
-                Key::Ee
-            } else {
-                Key::Market
-            };
-            if !keys.contains(&k) {
-                keys.push(k);
+        for key in [Key::Ee, Key::Market] {
+            if marker_for(&c.body, key, head_sha, block_id).is_some() && !keys.contains(&key) {
+                keys.push(key);
             }
         }
     }
@@ -300,8 +310,8 @@ pub fn keys_marked(comments: &[Comment], head_sha: &str) -> Vec<Key> {
 /// market). A key is complete regardless of the verdict its marker records:
 /// `escalate` and `request-changes` reviews were still performed (#14797).
 #[must_use]
-pub fn missing_keys(comments: &[Comment], head_sha: &str) -> Vec<Key> {
-    let marked = keys_marked(comments, head_sha);
+pub fn missing_keys(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec<Key> {
+    let marked = keys_marked(comments, head_sha, block_id);
     [Key::Ee, Key::Market]
         .into_iter()
         .filter(|k| !marked.contains(k))
@@ -384,7 +394,12 @@ pub fn find_candidates_counted(
             });
             continue;
         }
-        let missing = missing_keys(&comments, &pr.head_sha);
+        // The marker's `block=` must name exactly this PR. A source that
+        // cannot name its repository (`PrSource::nwo`) yields an identity no
+        // marker carries, so a `block=` marker never completes a key through
+        // it — the fail-closed side (the key is dispatched again).
+        let block_id = format!("{}#{}", src.nwo().unwrap_or(""), pr.number);
+        let missing = missing_keys(&comments, &pr.head_sha, &block_id);
         if missing.is_empty() {
             continue;
         }
@@ -440,6 +455,18 @@ impl Key {
                 "uncompetitive",
                 "escalate",
             ],
+        }
+    }
+
+    /// The verdict tokens that count as this key's **approval**
+    /// (`ratification/protocol.md` §2 — the central `2am/ratification`
+    /// evaluator's `EE_APPROVING` and `MARKET_APPROVING`). Every other
+    /// allowed token is a review that was performed and did not approve.
+    #[must_use]
+    pub fn approving_tokens(self) -> &'static [&'static str] {
+        match self {
+            Key::Ee => &["approve"],
+            Key::Market => &["competitive", "adequate-for-catalog"],
         }
     }
 }
@@ -774,22 +801,42 @@ fn is_timestamp(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'+' | b'.'))
 }
 
-/// The comment body for one key: the wire marker (exactly the shape
-/// [`keys_marked`] parses), then a visible `reviewer=` line. `head_sha` is the
-/// head captured at selection time, never re-read.
+/// The comment body for one key. Its first line is the marker, in the one
+/// grammar every reader parses — 2AMLogic/2am `ratification/protocol.md` §1,
+/// read by the central `2am/ratification` gate, by
+/// `scripts/ratify-key.sh release` and by [`scan_markers`]:
 ///
-/// `verdict` is the extracted review text (#13762), appended after the marker
-/// line. It is bounded to [`MAX_VERDICT_CHARS`] (keeping the head, with an
-/// explicit truncation notice — the heading and verdict line survive) and its
-/// `<!--` / `-->` are escaped so it can
-/// never form or alter a marker that [`keys_marked`] would parse.
+/// `<!-- RATIFY-KEY: <key> verdict=<token> block=<owner/name#pr> sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->`
+///
+/// The arguments are that line's fields in its order, each one token.
+/// `head_sha` is the head captured at selection time, never re-read, written
+/// lowercase as the grammar requires. `verdict` is the review's parsed token
+/// ([`ParsedReview::token`]), positive or negative, so a reader learns the
+/// verdict from the marker itself and not from prose. `block` and `date` are
+/// the lane's own: the PR under review, and when the lane posted.
+///
+/// After the marker: a visible `reviewer=` line, then `review` — the
+/// extracted review text (#13762), bounded to [`MAX_VERDICT_CHARS`] (keeping
+/// the head, with an explicit truncation notice — the heading and verdict
+/// line survive) and its `<!--` / `-->` escaped so it can never form or
+/// alter a marker that [`scan_markers`] would parse.
 #[must_use]
-pub fn marker_body(key: Key, head_sha: &str, reviewer: &str, verdict: Option<&str>) -> String {
+pub fn marker_body(
+    key: Key,
+    verdict: &str,
+    block: &str,
+    head_sha: &str,
+    reviewer: &str,
+    date: &str,
+    review: Option<&str>,
+) -> String {
+    let head_sha = head_sha.to_ascii_lowercase();
     let mut body = format!(
-        "<!-- ratify:key={} sha={head_sha} -->\nreviewer={reviewer}\nReviewed head: {head_sha}\n",
+        "<!-- RATIFY-KEY: {} verdict={verdict} block={block} sha={head_sha} reviewer={reviewer} date={date} -->\n\
+         reviewer={reviewer}\nReviewed head: {head_sha}\n",
         key.wire()
     );
-    if let Some(text) = verdict.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(text) = review.map(str::trim).filter(|t| !t.is_empty()) {
         body.push_str("\nVerdict:\n\n");
         body.push_str(&bound_verdict(text));
         body.push('\n');
@@ -853,8 +900,13 @@ impl WithheldClass {
 /// closed. One key's outcome never affects the other. A key this pass did
 /// not attempt (already complete for this head, #14797) contributes no
 /// result: no post and no withheld count.
+///
+/// `nwo` (`owner/name`) and `pr` are the marker's `block=`: the PR under
+/// review, so a reader can tell a marker for this PR from one copied over
+/// from another (#15870).
 pub fn post_markers(
     pr: u64,
+    nwo: &str,
     head_sha: &str,
     dispatched: &super::ratification_dispatch::Dispatched,
     sink: &dyn CommentSink,
@@ -865,6 +917,8 @@ pub fn post_markers(
         InvocationFailed, OutputMissing, PostFailed, PreLaunchFailed, VerdictInvalid,
         VerdictPlaceholder,
     };
+    let block = format!("{nwo}#{pr}");
+    let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     [Key::Ee, Key::Market]
         .into_iter()
         .filter_map(|key| {
@@ -874,7 +928,15 @@ pub fn post_markers(
                         Some(Ok(review)) => sink
                             .post(
                                 pr,
-                                &marker_body(key, head_sha, role_name(key), Some(&review.text)),
+                                &marker_body(
+                                    key,
+                                    &review.token,
+                                    &block,
+                                    head_sha,
+                                    role_name(key),
+                                    &date,
+                                    Some(&review.text),
+                                ),
                             )
                             .map(|()| KeyPost::Posted)
                             .unwrap_or_else(|e| {
@@ -1124,7 +1186,7 @@ pub fn run_lane_stats_with(
                     &instructions,
                     runner,
                 );
-                let posts = post_markers(pr, &head_sha, &dispatched, sink);
+                let posts = post_markers(pr, target_repo, &head_sha, &dispatched, sink);
                 let ended = (state.clock)();
                 for (key, post) in &posts {
                     let KeyPost::Withheld(class, _) = post else {
@@ -1652,6 +1714,10 @@ impl PrSource for GhPrSource<'_> {
         }
         Ok(comments)
     }
+
+    fn nwo(&self) -> Option<&str> {
+        Some(self.nwo)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1696,15 +1762,16 @@ impl MarkerComment {
     }
 }
 
-/// The two wire shapes a key marker appears in (#14834). Both compete for
-/// "effective" on exactly the same terms.
+/// The two wire shapes a key marker appears in (#14834, #15870).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerFormat {
-    /// The lane's own `<!-- ratify:key=<k> sha=<40-hex> -->` first line.
-    Lane,
-    /// The hand-applied `<!-- RATIFY-KEY: <k> verdict=… block=… sha=… -->`
-    /// comment.
-    Hand,
+    /// The canonical `<!-- RATIFY-KEY: <k> verdict=… block=… sha=… reviewer=… date=… -->`
+    /// line: what the lane posts and what a hand-run key-apply posts — the
+    /// grammar every reader parses.
+    RatifyKey,
+    /// The lane's retired `<!-- ratify:key=<k> sha=<40-hex> -->` first line.
+    /// Read-only: it completes its key but carries no verdict.
+    Legacy,
 }
 
 impl MarkerFormat {
@@ -1712,8 +1779,8 @@ impl MarkerFormat {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            MarkerFormat::Lane => "ratify:key",
-            MarkerFormat::Hand => "RATIFY-KEY",
+            MarkerFormat::RatifyKey => "RATIFY-KEY",
+            MarkerFormat::Legacy => "ratify:key, legacy",
         }
     }
 }
@@ -1729,16 +1796,33 @@ pub struct MarkerFound {
     /// one. A block naming another repo or PR disqualifies the marker for
     /// this PR.
     pub block: Option<String>,
+    /// The `verdict=` token: this key's verdict as the reviewer wrote it in
+    /// the marker, positive or negative. `None` for a legacy marker, which
+    /// records that a review happened and not what it said.
+    pub verdict: Option<String>,
+    /// The `reviewer=` the marker names: the session or role run that
+    /// applied the key, its provenance. `None` for a legacy marker.
+    pub reviewer: Option<String>,
 }
 
 /// Every standalone key marker in `body` outside indented or fenced code
-/// and block quotes (#14834). A hand marker must carry a full 40-hex `sha` attribute.
+/// and block quotes (#14834).
+///
+/// A canonical marker must be the whole grammar of
+/// `ratification/protocol.md` §1, in its field order — the shape
+/// `infra/cloudflare/github-write/src/ratification.js` and
+/// `scripts/ratify-key.sh release` in 2AMLogic/2am parse. That is deliberate:
+/// a marker those readers treat as "no key posted" is no marker here either,
+/// so the two never disagree about whether a key is in. A legacy marker
+/// must carry a full 40-hex `sha`.
 #[must_use]
 pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
-    let lane_re = Regex::new(r"^<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->$")
+    let legacy_re = Regex::new(r"^<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->$")
         .expect("static");
-    let hand_re = Regex::new(r"^<!--\s*RATIFY-KEY:\s*(ee|market)((?:\s+[a-z-]+=[^\s<>]+)+)\s*-->$")
-        .expect("static");
+    let ratify_key_re = Regex::new(
+        r"^<!--\s*RATIFY-KEY:\s*(ee|market)\s+verdict=(\S+)\s+block=(\S+)\s+sha=([0-9a-f]{40})\s+reviewer=(\S+)\s+date=(\S+)\s*-->$",
+    )
+    .expect("static");
     let mut out = Vec::new();
     let visible = blank_block_code(body);
     for (line, visible_line) in body.lines().zip(visible.lines()) {
@@ -1751,34 +1835,23 @@ pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
             continue;
         }
         let t = line.trim();
-        if let Some(cap) = lane_re.captures(t) {
+        if let Some(cap) = legacy_re.captures(t) {
             out.push(MarkerFound {
                 key: wire_key(&cap[1]),
                 sha: cap[2].to_string(),
-                format: MarkerFormat::Lane,
+                format: MarkerFormat::Legacy,
                 block: None,
+                verdict: None,
+                reviewer: None,
             });
-        } else if let Some(cap) = hand_re.captures(t) {
-            let mut sha = None;
-            let mut block = None;
-            for attr in cap[2].split_whitespace() {
-                let Some((name, value)) = attr.split_once('=') else {
-                    continue;
-                };
-                match name {
-                    "sha" => sha = Some(value.to_string()),
-                    "block" => block = Some(value.to_string()),
-                    _ => {}
-                }
-            }
-            let Some(sha) = sha.filter(|s| is_full_sha(s)) else {
-                continue;
-            };
+        } else if let Some(cap) = ratify_key_re.captures(t) {
             out.push(MarkerFound {
                 key: wire_key(&cap[1]),
-                sha,
-                format: MarkerFormat::Hand,
-                block,
+                sha: cap[4].to_string(),
+                format: MarkerFormat::RatifyKey,
+                block: Some(cap[3].to_string()),
+                verdict: Some(cap[2].to_string()),
+                reviewer: Some(cap[5].to_string()),
             });
         }
     }
@@ -1798,6 +1871,27 @@ fn wire_key(name: &str) -> Key {
     }
 }
 
+/// The marker in `body` that counts for `key` at `head_sha` on the PR
+/// `block_id` (`owner/name#<pr>`) names — the one eligibility rule every
+/// reader applies (#14834, #15870): the marker names the exact head (a full
+/// 40-hex SHA, in either case), and its `block=` — which a canonical marker
+/// always carries — names exactly this PR. A marker naming another head or
+/// another PR is no marker for this PR. When one comment holds both shapes
+/// for the key, the verdict-carrying one is the marker.
+fn marker_for(body: &str, key: Key, head_sha: &str, block_id: &str) -> Option<MarkerFound> {
+    let mut found = scan_markers(body).into_iter().filter(|m| {
+        m.key == key
+            && m.sha.eq_ignore_ascii_case(head_sha)
+            && m.block.as_deref().is_none_or(|b| b == block_id)
+    });
+    let first = found.next()?;
+    Some(
+        found
+            .find(|m| m.format == MarkerFormat::RatifyKey)
+            .unwrap_or(first),
+    )
+}
+
 /// The link the report prints for one marker-carrying comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerLink {
@@ -1805,15 +1899,21 @@ pub struct MarkerLink {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub url: String,
     pub format: MarkerFormat,
+    /// The marker's `verdict=` token, when it carries one.
+    pub verdict: Option<String>,
+    /// The marker's `reviewer=`, when it carries one.
+    pub reviewer: Option<String>,
 }
 
 impl MarkerLink {
-    fn of(comment: &MarkerComment, format: MarkerFormat) -> Self {
+    fn of(comment: &MarkerComment, marker: &MarkerFound) -> Self {
         MarkerLink {
             comment_id: comment.id,
             created_at: comment.created_at,
             url: comment.url.clone(),
-            format,
+            format: marker.format,
+            verdict: marker.verdict.clone(),
+            reviewer: marker.reviewer.clone(),
         }
     }
 }
@@ -1822,9 +1922,10 @@ impl MarkerLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyStatus {
     pub key: Key,
-    /// The **effective** marker: the newest trusted marker naming exactly the
-    /// head — the review to read first. `None` when a complete read found
-    /// none: the key is missing at this head.
+    /// The **effective** marker: the review to read first — the newest
+    /// trusted `RATIFY-KEY` marker naming exactly the head; a legacy marker
+    /// only when the head has none that carries a verdict. `None` when a
+    /// complete read found neither: the key is missing at this head.
     pub effective: Option<MarkerLink>,
     /// Every other eligible marker comment at the same head, oldest first —
     /// the superseded duplicates the pre-#14800 retry pileup posted. Each
@@ -1840,14 +1941,27 @@ pub struct LaneStatus {
     pub market: KeyStatus,
 }
 
+impl LaneStatus {
+    /// One key's row.
+    #[must_use]
+    pub fn key(&self, key: Key) -> &KeyStatus {
+        match key {
+            Key::Ee => &self.ee,
+            Key::Market => &self.market,
+        }
+    }
+}
+
 /// Resolve the report for `head_sha` from the PR's **complete, trusted**
 /// comment history (`MarkerComment`s; the caller applied the same trust
-/// policy as every marker read). A marker is eligible when it names the exact
-/// head (a full 40-hex SHA), and its `block=` identity — when it carries one
-/// — names exactly this PR. Newest by forge comment creation time wins, the
-/// numeric comment id breaks ties, and both formats compete on the same
-/// terms. A marker naming another head or another PR is neither effective nor
-/// superseded: it is not a marker for this head.
+/// policy as every marker read). A marker is eligible by [`marker_for`].
+/// The effective marker is the newest eligible one by forge comment creation
+/// time, the numeric comment id breaking ties — except that a marker which
+/// carries a verdict always outranks a legacy one, which carries none,
+/// whatever their times: a line that cannot say what the review concluded
+/// never supersedes one that does, so the verdict read here is the verdict
+/// the central `2am/ratification` gate reads (it ignores legacy markers).
+/// Every other eligible comment is **superseded**, oldest first.
 #[must_use]
 pub fn resolve_status(
     head_sha: &str,
@@ -1860,15 +1974,10 @@ pub fn resolve_status(
         let mut eligible: Vec<MarkerLink> = comments
             .iter()
             .filter_map(|c| {
-                let marker = scan_markers(&c.body).into_iter().find(|m| {
-                    m.key == key
-                        && m.sha.eq_ignore_ascii_case(head_sha)
-                        && m.block.as_deref().is_none_or(|b| b == block_id)
-                })?;
-                Some(MarkerLink::of(c, marker.format))
+                marker_for(&c.body, key, head_sha, &block_id).map(|m| MarkerLink::of(c, &m))
             })
             .collect();
-        eligible.sort_by_key(|m| (m.created_at, m.comment_id));
+        eligible.sort_by_key(|m| (m.format == MarkerFormat::RatifyKey, m.created_at, m.comment_id));
         let effective = eligible.pop();
         KeyStatus {
             key,
@@ -1883,9 +1992,27 @@ pub fn resolve_status(
     }
 }
 
+/// What the status report reads from the PR's own record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRecord {
+    /// The current head, a full 40-hex SHA.
+    pub head_sha: String,
+    /// The PR's author as the forge reported it: `user.login`, `user.type`
+    /// and `author_association`, so [`crate::comment_trust::TrustPolicy`]
+    /// can say whether it is an operator.
+    pub author: crate::comment_trust::Author,
+}
+
 impl GhPrSource<'_> {
     /// The PR's current head SHA, or why it could not be read (#14834).
     pub fn pr_head(&self, pr: u64) -> Result<String, String> {
+        self.pr_record(pr).map(|r| r.head_sha)
+    }
+
+    /// The PR's head and author (#15870), or why the record could not be
+    /// read. The same fail-closed contract as the head check always had: a
+    /// missing or malformed head is an error, never a guess.
+    pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let inv =
@@ -1902,10 +2029,51 @@ impl GhPrSource<'_> {
                 if !is_full_sha(sha) {
                     return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
                 }
-                Ok(sha.to_string())
+                Ok(PrRecord {
+                    head_sha: sha.to_ascii_lowercase(),
+                    author: crate::comment_trust::Author::from_json(&record),
+                })
             }
             other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
         }
+    }
+
+    /// The PR's complete review history as the REST listing reports it, in
+    /// the forge's order (oldest first). Every record is checked before it
+    /// is returned: a review without a `state` or a `commit_id` cannot be
+    /// judged, so a listing that holds one is `Err` — the same fail-closed
+    /// contract as [`Self::marker_comments`], because an unreadable review
+    /// history cannot prove that no operator approved. A successfully read
+    /// empty history is `Ok(vec![])`. Reviews by a deleted account are
+    /// dropped: no login, no operator.
+    pub fn pr_reviews(&self, pr: u64) -> Result<Vec<Value>, String> {
+        let list = self
+            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews?per_page=100", self.nwo))
+            .map_err(|why| format!("reviews could not be read: {why}"))?;
+        let Value::Array(list) = list else {
+            return Err("reviews could not be read: listing was not an array".to_string());
+        };
+        const MALFORMED: &str = "reviews could not be read: malformed review record";
+        let mut out = Vec::new();
+        for row in list {
+            if row.get("state").and_then(Value::as_str).is_none()
+                || row.get("commit_id").and_then(Value::as_str).is_none()
+            {
+                return Err(MALFORMED.to_string());
+            }
+            if row.get("user") == Some(&Value::Null) {
+                continue;
+            }
+            if !row
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| !login.trim().is_empty())
+            {
+                return Err(MALFORMED.to_string());
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     /// The PR's complete issue-comment history as [`MarkerComment`]s —
@@ -2238,9 +2406,13 @@ mod tests {
             let posts = sink.0.borrow();
             assert_eq!(posts.len(), 1);
             assert_eq!(posts[0].0, 7);
-            assert!(posts[0]
-                .1
-                .starts_with(&format!("<!-- ratify:key=market sha={SHA} -->")));
+            assert!(
+                posts[0].1.starts_with(&format!(
+                "<!-- RATIFY-KEY: market verdict=uncompetitive block=fixture/example#7 sha={SHA} "
+            )),
+                "{}",
+                posts[0].1
+            );
             assert!(posts[0].1.contains("**Overall verdict:** uncompetitive"));
 
             let tick = TickOutcome::from_run_stats(&results, skipped, unreadable);

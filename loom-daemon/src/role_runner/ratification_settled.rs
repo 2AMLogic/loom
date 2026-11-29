@@ -384,9 +384,12 @@ impl PrSource for Remembered<'_> {
         let built_here = self
             .lane_session
             .is_some_and(|lane| builder_sessions(&comments).iter().any(|b| b == lane));
+        // The same `block=` identity selection uses, so a PR is settled
+        // as complete only when selection would also find it complete.
+        let block_id = format!("{}#{}", self.inner.nwo().unwrap_or(""), pr);
         // With no base there is nothing to mark complete: the PR is read
         // again next tick.
-        if !built_here && missing_keys(&comments, &head).is_empty() {
+        if !built_here && missing_keys(&comments, &head, &block_id).is_empty() {
             let at = PrAt {
                 repo: self.repo,
                 pr,
@@ -400,5 +403,9 @@ impl PrSource for Remembered<'_> {
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
         self.inner.read_failure(pr, path)
+    }
+
+    fn nwo(&self) -> Option<&str> {
+        self.inner.nwo()
     }
 }
