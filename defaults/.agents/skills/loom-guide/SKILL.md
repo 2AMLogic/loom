@@ -1469,10 +1469,14 @@ fi
 #   Exits 1 with nothing printed when ANY page fails to read: an unread page
 #   is "unknown", never "absent", and callers must defer rather than risk a
 #   duplicate. One helper for BOTH steps, so Step 5's recheck is literally the
-#   check Step 1 ran. `<gh-command>` is `$GH_READ` here (a cached read is
-#   fine: the lock still serializes concurrent ticks, and each page is its own
-#   request, so the cache keys per page) and a bare `gh` at Step 5 — see the
-#   #5615 note there for why that one must be uncached.
+#   check Step 1 ran: Step 5's fence re-states this very definition, byte
+#   for byte (#15863 -- the steps run in separate shells, so neither call
+#   site may depend on the other's), and test-guide-docs-pr-race.sh extracts
+#   both copies and fails if they drift. `<gh-command>` is `$GH_READ` here
+#   (a cached read is fine: the lock still serializes concurrent ticks, and
+#   each page is its own request, so the cache keys per page) and a bare
+#   `gh` at Step 5 — see the #5615 note there for why that one must be
+#   uncached.
 find_open_docs_pr() {
   local gh_cmd="$1" page=1 page_json match count
   while :; do
@@ -3427,6 +3431,35 @@ main checkout: that mutates the shared primary clone that concurrent sweeps,
 branch.
 
 ```bash
+# find_open_docs_pr <gh-command> -- Step 5's OWN copy (#15863).
+# Byte-identical to the definition in Step 1's fence; edit one, edit both.
+# test-guide-docs-pr-race.sh extracts the two copies and fails on any drift.
+# Why a second copy rather than relying on Step 1's: Steps 1-5 run as
+# separate Bash invocations (Step 1's lock note), so a function defined only
+# in Step 1's fence may simply not exist in the shell that runs
+# create_docs_pr(). Until #15863 that was the only copy, and the recheck in
+# create_docs_pr() depended on it crossing four steps. With its own, this
+# fence stands alone. The full contract -- paging, early stop, and exit 1
+# on any unread page -- is documented above Step 1's definition; the call
+# site in create_docs_pr() carries the #5615 / #7354 / #15841 rationale.
+find_open_docs_pr() {
+  local gh_cmd="$1" page=1 page_json match count
+  while :; do
+    if ! page_json="$("$gh_cmd" api "repos/{owner}/{repo}/pulls?state=open&per_page=100&page=$page")"; then
+      return 1
+    fi
+    match="$(jq -r '[.[] | select(.head.ref | startswith("docs/guide-update")) | .number][0] // empty' <<<"$page_json" 2>/dev/null)" || return 1
+    if [ -n "$match" ]; then
+      echo "$match"
+      return 0
+    fi
+    count="$(jq 'length' <<<"$page_json" 2>/dev/null)" || return 1
+    case "$count" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$count" -lt 100 ] && return 0
+    page=$((page + 1))
+  done
+}
+
 # #13897 evidence pinning: some repos pin tracked files into committed
 # evidence records — the file's content hash is recorded in a committed
 # attestation/report, and CI re-derives the hash on every PR and fails if it
@@ -3615,13 +3648,27 @@ Automated document maintenance by Guide triage agent."
   # avoids the search index entirely — same rationale as Step 1's check
   # above, restated here because bare `gh` alone was never sufficient.
   #
-  # #15841: this is the SAME helper Step 1 calls (`find_open_docs_pr`, defined
-  # there), so the recheck pages through the WHOLE open listing too and stops
-  # at the first match — a docs PR at rank 101+ is no longer invisible to
-  # either guard. Its exit status matters as much as its output: exit 1 means
-  # a page could not be read, i.e. "unknown", and an unknown recheck must stop
-  # this tick BEFORE the push below exactly like a found PR does — never fall
-  # through to push and create on a check that did not complete.
+  # #15841: this is the SAME helper Step 1 calls (`find_open_docs_pr` — this
+  # fence's own byte-identical copy, defined at its top), so the recheck pages
+  # through the WHOLE open listing too and stops at the first match — a docs
+  # PR at rank 101+ is no longer invisible to either guard. Its exit status
+  # matters as much as its output: exit 1 means a page could not be read,
+  # i.e. "unknown", and an unknown recheck must stop this tick BEFORE the push
+  # below exactly like a found PR does — never fall through to push and create
+  # on a check that did not complete.
+  #
+  # #15863: confirm the helper actually exists in THIS shell before the call.
+  # Steps 1-5 run as separate Bash invocations (Step 1's lock note), and until
+  # #15863 the only definition lived in Step 1's fence, four steps away. Had
+  # it not carried this far, the call below exited 127 and the `if !` fired
+  # anyway — fail-closed (lock released, nothing pushed), but the message
+  # blamed "a page failed", i.e. the forge, and document maintenance silently
+  # never filed a PR again. Name the real cause instead.
+  if ! declare -F find_open_docs_pr >/dev/null; then
+    echo "find_open_docs_pr() is not defined in this shell — Step 5's fence carries its own copy at its top, and this block ran without it (#15863). Discarding this tick's local commit instead of pushing or opening a PR: the open-PR listing was never checked, and an unchecked listing is not 'no docs PR open'."
+    ./.loom/scripts/docs-guide-lock.sh release
+    return
+  fi
   if ! OPEN_DOCS_PR_RECHECK="$(find_open_docs_pr gh)"; then
     echo "Could not re-read the whole open-PR listing before pushing (a page failed). Discarding this tick's local commit instead of pushing or opening a PR on an unverified check."
     ./.loom/scripts/docs-guide-lock.sh release
