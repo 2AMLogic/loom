@@ -2996,13 +2996,24 @@ _loom_pure_copy_surface_source_path() {
     esac
 }
 
-# ---------- prune-only eligibility: surfaces outside .loom/ (#15475) ----------
+# ---------- prune-only eligibility: surfaces the shared classifier omits (#15475, #15719) ----------
 #
-# The walk also copies three surfaces the shared classifier above deliberately
-# does not list -- .claude/commands/loom/ and .claude/agents/ (resync_tree)
-# and the marker-gated .agents/skills/ (resync_agent_skills) -- so a
-# retirement there removed the installed file and kept its manifest entry:
-# the #14012 over-claim, on the surfaces that classifier never reached.
+# The walk also copies surfaces the shared classifier above deliberately does
+# not list, so a retirement there removed the installed file and kept its
+# manifest entry: the #14012 over-claim, on surfaces that classifier never
+# reached. Two kinds:
+#
+#   - three surfaces outside .loom/ (#15475) -- .claude/commands/loom/ and
+#     .claude/agents/ (resync_tree) and the marker-gated .agents/skills/
+#     (resync_agent_skills);
+#   - four SINGLE-FILE payloads (#15719) -- the #5264 pair .claude/README.md
+#     and .github/CONFIGURATION.md, the .loom/README.md template (#15718) and
+#     the .loom/pricing.json rate card (#8177). Two of these live under .loom/
+#     but sit in none of the classifier's .loom/ trees, and each maps to its
+#     own source file -- the template's and the rate card's not even under the
+#     same directory as their destinations. Three of the four retire through
+#     defaults/.loom-retired.list (retired_target_path), so the stale-entry
+#     state is reached exactly as it was for the commands.
 #
 # prune_stale_manifest_entries() is this wider eligibility's ONLY consumer,
 # and that is the point. collect_resync_dirt() uses the shared classifier to
@@ -3014,11 +3025,12 @@ _loom_pure_copy_surface_source_path() {
 # _manifest_prune_source_path <repo-relative manifest entry>
 #   Echoes the defaults/ source whose absence upstream makes a stale entry
 #   prunable: the shared mapping for a pure-copy path, the same relative path
-#   under $DEFAULTS_DIR for a command or an agent. Returns 1 when the entry is
-#   not the prune's to touch -- an install-once file, or a generated skill
-#   retire_agent_skills() did not remove this run. A skill entry that was
-#   already absent before the run therefore stays: its marker went with the
-#   file, so nothing proves the entry was ever Loom's.
+#   under $DEFAULTS_DIR for a command or an agent, the per-file source for a
+#   single-file payload. Returns 1 when the entry is not the prune's to touch
+#   -- an install-once file, or a generated skill retire_agent_skills() did
+#   not remove this run. A skill entry that was already absent before the run
+#   therefore stays: its marker went with the file, so nothing proves the
+#   entry was ever Loom's.
 _manifest_prune_source_path() {
     local approved
     if _is_loom_pure_copy_surface_path "$1"; then
@@ -3041,6 +3053,20 @@ _manifest_prune_source_path() {
             done
             return 1
             ;;
+        # Single-file payloads, each named exactly (no globs): a look-alike
+        # path such as .claude/README.local.md is the consumer's, not Loom's.
+        .claude/README.md)
+            printf '%s\n' "$DEFAULTS_DIR/.claude/README.md"
+            ;;
+        .github/CONFIGURATION.md)
+            printf '%s\n' "$DEFAULTS_DIR/.github/CONFIGURATION.md"
+            ;;
+        .loom/README.md)
+            printf '%s\n' "$DEFAULTS_DIR/.loom-README.md"
+            ;;
+        .loom/pricing.json)
+            printf '%s\n' "$DEFAULTS_DIR/pricing.json"
+            ;;
         *)
             return 1
             ;;
@@ -3057,14 +3083,15 @@ _manifest_prune_source_path() {
 # observed in one consumer repo, stable across two commits). This is the
 # missing reconcile: for every entry that satisfies ALL of
 #   1. it is on a surface resync copies -- _is_loom_pure_copy_surface_path(),
-#      or one of the three outside .loom/ that only this prune reconciles
-#      (_manifest_prune_source_path() above). Install-once files such as
+#      or one that only this prune reconciles (_manifest_prune_source_path()
+#      above: the command, agent and generated-skill surfaces outside .loom/,
+#      and the four single-file payloads). Install-once files such as
 #      .github/workflows/*, .codex/config.toml and .claude/settings.json are
 #      never touched here;
 #   2. it is absent on disk under $WRITE_ROOT -- a pinned fork, or a locally
 #      deleted file this same run just restored from defaults/, still exists
 #      and is never pruned; and
-#   3. its _loom_pure_copy_surface_source_path() counterpart is also absent
+#   3. its _manifest_prune_source_path() counterpart is also absent
 #      under $DEFAULTS_DIR -- i.e. genuinely retired upstream. A locally
 #      deleted file that is STILL shipped is a copy gap, not a retirement,
 #      and its entry stays so a later run can restore the file.
