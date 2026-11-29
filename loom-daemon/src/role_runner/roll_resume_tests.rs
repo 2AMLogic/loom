@@ -423,17 +423,22 @@ fn a_resume_refused_before_its_spawn_writes_an_unlaunched_outcome_record() {
 /// A spawn script standing in for a resumed Claude session, well enough for
 /// the tick's usage read: it lands a transcript for the role during the tick
 /// — the head names `/loom:judge`, one assistant record carries usage — then
-/// exits 0. The stamp is full precision (`%N`, nine fractional digits, which
+/// exits 0. The stamp is microsecond precision (six fractional digits, which
 /// `parse_from_rfc3339` accepts): the tick's window opens at a nanosecond
 /// `started_at`, so a millisecond-truncated stamp could sort *before* the
-/// window and be excluded. Full precision makes that hazard structurally
-/// absent rather than improbable (#15920 review).
+/// window and be excluded. A microsecond is far below the cost of spawning
+/// this script, so that hazard stays structurally absent rather than
+/// improbable (#15920 review). The clock is perl's, not `date +%N`: `%N` is
+/// GNU-only, and BSD `date` emits a literal `N` that `parse_from_rfc3339`
+/// rejects (#15940).
 fn transcript_spawn_script(root: &Path, transcript: &Path) -> PathBuf {
     let script = root.join("fake-role-transcript-spawn.sh");
     std::fs::write(
         &script,
         format!(
-            "#!/usr/bin/env bash\nmkdir -p \"{}\"\nts=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\ncat > \
+            "#!/usr/bin/env bash\nmkdir -p \"{}\"\nts=$(perl -MTime::HiRes=gettimeofday \
+             -MPOSIX=strftime -e 'my ($s, $us) = gettimeofday; printf \"%s.%06dZ\", \
+             strftime(\"%Y-%m-%dT%H:%M:%S\", gmtime($s)), $us')\ncat > \
              \"{}\" <<EOF\n{{\"type\":\"user\",\"timestamp\":\"$ts\",\"message\":{{\"role\":\"user\",\
              \"content\":\"<command-message>loom:judge</command-message>\\n<command-name>/loom:judge</\
              command-name>\\n<command-args></command-args>\"}}}}\n{{\"type\":\"assistant\",\
@@ -446,6 +451,67 @@ fn transcript_spawn_script(root: &Path, transcript: &Path) -> PathBuf {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
+}
+
+/// AC (#15940): the stamp must not lean on GNU `date`. Under a `date` that,
+/// like BSD's, has no `%N`, the transcript the script lands still parses as
+/// RFC 3339 at microsecond precision and still reads the live UTC clock.
+#[test]
+fn transcript_spawn_script_stamps_a_parseable_timestamp_under_bsd_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let transcript = root.join("projects").join("p").join(format!("{SID}.jsonl"));
+    let script = transcript_spawn_script(&root, &transcript);
+    let bin = root.join("bsd-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("date");
+    std::fs::write(
+        &shim,
+        r#"#!/usr/bin/env bash
+exec /bin/date "${@//%N/N}"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+
+    let before = chrono::Utc::now();
+    let status = std::process::Command::new(&script)
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    let after = chrono::Utc::now();
+    assert!(status.success(), "the spawn script exits 0");
+
+    let stamps: Vec<String> = std::fs::read_to_string(&transcript)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let obj: serde_json::Value = serde_json::from_str(line).unwrap();
+            obj["timestamp"]
+                .as_str()
+                .expect("a timestamp field")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(stamps.len(), 2, "both transcript records are stamped");
+    for stamp in &stamps {
+        let parsed = chrono::DateTime::parse_from_rfc3339(stamp)
+            .unwrap_or_else(|e| panic!("RFC 3339 stamp under BSD date, got {stamp:?}: {e}"))
+            .with_timezone(&chrono::Utc);
+        let fractional = stamp
+            .split_once('.')
+            .map(|(_, tail)| tail.trim_end_matches('Z'))
+            .unwrap_or("");
+        assert_eq!(fractional.len(), 6, "microsecond precision, got {stamp:?}");
+        assert!(fractional.bytes().all(|b| b.is_ascii_digit()), "digits only, got {stamp:?}");
+        assert!(
+            parsed >= before && parsed <= after,
+            "the live UTC clock: {stamp:?} vs [{before}, {after}]"
+        );
+    }
 }
 
 /// What the tick's usage read had to work with, for a failed attribution:
