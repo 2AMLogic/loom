@@ -59,12 +59,13 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.20.30 is the first release with `guide work-plan-splice` and
 /// `guide work-plan-receipt`, which the Guide role runs (#14204, #14259), and
 /// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
-/// merge gate fails closed on (#14915, #15639).
+/// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
+/// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.34";
+pub const REQUIRES_DAEMON: &str = "0.20.58";
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
