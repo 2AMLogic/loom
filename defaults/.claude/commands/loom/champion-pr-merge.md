@@ -186,6 +186,8 @@ eligible again, not this loop continuing on to the 6 criteria below.
 
 `loom:pr` + `loom:blocked` is legal only as Champion's own hold (#11861):
 never strip `loom:pr` from it. The classifier above decides whose park it is.
+Part 2 is the one exception, and it is the guard's, not yours: a **stale**
+approval on Champion's own hold is retired with the hold kept (#15867, below).
 
 ### Part 2: Stale approval — the verdict predates the current head (#5686)
 
@@ -228,6 +230,30 @@ again.
 but deliberately **not** cleared by the guard (it will not un-park a PR a human
 or the capped-PR recovery pass deliberately held). They are still not merge-
 eligible: exit 12 means do not merge, cleared or not.
+
+**One hold is Champion's own, and there the guard does clear (#15867).** A held
+PR whose branch was refreshed after the hold — `state=champion-hold`, so
+`loom:pr` + `loom:blocked` and nothing else parked, a trusted
+`champion:hold-state head=<sha>` record standing, and the approval's verdict-sha
+naming a head that is gone — used to deadlock here: STALE, clear suppressed, so
+Judge never saw the new head, this pass never reached the hold's own re-record
+at the new head (#14833), and `merge-pr.sh --release-hold` refused forever on
+the head mismatch. The guard now retires that approval exactly as on an unheld
+PR — auto-merge disarmed, `loom:pr` swapped for `loom:review-requested`, the
+old/new SHA comment posted, with a note that the hold stays — and never writes
+`loom:blocked`. `CLEARED=1` in its output tells that from a suppressed clear;
+`continue` to the next PR either way. Judge's `pr-queue` serves a
+`loom:review-requested` + `loom:blocked` PR with a standing hold marker
+(#11861) and reviews the new head with the hold on; once Judge approves, the PR
+is `loom:pr` + `loom:blocked` at the new head, the guard answers `0`, and this
+pass reaches `merge-risk` / `critical-files`, whose release paths record the
+hold at that head or release it — the step `merge-pr.sh --release-hold` was
+waiting for. In between, do not re-add `loom:pr`, strip `loom:blocked`, or read
+the swap as a foreign park: the operator's standing decision is kept, and only
+an approval no tree can answer for is retired. Every other parked shape —
+another actor's `loom:blocked`, a person's `loom:operator` / `loom:frozen`
+beside it, a held rejection (Doctor's round trip), an approval with no marker
+(#9258) — is still suppressed exactly as before.
 
 ---
 

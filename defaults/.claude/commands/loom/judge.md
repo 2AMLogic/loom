@@ -870,7 +870,11 @@ posts a comment naming the old and new SHAs so the transition is auditable
 rather than a silent label flip. It refuses to clear a PR carrying
 `loom:blocked` / `loom:operator` / `loom:frozen` — those are deliberate
 holds, and un-parking them is not yours (or the guard's) to do; it still
-reports `STALE` so you know not to trust the verdict.
+reports `STALE` so you know not to trust the verdict. One hold is Champion's
+own — `loom:pr` + `loom:blocked` with a standing `champion:hold-state` record
+— and there the guard retires the stale approval and re-queues the PR with
+`loom:blocked` left on (#15867): that is review work, served to you as
+described under "Label Workflow" (review it normally, leave the hold on).
 
 **Any head-SHA change invalidates the verdict** — there is deliberately no
 force-push-vs-fast-forward detector. For a statement about a tree, an appended
