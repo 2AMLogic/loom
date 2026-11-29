@@ -132,12 +132,16 @@ fn report_writer(req: &Request<'_>, refusal: &Refusal<'_>) {
 
 #[cfg(test)]
 mod tests {
+    //! `reader_failure` reads the ambient [`RoutingMode`] (`LOOM_READ_ROUTING`,
+    //! a documented kill switch), so every test here must pass under both
+    //! modes: compare against the classifier's value for the mode, never the
+    //! scoped shape alone (#15955).
     #![allow(clippy::unwrap_used)]
 
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::forge_identity::{scoped_note, ResetSource};
+    use crate::forge_identity::{classify_failure_in, scoped_note, ResetSource, RoutingMode};
     use crate::forge_listing::parse_http_response;
 
     fn parsed(raw: &str) -> HttpResponse {
@@ -225,23 +229,26 @@ mod tests {
         assert!(retry_note.ends_with("; http=404 evidence=unattributed"), "{retry_note}");
     }
 
-    /// A rate limit the stderr names never reaches the fallback: the
-    /// classifier attributes it, with the same status.
+    /// A rate limit the stderr names never reaches the fallback: the failure
+    /// is the classifier's own value, unchanged. `reader_failure` reads the
+    /// ambient [`RoutingMode`] (#15932 keeps it uninjected), and the legacy
+    /// classifier's value carries no status, so the control accepts either
+    /// mode's value rather than pinning the scoped one (#15955). Neither is
+    /// what the fallback would build, which keeps the refusal's `403` and
+    /// claims nothing (`Unattributed`).
     #[test]
-    fn a_stderr_rate_limit_is_attributed_by_the_classifier_with_its_status() {
+    fn a_stderr_named_rate_limit_is_the_classifiers_value_not_the_fallbacks() {
+        let stderr = "gh: API rate limit exceeded for installation ID 1 (HTTP 403)";
         let r = parsed("HTTP/2.0 403 Forbidden\r\n\r\n{}");
-        let failure =
-            failure_of(Some(&r), "gh: API rate limit exceeded for installation ID 1 (HTTP 403)")
-                .unwrap();
+        let classified = |mode| {
+            classify_failure_in(mode, stderr, Some(r.status), Some(&r.ratelimit), Resource::Core)
+                .unwrap()
+        };
+        let failure = failure_of(Some(&r), stderr).unwrap();
         assert!(
-            matches!(
-                failure,
-                Failure::RateLimited {
-                    http_status: Some(403),
-                    evidence: Evidence::Text,
-                    ..
-                }
-            ),
+            [RoutingMode::Scoped, RoutingMode::Legacy]
+                .map(classified)
+                .contains(&failure),
             "{failure:?}"
         );
     }
