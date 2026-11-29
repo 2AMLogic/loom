@@ -85,7 +85,12 @@ fn reader_failure(refusal: &Refusal<'_>) -> Option<Failure> {
     .filter(Failure::is_app_wide);
     classified.or_else(|| {
         // A rate limit named only in the body (no telling stderr or header).
-        let r = r.filter(|r| super::is_rate_limited(r, refusal.stderr))?;
+        // Credible on a status the forge refuses on for quota alone, as the
+        // classifier reads headers: a 5xx or a `404` carrying rate-limit
+        // headers is not an empty pool (#15944).
+        let r = r.filter(|r| {
+            matches!(r.status, 403 | 429) && super::is_rate_limited(r, refusal.stderr)
+        })?;
         let reset = r
             .ratelimit
             .reset_epoch
@@ -117,4 +122,108 @@ fn report_writer(req: &Request<'_>, refusal: &Refusal<'_>) {
         response_head: refusal.head.map(str::to_string),
     };
     crate::rate_limit_breaker::global_observe_failure_ctx(&text, SNAPSHOT_CALLER, ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge_listing::parse_http_response;
+
+    /// [`reader_failure`] on one parsed `gh api --include` response.
+    fn failure_of(raw: &str, stderr: &str) -> Option<Failure> {
+        let response = parse_http_response(raw);
+        assert!(response.is_some(), "not an HTTP response: {raw:?}");
+        reader_failure(&Refusal {
+            response: response.as_ref(),
+            stderr,
+            head: None,
+        })
+    }
+
+    /// A 5xx is not the credential's fault, whatever headers ride on it: a
+    /// forge incident's `503` + `Retry-After` or `500` + `X-Ratelimit-Remaining:
+    /// 0` withdraws nothing (#15944), and neither does a bare `503`.
+    #[test]
+    fn a_server_error_with_rate_limit_headers_does_not_withdraw_the_reader() {
+        assert_eq!(
+            failure_of(
+                "HTTP/2.0 503 Service Unavailable\r\nRetry-After: 60\r\n\r\n{}",
+                "gh: Service Unavailable (HTTP 503)"
+            ),
+            None
+        );
+        assert_eq!(
+            failure_of(
+                "HTTP/2.0 500 Internal Server Error\r\nX-Ratelimit-Remaining: 0\r\n\r\n{}",
+                "gh: Internal Server Error (HTTP 500)"
+            ),
+            None
+        );
+        assert_eq!(
+            failure_of(
+                "HTTP/2.0 503 Service Unavailable\r\n\r\n{}",
+                "gh: Service Unavailable (HTTP 503)"
+            ),
+            None
+        );
+    }
+
+    /// Headers alone make a rate limit only on a status the forge refuses on
+    /// for quota: a `404` carrying them is coverage, not an empty pool.
+    #[test]
+    fn a_not_found_with_rate_limit_headers_does_not_withdraw_the_reader() {
+        assert_eq!(
+            failure_of(
+                "HTTP/2.0 404 Not Found\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 1900000500\r\n\r\n{\"message\":\"Not Found\"}",
+                "gh: Not Found (HTTP 404)"
+            ),
+            None
+        );
+        assert_eq!(
+            failure_of(
+                "HTTP/2.0 404 Not Found\r\nRetry-After: 60\r\n\r\n{\"message\":\"Not Found\"}",
+                "gh: Not Found (HTTP 404)"
+            ),
+            None
+        );
+    }
+
+    /// A rate limit only the body names still withdraws: on a `403` the
+    /// classifier says coverage, so the fallback is what reads the body.
+    #[test]
+    fn a_body_only_rate_limit_on_a_403_still_withdraws_the_reader() {
+        let failure = failure_of(
+            "HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"API rate limit exceeded for installation ID 1.\"}",
+            "gh: Forbidden (HTTP 403)",
+        );
+        assert_eq!(failure, Some(Failure::rate_limited(Resource::Core)));
+    }
+
+    /// The classifier's own verdicts — a `401`, a `403` it reads from its
+    /// headers, a `429`, a rate limit the stderr names — are untouched by
+    /// the fallback's status gate.
+    #[test]
+    fn the_classifiers_own_verdicts_are_untouched_by_the_gate() {
+        let refused =
+            failure_of("HTTP/2.0 401 Unauthorized\r\n\r\n{}", "gh: Bad credentials (HTTP 401)");
+        assert_eq!(refused, Some(Failure::Credential));
+        for (raw, stderr) in [
+            (
+                "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\n\r\n{}",
+                "gh: Forbidden (HTTP 403)",
+            ),
+            (
+                "HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{}",
+                "gh: Forbidden (HTTP 403)",
+            ),
+            ("HTTP/2.0 429 Too Many Requests\r\n\r\n{}", "gh: Too Many Requests (HTTP 429)"),
+            (
+                "HTTP/2.0 403 Forbidden\r\n\r\n{}",
+                "gh: API rate limit exceeded for installation ID 1 (HTTP 403)",
+            ),
+        ] {
+            let failure = failure_of(raw, stderr);
+            assert!(matches!(failure, Some(Failure::RateLimited { .. })), "{raw}: {failure:?}");
+        }
+    }
 }
