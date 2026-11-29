@@ -2985,15 +2985,41 @@ fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
     prompt: &str,
     interval: Duration,
 ) -> RoleTickOutcome {
-    // Captured before the launch, as the interval path does: the usage read
-    // attributes by this tick's own window.
-    let started_at = chrono::Utc::now();
-    // `spawn_blocking` threads are reused; a listing an earlier tick on this
-    // thread read must not ride this tick's `pick.decision`.
-    crate::observability::pick_decision::clear_gate_listings();
+    let started_at = begin_role_tick();
     let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
-    // Best-effort: it logs and swallows its own write failures, so a telemetry
-    // hiccup never changes whether the idle path reports its outcome.
+    close_role_tick(root, role, started_at, invocation)
+}
+
+/// Capture what a tick's close-of-tick telemetry needs **before** its launch
+/// (#15910, #15920), on the thread that runs the invocation: the start
+/// instant the usage read attributes by, and a clean slate for the gate
+/// listing the tick reads, so a listing an earlier tick on this thread read
+/// never rides this tick's `pick.decision`. Paired with `close_role_tick`
+/// after the invocation.
+fn begin_role_tick() -> chrono::DateTime<chrono::Utc> {
+    let started_at = chrono::Utc::now();
+    crate::observability::pick_decision::clear_gate_listings();
+    started_at
+}
+
+/// Close one role tick's telemetry (#15910, #15920) from the full invocation
+/// — the runner's `ResolvedLaunch`, `RoleTrace` and unlaunched failure, never
+/// just the outcome: the durable `role_tick.outcome` record and the
+/// `loom.runtime.usage` / `loom.runtime.usage_missing` span under the tick's
+/// `loom.role_attempt` root, the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Returns the outcome for the
+/// caller.
+///
+/// Best-effort: the emit logs and swallows its own write failures, so a
+/// telemetry hiccup never changes the outcome a caller reports. **Blocking**
+/// (the emit scans transcripts and appends to journals).
+fn close_role_tick(
+    root: &Path,
+    role: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    invocation: invocation::InvocationOutcome,
+) -> RoleTickOutcome {
     crate::role_tick_telemetry::emit_for_tick_correlated(
         root,
         role,
