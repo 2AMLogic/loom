@@ -51,8 +51,9 @@ pub fn journal_execution(
         execution_usage(trace, role, ended_at, runtime, billing, rows, &Pricing::active());
     let store = TraceStore::new(root);
     let journal = Journal::for_context(&store.path(root, &trace.execution));
-    // #15291: the seat the tick's launches agree on, read off their
-    // `loom.runtime.run` spans (the launcher stamped it there).
+    // #15291/#15418: the seat the tick's launches agree on, read off their
+    // `loom.runtime.run` spans (stamped by the launcher, or carried back to
+    // the run span by the `tokens select` that drew it).
     if let Ok(completed) = journal.completed() {
         let runs: Vec<&SpanRecord> = completed
             .iter()
@@ -61,7 +62,7 @@ pub fn journal_execution(
             })
             .collect();
         for span in &mut spans {
-            crate::observability::codex_seat::stamp_agreed(
+            crate::observability::llm_account::stamp_agreed(
                 &mut span.attributes,
                 runs.iter().map(|run| &run.attributes),
             );

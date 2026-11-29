@@ -188,6 +188,109 @@ fn owner_transfer_persists_its_own_time_independent_of_semantic_start() {
         .is_none());
 }
 
+/// #15418: a seat drawn after the run span opened reaches it through a
+/// re-appended `Started` entry — the open span gains the attribute and its
+/// completion carries it, export is untouched, and a completed span is final.
+#[test]
+fn an_annotation_reaches_the_open_span_and_its_completion_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = || dir.path().join("execution.json");
+    let journal = Journal::for_context(&path());
+    let root = TraceContext::root(true);
+    let sweep = journal
+        .start(root.clone(), None, SpanName::Sweep, Utc::now(), Default::default())
+        .unwrap();
+    let run = journal
+        .start(
+            root.child(),
+            Some(&root),
+            SpanName::RuntimeRun,
+            Utc::now(),
+            [("loom.runtime".into(), "claude".into())].into(),
+        )
+        .unwrap();
+    journal.set_owner(&run.record.context, 42).unwrap();
+    // The sweep completes before anything is annotated: a completion is final.
+    journal
+        .finish(&sweep, Utc::now(), SpanStatus::Ok, Default::default())
+        .unwrap();
+    let seat = [("llm.account".into(), "agent-2".into())].into();
+
+    // A span this journal does not hold open, under another name, or closed.
+    assert!(!journal
+        .annotate_active(&root.derived_child(&["nowhere"]), SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert!(!journal
+        .annotate_active(&run.record.context, SpanName::Sweep, &seat)
+        .unwrap());
+    let closed = journal.completed().unwrap();
+    assert_eq!(closed.len(), 1, "only the sweep has completed");
+    assert!(!journal
+        .annotate_active(&sweep.record.context, SpanName::Sweep, &seat)
+        .unwrap());
+    assert!(!journal.completed().unwrap()[0]
+        .attributes
+        .contains_key("llm.account"));
+    assert!(journal
+        .annotate_active(&run.record.context, SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert!(journal
+        .annotate_active(
+            &run.record.context,
+            SpanName::RuntimeRun,
+            &[("llm.account".into(), "agent-3".into())].into()
+        )
+        .unwrap());
+
+    // Restore from disk, the way the daemon's closer reads it.
+    let journal = Journal::for_context(&path());
+    let active = journal.active().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].record.context, run.record.context);
+    assert_eq!(active[0].record.started_at, run.record.started_at);
+    assert_eq!(active[0].record.attributes["loom.runtime"], "claude");
+    assert_eq!(active[0].record.attributes["llm.account"], "agent-3", "the latest draw wins");
+    assert_eq!(
+        active[0].owner_pid, 42,
+        "an owner transfer recorded before the annotation survives it"
+    );
+
+    // Export delivers completions only: the re-appended entries are invisible.
+    let mut exported = Vec::new();
+    assert_eq!(
+        journal
+            .drain(|record| {
+                exported.push(record);
+                Ok(())
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(exported[0].name, SpanName::Sweep);
+    assert!(!exported[0].attributes.contains_key("llm.account"));
+
+    journal
+        .finish(
+            &active[0],
+            Utc::now(),
+            SpanStatus::Ok,
+            [("loom.result".into(), "success".into())].into(),
+        )
+        .unwrap();
+    let completed = journal.completed().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[1].attributes["llm.account"], "agent-3");
+    assert_eq!(completed[1].attributes["loom.result"], "success");
+    assert!(!journal
+        .annotate_active(&run.record.context, SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert_eq!(journal.completed().unwrap()[1].attributes["llm.account"], "agent-3");
+
+    // The extra entries do not keep a fully exported journal from retiring.
+    assert_eq!(journal.drain(|_| Ok(())).unwrap(), 1);
+    assert!(journal.retire_if_drained().unwrap());
+}
+
 #[test]
 fn held_lock_has_a_bounded_production_retry_budget() {
     let dir = tempfile::tempdir().unwrap();

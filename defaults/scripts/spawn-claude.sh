@@ -1252,9 +1252,15 @@ if [[ -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; th
     # Capture stdout (shell-evalable export lines) and stderr (errors /
     # advisories, e.g. a firing "[auto-unpin] ..." line) separately so log
     # output never contaminates what we're about to `eval`.
+    # #15418: LOOM_TOKENS_SELECT_FOR_LAUNCH marks this as THE draw of the
+    # launch's seat, so `tokens select` carries the account it resolved back
+    # to the launch's open `loom.runtime.run` span (`llm.account`). Only this
+    # call sets it: a manual `tokens select`, and claude-wrapper.sh's mid-run
+    # rotation reselect, draw a seat the launch did not start on. An older
+    # daemon ignores the variable.
     _selection_stderr_file="$(mktemp)"
     _selection_output=""
-    if ! _selection_output="$("$_daemon_bin" "${_select_args[@]}" 2>"$_selection_stderr_file")"; then
+    if ! _selection_output="$(LOOM_TOKENS_SELECT_FOR_LAUNCH=1 "$_daemon_bin" "${_select_args[@]}" 2>"$_selection_stderr_file")"; then
         log_error "Token selection failed:"
         cat "$_selection_stderr_file" >&2 || true
         rm -f "$_selection_stderr_file"

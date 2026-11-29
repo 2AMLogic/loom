@@ -338,6 +338,9 @@ fn pi_and_opencode_launch_and_native_read_preserve_authoritative_context() {
         assert_eq!(run.context, context);
         assert_eq!(run.attributes["loom.runtime"], runtime);
         assert_eq!(run.attributes["loom.model"], "glm-5.3-flash");
+        // #15418: no pool seat was resolved for this launch (the API-key pool
+        // is disabled), so the span names none rather than a guess.
+        assert!(!run.attributes.contains_key("llm.account"), "{runtime}");
         let tool = records.iter().find(|s| s.name == SpanName::Tool).unwrap();
         assert_eq!(tool.parent_span_id.as_ref(), Some(&context.span_id));
         assert_eq!(tool.attributes["loom.tool.name"], "read");
@@ -674,10 +677,13 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
         cmd.env("LOOM_RUNTIME", runtime)
             .env("LOOM_ROLE", "builder")
             .env("LOOM_SWEEP_ID", "legacy-sweep")
-            // The explicitly pinned fixture names its seat. A span
-            // carries the pool KIND, never this name -- with one sanctioned
-            // exception (#15291): a Codex launch stamps it as the value of
-            // `loom.codex.account` and nowhere else.
+            // The launcher names an account, as a session-started daemon's
+            // environment does. A span carries the pool KIND, never this
+            // name -- with one sanctioned exception (#15291, #15418): a
+            // launch's seat keys, `llm.account` and (Codex only) its
+            // `loom.codex.account` alias, carry the seat the launch resolved
+            // and nowhere else. A Claude launch that has not drawn yet
+            // resolves nothing, so even these stay off it.
             .env("LOOM_ACCOUNT_PROVIDER", "codex")
             .env("LOOM_ACCOUNT_NAME", "SECRET-ACCOUNT-NAME")
             .env_remove("LOOM_MODEL")
@@ -721,29 +727,36 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
             expect_effort,
             "{runtime} {env_tier} effort"
         );
-        // The name may appear only as the value of `loom.codex.account`, and
-        // only on a Codex launch: strip that one attribute, then the name must
-        // be gone everywhere else (any other attribute, any other span).
+        // The name may appear only as the value of the launch's seat keys,
+        // and only on a Codex launch: strip those, then the name must be
+        // gone everywhere else (any other attribute, any other span).
         let mut value = serde_json::to_value(&records).unwrap();
         let mut seat_spans = 0;
         for record in value.as_array_mut().unwrap() {
-            if let Some(seat) = record["attributes"]
-                .as_object_mut()
-                .and_then(|attrs| attrs.remove("loom.codex.account"))
-            {
-                assert_eq!(runtime, "codex", "{runtime} carries a Codex seat");
-                assert_eq!(seat, "SECRET-ACCOUNT-NAME", "{runtime} seat value");
+            let Some(attrs) = record["attributes"].as_object_mut() else {
+                continue;
+            };
+            let seat = attrs.remove("llm.account");
+            let alias = attrs.remove("loom.codex.account");
+            if seat.is_some() || alias.is_some() {
+                assert_eq!(runtime, "codex", "{runtime} carries a seat");
+                assert_eq!(seat, alias, "{runtime}: the alias carries the identical value");
+                assert_eq!(
+                    seat.as_ref().and_then(serde_json::Value::as_str),
+                    Some("SECRET-ACCOUNT-NAME"),
+                    "{runtime} seat value"
+                );
                 seat_spans += 1;
             }
         }
         if runtime == "codex" {
             assert!(seat_spans > 0, "codex carries no seat");
         } else {
-            assert_eq!(seat_spans, 0, "{runtime} carries a Codex seat");
+            assert_eq!(seat_spans, 0, "{runtime} carries a seat");
         }
         assert!(
             !value.to_string().contains("SECRET-ACCOUNT-NAME"),
-            "{runtime} leaks an account name outside loom.codex.account"
+            "{runtime} leaks an account name outside its seat keys"
         );
     }
 }
@@ -872,14 +885,228 @@ fn runtime_spans_follow_the_account_launched_by_the_codex_adapter() {
                 if name == SpanName::RuntimePreflight {
                     assert_eq!(span.attributes["loom.result"], "accepted");
                 }
-                assert_eq!(
-                    span.attributes
-                        .get("loom.codex.account")
-                        .map(String::as_str),
-                    Some(child),
-                    "{name:?}, binding {binding}, parent {parent:?}"
-                );
+                // #15418: the provider-neutral key, and the Codex alias
+                // beside it with the identical value.
+                for key in ["llm.account", "loom.codex.account"] {
+                    assert_eq!(
+                        span.attributes.get(key).map(String::as_str),
+                        Some(child),
+                        "{key}, {name:?}, binding {binding}, parent {parent:?}"
+                    );
+                }
             }
         }
+    }
+}
+
+/// #15418: a native harness's API-key pool seat (the Z.ai profiles). The
+/// launcher's environment names a different account; every span names the one
+/// whose key the child received, read back off the child itself, and the
+/// stale name and the key reach no span at all.
+#[test]
+fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
+    use loom_daemon::api_keys_pool::{paths::per_repo_api_keys_dir, registry};
+    use loom_daemon::observability::runtime_usage::journal_usage;
+    use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
+
+    for runtime in ["pi", "opencode"] {
+        let dir = root();
+        let root = dir.path();
+        assert!(Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(root)
+            .status()
+            .unwrap()
+            .success());
+        registry::add(
+            &per_repo_api_keys_dir(root),
+            "zai",
+            "agent-2",
+            "ZAI_API_KEY",
+            "fake-zai-key-agent-2",
+            false,
+        )
+        .unwrap();
+        let sweep =
+            lifecycle::begin(root, "zai-seat", SpanName::Sweep, Default::default()).unwrap();
+        let mut cmd = command(root);
+        cmd.args(["spawn-worker", "--", "-p", "hello"])
+            .env("LOOM_RUNTIME", runtime)
+            // The seat the launcher's environment names -- not the one the
+            // pool holds -- and nothing of the operator's own credential.
+            .env("LOOM_ACCOUNT_PROVIDER", "zai")
+            .env("LOOM_ACCOUNT_NAME", "agent-9")
+            .env_remove("ZAI_API_KEY")
+            .env_remove("ZHIPU_API_KEY")
+            .env("FIXTURE_PRINT_ENV", "ZAI_API_KEY,ZHIPU_API_KEY,LOOM_ACCOUNT_NAME");
+        sweep.command(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let child_key = |target: &str| stdout.lines().find_map(|l| l.strip_prefix(target));
+        let key = child_key("child_env ZHIPU_API_KEY=")
+            .filter(|key| !key.is_empty())
+            .or_else(|| child_key("child_env ZAI_API_KEY="))
+            .unwrap();
+        assert_eq!(key, "fake-zai-key-agent-2", "{runtime}: the child holds agent-2's key");
+        assert_eq!(child_key("child_env LOOM_ACCOUNT_NAME="), Some("agent-9"), "{runtime}");
+
+        lifecycle::finish_execution(root, "zai-seat", "success", Default::default()).unwrap();
+        let now = chrono::Utc::now();
+        let totals = ModelUsageTotals {
+            model: "glm-test".into(),
+            input: 1,
+            ..Default::default()
+        };
+        journal_usage(root, "zai-seat", (now, now), Some(&[totals]), Some(runtime)).unwrap();
+        let records = spans(root);
+        for name in [
+            SpanName::RuntimePreflight,
+            SpanName::RuntimeRun,
+            SpanName::RuntimeUsage,
+        ] {
+            let matching: Vec<_> = records.iter().filter(|s| s.name == name).collect();
+            assert_eq!(matching.len(), 1, "{name:?} {runtime}");
+            let span = matching[0];
+            assert_eq!(
+                span.attributes.get("llm.account").map(String::as_str),
+                Some("agent-2"),
+                "{name:?} {runtime}"
+            );
+            assert!(!span.attributes.contains_key("loom.codex.account"), "{name:?} {runtime}");
+        }
+        let wire = serde_json::to_string(&records).unwrap();
+        assert!(!wire.contains("agent-9"), "{runtime}: the launcher's seat name leaked: {wire}");
+        assert!(!wire.contains("fake-zai-key"), "{runtime}: key material leaked: {wire}");
+    }
+}
+
+/// #15418: the Claude seat the adapter draws. The launcher accepted the
+/// preflight and opened the run span before `spawn-claude.sh` ran `tokens
+/// select`, so the draw is carried back to that open span by the draw itself.
+/// The launcher's environment names an account the pool has marked exhausted;
+/// the run and usage spans name the seat the child was handed, read back off
+/// the child, and the preflight -- closed before the draw -- stays without one.
+#[test]
+fn runtime_spans_follow_the_claude_seat_the_adapter_drew() {
+    use loom_daemon::observability::runtime_usage::journal_usage;
+    use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
+    use loom_daemon::tokens_pool::bad_tokens::mark_bad_in_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = root();
+    let root = dir.path();
+    let pool = tempfile::tempdir().unwrap();
+    for seat in ["agent-2", "agent-9"] {
+        fs::write(pool.path().join(format!("{seat}.token")), format!("fake-oauth-{seat}")).unwrap();
+    }
+    mark_bad_in_dir(pool.path(), "agent-9", "exhausted").unwrap();
+    let scripts = root.join(".loom/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let adapter = scripts.join("spawn-claude.sh");
+    fs::write(
+        &adapter,
+        r#"#!/usr/bin/env bash
+# The hand-off the shipped adapter makes: draw the launch's seat, then export
+# it for the CLI. LOOM_TOKENS_SELECT_FOR_LAUNCH marks this as THE draw.
+set -euo pipefail
+_selection_output="$(LOOM_TOKENS_SELECT_FOR_LAUNCH=1 "$LOOM_DAEMON_BIN" tokens select \
+    --workspace "$LOOM_WORKSPACE" --provider claude --export 2>/dev/null)"
+eval "$_selection_output"
+echo "child_env LOOM_TOKEN_NAME=${LOOM_TOKEN_NAME:-}"
+echo "child_env CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}"
+echo "child_env LOOM_ACCOUNT_NAME=${LOOM_ACCOUNT_NAME:-}"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let execution = "claude-seat";
+    let sweep = lifecycle::begin(root, execution, SpanName::Sweep, Default::default()).unwrap();
+    let mut cmd = command(root);
+    cmd.args(["spawn-worker", "--scripts-dir"])
+        .arg(&scripts)
+        .args(["--", "-p", "hello"])
+        .env("LOOM_RUNTIME", "claude")
+        .env("LOOM_DAEMON_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
+        .env("LOOM_SHARED_TOKENS_DIR", pool.path())
+        // The seat the launcher's environment names: a real account, one the
+        // pool has marked exhausted. No explicit credential, so the adapter draws.
+        .env("LOOM_TOKEN_NAME", "agent-9")
+        .env_remove("LOOM_SPAWN_NO_EXPORT")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    sweep.command(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let child = |key: &str| {
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("child_env {key}=")))
+    };
+    assert_eq!(child("LOOM_TOKEN_NAME"), Some("agent-2"), "{stdout}");
+    assert_eq!(child("CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-oauth-agent-2"), "{stdout}");
+
+    lifecycle::finish_execution(root, execution, "success", Default::default()).unwrap();
+    let now = chrono::Utc::now();
+    let totals = ModelUsageTotals {
+        model: "claude-test".into(),
+        input: 1,
+        ..Default::default()
+    };
+    journal_usage(root, execution, (now, now), Some(&[totals]), Some("claude")).unwrap();
+    let records = spans(root);
+    let span_of = |name: SpanName| -> &loom_daemon::telemetry::trace::SpanRecord {
+        let matching: Vec<_> = records.iter().filter(|s| s.name == name).collect();
+        assert_eq!(matching.len(), 1, "{name:?}");
+        matching[0]
+    };
+    for name in [SpanName::RuntimeRun, SpanName::RuntimeUsage] {
+        let span = span_of(name);
+        assert_eq!(
+            span.attributes.get("llm.account").map(String::as_str),
+            Some("agent-2"),
+            "{name:?}"
+        );
+        assert!(!span.attributes.contains_key("loom.codex.account"), "{name:?}");
+    }
+    // The preflight closed before the draw: no seat is known at that boundary.
+    let preflight = span_of(SpanName::RuntimePreflight);
+    assert_eq!(preflight.attributes["loom.result"], "accepted");
+    assert!(!preflight.attributes.contains_key("llm.account"));
+    let wire = serde_json::to_string(&records).unwrap();
+    assert!(!wire.contains("agent-9"), "the launcher's seat name leaked: {wire}");
+    assert!(!wire.contains("fake-oauth"), "credential material leaked: {wire}");
+}
+
+/// The two halves of the carry-back contract: the shipped adapter marks its
+/// one launch-time `tokens select` -- the command that runs the argument list
+/// it built for that draw -- with the variable the daemon keys on, and nothing
+/// else does. The wrapper's mid-run rotation reselect and the Codex adapter's
+/// own draw name a seat the launcher is accountable for in another way.
+#[test]
+fn the_shipped_claude_adapter_marks_exactly_its_launch_time_draw() {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts");
+    let shipped = |file: &str| fs::read_to_string(scripts.join(file)).unwrap();
+    let adapter = shipped("spawn-claude.sh");
+    assert!(
+        adapter.contains("_select_args=(tokens select "),
+        "the argument list the marked command runs is the `tokens select` one"
+    );
+    let marked: Vec<&str> = adapter
+        .lines()
+        .filter(|line| line.contains("LOOM_TOKENS_SELECT_FOR_LAUNCH=1"))
+        .collect();
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert!(
+        marked[0].contains("\"${_select_args[@]}\""),
+        "the marker rides the launch-time draw itself: {}",
+        marked[0]
+    );
+    for file in ["claude-wrapper.sh", "spawn-codex.sh", "spawn-worker.sh"] {
+        assert!(
+            !shipped(file).contains("LOOM_TOKENS_SELECT_FOR_LAUNCH"),
+            "{file} must not mark a draw"
+        );
     }
 }
