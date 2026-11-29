@@ -423,16 +423,17 @@ fn a_resume_refused_before_its_spawn_writes_an_unlaunched_outcome_record() {
 /// A spawn script standing in for a resumed Claude session, well enough for
 /// the tick's usage read: it lands a transcript for the role during the tick
 /// — the head names `/loom:judge`, one assistant record carries usage — then
-/// exits 0. It sleeps before stamping: the stamp is truncated to the
-/// millisecond while the tick's window opens at a nanosecond `started_at`, so
-/// a stamp taken in the same millisecond would sort *before* the window and be
-/// excluded (#15920 review).
+/// exits 0. The stamp is full precision (`%N`, nine fractional digits, which
+/// `parse_from_rfc3339` accepts): the tick's window opens at a nanosecond
+/// `started_at`, so a millisecond-truncated stamp could sort *before* the
+/// window and be excluded. Full precision makes that hazard structurally
+/// absent rather than improbable (#15920 review).
 fn transcript_spawn_script(root: &Path, transcript: &Path) -> PathBuf {
     let script = root.join("fake-role-transcript-spawn.sh");
     std::fs::write(
         &script,
         format!(
-            "#!/usr/bin/env bash\nmkdir -p \"{}\"\nsleep 0.05\nts=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\ncat > \
+            "#!/usr/bin/env bash\nmkdir -p \"{}\"\nts=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\ncat > \
              \"{}\" <<EOF\n{{\"type\":\"user\",\"timestamp\":\"$ts\",\"message\":{{\"role\":\"user\",\
              \"content\":\"<command-message>loom:judge</command-message>\\n<command-name>/loom:judge</\
              command-name>\\n<command-args></command-args>\"}}}}\n{{\"type\":\"assistant\",\
