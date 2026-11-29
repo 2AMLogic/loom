@@ -7685,19 +7685,24 @@ no contexts falls back to the default-mode decision over every observed check,
 with a stderr note — `gh pr checks --required` errors there ("no required checks
 reported"), so a vacuous `GREEN` would be a false pass.
 
-**RED is early by default; `--settle-red` waits for the run to finish (#12011).**
+**RED is early by default; `--settle-red` waits for the failing run to finish (#12011).**
 By default a failing check is `RED` as soon as it is terminal, even while other
 checks still run — right for a caller that only *refuses* on it (the approval
 gate in `post-verdict.sh`, `merge-pr.sh`, Champion). Under `--settle-red` a
-failure is `RED` only once nothing observed is pending — the required set
-does not hold it back, so a failed required-context lookup cannot hide a
-finished red (#12022); until then the wait stays
-pending (`TIMEOUT <sha> <pending>` at the deadline, plus a stderr note
-`wait-checks: --settle-red: already failing: <names>`). The Judge uses it before
-a changes-requested CI verdict, which must name the failing test from
-`gh run view <run_id> --log-failed` — and that log is not readable until the
-whole run completes (PR #11974: a verdict on a partial run named no test, and the
-red leg was a tracked flake).
+failure is `RED` only once its own workflow run has finished, i.e. no observed
+check in that run is pending — the required set does not hold it back, so a
+failed required-context lookup cannot hide a finished red (#12022), and neither
+does a check still running in *another* run (#15946: measured, `gh run view
+<run_id> --log-failed` refuses only while that one run is in progress, so a red
+whose run has finished is reported while an hour-long check elsewhere is still
+going, instead of one empty Judge step per re-dispatch). A run that cannot be
+read from the row (a non-Actions check, a legacy status) holds as before. Until
+then the wait stays pending (`TIMEOUT <sha> <pending>` at the deadline, plus a
+stderr note `wait-checks: --settle-red: already failing: <names>`). The Judge
+uses it before a changes-requested CI verdict, which must name the failing test
+from `gh run view <run_id> --log-failed` — and that log is not readable until
+the whole run completes (PR #11974: a verdict on a partial run named no test,
+and the red leg was a tracked flake).
 
 **Refusals are classified (#10633).** A `401`/`403`/`429` is classified by
 `forge_denial` from the response body, `gh`'s stderr and the rate-limit headers:
