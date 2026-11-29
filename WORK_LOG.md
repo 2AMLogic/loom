@@ -18,6 +18,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-29
 
+- **PR #15929**: feat: attribute reader withdrawals to the refusal's status and branch
+- **PR #15926**: feat: move the Doctor's base check into a branch-update apply verb
+- **Issue #15924** (closed): forge_identity: a header-less ratification.pr_get/raw refusal withdraws the reader app from 2amlogic core (~9 min each, 21 of 31 events today) on 0.20.37
+- **Issue #15933** (closed): config-resolver.sh passes whole config tiers as single jq arguments: E2BIG (MAX_ARG_STRLEN) once defaults.json exceeds 128 KiB, breaking create-issue.sh outright
+- **Issue #15931** (closed): config-resolver.sh: a >128 KiB defaults.json breaks every _loom_config_merged caller (jq: Argument list too long, MAX_ARG_STRLEN)
+- **Issue #15913** (closed): Doctor steps never run the base-ancestry guard from the update blocks: 0 of 3 transcripts read executed it; each hand-rolled fetch + merge
 - **PR #15922**: fix: role tick close always records usage or why it is missing; a late span survives journal retire
 - **Issue #15911** (closed): Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span)
 - **PR #15919**: fix: book ratification's last three forge reads under inventoried ops
