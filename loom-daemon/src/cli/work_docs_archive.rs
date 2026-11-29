@@ -224,7 +224,9 @@ fn render(blocks: &[Block]) -> String {
 }
 
 /// `PR #N` / `Issue #N` for a line that starts a bullet entry. Anchored at
-/// the line start (#6087): a title mentioning `PR #123` never counts.
+/// the line start (#6087): a title mentioning `PR #123` never counts. The
+/// digits may be followed by `**` or ` (closed)**`: the two spellings of a
+/// closed entry share one key (#15821).
 fn bullet_key(line: &str) -> Option<String> {
     let rest = line.strip_prefix("- **")?;
     let (kind, rest) = if let Some(r) = rest.strip_prefix("PR #") {
@@ -233,7 +235,8 @@ fn bullet_key(line: &str) -> Option<String> {
         ("Issue", rest.strip_prefix("Issue #")?)
     };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || !rest[digits.len()..].starts_with("**") {
+    let suffix = &rest[digits.len()..];
+    if digits.is_empty() || !(suffix.starts_with("**") || suffix.starts_with(" (closed)**")) {
         return None;
     }
     Some(format!("{kind} #{digits}"))
