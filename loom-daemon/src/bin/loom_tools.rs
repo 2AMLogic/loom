@@ -1,13 +1,9 @@
 //! `loom-tools`: the tools-only entry point (#12938, epic #12708; design
 //! `docs/design/loom-tools-cli-boundary.md` §6.2 step 4, §7.3, §10).
 //!
-//! Only `strip-ansi`, `checkpoint`, `config get` and `capabilities` (#12939), plus the
-//! install trio `release-fetch`, `install-binary` and `resync-payload` (#12940), plus
-//! `resolve-model` (#13878) and `resolve-role-model` (#13956): the
-//! tools-only installer (`scripts/install/provision-tools.sh`) has no daemon to call. The handlers are the
-//! library's own (the same functions `loom-daemon strip-ansi|checkpoint|config|resolve-model`
-//! call), so there is no second copy. This crate links `loom_daemon` and not
-//! `daemon_service`, which is private to the `loom-daemon` bin.
+//! The tools-only installer (`scripts/install/provision-tools.sh`) can run
+//! the commands advertised by `capabilities` without a daemon. Both binaries
+//! use the library's handlers, including the worktree operations in #14474.
 //!
 //! `forge <verb>` (#14395 reads, #14519 the shared non-queue writes) is the
 //! `forge` family: the same `ForgeAction` tree and handler `loom-daemon forge`
@@ -39,6 +35,13 @@
 //! loop runs, into a session-owned destination. `refresh` resolves `mode`
 //! and requires `session`; `status` and `clean` run ungated (a leftover
 //! publication is reported and removed whatever the mode). No forge call.
+//!
+//! Worktree commands (#14474, §13.10) resolve mode at a nested forge read.
+//! Local worktree operations remain available offline. The installed
+//! `worktree.sh` wrapper reaches them with no daemon through a daemon-first
+//! backstop (#14476, §13.11); a mode refusal for `check-claim`, `check-open-pr`
+//! or `check-branch` is their `EX_PROBE_FAILED`, never the `1` that means a
+//! verified clear.
 
 use std::io::Write;
 
@@ -54,7 +57,7 @@ use loom_daemon::cli::{
     GuardsCommand, HooksHomeArgs, InstallBinaryCommand, InstallCompatCommand, LabelDuplicatesArgs,
     LabelsArgs, LeaseCli, NotifyClearedBlockersArgs, OperatorDecisionCli, ParkRecordCli,
     PrQueueArgs, PremiseCheckArgs, ReleaseFetchArgs, ResolveModelArgs, ResolveRoleModelArgs,
-    ResyncPayloadArgs, RolesCommand, SkipLabelsArgs, StaleBlockedArgs,
+    ResyncPayloadArgs, RolesCommand, SkipLabelsArgs, StaleBlockedArgs, WorktreeCommands,
 };
 use loom_daemon::install_compat;
 use loom_daemon::script_helpers;
@@ -223,6 +226,8 @@ enum ToolsCommands {
         #[arg(value_name = "ARGS", trailing_var_arg = true)]
         args: Vec<String>,
     },
+    #[command(flatten)]
+    Worktree(WorktreeCommands),
     /// Print this binary's side of the install-compat contract as JSON: the
     /// same object `loom-daemon install-compat show --json` prints, so the
     /// shell wrappers carry no capability rules of their own.
@@ -463,7 +468,17 @@ fn run() -> Result<()> {
             // for it; the local verbs (verdict-lock, journal-ci-refusal) are
             // served but never gated.
             if cli.is_served() && cli.reaches_forge() {
-                mode_gate()?;
+                if let Err(err) = mode_gate() {
+                    // `check-claim`, `check-open-pr` and `check-branch` exit 1
+                    // to mean VERIFIED clear. A mode the gate cannot resolve
+                    // is no verdict, so for them the refusal takes the verb's
+                    // own `EX_PROBE_FAILED` instead of the generic error exit
+                    // (#14476): `worktree.sh` reads 1 as "clear to claim".
+                    if let Some(code) = cli.no_verdict_exit() {
+                        exit_with(err, code);
+                    }
+                    return Err(err);
+                }
             }
             handle_forge_read_command(cli)
         }
@@ -567,6 +582,7 @@ fn run() -> Result<()> {
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             std::process::exit(script_helpers::claim::run(&cwd, command.as_deref(), &args));
         }
+        ToolsCommands::Worktree(commands) => commands.run_tools(),
         ToolsCommands::Capabilities { json: _, repo } => capabilities(repo.as_deref()),
         ToolsCommands::Gateway { action } => gateway(action),
     }
@@ -574,10 +590,17 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("Error: {err:?}");
-        let _ = std::io::stderr().flush();
-        std::process::exit(1);
+        exit_with(err, 1);
     }
+}
+
+/// Report a command error exactly as `main` does and exit with `code`. The
+/// one caller that passes another code does so for a verb whose exit status
+/// is data, so its text must not change with it.
+fn exit_with(err: anyhow::Error, code: i32) -> ! {
+    eprintln!("Error: {err:?}");
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
 }
 
 #[cfg(test)]
@@ -813,6 +836,54 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.needs_issue_mode_gate(), issue_gate, "{argv:?}");
+            }
+        });
+    }
+
+    /// #14476: a mode refusal takes the verb's own no-verdict code for the
+    /// three `0`/`1`/`5` forge verbs and stays a plain command error for the
+    /// rest. Exit `1` is those verbs' VERIFIED-clear answer, which
+    /// `worktree.sh`'s fresh-branch probe acts on.
+    #[test]
+    fn forge_data_verbs_refuse_a_mode_error_with_their_no_verdict_code() {
+        on_main_sized_stack(|| {
+            for tail in [
+                vec!["check-claim", "42"],
+                vec!["check-claim", "42", "--force-claim"],
+                vec!["check-open-pr", "42"],
+                vec!["check-branch", "42"],
+                vec![
+                    "check-branch",
+                    "42",
+                    "--branch",
+                    "feature/issue-42",
+                    "--closed-pr-head",
+                ],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.is_served() && c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), Some(5), "{argv:?}");
+            }
+            for tail in [
+                vec!["issue", "view", "42"],
+                vec!["pr", "list"],
+                vec!["wait-checks", "7"],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), None, "{argv:?}");
             }
         });
     }
