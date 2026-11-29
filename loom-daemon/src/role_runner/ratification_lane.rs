@@ -988,34 +988,13 @@ pub struct LanePass {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
-}
-
-/// A [`PrSource`] that keeps the `(pr, head)` of every PR its listing
-/// served (head lowercase), so a pass can tell a PR the forge no longer
-/// lists open at that head from one it merely could not read.
-struct Listed<'a> {
-    inner: &'a dyn PrSource,
-    listed: std::cell::RefCell<std::collections::HashSet<(u64, String)>>,
-}
-
-impl PrSource for Listed<'_> {
-    fn open_prs(&self) -> Vec<OpenPr> {
-        let prs = self.inner.open_prs();
-        self.listed.borrow_mut().extend(
-            prs.iter()
-                .map(|p| (p.number, p.head_sha.to_ascii_lowercase())),
-        );
-        prs
-    }
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        self.inner.files(pr, hold)
-    }
-    fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
-        self.inner.trusted_comments(pr)
-    }
-    fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
-        self.inner.read_failure(pr, path)
-    }
+    /// Open PRs answered from memory with no forge read (#15864): settled
+    /// at this head as not a ratification PR, or as one with both keys
+    /// marked.
+    pub settled: usize,
+    /// Open PRs with at least one forge read: a file list (and the head
+    /// content it leads to) or a comment history.
+    pub read: usize,
 }
 
 /// The bounded lane pass (#15315): selection exactly as
@@ -1033,6 +1012,11 @@ impl PrSource for Listed<'_> {
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
 /// still holds on this host.
+///
+/// Selection reads through [`super::ratification_settled`] (#15864): what a
+/// pass positively learned about a PR at its head is kept in `state.memory`,
+/// so a later pass reads the forge only for a PR that is new, has a new
+/// head, has a key still missing, or whose verdict has aged out.
 #[allow(clippy::too_many_arguments)]
 pub fn run_lane_stats_with(
     cfg: &Config,
@@ -1050,13 +1034,18 @@ pub fn run_lane_stats_with(
     };
     let (mut ledger, mut dirty) = load_ledger(state);
     let instructions = ratification_attempts::CachedInstructions::new(instructions, state.memory);
-    let prs = Listed {
-        inner: prs,
-        listed: std::cell::RefCell::default(),
-    };
+    let prs = super::ratification_settled::Remembered::new(
+        prs,
+        state.memory,
+        target_repo,
+        lane_session,
+        state.clock,
+    );
     let (selections, unreadable) = find_candidates_counted(cfg, lane_session, &prs);
     let mut pass = LanePass {
         unreadable,
+        settled: prs.settled(),
+        read: prs.read(),
         ..LanePass::default()
     };
     for sel in selections {
@@ -1151,7 +1140,7 @@ pub fn run_lane_stats_with(
     // never the candidates, since a PR whose file list or comments failed to
     // read this pass is still open and must keep its cap. An empty listing
     // may be a failed read, so it forgets nothing.
-    let listed = prs.listed.into_inner();
+    let listed = prs.listed();
     let listed = (!listed.is_empty()).then_some(&listed);
     let now = (state.clock)();
     dirty |= ledger.prune(now, listed);
@@ -1223,7 +1212,8 @@ pub struct TickOutcome {
     pub ran: usize,
     /// Key markers posted.
     pub posted: usize,
-    /// PRs not selected because a candidate file's head content was unreadable.
+    /// PRs not selected because their file list, a candidate file's head
+    /// content or their comment history was unreadable.
     pub unreadable: usize,
     /// Keys not posted.
     pub withheld: usize,
@@ -1231,6 +1221,10 @@ pub struct TickOutcome {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
+    /// Open PRs answered from memory with no forge read (#15864).
+    pub settled: usize,
+    /// Open PRs with at least one forge read (#15864).
+    pub read: usize,
     /// One count per fixed class, first for EE and then for market.
     key_counts: [[usize; CLASSES_PER_KEY]; 2],
 }
@@ -1249,6 +1243,8 @@ impl TickOutcome {
             withheld: 0,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts: Default::default(),
         }
     }
@@ -1260,6 +1256,8 @@ impl TickOutcome {
         o.selected += pass.held;
         o.capped = pass.capped;
         o.deferred = pass.deferred;
+        o.settled = pass.settled;
+        o.read = pass.read;
         if o.reason == "nothing_to_do" && pass.held > 0 {
             o.reason = "held";
         }
@@ -1309,6 +1307,8 @@ impl TickOutcome {
             withheld,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts,
         }
     }
@@ -1317,7 +1317,7 @@ impl TickOutcome {
 /// Log the tick and emit its span (when spans are exported on this host).
 fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
     log::info!(
-        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={}",
+        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={} settled={} read={}",
         root.display(),
         o.reason,
         o.selected,
@@ -1327,7 +1327,9 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
         o.unreadable,
         o.withheld,
         o.capped,
-        o.deferred
+        o.deferred,
+        o.settled,
+        o.read
     );
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(tick_span(root, source, o, chrono::Utc::now()));
@@ -1348,7 +1350,11 @@ pub const KEY_WITHHELD: &str = "loom.ratification.withheld";
 pub const KEY_CAPPED: &str = "loom.ratification.capped";
 /// Missing keys a backoff kept from dispatch this tick (#15315).
 pub const KEY_DEFERRED: &str = "loom.ratification.deferred";
-const KEY_COUNT_START: usize = 10;
+/// Open PRs answered from memory with no forge read this tick (#15864).
+pub const KEY_SETTLED: &str = "loom.ratification.settled";
+/// Open PRs with at least one forge read this tick (#15864).
+pub const KEY_READ: &str = "loom.ratification.read";
+const KEY_COUNT_START: usize = 12;
 pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_REASON,
     KEY_SOURCE,
@@ -1360,6 +1366,8 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_WITHHELD,
     KEY_CAPPED,
     KEY_DEFERRED,
+    KEY_SETTLED,
+    KEY_READ,
     "loom.ratification.ee.posted",
     "loom.ratification.ee.pre_launch_failed",
     "loom.ratification.ee.invocation_failed",
@@ -1404,6 +1412,8 @@ pub fn tick_span(
     put(KEY_WITHHELD, o.withheld.to_string());
     put(KEY_CAPPED, o.capped.to_string());
     put(KEY_DEFERRED, o.deferred.to_string());
+    put(KEY_SETTLED, o.settled.to_string());
+    put(KEY_READ, o.read.to_string());
     for (key, count) in KEYS[KEY_COUNT_START..]
         .iter()
         .zip(o.key_counts.iter().flatten())
