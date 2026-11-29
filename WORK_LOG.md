@@ -18,6 +18,21 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-29
 
+- **PR #15948**: test: stamp the resume transcript with perl, not GNU date %N
+- **PR #15947**: fix: gate Champion Step 5 unblock on split-state and prior approval
+- **PR #15945**: docs: correct inventory T13 Readers to none and restate its RETAIN
+- **PR #15941**: docs: cite the shared JSONL sink by function in inventory T12/T13
+- **PR #15938**: fix: route the ratification lane's background forge reads as Hygiene
+- **PR #15936**: refactor: share forge_call_stats' hourly JSONL sink with gh telemetry
+- **PR #15927**: fix: emit close-of-tick telemetry on post-roll resumed role ticks
+- **Issue #15949** (closed): config-resolver.sh: jq 'Argument list too long' once the private defaults tier passes 128 KB (MAX_ARG_STRLEN); create-pr.sh exits 126
+- **Issue #15943** (closed): persistence-inventory T13 Readers cell claims an Ingest reader for failures-*.jsonl that no code provides
+- **Issue #15942** (closed): champion-pr-merge.md Step 5 adds loom:issue to pre-approval (by=curator) blocked issues, missing guide.md's was_previously_approved and #13635 split-state gates
+- **Issue #15940** (closed): test(roll_resume): make transcript_spawn_script RFC 3339 timestamp portable to macOS BSD date
+- **Issue #15939** (closed): persistence-inventory T12/T13 writer citations point at the wrong lines after the hourly-sink dedup
+- **Issue #15930** (closed): Share the hourly owner-only JSONL append/prune sink between forge_call_stats_sink and gh_invocation::telemetry
+- **Issue #15928** (closed): reader budget: ratification.* reads are the top consumer of the fleet-shared (app, owner) core bucket that stalls Judge/Doctor verdict reads
+- **Issue #15920** (closed): Telemetry: post-roll resumed role ticks (roll_resume.rs) still close no tick telemetry — the sibling gap #15910 left out of scope
 - **PR #15929**: feat: attribute reader withdrawals to the refusal's status and branch
 - **PR #15926**: feat: move the Doctor's base check into a branch-update apply verb
 - **Issue #15924** (closed): forge_identity: a header-less ratification.pr_get/raw refusal withdraws the reader app from 2amlogic core (~9 min each, 21 of 31 events today) on 0.20.37
