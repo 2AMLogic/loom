@@ -51,7 +51,7 @@ impl SweepRegistry {
             );
             return;
         }
-        match self.restore_step_claim(item, role, sweep_id) {
+        match self.restore_step_claim(item, role, sweep_id, started_at) {
             Ok(release) => log::info!(
                 "reconstruct: {role} step {sweep_id} on #{item} died while no daemon ran — \
                  claim release: {release:?} (#11898)"

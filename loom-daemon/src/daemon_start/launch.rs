@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::render::{self, Mechanism};
 use super::{advisories, marker, out, platform, watchdog_job, Ctx};
 use crate::launchd_env_drift::is_secret_env_key;
+use crate::restart_verify::parse_launchctl_pid;
 
 /// `tail -n 20 "$START_LOG"` inside the `[[ -s ]]` guard, on stderr.
 fn dump_start_log(start_log: &Path) {
@@ -604,6 +605,14 @@ fn env_mismatch_message(key: &str, expected: &str, got: &str) -> String {
 
 /// `extract_launchd_print_env <print_output>` — the `environment = { K => V }`
 /// block launchd reports for a loaded job.
+///
+/// The one `launchctl print` env parser in the crate (#15853): the
+/// post-bootstrap verification below and the launchd drift check both read the
+/// block through it. It opens only on an exact `environment = {` header, so
+/// the sibling `inherited environment = { ... }` / `default environment = {
+/// ... }` blocks never match, and it splits each entry on `" => "` without
+/// trimming the value — whitespace can be significant, and the caller compares
+/// against the plist's own text.
 #[must_use]
 pub fn extract_launchd_print_env(print_output: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -611,7 +620,7 @@ pub fn extract_launchd_print_env(print_output: &str) -> Vec<(String, String)> {
     for line in print_output.lines() {
         let trimmed = line.trim_start();
         if !in_env {
-            if trimmed.starts_with("environment = {") {
+            if trimmed == "environment = {" {
                 in_env = true;
             }
             continue;
@@ -647,19 +656,8 @@ fn launchctl_job_pid(service: &str) -> Option<i32> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if !trimmed.starts_with("pid = ") {
-            continue;
-        }
-        // `-F'= '` splits on the FIRST occurrence for $2's purposes here; the
-        // digits-only squeeze then discards anything else on the field.
-        let field = line.split_once("= ").map_or("", |x| x.1);
-        let digits: String = field.chars().filter(char::is_ascii_digit).collect();
-        return digits.parse().ok();
-    }
-    None
+    parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout))
+        .and_then(|pid| i32::try_from(pid).ok())
 }
 
 fn is_eio(stderr: &str) -> bool {
@@ -830,5 +828,50 @@ mod tests {
                 ("LOOM_WORK_FINDER".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn the_launchd_env_block_ignores_sibling_environment_blocks() {
+        // `launchctl print` also emits `inherited environment` / `default
+        // environment` blocks; only the job's own `environment = {` is the
+        // plist it was bootstrapped with (#15853). Tracked-looking keys inside
+        // the siblings must not leak — the drift check is built on this parser.
+        let text = "\
+\tinherited environment = {
+\t\tGH_TOKEN => ghp_inherited_secret
+\t\tLOOM_WORKSPACE => /inherited
+\t}
+
+\tdefault environment = {
+\t\tFORGE_TOKEN => forge_default_secret
+\t}
+
+\tenvironment = {
+\t\tLOOM_WORKSPACE => /job
+\t}
+
+\tpid = 42
+";
+        assert_eq!(
+            extract_launchd_print_env(text),
+            vec![("LOOM_WORKSPACE".to_string(), "/job".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_launchd_env_block_keeps_value_whitespace_verbatim() {
+        let text = "\tenvironment = {\n\t\tLOOM_X =>  padded \n\t}\n";
+        assert_eq!(
+            extract_launchd_print_env(text),
+            vec![("LOOM_X".to_string(), " padded ".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_launchd_env_block_opens_only_on_an_exact_header_line() {
+        // Anything after the `{` means this is not the job's environment
+        // block, so no later line may be read as one of its entries.
+        let text = "\tenvironment = {}\n\tLOOM_WORKSPACE => /not-an-entry\n";
+        assert!(extract_launchd_print_env(text).is_empty());
     }
 }

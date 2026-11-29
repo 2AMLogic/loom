@@ -6,7 +6,8 @@
 use super::capture::{
     emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
     read_outcome_line, release_class_fallback, release_class_of_line, step_failure,
-    step_outcome_projection, tick_outcome, StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
+    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
+    StepOutcomeClass, StepOutcomeLine,
 };
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
@@ -139,6 +140,7 @@ fn a_held_item_is_refused_as_claimed() {
 /// The step child's own environment: its lease file (so its leases are
 /// reaped), and the Curator's curation provenance.
 #[test]
+#[serial]
 fn a_step_child_lists_its_leases_and_a_curator_names_its_launch() {
     let root = Path::new("/ws");
     let env = |cmd: &Command, key: &str| {
@@ -539,6 +541,25 @@ fn the_release_fallback_reads_only_the_requested_dispatchs_section() {
     .unwrap();
     assert_eq!(release_class_fallback(&log, "c-7-1", role, 7), "failed");
     assert_eq!(release_class_fallback(&log, "c-7-3", role, 7), "failed");
+}
+
+/// #15818: a Builder step that concluded with its `.no-changes-needed`
+/// marker alone wrote no line. The captain is told `noop`, so however fast
+/// the pass was it is never a `fast_fail` on the fleet-wide streak (#13919);
+/// every other lineless step releases what its log gives.
+#[test]
+fn a_marker_only_builder_releases_noop_to_the_captain() {
+    assert_eq!(unlined_release_class(true, "failed"), "noop");
+    assert_eq!(unlined_release_class(false, "failed"), "failed");
+    assert_eq!(unlined_release_class(false, "ci_wait"), "ci_wait");
+    let fast = std::time::Duration::from_secs(40);
+    let captain =
+        |class| super::capture::fast_fail_release_class(StepRole::Builder, class, None, fast, 60);
+    assert_eq!(captain(unlined_release_class(true, "failed")), "noop");
+    assert_eq!(
+        captain(unlined_release_class(false, "failed")),
+        crate::fleet_dispatch::table::FAST_FAIL_OUTCOME
+    );
 }
 
 /// #14874 + #14168: a bare, backticked and JSON-framed current-dispatch
@@ -1535,16 +1556,12 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
                 "https://github.com/rjwalters/loom",
             ],
         ] {
-            assert!(Command::new("git")
-                .current_dir(dir.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
+            let out = crate::test_git_helpers::git_out(dir.path(), args);
+            assert!(out.status.success());
         }
         builder_claim(&mut reg, MINE).unwrap();
         // The ordinary reaper restores the label before attempting the yield.
-        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE)
+        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, Utc::now())
             .unwrap();
         let before = admission(&reg);
         assert!(before.stdout.starts_with("LEASE_ALREADY_HELD "), "{before:?}");
@@ -1586,7 +1603,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
         let dir = tempdir().unwrap();
         let (mut reg, store) = fixture(dir.path());
         builder_claim(&mut reg, MINE).unwrap();
-        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE)
+        reg.restore_step_claim(BUILDER_ITEM, StepRole::Builder, MINE, Utc::now())
             .unwrap();
         let log = dir.path().join("gh-invocations.log");
         let before = std::fs::read(&log).unwrap();
