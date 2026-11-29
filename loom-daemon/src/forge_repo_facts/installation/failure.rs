@@ -16,7 +16,7 @@
 //!   comes from the refused bucket and not from the host's ambient token.
 
 use crate::forge_bucket_book::Resource;
-use crate::forge_identity::{Failure, IdentityRole};
+use crate::forge_identity::{Evidence, Failure, IdentityRole, RoutingMode};
 use crate::forge_listing::HttpResponse;
 use crate::rate_limit_breaker::report::FailureContext;
 
@@ -75,8 +75,13 @@ pub(super) fn report(req: &Request<'_>, refusal: &Refusal<'_>) {
 /// A `403`/`404` that is neither (coverage, for a per-repo read) says nothing
 /// about a listing, and a 5xx is not the credential's fault.
 fn reader_failure(refusal: &Refusal<'_>) -> Option<Failure> {
+    reader_failure_in(RoutingMode::current(), refusal)
+}
+
+fn reader_failure_in(mode: RoutingMode, refusal: &Refusal<'_>) -> Option<Failure> {
     let r = refusal.response;
-    let classified = crate::forge_identity::classify_failure(
+    let classified = crate::forge_identity::classify_failure_in(
+        mode,
         refusal.stderr,
         r.map(|r| r.status),
         r.map(|r| &r.ratelimit),
@@ -84,10 +89,12 @@ fn reader_failure(refusal: &Refusal<'_>) -> Option<Failure> {
     )
     .filter(Failure::is_app_wide);
     classified.or_else(|| {
-        // A rate limit named only in the body (no telling stderr or header).
+        // A rate limit `classify_failure` did not name: said only by the
+        // body, or by headers on a `403` under `RoutingMode::Legacy`.
         // Credible on a status the forge refuses on for quota alone, as the
         // classifier reads headers: a 5xx or a `404` carrying rate-limit
-        // headers is not an empty pool (#15944).
+        // headers is not an empty pool (#15944). The status is the refusal's
+        // own either way, so the WARN names it.
         let r = r.filter(|r| {
             matches!(r.status, 403 | 429) && super::is_rate_limited(r, refusal.stderr)
         })?;
@@ -95,7 +102,16 @@ fn reader_failure(refusal: &Refusal<'_>) -> Option<Failure> {
             .ratelimit
             .reset_epoch
             .and_then(crate::forge_identity::epoch_time);
-        Some(Failure::rate_limited(Resource::Core).with_reset(reset))
+        let evidence = if crate::rate_limit_breaker::indicates_rate_limit(&r.body) {
+            Evidence::Body
+        } else {
+            Evidence::Unattributed
+        };
+        Some(
+            Failure::rate_limited(Resource::Core)
+                .with_reset(reset)
+                .attributed(Some(r.status), evidence),
+        )
     })
 }
 
@@ -126,18 +142,47 @@ fn report_writer(req: &Request<'_>, refusal: &Refusal<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
+    use crate::forge_identity::{scoped_note, ResetSource};
     use crate::forge_listing::parse_http_response;
 
     /// [`reader_failure`] on one parsed `gh api --include` response.
     fn failure_of(raw: &str, stderr: &str) -> Option<Failure> {
-        let response = parse_http_response(raw);
-        assert!(response.is_some(), "not an HTTP response: {raw:?}");
+        let response = parse_http_response(raw).expect("a parseable response");
         reader_failure(&Refusal {
-            response: response.as_ref(),
+            response: Some(&response),
             stderr,
             head: None,
         })
+    }
+
+    /// [`reader_failure_in`] under an explicit [`RoutingMode`].
+    fn failure_of_in(mode: RoutingMode, raw: &str, stderr: &str) -> Option<Failure> {
+        let response = parse_http_response(raw).expect("a parseable response");
+        reader_failure_in(
+            mode,
+            &Refusal {
+                response: Some(&response),
+                stderr,
+                head: None,
+            },
+        )
+    }
+
+    /// The scoped WARN's parenthesis, with nothing consultable for the end.
+    fn note(failure: Failure) -> String {
+        scoped_note(
+            "940033",
+            failure,
+            "acme",
+            ResetSource::Default,
+            false,
+            UNIX_EPOCH + Duration::from_secs(1_900_000_000),
+        )
     }
 
     /// A 5xx is not the credential's fault, whatever headers ride on it: a
@@ -188,15 +233,87 @@ mod tests {
         );
     }
 
-    /// A rate limit only the body names still withdraws: on a `403` the
-    /// classifier says coverage, so the fallback is what reads the body.
+    /// A rate limit only the body names reaches the fallback with the
+    /// refusal's status in hand: on a `403` the classifier says coverage, so
+    /// the fallback reads the body and the WARN prints `http=403` (#15932).
     #[test]
-    fn a_body_only_rate_limit_on_a_403_still_withdraws_the_reader() {
+    fn a_body_only_rate_limit_is_withdrawn_with_its_status() {
         let failure = failure_of(
             "HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"API rate limit exceeded for installation ID 1.\"}",
             "gh: Forbidden (HTTP 403)",
+        )
+        .unwrap();
+        assert_eq!(
+            failure,
+            Failure::rate_limited(Resource::Core).attributed(Some(403), Evidence::Body)
         );
-        assert_eq!(failure, Some(Failure::rate_limited(Resource::Core)));
+        assert_eq!(
+            note(failure),
+            "end from default; refusal reported remaining=- reset=-; http=403 evidence=body"
+        );
+    }
+
+    /// Under `RoutingMode::Legacy`, `classify_failure_in` ignores rate-limit
+    /// headers on a `403`, so the fallback's header branches still carry the
+    /// status; with no body text to attribute, the failure stays `unattributed`
+    /// rather than claiming the body's word.
+    #[test]
+    fn a_header_only_fallback_carries_the_status_without_claiming_the_body() {
+        let reset = 1_900_000_500_i64;
+        let exhausted = format!(
+            "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: {reset}\r\n\r\n{{\"message\":\"Forbidden\"}}"
+        );
+        let failure =
+            failure_of_in(RoutingMode::Legacy, &exhausted, "gh: Forbidden (HTTP 403)").unwrap();
+        assert!(
+            matches!(
+                failure,
+                Failure::RateLimited {
+                    http_status: Some(403),
+                    evidence: Evidence::Unattributed,
+                    reset: Some(_),
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(
+            note(failure),
+            format!(
+                "end from default; refusal reported remaining=- reset={reset}; \
+                 http=403 evidence=unattributed"
+            )
+        );
+        let failure = failure_of_in(
+            RoutingMode::Legacy,
+            "HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\":\"Forbidden\"}",
+            "gh: Forbidden (HTTP 403)",
+        )
+        .unwrap();
+        let retry_note = note(failure);
+        assert!(retry_note.ends_with("; http=403 evidence=unattributed"), "{retry_note}");
+    }
+
+    /// A rate limit the stderr names never reaches the fallback: the
+    /// classifier attributes it, with the same status.
+    #[test]
+    fn a_stderr_rate_limit_is_attributed_by_the_classifier_with_its_status() {
+        let failure = failure_of(
+            "HTTP/2.0 403 Forbidden\r\n\r\n{}",
+            "gh: API rate limit exceeded for installation ID 1 (HTTP 403)",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                failure,
+                Failure::RateLimited {
+                    http_status: Some(403),
+                    evidence: Evidence::Text,
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
     }
 
     /// The classifier's own verdicts — a `401`, a `403` it reads from its
