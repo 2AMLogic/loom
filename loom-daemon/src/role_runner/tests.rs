@@ -4518,6 +4518,7 @@ mod model_resolution;
 mod prompt_cache_prefix;
 mod ratification_attempts;
 mod ratification_dispatch;
+mod ratification_gate;
 mod ratification_markers;
 mod ratification_settled;
 mod residue_teardown;
