@@ -93,31 +93,64 @@ fn every_prompt_call_site_warns_when_the_guard_gives_no_answer() {
     }
 }
 
-/// The Doctor's base fetch is verified by ancestry, not equality (#15878):
-/// GitHub leaves `baseRefOid` at the commit the PR last synchronized with, so
-/// on a mergeable PR it lags the live base tip and an equality check refused
-/// every healthy PR whose base had moved. Both update recipes must carry the
-/// ancestor check, update onto the fetched tip, and never compare the fetched
-/// tip to the recorded base again.
+/// The Doctor's base update is one verb, `branch-update apply` (#15913). The
+/// Doctor re-typed the fetch and the merge of its two update recipes and
+/// dropped the ancestry check between them in every transcript read (#15878's
+/// check, #15885), so the check moved inside the verb, where it cannot be
+/// re-typed away. Both update recipes — in the prompt and in its generated
+/// skill mirror — must invoke the verb with the PR's recorded base, and no
+/// longer carry the fetch, the inline check, or the merge/rebase on their own.
 #[test]
 fn doctor_prompt_verifies_the_fetched_base_by_ancestry() {
-    let doctor = shipped("defaults/.claude/commands/loom/doctor.md");
-    let check = concat!(
-        "BASE_TIP=$(git rev-parse --verify 'FETCH_HEAD^{commit}') && ",
-        "git merge-base --is-ancestor \"$PR_BASE_SHA\" \"$BASE_TIP\" || ",
-        "{ echo \"PR base moved during fetch. Stop and recheck.\" >&2; exit 1; }"
+    let verb = concat!(
+        "BASE_TIP=$(loom-daemon branch-update apply ",
+        "--base \"$PR_BASE\" --base-sha \"$PR_BASE_SHA\""
     );
-    assert_eq!(doctor.matches(check).count(), 2, "both update recipes check ancestry");
-    assert!(
-        !doctor.contains(")\" = \"$PR_BASE_SHA\" ]"),
-        "an equality check against the fetched tip is back"
-    );
-    for (stale, live) in [
-        ("git rebase \"$PR_BASE_SHA\"", "git rebase \"$BASE_TIP\""),
-        ("\"$PR_BASE_SHA\"...HEAD", "\"$BASE_TIP\"...HEAD"),
+    for rel in [
+        "defaults/.claude/commands/loom/doctor.md",
+        "defaults/.agents/skills/loom-doctor/SKILL.md",
     ] {
-        assert!(!doctor.contains(stale), "{stale}: an update onto the stale base");
-        assert_eq!(doctor.matches(live).count(), 2, "{live}: both recipes");
+        let text = shipped(rel);
+        let mut recipes = 0;
+        for block in text.split("```").skip(1).step_by(2) {
+            if !block.contains("forge rebase-guard --base \"$BASE_TIP\"") {
+                continue;
+            }
+            let at = block.find(verb).unwrap_or_else(|| {
+                panic!("{rel}: an update recipe does not invoke the verb with the recorded base")
+            });
+            let guard = block.find("forge rebase-guard").unwrap();
+            assert!(at < guard, "{rel}: the verb's tip must feed the rebase-guard base");
+            for (hand_rolled, why) in [
+                ("git fetch", "a hand-rolled fetch"),
+                ("is-ancestor \"$PR_BASE_SHA\"", "the inline base check"),
+                ("git merge --no-ff", "a hand-rolled merge"),
+                ("git rebase \"$BASE_TIP\"", "a hand-rolled rebase"),
+                ("PR base moved during fetch", "the guard's line in prose"),
+            ] {
+                assert!(!block.contains(hand_rolled), "{rel}: {why} is back: {hand_rolled}");
+            }
+            assert!(
+                block.contains("branch-update strategy"),
+                "{rel}: the strategy is still asked for the push that follows"
+            );
+            recipes += 1;
+        }
+        assert_eq!(recipes, 2, "{rel}: both update recipes invoke the verb");
+        assert!(
+            !text.contains(")\" = \"$PR_BASE_SHA\" ]"),
+            "{rel}: an equality check against the fetched tip is back"
+        );
+        assert!(
+            !text.contains("git rebase \"$PR_BASE_SHA\""),
+            "{rel}: an update onto the stale base"
+        );
+        assert!(!text.contains("\"$PR_BASE_SHA\"...HEAD"), "{rel}: lint against the stale base");
+        assert_eq!(
+            text.matches("\"$BASE_TIP\"...HEAD").count(),
+            2,
+            "{rel}: both recipes lint against the fetched tip"
+        );
     }
 }
 
