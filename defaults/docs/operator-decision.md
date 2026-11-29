@@ -152,6 +152,11 @@ exits `5` under a dispatched sweep (`LOOM_SWEEP_ID`,
    existing labels; Curator and Champion keep their own claims, review checks
    and promotion rules.
 
+A shell with no terminal on stdin or stderr — an agent harness's shell
+passthrough, a pipe — exits `5` as well, and that refusal prints the exact
+command to paste into a terminal (a `--from -` slate as a file-path
+placeholder); the dispatched-run refusal prints no such command.
+
 `--effect` says what the choice means: `proceed` approves the proposal as
 filed. `reject`, `defer` and `rescope` are recorded for the audit trail but
 **never** open the gate: a choice that needs a different proposal means editing
