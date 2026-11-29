@@ -575,11 +575,13 @@ mod agrees {
         moved: true,
         closed: false,
         claim_held: false,
+        noop_marker: false,
     };
     const UNMOVED: PostState = PostState {
         moved: false,
         closed: false,
         claim_held: false,
+        noop_marker: false,
     };
 
     fn close(

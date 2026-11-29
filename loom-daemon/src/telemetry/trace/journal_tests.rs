@@ -461,6 +461,71 @@ fn terminal_context_is_retired_only_after_durable_acceptance_and_all_children_fi
     assert!(!journal.path().exists());
 }
 
+/// #15911: `retire_if_drained` unlinks a drained journal while holding its
+/// lock. A writer that opened the path inside that window — a run's close
+/// pass appending its usage span just as the backfill retired the journal —
+/// must not lock the unlinked inode and append into it, where no drain would
+/// ever read the span back.
+#[test]
+fn a_writer_that_waited_out_a_retire_lands_in_a_journal_a_drain_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let sidecar = dir.path().join("execution.json");
+    let journal = Journal::for_context(&sidecar);
+    let root = journal
+        .start(TraceContext::root(true), None, SpanName::Sweep, Utc::now(), Default::default())
+        .unwrap();
+    journal
+        .finish(&root, Utc::now(), SpanStatus::Ok, Default::default())
+        .unwrap();
+    assert_eq!(journal.drain(|_| Ok(())).unwrap(), 1);
+    let at = Utc::now();
+    let late = SpanRecord {
+        context: root
+            .record
+            .context
+            .derived_child(&["loom.runtime.usage", "execution", "m"]),
+        parent_span_id: Some(root.record.context.span_id.clone()),
+        name: SpanName::RuntimeUsage,
+        started_at: at,
+        ended_at: at,
+        status: SpanStatus::Ok,
+        attributes: Default::default(),
+        events: Vec::new(),
+        links: Vec::new(),
+    };
+    // The retire's critical section: the journal's own lock held, then its
+    // path unlinked underneath before the lock is let go.
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(journal.path())
+        .unwrap();
+    held.try_lock().unwrap();
+    let writer = {
+        let journal = journal.clone();
+        std::thread::spawn(move || journal.append_completed(late))
+    };
+    // By now the writer has opened the path and is polling for the lock.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // What the retire unlinks under its lock, in its order.
+    std::fs::remove_file(journal.path()).unwrap();
+    std::fs::remove_file(journal.path().with_extension("cursor")).unwrap();
+    drop(held);
+    writer.join().unwrap().unwrap();
+    let journal = Journal::for_context(&sidecar);
+    assert!(
+        journal.path().exists(),
+        "the late span must land in the journal at its path, not an unlinked inode"
+    );
+    assert_eq!(
+        journal.drain(|_| Ok(())).unwrap(),
+        1,
+        "the next backfill must deliver the late span"
+    );
+}
+
 #[test]
 fn supervisor_transfer_and_legacy_creator_survive_worker_owner_changes() {
     let dir = tempfile::tempdir().unwrap();

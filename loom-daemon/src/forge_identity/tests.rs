@@ -431,9 +431,21 @@ fn only_reviewed_read_paths_request_reader_credentials() {
 #[test]
 fn failures_are_rate_limits_credentials_or_coverage() {
     let c = |s, h| classify_failure_in(RoutingMode::Scoped, s, h, None, Resource::Core);
+    let rate_limited = |http_status, evidence| {
+        Some(Failure::RateLimited {
+            resource: Resource::Core,
+            reset: None,
+            secondary: false,
+            retry_after: None,
+            remaining: None,
+            graphql_primary_message: false,
+            http_status,
+            evidence,
+        })
+    };
     assert_eq!(
         c("gh: API rate limit exceeded for installation (HTTP 403)", Some(403)),
-        Some(Failure::rate_limited(Resource::Core))
+        rate_limited(Some(403), Evidence::Text)
     );
     assert!(
         matches!(
@@ -445,7 +457,7 @@ fn failures_are_rate_limits_credentials_or_coverage() {
         ),
         "a rate-limited 403 is a rate limit, not coverage"
     );
-    assert_eq!(c("", Some(429)), Some(Failure::rate_limited(Resource::Core)));
+    assert_eq!(c("", Some(429)), rate_limited(Some(429), Evidence::Status429));
     assert_eq!(c("Bad credentials (HTTP 401)", Some(401)), Some(Failure::Credential));
     assert_eq!(c("gh: Not Found (HTTP 404)", Some(404)), Some(Failure::Coverage));
     assert_eq!(
