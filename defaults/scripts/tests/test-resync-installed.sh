@@ -58,7 +58,8 @@
 #       an update; a retired entry with no installed counterpart is a no-op
 #   (x2) the single-file consumer-install docs (#5264) with their defaults/
 #       source gone are not copied: listed -> a clean removal (exit 0, no
-#       "failed to copy", no PARTIAL REFRESH); unlisted -> left on disk (#15765)
+#       "failed to copy", no PARTIAL REFRESH); unlisted -> left on disk (#15765;
+#       .loom/README.md, whose source is defaults/.loom-README.md, #16001)
 # Untracked-.loom/-path remedy classification (#5983, #6613):
 #   (y) an untracked-and-unignored path under a pure-copy surface
 #       (.loom/hooks|scripts|roles|docs|runtimes|bin/) that still exists under
@@ -2332,12 +2333,15 @@ fi
 # it printed "failed to copy" and reported PARTIAL REFRESH (exit 1) for a file
 # the retirement pass then removed anyway. The commit subject is a routine
 # install subject so the local-fix guard (#7864) does not mask the copy path.
+# .loom/README.md (#16001) is the third of the same kind, installed from
+# defaults/.loom-README.md; its block was gated on the destination only.
 make_retired_single_file_docs_repo() { # <repo> ; writes NO retired list
     rm -rf "$1"
     mkdir -p "$1/defaults/scripts" "$1/.loom/scripts" "$1/.claude" "$1/.github"
     git -C "$1" init -q
     printf 'CLAUDE-README-OLD\n' > "$1/.claude/README.md"
     printf 'CONFIGURATION-OLD\n' > "$1/.github/CONFIGURATION.md"
+    printf 'LOOM-README-OLD\n' > "$1/.loom/README.md"
     printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "loom_source": "%s",\n  "installed_files": []\n}\n' \
         "$1" > "$1/.loom/install-metadata.json"
     git -C "$1" add -A >/dev/null 2>&1
@@ -2347,7 +2351,7 @@ make_retired_single_file_docs_repo() { # <repo> ; writes NO retired list
 # listed in defaults/.loom-retired.list -> a clean removal, nothing "failed".
 RETIRED_REPO4="$WORKDIR/retired-repo-single-file-docs"
 make_retired_single_file_docs_repo "$RETIRED_REPO4"
-printf '.claude/README.md\n.github/CONFIGURATION.md\n' > "$RETIRED_REPO4/defaults/.loom-retired.list"
+printf '.claude/README.md\n.github/CONFIGURATION.md\n.loom/README.md\n' > "$RETIRED_REPO4/defaults/.loom-retired.list"
 git -C "$RETIRED_REPO4" add -A >/dev/null 2>&1
 git -C "$RETIRED_REPO4" commit -qm "chore: retire the single-file docs" >/dev/null 2>&1
 
@@ -2355,20 +2359,20 @@ git -C "$RETIRED_REPO4" commit -qm "chore: retire the single-file docs" >/dev/nu
 # whose source is gone (a plan that says both is self-contradictory).
 OUT="$(cd "$RETIRED_REPO4" && bash "$SCRIPT" --dry-run 2>&1)"
 RC=$?
-if [[ $RC -eq 2 ]] && grep -q "would remove.*\.claude/README\.md" <<<"$OUT" && grep -q "would remove.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) --dry-run previews both retired single-file docs as 'would remove' (exit 2)"
+if [[ $RC -eq 2 ]] && grep -q "would remove.*\.claude/README\.md" <<<"$OUT" && grep -q "would remove.*\.github/CONFIGURATION\.md" <<<"$OUT" && grep -q "would remove.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) --dry-run previews all three retired single-file docs as 'would remove' (exit 2)"
 else
-    fail "(#15765) --dry-run did not preview both retired single-file docs (rc=$RC)"
+    fail "(#15765, #16001) --dry-run did not preview all retired single-file docs (rc=$RC)"
 fi
-if ! grep -q "would update.*\.claude/README\.md" <<<"$OUT" && ! grep -q "would update.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) --dry-run does not plan an update of a single-file doc whose source is gone"
+if ! grep -q "would update.*\.claude/README\.md" <<<"$OUT" && ! grep -q "would update.*\.github/CONFIGURATION\.md" <<<"$OUT" && ! grep -q "would update.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) --dry-run does not plan an update of a single-file doc whose source is gone"
 else
-    fail "(#15765) --dry-run planned an update of a retired single-file doc: $(grep "would update" <<<"$OUT")"
+    fail "(#15765, #16001) --dry-run planned an update of a retired single-file doc: $(grep "would update" <<<"$OUT")"
 fi
-if [[ -f "$RETIRED_REPO4/.claude/README.md" && -f "$RETIRED_REPO4/.github/CONFIGURATION.md" ]]; then
-    pass "(#15765) --dry-run left both single-file docs on disk"
+if [[ -f "$RETIRED_REPO4/.claude/README.md" && -f "$RETIRED_REPO4/.github/CONFIGURATION.md" && -f "$RETIRED_REPO4/.loom/README.md" ]]; then
+    pass "(#15765, #16001) --dry-run left all three single-file docs on disk"
 else
-    fail "(#15765) --dry-run deleted a single-file doc (preview only)"
+    fail "(#15765, #16001) --dry-run deleted a single-file doc (preview only)"
 fi
 
 # apply: removed, exit 0, and not one "failed to copy" / PARTIAL REFRESH line.
@@ -2379,15 +2383,15 @@ if [[ $RC -eq 0 ]]; then
 else
     fail "(#15765) apply with a listed retired single-file doc did not exit 0 (got $RC)"
 fi
-if [[ ! -e "$RETIRED_REPO4/.claude/README.md" && ! -e "$RETIRED_REPO4/.github/CONFIGURATION.md" ]]; then
-    pass "(#15765) apply removed both retired single-file docs"
+if [[ ! -e "$RETIRED_REPO4/.claude/README.md" && ! -e "$RETIRED_REPO4/.github/CONFIGURATION.md" && ! -e "$RETIRED_REPO4/.loom/README.md" ]]; then
+    pass "(#15765, #16001) apply removed all three retired single-file docs"
 else
-    fail "(#15765) apply left a retired single-file doc on disk"
+    fail "(#15765, #16001) apply left a retired single-file doc on disk"
 fi
-if grep -q "removed.*\.claude/README\.md" <<<"$OUT" && grep -q "removed.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) apply reports both single-file docs with the 'removed' verb"
+if grep -q "removed.*\.claude/README\.md" <<<"$OUT" && grep -q "removed.*\.github/CONFIGURATION\.md" <<<"$OUT" && grep -q "removed.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) apply reports all three single-file docs with the 'removed' verb"
 else
-    fail "(#15765) apply did not report the single-file docs as removed (out=$OUT)"
+    fail "(#15765, #16001) apply did not report the single-file docs as removed (out=$OUT)"
 fi
 if ! grep -q "failed to copy" <<<"$OUT"; then
     pass "(#15765) no spurious 'failed to copy' for a retired single-file doc"
@@ -2423,10 +2427,11 @@ else
     fail "(#15765) the run was reported as PARTIAL REFRESH: $(grep "PARTIAL REFRESH" <<<"$OUT")"
 fi
 if [[ "$(cat "$RETIRED_REPO5/.claude/README.md" 2>/dev/null)" == "CLAUDE-README-OLD" && \
-      "$(cat "$RETIRED_REPO5/.github/CONFIGURATION.md" 2>/dev/null)" == "CONFIGURATION-OLD" ]]; then
-    pass "(#15765) an unlisted single-file doc is left on disk, untouched"
+      "$(cat "$RETIRED_REPO5/.github/CONFIGURATION.md" 2>/dev/null)" == "CONFIGURATION-OLD" && \
+      "$(cat "$RETIRED_REPO5/.loom/README.md" 2>/dev/null)" == "LOOM-README-OLD" ]]; then
+    pass "(#15765, #16001) an unlisted single-file doc is left on disk, untouched"
 else
-    fail "(#15765) an unlisted single-file doc was removed or modified"
+    fail "(#15765, #16001) an unlisted single-file doc was removed or modified"
 fi
 
 # --- (#5980) crash-detection marker -------------------------------------------
