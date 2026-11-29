@@ -5114,14 +5114,207 @@ resolve_stash_cwd() {
 # running cwd). Leading `(`/`{`, `sudo`, and `VAR=val` env prefixes are
 # stripped; only a segment that STARTS with `git` or `gh pr checkout` counts,
 # so quoted text mentioning `git commit` is inert.
+# #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
+# 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
+# arm below walks them before matching `pr checkout`. Args are emitted with
+# tokens joined by \036 (PCMSEP) rather than spaces, so a quoted token that
+# CONTAINS spaces (`git checkout "file with spaces"`) survives the bash-side
+# re-split as one token.
+# Decode words once while their quotes are available. Consecutive literal
+# assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
-    BEGIN { curcwd = startcwd }
+    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
+    BEGIN {
+        PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); curcwd = startcwd
+        simple_list = 1; next_op = ";"
+    }
+    # Expand simple parameters only. Substituted bytes are data and never
+    # go back through quote removal or parameter expansion.
+    function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value) {
+        if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
+        out = q = ""
+        for (i = 1; i <= length(raw); i++) {
+            c = substr(raw, i, 1)
+            if (q == SQ) {
+                if (c == SQ) q = ""; else out = out c
+            } else if (c == DQ) {
+                q = (q == DQ ? "" : DQ)
+            } else if (c == SQ && q == "") {
+                q = SQ
+            } else if (c == "\\") {
+                tail = substr(raw, i + 1, 1)
+                if (tail == "") return UNKNOWN
+                if (q == "" || index(DQ "\\$`", tail)) { out = out tail; i++ }
+                else out = out c
+            } else if (c == "$") {
+                tail = substr(raw, i)
+                if (!match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                    # Special parameters, substitutions and dollar-prefixed
+                    # quotes are unsupported. Else the dollar is literal.
+                    after = substr(tail, 2, 1)
+                    if (after != "" && (index("{([0123456789@*#?$!-", after) ||
+                        (q == "" && (after == SQ || after == DQ)))) {
+                        return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+                    }
+                    out = out c
+                    continue
+                }
+                if (mode == "assignment") return UNKNOWN
+                name = substr(tail, 2, RLENGTH - 1)
+                i += RLENGTH - 1
+                # A simple expansion in an earlier argument cannot introduce
+                # shell syntax. Its value is immaterial when checking syntax.
+                if (mode == "syntax") continue
+                if (substr(name, 1, 1) == "{") name = substr(name, 2, length(name) - 2)
+                value = (name in binding ? binding[name] : UNKNOWN)
+                if (q == "" && value !~ /^[a-zA-Z0-9_.\/-]+$/ &&
+                    !(mode == "argument" && value == "" && out != "")) value = UNKNOWN
+                if (value == UNKNOWN && mode != "argument") return UNKNOWN
+                out = out value
+            } else if (c == "`" ||
+                       (mode == "assignment" && q == "" && c !~ /[a-zA-Z0-9_.\/-]/) ||
+                       (mode == "syntax" && q == "" && c !~ /[a-zA-Z0-9_.\/:@%+=,-]/)) {
+                return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+            } else out = out c
+        }
+        return (q == "" ? out : UNKNOWN)
+    }
+    # Multiple possible argv boundaries can reach the same word. Help must
+    # be established on every path there. Merging at the word index bounds
+    # the work even with many adjacent uncertain operands.
+    function pcm_reach(paths, at, help) {
+        if (!(at in paths) || !help) paths[at] = help
+    }
+    # Return true when every reachable interpretation is help (or, while
+    # scanning gh global options, does not invoke PR checkout at all).
+    # The help bit means "definitely true". A false or unknown explicit gh
+    # value clears it; a later known value can set it again.
+    function pcm_only_help(subcmd, first, last, initial,   paths, gh, leading, required, optional, longs, count, i, j, arg, flag, rest, help, width, opt) {
+        leading = (subcmd == "gh-global")
+        gh = (leading || subcmd == "gh-pr-checkout")
+        if (gh) {
+            required = "Rb"
+            count = split("--repo --branch --worktree", longs)
+        } else if (subcmd == "commit") {
+            required = "mFcCt"; optional = "Su"
+            count = split("--message --file --reedit-message --reuse-message --template --author --date --fixup --squash --trailer --cleanup --pathspec-from-file", longs)
+        } else if (subcmd == "checkout") {
+            required = "bB"
+            count = split("--orphan --conflict --pathspec-from-file", longs)
+        } else {
+            required = "cC"
+            count = split("--orphan --conflict --create --force-create", longs)
+        }
+        paths[first] = initial
+        for (i = first; i <= last; i++) {
+            if (!(i in paths)) continue
+            arg = argv[i]; help = paths[i]; width = 1
+            if (leading && arg !~ /^-/) {
+                if (arg == "pr" && i < last && argv[i+1] == "checkout" &&
+                    !pcm_only_help("gh-pr-checkout", i+2, last, help)) return 0
+                continue
+            }
+            if (arg == "--" && !leading) {
+                if (!help) return 0
+                continue
+            }
+            if (substr(arg, 1, 1) == UNKNOWN) return 0
+            if (arg == "--help") help = 1
+            else if (gh && arg ~ /^--help=/)
+                help = (substr(arg, 8) ~ /^(1|t|T|true|TRUE|True)$/)
+            else if (arg ~ /^--[^=]+$/) {
+                for (opt = 1; opt <= count; opt++)
+                    if (arg == longs[opt] || (!gh && index(longs[opt], arg) == 1)) {
+                        width = 2
+                        break
+                    }
+            } else if (arg ~ /^-[^-]/) {
+                for (j = 2; j <= length(arg); j++) {
+                    flag = substr(arg, j, 1); rest = substr(arg, j+1)
+                    if (index(required, flag)) {
+                        if (rest == "") width = 2
+                        # A wholly unknown suffix can be empty (consume the
+                        # next word) or nonempty (leave it in option position).
+                        else if (rest ~ /^\001+$/) pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (index(optional, flag)) break  # attached operand only
+                    if (flag == UNKNOWN) {
+                        # Unknown bundle text may contain a value-taking flag.
+                        if (gh) help = 0
+                        pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (flag == "h") {
+                        if (gh && substr(rest, 1, 1) == "=") {
+                            help = (substr(rest, 2) ~ /^(1|t|T|true|TRUE|True)$/)
+                            break
+                        }
+                        help = 1
+                    }
+                }
+            }
+            if (!gh && help) continue  # Git help cannot be turned off later.
+            pcm_reach(paths, i+width, help)
+        }
+        if (leading) return 1
+        return (!(last+1 in paths) || paths[last+1]) && (!(last+2 in paths) || paths[last+2])
+    }
+    # Recognize assignment-only segments, including literal export writes.
+    function pcm_assignments(words, n,   first, j, at, name, raw, value) {
+        first = (words[1] == "export" ? 2 : 1)
+        if (first > n) return 0
+        for (j = first; j <= n; j++)
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return 0
+        for (j = first; j <= n; j++) {
+            at = index(words[j], "=")
+            name = substr(words[j], 1, at - 1)
+            raw = unmask_ws(substr(words[j], at + 1))
+            value = pcm_word(raw, "assignment")
+            if (value == UNKNOWN) {
+                if (pcm_word(raw, "syntax") == UNKNOWN) return 0
+                delete binding[name]
+            } else binding[name] = value
+        }
+        return 1
+    }
+    # A plain command ends the current bindings but permits fresh ones later.
+    # With compound syntax or a shell builtin that can change how a later
+    # assignment behaves (e.g. readonly), the scanner cannot prove that write.
+    function pcm_plain_command(words, n,   j, cmd) {
+        cmd = words[1]
+        if (cmd !~ /^[a-zA-Z0-9_.\/:+-]+$/ || shell_words == "") return 0
+        if (index("\n" shell_words "\n", "\n" cmd "\n") &&
+            cmd !~ /^(:|cd|echo|false|printf|pwd|test|true|unset)$/) return 0
+        for (j = 2; j <= n; j++)
+            if (pcm_word(unmask_ws(words[j]), "syntax") == UNKNOWN) return 0
+        return 1
+    }
     {
         $0 = qsplit($0)
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
+            if (seg == "") continue
+            # Keep a trailing operator across physical lines, including blanks.
+            before = next_op
+            next_op = (i <= qsplit_nops ? qsplit_op[i] : ";")
+            inherit_bindings = previous_assignment && (before == ";" || before == "&&")
+            if (!inherit_bindings) for (name in binding) delete binding[name]
+            if (simple_list) {
+                m = split(mask_ws(seg), words, /[ \t]+/)
+                if (pcm_assignments(words, m)) {
+                    # Only an unconditional assignment sequence can supply
+                    # values past a statement boundary.
+                    previous_assignment = (before == ";" || before == "&" || inherit_bindings)
+                    continue
+                }
+                simple_list = pcm_plain_command(words, m)
+            }
+            previous_assignment = 0
             sub(/^[ \t(){]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             while (seg ~ /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/) sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/, "", seg)
@@ -5139,15 +5332,10 @@ resolve_primary_mutations() {
                 }
                 continue
             }
-            # `gh pr checkout <N>` (#14973): gh fetches the PR head into the
-            # checkout and moves it there. Resolved from the segment cwd (a
-            # `cd` prefix threads through above; gh has no -C option). Emitted
-            # with a marker subcmd the caller denies outright: gh has no
-            # path-restore or main/master-exception shape.
-            if (toks[1] == "gh" && m >= 3 && toks[2] == "pr" && toks[3] == "checkout") {
-                args = ""
-                for (j = 4; j <= m; j++) args = args (j > 4 ? " " : "") toks[j]
-                printf "%s\037gh-pr-checkout\037%s\n", curcwd, args
+            if (toks[1] == "gh") {
+                for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+                if (!pcm_only_help("gh-global", 2, m, 0))
+                    printf "%s\037gh-pr-checkout\037\n", curcwd
                 continue
             }
             if (toks[1] != "git") continue
@@ -5168,8 +5356,10 @@ resolve_primary_mutations() {
             if (k > m) continue
             sub_ = toks[k]
             if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") continue
+            for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+            if (pcm_only_help(sub_, k+1, m, 0)) continue
             args = ""
-            for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? " " : "") toks[j]
+            for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? PCMSEP : "") argv[j]
             printf "%s\037%s\037%s\n", gcwd, sub_, args
         }
     }'
@@ -7677,8 +7867,8 @@ fi
 _RM_SPAN_MARK=$'\036'
 # `cd` provenance marks (#15112), emitted by _extract_rm_targets_scan() AFTER
 # the span mark: `$_RM_CD_MARK<dir>$_RM_CD_MARK<target>` carries the directory a
-# preceding `cd` put in effect; `$_RM_CDUNRES_MARK<target>` says a preceding
-# `cd` could not be resolved. Neither is IFS whitespace, so the caller's
+# preceding `cd` put in effect; `$_RM_CDUNRES_MARK<why><target>` marks an
+# unresolved directory with a one-letter reason (#15218). Neither mark is IFS whitespace, so the caller's
 # `for target in $RM_TARGETS` word split is unaffected.
 _RM_CD_MARK=$'\037'
 _RM_CDUNRES_MARK=$'\035'
@@ -7716,7 +7906,12 @@ _extract_rm_targets_scan() {
     # the scanner prefixes it with the directory in effect:
     #   no `cd` seen before the rm       -> `<target>`                  (unchanged)
     #   `cd` resolved to an absolute dir -> `$_RM_CD_MARK<dir>$_RM_CD_MARK<target>`
-    #   `cd` could not be resolved       -> `$_RM_CDUNRES_MARK<target>`
+    #   `cd` could not be resolved       -> `$_RM_CDUNRES_MARK<why><target>`
+    # where <why> is ONE non-whitespace letter naming the reason (#15218), so the
+    # deny can say what actually went wrong: a non-literal cd argument, a
+    # session cwd that is not a plain absolute path, an unknown directory for
+    # a heredoc substitution, unsupported cd syntax or unparsed separators,
+    # or (c) anything else, e.g. a target carrying an internal mark byte.
     # The caller strips the prefix (after the #8217 span mark) and uses the
     # directory in place of $CWD. A `cd` argument is resolvable only when it is
     # a literal path (optionally quoted, `~`/`$HOME` expanded as the other
@@ -7726,8 +7921,8 @@ _extract_rm_targets_scan() {
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
     printf '%s' "$1" | awk -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
-        curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0
-        if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1 }
+        curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
+        if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
         sdepth = 0
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
@@ -7746,8 +7941,8 @@ _extract_rm_targets_scan() {
         # newline, `|`, `||` or `&` followed it) makes a relative base unknowable.
         wasbroken = (cdseen && !cdlink)
         cdseen = 1
-        # argbad: this cd has a non-literal argument (the deny message is then
-        # accurate). brokebase: every argument is literal but the base is
+        # argbad: keep the unresolved-directory deny for this cd. cdwhy
+        # carries its diagnostic. brokebase: the base of the literal path is
         # untrusted (a `;`/newline/`|`/`||`/`&` broke the link), so the target
         # falls back to the session-cwd verdict like main, not a false deny.
         argbad = 0; brokebase = 0
@@ -7757,22 +7952,32 @@ _extract_rm_targets_scan() {
         # option, and any other `-x` word is not a plain `cd <dir>`.
         while (k <= m && toks[k] ~ /^-[LPe@]+$/) k++
         if (k <= m && toks[k] == "--") k++
-        else if (k <= m && toks[k] ~ /^-./) { cdunres = 1; argbad = 1; return }
-        if (k > m || toks[k] == "-" || toks[k] == "") { cdunres = 1; argbad = 1; return }
+        else if (k <= m && toks[k] ~ /^-./) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
+        if (k > m || toks[k] == "-" || toks[k] == "") { cdunres = 1; argbad = 1; cdwhy = "a"; return }
         arg = expand_cd_arg(toks[k], home)
-        # Anything after the directory other than a redirection is not a plain
-        # `cd <dir>` (e.g. an unquoted space in the path): unresolved.
-        for (bad = k + 1; bad <= m; bad++)
-            if (toks[bad] != "" && toks[bad] !~ /^[0-9]*[<>&]/) { cdunres = 1; argbad = 1; return }
         cls = strip_cd_quoting(arg)
         # Literal paths only: no expansion/quote/escape/glob/tilde-user/space,
         # and no control bytes that collide with the output marks.
-        if (cls == "" || nonliteral(cls) || cls ~ /^~/) { cdunres = 1; argbad = 1; return }
+        if (cls == "" || nonliteral(cls) || cls ~ /^~/) {
+            cdunres = 1; argbad = 1
+            cdwhy = (toks[k] ~ /^[0-9]*[<>]/ ? "x" : "a")
+            return
+        }
+        # Extra words (including a separate redirection operand) can make
+        # even a literal directory ambiguous to this scanner.
+        for (bad = k + 1; bad <= m; bad++)
+            if (toks[bad] != "" && toks[bad] !~ /^[0-9]*[<>&]/) { cdunres = 1; argbad = 1; cdwhy = "x"; return }
         if (cls ~ /^\//) { curcwd = cls; cdunres = 0; return }
         # A relative join needs a literal base: a session cwd with whitespace or
         # quote/glob bytes would corrupt the word split in the caller.
         if (wasbroken) { cdunres = 1; brokebase = 1; return }
-        if (cdunres || curcwd == "" || curcwd !~ /^\// || nonliteral(curcwd)) { cdunres = 1; argbad = 1; return }
+        # An earlier unresolved cd keeps ITS reason (cdwhy); only a fresh failure
+        # here, a literal relative cd whose session cwd is not a plain absolute
+        # literal path, is the base-is-bad reason "b" (#15218).
+        if (cdunres || curcwd == "" || curcwd !~ /^\// || nonliteral(curcwd)) {
+            if (!cdunres) cdwhy = "b"
+            cdunres = 1; argbad = 1; return
+        }
         curcwd = curcwd "/" cls
     }
     {
@@ -7815,7 +8020,7 @@ _extract_rm_targets_scan() {
             if (lead > npush) lead = npush
             if (lead) {
                 sdepth++
-                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink
+                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
             }
             while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
             if (!sudo && seg ~ /^cd([ \t]|$)/) {
@@ -7833,6 +8038,8 @@ _extract_rm_targets_scan() {
                     cdunres = 1
                     # Literal args: separator adjacency alone -> the main-branch verdict.
                     if (!argbad && opsok) cdlink = 0
+                    # Reason "s": a literal cd whose operators could not be parsed.
+                    if (!argbad && !brokebase) cdwhy = "s"
                 }
             }
             else if (seg ~ /^rm([ \t]|$)/) {
@@ -7840,10 +8047,10 @@ _extract_rm_targets_scan() {
             }
             for (q = lead; q < npush; q++) {
                 sdepth++
-                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink
+                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
             }
             for (q = 0; q < npop && sdepth > 0; q++) {
-                curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]
+                curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 sdepth--
             }
         }
@@ -7860,7 +8067,7 @@ _extract_rm_targets_scan() {
             if (cdlink && !cdunres && curcwd ~ /^\//)
                 print mark CDM curcwd CDM toks[j]
             else if (cdlink || index(toks[j], CDM) > 0 || index(toks[j], UNRM) > 0)
-                print mark UNRM toks[j]
+                print mark UNRM (cdlink && cdunres && cdwhy != "" ? cdwhy : "c") toks[j]
             else
                 print mark toks[j]
         }
@@ -9931,6 +10138,7 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
         # (_rm_cd_unres). Everything downstream sees the plain token.
         _rm_cd_dir=""
         _rm_cd_unres=0
+        _rm_cd_why=""
         case "$target" in
             "$_RM_CD_MARK"*)
                 _rm_cd_dir="${target#"$_RM_CD_MARK"}"
@@ -9940,6 +10148,9 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
             "$_RM_CDUNRES_MARK"*)
                 _rm_cd_unres=1
                 target="${target#"$_RM_CDUNRES_MARK"}"
+                # One-letter reason the scanner attached (#15218).
+                _rm_cd_why="${target:0:1}"
+                target="${target:1}"
                 ;;
         esac
 
@@ -9994,13 +10205,23 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
             # the session cwd (#15112).
             ABS_PATH="$_rm_cd_dir/$_rmclassify"
         elif [[ "$_rm_cd_unres" == 1 ]] && rm_scope_repo_enabled; then
-            # A preceding `cd` could not be resolved, so "$CWD/<target>" would
-            # be a path computed from the wrong base. Fail closed and say so,
+            # The scanner could not establish a base for this relative target.
+            # Joining it to $CWD could produce a misleading path. Fail closed,
             # unless the target is `$`-rooted: those take the variable
             # fast-path/deny flow below, which never prints a cwd-joined path.
             mark_expandable_dollars "$target"
             if ! [[ "$_MARKED_TOKEN" == $'\001'* || "$_MARKED_TOKEN" == /$'\001'* ]]; then
-                deny "BLOCKED: rm target '${target}' is relative to a directory this guard could not resolve (guards.rmScope=repo). An earlier cd in the same command has an argument that is not a plain literal path (a variable, command substitution, glob, 'cd -', a bare 'cd', or a path with whitespace), so where '${target}' lands is unknown. Use a literal cd path, or an absolute rm target." "rm-scope-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN
+                # Name the condition that actually fired (#15218); the verdict
+                # and the tag are the same for every reason.
+                case "$_rm_cd_why" in
+                    a) _rm_cd_unres_why="An earlier cd in the same command has an argument that is not a plain literal path (a variable, command substitution, glob, 'cd -', a bare 'cd', or a path with whitespace), so where '${target}' lands is unknown. Use a literal cd path, or an absolute rm target." ;;
+                    b) _rm_cd_unres_why="The guard needs a plain absolute session working directory to resolve the relative cd path. Use an absolute cd path or an absolute rm target." ;;
+                    h) _rm_cd_unres_why="The command text contains the word 'cd', so the guard cannot establish the working directory of this heredoc command substitution. Use an absolute rm target." ;;
+                    x) _rm_cd_unres_why="The guard could not determine the directory from this cd syntax. Use an absolute rm target." ;;
+                    s) _rm_cd_unres_why="The guard could not parse the shell operators around cd to establish the working directory. Use an absolute rm target." ;;
+                    *) _rm_cd_unres_why="Use an absolute rm target." ;;
+                esac
+                deny "BLOCKED: rm target '${target}' is relative to a directory this guard could not resolve (guards.rmScope=repo). ${_rm_cd_unres_why}" "rm-scope-unresolved-var"  # scan-reads: COMMAND_ASK_SCAN
             fi
             [[ -n "$CWD" ]] && ABS_PATH="$CWD/$_rmclassify"
         elif [[ -n "$CWD" ]]; then
@@ -12416,10 +12637,20 @@ primary_checkout_target_is_path() {
 # same via gh. A target like that has no successful git meaning (a pathspec
 # matching no tracked file is an error), so denying it costs no working
 # invocation.
+# Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
+# owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
+# and a bare `git checkout -` (always the @{-1} previous-branch switch, even
+# when a file literally named `-` exists — only `git checkout -- -` restores
+# such a file). Quoted targets (`git checkout '*.md'`, `git checkout "path
+# with spaces"`, `git checkout 'main'`) are unquoted — and a `"$VAR"` target
+# fed by an earlier same-command literal assignment (`BR=main; git checkout
+# "$BR"`) is resolved — before the main/master, ref and path classification,
+# so a legitimate quoted restore or return-to-default is no longer misread as
+# the #14973 catch-all (a false deny).
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]]+pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
    && primary_checkout_mutation_guard_enabled; then
     while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
@@ -12433,28 +12664,36 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
         _pcm_parent=$(cd "$_pcm_cwd" 2>/dev/null && cd "$_pcm_common/.." 2>/dev/null && pwd -P) || continue
         [[ "$_pcm_top" == "$_pcm_parent" ]] || continue   # linked worktree: unaffected
 
-        read -r -a _pcm_t <<< "$_pcm_args"
+        # #15003: args arrive PCMSEP-joined (\036, see
+        # resolve_primary_mutations) so a quoted token containing spaces
+        # stays ONE field here; IFS is a non-whitespace separator, so read
+        # performs no whitespace trimming/collapsing on the tokens.
+        IFS=$'\036' read -r -a _pcm_t <<< "$_pcm_args"
         _pcm_deny=false
-        _pcm_help=false
         _pcm_dashdash=false
         _pcm_new=""        # branch named by -b/-B/-c/-C
         _pcm_makes=false   # creates/detaches
         _pcm_pos=""        # first positional
         _pcm_prev=""
         for _pcm_a in "${_pcm_t[@]}"; do
-            if [[ "$_pcm_prev" == "-b" || "$_pcm_prev" == "-B" || "$_pcm_prev" == "-c" || "$_pcm_prev" == "-C" ]]; then
-                _pcm_new="$_pcm_a"; _pcm_prev=""; continue
+            if [[ -n "$_pcm_prev" ]]; then
+                if [[ "$_pcm_prev" != operand ]]; then _pcm_new="$_pcm_a"; fi
+                _pcm_prev=""; continue
             fi
             case "$_pcm_a" in
-                -h|--help) _pcm_help=true ;;
                 --) _pcm_dashdash=true; break ;;
-                -b|-B|-c|-C) _pcm_makes=true; _pcm_prev="$_pcm_a" ;;
+                --pathspec-from-file|--conflict) _pcm_prev=operand ;;
                 --orphan|--detach|-d|--create|--force-create) _pcm_makes=true ;;
-                -*) ;;
+                -) [[ -z "$_pcm_pos" ]] && _pcm_pos="-" ;;
+                -?*)
+                    if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
+                        _pcm_makes=true
+                        _pcm_new="${BASH_REMATCH[1]}"
+                        [[ -n "$_pcm_new" ]] || _pcm_prev=branch
+                    fi ;;
                 *) [[ -z "$_pcm_pos" ]] && _pcm_pos="$_pcm_a" ;;
             esac
         done
-        [[ "$_pcm_help" == true ]] && continue
         _pcm_target="${_pcm_new:-$_pcm_pos}"
         _pcm_cmd="git $_pcm_sub"
         case "$_pcm_sub" in
@@ -12473,6 +12712,15 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
                 if [[ "$_pcm_target" == "main" || "$_pcm_target" == "master" ]]; then
                     :   # return to / refresh the default branch
                 elif [[ "$_pcm_makes" == true ]]; then
+                    _pcm_deny=true
+                elif [[ "$_pcm_pos" == *$'\001'* ]]; then
+                    _pcm_deny=true   # unresolved shell word cannot establish a literal path
+                elif [[ "$_pcm_pos" == "-" ]]; then
+                    # #15003: `git checkout -` always switches to @{-1} — git
+                    # treats a bare `-` as the previous branch even when a
+                    # file literally named `-` exists, so this is checked
+                    # BEFORE the path probe (restoring such a file takes
+                    # `git checkout -- -`, the dashdash early-continue above).
                     _pcm_deny=true
                 elif [[ -n "$_pcm_pos" ]] \
                      && (cd "$_pcm_cwd" 2>/dev/null && git rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1); then

@@ -41,26 +41,49 @@ pub fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Is `key` on the allowlist the renderers forward —
+/// `^(LOOM_[A-Za-z0-9_]*|GH_TOKEN|GITEA_TOKEN|FORGE_TOKEN)$`?
+///
+/// The `LOOM_` branch is greedy over `[A-Za-z0-9_]` and then must END. Because
+/// the end of the key is not in that character class the greedy match always
+/// stops at the first character outside it, so there is nothing for a
+/// backtracking engine to reconsider: the test is "everything between `LOOM_`
+/// and the first non-word character is word characters, and that character is
+/// the end of the key". `LOOM_` matches (the `*` accepts an empty run) and so
+/// did the shell's.
+///
+/// The one definition of "forwarded" in the crate (#15853): the line filter
+/// below, the `daemon update` harvest and the launchd drift check all ask this
+/// rather than each keeping a copy that drifts from the shell allowlist.
+#[must_use]
+pub(crate) fn is_forwarded_env_key(key: &str) -> bool {
+    matches!(key, "GH_TOKEN" | "GITEA_TOKEN" | "FORGE_TOKEN")
+        || key
+            .strip_prefix("LOOM_")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// [`is_forwarded_env_key`] minus `LOOM_DAEMON_SUPERVISOR`: the keys a rendered
+/// plist/unit may hand back. `loom-daemon-start.sh` hardcodes that one
+/// unconditionally, so the harvest never round-trips it
+/// (`lib/daemon-env-harvest.sh`'s `.key != "LOOM_DAEMON_SUPERVISOR"`) and the
+/// drift check never compares it — it cannot drift by definition.
+#[must_use]
+pub(crate) fn is_harvested_env_key(key: &str) -> bool {
+    key != "LOOM_DAEMON_SUPERVISOR" && is_forwarded_env_key(key)
+}
+
 /// Does a line match `^(LOOM_[A-Za-z0-9_]*|GH_TOKEN|GITEA_TOKEN|FORGE_TOKEN)=`?
 ///
-/// The `LOOM_` branch is greedy over `[A-Za-z0-9_]` and then requires `=`.
-/// Because `=` is not in that character class the greedy match always stops at
-/// the first character outside it, so there is nothing for a backtracking
-/// engine to reconsider: the test is "everything between `LOOM_` and the first
-/// non-word character is word characters, and that character is `=`".
+/// Everything before the FIRST `=` is the key, so the line test is the key
+/// allowlist (`is_forwarded_env_key`) applied to it and nothing more. A line
+/// with no `=` has no key to test.
 ///
 /// `LOOM_=x` matches (the `*` accepts an empty run) and so did the shell's.
 #[must_use]
 pub fn line_matches_forwarded_key(line: &str) -> bool {
-    if let Some(rest) = line.strip_prefix("LOOM_") {
-        let stop = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        return rest[stop..].starts_with('=');
-    }
-    line.starts_with("GH_TOKEN=")
-        || line.starts_with("GITEA_TOKEN=")
-        || line.starts_with("FORGE_TOKEN=")
+    line.split_once('=')
+        .is_some_and(|(key, _)| is_forwarded_env_key(key))
 }
 
 /// The `KEY=VALUE` text `env` would print for this process, in environ order.
@@ -139,6 +162,8 @@ mod tests {
         assert!(line_matches_forwarded_key("LOOM_A=1"));
         assert!(line_matches_forwarded_key("LOOM_=1"), "the `*` accepts empty");
         assert!(line_matches_forwarded_key("GH_TOKEN=x"));
+        assert!(line_matches_forwarded_key("GITEA_TOKEN=x"));
+        assert!(line_matches_forwarded_key("FORGE_TOKEN=x"));
         // `GH_TOKENX=` is not `GH_TOKEN=`: the alternation is followed by `=`.
         assert!(!line_matches_forwarded_key("GH_TOKENX=x"));
         // A hyphen is not in `[A-Za-z0-9_]`, so the greedy run stops there and
@@ -146,6 +171,38 @@ mod tests {
         assert!(!line_matches_forwarded_key("LOOM_A-B=1"));
         assert!(!line_matches_forwarded_key("PATH=/bin"));
         assert!(!line_matches_forwarded_key("XLOOM_A=1"), "`^` anchors it");
+        // No `=` at all: there is no key to test.
+        assert!(!line_matches_forwarded_key("LOOM_A"));
+    }
+
+    #[test]
+    fn the_shared_key_predicates_are_the_allowlist_with_and_without_the_supervisor_key() {
+        for key in [
+            "LOOM_WORK_FINDER",
+            "LOOM_",
+            "GH_TOKEN",
+            "GITEA_TOKEN",
+            "FORGE_TOKEN",
+        ] {
+            assert!(is_forwarded_env_key(key), "{key}");
+            assert!(is_harvested_env_key(key), "{key}");
+        }
+        for key in [
+            "PATH",
+            "HOME",
+            "LOOM-DASH",
+            "LOOM_A-B",
+            "XLOOM_A",
+            "GH_TOKENX",
+            "",
+        ] {
+            assert!(!is_forwarded_env_key(key), "{key}");
+            assert!(!is_harvested_env_key(key), "{key}");
+        }
+        // Forwarded by the renderers but never harvested or compared: the
+        // start wrapper hardcodes it.
+        assert!(is_forwarded_env_key("LOOM_DAEMON_SUPERVISOR"));
+        assert!(!is_harvested_env_key("LOOM_DAEMON_SUPERVISOR"));
     }
 
     #[test]

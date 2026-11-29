@@ -92,6 +92,13 @@ delivered. Resync never writes the consumer's `.claude/settings.json`.**
    only delimiter is the command-substring marker, which makes "preserve every
    consumer entry" depend on a string match (`ensure_project_hook_wiring`
    already documents a false-positive rewrite of hand-authored entries).
+   _(Amended 2026-11-28 by #15741: superseded for the project path — the
+   rewrite is now a whole-command equality test (`_phook_merge_one`'s
+   `upgrade_exact`) against exactly the two legacy bare commands earlier Loom
+   writers emitted (#6544's double-quoted form and its unquoted predecessor),
+   so a hand-authored entry is never rewritten and the false-positive no longer
+   applies. Recognition is still by substring; the rejection stands on the two
+   grounds that follow.)_
    Resync would dirty a committed file on every release, and a consumer edit
    during resync is a read-modify-write race with no lock.
 3. **A separate generated surface merged by Claude Code.** Adopted: it already
@@ -114,6 +121,6 @@ sources fire.
 
 - Related GitHub Issues: #11514, #11110 (parent), #11049 / PR #11082
   (roll-pause launch-time wiring), #11117 (umbrella), #11033 (drift report),
-  #4806, #6544
+  #4806, #6544, #15741 (equality-only project-path rewrite, see Alternative 2)
 - Related docs: [Runtime Adapter Contract](../../defaults/docs/runtime-adapters.md)
   § "Hook settings ownership"

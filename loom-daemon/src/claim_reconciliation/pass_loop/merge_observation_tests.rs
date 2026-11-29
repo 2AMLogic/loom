@@ -479,7 +479,7 @@ fn records_round_trip_and_corruption_reads_as_unobserved() {
         merged_at: MERGED_AT.into(),
         branch: "feature/issue-42".into(),
         body: "Part of #5".into(),
-        observed_at: MERGED_AT.into(),
+        observed_at: now_timestamp(),
         done: vec![PARTIAL_RESET.into()],
     };
     assert!(!rec.complete());
@@ -827,6 +827,30 @@ fn unverified_out_of_band_ac_holds_the_issue_open() {
     ));
 }
 
+/// #13900, carried over from `test-classify-ac-verification.sh` Test 23 when
+/// #14905 retired Champion's own `hold_issue_on_unverified_ac` block: the hold
+/// notice shows the evidence-marker SHAPE with a `<head>` placeholder and names
+/// the real head only in prose. A rendered `sha=<head literal>` marker would be
+/// read by the classifier (issue comments are its evidence corpus) as proof the
+/// out-of-band step ran, and the hold would satisfy itself.
+#[test]
+fn the_hold_notice_never_embeds_a_live_ac_verified_marker() {
+    let (mut f, dir) = close_target_fixture();
+    f.classify
+        .insert("h1".into(), (12, "next run\tConfirm on the next real run".into()));
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    let notice = f.issue("3").comments[0].clone();
+    // The marker shape is shown to the human ...
+    assert!(notice.contains("<!-- loom:ac-verified sha=<head> -->"), "{notice}");
+    // ... every occurrence of the marker prefix is the placeholder, never the head ...
+    for part in notice.split("loom:ac-verified sha=").skip(1) {
+        assert!(part.starts_with("<head>"), "live-looking marker in hold notice: {notice}");
+    }
+    // ... and the real head is still named, in prose.
+    assert!(notice.contains("merged head `h1`"), "{notice}");
+}
+
 #[test]
 fn a_marker_for_a_different_head_holds_like_a_missing_one() {
     let (mut f, dir) = close_target_fixture();
@@ -983,12 +1007,13 @@ fn a_partial_failure_resumes_from_the_last_completed_pass() {
         merged_at: MERGED_AT.into(),
         branch: "feature/issue-42".into(),
         body: f.merged[0].body.clone(),
-        observed_at: MERGED_AT.into(),
+        observed_at: now_timestamp(),
         done: Vec::new(),
     };
     rec.mark(PARTIAL_RESET);
     store.store(&rec).unwrap();
-    run(&f, &store, false);
+    let stats = run(&f, &store, false);
+    assert_eq!(stats.records_expired, 0);
     assert_eq!(f.comment_count("5"), 1);
     assert!(store.load(9).unwrap().complete());
 }
@@ -1061,7 +1086,10 @@ fn the_branch_derived_close_defers_on_an_unreadable_reopen_timeline() {
     assert!(store.load(9).unwrap().complete());
 }
 
-fn rec_for(pr: u64, observed_at: &str, done: &[&str]) -> MergeRecord {
+/// A stored record for PR `pr` with the `done` passes marked, first observed
+/// `age` before now: the reclamation sweep compares that stamp with the
+/// clock, so it is derived here rather than passed in as text.
+fn rec_for(pr: u64, age: chrono::Duration, done: &[&str]) -> MergeRecord {
     MergeRecord {
         repo: "o/r".into(),
         pr,
@@ -1070,7 +1098,7 @@ fn rec_for(pr: u64, observed_at: &str, done: &[&str]) -> MergeRecord {
         merged_at: MERGED_AT.into(),
         branch: "feature/issue-42".into(),
         body: String::new(),
-        observed_at: observed_at.to_string(),
+        observed_at: (chrono::Utc::now() - age).to_rfc3339(),
         done: done.iter().map(|s| (*s).to_string()).collect(),
     }
 }
@@ -1080,11 +1108,11 @@ fn an_expired_incomplete_record_is_dropped_and_young_or_complete_survive() {
     let f = FakeForge::default();
     let dir = tempfile::tempdir().unwrap();
     let store = RecordStore::for_root(dir.path());
-    let week_ago = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
-    let now = chrono::Utc::now().to_rfc3339();
-    store.store(&rec_for(20, &week_ago, &PASSES)).unwrap();
-    store.store(&rec_for(21, &week_ago, &[])).unwrap();
-    store.store(&rec_for(22, &now, &[])).unwrap();
+    let week_ago = chrono::Duration::days(8);
+    let fresh = chrono::Duration::zero();
+    store.store(&rec_for(20, week_ago, &PASSES)).unwrap();
+    store.store(&rec_for(21, week_ago, &[])).unwrap();
+    store.store(&rec_for(22, fresh, &[])).unwrap();
     let stats = run(&f, &store, false);
     // Only the expired incomplete record is reclaimed (#15145): the
     // complete one keeps making its merge invisible, the young one is
@@ -1921,7 +1949,7 @@ fn records_completed_before_this_pass_get_their_cleanup() {
         merged_at: MERGED_AT.into(),
         branch: "feature/issue-42".into(),
         body: String::new(),
-        observed_at: MERGED_AT.into(),
+        observed_at: now_timestamp(),
         done: vec![
             PARTIAL_RESET.to_string(),
             CLOSE_CHECK.to_string(),
@@ -1937,6 +1965,7 @@ fn records_completed_before_this_pass_get_their_cleanup() {
     let world = world_for(&host, false, &landed);
     let stats = run_pass(&f, &world, &store, false, || false);
     assert_eq!(stats.merges_seen, 0);
+    assert_eq!(stats.records_expired, 0);
     assert_eq!(stats.records_completed, 1);
     assert!(host.gone(ISSUE_WT) && host.gone(JUDGE_WT));
     assert!(store.load(9).unwrap().complete());
@@ -1960,4 +1989,68 @@ fn the_ladder_answer_maps_onto_the_cleanup_fact() {
     // the shell's rc treated them the same way.
     assert!(!landed_from_answer(mk(Verdict::NotLanded, Evidence::MergedHeadMismatch)).landed);
     assert!(!landed_from_answer(mk(Verdict::Unknown, Evidence::Inconclusive)).landed);
+}
+
+/// `GhForge` runs its bookkeeping I/O on the shared `SystemHost` (#15641)
+/// and keeps its own per-PR commit-message memo: one fetch per PR, however
+/// many passes ask, every call from the workspace root.
+#[test]
+#[serial_test::serial]
+fn ghforge_shares_the_bookkeeping_host_and_memos_commit_messages_per_pr() {
+    use crate::gh_invocation::test_support::{calls, rows_after, stub};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("gh.log");
+    let gh = stub(
+        dir.path(),
+        "gh-forge",
+        r#"printf '%s\n' "$PWD $*" >> "@LOG@"
+case "$1 $2" in
+  "api repos/o/r/pulls/9/commits") echo '[{"commit":{"message":"a"}}]' ;;
+  "api repos/o/r/pulls/10/commits") echo '[{"commit":{"message":"b"}}]' ;;
+  "api repos/o/r/issues/5/timeline?per_page=100") echo '[{"event":"labeled"}]' ;;
+esac"#
+            .replace("@LOG@", &log.display().to_string())
+            .as_str(),
+    );
+    let forge = GhForge::new(&gh, dir.path());
+    let rows = rows_after(|| {
+        assert_eq!(forge.commit_messages("o/r", "9"), "a");
+        assert_eq!(forge.commit_messages("o/r", "9"), "a");
+        assert_eq!(forge.commit_messages("o/r", "10"), "b");
+        assert_eq!(
+            forge.label_events("o/r", "5").as_deref().map(str::trim),
+            Some(r#"[{"event":"labeled"}]"#)
+        );
+        assert_eq!(forge.read_issue("o/r", "5"), "");
+        assert_eq!(forge.issue_kind("o/r", "5"), "");
+        assert!(forge.close_issue("o/r", "5", "closed by the merge"));
+    });
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("/commits")).count(),
+        2,
+        "one fetch per PR: {lines:?}"
+    );
+    let root = dir.path().canonicalize().unwrap();
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with(&root.display().to_string())),
+        "{lines:?}"
+    );
+    for (op, n) in [
+        ("merged_obs.commits", 2),
+        ("merged_obs.timeline", 1),
+        ("merged_obs.issue_read", 1),
+        ("merged_obs.issue_kind", 1),
+        ("merged_obs.issue_close", 1),
+    ] {
+        assert_eq!(calls(&rows, op), n, "{op}: {rows:?}");
+    }
+    assert_eq!(calls(&rows, "post_merge.issue_close"), 0, "{rows:?}");
 }
