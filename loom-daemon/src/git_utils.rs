@@ -28,11 +28,7 @@ pub fn git_run(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 /// Capture the current HEAD commit hash
 pub fn get_current_commit(working_dir: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    let output = git_run(working_dir, &["rev-parse", "HEAD"]).ok()?;
 
     if output.status.success() {
         let commit = String::from_utf8(output.stdout).ok()?.trim().to_string();
@@ -48,11 +44,7 @@ pub fn get_current_commit(working_dir: &Path) -> Option<String> {
 
 /// Check if a directory is a git repository
 pub fn is_git_repo(working_dir: &Path) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(working_dir)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    git_run(working_dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
 }
 
 /// Local lines-added/lines-removed for `working_dir`'s current branch against
@@ -70,11 +62,7 @@ pub fn diff_stat_since_merge_base(working_dir: &Path, base_ref: &str) -> Option<
     if !is_git_repo(working_dir) {
         return None;
     }
-    let merge_base_output = Command::new("git")
-        .args(["merge-base", "HEAD", base_ref])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    let merge_base_output = git_run(working_dir, &["merge-base", "HEAD", base_ref]).ok()?;
     if !merge_base_output.status.success() {
         return None;
     }
@@ -134,11 +122,7 @@ pub fn diff_stat_against_mainline(working_dir: &Path) -> Option<(i64, i64)> {
 /// shared history).
 fn merge_base_with_mainline(working_dir: &Path) -> Option<String> {
     for base_ref in mainline_candidates(working_dir) {
-        let merge_base_output = Command::new("git")
-            .args(["merge-base", "HEAD", &base_ref])
-            .current_dir(working_dir)
-            .output()
-            .ok()?;
+        let merge_base_output = git_run(working_dir, &["merge-base", "HEAD", &base_ref]).ok()?;
         if merge_base_output.status.success() {
             let merge_base = String::from_utf8(merge_base_output.stdout)
                 .ok()?
@@ -232,11 +216,7 @@ fn parse_numstat_rows(stdout: &str) -> Vec<GitDiffRow> {
 /// directory that is not a git repo), or prints output that is not UTF-8.
 #[must_use]
 fn diff_rows_between(working_dir: &Path, before: &str, after: &str) -> Option<Vec<GitDiffRow>> {
-    let output = Command::new("git")
-        .args(["diff", "--numstat", "-z", before, after])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    let output = git_run(working_dir, &["diff", "--numstat", "-z", before, after]).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -264,7 +244,7 @@ mod tests {
     // default parallel-thread execution (2 then 3 failures on the *same*
     // commit across two consecutive full-suite runs), always passing in
     // isolation. The shared resource is not anything in this module — every
-    // `git` invocation below already pins its own `current_dir` per-`Command`
+    // `git` invocation below already pins its own working directory (`git -C`)
     // — it is the **process-global environment** (`std::env::set_var` /
     // `remove_var`), which dozens of tests elsewhere in this crate's single
     // test binary mutate concurrently (most heavily `LOOM_CONFIG_DEFAULTS_FILE`,
@@ -359,6 +339,18 @@ mod tests {
     fn diff_stat_since_merge_base_is_none_outside_a_git_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(diff_stat_since_merge_base(dir.path(), "main"), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn probes_answer_none_and_false_for_a_nonexistent_directory() {
+        let missing = Path::new("/nonexistent/loom-git-utils");
+
+        assert!(!is_git_repo(missing));
+        assert_eq!(get_current_commit(missing), None);
+        assert_eq!(diff_stat_against_mainline(missing), None);
+        assert_eq!(diff_stat_since_merge_base(missing, "main"), None);
+        assert_eq!(diff_rows_against_mainline(missing), None);
     }
 
     #[test]

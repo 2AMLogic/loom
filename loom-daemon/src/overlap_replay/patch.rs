@@ -131,11 +131,7 @@ pub enum CoordinateBasis {
 
 /// Run `git` in `repo`, capturing stdout; `Err` on non-zero exit.
 pub fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
+    let out = crate::git_utils::git_run(repo, args)
         .map_err(|e| anyhow::anyhow!("running git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!(
