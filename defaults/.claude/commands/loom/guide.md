@@ -3116,7 +3116,7 @@ verify_plan_provenance() {
         openpr_inv=$("$GH_READ" pr list --state open --limit 200 \
           --json number,title,labels,isDraft,headRefName,isCrossRepository,body,closingIssuesReferences \
           --jq 'sort_by(.number)') || return 1
-        [ -n "${openpr_inv//[[:space:]]/}" ] || {
+        [[ "$openpr_inv" =~ [^[:space:]] ]] || {
           echo "provenance: cannot verify open-PR linkage of #$num in $GUIDE_REPO" >&2; return 1; }
       fi
       ann="$(printf '%s' "$openpr_inv" | open_pr_linkage_rows | open_pr_annotation "$num")"
@@ -3136,7 +3136,7 @@ verify_plan_provenance() {
       # jq 1.6 exits 0 on zero-byte or whitespace-only input without consuming
       # a JSON value, which would leave refs empty and accept a bare title:
       # require an actual JSON value for the matching PR first (#14575).
-      [ -n "${approved_json//[[:space:]]/}" ] || {
+      [[ "$approved_json" =~ [^[:space:]] ]] || {
         echo "provenance: cannot verify closing refs of #$num in $GUIDE_REPO" >&2; return 1
       }
       refs=$(jq -er --argjson n "$num" '.[] | select(.number == $n) | .closingIssuesReferences
