@@ -811,32 +811,142 @@ fn the_open_pr_listing_is_shed_not_sent_to_the_writer_when_readers_are_out_of_bu
     assert!(log_lines(&log).is_empty(), "the writer was not asked");
 }
 
+/// Whether a conditional read's error is the router's shed
+/// ([`store::ReadShed`]): nothing was sent, and the read has no answer.
+fn is_shed<T>(r: Result<T>) -> bool {
+    r.is_err_and(|e| e.downcast_ref::<store::ReadShed>().is_some())
+}
+
+/// Every reader out of budget: what the router answers a read it sheds
+/// before any request (W4-C's headroom reserve, or a live rate limit).
+fn out_of_budget() -> crate::forge_identity::RouteDecision {
+    use crate::forge_identity::{ExhaustCause, RouteDecision};
+    RouteDecision::Exhausted {
+        until: SystemTime::now() + Duration::from_secs(1800),
+        cause: ExhaustCause::Budget,
+    }
+}
+
 /// #12315: `pull_state_cached_as` and `pull_files_cached_as` are the write
-/// gates of the claim-reconciliation passes (every decision re-reads the PR it
-/// acts on through them), so they must stay [`ReadClass::Gate`] — never shed
-/// when the readers are out of budget. No site here sets a class: they ride
-/// the [`store::ConditionalRead`] default, so pin both the default and that
-/// no function building a read for them (the files walk, #15877) or for the
-/// lane's comment pages (#15877) downgrades it with `.deferrable(..)`.
+/// gates of the claim-reconciliation passes (every decision re-reads the PR
+/// it acts on through them), so every default entry point here must stay
+/// [`ReadClass::Gate`]: it takes any usable reader, whatever its projected
+/// budget, and the headroom reserve never sheds it. Proven on the route
+/// (#15928) rather than by reading the source: with the router recording,
+/// each default entry point asks for a `Gate` route, and only an explicit
+/// `_deferrable` entry point carries another class — exactly the one its
+/// caller passed.
 #[test]
 fn the_per_pr_write_gate_reads_are_gate_class() {
-    use crate::forge_identity::ReadClass;
+    use crate::forge_identity::{ReadClass, RouteRequest};
+    use std::cell::RefCell;
+    use std::rc::Rc;
     let site = store::ConditionalRead::new("test", ops::PR_VIEW_STATE);
     assert_eq!(site.class, ReadClass::Gate, "the conditional-read default must stay Gate");
+    assert_eq!(site.deferrable(ReadClass::Hygiene).class, ReadClass::Hygiene);
 
-    let src = include_str!("forge_pull_listing.rs");
-    for name in [
-        "pub fn pull_state_cached_as",
-        "fn walk_file_pages",
-        "pub fn pull_comments_cached_as",
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_fake_gh(dir.path(), 0);
+    let seen: Rc<RefCell<Vec<(String, ReadClass)>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorder = seen.clone();
+    let _route = store::install_test_route(move |req: &RouteRequest<'_>| {
+        recorder
+            .borrow_mut()
+            .push((req.affinity_key.unwrap_or_default().to_string(), req.class));
+        out_of_budget()
+    });
+    let cwd = Some(dir.path());
+    let repo = format!("acme/pull-gates-{}", std::process::id());
+
+    // The default entry points: each is shed when every reader is out of
+    // budget (#12394, like any read), and each asked for a `Gate` route.
+    assert!(is_shed(pull_state_cached_as("test", &gh, cwd, Some(&repo), 42)));
+    assert!(is_shed(pull_files_cached_as("test", &gh, cwd, Some(&repo), 42)));
+    assert!(is_shed(list_open_pulls_cached_as("test", &gh, cwd, Some(&repo), 1)));
+    assert!(is_shed(pull_file_records_cached_as("test", &gh, cwd, Some(&repo), 42)));
+    assert!(is_shed(pull_comments_cached_as("test", &gh, cwd, Some(&repo), 42)));
+    let recorded = seen.borrow();
+    assert_eq!(recorded.len(), 5, "one route per read: {recorded:?}");
+    assert!(
+        recorded.iter().all(|(_, class)| *class == ReadClass::Gate),
+        "a default entry point asked for another class: {recorded:?}"
+    );
+    drop(recorded);
+
+    // Only an explicit deferrable entry point carries another class, and it
+    // carries exactly the one its caller passed.
+    for class in [
+        ReadClass::Hygiene,
+        ReadClass::Observability,
+        ReadClass::Gate,
     ] {
-        let start = src.find(name).unwrap_or_else(|| panic!("{name} moved"));
-        let body = &src[start..];
-        let body = &body[..body.find("\n}\n").expect("function end")];
-        assert!(body.contains("ConditionalRead::new("), "{name} no longer builds a read site");
-        assert!(
-            !body.contains(".deferrable("),
-            "{name} is a write gate and must stay ReadClass::Gate"
-        );
+        seen.borrow_mut().clear();
+        assert!(is_shed(list_open_pulls_cached_deferrable(
+            "test",
+            &gh,
+            cwd,
+            Some(&repo),
+            1,
+            class
+        )));
+        assert!(is_shed(pull_file_records_cached_deferrable(
+            "test",
+            &gh,
+            cwd,
+            Some(&repo),
+            42,
+            class
+        )));
+        assert!(is_shed(pull_comments_cached_deferrable(
+            "test",
+            &gh,
+            cwd,
+            Some(&repo),
+            42,
+            class
+        )));
+        let recorded = seen.borrow();
+        assert_eq!(recorded.len(), 3, "{class:?}: {recorded:?}");
+        assert!(recorded.iter().all(|(_, asked)| *asked == class), "{class:?}: {recorded:?}");
     }
+    assert!(log_lines(&log).is_empty(), "a shed sends no request");
+}
+
+/// #15928: a shed deferrable read is an error even when the cache is warm —
+/// a background caller's pass fails closed (nothing selected, nothing
+/// settled) instead of answering from the last `200` — and the same read is
+/// served again, as a `304`, once a reader has headroom.
+#[cfg(unix)]
+#[test]
+fn a_shed_hygiene_read_is_an_error_even_with_a_warm_cache() {
+    use crate::forge_identity::ReadClass;
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_fake_gh(dir.path(), 2);
+    let repo = format!("acme/pulls-hygiene-{}", std::process::id());
+    let listing = || {
+        list_open_pulls_cached_deferrable(
+            "test",
+            &gh,
+            Some(dir.path()),
+            Some(&repo),
+            3,
+            ReadClass::Hygiene,
+        )
+    };
+    let warm = listing().unwrap();
+    assert_eq!(warm.len(), 2);
+    let sent = log_lines(&log).len();
+
+    let route = store::install_test_route(|_| out_of_budget());
+    assert!(is_shed(listing()), "a warm cache does not answer a shed read");
+    assert_eq!(log_lines(&log).len(), sent, "nothing was sent");
+    drop(route);
+
+    assert_eq!(
+        listing().unwrap(),
+        warm,
+        "served again, from the ETag, once a reader has headroom"
+    );
+    let lines = log_lines(&log);
+    assert!(lines[sent].contains(r#"If-None-Match: W/"p1""#), "{lines:?}");
 }
