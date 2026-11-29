@@ -247,6 +247,24 @@ pub(crate) enum ForgeAction {
         max_points: u32,
     },
 
+    /// `forge pr-stack <PR> [--repo OWNER/REPO]` / `forge pr-stack --roots`
+    /// (#15970) — the read-only resolver for a stack of open PRs (each
+    /// member targeting the previous one's branch). Given ANY member, names
+    /// the root, the members and tips behind it, the lines the heaviest tip
+    /// is off the default branch, and the root's state (`draft`, `unlabelled`,
+    /// `conflicting`, and which lane owns it); `--roots` lists every stack
+    /// whose root cannot progress, one line per stack.
+    ///
+    /// Prints one `LOOM-PR-STACK state=stacked …` line per stack, or
+    /// `LOOM-PR-STACK state=no-stack pr=<N>` for a flat PR, and exits `0` for
+    /// both. Exits `5` with nothing on stdout when it could not answer (a
+    /// forge read failed, the PR is not open, a cycle, a stack over 50
+    /// members) — never a `no-stack` — and `3` on Gitea. A caller keys on
+    /// the stdout line and must not merge on a non-zero exit. See
+    /// `crate::forge_pr_stack`.
+    #[command(name = "pr-stack")]
+    PrStack(crate::forge_pr_stack::Args),
+
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
     /// (#13274) — journal a Judge approval refused by the exact-head CI gate
     /// so the step's `pass.verdict` carries it. Best-effort: always exits 0,
@@ -1221,6 +1239,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
+        ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),
         ForgeAction::IsFleet { login } => return super::forge_identity_cmd::is_fleet(&login),
         ForgeAction::Identities { json } => return super::forge_identity_cmd::identities(json),
         ForgeAction::Calls(args) => return super::forge_calls_cmd::handle(args),

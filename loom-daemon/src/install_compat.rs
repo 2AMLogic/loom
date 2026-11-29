@@ -419,6 +419,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge priority-labels",
     "forge rebase-guard",
     "forge pr-congestion",
+    "forge pr-stack",
     "forge wait-checks",
     "forge check-claim",
     "forge check-branch",

@@ -155,6 +155,7 @@ impl ForgeAction {
             | Self::PriorityLabels(_)
             | Self::RebaseGuard(_)
             | Self::PrCongestion { .. }
+            | Self::PrStack(_)
             | Self::JournalCiRefusal { .. }
             | Self::WaitChecks { .. }
             | Self::Rerun { .. }
@@ -228,6 +229,7 @@ impl ForgeAction {
             Self::PriorityLabels(_) => "priority-labels",
             Self::RebaseGuard(_) => "rebase-guard",
             Self::PrCongestion { .. } => "pr-congestion",
+            Self::PrStack(_) => "pr-stack",
             Self::JournalCiRefusal { .. } => "journal-ci-refusal",
             Self::WaitChecks { .. } => "wait-checks",
             Self::Rerun { .. } => "rerun",

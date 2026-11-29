@@ -34,7 +34,7 @@ fn argv_for(path: &[&str], cmd: &Command) -> Vec<String> {
         }
     }
     // `required_unless_present` is conditional, so `is_required_set` misses it.
-    if path == ["rerun"] {
+    if path == ["rerun"] || path == ["pr-stack"] {
         argv.push("1".into());
     }
     argv
