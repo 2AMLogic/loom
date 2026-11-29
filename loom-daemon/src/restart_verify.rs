@@ -652,7 +652,11 @@ pub fn supervised_pid(supervisor: Supervisor) -> (Option<u32>, bool) {
 /// put a credential on stderr (#14175). Nested `{ ... }` inside the block are
 /// tracked by depth; an unterminated block drops everything after it
 /// (fail closed).
-fn redact_environment_blocks(text: &str) -> Vec<String> {
+///
+/// The one redactor behind every `launchctl print` diagnostic snapshot —
+/// [`log_one_diagnostic`] here and `daemon_update::restart::log_launchd_diagnostics`,
+/// the sink #14175 missed (#15853) — so a fix to it cannot leave a copy behind.
+pub(crate) fn redact_environment_blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     for line in text.lines() {
