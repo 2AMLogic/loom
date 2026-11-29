@@ -82,7 +82,7 @@ pub mod ingest;
 #[path = "forge_call_stats_ops.rs"]
 pub mod ops;
 #[path = "forge_call_stats_sink.rs"]
-mod sink;
+pub(crate) mod sink;
 use crate::types::{ForgeBudgetReading, ForgeCallCounts, ForgeCallsStatus, ForgeOperationCounts};
 pub use ops::ForgeOp;
 use sink::{append, read_since};
