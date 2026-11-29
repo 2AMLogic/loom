@@ -3837,9 +3837,11 @@ use skip_counters::{
 pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
-// `role_runner/ratification_lane.rs`.
+// `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
+// `role_runner/ratification_gate.rs` (#15870).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
+pub mod ratification_gate;
 pub mod ratification_lane;
 pub mod ratification_settled;
 

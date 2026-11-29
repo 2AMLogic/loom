@@ -326,11 +326,13 @@ fn systemctl_value(property: &str, unit: &str) -> Option<String> {
 /// The `awk -F'= ' '/^[[:space:]]*pid = /{gsub(/[^0-9]/, "", $2); print $2; exit}'`
 /// the script used on `launchctl print` output.
 ///
-/// Reproduced rather than delegated to [`crate::restart_verify::parse_launchctl_pid`]:
-/// this one returns the digits as a STRING, including the empty string a
-/// `pid = ` line with no digits would yield, and the caller compares it to the
-/// pre-restart value textually. A typed `Option<u32>` collapses "no pid line"
-/// and "a pid line with nothing parseable" into the same answer.
+/// The raw-digits primitive every `pid = ` reader in the crate is derived from
+/// (#15853). It returns the digits as a STRING, including the empty string a
+/// `pid = ` line with no digits yields, and the caller here compares it to the
+/// pre-restart value textually — a typed `Option<u32>` collapses "no pid line"
+/// and "a pid line with nothing parseable" into the same answer. The typed
+/// readers ([`crate::restart_verify::parse_launchctl_pid`], and through it
+/// `daemon start` and the liveness probe) parse that string themselves.
 #[must_use]
 pub fn parse_launchctl_pid(output: &str) -> Option<String> {
     for line in output.lines() {
