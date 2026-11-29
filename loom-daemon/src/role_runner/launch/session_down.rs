@@ -36,7 +36,9 @@ pub(super) fn reason_in(contents: &str, tick_anchor: &str) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::role_tick_telemetry::is_session_down_reason as is_session_down;
+    use crate::role_tick_telemetry::{
+        is_session_down_reason as is_session_down, session_refusal_account,
+    };
 
     const ANCHOR: &str = "=== tick 1 ===";
 
@@ -48,7 +50,7 @@ mod tests {
         );
         let reason = reason_in(&log, ANCHOR).unwrap();
         assert!(is_session_down(&reason));
-        assert!(reason.contains("agent-1"));
+        assert_eq!(session_refusal_account(&reason), Some("agent-1"), "{reason}");
     }
 
     #[test]

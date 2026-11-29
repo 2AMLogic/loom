@@ -43,6 +43,7 @@
 //! never fails, blocks on, or retries the invocation itself.
 
 use super::{GhInvocation, ParentContext};
+use crate::forge_call_stats::sink::append_hourly;
 use crate::proc_exec::{Completion, ExecError};
 use crate::telemetry::trace::journal::Journal;
 use crate::telemetry::trace::{
@@ -50,7 +51,6 @@ use crate::telemetry::trace::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -702,7 +702,7 @@ impl FailureRecord {
 /// Append `record` to the host sink. Never fails the caller.
 pub fn record_failure(record: &FailureRecord) {
     if let Some(dir) = record_dir() {
-        if let Err(e) = append(&dir, record) {
+        if let Err(e) = append_hourly(&dir, "failures-", RETAIN_HOURS, record.t, record) {
             log::debug!("gh_invocation: failure record to {} not written: {e}", dir.display());
         }
     }
@@ -733,55 +733,6 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_test_record_dir(dir: Option<PathBuf>) {
     TEST_RECORD_DIR.with(|d| *d.borrow_mut() = dir);
-}
-
-fn record_file(dir: &Path, hour: i64) -> PathBuf {
-    dir.join(format!("failures-{hour}.jsonl"))
-}
-
-fn append(dir: &Path, record: &FailureRecord) -> std::io::Result<()> {
-    // Same owner-only rules as the ETag store: a 0700 dir we own, 0600 files.
-    if !crate::forge_etag_store::private_dir(dir, true) {
-        return Err(std::io::Error::other("untrusted record dir"));
-    }
-    let mut buf = serde_json::to_vec(record)?;
-    buf.push(b'\n');
-    let hour = record.t.div_euclid(3600);
-    let path = record_file(dir, hour);
-    let mut create = std::fs::OpenOptions::new();
-    create.append(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
-    let (mut file, fresh) = match create.open(&path) {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            (std::fs::OpenOptions::new().append(true).open(&path)?, false)
-        }
-        Err(e) => return Err(e),
-    };
-    // One write of one short line: atomic under O_APPEND.
-    file.write_all(&buf)?;
-    if fresh {
-        prune(dir, hour);
-    }
-    Ok(())
-}
-
-fn prune(dir: &Path, current_hour: i64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let hour = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.strip_prefix("failures-"))
-            .and_then(|n| n.strip_suffix(".jsonl"))
-            .and_then(|n| n.parse::<i64>().ok());
-        if hour.is_some_and(|h| h < current_hour - RETAIN_HOURS) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
 }
 
 /// Read every failure record in `dir` (tests and future views).
