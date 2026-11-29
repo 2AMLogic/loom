@@ -186,6 +186,8 @@ eligible again, not this loop continuing on to the 6 criteria below.
 
 `loom:pr` + `loom:blocked` is legal only as Champion's own hold (#11861):
 never strip `loom:pr` from it. The classifier above decides whose park it is.
+Part 2 is the one exception, and it is the guard's, not yours: a **stale**
+approval on Champion's own hold is retired with the hold kept (#15867, below).
 
 ### Part 2: Stale approval — the verdict predates the current head (#5686)
 
@@ -228,6 +230,30 @@ again.
 but deliberately **not** cleared by the guard (it will not un-park a PR a human
 or the capped-PR recovery pass deliberately held). They are still not merge-
 eligible: exit 12 means do not merge, cleared or not.
+
+**One hold is Champion's own, and there the guard does clear (#15867).** A held
+PR whose branch was refreshed after the hold — `state=champion-hold`, so
+`loom:pr` + `loom:blocked` and nothing else parked, a trusted
+`champion:hold-state head=<sha>` record standing, and the approval's verdict-sha
+naming a head that is gone — used to deadlock here: STALE, clear suppressed, so
+Judge never saw the new head, this pass never reached the hold's own re-record
+at the new head (#14833), and `merge-pr.sh --release-hold` refused forever on
+the head mismatch. The guard now retires that approval exactly as on an unheld
+PR — auto-merge disarmed, `loom:pr` swapped for `loom:review-requested`, the
+old/new SHA comment posted, with a note that the hold stays — and never writes
+`loom:blocked`. `CLEARED=1` in its output tells that from a suppressed clear;
+`continue` to the next PR either way. Judge's `pr-queue` serves a
+`loom:review-requested` + `loom:blocked` PR with a standing hold marker
+(#11861) and reviews the new head with the hold on; once Judge approves, the PR
+is `loom:pr` + `loom:blocked` at the new head, the guard answers `0`, and this
+pass reaches `merge-risk` / `critical-files`, whose release paths record the
+hold at that head or release it — the step `merge-pr.sh --release-hold` was
+waiting for. In between, do not re-add `loom:pr`, strip `loom:blocked`, or read
+the swap as a foreign park: the operator's standing decision is kept, and only
+an approval no tree can answer for is retired. Every other parked shape —
+another actor's `loom:blocked`, a person's `loom:operator` / `loom:frozen`
+beside it, a held rejection (Doctor's round trip), an approval with no marker
+(#9258) — is still suppressed exactly as before.
 
 ---
 
@@ -583,6 +609,20 @@ docs_only_fast_path_plan_check() {
   while IFS= read -r l; do
     receipt_lines+=("$l")
   done < <(printf '%s\n' "$body" | grep -E '^- \*\*WORK_PLAN check\*\*: ' || true)
+  # Diagnose a missing producer only from the primary checkout's installed Guide.
+  local primary_entry guide grep_status=0
+  if [ "${#receipt_lines[@]}" -eq 0 ] &&
+     IFS= read -r -d '' primary_entry < <(git worktree list --porcelain -z 2>/dev/null) &&
+     [[ "$primary_entry" == 'worktree '* ]]; then
+    guide="${primary_entry#worktree }/.loom/roles/guide.md"
+    if [ -f "$guide" ]; then
+      grep -Fq 'WORK_PLAN check' "$guide" 2>/dev/null || grep_status=$?
+      if [ "$grep_status" -eq 1 ]; then
+        echo "NOT ELIGIBLE: installed Guide (.loom/roles/guide.md) lacks the #14204 receipt emitter — resync installed surfaces with ./.loom/scripts/resync-installed.sh; do NOT hand-type the receipt (#15220)"
+        return 0
+      fi
+    fi
+  fi
   if [ "${#receipt_lines[@]}" -ne 1 ]; then
     echo "NOT ELIGIBLE: PR body carries ${#receipt_lines[@]} 'WORK_PLAN check:' lines where exactly one is required (#15220)"
     return 0
@@ -1476,12 +1516,18 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
+# #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
+# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
+# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
+# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
 resync_waiver_eval() {
-  local out rc=0 line
+  local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>/dev/null) || rc=$?
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer"; return 0; }
+  errf=$(mktemp)
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
+  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
@@ -1498,7 +1544,10 @@ Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER
 above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
 as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
 `RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
-`$RESYNC_WAIVER_REASON` in the hold bullet.
+`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
+example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
+file the proof found outside the install set), which is what tells an operator whether the fix is
+a producer change or a file to move. Never restate it as only "waiver proof did not hold".
 
 **Vetted CI-workflow change (#12677, operator ruling 2026-10-17).** A change
 to a CI workflow is not red on blast radius *because it is a workflow* when

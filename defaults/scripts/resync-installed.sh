@@ -78,6 +78,9 @@
 #                                                              logged, see resync_agent_skills())
 #   .claude/README.md       <- defaults/.claude/README.md      (single file, #5264)
 #   .github/CONFIGURATION.md <- defaults/.github/CONFIGURATION.md (single file, #5264)
+#   .loom/README.md         <- defaults/.loom-README.md        (single file, only when
+#                                                              present; source NAME
+#                                                              differs, #15718)
 #   .loom/biome.jsonc       <- defaults/.loom/biome.jsonc      (single file, BACKFILLED
 #                                                              if absent, #6031)
 #   .claude/biome.jsonc     <- defaults/.claude/biome.jsonc    (single file, BACKFILLED
@@ -185,6 +188,8 @@
 # writes is in neither that table nor its install-time-only list. It covers:
 # every pure-copy surface above, `.agents/skills/` (same marker gate),
 # `.claude/README.md` and `.github/CONFIGURATION.md` (when present),
+# `.loom/README.md` (through its installer step, which writes the file
+# present or not — this script's gate above is the stricter one),
 # `.claude/biome.jsonc`, the managed `.gitignore` block, the Loom-managed
 # block of `.github/labels.yml` (#11033), the retired-payload
 # sweep, and `.loom/CLAUDE.md` / `.loom/AGENTS.md` (re-rendered from the
@@ -2188,6 +2193,14 @@ resync_agent_skills() {
     retire_agent_skills "$src_dir" "$dst_dir"
 }
 
+# #15475: repo-relative paths of the generated skills retire_agent_skills()
+# (just below) removed this run. prune_stale_manifest_entries() reconciles
+# their manifest entries against THIS list and nothing wider: the marker that
+# proves a skill is Loom's lived in the file, so once it is unlinked a retired
+# generated skill cannot be told apart from a consumer-authored one whose entry
+# must stay.
+RETIRED_AGENT_SKILL_PATHS=()
+
 # retire_agent_skills: delete-side counterpart of resync_agent_skills() (#12507),
 # matching native stage_skills() (loom-daemon/src/init/payload/surfaces.rs).
 # The walk above only visits skills defaults/ ships today, so an installed
@@ -2200,6 +2213,8 @@ resync_agent_skills() {
 # .loom/resync-ignore pin; then `rmdir`s the dir if now empty (never rm -r).
 # Does nothing unless the source set is valid (at least one marker-carrying
 # loom-*/SKILL.md), so a missing/empty/unreadable source never wipes skills.
+# Every path it removes is recorded in RETIRED_AGENT_SKILL_PATHS (#15475) so
+# the manifest prune can drop its entry in the same run.
 retire_agent_skills() {
     local src_dir="$1" dst_dir="$2"
     [[ -d "$src_dir" && -d "$dst_dir" ]] || return 0
@@ -2234,6 +2249,10 @@ retire_agent_skills() {
             continue
         fi
         if rm -f "$dst" 2>/dev/null; then
+            # #15475: the manifest prune drops this entry on the strength of
+            # THIS removal alone -- the marker that proved ownership went with
+            # the file.
+            RETIRED_AGENT_SKILL_PATHS+=(".agents/skills/$name/SKILL.md")
             printf '%b\n' "  ${GREEN}removed${NC}   $rel ${YELLOW}(retired generated skill, #12507)${NC}"
             N_REMOVED=$((N_REMOVED + 1))
             rmdir "$d" 2>/dev/null || true
@@ -2258,9 +2277,10 @@ retire_agent_skills() {
 # path using EXACTLY the same report_prefix -> destination directory mapping
 # the walks above use (hooks -> .loom/hooks, scripts -> .loom/scripts,
 # roles -> .loom/roles, docs -> .loom/docs, runtimes -> .loom/runtimes,
-# bin -> .loom/bin, commands/loom -> .claude/commands/loom, plus the two
-# single-file consumer-install docs, #5264). An entry that matches none of
-# these prefixes maps to "" and is skipped rather than guessed at.
+# bin -> .loom/bin, commands/loom -> .claude/commands/loom, plus the
+# single-file consumer-install docs: the #5264 pair and .loom/README.md,
+# #15718). An entry that matches none of these prefixes maps to "" and is
+# skipped rather than guessed at.
 retired_target_path() {
     local rel="$1"
     case "$rel" in
@@ -2273,6 +2293,7 @@ retired_target_path() {
         commands/loom/*)          printf '%s/.claude/commands/loom/%s' "$WRITE_ROOT" "${rel#commands/loom/}" ;;
         .claude/README.md)        printf '%s/.claude/README.md' "$WRITE_ROOT" ;;
         .github/CONFIGURATION.md) printf '%s/.github/CONFIGURATION.md' "$WRITE_ROOT" ;;
+        .loom/README.md)          printf '%s/.loom/README.md' "$WRITE_ROOT" ;;
         *)                        printf '' ;;
     esac
 }
@@ -2568,7 +2589,7 @@ fi
 # (see resync_agent_skills() above), never a plain resync_tree() call.
 resync_agent_skills "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills"
 
-# ---------- single-file consumer-install docs (#5264) ----------
+# ---------- single-file consumer-install docs (#5264, #15718) ----------
 #
 # .claude/README.md and .github/CONFIGURATION.md are copied verbatim into
 # every consumer repo at install time (scripts/install/manifest.sh) but, prior
@@ -2589,6 +2610,14 @@ if [[ -f "$DEFAULTS_DIR/.claude/README.md" && -f "$WRITE_ROOT/.claude/README.md"
 fi
 if [[ -f "$DEFAULTS_DIR/.github/CONFIGURATION.md" && -f "$WRITE_ROOT/.github/CONFIGURATION.md" ]]; then
     sync_one "$DEFAULTS_DIR/.github/CONFIGURATION.md" "$WRITE_ROOT/.github/CONFIGURATION.md" ".github/CONFIGURATION.md"
+fi
+# .loom/README.md is the third of the same kind (#15718): installed verbatim
+# from defaults/.loom-README.md — note the source NAME differs from the
+# destination's — and already refreshed by the daemon resync, but it had no
+# entry here, so a fix to the template never reached a repo the fleet resync
+# driver refreshes with this script. Same destination gate as the two above.
+if [[ -f "$WRITE_ROOT/.loom/README.md" ]]; then
+    sync_one "$DEFAULTS_DIR/.loom-README.md" "$WRITE_ROOT/.loom/README.md" ".loom/README.md"
 fi
 
 # ---------- single-file nested Biome configs (#6031) ----------
@@ -2918,6 +2947,12 @@ resync_workspace_stub_version
 # suggest_commit_if_resync_only_dirt() (which scans the whole tree) also
 # recognizes it as resync-only dirt safe to suggest committing.
 #
+# Deliberately narrower than the set of surfaces resync copies: the command,
+# agent and generated-skill surfaces outside .loom/ are reconciled by the
+# manifest prune alone, through _manifest_prune_source_path() below. Adding
+# them here would route their tracked deletions out of the commit advice
+# (#15475).
+#
 # (This section lives before restamp_metadata() rather than with its other
 # consumers further down because prune_stale_manifest_entries() runs earlier
 # in the script's straight-line flow and needs these helpers defined first,
@@ -2989,6 +3024,83 @@ _removal_planned_this_run() {
     return 1
 }
 
+# ---------- prune-only eligibility: surfaces the shared classifier omits (#15475, #15719) ----------
+#
+# The walk also copies surfaces the shared classifier above deliberately does
+# not list, so a retirement there removed the installed file and kept its
+# manifest entry: the #14012 over-claim, on surfaces that classifier never
+# reached. Two kinds:
+#
+#   - three surfaces outside .loom/ (#15475) -- .claude/commands/loom/ and
+#     .claude/agents/ (resync_tree) and the marker-gated .agents/skills/
+#     (resync_agent_skills);
+#   - four SINGLE-FILE payloads (#15719) -- the #5264 pair .claude/README.md
+#     and .github/CONFIGURATION.md, the .loom/README.md template (#15718) and
+#     the .loom/pricing.json rate card (#8177). Two of these live under .loom/
+#     but sit in none of the classifier's .loom/ trees, and each maps to its
+#     own source file -- the template's and the rate card's not even under the
+#     same directory as their destinations. Three of the four retire through
+#     defaults/.loom-retired.list (retired_target_path), so the stale-entry
+#     state is reached exactly as it was for the commands.
+#
+# prune_stale_manifest_entries() is this wider eligibility's ONLY consumer,
+# and that is the point. collect_resync_dirt() uses the shared classifier to
+# send a path whose defaults/ counterpart is gone to RESYNC_RETIRED_PATHS
+# (never committed, #6613) -- right for an unlisted orphan under .loom/, and
+# wrong for a retired command, whose tracked deletion is exactly the resync
+# output a consumer's commit has to stage.
+#
+# _manifest_prune_source_path <repo-relative manifest entry>
+#   Echoes the defaults/ source whose absence upstream makes a stale entry
+#   prunable: the shared mapping for a pure-copy path, the same relative path
+#   under $DEFAULTS_DIR for a command or an agent, the per-file source for a
+#   single-file payload. Returns 1 when the entry is not the prune's to touch
+#   -- an install-once file, or a generated skill retire_agent_skills() did
+#   not remove this run. A skill entry that was already absent before the run
+#   therefore stays: its marker went with the file, so nothing proves the
+#   entry was ever Loom's.
+_manifest_prune_source_path() {
+    local approved
+    if _is_loom_pure_copy_surface_path "$1"; then
+        _loom_pure_copy_surface_source_path "$1"
+        return
+    fi
+    case "$1" in
+        .claude/commands/loom/*)
+            printf '%s\n' "$DEFAULTS_DIR/.claude/commands/loom/${1#.claude/commands/loom/}"
+            ;;
+        .claude/agents/*)
+            printf '%s\n' "$DEFAULTS_DIR/.claude/agents/${1#.claude/agents/}"
+            ;;
+        .agents/skills/*)
+            for approved in ${RETIRED_AGENT_SKILL_PATHS[@]+"${RETIRED_AGENT_SKILL_PATHS[@]}"}; do
+                if [[ "$approved" == "$1" ]]; then
+                    printf '%s\n' "$DEFAULTS_DIR/.agents/skills/${1#.agents/skills/}"
+                    return 0
+                fi
+            done
+            return 1
+            ;;
+        # Single-file payloads, each named exactly (no globs): a look-alike
+        # path such as .claude/README.local.md is the consumer's, not Loom's.
+        .claude/README.md)
+            printf '%s\n' "$DEFAULTS_DIR/.claude/README.md"
+            ;;
+        .github/CONFIGURATION.md)
+            printf '%s\n' "$DEFAULTS_DIR/.github/CONFIGURATION.md"
+            ;;
+        .loom/README.md)
+            printf '%s\n' "$DEFAULTS_DIR/.loom-README.md"
+            ;;
+        .loom/pricing.json)
+            printf '%s\n' "$DEFAULTS_DIR/pricing.json"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 # ---------- prune stale install-metadata.json manifest entries (#14012) ----------
 #
 # install-metadata.json's installed_files array over-claims after an upstream
@@ -2998,9 +3110,12 @@ _removal_planned_this_run() {
 # skips the gap or errors on a file it was told to expect (16 stale entries
 # observed in one consumer repo, stable across two commits). This is the
 # missing reconcile: for every entry that satisfies ALL of
-#   1. it matches _is_loom_pure_copy_surface_path() -- entries outside the
-#      pure-copy surfaces (install-once files such as .github/workflows/*,
-#      .codex/config.toml, .claude/settings.json) are never touched here;
+#   1. it is on a surface resync copies -- _is_loom_pure_copy_surface_path(),
+#      or one that only this prune reconciles (_manifest_prune_source_path()
+#      above: the command, agent and generated-skill surfaces outside .loom/,
+#      and the four single-file payloads). Install-once files such as
+#      .github/workflows/*, .codex/config.toml and .claude/settings.json are
+#      never touched here;
 #   2. it is absent on disk under $WRITE_ROOT -- a pinned fork, or a locally
 #      deleted file this same run just restored from defaults/, still exists
 #      and is never pruned. Under --dry-run a destination a retirement pass
@@ -3008,7 +3123,7 @@ _removal_planned_this_run() {
 #      preview removes nothing, yet has to name the prune the apply performs
 #      for that same retirement. An apply keeps strictly to the filesystem,
 #      so a removal that failed keeps its entry; and
-#   3. its _loom_pure_copy_surface_source_path() counterpart is also absent
+#   3. its _manifest_prune_source_path() counterpart is also absent
 #      under $DEFAULTS_DIR -- i.e. genuinely retired upstream. A locally
 #      deleted file that is STILL shipped is a copy gap, not a retirement,
 #      and its entry stays so a later run can restore the file.
@@ -3046,11 +3161,10 @@ if isinstance(arr, list):
     fi
     while IFS= read -r p; do
         [[ -z "$p" ]] && continue
-        _is_loom_pure_copy_surface_path "$p" || continue
+        src="$(_manifest_prune_source_path "$p" 2>/dev/null)" || continue
         if [[ -e "$WRITE_ROOT/$p" || -L "$WRITE_ROOT/$p" ]]; then
             _removal_planned_this_run "$p" || continue
         fi
-        src="$(_loom_pure_copy_surface_source_path "$p" 2>/dev/null)"
         [[ -n "$src" && ! -e "$src" && ! -L "$src" ]] || continue
         prunable+=("$p")
     done <<<"$entries"
@@ -4268,8 +4382,10 @@ collect_resync_dirt() {
             # is refresh_labels_block()'s output (#11033). `.loom/pricing.json`
             # is the single-file rate card (#8177): it was on no list here,
             # so a run that changed it reported its own output as foreign
-            # dirt (#15519).
-            .claude/commands/loom/*|.claude/agents/*|.claude/README.md|.github/CONFIGURATION.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.agents/skills/*|.loom/pricing.json)
+            # dirt (#15519). `.loom/README.md` is the destination-gated copy
+            # of defaults/.loom-README.md (#15718), a single-file surface of
+            # the same kind as .claude/README.md.
+            .claude/commands/loom/*|.claude/agents/*|.claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.agents/skills/*|.loom/pricing.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
             *)

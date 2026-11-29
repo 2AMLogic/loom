@@ -4,7 +4,8 @@
 //! token at all, and they are what a future simplification would delete.
 
 use super::*;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().expect("tempdir");
@@ -204,6 +205,155 @@ fn a_timeout_names_the_holder_from_a_partial_record() {
         }
         other => panic!("expected a Timeout naming the holder, got {other:?}"),
     }
+}
+
+// --- #15836: a lock nobody can read ---
+
+/// Set `path`'s mtime to `secs` ago, which is what makes a lock "aged"
+/// without a test sleeping through a whole timeout. Read-only is the only way
+/// a directory opens, and `set_modified` needs no write access.
+fn backdate(path: &Path, secs: u64) {
+    let f = std::fs::File::open(path).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// Stage a lock directory whose owner record cannot be read, in each shape
+/// the incident can leave behind.
+fn stage_unreadable(lock: &Path, shape: &str) {
+    std::fs::create_dir_all(lock).unwrap();
+    match shape {
+        "missing" => {}
+        "empty" => std::fs::write(lock.join("owner.json"), "").unwrap(),
+        "corrupt" => {
+            std::fs::write(lock.join("owner.json"), "{ \"issue\": 7, \"owner_p").unwrap();
+        }
+        other => panic!("unknown shape {other}"),
+    }
+}
+
+#[test]
+fn an_aged_lock_nobody_can_read_is_reclaimed() {
+    // The wedge (#15836): a full disk left a 0-byte owner.json. No pid to
+    // probe and no token to match, so neither stale-PID recovery nor
+    // `release` could clear it, and every worktree.sh on the host timed out
+    // until someone deleted the directory by hand. Age is the only evidence
+    // such a lock offers, and once it is older than the caller's whole wait
+    // that is enough.
+    for shape in ["missing", "empty", "corrupt"] {
+        let d = repo();
+        let lock = lock_path(d.path());
+        stage_unreadable(&lock, shape);
+        backdate(&lock, 3600);
+
+        let token = acquire(d.path(), 7, std::process::id(), FAST, POLL).unwrap_or_else(|e| {
+            panic!("{shape}: an aged unreadable lock must be reclaimed, got {e:?}")
+        });
+        let now = recorded(&lock).expect("the reclaimed lock carries a readable record");
+        assert_eq!(now.token, token, "{shape}: the reclaimed lock must record OUR token");
+        assert_eq!(now.owner_pid, std::process::id());
+        release(d.path(), &token);
+        assert!(!lock.exists(), "{shape}: the reclaimed lock must be releasable by its token");
+    }
+}
+
+#[test]
+fn a_fresh_lock_nobody_can_read_is_not_broken_before_the_timeout() {
+    // The counterpart that keeps the age leg honest. `mkdir` and the rename
+    // of owner.json into place are two steps, so a FRESH unreadable lock is
+    // most likely a claimant between them, not an abandoned one. It must
+    // outlive (almost) the whole timeout; only at the deadline, having been
+    // unreadable for the caller's entire wait, is it old enough to reclaim.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    let timeout = Duration::from_millis(400);
+
+    let started = Instant::now();
+    let outcome = acquire(d.path(), 7, std::process::id(), timeout, POLL);
+    let waited = started.elapsed();
+    assert!(
+        waited >= timeout / 2,
+        "a fresh unreadable lock was broken after only {waited:?} (timeout {timeout:?})"
+    );
+    match outcome {
+        Ok(token) => release(d.path(), &token),
+        Err(AcquireError::Timeout { holder_pid: None }) => {}
+        other => panic!("expected a late reclaim or a Timeout naming no holder, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_aged_lock_with_a_live_owner_is_never_broken() {
+    // Age is evidence only when nothing else is known. A readable record
+    // naming a live pid outranks it, however old the directory is — or the
+    // age leg would break every lock held for longer than one timeout.
+    let d = repo();
+    let held = acquire(d.path(), 1, std::process::id(), FAST, POLL).expect("hold it");
+    backdate(&lock_path(d.path()), 3600);
+
+    let err = acquire(d.path(), 2, std::process::id(), Duration::from_millis(80), POLL)
+        .expect_err("an aged lock with a live owner must not be broken");
+    assert!(
+        matches!(err, AcquireError::Timeout { holder_pid: Some(pid) } if pid == std::process::id()),
+        "got {err:?}"
+    );
+    let still = recorded(&lock_path(d.path())).expect("readable");
+    assert_eq!(still.token, held, "the live holder's lock is untouched");
+    release(d.path(), &held);
+}
+
+#[test]
+fn a_zero_timeout_ages_nothing() {
+    // Every lock is at least 0s old, so with no wait budget at all the age
+    // leg must stay out of it rather than break an unreadable lock on sight.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    backdate(&lock, 3600);
+
+    match acquire(d.path(), 7, std::process::id(), Duration::ZERO, POLL) {
+        Err(AcquireError::Timeout { holder_pid: None }) => {}
+        other => panic!("expected a Timeout naming no holder, got {other:?}"),
+    }
+    assert!(lock.is_dir(), "the lock must be left exactly as it was found");
+}
+
+#[test]
+fn a_failed_owner_write_gives_the_lock_back() {
+    // The other half of #15836. `acquire` wrote owner.json best-effort and
+    // reported `Ok` regardless; on a full disk that handed out a lock no
+    // `release` could remove (its token was never recorded) and no `acquire`
+    // could reclaim. A lock whose owner cannot be recorded is not held.
+    let d = repo();
+    let lock = lock_path(d.path());
+    let err = acquire_with(d.path(), 1, std::process::id(), FAST, POLL, |_, _| {
+        Err(std::io::Error::other("simulated ENOSPC"))
+    })
+    .expect_err("a lock whose owner could not be recorded must not be reported as held");
+    assert!(matches!(err, AcquireError::Unusable(_)), "got {err:?}");
+    assert!(!lock.exists(), "the unrecorded lock directory must be removed, not left wedged");
+
+    // So the next caller is not blocked by a lock nobody owns.
+    let token =
+        acquire(d.path(), 2, std::process::id(), FAST, POLL).expect("the lock is free again");
+    release(d.path(), &token);
+}
+
+#[test]
+fn an_acquired_lock_holds_exactly_its_owner_record() {
+    // The record is staged in a temp file BESIDE owner.json and renamed into
+    // place; nothing may be left beside it, or every reader that treats the
+    // directory's entries as its contract sees a stray file.
+    let d = repo();
+    let token = acquire(d.path(), 1, std::process::id(), FAST, POLL).expect("acquire");
+    let mut entries: Vec<String> = std::fs::read_dir(lock_path(d.path()))
+        .expect("lock dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["owner.json"]);
+    release(d.path(), &token);
 }
 
 // --- lock location ---

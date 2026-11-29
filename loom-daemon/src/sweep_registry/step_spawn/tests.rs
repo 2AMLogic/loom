@@ -137,6 +137,201 @@ fn a_held_item_is_refused_as_claimed() {
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
 }
 
+/// A fake `gh` for the Judge spawn gate: `repo view` answers, `pulls/N` is
+/// PR 7 at `HEAD` while `pr.json` exists, check runs come from `checks.json`
+/// and the combined status is empty. Every call is logged to `calls`.
+fn fake_ci_gh(dir: &Path) -> (PathBuf, PathBuf) {
+    let calls = dir.join("gh-calls.log");
+    let gh = dir.join("fake-gh-ci.sh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/usr/bin/env bash\necho \"$*\" >> '{calls}'\n\
+             if [[ \"$1\" == \"repo\" && \"$2\" == \"view\" ]]; then printf 'acme/widgets\\n'; exit 0; fi\n\
+             printf 'HTTP/2 200 OK\\r\\n\\r\\n'\n\
+             case \"$*\" in\n\
+             *check-runs*) cat '{dir}/checks.json';;\n\
+             */status*) printf '%s\\n' '{{\"state\":\"pending\",\"statuses\":[]}}';;\n\
+             *pulls/*) if [ -f '{dir}/pr.json' ]; then cat '{dir}/pr.json'; else exit 1; fi;;\n\
+             *) exit 1;;\n\
+             esac\n",
+            calls = calls.display(),
+            dir = dir.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&gh, perms).unwrap();
+    (gh, calls)
+}
+
+/// A registry whose Judge spawn asks the fake forge: the role command is
+/// installed, and `skip_label_flip` is off so the step has a forge target.
+fn judge_spawn_registry(dir: &Path, gh: PathBuf) -> (SweepRegistry, PathBuf) {
+    // Launch admission needs a credential pool; callers hold `SharedTokenPool`.
+    let (mut reg, record) = fixture_registry(dir);
+    // Launch admission (`resolve_step_launch`) runs before the CI gate.
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for sub in ["roles", "runtimes"] {
+        let to = dir.join(".loom").join(sub);
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(defaults.join(sub)).unwrap().flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    std::fs::copy(
+        dir.join(".loom/scripts/spawn-claude.sh"),
+        dir.join(".loom/scripts/spawn-codex.sh"),
+    )
+    .unwrap();
+    let commands = dir.join(".claude/commands/loom");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("judge.md"), "# /loom:judge (test fixture)\n").unwrap();
+    std::fs::write(
+        dir.join("pr.json"),
+        format!(
+            r#"{{"number":7,"head":{{"sha":"{HEAD}"}}}}"#,
+            HEAD = "0123456789abcdef0123456789abcdef01234567"
+        ),
+    )
+    .unwrap();
+    reg.config.gh_bin = Some(gh);
+    reg.config.skip_label_flip = false;
+    (reg, record)
+}
+
+fn set_ci(dir: &Path, status: &str, hours_ago: i64) {
+    let started = (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339();
+    std::fs::write(
+        dir.join("checks.json"),
+        format!(r#"{{"total_count":1,"check_runs":[{{"name":"ci","status":"{status}","started_at":"{started}"}}]}}"#),
+    )
+    .unwrap();
+}
+
+/// #15972: a Judge step whose head's CI is still running is refused at spawn,
+/// before any claim or launch. The draw's per-tick hold reads only the first
+/// few Judge heads in item order and draws the rest unread, so this read is
+/// the one that saves the session.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_ci(dir.path(), "in_progress", 1);
+    let (result, signals) =
+        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("a Judge step whose head's CI is running must not spawn"),
+    };
+    assert_eq!(refusal.reason, CI_PENDING_REASON, "{}", refusal.detail);
+    assert_eq!(CI_PENDING_REASON, "ci_pending");
+    assert!(
+        refusal.detail.contains("0123456789ab"),
+        "the refusal names the head: {}",
+        refusal.detail
+    );
+    assert!(reg.entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("pulls/7"), "the head was read: {log}");
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+/// #15972: the production entrypoint (`spawn_step_unlocked`) holds the same
+/// gate: a Judge head with CI running is refused before any claim or launch.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_ci(dir.path(), "in_progress", 1);
+    let registry = Arc::new(Mutex::new(reg));
+    let refusal =
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+            .expect_err("a Judge step whose head's CI is running must not spawn")
+            .downcast::<StepRefusal>()
+            .unwrap();
+    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert!(registry.lock().unwrap().entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+/// The gate holds only young running CI (#15972, the draw's rule): CI
+/// concluded, CI stuck past the 6 h cap, and an unreadable read all answer
+/// `None`, so the step spawns as before.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_judge_spawn_gate_fails_open_like_the_draw() {
+    let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
+    let running = serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "in_progress",
+        "started_at": ago(1)}]});
+    for (why, checks, pr_page, held) in [
+        ("CI running at the head", running.clone(), true, true),
+        (
+            "CI concluded",
+            serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "completed",
+                "started_at": ago(1)}]}),
+            true,
+            false,
+        ),
+        (
+            "CI stuck past the cap",
+            serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "queued",
+                "started_at": ago(7)}]}),
+            true,
+            false,
+        ),
+        ("an unreadable read", running, false, false),
+    ] {
+        let dir = tempdir().unwrap();
+        let (gh, calls) = fake_ci_gh(dir.path());
+        let (reg, _) = judge_spawn_registry(dir.path(), gh.clone());
+        std::fs::write(dir.path().join("checks.json"), checks.to_string()).unwrap();
+        if !pr_page {
+            std::fs::remove_file(dir.path().join("pr.json")).unwrap();
+        }
+        let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
+        let asked = ci_pending_at_spawn(&target, 7);
+        assert_eq!(asked.is_some(), held, "{why}: {}", asked.unwrap_or_default());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.matches("pulls/7").count(), 1, "{why}: one head read: {log}");
+        drop(reg);
+    }
+}
+
+/// The refusal's shape: the reason token, and the head abbreviated to 12.
+#[test]
+fn a_running_ci_refusal_names_its_reason_and_head() {
+    let refusal = ci_pending_refusal(7, "0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(refusal.reason, "ci_pending");
+    assert_eq!(
+        refusal.to_string(),
+        "step refused (ci_pending): CI is still running at PR #7's head 0123456789ab (#15972); \
+         the step is drawn once it concludes"
+    );
+    assert_eq!(
+        ci_pending_refusal(7, "abc").detail,
+        "CI is still running at PR #7's head abc (#15972); the step is drawn once it concludes"
+    );
+}
+
 /// The step child's own environment: its lease file (so its leases are
 /// reaped), and the Curator's curation provenance.
 #[test]
