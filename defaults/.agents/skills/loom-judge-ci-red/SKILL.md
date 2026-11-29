@@ -44,7 +44,7 @@ Treat a snapshot stamped for a different head as `LOOM-CHECKS-HEAD-MOVED`.
 | First line | Action |
 |---|---|
 | `LOOM-CHECKS-HEAD-MOVED*` | Hand back per judge.md "When CI is Pending" so a later Judge reviews the new head. |
-| `LOOM-CHECKS-TIMEOUT*` | CI is pending. A CI-failing verdict requires a finished run. Hand back per judge.md "When CI is Pending" in a daemon Judge step (`step-judge-*` sweep id) or a batch. Only an attended/manual single-PR invocation without a `step-judge-*` sweep id may instead wait in the foreground with `--timeout 1800 --settle-red`. |
+| `LOOM-CHECKS-TIMEOUT*` | CI is pending: nothing has failed yet, or a failing check's own run is still going (the stderr `--settle-red: already failing` note says which; a check in another run still going does not hold a red back, #15946). A CI-failing verdict requires the failing checks' runs finished. Hand back per judge.md "When CI is Pending" in a daemon Judge step (`step-judge-*` sweep id) or a batch. Only an attended/manual single-PR invocation without a `step-judge-*` sweep id may instead wait in the foreground with `--timeout 1800 --settle-red`. |
 | `LOOM-CHECKS-GREEN*` / `-NONE*` | The red was superseded. Continue the review. |
 | `LOOM-CHECKS-RED*` | Finished red. `$err` holds `<name>\t<url>\t<run_id>` per failing check. Go to step 2. |
 | `-ERROR*` or empty (older binary without `--settle-red`, or Gitea) | Run `gh pr checks <number>` once. If any check is still pending, treat it as TIMEOUT. |
