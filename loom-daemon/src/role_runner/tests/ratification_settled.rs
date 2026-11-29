@@ -1,0 +1,631 @@
+//! Tests for what the ratification lane keeps about a PR between ticks
+//! (#15864): an unchanged PR costs no forge read, and nothing that was not
+//! positively read is ever kept.
+
+use crate::champion_hold::ratification::{self, ChangedFile, Comment};
+use crate::role_runner::ratification_attempts::{lock, LaneMemory};
+use crate::role_runner::ratification_dispatch::InstructionSource;
+use crate::role_runner::ratification_lane::{
+    run_lane_stats_with, tick_span, CommentSink, Config, Key, KeyPost, LanePass, LaneState, OpenPr,
+    Pin, PrSource, TickOutcome,
+};
+use crate::role_runner::ratification_settled::{
+    verdict_until, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
+};
+use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+const REPO: &str = "o/r";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const DECLARES: &str = "Ratified only on operator merge.";
+
+fn t0() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn mins(n: i64) -> DateTime<Utc> {
+    t0() + TimeDelta::minutes(n)
+}
+
+fn cfg_with(extra: &serde_json::Value) -> Config {
+    let mut doc = json!({"ratificationLane": {
+        "enabled": true,
+        "ee": {"repo": "k/i", "path": "ee.md", "commit": "a".repeat(40)},
+        "market": {"repo": "k/i", "path": "market.md", "commit": "b".repeat(40)}
+    }});
+    if let Some(champion) = extra.get("champion") {
+        doc["champion"] = champion.clone();
+    }
+    Config::from_effective(&doc)
+}
+
+fn cfg() -> Config {
+    cfg_with(&json!({}))
+}
+
+fn file(name: &str, content: &str) -> ChangedFile {
+    ChangedFile {
+        filename: name.into(),
+        previous_filename: None,
+        status: "modified".into(),
+        head_content: Some(content.into()),
+    }
+}
+
+/// A ratification request: the hold scans it and it declares.
+fn request() -> Vec<ChangedFile> {
+    vec![
+        file("src/lib.rs", "fn main() {}"),
+        file("ratification/requests/a.md", DECLARES),
+    ]
+}
+
+/// Ordinary code: nothing the hold scans.
+fn code() -> Vec<ChangedFile> {
+    vec![file("src/lib.rs", "fn main() {}")]
+}
+
+fn marker(key: &str, head: &str) -> Comment {
+    Comment::new("loom[bot]", &format!("<!-- ratify:key={key} sha={head} -->"))
+}
+
+fn both_keys(head: &str) -> Vec<Comment> {
+    vec![marker("ee", head), marker("market", head)]
+}
+
+/// A forge that counts every read it serves. Markers the lane posts become
+/// trusted comments, as on the real forge.
+#[derive(Default)]
+struct Forge {
+    prs: RefCell<Vec<(u64, String)>>,
+    files: RefCell<HashMap<u64, Result<Vec<ChangedFile>, String>>>,
+    comments: RefCell<HashMap<u64, Result<Vec<Comment>, String>>>,
+    file_reads: RefCell<Vec<u64>>,
+    comment_reads: RefCell<Vec<u64>>,
+}
+
+impl Forge {
+    /// Open `pr` at `head` with this change list and comment history.
+    fn open(&self, pr: u64, head: &str, files: Vec<ChangedFile>, comments: Vec<Comment>) {
+        self.prs.borrow_mut().retain(|(n, _)| *n != pr);
+        self.prs.borrow_mut().push((pr, head.to_string()));
+        self.files.borrow_mut().insert(pr, Ok(files));
+        self.comments.borrow_mut().insert(pr, Ok(comments));
+    }
+
+    fn close(&self, pr: u64) {
+        self.prs.borrow_mut().retain(|(n, _)| *n != pr);
+    }
+
+    /// The `(file-list, comment-history)` reads served since the last call.
+    fn take_reads(&self) -> (Vec<u64>, Vec<u64>) {
+        (
+            std::mem::take(&mut *self.file_reads.borrow_mut()),
+            std::mem::take(&mut *self.comment_reads.borrow_mut()),
+        )
+    }
+}
+
+impl PrSource for Forge {
+    fn open_prs(&self) -> Vec<OpenPr> {
+        self.prs
+            .borrow()
+            .iter()
+            .map(|(number, head)| OpenPr {
+                number: *number,
+                author: "alice".into(),
+                head_sha: head.clone(),
+            })
+            .collect()
+    }
+    fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        self.file_reads.borrow_mut().push(pr);
+        self.files
+            .borrow()
+            .get(&pr)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+    fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
+        self.comment_reads.borrow_mut().push(pr);
+        self.comments
+            .borrow()
+            .get(&pr)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+}
+
+impl CommentSink for Forge {
+    fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+        if let Some(Ok(comments)) = self.comments.borrow_mut().get_mut(&pr) {
+            comments.push(Comment::new("loom[bot]", body));
+        }
+        Ok(())
+    }
+}
+
+struct Instr;
+
+impl InstructionSource for Instr {
+    fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+        Ok("INSTR".into())
+    }
+    fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+        Some(true)
+    }
+}
+
+/// A runner whose sessions write a valid review, or nothing usable.
+struct Runner {
+    reviews: bool,
+    calls: Vec<String>,
+}
+
+impl Runner {
+    fn reviewing() -> Self {
+        Self {
+            reviews: true,
+            calls: Vec::new(),
+        }
+    }
+    fn silent() -> Self {
+        Self {
+            reviews: false,
+            calls: Vec::new(),
+        }
+    }
+}
+
+impl RoleInvocationRunner for Runner {
+    fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+        self.calls.push(role.to_string());
+        RoleTickOutcome::Success
+    }
+    fn last_output(&self) -> Option<String> {
+        if !self.reviews {
+            return Some("I stopped without writing a verdict.".into());
+        }
+        Some(match self.calls.last().map(String::as_str) {
+            Some("ratification-market") => {
+                "## Market-key review: sg13g2 comparator\n\n**Overall verdict:** competitive, priced below alternates.\n"
+            }
+            _ => "## EE-key review: sg13g2 comparator\n\n**Overall verdict:** approve, small and sane.\n",
+        }
+        .into())
+    }
+}
+
+/// One host's lane memory, and passes over it at a chosen time.
+#[derive(Default)]
+struct Bench {
+    memory: Mutex<LaneMemory>,
+}
+
+impl Bench {
+    fn pass_as(
+        &self,
+        cfg: &Config,
+        lane_session: Option<&str>,
+        forge: &Forge,
+        runner: &mut Runner,
+        now: DateTime<Utc>,
+    ) -> LanePass {
+        run_lane_stats_with(
+            cfg,
+            lane_session,
+            REPO,
+            forge,
+            &Instr,
+            forge,
+            runner,
+            &LaneState {
+                memory: &self.memory,
+                ledger: None,
+                clock: &move || now,
+            },
+        )
+    }
+
+    fn pass(&self, forge: &Forge, runner: &mut Runner, now: DateTime<Utc>) -> LanePass {
+        self.pass_as(&cfg(), None, forge, runner, now)
+    }
+
+    fn kept(&self) -> usize {
+        lock(&self.memory).settled.len()
+    }
+}
+
+#[test]
+fn a_second_tick_over_unchanged_prs_reads_nothing_per_pr() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    forge.open(2, &"2".repeat(40), request(), both_keys(&"2".repeat(40)));
+    forge.open(3, &"3".repeat(40), code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    let first = bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(forge.take_reads(), (vec![1, 2, 3], vec![2]));
+    assert_eq!((first.read, first.settled, first.unreadable), (3, 0, 0));
+
+    for tick in 1..=3 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(
+            forge.take_reads(),
+            (vec![], vec![]),
+            "tick {tick} read a PR that had not changed"
+        );
+        assert_eq!((pass.read, pass.settled), (0, 3));
+        assert!(pass.results.is_empty());
+    }
+    assert!(r.calls.is_empty(), "no session for a complete or a clear PR");
+}
+
+#[test]
+fn a_failed_file_list_read_is_not_kept_and_is_retried() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), vec![]);
+    forge.files.borrow_mut().insert(1, Err("HTTP 502".into()));
+    let bench = Bench::default();
+    let mut r = Runner::silent();
+
+    for tick in 0..3 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(pass.unreadable, 1, "counted, not read as no files");
+        assert_eq!((pass.read, pass.settled), (1, 0));
+        assert_eq!(forge.take_reads(), (vec![1], vec![]), "read again on tick {tick}");
+        assert_eq!(bench.kept(), 0, "an unread list settles nothing");
+    }
+    assert!(r.calls.is_empty());
+
+    // The read recovers: the PR is the ratification PR it always was.
+    forge.files.borrow_mut().insert(1, Ok(request()));
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(pass.results.len(), 1, "selected once the list is readable");
+    assert_eq!(pass.unreadable, 0);
+}
+
+#[test]
+fn an_unreadable_candidate_file_is_not_kept_and_is_retried() {
+    let forge = Forge::default();
+    let mut unread = file("spec/a.md", "");
+    unread.head_content = None;
+    forge.open(1, HEAD, vec![unread], vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::silent();
+
+    for tick in 0..2 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(pass.unreadable, 1);
+        assert_eq!(forge.take_reads(), (vec![1], vec![]));
+        assert_eq!(bench.kept(), 0, "`Unreadable` is not a verdict");
+    }
+
+    // Read at last, it does not declare: clear, and kept.
+    forge
+        .files
+        .borrow_mut()
+        .insert(1, Ok(vec![file("spec/a.md", "A plain spec.")]));
+    bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+}
+
+#[test]
+fn a_new_head_is_read_again() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    bench.pass(&forge, &mut r, mins(0));
+    bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+
+    // A push turns the PR into a ratification request.
+    let pushed = "c".repeat(40);
+    forge.open(1, &pushed, request(), vec![]);
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(pass.results.len(), 1, "the new head is selected");
+    assert_eq!(bench.kept(), 1, "the old head's verdict is dropped");
+
+    // Head SHAs compare without case, like the markers do.
+    forge.prs.borrow_mut()[0].1 = pushed.to_uppercase();
+    bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads().0, Vec::<u64>::new());
+}
+
+#[test]
+fn a_changed_hold_config_is_read_again() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, vec![file("chips/a.md", DECLARES)], vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::silent();
+    let plain = cfg();
+    let widened = cfg_with(&json!({"champion": {"ratificationPaths": ["chips/**"]}}));
+    assert_ne!(plain.hold, widened.hold);
+
+    let pass = bench.pass_as(&plain, None, &forge, &mut r, mins(0));
+    assert!(pass.results.is_empty(), "`chips/` is not scanned by default");
+    bench.pass_as(&plain, None, &forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+
+    // The repo adds `chips/**` to the detector: the kept `Clear` answered
+    // another question, so the PR is read again and is now selected.
+    let pass = bench.pass_as(&widened, None, &forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(pass.results.len(), 1);
+
+    // And back: the verdict kept under the widened config does not answer
+    // for the plain one.
+    let pass = bench.pass_as(&plain, None, &forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert!(pass.results.is_empty());
+}
+
+#[test]
+fn a_kept_verdict_expires_and_is_read_again() {
+    let forge = Forge::default();
+    forge.open(5, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    bench.pass(&forge, &mut r, t0());
+    assert_eq!(forge.take_reads(), (vec![5], vec![]));
+
+    let until = verdict_until(5, t0());
+    assert!(until >= t0() + TimeDelta::hours(VERDICT_HOURS));
+    bench.pass(&forge, &mut r, until - TimeDelta::seconds(1));
+    assert_eq!(forge.take_reads(), (vec![], vec![]), "still kept just before it expires");
+
+    // Expired: read again (a retargeted base would be seen here), and kept
+    // again from that read.
+    let pass = bench.pass(&forge, &mut r, until);
+    assert_eq!(forge.take_reads(), (vec![5], vec![]));
+    assert_eq!((pass.read, pass.settled), (1, 0));
+    bench.pass(&forge, &mut r, until + TimeDelta::minutes(5));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+}
+
+#[test]
+fn verdicts_settled_together_do_not_expire_together() {
+    let untils: HashSet<_> = (1..=40).map(|pr| verdict_until(pr, t0())).collect();
+    assert_eq!(untils.len(), 40, "one expiry per PR number in a run of forty");
+    assert!(untils
+        .iter()
+        .all(|u| *u >= t0() + TimeDelta::hours(VERDICT_HOURS)));
+}
+
+#[test]
+fn a_hold_with_a_missing_key_is_read_every_tick() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), vec![marker("ee", HEAD)]);
+    let bench = Bench::default();
+    // The market session never writes a verdict, so the key stays missing.
+    let mut r = Runner::silent();
+
+    let first = bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(first.results.len(), 1);
+
+    for tick in 1..=4 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(
+            forge.take_reads(),
+            (vec![], vec![1]),
+            "tick {tick}: the comment history is read, the file list is not"
+        );
+        assert_eq!((pass.read, pass.settled), (1, 0), "never settled");
+        assert_eq!(
+            pass.results.len() + pass.held,
+            1,
+            "still a candidate on tick {tick}: dispatched, capped or deferred"
+        );
+    }
+    assert!(r.calls.iter().all(|role| role == "ratification-market"));
+}
+
+#[test]
+fn posted_keys_settle_only_once_they_are_read_back() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    let pass = bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(pass.results.len(), 1);
+    assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+
+    // The pass that posted the markers kept nothing about them: the next
+    // one reads the history and finds both keys.
+    let pass = bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!((pass.read, pass.settled, pass.results.len()), (1, 0, 0));
+
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!((pass.read, pass.settled), (0, 1));
+    assert_eq!(r.calls.len(), 2, "no further session");
+}
+
+#[test]
+fn a_complete_pr_is_checked_again_after_an_hour() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), both_keys(HEAD));
+    let bench = Bench::default();
+    let mut r = Runner::silent();
+    bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    bench.pass(&forge, &mut r, mins(COMPLETE_MINUTES - 1));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+
+    // A marker is deleted on the forge. Within the hour the comment history
+    // is read again (the file list is not) and the key is missing again.
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Ok(vec![marker("ee", HEAD)]));
+    let pass = bench.pass(&forge, &mut r, mins(COMPLETE_MINUTES));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(pass.results.len(), 1, "the missing key is dispatched");
+    assert_eq!(r.calls, ["ratification-market"]);
+}
+
+#[test]
+fn an_unreadable_comment_history_is_never_complete() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), vec![]);
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Err("HTTP 502".into()));
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    for tick in 0..3 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(pass.unreadable, 1);
+        assert_eq!(forge.take_reads().1, vec![1], "read again on tick {tick}");
+    }
+    assert!(r.calls.is_empty(), "an unreadable history authorizes no session");
+}
+
+#[test]
+fn the_session_that_built_a_pr_is_refused_on_every_tick() {
+    let forge = Forge::default();
+    let mut history = both_keys(HEAD);
+    history.push(Comment::new(
+        "loom[bot]",
+        "<!-- loom:pr-lease-released role=builder host=h sweep=step-builder-9-1 -->",
+    ));
+    forge.open(1, HEAD, request(), history);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    for tick in 0..3 {
+        let pass = bench.pass_as(&cfg(), Some("step-builder-9-1"), &forge, &mut r, mins(5 * tick));
+        assert_eq!(pass.refused, 1, "refused on tick {tick}, as without the memory");
+        assert_eq!(pass.settled, 0);
+    }
+
+    // Another session's pass finds both keys and settles the PR.
+    let other = Bench::default();
+    other.pass_as(&cfg(), Some("lane-2"), &forge, &mut r, mins(0));
+    let pass = other.pass_as(&cfg(), Some("lane-2"), &forge, &mut r, mins(5));
+    assert_eq!((pass.refused, pass.settled), (0, 1));
+    assert!(r.calls.is_empty());
+}
+
+#[test]
+fn verdicts_follow_the_open_pr_listing() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    forge.open(2, &"2".repeat(40), code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(bench.kept(), 2);
+
+    // Another repo's verdicts live in the same process memory.
+    lock(&bench.memory).settled.settle(
+        "o/other",
+        2,
+        HEAD,
+        &ratification::Config::default(),
+        &code(),
+        mins(0),
+    );
+    assert_eq!(bench.kept(), 3);
+
+    // An empty listing may be a failed read: nothing is forgotten.
+    let listed = std::mem::take(&mut *forge.prs.borrow_mut());
+    bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(bench.kept(), 3);
+
+    // PR #2 merges: its verdict goes, the other repo's stays.
+    *forge.prs.borrow_mut() = listed;
+    forge.close(2);
+    bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(bench.kept(), 2);
+    let memory = lock(&bench.memory);
+    let hold = ratification::Config::default();
+    assert_eq!(memory.settled.recall(REPO, 1, HEAD, &hold, mins(10)), Recall::Clear);
+    assert_eq!(
+        memory
+            .settled
+            .recall(REPO, 2, &"2".repeat(40), &hold, mins(10)),
+        Recall::Unknown
+    );
+    assert_eq!(memory.settled.recall("o/other", 2, HEAD, &hold, mins(10)), Recall::Clear);
+}
+
+#[test]
+fn the_memo_keeps_only_a_verdict() {
+    let hold = ratification::Config::default();
+    let mut memo = SettledMemo::default();
+    assert!(memo.is_empty());
+    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, t0()), Recall::Unknown);
+
+    // Hold: the scanned files are kept, the rest of the list is not.
+    assert!(memo.settle(REPO, 1, HEAD, &hold, &request(), t0()));
+    let kept = vec![file("ratification/requests/a.md", DECLARES)];
+    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, t0()), Recall::Hold(kept.clone()));
+    assert_eq!(
+        ratification::scan(&kept, &hold),
+        ratification::scan(&request(), &hold),
+        "the kept files scan to the verdict the full list did"
+    );
+
+    // Complete is a Hold with both keys, for an hour.
+    memo.complete(REPO, 1, HEAD, t0());
+    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, mins(COMPLETE_MINUTES - 1)), Recall::Complete);
+    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, mins(COMPLETE_MINUTES)), Recall::Hold(kept));
+
+    // A Clear PR cannot be complete, and an unknown one keeps nothing.
+    assert!(memo.settle(REPO, 2, HEAD, &hold, &code(), t0()));
+    memo.complete(REPO, 2, HEAD, t0());
+    memo.complete(REPO, 3, HEAD, t0());
+    assert_eq!(memo.recall(REPO, 2, HEAD, &hold, t0()), Recall::Clear);
+    assert_eq!(memo.recall(REPO, 3, HEAD, &hold, t0()), Recall::Unknown);
+    assert_eq!(memo.len(), 2);
+
+    // An unreadable list is no verdict, and replaces one that was kept.
+    let mut unread = file("spec/a.md", "");
+    unread.head_content = None;
+    assert!(!memo.settle(REPO, 2, HEAD, &hold, &[unread], t0()));
+    assert_eq!(memo.recall(REPO, 2, HEAD, &hold, t0()), Recall::Unknown);
+
+    // An expired verdict answers nothing and is pruned.
+    let until = verdict_until(1, t0());
+    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, until), Recall::Unknown);
+    memo.prune(REPO, until, None);
+    assert!(memo.is_empty());
+}
+
+#[test]
+fn the_tick_span_carries_settled_and_read() {
+    let pass = LanePass {
+        settled: 240,
+        read: 6,
+        ..LanePass::default()
+    };
+    let o = TickOutcome::from_pass(&pass);
+    assert_eq!((o.reason, o.settled, o.read), ("nothing_to_do", 240, 6));
+    let span = tick_span(std::path::Path::new("/r"), "step_dispatch", &o, t0()).bounded();
+    assert_eq!(span.attributes["loom.ratification.settled"], "240");
+    assert_eq!(span.attributes["loom.ratification.read"], "6");
+    // Key outcomes keep their own slots after the two new header counts.
+    let ran = TickOutcome::from_run(&[(7, vec![(Key::Market, KeyPost::Posted)])], 0);
+    let span = tick_span(std::path::Path::new("/r"), "step_dispatch", &ran, t0()).bounded();
+    assert_eq!(span.attributes["loom.ratification.market.posted"], "1");
+    assert_eq!(span.attributes["loom.ratification.ee.posted"], "0");
+    assert_eq!(span.attributes["loom.ratification.settled"], "0");
+}

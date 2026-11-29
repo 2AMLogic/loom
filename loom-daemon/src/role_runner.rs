@@ -3841,6 +3841,7 @@ pub mod champion_mode;
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_lane;
+pub mod ratification_settled;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
