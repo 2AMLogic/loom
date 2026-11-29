@@ -1440,7 +1440,8 @@ pub struct GhPrSource<'a> {
     pub root: &'a std::path::Path,
     pub nwo: &'a str,
     pub policy: &'a crate::comment_trust::TrustPolicy,
-    refs: std::cell::RefCell<std::collections::HashMap<u64, (String, String)>>,
+    /// `pr` -> the head the listing served it at, this pass.
+    refs: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -1479,15 +1480,55 @@ impl<'a> GhPrSource<'a> {
         }
     }
 
-    /// [`Self::get_detailed`], fail-open: `None` on any failure.
-    fn get(&self, endpoint: &str) -> Option<Value> {
-        self.get_detailed(endpoint).ok()
-    }
-
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
         super::ratification_dispatch::read_raw(self.root, &endpoint)
     }
+}
+
+/// Page budget of the open-PR listing: 10 x 100 open PRs, the budget the
+/// other open-PR readers use. A repo with more is an error from the shared
+/// listing, never a truncated list, and selects nothing.
+const LISTING_MAX_PAGES: usize = 10;
+
+/// `nwo`'s open PRs from the shared conditional listing (#15864): each page
+/// is an ETag read, so an unchanged page answers `304`, and the calls are
+/// accounted as `ratification.pr_list`. An unreadable or incomplete list is
+/// empty (logged once per reason); the pass then selects and forgets nothing.
+fn list_open(gh: &std::path::Path, root: &std::path::Path, nwo: &str) -> Vec<OpenPr> {
+    match crate::forge_pull_listing::list_open_pulls_cached_as(
+        "ratification.pr_list",
+        gh,
+        Some(root),
+        Some(nwo),
+        LISTING_MAX_PAGES,
+    ) {
+        Ok(pulls) => open_prs_from(pulls),
+        Err(why) => {
+            let why = format!("{why:#}");
+            if warn_once(0, nwo, "listing-unreadable", &why) {
+                log::warn!(
+                    "ratification_lane: open PRs of {nwo} not listed; nothing selected: {why}"
+                );
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// The shared listing's rows as the lane reads them. A row without an
+/// author or a head cannot be reviewed at a head and is left out.
+fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr> {
+    pulls
+        .into_iter()
+        .filter_map(|p| {
+            Some(OpenPr {
+                number: u64::from(p.number),
+                author: p.author?,
+                head_sha: p.head_sha.filter(|h| !h.is_empty())?,
+            })
+        })
+        .collect()
 }
 
 /// The change list in a `pulls/<n>/files` listing, without head content.
@@ -1517,32 +1558,13 @@ fn changed_files(list: &Value) -> Result<Vec<ChangedFile>, String> {
 }
 
 impl PrSource for GhPrSource<'_> {
-    /// Every open PR; an unreadable list is "no candidates".
+    /// Every open PR ([`list_open`]); an unreadable list is "no candidates".
     fn open_prs(&self) -> Vec<OpenPr> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls?state=open&per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
-        let mut prs = Vec::new();
-        for p in &list {
-            let (Some(number), Some(author), Some(head), Some(base)) = (
-                p.get("number").and_then(Value::as_u64),
-                p.pointer("/user/login").and_then(Value::as_str),
-                p.pointer("/head/sha").and_then(Value::as_str),
-                p.pointer("/base/sha").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            self.refs
-                .borrow_mut()
-                .insert(number, (head.to_string(), base.to_string()));
-            prs.push(OpenPr {
-                number,
-                author: author.to_string(),
-                head_sha: head.to_string(),
-            });
-        }
+        let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+        let prs = list_open(&gh, self.root, self.nwo);
+        self.refs
+            .borrow_mut()
+            .extend(prs.iter().map(|p| (p.number, p.head_sha.clone())));
         prs
     }
 
@@ -1554,7 +1576,7 @@ impl PrSource for GhPrSource<'_> {
             .get_detailed(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
             .map_err(|why| format!("file list could not be read: {why}"))?;
         let mut files = changed_files(&list)?;
-        let (head, _base) = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
+        let head = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
         for file in &mut files {
             if file.status == "removed"
                 || head.is_empty()
@@ -2500,6 +2522,86 @@ mod tests {
         // not counted.
         let empty = one_pr("alice", vec![], vec![]);
         assert_eq!(find_candidates_counted(&enabled(), None, &empty), (vec![], 0));
+    }
+
+    #[test]
+    fn open_prs_from_keeps_only_rows_with_an_author_and_a_head() {
+        use crate::forge_pull_listing::RestPull;
+        let row = |number: u32, author: Option<&str>, head: Option<&str>| RestPull {
+            number,
+            state: "open".into(),
+            author: author.map(str::to_string),
+            head_sha: head.map(str::to_string),
+            ..RestPull::default()
+        };
+        let prs = open_prs_from(vec![
+            row(7, Some("alice"), Some(SHA)),
+            row(8, None, Some(SHA)),
+            row(9, Some("bob"), None),
+            row(10, Some("bob"), Some("")),
+        ]);
+        assert_eq!(
+            prs,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_pr_listing_is_conditional_and_an_unread_one_lists_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (log, down) = (dir.path().join("gh.log"), dir.path().join("down"));
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if test -f '{down}'; then
+  echo 'gh: Something went wrong (HTTP 502)' 1>&2
+  exit 1
+fi
+case "$*" in
+  *'If-None-Match'*)
+    printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+    echo 'gh: Not Modified (HTTP 304)' 1>&2
+    exit 1 ;;
+  *'repos/o/r/pulls?state=open'*)
+    printf 'HTTP/2.0 200 OK\r\nEtag: W/"p1"\r\n\r\n'
+    echo '[{{"number":7,"state":"open","user":{{"login":"alice"}},"head":{{"sha":"{SHA}"}}}}]' ;;
+  *) exit 64 ;;
+esac
+"#,
+            log = log.display(),
+            down = down.display(),
+        );
+        let gh = dir.path().join("fake-gh.sh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let first = list_open(&gh, dir.path(), "o/r");
+        let second = list_open(&gh, dir.path(), "o/r");
+        assert_eq!(
+            first,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+        assert_eq!(second, first, "the 304 serves the rows the 200 did");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 2, "one request per tick for one page: {calls:?}");
+        assert!(!calls[0].contains("If-None-Match"), "{calls:?}");
+        assert!(calls[1].contains(r#"If-None-Match: W/"p1""#), "{calls:?}");
+
+        // A listing that cannot be read lists nothing; it is not served
+        // from the last one.
+        std::fs::write(&down, "").unwrap();
+        assert!(list_open(&gh, dir.path(), "o/r").is_empty());
     }
 
     #[test]
