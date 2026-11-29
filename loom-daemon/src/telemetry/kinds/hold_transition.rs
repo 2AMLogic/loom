@@ -40,6 +40,8 @@ pub const HOLD_TRANSITION_LOG_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.hold.entered_at",
     "loom.hold.entered_at_lower_bound",
     "loom.hold.confidence_pct",
+    "loom.hold.role",
+    "loom.hold.count",
     "loom.hold.version",
     "loom.hold.revision",
     "loom.hold.provenance_complete",
@@ -60,10 +62,13 @@ pub mod reason {
     pub const CRITICAL_FILE_HOLD: &str = "critical-file-hold";
     pub const CHAMPION_PARK: &str = "champion-park";
     pub const HOLD_RELEASED: &str = "hold-released";
-    /// Champion cleared its own merge-risk hold on confidence (#12950).
+    /// Champion's merge-risk hold was cleared on confidence (#12950).
     pub const MERGE_RISK_SELF_RELEASE: &str = "merge-risk-self-release";
     /// The `merge-risk` criterion passed with no hold involved (#12950).
     pub const MERGE_RISK_PASS: &str = "merge-risk-pass";
+    /// The per-head bound held a PR for the operator: too many review passes
+    /// at one head changed nothing (#15967). Carries `role` and `count`.
+    pub const NO_CHANGE_HOLD: &str = "no-change-hold";
 }
 
 /// The `hold.transition` record.
@@ -96,6 +101,14 @@ pub struct HoldTransitionRecord {
     /// transition. Integral so the record stays `Eq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_pct: Option<u8>,
+    /// The role whose pass tripped the per-head bound (`no-change-hold`,
+    /// #15967): `judge` or `doctor`. Absent on every other hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// How many no-change passes tripped the per-head bound (#15967). Absent
+    /// on every other hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
     /// When the write happened.
     pub event_at: DateTime<Utc>,
     /// When the daemon drained the journal.

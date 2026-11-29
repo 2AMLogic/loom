@@ -198,7 +198,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`write_scope.refused`](#write_scoperefused--a-daemon-pass-write-the-9548-gate-refused) | log, OTLP only | `write_scope.rs` (`gate()` and the per-call checks, `emit_refused`) |
 | [`merge_queue.event`](#merge_queueevent--a-merge-queue-record-exported-to-otlp) | log, OTLP only | `forge_merge_queue/events.rs` (`FileEventSink::record`, after the JSONL append) |
 | [`merge.authorization.evaluated`](#mergeauthorizationevaluated--one-merge-group-authorization-evaluation) | log, OTLP only | `forge_merge_queue/group_run.rs` (`run_group_check`) |
-| [`hold.transition`](#holdtransition--a-hold-label-applied-to-or-removed-from-a-pr) | log, OTLP only | `park_record/apply.rs` (`journal_hold_add`), `cli/park_record.rs` (`released`), drained by `observability/hold_transition.rs` |
+| [`hold.transition`](#holdtransition--a-hold-label-applied-to-or-removed-from-a-pr) | log, OTLP only | `park_record/apply.rs` (`journal_hold_add`), `cli/park_record.rs` (`released`), `cli/pr_lease.rs` (`no_change_hold`, #15967), drained by `observability/hold_transition.rs` |
 | [`merge.lane_wait`](#mergelane_wait--a-merge-step-held-behind-another-prs-merge) | log, OTLP only | `step_dispatch/driver.rs` (after `shape_pool`), `observability/lane_wait.rs` |
 | [`champion.run`](#championrun--what-one-champion-merge-or-hold-reevaluate-run-decided) | log, OTLP only | `observability/step_verdict.rs` (`emit_drain`), `observability/champion_run.rs` |
 | [`merge.queue.observed`](#mergequeueobserved--the-merge-queue-as-an-existing-read-saw-it) | log, OTLP only | `forge_merge_queue/group_github.rs` (`GroupForge::groups`) |
@@ -4206,10 +4206,14 @@ and observed time are both `at`.
 
 One OTLP log (INFO) per Champion hold-label write (Issue #12665, #12653 F2):
 `add` from `park-record apply --by champion` (the merge-risk and critical-file
-holds) and `remove` from `park-record released` (Champion's reversal pass).
-The writers append to the role tick's pick journal and the daemon drains it at
-the end of the tick, so no forge read or polling is added. **OTLP-only**
-(OTLP-only).
+holds) and `remove` from `park-record released` (Champion's reversal pass),
+and per write of the per-head bound's hold (Issue #15967): an `add` of reason
+`no-change-hold` from `lease pr release` / `reap` when a PR's no-change review
+passes at one head reach the limit and it applies `loom:operator`, and a
+`remove` when the daemon lifts that hold (a new head, or a change in the
+head's CI state). The writers append to the role tick's pick journal and the
+daemon drains it at the end of the tick, so no forge read or polling is
+added. **OTLP-only** (OTLP-only).
 
 One record per (PR, transition): an `add` is journaled only when `loom:blocked`
 was not already on the PR, so the every-tick idempotent re-apply emits nothing.
@@ -4224,11 +4228,16 @@ so it emits nothing.
 
 Attributes: `loom.repo`, `loom.pr_number` and `loom.hold.transition` /
 `reason_code` (`merge-risk-hold`, `critical-file-hold`, `champion-park`,
-`hold-released`) / `trigger` (`champion_role`, `release_precheck`) /
+`hold-released`, `no-change-hold`) / `trigger` (`champion_role`,
+`release_precheck`, `lease_pr_release`, `new-head`, `ci-changed`) /
 `confirmed` / `episode_id` and `entered_at` (when known) /
 `entered_at_lower_bound` / `version` / `revision` / `provenance_complete`
 (`HOLD_TRANSITION_LOG_ATTRIBUTE_KEYS`, kept by the collector's
-`transform/privacy` `keep_keys`, contract-tested). Log time is the write
+`transform/privacy` `keep_keys`, contract-tested). A `no-change-hold` record
+also carries `loom.hold.role` (`judge` or `doctor`: the pass that tripped the
+bound) and `loom.hold.count` (the passes counted at the head), so a fleet
+check counts trips per repo, PR and role; both are absent on every other
+hold. Log time is the write
 (`event_at`); `observed_at` is when the daemon drained the journal. A record
 whose provenance does not validate is not exported.
 
