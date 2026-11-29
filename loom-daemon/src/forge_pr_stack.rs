@@ -399,6 +399,13 @@ pub fn cannot_progress(draft: bool, lane: Lane, mergeable: Option<bool>) -> Vec<
     reasons
 }
 
+/// Whether a head repository names a fork of `repo`: anything but `repo`
+/// itself, including a head GitHub no longer names.
+#[must_use]
+pub fn is_fork(head_repo: Option<&str>, repo: &str) -> bool {
+    head_repo.is_none_or(|r| !r.eq_ignore_ascii_case(repo))
+}
+
 fn mergeable_token(mergeable: Option<bool>) -> &'static str {
     match mergeable {
         Some(true) => "MERGEABLE",
@@ -425,6 +432,9 @@ pub struct Report {
     /// The root's head branch.
     pub root_branch: String,
     pub draft: bool,
+    /// The root's head lives outside this repository (a fork, or a head
+    /// GitHub no longer names): no role un-drafts someone else's branch.
+    pub fork: bool,
     /// `None` while GitHub is still computing it.
     pub mergeable: Option<bool>,
     pub lane: Lane,
@@ -488,7 +498,7 @@ impl Report {
         }
         line.push_str(&format!(
             " root={} root_head={} root_base={} root_branch={} members={} tips={} tip={} \
-             draft={} mergeable={} lane={} labels={} root_state={} lines=+{}/-{} \
+             draft={} fork={} mergeable={} lane={} labels={} root_state={} lines=+{}/-{} \
              files={} files_capped={}",
             stack.root,
             token(&self.root_head),
@@ -498,6 +508,7 @@ impl Report {
             stack.tips.len(),
             self.tip,
             u8::from(self.draft),
+            u8::from(self.fork),
             mergeable_token(self.mergeable),
             self.lane.token(),
             labels,
@@ -666,6 +677,7 @@ fn root_facts(
         root_base: root_row.base_ref.clone().unwrap_or_default(),
         root_branch: root_row.head_ref.clone().unwrap_or_default(),
         draft: root_row.draft,
+        fork: is_fork(root_row.head_repo.as_deref(), slug),
         mergeable: state.mergeable,
         lane: lane(&root_row.labels),
         labels: root_row.labels.clone(),
@@ -1040,6 +1052,7 @@ mod tests {
             root_base: "main".into(),
             root_branch: "feat/a".into(),
             draft: true,
+            fork: false,
             mergeable: Some(false),
             lane: Lane::Unowned,
             labels: vec!["loom:important".into(), "needs review!".into()],
@@ -1066,7 +1079,7 @@ mod tests {
             line,
             "LOOM-PR-STACK state=stacked pr=4 root=1 \
              root_head=0000000000000000000000000000000000000001 root_base=main root_branch=feat/a \
-             members=4 tips=1 tip=4 draft=1 mergeable=CONFLICTING lane=unowned \
+             members=4 tips=1 tip=4 draft=1 fork=0 mergeable=CONFLICTING lane=unowned \
              labels=loom:important,needs_review_ root_state=draft+unlabelled+conflicting \
              lines=+95864/-19 files=143 files_capped=0"
         );
@@ -1120,6 +1133,14 @@ mod tests {
         assert_eq!(token("feature/issue-12"), "feature/issue-12");
         assert_eq!(token("a b;c$(d)"), "a_b_c__d_");
         assert_eq!(token("é"), "_", "one char, non-ASCII, one underscore");
+    }
+
+    #[test]
+    fn a_fork_or_unnamed_head_is_never_this_repositorys_branch() {
+        assert!(!is_fork(Some("o/r"), "o/r"));
+        assert!(!is_fork(Some("O/R"), "o/r"), "the slug is case-insensitive");
+        assert!(is_fork(Some("someone-else/fork"), "o/r"));
+        assert!(is_fork(None, "o/r"), "a head GitHub no longer names");
     }
 
     /// The PR is required unless `--roots` is given, and the two conflict.
@@ -1298,7 +1319,7 @@ esac
         assert!(
             lines[0].contains(&format!(
                 "root=1 root_head={ROOT_HEAD} root_base=main root_branch=feat/a members=4 \
-                 tips=1 tip=4 draft=1 mergeable=CONFLICTING lane=unowned labels=- \
+                 tips=1 tip=4 draft=1 fork=0 mergeable=CONFLICTING lane=unowned labels=- \
                  root_state=draft+unlabelled+conflicting lines=+107/-4 files=2 files_capped=0"
             )),
             "{}",
