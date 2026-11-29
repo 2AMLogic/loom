@@ -246,12 +246,8 @@ pub(crate) fn resolve_dispatch_ack_timeout() -> Duration {
 /// `cli::status::resolve_status_timeout`) so one env var tunes every
 /// client-side IPC round-trip in this binary, not just `dispatch`.
 pub(crate) fn apply_ipc_timeout_env_floor(base: Duration) -> Duration {
-    if let Ok(raw) = std::env::var(DAEMON_IPC_TIMEOUT_ENV) {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            if ms > 0 {
-                return Duration::from_millis(ms).max(base);
-            }
-        }
+    if let Some(ms) = crate::env_flag::env_positive::<u64>(DAEMON_IPC_TIMEOUT_ENV) {
+        return Duration::from_millis(ms).max(base);
     }
     base
 }
@@ -399,5 +395,21 @@ mod tests {
         let present = dir.path().join("here.sock");
         std::fs::write(&present, "").unwrap();
         assert!(socket_missing_hint(&present, &[42]).is_none());
+    }
+
+    /// Shares the bare `#[serial]` key with every other `LOOM_DAEMON_IPC_TIMEOUT_MS`
+    /// test in `cli::dispatch` / `cli::status` / `cli::health` so the env mutation
+    /// never races a parallel reader.
+    #[test]
+    #[serial_test::serial]
+    fn apply_ipc_timeout_env_floor_trims_and_ignores_non_positive() {
+        let base = Duration::from_millis(30_000);
+        std::env::set_var(DAEMON_IPC_TIMEOUT_ENV, " 45000 ");
+        assert_eq!(apply_ipc_timeout_env_floor(base), Duration::from_millis(45_000));
+        for bad in ["0", "abc", ""] {
+            std::env::set_var(DAEMON_IPC_TIMEOUT_ENV, bad);
+            assert_eq!(apply_ipc_timeout_env_floor(base), base, "env {bad:?}");
+        }
+        std::env::remove_var(DAEMON_IPC_TIMEOUT_ENV);
     }
 }
