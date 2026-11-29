@@ -434,40 +434,54 @@ else
   fail ".claude/settings.json missing"
 fi
 
-# Test 12b: Hook commands use ${CLAUDE_PROJECT_DIR} prefix (issue #3265)
-# Hooks must use ${CLAUDE_PROJECT_DIR}/.loom/hooks/... so they resolve regardless
-# of the agent's current working directory. Bare-relative paths fail when the
-# session cwd has moved into a subdirectory.
-echo "Test 12b: Hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+# Test 12b: Hook commands are anchored to the project root (issue #3265)
+# Every command that names a Loom hook script must resolve regardless of the
+# agent's current working directory -- a bare-relative path fails when the
+# session cwd has moved into a subdirectory. Two Loom-authored shapes do that:
+#   (a) a bare `${CLAUDE_PROJECT_DIR}/.loom/hooks/<hook>` path (unquoted, or
+#       the double-quoted spelling #6544 emitted), which Claude Code expands to
+#       an absolute path at hook-invocation time;
+#   (b) the launcher form (#15741, `_phook_project_cmd` in
+#       scripts/install/provision-hooks.sh): a single-quoted `bash -c '...'`
+#       body that resolves the project root itself and ends in `exit 0`.
+# Collect by substring, not `endswith(<hook>)`: the launcher ends in `exit 0'`
+# and the quoted bare form in `"`, so that selector reported both as "not
+# found" (#15775).
+echo "Test 12b: Hook commands are anchored to the project root"
 SETTINGS_FILE="$INSTALL_REPO/.claude/settings.json"
 if [[ -f "$SETTINGS_FILE" ]] && command -v jq &> /dev/null; then
   HOOK_PREFIX_FAIL=0
   for hook_name in guard-destructive.sh guard-loom-workflow.sh skill-router.sh methodology-inject.sh; do
-    # Collect every command in the settings.json that ends with this hook script.
+    # Collect every command in the settings.json that names this hook script.
     matches=$(jq -r --arg name "$hook_name" \
-      '[.. | objects | select(.command? != null) | .command | select(endswith($name))][]' \
+      '[.. | objects | select(.command? != null) | .command | select(contains(".loom/hooks/" + $name))][]' \
       "$SETTINGS_FILE" 2>/dev/null)
     if [[ -z "$matches" ]]; then
-      fail "Hook command for $hook_name not found in settings.json"
+      fail "Hook command for $hook_name not found in settings.json (no command names .loom/hooks/$hook_name)"
       HOOK_PREFIX_FAIL=1
       continue
     fi
     while IFS= read -r cmd; do
       [[ -z "$cmd" ]] && continue
-      # The literal string '${CLAUDE_PROJECT_DIR}' must appear at the start
-      # (not the expanded value -- the JSON stores the placeholder verbatim
-      # and Claude Code expands it at hook-invocation time).
-      if [[ "$cmd" != '${CLAUDE_PROJECT_DIR}/.loom/hooks/'* ]]; then
-        fail "Hook command does not use \${CLAUDE_PROJECT_DIR} prefix: $cmd"
-        HOOK_PREFIX_FAIL=1
-      fi
+      # Shape (a) matches the literal string '${CLAUDE_PROJECT_DIR}' (not the
+      # expanded value -- the JSON stores the placeholder verbatim and Claude
+      # Code expands it at hook-invocation time).
+      # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
+      case "$cmd" in
+        '${CLAUDE_PROJECT_DIR}/.loom/hooks/'*|'"${CLAUDE_PROJECT_DIR}/.loom/hooks/'*) ;; # (a)
+        "bash -c '"*"exit 0'") ;;                                              # (b)
+        *)
+          fail "Hook command is not anchored to the project root (needs the \${CLAUDE_PROJECT_DIR}/.loom/hooks/ prefix or the #15741 launcher form): $cmd"
+          HOOK_PREFIX_FAIL=1
+          ;;
+      esac
     done <<< "$matches"
   done
   if [[ $HOOK_PREFIX_FAIL -eq 0 ]]; then
-    pass "All Loom hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+    pass "All Loom hook commands are anchored to the project root (\${CLAUDE_PROJECT_DIR} prefix or #15741 launcher form)"
   fi
 else
-  fail "Cannot verify hook command prefixes (settings.json or jq missing)"
+  fail "Cannot verify hook command anchoring (settings.json or jq missing)"
 fi
 
 # Test 12c: No invalid Write(...) path rule in permissions.allow (issue #4072)
@@ -3633,25 +3647,26 @@ if command -v jq >/dev/null 2>&1; then
     fail "fresh --quick: user-scope settings.json missing the /defaults/hooks/ marker"
   fi
   # Every wired project-level entry must resolve to a real executable script —
-  # a dangling command is not coverage.
+  # a dangling command is not coverage. Since #15741 an entry is a launcher
+  # command that NAMES its scripts (`.loom/hooks/hook-wiring.sh` plus the hook
+  # itself) rather than being a bare path, so every entry must name at least
+  # one, and every script named must be an executable copy (the extraction
+  # defaults/scripts/check-guards-installed.sh performs).
+  Q_FRESH_SETTINGS="$Q_FRESH/.claude/settings.json"
+  Q_PROJECT_CMDS='[(.hooks // {}) | to_entries[] | .value[]? | .hooks[]? | .command // ""
+                    | select(contains(".loom/hooks/")) | select(contains("defaults/hooks/") | not) ]'
+  Q_ENTRIES=$(jq "$Q_PROJECT_CMDS | length" "$Q_FRESH_SETTINGS" 2>/dev/null)
+  Q_NAMED=$(jq -r "$Q_PROJECT_CMDS | .[]" "$Q_FRESH_SETTINGS" 2>/dev/null | grep -c '\.loom/hooks/[A-Za-z0-9._-]*\.sh' || true)
   Q_DANGLING=0
-  while IFS= read -r _cmd; do
-    [[ -n "$_cmd" ]] || continue
-    # #6544: project-level entries are now quoted
-    # ("${CLAUDE_PROJECT_DIR}/...") to avoid word-splitting on a project path
-    # containing a space, so strip a matching pair of surrounding double
-    # quotes before the prefix strip below. `#`/`%` no-op when unmatched, so
-    # this handles both the quoted and legacy unquoted form.
-    _unquoted="${_cmd#\"}"; _unquoted="${_unquoted%\"}"
-    _rel="${_unquoted#\$\{CLAUDE_PROJECT_DIR\}/}"
+  while IFS= read -r _rel; do
+    [[ -n "$_rel" ]] || continue
     [[ -x "$Q_FRESH/$_rel" ]] || Q_DANGLING=$((Q_DANGLING + 1))
-  done < <(jq -r '[ (.hooks // {}) | to_entries[] | .value[]? | .hooks[]? | .command // ""
-                    | select(contains(".loom/hooks/")) | select(contains("defaults/hooks/") | not) ] | .[]' \
-                 "$Q_FRESH/.claude/settings.json" 2>/dev/null)
-  if [[ "$Q_DANGLING" -eq 0 ]]; then
-    pass "fresh --quick: every wired project-level entry points at an executable hook script"
+  done < <(jq -r "$Q_PROJECT_CMDS | .[]" "$Q_FRESH_SETTINGS" 2>/dev/null \
+             | grep -o '\.loom/hooks/[A-Za-z0-9._-]*\.sh' | sort -u || true)
+  if [[ "$Q_DANGLING" -eq 0 && "$Q_ENTRIES" -eq "$Q_NAMED" ]]; then
+    pass "fresh --quick: every wired project-level entry names only executable hook scripts"
   else
-    fail "fresh --quick: $Q_DANGLING wired entr(ies) point at a missing/non-executable script"
+    fail "fresh --quick: $Q_DANGLING named script(s) are missing/non-executable, $((Q_ENTRIES - Q_NAMED)) wired entr(ies) name none"
   fi
   echo ""
 
@@ -4124,6 +4139,222 @@ if command -v jq >/dev/null 2>&1; then
     fail "Quick Install stamped a floor for a pre-contract source (#14740)"
   fi
 fi
+echo ""
+
+# ==========================================================================
+# Same-version gate vs. held-back paths (#14460)
+# ==========================================================================
+# The resync lists under `held_back` the installed paths its local-divergence
+# protection withheld (#14434) and still advances `loom_version`. Run the
+# installer's own Check 1 -- the same-version gate -- against stamps that
+# differ only in that field. A held path means the stamp overstates the
+# install, so the gate must say so instead of offering a reinstall, which
+# would overwrite the local fix the resync just protected. It must still exit
+# 0 without writing anything, for both metadata readers: jq, and the grep/sed
+# fallback the installer uses when jq is absent.
+echo "Test: the same-version install gate reports held-back paths instead of reinstall options (#14460)"
+
+# The fallback run can see only the tools the gate's grep/sed reader uses.
+held_tools="$TEST_DIR/held-back-tools"
+mkdir "$held_tools"
+for tool in grep head sed; do
+  ln -s "$(command -v "$tool")" "$held_tools/$tool"
+done
+# The Node reader sees the same tools plus node, and no jq.
+held_node_tools="$TEST_DIR/held-back-node-tools"
+mkdir "$held_node_tools"
+for tool in grep head sed node; do
+  command -v "$tool" >/dev/null 2>&1 && ln -s "$(command -v "$tool")" "$held_node_tools/$tool"
+done
+
+# Stock Bash 3.2 cannot reliably source process-substituted slices.
+held_funcs="$TEST_DIR/held-back-funcs.sh"
+held_gate="$TEST_DIR/held-back-gate.sh"
+sed -n '/^held_back_[a-z_]*() {/,/^}/p;/^same_version_noop() {/,/^}/p' "$INSTALL_SCRIPT" > "$held_funcs"
+sed -n '/^  # Check 1: Is Loom already installed with the same version?$/,/^  # Check 2: /p' "$INSTALL_SCRIPT" > "$held_gate"
+if grep -q '^same_version_noop() {' "$held_funcs" && grep -q 'same_version_noop ' "$held_gate"; then
+  pass "the same-version gate and its helpers are cut from the production installer (#14460)"
+else
+  fail "could not cut the same-version gate and its helpers out of install-loom.sh (#14460)"
+fi
+
+# $1 = target repo, $2 = PATH the gate runs with. The gate's `exit 0` ends
+# this subshell; the last line is printed only if control fell through to
+# Check 2. The output helpers are `echo -e`, as the installer's own are.
+held_gate_run() (
+  set -euo pipefail
+  # The sourced gate reads these two.
+  export TARGET_PATH="$1" LOOM_VERSION="0.19.1315"
+  PATH="$2"
+  header() { :; }
+  info() { echo -e "info:$*"; }
+  warning() { echo -e "warn:$*"; }
+  # shellcheck source=/dev/null
+  source "$held_funcs"
+  # shellcheck source=/dev/null
+  source "$held_gate"
+  echo "gate fell through"
+)
+
+held_repo="$TEST_DIR/held-back-repo"
+create_temp_repo "$held_repo"
+held_hook="$held_repo/.loom/hooks/guard.sh"
+mkdir -p "$held_repo/.loom/hooks"
+printf '%s\n' '#!/usr/bin/env bash' '# the local fix the resync withheld' 'exit 0' > "$held_hook"
+held_stamp="$held_repo/.loom/install-metadata.json"
+held_stamp_before="$TEST_DIR/held-back-stamp.before"
+held_hook_before="$TEST_DIR/held-back-hook.before"
+
+held_readers="fallback"
+command -v node >/dev/null 2>&1 && held_readers="node $held_readers"
+command -v jq >/dev/null 2>&1 && held_readers="jq $held_readers"
+
+# Stamp $held_stamp with the given shape of the held_back field and set
+# held_paths to the paths a gate may list for it, one per line.
+held_stamp_write() {
+  local version="0.19.1315" field
+  held_paths=""
+  case "$1" in
+    absent)     field="" ;;
+    empty)      field=',\n  "held_back": []' ;;
+    held)       field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "scripts/path with spaces.sh"\n  ]'
+                held_paths=$'hooks/guard.sh\nscripts/path with spaces.sh' ;;
+    string)     field=',\n  "held_back": "oops"' ;;
+    null)       field=',\n  "held_back": null' ;;
+    object)     field=',\n  "held_back": {}' ;;
+    non-string) field=',\n  "held_back": [\n    "hooks/guard.sh",\n    5\n  ]' ;;
+    unclosed)   field=',\n  "held_back": [\n    "hooks/guard.sh"' ;;
+    unicode)    field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "docs/caf\\u00e9.md"\n  ]'
+                held_paths=$'hooks/guard.sh\ndocs/café.md' ;;
+    quote)      field=',\n  "held_back": [\n    "scripts/a\\"b.sh"\n  ]'
+                held_paths=$'scripts/a"b.sh' ;;
+    backslash)  field=',\n  "held_back": [\n    "docs/a\\\\b.sh"\n  ]'
+                held_paths=$'docs/a\\b.sh' ;;
+    linebreak)  field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "a\\nb"\n  ]' ;;
+    trailing)   field=',\n  "held_back": [\n    "hooks/guard.sh",\n  ]' ;;
+    split-key)  # valid JSON, key and colon on separate lines
+                field=',\n  "held_back"\n  : [\n    "hooks/guard.sh"\n  ]'
+                held_paths=$'hooks/guard.sh' ;;
+    esc-key)    field=',\n  "held\\u005fback": [\n    "hooks/guard.sh"\n  ]'
+                held_paths=$'hooks/guard.sh' ;;
+    nested)     # a held list only inside a history object: top level holds nothing
+                field=',\n  "history": {\n    "held_back": [\n      "hooks/old.sh"\n    ]\n  }' ;;
+    junk)       field=',\n  "held_back": []oops' ;;
+    rawnl)      field=',\n  "held_back": [\n    "a\nb"\n  ]' ;;
+    nul)        field=',\n  "held_back": [\n    "hooks/a\\u0000b.sh"\n  ]' ;;
+    upgrade)    version="0.19.1300"
+                field=',\n  "held_back": [\n    "hooks/guard.sh"\n  ]' ;;
+  esac
+  printf '{\n  "loom_version": "%s"%b\n}\n' "$version" "$field" > "$held_stamp"
+}
+
+# shape:expected-from-jq:expected-from-node:expected-from-the-grep-fallback.
+#   plain      the no-op with its reinstall options, and no resync
+#   held       the paths plus the dry run, never a reinstall
+#   unverified "Could not verify" plus the dry run, no path, no reinstall
+#   upgrade    a different version: on to Check 2
+# A stamp jq cannot parse that still names this version is unverified, not a
+# missing stamp. jq and Node decode an escape and list the path it names
+# (python's json.dump writes non-ASCII as \uXXXX). What the grep fallback
+# cannot read exactly is unverified there, never a guess; so is a path holding
+# a line break or NUL, which Bash cannot print as it is.
+held_cases="absent:plain:plain:plain empty:plain:plain:plain held:held:held:held"
+held_cases="$held_cases string:unverified:unverified:unverified null:unverified:unverified:unverified"
+held_cases="$held_cases object:unverified:unverified:unverified non-string:unverified:unverified:unverified"
+held_cases="$held_cases unclosed:unverified:unverified:unverified"
+held_cases="$held_cases unicode:held:held:unverified quote:held:held:unverified"
+held_cases="$held_cases backslash:held:held:unverified linebreak:unverified:unverified:unverified"
+held_cases="$held_cases trailing:unverified:unverified:unverified upgrade:upgrade:upgrade:upgrade"
+held_cases="$held_cases split-key:held:held:unverified esc-key:held:held:unverified"
+held_cases="$held_cases nested:plain:plain:unverified junk:unverified:unverified:unverified"
+held_cases="$held_cases rawnl:unverified:unverified:unverified nul:unverified:unverified:unverified"
+
+for held_case in $held_cases; do
+  held_shape="${held_case%%:*}"
+  held_rest="${held_case#*:}"
+  held_want_jq="${held_rest%%:*}"
+  held_rest="${held_rest#*:}"
+  held_want_node="${held_rest%%:*}"
+  held_want_fallback="${held_rest##*:}"
+  held_stamp_write "$held_shape"
+  cp "$held_stamp" "$held_stamp_before"
+  cp "$held_hook" "$held_hook_before"
+
+  for held_reader in $held_readers; do
+    held_path="$held_tools"
+    held_want="$held_want_fallback"
+    if [[ "$held_reader" == "jq" ]]; then
+      held_path="$PATH"
+      held_want="$held_want_jq"
+    elif [[ "$held_reader" == "node" ]]; then
+      held_path="$held_node_tools"
+      held_want="$held_want_node"
+    fi
+    held_rc=0
+    held_out="$(held_gate_run "$held_repo" "$held_path" 2>&1)" || held_rc=$?
+
+    held_problems=""
+    [[ "$held_rc" -eq 0 ]] || held_problems+=" exit=$held_rc"
+    cmp -s "$held_stamp" "$held_stamp_before" || held_problems+=" rewrote-the-stamp"
+    cmp -s "$held_hook" "$held_hook_before" || held_problems+=" rewrote-the-local-hook"
+    if [[ "$held_want" == "upgrade" ]]; then
+      if ! grep -q '^gate fell through$' <<< "$held_out"; then
+        held_problems+=" stopped-the-fall-through-to-Check-2"
+      fi
+    else
+      if ! grep -q 'is already installed in this repository' <<< "$held_out"; then
+        held_problems+=" lost-the-no-op"
+      fi
+      if grep -q '^gate fell through$' <<< "$held_out"; then
+        held_problems+=" fell-through-to-Check-2"
+      fi
+    fi
+    case "$held_want" in
+      plain)
+        if ! grep -qF -- 'Use --force to reinstall in place' <<< "$held_out"; then
+          held_problems+=" dropped-the-reinstall-options"
+        fi
+        if grep -q 'resync' <<< "$held_out"; then
+          held_problems+=" mentions-a-resync"
+        fi
+        ;;
+      held|unverified)
+        if grep -Eq -- '--force|--confirm-reinstall|reinstall' <<< "$held_out"; then
+          held_problems+=" suggests-a-reinstall"
+        fi
+        if ! grep -qF -- './.loom/scripts/resync-installed.sh --dry-run' <<< "$held_out"; then
+          held_problems+=" missing-the-dry-run-command"
+        fi
+        if [[ "$held_want" == "held" ]]; then
+          while IFS= read -r held_p; do
+            if ! grep -qFx -- "info:  $held_p" <<< "$held_out"; then
+              held_problems+=" missing-path[$held_p]"
+            fi
+          done <<< "$held_paths"
+        else
+          if ! grep -q 'Could not verify' <<< "$held_out"; then
+            held_problems+=" missing-the-unverified-status"
+          fi
+          # Only a listed path is indented after the `info:` prefix.
+          if grep -q '^info:  ' <<< "$held_out"; then
+            held_problems+=" invented-a-held-path"
+          fi
+        fi
+        ;;
+    esac
+    case "$held_want" in
+      plain)     held_says="keeps the plain no-op and its reinstall options" ;;
+      held)      held_says="lists the held paths and the resync dry run, never a reinstall" ;;
+      unverified) held_says="reports the status as unverified, naming no path and no reinstall" ;;
+      upgrade)   held_says="lets the upgrade through to Check 2" ;;
+    esac
+    if [[ -z "$held_problems" ]]; then
+      pass "$held_reader reader, held_back=$held_shape: $held_says; exit 0, stamp and local hook byte-identical (#14460)"
+    else
+      fail "$held_reader reader, held_back=$held_shape wanted [$held_says]:$held_problems -- gate said: $(tr '\n' '|' <<< "$held_out") (#14460)"
+    fi
+  done
+done
 echo ""
 
 # ==========================================================================
