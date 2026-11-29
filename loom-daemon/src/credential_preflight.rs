@@ -326,10 +326,7 @@ pub fn resolve_github_app_mint_timeout(repo_root: &Path) -> Duration {
 
 /// [`GITHUB_APP_MINT_TIMEOUT_ENV`] as seconds, filtered to `> 0`.
 fn env_github_app_mint_timeout_secs() -> Option<u64> {
-    std::env::var(GITHUB_APP_MINT_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(GITHUB_APP_MINT_TIMEOUT_ENV)
 }
 
 /// `forge.githubApp.mintTimeoutSeconds` from config, filtered to `> 0`.
@@ -740,10 +737,7 @@ pub(crate) fn reset_forge_credential_streaks() {
 /// would be ambiguous about which repo's value wins.
 #[must_use]
 pub fn resolve_forge_credential_stale_grace() -> Duration {
-    std::env::var(FORGE_CREDENTIAL_STALE_GRACE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(FORGE_CREDENTIAL_STALE_GRACE_ENV)
         .map_or(DEFAULT_FORGE_CREDENTIAL_STALE_GRACE, Duration::from_secs)
 }
 
@@ -850,28 +844,7 @@ pub fn resolve_github_app_script(root: &Path) -> Option<PathBuf> {
 pub fn nwo_from_git_remote(cwd: &Path) -> Option<String> {
     // Bounded (#9715): a hung `git` must not stall the caller.
     let url = crate::forge_cmd::get_remote_url(cwd)?;
-    let stripped = url.strip_suffix(".git").unwrap_or(url.as_str());
-
-    let path = if let Some(rest) = stripped.strip_prefix("git@") {
-        // SSH: git@host:owner/repo
-        let (_host, p) = rest.split_once(':')?;
-        p
-    } else if let Some(rest) = stripped.strip_prefix("https://") {
-        // HTTPS: https://host/owner/repo
-        let (_host, p) = rest.split_once('/')?;
-        p
-    } else {
-        let rest = stripped.strip_prefix("http://")?;
-        let (_host, p) = rest.split_once('/')?;
-        p
-    };
-
-    let trimmed = path.trim_matches('/');
-    let (owner, repo) = trimmed.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
+    crate::forge_cmd::parse_remote_url(&url).map(|(_, nwo)| nwo)
 }
 
 /// The owner segment of a `"owner/repo"` string (everything before the first
@@ -900,7 +873,7 @@ pub fn detect_cross_owner_repos(
     let root_owner = owner_of(root_owner_repo);
     managed_owner_repos
         .iter()
-        .filter(|nwo| owner_of(nwo) != root_owner)
+        .filter(|nwo| !owner_of(nwo).eq_ignore_ascii_case(root_owner))
         .cloned()
         .collect()
 }
@@ -1295,7 +1268,7 @@ pub(crate) fn apply_gh_config_for_root_with_recovery_using(
         {
             let root_owner = owner_of(root_owner_repo);
             let primary_owner = owner_of(primary_owner_repo);
-            if !root_owner.is_empty() && root_owner != primary_owner {
+            if !root_owner.is_empty() && !root_owner.eq_ignore_ascii_case(primary_owner) {
                 // Ignore the "retry me" signal deliberately: unlike
                 // `forge_listing.rs`'s caller (which retries a specific
                 // already-failed `gh` call), there is nothing to retry here
@@ -1502,7 +1475,9 @@ pub fn plan_cross_owner_credentials(
             continue;
         }
         let owner = owner_of(owner_repo);
-        if owner.is_empty() || owner == root_owner {
+        // GitHub owner names are case-insensitive: `2amlogic` is the root owner
+        // `2AMLogic`, matching `reap_stale_owner_credentials` (#15159).
+        if owner.is_empty() || owner.eq_ignore_ascii_case(root_owner) {
             continue;
         }
         match by_owner.get_mut(owner) {
@@ -2058,6 +2033,20 @@ mod tests {
         assert!(set_url.success());
 
         assert_eq!(nwo_from_git_remote(path), Some("2AMLogic/klayout-tools".to_string()));
+
+        // #15624: ssh:// and userinfo remotes resolve through the shared parser.
+        for url in [
+            "ssh://git@github.com/o/r.git",
+            "https://token@github.com/o/r",
+        ] {
+            let set_url = Command::new("git")
+                .args(["remote", "set-url", "origin", url])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(set_url.success());
+            assert_eq!(nwo_from_git_remote(path), Some("o/r".to_string()), "{url}");
+        }
     }
 
     #[test]
@@ -2142,6 +2131,26 @@ mod tests {
         // First-seen repo of that owner is the representative mint key.
         assert_eq!(plans[0].representative_owner_repo, "2AMLogic/marketing");
         assert_eq!(plans[0].roots, vec![PathBuf::from("/ws/marketing"), PathBuf::from("/ws/2am")]);
+    }
+
+    /// #15159: owner names are case-insensitive, so a managed root whose origin
+    /// spells the root owner in a different case is not a cross-owner.
+    #[test]
+    fn plan_cross_owner_credentials_skips_root_owner_in_any_ascii_case() {
+        let managed = vec![
+            (PathBuf::from("/ws/loom"), "2AMLogic/loom".to_string()),
+            (PathBuf::from("/ws/app"), "2amlogic/app".to_string()),
+            (PathBuf::from("/ws/other"), "rjwalters/other".to_string()),
+        ];
+        let plans = plan_cross_owner_credentials("2AMLogic", &managed);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert_eq!(plans[0].owner, "rjwalters");
+        assert!(detect_cross_owner_repos(
+            "2AMLogic/loom",
+            &["2amlogic/app".to_string(), "rjwalters/other".to_string()]
+        )
+        .iter()
+        .all(|nwo| nwo == "rjwalters/other"));
     }
 
     #[test]

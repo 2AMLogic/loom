@@ -649,7 +649,9 @@ impl SweepRegistry {
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {
-                    if let Err(e) = self.restore_step_claim(item, role, sweep_id) {
+                    // No session ran under this step, so nothing in the
+                    // worktree is its own; dated now, for the marker probe.
+                    if let Err(e) = self.restore_step_claim(item, role, sweep_id, Utc::now()) {
                         log::warn!("Builder spawn failure on #{item}: claim restore failed: {e:#}");
                     }
                     self.note_label_flip(item);
