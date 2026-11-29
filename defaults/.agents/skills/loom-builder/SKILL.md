@@ -377,7 +377,7 @@ For detailed worktree workflows, see **builder-worktree.md**.
 
 **Quick reference:**
 - Use `./.loom/scripts/worktree.sh <issue-number>` to create worktrees
-- Work in `.loom/worktrees/issue-N` directories
+- Work in `$WORKTREE_ROOT_DIR/issue-N` directories (worktree root: default `.loom/worktrees`; an `LOOM_WORKTREE_ROOT` / `worktree.root` override moves it)
 
 Linked worktrees share one `git stash` stack. A concurrent Builder can pop or
 drop your work. Use `./.loom/scripts/worktree.sh snapshot <issue-number>` for
@@ -398,9 +398,14 @@ After claiming an issue, **before writing any code**, verify you are in the corr
 # 1. Create the worktree (if not already created)
 ./.loom/scripts/worktree.sh <issue-number>
 
-# 2. Capture the worktree's ABSOLUTE path ONCE — do not rely on cwd persisting
-WORKTREE_ABS="$(cd .loom/worktrees/issue-<issue-number> && pwd)"
-echo "$WORKTREE_ABS"  # MUST end in /.loom/worktrees/issue-<number>
+# 2. Capture the worktree's ABSOLUTE path ONCE — do not rely on cwd persisting.
+#    Resolve the worktree root the way worktree.sh placed it (LOOM_WORKTREE_ROOT >
+#    worktree.root > default .loom/worktrees), never the literal default, which an
+#    override moves (#15904). Source, resolve and capture in ONE shell invocation.
+source ./.loom/scripts/lib/worktree-root.sh || exit 1
+WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
+WORKTREE_ABS="$(cd "$WORKTREE_ROOT_DIR/issue-<issue-number>" && pwd)"
+echo "$WORKTREE_ABS"  # MUST end in "$WORKTREE_ROOT_DIR/issue-<number>"
 
 # 3. Verify the worktree's branch (works from anywhere via -C)
 git -C "$WORKTREE_ABS" branch --show-current  # MUST show: feature/issue-<number>
@@ -427,8 +432,10 @@ file-mutating operation. Shell variables do not survive across tool calls, so
 re-derive the literal absolute path and embed it directly in each call:
 
 ```bash
-WORKTREE_ABS="$(cd .loom/worktrees/issue-<N> && pwd)"
-# e.g. /Users/you/repo/.loom/worktrees/issue-<N>
+source ./.loom/scripts/lib/worktree-root.sh || exit 1
+WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
+WORKTREE_ABS="$(cd "$WORKTREE_ROOT_DIR/issue-<N>" && pwd)"
+# e.g. /Users/you/repo/.loom/worktrees/issue-<N> under the default root; an override lands under $WORKTREE_ROOT_DIR instead
 ```
 
 | Operation | WRONG (relative — lands in main after a cwd reset) | RIGHT (absolute — always lands in the worktree) |
@@ -465,10 +472,17 @@ stash rescue ref in one operation. After exit 4, follow the worktree guide to
 ./.loom/scripts/check-main-clean.sh --quarantine --allow-no-baseline --label "issue=<N>"   # exit 4 ⇒ quarantined (--allow-no-baseline can also sweep up operator-owned untracked files)
 ```
 
-**If your working directory does NOT contain `.loom/worktrees/issue-`:**
+**If your working directory is not `$WORKTREE_ROOT_DIR/issue-<N>`** (the worktree
+root — default `.loom/worktrees`, moved by an `LOOM_WORKTREE_ROOT` / `worktree.root`
+override, so never test for the literal default path):
 1. **STOP** - do not write any code
 2. Create the worktree: `./.loom/scripts/worktree.sh <issue-number>`
-3. Change to the worktree: `cd .loom/worktrees/issue-<issue-number>`
+3. Resolve the root and change to the worktree in ONE shell invocation:
+   ```bash
+   source ./.loom/scripts/lib/worktree-root.sh || exit 1
+   WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
+   cd "$WORKTREE_ROOT_DIR/issue-<issue-number>" || exit 1
+   ```
 4. THEN start implementation
 
 ### Why This Matters
@@ -483,8 +497,8 @@ Working directly on main causes:
 ### Validation Checklist
 
 Before writing any code, confirm ALL of these:
-- [ ] Worktree exists at `.loom/worktrees/issue-<N>`
-- [ ] Captured the worktree ABSOLUTE path once (`WORKTREE_ABS="$(cd .loom/worktrees/issue-<N> && pwd)"`)
+- [ ] Worktree exists at `$WORKTREE_ROOT_DIR/issue-<N>` (worktree root: default `.loom/worktrees`)
+- [ ] Resolved the worktree root and captured the worktree ABSOLUTE path once, in one shell invocation (`source ./.loom/scripts/lib/worktree-root.sh || exit 1; WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1; WORKTREE_ABS="$(cd "$WORKTREE_ROOT_DIR/issue-<N>" && pwd)"`)
 - [ ] Branch is `feature/issue-<N>` (not `main`) — `git -C "$WORKTREE_ABS" branch --show-current`
 - [ ] `.loom-managed` sentinel is present at `$WORKTREE_ABS` AND `git -C "$WORKTREE_ABS" rev-parse --show-toplevel` equals `$WORKTREE_ABS` (#4178 — the same assertion the worktree-isolation guard applies to every Edit/Write and Bash write)
 - [ ] Will use absolute paths under `$WORKTREE_ABS` for every Write/Edit/Bash file operation (cwd does NOT persist across tool calls)
@@ -505,7 +519,8 @@ checkout.
 
 **Do not run `./.loom/scripts/resync-installed.sh` bare or with `--allow-worktree`
 mid-issue**: it resolves installed `.loom/` against the **primary** checkout, so
-from `.loom/worktrees/issue-<N>` it writes into **main** (invisible in your
+from the issue worktree (`$WORKTREE_ROOT_DIR/issue-<N>`; root default
+`.loom/worktrees`) it writes into **main** (invisible in your
 `git status`; `check-main-clean.sh` quarantines it). A refusal (exit `1`) means
 stop. `--output` does not help either: it stages a copy of the *primary's*
 `defaults/`, not your unmerged edits.
