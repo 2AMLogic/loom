@@ -684,6 +684,20 @@ a later pass to sort out.
 
 ### Unblocking Logic
 
+For the **issue dependency check** (#15528), run `parse_dependencies "$body"`
+even when working by hand. It reads ordinary declarations such as
+`Depends on #962` and unchecked dependency boxes. For park records it uses
+`loom-daemon park-record parse`. Pass only the printed dependencies to
+`resolve_dep_states`. Proceed through the remaining gates only when the resolver
+reports all dependencies resolved and `deps_fully_resolved` confirms every ref.
+
+If `parse_dependencies` prints nothing, skip the dependency-based label edit
+and “Unblocked” comment for that issue. On #8698, a checked box and two park
+reasons cited closed issue #8674, but neither park declared it as a blocker.
+Never fill an empty result from a checked box, `reason="..."` or other prose.
+Continue the PR evidence check, awaiting-revision conversion and due transient
+park release under their own rules below.
+
 Permanent block (#8742): `<!-- loom:permanent-block -->` (own line; quoted prose
 doesn't count) counts from a trusted comment, or the body **only if its author is trusted** (`--with-body`). Champion
 and `check_and_unblock_prs` check the same. Removing `loom:blocked` ⇒ audit comment.
@@ -950,12 +964,13 @@ convert_awaiting_revision_parks() {
 ### Example Unblocking Flow
 
 ```bash
-# 1. Issue #963 has loom:blocked, body contains "Depends on #962"
-gh issue view 963 --json labels,body
+# 1. Blocked issue #963 has an ordinary dependency declaration, "Depends on #962".
+body=$(gh issue view 963 --json body --jq .body)
+deps=$(parse_dependencies "$body")  # deps is 962
 
-# 2. Check if #962 is closed
-gh issue view 962 --json state
-# → state: CLOSED ✓
+# 2. The dependency check in check_and_unblock verifies that all parsed refs resolved.
+resolve_dep_states "$deps"
+# → true on line 1, #962 on line 2
 
 # 3. Superseding-block gate (#4634): any linked PR still open and blocked?
 has_superseding_block 963
@@ -999,7 +1014,8 @@ pr_state=$(gh pr view "$pr_number" --json state,mergedAt --jq '.state')
 
 ### When NOT to Unblock
 
-- If no parseable dependencies found → Skip (may need manual review)
+- If `parse_dependencies` prints nothing for an issue, skip only its
+  dependency-based unblock (#15528). Continue the other sweep checks above.
 - If any dependency is still OPEN → Keep blocked
 - **If a linked implementation PR is still OPEN with `loom:changes-requested`,
   `loom:blocked`, or `loom:operator` → Keep blocked, even if every
@@ -1417,19 +1433,61 @@ fi
 # eventually-consistent — it can (and, per #7352/#7353, does) return a stale
 # "no open PR" result for several minutes after another host's PR actually
 # landed, which is exactly the byte-identical-duplicate-PR race this guard
-# exists to prevent. Filtering client-side on `headRefName` against a plain
-# `pr list --state open` reads the same non-search-indexed Pulls List API
+# exists to prevent. Filtering client-side on the head branch against a plain
+# open-pulls listing (`gh api repos/{owner}/{repo}/pulls?state=open`, the
+# primary Pulls List API) reads the same non-search-indexed store
 # `gh pr create`/`gh pr merge` write to, so a just-created PR is visible
-# immediately with no index-propagation delay. `--limit 100` is deliberately
-# generous relative to this repo's typical open-PR count (~20-30) so a
-# transient backlog spike can't push the docs PR below the page size and
-# reintroduce a different kind of false-empty result.
+# immediately with no index-propagation delay.
+#
+# #15841 BUG, DO NOT REINTRODUCE: both guards used to read that listing with
+# a hard-coded `--limit 100`, i.e. PAGE ONE ONLY. A docs branch sitting at
+# rank 101 or lower (a busy repo carries hundreds of open PRs) was invisible
+# to Step 1 AND to Step 5's recheck, so both answered "no docs PR open" and a
+# second host's tick opened a duplicate. Never go back to a fixed `--limit`
+# here: it can only ever prove absence for the first N rows.
+#
+# find_open_docs_pr <gh-command>
+#   Prints the number of the first open PR whose head branch starts with
+#   `docs/guide-update`, and stops paging the moment it finds one. Prints
+#   nothing and exits 0 ONLY after a match-free read of the last page (a page
+#   shorter than the page size) — that, and only that, is "no docs PR open".
+#   Exits 1 with nothing printed when ANY page fails to read: an unread page
+#   is "unknown", never "absent", and callers must defer rather than risk a
+#   duplicate. One helper for BOTH steps, so Step 5's recheck is literally the
+#   check Step 1 ran. `<gh-command>` is `$GH_READ` here (a cached read is
+#   fine: the lock still serializes concurrent ticks, and each page is its own
+#   request, so the cache keys per page) and a bare `gh` at Step 5 — see the
+#   #5615 note there for why that one must be uncached.
+find_open_docs_pr() {
+  local gh_cmd="$1" page=1 page_json match count
+  while :; do
+    if ! page_json="$("$gh_cmd" api "repos/{owner}/{repo}/pulls?state=open&per_page=100&page=$page")"; then
+      return 1
+    fi
+    match="$(jq -r '[.[] | select(.head.ref | startswith("docs/guide-update")) | .number][0] // empty' <<<"$page_json" 2>/dev/null)" || return 1
+    if [ -n "$match" ]; then
+      echo "$match"
+      return 0
+    fi
+    count="$(jq 'length' <<<"$page_json" 2>/dev/null)" || return 1
+    case "$count" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$count" -lt 100 ] && return 0
+    page=$((page + 1))
+  done
+}
 # This check runs INSIDE the lock now, but it is not redundant with it: the
 # lock closes the race between two CONCURRENT ticks, while this check is what
 # makes a docs PR left open from a PRIOR (non-racing) tick — whose lock was
 # already released once its `gh pr create` succeeded — still cause the next
 # tick to skip.
-OPEN_DOCS_PR=$("$GH_READ" pr list --state open --limit 100 --json number,headRefName --jq '[.[] | select(.headRefName | startswith("docs/guide-update"))][0].number // empty')
+# A read that did not complete is NOT "no docs PR open": defer the phase
+# (and release the lock — there is nothing left for this tick to do) rather
+# than let a page that failed to load stand in for an empty listing.
+if ! OPEN_DOCS_PR="$(find_open_docs_pr "$GH_READ")"; then
+  echo "Could not read the whole open-PR listing to check for an existing docs PR (a page failed). Deferring document maintenance this tick rather than risk a duplicate docs PR."
+  ./.loom/scripts/docs-guide-lock.sh release
+  return
+fi
 
 if [ -n "$OPEN_DOCS_PR" ]; then
   # #13897: this skip used to be unconditional-AND-silent — one red or
@@ -1464,6 +1522,8 @@ fi
 ```
 
 If a docs PR is already open, **skip the entire document maintenance phase** to prevent PR accumulation (and release the lock — there is nothing left for this tick to do). The skip is unconditional — even an unmergeable PR keeps the phase skipped (#5615: one docs PR at a time) — but #13897 makes it **mergeability-aware in what it prints**: when the open PR reports `CONFLICTING`/`DIRTY` (git-conflicted on either forge), `mergeable=false`, or `UNSTABLE` (checks failing), the skip is announced with a loud per-tick `WARNING` naming the PR number and its merge state, so a wedged docs PR cannot stall document maintenance *silently*. `UNKNOWN`, a blocked-but-mergeable PR (the normal awaiting-Judge-review state), or a failed state read all yield the plain one-line skip: missing data is never a warning, and never a second PR.
+
+**The listing read itself is paged and fail-closed (#15841).** `find_open_docs_pr()` walks the open-pulls listing 100 rows at a time until it meets a `docs/guide-update` head or a last page shorter than that — only a match-free read of the last page is "no docs PR open". It used to stop at `--limit 100`, so a docs PR at rank 101 or lower was invisible to both this check and Step 5's recheck, and a busy repo collected duplicate docs PRs. If **any** page fails to load, the helper prints nothing and returns 1, and this step **defers the phase and releases the lock** — an unread page is "unknown", never "absent", and never license to open a PR.
 
 **#6327 CORRECTED UNDERSTANDING, DO NOT RE-LITIGATE:** issue #6327 was filed
 observing N-host duplicate `docs: Guide document maintenance update` PRs and
@@ -3536,10 +3596,22 @@ Automated document maintenance by Guide triage agent."
   # subject to GitHub's own index-propagation lag" (#7352/#7353 recurred with
   # exactly this shape: two PRs, ~2m28s apart, each recheck presumably
   # querying the search index before it had caught up). Filtering
-  # client-side on `headRefName` against a plain `pr list --state open`
+  # client-side on the head branch against a plain open-pulls listing
   # avoids the search index entirely — same rationale as Step 1's check
   # above, restated here because bare `gh` alone was never sufficient.
-  OPEN_DOCS_PR_RECHECK=$(gh pr list --state open --limit 100 --json number,headRefName --jq '[.[] | select(.headRefName | startswith("docs/guide-update"))][0].number // empty')
+  #
+  # #15841: this is the SAME helper Step 1 calls (`find_open_docs_pr`, defined
+  # there), so the recheck pages through the WHOLE open listing too and stops
+  # at the first match — a docs PR at rank 101+ is no longer invisible to
+  # either guard. Its exit status matters as much as its output: exit 1 means
+  # a page could not be read, i.e. "unknown", and an unknown recheck must stop
+  # this tick BEFORE the push below exactly like a found PR does — never fall
+  # through to push and create on a check that did not complete.
+  if ! OPEN_DOCS_PR_RECHECK="$(find_open_docs_pr gh)"; then
+    echo "Could not re-read the whole open-PR listing before pushing (a page failed). Discarding this tick's local commit instead of pushing or opening a PR on an unverified check."
+    ./.loom/scripts/docs-guide-lock.sh release
+    return
+  fi
   if [ -n "$OPEN_DOCS_PR_RECHECK" ]; then
     echo "Docs PR #$OPEN_DOCS_PR_RECHECK appeared (likely another fleet host's tick) since Step 1's check. Discarding this tick's local commit instead of opening a duplicate PR."
     ./.loom/scripts/docs-guide-lock.sh release
@@ -3738,7 +3810,9 @@ The full document maintenance flow runs at the end of each triage cycle:
 Document Maintenance Phase
   ├─ Acquire the docs-guide lock (non-blocking) → skip if another tick holds it
   ├─ Check for open docs PR → skip (and release the lock) if one exists —
-  │    with a loud WARNING if it is unmergeable (#13897)
+  │    with a loud WARNING if it is unmergeable (#13897); the listing is
+  │    PAGED to the end (#15841), and a page that fails to read defers the
+  │    phase and releases the lock too
   ├─ DOCS_WT=$(./.loom/scripts/docs-worktree.sh | tail -1)
   │    └─ managed worktree on docs/guide-update-<timestamp>; the ONLY place
   │       this phase may write (guards deny the main checkout)
@@ -3762,10 +3836,10 @@ Document Maintenance Phase
   │    │    AND the max-defer ceiling has not elapsed, discard the local diff,
   │    │    release the lock, and defer to a later tick instead of filing
   │    ├─ Commit all document changes (git -C "$DOCS_WT", NOT pushed yet)
-  │    ├─ Cross-host recheck: re-run the open-docs-PR search with an
-  │    │    UNCACHED `gh` call — if a PR now exists (another fleet host's
-  │    │    tick), discard the local commit and release the lock instead of
-  │    │    pushing/creating (#5615)
+  │    ├─ Cross-host recheck: re-run the same PAGED open-docs-PR check with
+  │    │    an UNCACHED `gh` call (#15841) — if a PR now exists (another
+  │    │    fleet host's tick) OR a page fails to read, discard the local
+  │    │    commit and release the lock instead of pushing/creating (#5615)
   │    ├─ Push and create PR with loom:review-requested
   │    ├─ Record doc-maintenance telemetry (guide-docs-telemetry.sh record,
   │    │    best-effort — issue #6136) BEFORE releasing the lock, so

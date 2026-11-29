@@ -361,8 +361,9 @@ EPIC_BODY=$(printf '%s\n' "$EPIC_JSON" | jq -r '.body // ""')   # fetched by the
 ```
 
 **Do NOT substitute "Detecting Phase Completion" below for this.** That query
-matches `<!-- loom:epic:N:phase:M -->`, so it sees only children Step 3 created
-— exactly what an epic decomposed some other way lacks. Depending on the marker
+matches `<!-- loom:epic:N:phase:M -->` or an `[Epic #N] Phase M` title, and it
+is scoped to a single phase — so it sees only Champion-style phase children,
+exactly what an epic decomposed some other way lacks. Depending on that query
 here would reproduce the #6516 blind spot.
 
 | Discovery result | Outcome |
@@ -527,8 +528,8 @@ defined by:
 | Open child linked only by `<!-- loom:parent #N -->` or the epic's park record (the sky130-sar-adc#23 shape) | Counted as a strong open child → no completion ask; Step 0.5 stands down |
 | A discovery source read failed, or the task list exceeds the cap (`EPIC_CHILD_DISCOVERY_COMPLETE=no`) | No close, no ask, no label this pass; retried next pass |
 | No children found by any source (undecomposed epic) | Falls through Step 0.5 (no children, does not fire) → Step 1 → Step 2's 6 criteria, byte-for-byte the pre-existing behavior |
-| One child still open, **carrying a phase marker** (Champion decomposed it) | Falls through Step 0.5 to Step 1; "Phase Progression" unaffected |
-| One child still open, **discovered without any phase marker** (Curator decomposition / sub-issues / task list) | Step 0.5's tracking-umbrella stand-down: one comment per body hash, then silence. **No** structural evaluation, no `loom:operator` (#7666) |
+| One child still open, **carrying a phase marker or an `[Epic #N] Phase M` title** (a Champion-style phase issue, #15856) | Falls through Step 0.5 to Step 1; "Phase Progression" unaffected |
+| One child still open, **discovered without a phase marker or an `[Epic #N] Phase M` title** (Curator decomposition / sub-issues / task list) | Step 0.5's tracking-umbrella stand-down: one comment per body hash, then silence. **No** structural evaluation, no `loom:operator` (#7666) |
 
 **Invariants a future edit must preserve:**
 
@@ -627,6 +628,19 @@ unrelated). `canonicalize_phase()` maps both forms (`A`/`B`/`C`/… and
 `1`/`2`/`3`/…, case-insensitively) to the same integer; an unrecognized token
 is left as-is so it can never *falsely* collapse into a match.
 
+**Title-identified phase children (#15856)**: the marker query saw only
+children carrying `<!-- loom:epic:N:phase:M -->`. A phase issue filed directly
+— by the operator or another role — commonly carries the `loom:epic-phase`
+label and an exact `[Epic #N] Phase M: …` title but no marker, so this check
+reported `EXISTING_COUNT=0`, and "Detecting Phase Completion" below reported an
+empty phase for a phase that exists (kicad-tools#5784 and #6441). Both call
+sites now read the **same** widened candidate set — every `loom:epic-phase`
+issue, each one's own phase token taken from its marker, else from its anchored
+title. They must be widened together: completion alone would let a title-only
+phase read as complete while this check still saw nothing for phase N+1 and
+created a duplicate set, which is exactly what #6601 added this section to
+prevent.
+
 ```bash
 EPIC_NUMBER=<number>
 PHASE=<N>   # 1 at Step 3; N+1 at "Creating Next Phase Issues"
@@ -654,29 +668,42 @@ CANONICAL_PHASE=$(canonicalize_phase "$PHASE")
 # call sites can never disagree about what "already exists" means. Cached
 # (${GH_READ:-gh}) — this is a content check, not claim arbitration.
 #
-# Search on the epic-number prefix only (`loom:epic:$EPIC_NUMBER:phase`), NOT
-# the exact `:$PHASE` suffix — narrowing to one literal phase string is
-# exactly what missed a differently-formed existing marker for the same
-# phase (#6967). The broader hit set is then narrowed precisely by
-# canonicalized comparison below, so this is strictly more inclusive, never
-# less precise. Includes loom:frozen (dedup).
+# Fetched UNFILTERED by epic and narrowed locally (#15856): the earlier body
+# `--search` for `loom:epic:N:phase` could not return a phase child whose body
+# has no marker. The narrowing #6967 moved out of the query — never ask for
+# one literal phase token, compare canonicalized phase tokens instead — now
+# happens entirely in the filter below, so a differently-formed marker
+# (`phase:B`) and a title-only child are admitted by the same rule. Includes
+# loom:frozen (dedup). `--limit=500` keeps the newest 500 `loom:epic-phase`
+# issues of the whole repository — the bound `discover_epic_children` reads and
+# flags as incomplete; a repository past it is seen here through that window.
 CANDIDATE_PHASE_ISSUES=$(${GH_READ:-gh} issue list \
   --label="loom:epic-phase" \
   --state=all \
   --limit=500 \
-  --search="loom:epic:$EPIC_NUMBER:phase in:body" \
   --json number,title,state,body \
   --jq '.')
 
-# Extract each candidate's own marker phase token and keep only the ones that
-# canonicalize to THIS phase — this is what makes `phase:B` match `PHASE=2`
-# (both canonicalize to 2) while `phase:1` never matches `PHASE=2` (#6967).
+# Each candidate's own phase token decides membership: the body marker's (the
+# historical form), else the digits of an anchored `[Epic #N] Phase M` title
+# (#15856). Canonicalized comparison is what makes `phase:B` match `PHASE=2`
+# (both canonicalize to 2) while `phase:1` never matches `PHASE=2` (#6967),
+# and it parses the whole phase number, so `Phase 10` never counts toward
+# `PHASE=1`. The title must START with `[Epic #<full epic number>] Phase
+# <digits>`: a different parent (`#12` vs epic `#1`) or a mid-title mention
+# never matches, and a letter phase (`Phase B`) or a letter-suffixed one
+# (`Phase 1A`) is not read from a title. `([^0-9A-Za-z]|$)` is jq's `\b`,
+# spelled for sed: the phase digits must end at a non-word character or at
+# the title's end. A candidate carrying neither form is not a phase child of
+# this epic; one carrying both is emitted once, on the marker's phase.
 EXISTING_PHASE_ISSUES=$(printf '%s\n' "$CANDIDATE_PHASE_ISSUES" | jq -c '.[]' | while IFS= read -r issue; do
-  MARKER_PHASE=$(printf '%s' "$issue" | jq -r '.body' | \
+  ISSUE_PHASE=$(printf '%s' "$issue" | jq -r '.body' | \
     grep -oE "loom:epic:$EPIC_NUMBER:phase:[A-Za-z0-9]+" | head -1 | \
     sed -E "s/^loom:epic:$EPIC_NUMBER:phase://")
-  [ -z "$MARKER_PHASE" ] && continue
-  if [ "$(canonicalize_phase "$MARKER_PHASE")" = "$CANONICAL_PHASE" ]; then
+  [ -z "$ISSUE_PHASE" ] && ISSUE_PHASE=$(printf '%s' "$issue" | jq -r '.title // ""' | \
+    sed -nE "s/^\[Epic #$EPIC_NUMBER\] Phase ([0-9]+)([^0-9A-Za-z]|$).*/\1/p")
+  [ -z "$ISSUE_PHASE" ] && continue
+  if [ "$(canonicalize_phase "$ISSUE_PHASE")" = "$CANONICAL_PHASE" ]; then
     printf '%s\n' "$issue" | jq 'del(.body)'
   fi
 done | jq -s '.')
@@ -697,7 +724,7 @@ if [ "$EXISTING_COUNT" -gt 0 ]; then
     ./.loom/scripts/post-comment.sh "$EPIC_NUMBER" --body "$STANDDOWN_MARKER
 **Champion: Phase $PHASE Issues Already Exist — Skipping**
 
-Found $EXISTING_COUNT existing issue(s) covering phase $PHASE (canonical form: \`$PHASE_MARKER\` or letter-form — #6967):
+Found $EXISTING_COUNT existing issue(s) covering phase $PHASE (canonical form: \`$PHASE_MARKER\`, letter-form — #6967, or an \`[Epic #$EPIC_NUMBER] Phase $PHASE\` title — #15856):
 
 $ISSUE_LIST
 
@@ -710,8 +737,8 @@ the issues above rather than re-running phase creation.
   # Do NOT run the gh issue create loop below for this phase. Continue to the
   # next epic (Step 3) or fall through to "Epic Completion" (phase progression).
 else
-  # No existing issues carry this phase's marker in any state — proceed with
-  # creation below exactly as documented.
+  # No existing issues carry this phase's marker or title in any state —
+  # proceed with creation below exactly as documented.
   :
 fi
 ```
@@ -920,7 +947,10 @@ decide whether to create Phase N+1 — one phase at a time. `champion-common.md`
 → "Epic-Aware Blocker Check" Step 2 generalizes the same query across every
 phase of a *different* epic named as a blocker (#5211); **Step 0** answers "is
 *this* epic finished overall" via `discover_epic_children`, since this query
-sees only children Champion created itself (#6516).
+sees only phase children — by marker or `[Epic #N] Phase M` title — and is
+scoped to one phase (#6516). It reads the same candidate set and the same
+phase-token rule as Step 2.75 above; keep the two call sites identical
+(#6967, #15856).
 
 **Idempotency guard on the "not yet complete" branch
 (`champion:epic-phase-progress:*`, #7188)**: a `**Champion: Phase progress
@@ -956,32 +986,45 @@ canonicalize_phase() {
 }
 CANONICAL_PHASE=$(canonicalize_phase "$PHASE")
 
-# Get all issues with loom:epic-phase that reference this epic, on the
-# epic-number prefix only (NOT the exact `:$PHASE` suffix — narrowing to one
-# literal phase string misses an existing marker in a different form for the
-# same logical phase, #6967). Search for the machine-generated marker emitted
-# into each phase-issue body (see Step 3): `<!-- loom:epic:<epic>:phase:<n> -->`.
-# This is an exact, drift-free token — unlike the old natural-language
-# "Epic: #N Phase: N" phrase, which never matched the "**Epic**: #N" /
-# "**Phase**: 1 of N" prose the body template actually emits. Includes
+# Get every issue with loom:epic-phase — UNFILTERED by epic and by phase,
+# narrowed by the filter below. The earlier `--search` for the marker could
+# not return a phase child whose body has no marker (#15856): one filed
+# directly by the operator or another role with the label and an
+# `[Epic #N] Phase M` title. The machine-generated marker Step 3 emits into
+# each phase-issue body (`<!-- loom:epic:<epic>:phase:<n> -->`) stays the
+# first form read — an exact, drift-free token, unlike the old
+# natural-language "Epic: #N Phase: N" phrase, which never matched the
+# "**Epic**: #N" / "**Phase**: 1 of N" prose the body template actually emits.
+# Asking the forge for one literal phase string is still never done (#6967):
+# the canonicalized comparison below does the narrowing. Includes
 # loom:frozen (dedup).
 CANDIDATE_PHASE_ISSUES=$(gh issue list \
   --label="loom:epic-phase" \
   --state=all \
   --limit=500 \
-  --search="loom:epic:$EPIC_NUMBER:phase in:body" \
-  --json number,state,body \
+  --json number,title,state,body \
   --jq '.')
 
-# Keep only the candidates whose own marker phase token canonicalizes to THIS
-# phase — this is what makes `phase:B` count toward `PHASE=2` (both
-# canonicalize to 2) while `phase:1` never counts toward `PHASE=2` (#6967).
+# A full page was cut at --limit (more than 500 `loom:epic-phase` issues in
+# the repository, newest first): a dropped row may be this phase's open child,
+# so the counts are a lower bound and cannot prove completion — the rule
+# `discover_epic_children` applies to its own copy of this list (#10935).
+PHASE_PAGE_FULL=$([ "$(printf '%s\n' "$CANDIDATE_PHASE_ISSUES" | jq 'length')" -ge 500 ] && echo yes || echo no)
+
+# Keep only the candidates whose own phase token canonicalizes to THIS phase:
+# the marker's, else the digits of an anchored `[Epic #N] Phase M` title — the
+# same rule as Step 2.75 above, where it is documented in full (#15856). This
+# is what makes `phase:B` count toward `PHASE=2` (both canonicalize to 2)
+# while `phase:1` never counts toward `PHASE=2` (#6967), and `Phase 10` never
+# toward `PHASE=1`. An issue carrying both forms counts once.
 PHASE_ISSUES=$(printf '%s\n' "$CANDIDATE_PHASE_ISSUES" | jq -c '.[]' | while IFS= read -r issue; do
-  MARKER_PHASE=$(printf '%s' "$issue" | jq -r '.body' | \
+  ISSUE_PHASE=$(printf '%s' "$issue" | jq -r '.body' | \
     grep -oE "loom:epic:$EPIC_NUMBER:phase:[A-Za-z0-9]+" | head -1 | \
     sed -E "s/^loom:epic:$EPIC_NUMBER:phase://")
-  [ -z "$MARKER_PHASE" ] && continue
-  if [ "$(canonicalize_phase "$MARKER_PHASE")" = "$CANONICAL_PHASE" ]; then
+  [ -z "$ISSUE_PHASE" ] && ISSUE_PHASE=$(printf '%s' "$issue" | jq -r '.title // ""' | \
+    sed -nE "s/^\[Epic #$EPIC_NUMBER\] Phase ([0-9]+)([^0-9A-Za-z]|$).*/\1/p")
+  [ -z "$ISSUE_PHASE" ] && continue
+  if [ "$(canonicalize_phase "$ISSUE_PHASE")" = "$CANONICAL_PHASE" ]; then
     printf '%s\n' "$issue" | jq 'del(.body)'
   fi
 done | jq -s '.')
@@ -990,18 +1033,26 @@ done | jq -s '.')
 OPEN_COUNT=$(printf '%s\n' "$PHASE_ISSUES" | jq '[.[] | select(.state == "OPEN")] | length')
 CLOSED_COUNT=$(printf '%s\n' "$PHASE_ISSUES" | jq '[.[] | select(.state == "CLOSED")] | length')
 
-if [ "$OPEN_COUNT" -eq 0 ] && [ "$CLOSED_COUNT" -gt 0 ]; then
+if [ "$OPEN_COUNT" -eq 0 ] && [ "$CLOSED_COUNT" -gt 0 ] && [ "$PHASE_PAGE_FULL" = no ]; then
     echo "Phase $PHASE complete! Creating Phase $((PHASE + 1)) issues..."
     # Proceed to "Creating Next Phase Issues" below — this is a state
     # transition, not a repeat status narration, so it is never gated by the
     # idempotency guard below.
 else
-    # Not yet complete. Only post a "Phase progress update" status comment if
-    # the observed state actually changed since the last one (#7188) — sorted
+    # Not yet complete — or the candidate page was truncated
+    # (`PHASE_PAGE_FULL=yes`): an open child may be the row that was cut, so
+    # completion is not proven and the counts below are a lower bound. Only
+    # post a "Phase progress update" status comment if the observed state
+    # actually changed since the last one (#7188) — sorted
     # issue-number sets, not just counts, so two different issues swapping
     # open/closed while the totals happen to match is still seen as a change.
     OPEN_NUMBERS=$(printf '%s\n' "$PHASE_ISSUES" | jq -c '[.[] | select(.state == "OPEN") | .number] | sort')
     CLOSED_NUMBERS=$(printf '%s\n' "$PHASE_ISSUES" | jq -c '[.[] | select(.state == "CLOSED") | .number] | sort')
+
+    # A truncated page makes both counts lower bounds; say so instead of
+    # letting "N total" read as the whole phase.
+    PAGE_NOTE=""
+    [ "$PHASE_PAGE_FULL" = yes ] && PAGE_NOTE=" (lower bound: the candidate list was cut at 500 \`loom:epic-phase\` issues)"
 
     # Any epic-text gate status this phase names (e.g. "2C still unfiled,
     # waiting on X") — the same "Blocked by" reference Step 2.5 above reads.
@@ -1036,7 +1087,7 @@ else
       # unchanged pass can detect the match.
       ./.loom/scripts/post-comment.sh "$EPIC_NUMBER" --body "**Champion: Phase progress update**
 
-Phase $PHASE: $CLOSED_COUNT closed / $((OPEN_COUNT + CLOSED_COUNT)) total — not yet complete.
+Phase $PHASE: $CLOSED_COUNT closed / $((OPEN_COUNT + CLOSED_COUNT)) total$PAGE_NOTE — not yet complete.
 
 $GATE_STATUS
 
@@ -1050,7 +1101,8 @@ fi
 
 | Guard outcome | Next action |
 |---|---|
-| Phase complete (`OPEN_COUNT -eq 0 && CLOSED_COUNT -gt 0`) | Proceed to "Creating Next Phase Issues" below — a state transition, never gated by this guard |
+| Phase complete (`OPEN_COUNT -eq 0 && CLOSED_COUNT -gt 0 && PHASE_PAGE_FULL=no`) | Proceed to "Creating Next Phase Issues" below — a state transition, never gated by this guard |
+| Every candidate is closed but the page was truncated (`PHASE_PAGE_FULL=yes`) | **Not complete** — the open child may be the row `--limit` cut; the not-complete branch runs with lower-bound counts (#15856) |
 | Phase not complete, marker match (state unchanged since the last progress comment) | Silent skip — no comment, no label change |
 | Phase not complete, marker mismatch or no prior marker for this phase | Post the "Phase progress update" status comment, with `PROGRESS_MARKER` embedded |
 

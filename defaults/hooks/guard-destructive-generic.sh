@@ -5183,8 +5183,17 @@ resolve_stash_cwd() {
 #      (#14973) git/gh inside a child script or an interpreter argument
 #      (`bash -c '...'`); and a process substitution (`<(git commit -m z)`),
 #      which is a different construct from a command substitution.
+# #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
+# 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
+# arm below walks them before matching `pr checkout`. Args are emitted with
+# tokens joined by \036 (PCMSEP) rather than spaces, so a quoted token that
+# CONTAINS spaces (`git checkout "file with spaces"`) survives the bash-side
+# re-split as one token.
+# Decode words once while their quotes are available. Consecutive literal
+# assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -5331,6 +5340,169 @@ resolve_primary_mutations() {
         return ne
     }
 
+    # Expand simple parameters only. Substituted bytes are data and never
+    # go back through quote removal or parameter expansion.
+    function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value) {
+        if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
+        out = q = ""
+        for (i = 1; i <= length(raw); i++) {
+            c = substr(raw, i, 1)
+            if (q == SQ) {
+                if (c == SQ) q = ""; else out = out c
+            } else if (c == DQ) {
+                q = (q == DQ ? "" : DQ)
+            } else if (c == SQ && q == "") {
+                q = SQ
+            } else if (c == "\\") {
+                tail = substr(raw, i + 1, 1)
+                if (tail == "") return UNKNOWN
+                if (q == "" || index(DQ "\\$`", tail)) { out = out tail; i++ }
+                else out = out c
+            } else if (c == "$") {
+                tail = substr(raw, i)
+                if (!match(tail, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                    # Special parameters, substitutions and dollar-prefixed
+                    # quotes are unsupported. Else the dollar is literal.
+                    after = substr(tail, 2, 1)
+                    if (after != "" && (index("{([0123456789@*#?$!-", after) ||
+                        (q == "" && (after == SQ || after == DQ)))) {
+                        return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+                    }
+                    out = out c
+                    continue
+                }
+                if (mode == "assignment") return UNKNOWN
+                name = substr(tail, 2, RLENGTH - 1)
+                i += RLENGTH - 1
+                # A simple expansion in an earlier argument cannot introduce
+                # shell syntax. Its value is immaterial when checking syntax.
+                if (mode == "syntax") continue
+                if (substr(name, 1, 1) == "{") name = substr(name, 2, length(name) - 2)
+                value = (name in binding ? binding[name] : UNKNOWN)
+                if (q == "" && value !~ /^[a-zA-Z0-9_.\/-]+$/ &&
+                    !(mode == "argument" && value == "" && out != "")) value = UNKNOWN
+                if (value == UNKNOWN && mode != "argument") return UNKNOWN
+                out = out value
+            } else if (c == "`" ||
+                       (mode == "assignment" && q == "" && c !~ /[a-zA-Z0-9_.\/-]/) ||
+                       (mode == "syntax" && q == "" && c !~ /[a-zA-Z0-9_.\/:@%+=,-]/)) {
+                return (mode == "argument" ? out UNKNOWN : UNKNOWN)
+            } else out = out c
+        }
+        return (q == "" ? out : UNKNOWN)
+    }
+    # Multiple possible argv boundaries can reach the same word. Help must
+    # be established on every path there. Merging at the word index bounds
+    # the work even with many adjacent uncertain operands.
+    function pcm_reach(paths, at, help) {
+        if (!(at in paths) || !help) paths[at] = help
+    }
+    # Return true when every reachable interpretation is help (or, while
+    # scanning gh global options, does not invoke PR checkout at all).
+    # The help bit means "definitely true". A false or unknown explicit gh
+    # value clears it; a later known value can set it again.
+    function pcm_only_help(subcmd, first, last, initial,   paths, gh, leading, required, optional, longs, count, i, j, arg, flag, rest, help, width, opt) {
+        leading = (subcmd == "gh-global")
+        gh = (leading || subcmd == "gh-pr-checkout")
+        if (gh) {
+            required = "Rb"
+            count = split("--repo --branch --worktree", longs)
+        } else if (subcmd == "commit") {
+            required = "mFcCt"; optional = "Su"
+            count = split("--message --file --reedit-message --reuse-message --template --author --date --fixup --squash --trailer --cleanup --pathspec-from-file", longs)
+        } else if (subcmd == "checkout") {
+            required = "bB"
+            count = split("--orphan --conflict --pathspec-from-file", longs)
+        } else {
+            required = "cC"
+            count = split("--orphan --conflict --create --force-create", longs)
+        }
+        paths[first] = initial
+        for (i = first; i <= last; i++) {
+            if (!(i in paths)) continue
+            arg = argv[i]; help = paths[i]; width = 1
+            if (leading && arg !~ /^-/) {
+                if (arg == "pr" && i < last && argv[i+1] == "checkout" &&
+                    !pcm_only_help("gh-pr-checkout", i+2, last, help)) return 0
+                continue
+            }
+            if (arg == "--" && !leading) {
+                if (!help) return 0
+                continue
+            }
+            if (substr(arg, 1, 1) == UNKNOWN) return 0
+            if (arg == "--help") help = 1
+            else if (gh && arg ~ /^--help=/)
+                help = (substr(arg, 8) ~ /^(1|t|T|true|TRUE|True)$/)
+            else if (arg ~ /^--[^=]+$/) {
+                for (opt = 1; opt <= count; opt++)
+                    if (arg == longs[opt] || (!gh && index(longs[opt], arg) == 1)) {
+                        width = 2
+                        break
+                    }
+            } else if (arg ~ /^-[^-]/) {
+                for (j = 2; j <= length(arg); j++) {
+                    flag = substr(arg, j, 1); rest = substr(arg, j+1)
+                    if (index(required, flag)) {
+                        if (rest == "") width = 2
+                        # A wholly unknown suffix can be empty (consume the
+                        # next word) or nonempty (leave it in option position).
+                        else if (rest ~ /^\001+$/) pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (index(optional, flag)) break  # attached operand only
+                    if (flag == UNKNOWN) {
+                        # Unknown bundle text may contain a value-taking flag.
+                        if (gh) help = 0
+                        pcm_reach(paths, i+2, help)
+                        break
+                    }
+                    if (flag == "h") {
+                        if (gh && substr(rest, 1, 1) == "=") {
+                            help = (substr(rest, 2) ~ /^(1|t|T|true|TRUE|True)$/)
+                            break
+                        }
+                        help = 1
+                    }
+                }
+            }
+            if (!gh && help) continue  # Git help cannot be turned off later.
+            pcm_reach(paths, i+width, help)
+        }
+        if (leading) return 1
+        return (!(last+1 in paths) || paths[last+1]) && (!(last+2 in paths) || paths[last+2])
+    }
+    # Recognize assignment-only segments, including literal export writes.
+    function pcm_assignments(words, n,   first, j, at, name, raw, value) {
+        first = (words[1] == "export" ? 2 : 1)
+        if (first > n) return 0
+        for (j = first; j <= n; j++)
+            if (words[j] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return 0
+        for (j = first; j <= n; j++) {
+            at = index(words[j], "=")
+            name = substr(words[j], 1, at - 1)
+            raw = unmask_ws(substr(words[j], at + 1))
+            value = pcm_word(raw, "assignment")
+            if (value == UNKNOWN) {
+                if (pcm_word(raw, "syntax") == UNKNOWN) return 0
+                delete binding[name]
+            } else binding[name] = value
+        }
+        return 1
+    }
+    # A plain command ends the current bindings but permits fresh ones later.
+    # With compound syntax or a shell builtin that can change how a later
+    # assignment behaves (e.g. readonly), the scanner cannot prove that write.
+    function pcm_plain_command(words, n,   j, cmd) {
+        cmd = words[1]
+        if (cmd !~ /^[a-zA-Z0-9_.\/:+-]+$/ || shell_words == "") return 0
+        if (index("\n" shell_words "\n", "\n" cmd "\n") &&
+            cmd !~ /^(:|cd|echo|false|printf|pwd|test|true|unset)$/) return 0
+        for (j = 2; j <= n; j++)
+            if (pcm_word(unmask_ws(words[j]), "syntax") == UNKNOWN) return 0
+        return 1
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
     function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg) {
         sub(/^[ \t(){]+/, "", seg)
@@ -5350,15 +5522,14 @@ resolve_primary_mutations() {
             }
             return cwd
         }
-        # `gh pr checkout <N>` (#14973): gh fetches the PR head into the
-        # checkout and moves it there. Resolved from the segment cwd (a
-        # `cd` prefix threads through above; gh has no -C option). Emitted
-        # with a marker subcmd the caller denies outright: gh has no
-        # path-restore or main/master-exception shape.
-        if (toks[1] == "gh" && m >= 3 && toks[2] == "pr" && toks[3] == "checkout") {
-            args = ""
-            for (j = 4; j <= m; j++) args = args (j > 4 ? " " : "") toks[j]
-            printf "%s\037gh-pr-checkout\037%s\n", cwd, args
+        # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
+        # PR head into the checkout and moves it there. Resolved from the
+        # segment cwd (a `cd` prefix threads through above; gh has no -C
+        # option). Emitted with a marker subcmd the caller denies outright.
+        if (toks[1] == "gh") {
+            for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+            if (!pcm_only_help("gh-global", 2, m, 0))
+                printf "%s\037gh-pr-checkout\037\n", cwd
             return cwd
         }
         if (toks[1] != "git") return cwd
@@ -5379,10 +5550,29 @@ resolve_primary_mutations() {
         if (k > m) return cwd
         sub_ = toks[k]
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
+        for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+        if (pcm_only_help(sub_, k+1, m, 0)) return cwd
         args = ""
-        for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? " " : "") toks[j]
+        for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? PCMSEP : "") argv[j]
         printf "%s\037%s\037%s\n", gcwd, sub_, args
         return cwd
+    }
+
+    # The literal-assignment bindings and list state (#15003) belong to one
+    # command line; a substitution body is a subshell with its own list, so
+    # its scan starts clean and gives the outer state back untouched (#15505).
+    function pcm_enter(d,    name, c) {
+        SV_simple[d] = simple_list; SV_prev[d] = previous_assignment; SV_op[d] = next_op
+        c = 0
+        for (name in binding) { SV_name[d, ++c] = name; SV_val[d, c] = binding[name]; delete binding[name] }
+        SV_n[d] = c
+        simple_list = 1; previous_assignment = 0; next_op = ";"
+    }
+    function pcm_leave(d,    name, c, j) {
+        for (name in binding) delete binding[name]
+        c = SV_n[d]
+        for (j = 1; j <= c; j++) binding[SV_name[d, j]] = SV_val[d, j]
+        simple_list = SV_simple[d]; previous_assignment = SV_prev[d]; next_op = SV_op[d]
     }
 
     # Scan s -- a line of command text, or a substitution body -- segment by
@@ -5395,8 +5585,11 @@ resolve_primary_mutations() {
     # in effect for that segment (a subshell, so the cd of a body does not
     # come back out), and the heredoc openers are followed in the same text
     # order.
-    function pcm_text(s, cwd, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi) {
+    function pcm_text(s, cwd, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words) {
         n = split(qsplit(s), segs, "\n")
+        # qsplit_op is global and a nested scan below calls qsplit again.
+        nops = qsplit_nops
+        for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
         # Start offset of every segment in s (qsplit keeps every other byte).
         off = 1
         for (i = 1; i <= n; i++) {
@@ -5413,15 +5606,36 @@ resolve_primary_mutations() {
             hi = (i < n) ? so[i + 1] : length(s) + 1
             while (k <= ne && B[k, "o"] < hi) {
                 if (B[k, "k"] == "h") pcm_heredoc(substr(s, B[k, "o"]))
-                else pcm_text(B[k, "t"], cwd, depth + 1, 1)
+                else { pcm_enter(depth + 1); pcm_text(B[k, "t"], cwd, depth + 1, 1); pcm_leave(depth + 1) }
                 k++
             }
-            cwd = pcm_seg(segs[i], cwd)
+            seg = segs[i]
+            sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
+            if (seg == "") continue
+            # Keep a trailing operator across physical lines, including blanks.
+            before = next_op
+            next_op = (i <= nops ? ops[i] : ";")
+            inherit_bindings = previous_assignment && (before == ";" || before == "&&")
+            if (!inherit_bindings) for (name in binding) delete binding[name]
+            if (simple_list) {
+                m = split(mask_ws(seg), words, /[ \t]+/)
+                if (pcm_assignments(words, m)) {
+                    # Only an unconditional assignment sequence can supply
+                    # values past a statement boundary.
+                    previous_assignment = (before == ";" || before == "&" || inherit_bindings)
+                    continue
+                }
+                simple_list = pcm_plain_command(words, m)
+            }
+            previous_assignment = 0
+            cwd = pcm_seg(seg, cwd)
         }
         return cwd
     }
 
     BEGIN {
+        PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         PCM_MAXD = 8
@@ -12727,10 +12941,20 @@ primary_checkout_target_is_path() {
 # only by its first word. Single-quoted, backslash-escaped and quoted-heredoc
 # text stays inert, and read-only captures (`x=$(git rev-parse HEAD)`) are
 # unaffected. Scope and the recorded limits: that function's header.
+# Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
+# owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
+# and a bare `git checkout -` (always the @{-1} previous-branch switch, even
+# when a file literally named `-` exists — only `git checkout -- -` restores
+# such a file). Quoted targets (`git checkout '*.md'`, `git checkout "path
+# with spaces"`, `git checkout 'main'`) are unquoted — and a `"$VAR"` target
+# fed by an earlier same-command literal assignment (`BR=main; git checkout
+# "$BR"`) is resolved — before the main/master, ref and path classification,
+# so a legitimate quoted restore or return-to-default is no longer misread as
+# the #14973 catch-all (a false deny).
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]]+pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
    && primary_checkout_mutation_guard_enabled; then
     while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
@@ -12744,28 +12968,36 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
         _pcm_parent=$(cd "$_pcm_cwd" 2>/dev/null && cd "$_pcm_common/.." 2>/dev/null && pwd -P) || continue
         [[ "$_pcm_top" == "$_pcm_parent" ]] || continue   # linked worktree: unaffected
 
-        read -r -a _pcm_t <<< "$_pcm_args"
+        # #15003: args arrive PCMSEP-joined (\036, see
+        # resolve_primary_mutations) so a quoted token containing spaces
+        # stays ONE field here; IFS is a non-whitespace separator, so read
+        # performs no whitespace trimming/collapsing on the tokens.
+        IFS=$'\036' read -r -a _pcm_t <<< "$_pcm_args"
         _pcm_deny=false
-        _pcm_help=false
         _pcm_dashdash=false
         _pcm_new=""        # branch named by -b/-B/-c/-C
         _pcm_makes=false   # creates/detaches
         _pcm_pos=""        # first positional
         _pcm_prev=""
         for _pcm_a in "${_pcm_t[@]}"; do
-            if [[ "$_pcm_prev" == "-b" || "$_pcm_prev" == "-B" || "$_pcm_prev" == "-c" || "$_pcm_prev" == "-C" ]]; then
-                _pcm_new="$_pcm_a"; _pcm_prev=""; continue
+            if [[ -n "$_pcm_prev" ]]; then
+                if [[ "$_pcm_prev" != operand ]]; then _pcm_new="$_pcm_a"; fi
+                _pcm_prev=""; continue
             fi
             case "$_pcm_a" in
-                -h|--help) _pcm_help=true ;;
                 --) _pcm_dashdash=true; break ;;
-                -b|-B|-c|-C) _pcm_makes=true; _pcm_prev="$_pcm_a" ;;
+                --pathspec-from-file|--conflict) _pcm_prev=operand ;;
                 --orphan|--detach|-d|--create|--force-create) _pcm_makes=true ;;
-                -*) ;;
+                -) [[ -z "$_pcm_pos" ]] && _pcm_pos="-" ;;
+                -?*)
+                    if [[ "$_pcm_a" =~ ^-[^-bBcC]*[bBcC](.*)$ ]]; then
+                        _pcm_makes=true
+                        _pcm_new="${BASH_REMATCH[1]}"
+                        [[ -n "$_pcm_new" ]] || _pcm_prev=branch
+                    fi ;;
                 *) [[ -z "$_pcm_pos" ]] && _pcm_pos="$_pcm_a" ;;
             esac
         done
-        [[ "$_pcm_help" == true ]] && continue
         _pcm_target="${_pcm_new:-$_pcm_pos}"
         _pcm_cmd="git $_pcm_sub"
         case "$_pcm_sub" in
@@ -12784,6 +13016,15 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
                 if [[ "$_pcm_target" == "main" || "$_pcm_target" == "master" ]]; then
                     :   # return to / refresh the default branch
                 elif [[ "$_pcm_makes" == true ]]; then
+                    _pcm_deny=true
+                elif [[ "$_pcm_pos" == *$'\001'* ]]; then
+                    _pcm_deny=true   # unresolved shell word cannot establish a literal path
+                elif [[ "$_pcm_pos" == "-" ]]; then
+                    # #15003: `git checkout -` always switches to @{-1} — git
+                    # treats a bare `-` as the previous branch even when a
+                    # file literally named `-` exists, so this is checked
+                    # BEFORE the path probe (restoring such a file takes
+                    # `git checkout -- -`, the dashdash early-continue above).
                     _pcm_deny=true
                 elif [[ -n "$_pcm_pos" ]] \
                      && (cd "$_pcm_cwd" 2>/dev/null && git rev-parse --verify --quiet "${_pcm_pos}^{commit}" >/dev/null 2>&1); then
