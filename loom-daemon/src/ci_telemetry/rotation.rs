@@ -39,7 +39,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::CiTelemetryConfig;
+use super::{process_env, CiTelemetryConfig, EnvLookup};
 
 /// Default `autonomous.ciTelemetry.journalRotateBytes`: 256 MiB.
 pub const DEFAULT_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
@@ -77,11 +77,13 @@ impl RotationPolicy {
     /// falls back to the default; `keep` is capped at [`MAX_ROTATIONS`].
     #[must_use]
     pub fn resolve(config: &CiTelemetryConfig) -> Self {
-        let env_u64 = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
+        Self::resolve_with_env(config, &process_env)
+    }
+
+    /// [`resolve`] against `env` instead of the process env.
+    #[must_use]
+    pub fn resolve_with_env(config: &CiTelemetryConfig, env: EnvLookup<'_>) -> Self {
+        let env_u64 = |name: &str| env(name).and_then(|v| v.trim().parse::<u64>().ok());
         RotationPolicy {
             threshold_bytes: env_u64(ROTATE_BYTES_ENV)
                 .filter(|v| *v > 0)
