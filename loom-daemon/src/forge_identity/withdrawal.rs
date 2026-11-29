@@ -137,6 +137,10 @@ pub enum Evidence {
     Secondary,
     /// The stderr names a rate limit and nothing stronger matched.
     Text,
+    /// The response body names a rate limit and neither the status, the
+    /// headers nor the stderr did: said by the installation snapshot's own
+    /// check (`reader_failure`), not by `classify_failure_in`.
+    Body,
     /// Constructed, not classified (the legacy classifier, a caller that
     /// rebuilt the failure from an already-classified error).
     Unattributed,
@@ -151,6 +155,7 @@ impl Evidence {
             Self::Status429 => "429",
             Self::Secondary => "secondary",
             Self::Text => "text",
+            Self::Body => "body",
             Self::Unattributed => "unattributed",
         }
     }
@@ -214,6 +219,36 @@ impl Failure {
                 graphql_primary_message,
                 http_status,
                 evidence,
+            } => Self::RateLimited {
+                resource,
+                reset,
+                secondary,
+                retry_after,
+                remaining,
+                graphql_primary_message,
+                http_status,
+                evidence,
+            },
+            other => other,
+        }
+    }
+
+    /// The same rate limit, attributed to `http_status` and the `evidence`
+    /// that made it one, for a caller that classified the refusal itself
+    /// rather than through [`classify_failure_in`] (#15932): the status is
+    /// known to such a caller, and a WARN printing it as `-` sends the next
+    /// operator looking for a diagnosis the refusal already gave.
+    #[must_use]
+    pub fn attributed(self, http_status: Option<u16>, evidence: Evidence) -> Self {
+        match self {
+            Self::RateLimited {
+                resource,
+                reset,
+                secondary,
+                retry_after,
+                remaining,
+                graphql_primary_message,
+                ..
             } => Self::RateLimited {
                 resource,
                 reset,
