@@ -112,13 +112,15 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "merged_obs.issue_comments"
         | "merged_obs.comments_trusted"
         | "merged_stack.comments" => ops::COMMENT_LIST,
-        "claim.pr_labels" | "sequence.predecessor" => ops::PR_VIEW_STATE,
+        "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" => ops::PR_VIEW_STATE,
         // The ratification lane's head-content read (#15877): a
         // `GET contents/{path}?ref=` of a candidate file at its head, and the
-        // same read of a pinned instruction file.
-        "ratification.raw" => ops::GIT_READ_OBJECTS,
+        // same read of a pinned instruction file; and its pin's own commit
+        // resolution (#15912), a `GET commits/{sha}`.
+        "ratification.raw" | "ratification.pin_commit" => ops::GIT_READ_OBJECTS,
         // The lane's formal-review history read (main's approval check).
         "ratification.pr_reviews" => ops::REVIEW_LIST_FORMAL,
+        "ratification.repo_private" => ops::REPO_VIEW,
         "orphan_stack.parent_lookup" | "merged_stack.parent_lookup" => ops::PR_LIST_BY_HEAD,
         "orphan_stack.retarget" | "merged_stack.retarget" => ops::PR_EDIT_BASE,
         "park_hold.issue_view"
