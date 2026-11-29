@@ -71,7 +71,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use super::{as_path, backticked};
 
@@ -383,12 +382,8 @@ fn through_base_links(path: &str, target_of: impl Fn(&str) -> Option<String>) ->
 
 /// Run `git` in `dir`, returning stdout on success and a reason on failure.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let out =
+        crate::git_utils::git_run(dir, args).map_err(|e| format!("could not run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

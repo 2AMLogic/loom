@@ -100,11 +100,8 @@ pub enum Outcome {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not exec git: {e}"))?;
+    let out =
+        crate::git_utils::git_run(dir, args).map_err(|e| format!("could not exec git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
