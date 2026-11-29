@@ -169,7 +169,27 @@ fn fake_ci_gh(dir: &Path) -> (PathBuf, PathBuf) {
 /// A registry whose Judge spawn asks the fake forge: the role command is
 /// installed, and `skip_label_flip` is off so the step has a forge target.
 fn judge_spawn_registry(dir: &Path, gh: PathBuf) -> (SweepRegistry, PathBuf) {
+    // Launch admission needs a credential pool; callers hold `SharedTokenPool`.
     let (mut reg, record) = fixture_registry(dir);
+    // Launch admission (`resolve_step_launch`) runs before the CI gate.
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for sub in ["roles", "runtimes"] {
+        let to = dir.join(".loom").join(sub);
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(defaults.join(sub)).unwrap().flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    std::fs::copy(
+        dir.join(".loom/scripts/spawn-claude.sh"),
+        dir.join(".loom/scripts/spawn-codex.sh"),
+    )
+    .unwrap();
     let commands = dir.join(".claude/commands/loom");
     std::fs::create_dir_all(&commands).unwrap();
     std::fs::write(commands.join("judge.md"), "# /loom:judge (test fixture)\n").unwrap();
@@ -203,6 +223,7 @@ fn set_ci(dir: &Path, status: &str, hours_ago: i64) {
 #[serial_test::serial(loom_config_env)]
 fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
     let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let (gh, calls) = fake_ci_gh(dir.path());
     let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
     set_ci(dir.path(), "in_progress", 1);
@@ -212,7 +233,7 @@ fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
         Err(e) => e.downcast::<StepRefusal>().unwrap(),
         Ok(_) => panic!("a Judge step whose head's CI is running must not spawn"),
     };
-    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert_eq!(refusal.reason, CI_PENDING_REASON, "{}", refusal.detail);
     assert_eq!(CI_PENDING_REASON, "ci_pending");
     assert!(
         refusal.detail.contains("0123456789ab"),
@@ -224,6 +245,31 @@ fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("pulls/7"), "the head was read: {log}");
+    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+}
+
+/// #15972: the production entrypoint (`spawn_step_unlocked`) holds the same
+/// gate: a Judge head with CI running is refused before any claim or launch.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
+    set_ci(dir.path(), "in_progress", 1);
+    let registry = Arc::new(Mutex::new(reg));
+    let refusal =
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+            .err()
+            .expect("a Judge step whose head's CI is running must not spawn")
+            .downcast::<StepRefusal>()
+            .unwrap();
+    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert!(registry.lock().unwrap().entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
     assert!(!log.contains("comments"), "no claim ran: {log}");
 }

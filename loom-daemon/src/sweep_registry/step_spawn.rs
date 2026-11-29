@@ -444,13 +444,15 @@ impl SweepRegistry {
                 return Err(landed_refusal(item, pr));
             }
         }
+        let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
+        // After the launch admission (a busy seat refuses with no forge call),
+        // before any lock, claim or session.
         if role == StepRole::Judge {
             let target = self.open_pr_listing_target();
             if let Some(head) = target.as_ref().and_then(|t| ci_pending_at_spawn(t, item)) {
                 return Err(ci_pending_refusal(item, &head));
             }
         }
-        let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
         let sweep_id = generate_sweep_id(&kind);
         let locked = if role.acts_on_pr() {
             self.acquire_pr_lock(item, &sweep_id)
