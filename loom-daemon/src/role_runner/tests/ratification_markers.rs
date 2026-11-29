@@ -9,11 +9,11 @@ use crate::role_runner::ratification_lane::{
 use serde_json::json;
 use std::cell::RefCell;
 
-const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
-const EE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const MKT_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(super) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(super) const EE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(super) const MKT_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn cfg() -> Config {
+pub(super) fn cfg() -> Config {
     Config::from_effective(&json!({"ratificationLane": {
         "enabled": true,
         "ee": {"repo": "k/i", "path": "ee.md", "commit": EE_SHA},
@@ -21,10 +21,10 @@ fn cfg() -> Config {
     }}))
 }
 
-struct Prs {
-    author: &'static str,
+pub(super) struct Prs {
+    pub(super) author: &'static str,
     /// Calls to `open_prs`, to prove a disabled lane never touches the forge.
-    listed: RefCell<u32>,
+    pub(super) listed: RefCell<u32>,
 }
 
 impl PrSource for Prs {
@@ -40,21 +40,21 @@ impl PrSource for Prs {
         &self,
         _pr: u64,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
-        vec![ChangedFile {
+    ) -> Result<Vec<ChangedFile>, String> {
+        Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
             status: "added".into(),
             head_content: Some("Ratified only on operator merge.".into()),
-        }]
+        }])
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         Ok(Vec::new())
     }
 }
 
-struct Instr {
-    fail_market: bool,
+pub(super) struct Instr {
+    pub(super) fail_market: bool,
 }
 
 impl InstructionSource for Instr {
@@ -71,8 +71,8 @@ impl InstructionSource for Instr {
 }
 
 #[derive(Default)]
-struct Sink {
-    posted: RefCell<Vec<(u64, String)>>,
+pub(super) struct Sink {
+    pub(super) posted: RefCell<Vec<(u64, String)>>,
 }
 
 impl CommentSink for Sink {
@@ -82,7 +82,7 @@ impl CommentSink for Sink {
     }
 }
 
-struct Runner {
+pub(super) struct Runner {
     outcome: RoleTickOutcome,
     calls: u32,
     /// Overrides `last_output` for both keys; `None` returns a valid review
@@ -109,7 +109,7 @@ impl RoleInvocationRunner for Runner {
     }
 }
 
-fn ok_runner() -> Runner {
+pub(super) fn ok_runner() -> Runner {
     Runner {
         outcome: RoleTickOutcome::Success,
         calls: 0,
@@ -119,7 +119,7 @@ fn ok_runner() -> Runner {
 }
 
 /// A well-formed review for `key` per the pinned output contract (#13762).
-fn valid_review(key: Key) -> String {
+pub(super) fn valid_review(key: Key) -> String {
     match key {
         Key::Ee => {
             "## EE-key review: sg13g2 comparator\n\n**Overall verdict:** approve, small and sane.\n"
@@ -145,7 +145,7 @@ const WRAPPER_TAIL: &str = "[2026-10-15T00:38:41Z] [INFO] Claude CLI completed s
      [2026-10-15T00:38:41Z] [INFO] Claude wrapper exiting with code 0\n\
      [claude-wrapper] reaping 3 residual process(es) in process group 4124342 at exit (#6192): 77007 77203 77205\n";
 
-fn comments(sink: &Sink) -> Vec<Comment> {
+pub(super) fn comments(sink: &Sink) -> Vec<Comment> {
     sink.posted
         .borrow()
         .iter()
@@ -169,7 +169,7 @@ fn one_candidate_posts_one_marker_per_key_with_selected_head() {
     assert!(posted[0].1.contains("reviewer=ratification-ee"));
     assert!(posted[1].1.contains("reviewer=ratification-market"));
     drop(posted);
-    let keys = keys_marked(&comments(&sink), HEAD);
+    let keys = keys_marked(&comments(&sink), HEAD, "o/r#7");
     assert!(keys.contains(&Key::Ee) && keys.contains(&Key::Market));
 }
 
@@ -184,7 +184,7 @@ fn failed_closed_key_posts_nothing_and_other_key_is_unaffected() {
         ok_runner(),
     );
     let results = run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: true }, &sink, &mut r);
-    assert_eq!(keys_marked(&comments(&sink), HEAD), vec![Key::Ee]);
+    assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee]);
     assert_eq!(sink.posted.borrow().len(), 1);
     assert_eq!(r.calls, 1);
     assert_buckets(
@@ -231,8 +231,8 @@ fn marker_carries_selected_head_so_a_push_mid_review_is_reselected() {
     );
     run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: false }, &sink, &mut r);
     let new_head = "f".repeat(40);
-    assert!(keys_marked(&comments(&sink), &new_head).is_empty());
-    assert_eq!(keys_marked(&comments(&sink), HEAD).len(), 2);
+    assert!(keys_marked(&comments(&sink), &new_head, "o/r#7").is_empty());
+    assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7").len(), 2);
 }
 
 #[test]
@@ -278,40 +278,86 @@ fn fleet_authored_held_pr_gets_both_markers_for_the_head() {
         &mut r,
     );
     assert_eq!(r.calls, 2);
-    let keys = keys_marked(&comments(&sink), HEAD);
+    let keys = keys_marked(&comments(&sink), HEAD, "o/r#7");
     assert!(keys.contains(&Key::Ee) && keys.contains(&Key::Market));
 }
 
 // ---- #13502: verdict text and pagination -----------------------------------
 
-use crate::role_runner::ratification_lane::{marker_body, MAX_VERDICT_CHARS};
+use crate::role_runner::ratification_lane::{marker_body, scan_markers, MAX_VERDICT_CHARS};
+
+const BLOCK: &str = "o/r#7";
+const DATE: &str = "2026-11-28T12:00:00Z";
 
 #[test]
 fn verdict_follows_the_marker_line_and_round_trips() {
-    let body = marker_body(Key::Ee, HEAD, "ratification-ee", Some("  APPROVE: looks right \n"));
-    assert!(body.starts_with(&format!("<!-- ratify:key=ee sha={HEAD} -->\n")));
+    // The arguments are the grammar's fields in its order.
+    let body = marker_body(
+        Key::Ee,
+        "approve",
+        BLOCK,
+        HEAD,
+        "ratification-ee",
+        DATE,
+        Some("  APPROVE: looks right \n"),
+    );
+    assert!(body.starts_with(&format!(
+        "<!-- RATIFY-KEY: ee verdict=approve block={BLOCK} sha={HEAD} reviewer=ratification-ee date={DATE} -->\n\
+         reviewer=ratification-ee\nReviewed head: {HEAD}\n"
+    )), "{body}");
     assert!(body.contains("APPROVE: looks right"));
-    assert_eq!(keys_marked(&[Comment::new("bot[bot]", &body)], HEAD), vec![Key::Ee]);
+    assert_eq!(keys_marked(&[Comment::new("bot[bot]", &body)], HEAD, BLOCK), vec![Key::Ee]);
+    // The sha is written lowercase, as every reader of the grammar requires.
+    let upper = marker_body(Key::Ee, "approve", BLOCK, &HEAD.to_ascii_uppercase(), "r", DATE, None);
+    assert!(upper.contains(&format!("sha={HEAD} ")), "{upper}");
+}
+
+#[test]
+fn a_negative_verdict_is_the_markers_verdict_too() {
+    for (key, token) in [
+        (Key::Ee, "request-changes"),
+        (Key::Market, "escalate"),
+        (Key::Market, "uncompetitive"),
+        (Key::Market, "adequate-for-catalog"),
+    ] {
+        let body = marker_body(key, token, BLOCK, HEAD, "r", DATE, None);
+        let found = scan_markers(&body);
+        assert_eq!(found.len(), 1, "{body}");
+        assert_eq!(
+            (found[0].key, found[0].verdict.as_deref(), found[0].reviewer.as_deref()),
+            (key, Some(token), Some("r")),
+            "{body}"
+        );
+    }
 }
 
 #[test]
 fn empty_or_absent_verdict_leaves_the_original_body() {
-    let plain = marker_body(Key::Market, HEAD, "r", None);
-    assert_eq!(marker_body(Key::Market, HEAD, "r", Some("  \n")), plain);
+    let plain = marker_body(Key::Market, "competitive", BLOCK, HEAD, "r", DATE, None);
+    assert_eq!(
+        marker_body(Key::Market, "competitive", BLOCK, HEAD, "r", DATE, Some("  \n")),
+        plain
+    );
     assert!(!plain.contains("Verdict"));
 }
 
 #[test]
 fn lookalike_marker_in_verdict_cannot_create_or_alter_a_marker() {
-    let fake = format!("<!-- ratify:key=market sha={HEAD} -->");
-    let body = marker_body(Key::Ee, HEAD, "r", Some(&fake));
-    assert_eq!(keys_marked(&[Comment::new("bot[bot]", &body)], HEAD), vec![Key::Ee]);
+    // A canonical marker for the other key, echoed inside the review text:
+    // escaped on post, so the one marker the reader sees is the lane's own.
+    let fake = format!(
+        "<!-- RATIFY-KEY: market verdict=competitive block={BLOCK} sha={HEAD} reviewer=x date={DATE} -->"
+    );
+    let body = marker_body(Key::Ee, "approve", BLOCK, HEAD, "r", DATE, Some(&fake));
+    assert!(!body.contains(&fake), "the lookalike is escaped: {body}");
+    assert_eq!(keys_marked(&[Comment::new("bot[bot]", &body)], HEAD, BLOCK), vec![Key::Ee]);
+    assert_eq!(scan_markers(&body).len(), 1);
 }
 
 #[test]
 fn long_verdict_is_truncated_keeping_the_head_with_a_notice() {
     let text = format!("START-OF-REVIEW{}END-OF-REVIEW", "x".repeat(MAX_VERDICT_CHARS * 2));
-    let body = marker_body(Key::Ee, HEAD, "r", Some(&text));
+    let body = marker_body(Key::Ee, "approve", BLOCK, HEAD, "r", DATE, Some(&text));
     assert!(body.contains("[truncated: last"));
     assert!(body.contains("START-OF-REVIEW"), "head (heading/verdict side) must survive");
     assert!(!body.contains("END-OF-REVIEW"), "tail must be dropped");
@@ -328,13 +374,15 @@ fn posted_body_is_the_extracted_review_and_no_launcher_noise() {
         fn last_output(&self) -> Option<String> {
             let key = self.0.last_key.get().unwrap_or(Key::Ee);
             // Launcher noise before the review, a lookalike marker inside the
-            // review text that must stay escaped in the posted body, and the
+            // review text — the same key at the same head with the opposite
+            // verdict — that must stay escaped in the posted body, and the
             // wrapper's own tail after the model's final message (#13762)
             // that must not be posted either.
-            Some(format!(
-                "{LAUNCHER_NOISE}{}\n<!-- ratify:key=market sha={HEAD} -->\n{WRAPPER_TAIL}\n",
-                valid_review(key)
-            ))
+            let lookalike = format!(
+                "<!-- RATIFY-KEY: {} verdict=escalate block={BLOCK} sha={HEAD} reviewer=lookalike date={DATE} -->",
+                key.wire()
+            );
+            Some(format!("{LAUNCHER_NOISE}{}\n{lookalike}\n{WRAPPER_TAIL}\n", valid_review(key)))
         }
     }
     let (prs, sink) = (
@@ -364,21 +412,19 @@ fn posted_body_is_the_extracted_review_and_no_launcher_noise() {
         assert!(!b.contains("completed successfully"), "body {n} carries the wrapper tail");
         assert!(!b.contains("claude-wrapper"), "body {n} carries the wrapper tail");
         assert!(!b.contains("reaping"), "body {n} carries the wrapper tail PID list");
+        // The lookalike inside the review text is escaped; the only marker a
+        // reader sees is the lane's own first line, and it carries the
+        // session's real verdict, never the lookalike's.
+        let markers = scan_markers(b);
+        assert_eq!(markers.len(), 1, "body {n}: {b}");
+        assert_eq!(markers[0].key.wire(), if n == 0 { "ee" } else { "market" });
+        assert!(b.lines().next().unwrap().starts_with("<!-- RATIFY-KEY: "), "{b}");
+        assert_ne!(markers[0].verdict.as_deref(), Some("escalate"), "{b}");
+        assert_ne!(markers[0].reviewer.as_deref(), Some("lookalike"), "{b}");
+        assert!(b.contains("&lt;!-- RATIFY-KEY:"), "lookalike escaped: {b}");
     }
-    // The lookalike inside the review text is escaped; the only unescaped
-    // marker line is the lane's own first line.
-    let unescaped = format!("<!-- ratify:key=market sha={HEAD} -->");
-    assert!(
-        !posted[0].1.contains(&unescaped),
-        "ee body carries an unescaped lookalike marker"
-    );
-    assert_eq!(
-        posted[1].1.matches(&unescaped).count(),
-        1,
-        "market body has its own marker line only"
-    );
     drop(posted);
-    let keys = keys_marked(&comments(&sink), HEAD);
+    let keys = keys_marked(&comments(&sink), HEAD, BLOCK);
     assert!(keys.contains(&Key::Ee) && keys.contains(&Key::Market));
 }
 
@@ -414,7 +460,7 @@ fn success_without_a_parsed_verdict_withholds_and_posts_nothing() {
         "{:?}",
         results
     );
-    assert!(keys_marked(&comments(&sink), HEAD).is_empty());
+    assert!(keys_marked(&comments(&sink), HEAD, "o/r#7").is_empty());
 }
 
 #[test]
@@ -479,7 +525,7 @@ fn one_key_with_a_verdict_and_one_without_post_independently() {
         &sink,
         &mut Mixed(ok_runner()),
     );
-    assert_eq!(keys_marked(&comments(&sink), HEAD), vec![Key::Ee]);
+    assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee]);
     assert_eq!(sink.posted.borrow().len(), 1);
     assert_eq!(results[0].1[0].1, KeyPost::Posted);
     assert!(matches!(results[0].1[1].1, KeyPost::Withheld(..)));
@@ -969,7 +1015,7 @@ fn placeholder_withheld_counts_in_its_own_bucket() {
     let o = TickOutcome::from_run(&results, 0);
     assert_buckets(&o, &[("ee", "verdict_placeholder"), ("market", "posted")]);
     assert_eq!((o.posted, o.withheld), (1, 1));
-    assert_eq!(keys_marked(&comments(&sink), HEAD), vec![Key::Market]);
+    assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Market]);
 }
 
 #[test]
@@ -990,7 +1036,7 @@ fn trailing_stop_review_posts_marker_with_raw_text() {
     let posted = sink.posted.borrow();
     let ee: Vec<_> = posted
         .iter()
-        .filter(|(_, b)| b.starts_with("<!-- ratify:key=ee "))
+        .filter(|(_, b)| b.starts_with("<!-- RATIFY-KEY: ee "))
         .collect();
     assert_eq!(ee.len(), 1, "{posted:?}");
     assert!(ee[0].1.contains("**Overall verdict:** request-changes."), "{}", ee[0].1);
@@ -1081,7 +1127,9 @@ fn partial_key_retry_runs_and_posts_only_the_missing_key() {
     run_lane(&cfg(), None, "o/r", &live, &instr, &sink, &mut r);
     assert_eq!(r.calls, vec!["ratification-ee", "ratification-market"]);
     assert_eq!(sink.posted.borrow().len(), 1);
-    assert!(sink.posted.borrow()[0].1.contains("ratify:key=market"));
+    assert!(sink.posted.borrow()[0]
+        .1
+        .contains("RATIFY-KEY: market verdict=competitive"));
 
     // Tick 2: the trusted market marker is visible on the same head, so only
     // the missing ee key may run again — not the completed market key.
@@ -1112,11 +1160,14 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             self.prs.files(pr, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             self.forge.trusted_comments(pr)
+        }
+        fn nwo(&self) -> Option<&str> {
+            self.forge.nwo()
         }
     }
 
@@ -1151,8 +1202,15 @@ test ! -f "${0%/*}/failed""#,
         },
         forge: GhPrSource::new(dir.path(), "o/r", &policy),
     };
-    let marker =
-        marker_body(Key::Market, HEAD, "ratification-market", Some(&valid_review(Key::Market)));
+    let marker = marker_body(
+        Key::Market,
+        "competitive",
+        "o/r#7",
+        HEAD,
+        "ratification-market",
+        "2026-11-28T12:00:00Z",
+        Some(&valid_review(Key::Market)),
+    );
     let marked = json!([{
         "user":{"login":"fixture-owner","type":"User"}, "author_association":"OWNER", "body":marker
     }]);
@@ -1250,7 +1308,9 @@ fn partial_key_retry_reads_only_the_missing_keys_instructions() {
     r.ee = valid_review(Key::Ee);
     run(&mut r);
     assert_eq!(sink.posted.borrow().len(), 2);
-    assert!(sink.posted.borrow()[1].1.contains("ratify:key=ee"));
+    assert!(sink.posted.borrow()[1]
+        .1
+        .contains("RATIFY-KEY: ee verdict=approve"));
     assert!(sink.posted.borrow()[1].1.contains(HEAD));
 
     // Tick 4: both keys complete — zero instruction reads, role calls, posts.
@@ -1285,7 +1345,9 @@ fn partial_key_retry_works_in_both_directions() {
     };
     run_lane(&cfg(), None, "o/r", &live, &instr, &sink, &mut r);
     assert_eq!(sink.posted.borrow().len(), 1);
-    assert!(sink.posted.borrow()[0].1.contains("ratify:key=ee"));
+    assert!(sink.posted.borrow()[0]
+        .1
+        .contains("RATIFY-KEY: ee verdict=approve"));
 
     run_lane(&cfg(), None, "o/r", &live, &instr, &sink, &mut r);
     assert_eq!(r.calls.len(), 3, "only market reruns: {:?}", r.calls);
@@ -1313,17 +1375,20 @@ impl PrSource for Feed {
             head_sha: self.head.replace(String::new()),
         }]
     }
+    fn nwo(&self) -> Option<&str> {
+        Some("o/r")
+    }
     fn files(
         &self,
         _pr: u64,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
-        vec![ChangedFile {
+    ) -> Result<Vec<ChangedFile>, String> {
+        Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
             status: "added".into(),
             head_content: Some("Ratified only on operator merge.".into()),
-        }]
+        }])
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         if let Some(why) = &self.fail_comments {
@@ -1363,9 +1428,10 @@ impl Feed {
         })
     }
 
-    /// A hand-lane marker in the accepted wire format (#14797), optionally
-    /// carrying a recorded review.
-    fn seed_marker(
+    /// The lane's retired first line (#13345, still on held PRs): it
+    /// completes its key and carries no verdict, optionally followed by a
+    /// recorded review.
+    fn seed_legacy_marker(
         &self,
         login: &str,
         association: &str,
@@ -1383,6 +1449,28 @@ impl Feed {
             .borrow_mut()
             .push(Self::record(login, association, &body));
     }
+
+    /// A key marker in the canonical grammar, as the lane and a hand-run
+    /// key-apply post it (#15870). `by` is the poster's `(login,
+    /// author_association)`; `block` is the PR it names: `o/r#7` is this PR.
+    fn seed_marker(
+        &self,
+        by: (&str, &str),
+        key: &str,
+        verdict: &str,
+        sha: &str,
+        block: &str,
+        reviewer: &str,
+    ) {
+        let (login, association) = by;
+        let body = format!(
+            "<!-- RATIFY-KEY: {key} verdict={verdict} block={block} sha={sha} reviewer={reviewer} \
+             date=2026-11-28T12:00:00Z -->\nreviewer={reviewer}\n"
+        );
+        self.records
+            .borrow_mut()
+            .push(Self::record(login, association, &body));
+    }
 }
 
 #[test]
@@ -1390,7 +1478,7 @@ fn a_trusted_hand_lane_marker_completes_only_its_key() {
     let feed = Feed::new();
     // A trusted fleet App's hand-run marker completes market — even though
     // its recorded review was negative (`escalate`).
-    feed.seed_marker(
+    feed.seed_legacy_marker(
         "fleet-bot[bot]",
         "NONE",
         "market",
@@ -1399,7 +1487,7 @@ fn a_trusted_hand_lane_marker_completes_only_its_key() {
     );
     // An otherwise identical lookalike from an untrusted author is prose and
     // completes nothing: it goes through the actual trust filter above.
-    feed.seed_marker("stranger[bot]", "NONE", "ee", HEAD, None);
+    feed.seed_legacy_marker("stranger[bot]", "NONE", "ee", HEAD, None);
 
     let sink = Sink::default();
     let instr = CountingInstr::default();
@@ -1411,10 +1499,121 @@ fn a_trusted_hand_lane_marker_completes_only_its_key() {
     let results = run_lane(&cfg(), None, "o/r", &feed, &instr, &sink, &mut r);
     assert_eq!(r.calls, vec!["ratification-ee"], "only ee was missing");
     assert_eq!(sink.posted.borrow().len(), 1);
-    assert!(sink.posted.borrow()[0].1.contains("ratify:key=ee"));
+    assert!(sink.posted.borrow()[0]
+        .1
+        .contains("RATIFY-KEY: ee verdict=approve"));
     // The completed key contributes neither a post nor a withheld count.
     assert_eq!(results[0].1.len(), 1);
     assert_eq!(results[0].1[0], (Key::Ee, KeyPost::Posted));
+}
+
+/// A lane pass over `feed` with a runner that writes a valid review per key.
+fn run_feed(feed: &Feed) -> (Vec<String>, Vec<(u64, String)>) {
+    let sink = Sink::default();
+    let instr = CountingInstr::default();
+    let mut r = KeyedRunner {
+        ee: valid_review(Key::Ee),
+        market: valid_review(Key::Market),
+        calls: Vec::new(),
+    };
+    run_lane(&cfg(), None, "o/r", feed, &instr, &sink, &mut r);
+    let posted = sink.posted.borrow().iter().cloned().collect();
+    (r.calls.clone(), posted)
+}
+
+#[test]
+fn a_trusted_canonical_marker_completes_its_key_whatever_its_verdict() {
+    // #15870: the grammar the central gate reads is the grammar the lane
+    // reads. Before, only the legacy line completed a key, so a PR whose
+    // keys a hand-run apply had posted in the canonical grammar was reviewed
+    // again on every host.
+    let feed = Feed::new();
+    feed.seed_marker(("fleet-bot[bot]", "NONE"), "ee", "request-changes", HEAD, "o/r#7", "hand");
+    feed.seed_marker(("fleet-bot[bot]", "NONE"), "market", "escalate", HEAD, "o/r#7", "hand");
+    let (calls, posted) = run_feed(&feed);
+    assert!(calls.is_empty(), "both keys are complete: {calls:?}");
+    assert!(posted.is_empty());
+    assert_eq!(
+        keys_marked(&feed.trusted_comments(7).unwrap(), HEAD, "o/r#7"),
+        vec![Key::Ee, Key::Market]
+    );
+}
+
+#[test]
+fn a_canonical_marker_for_another_pr_or_head_does_not_complete_a_key() {
+    let feed = Feed::new();
+    // A marker copied over from another PR, and one for a pushed-away head.
+    feed.seed_marker(("fleet-bot[bot]", "NONE"), "ee", "approve", HEAD, "o/r#8", "hand");
+    feed.seed_marker(
+        ("fleet-bot[bot]", "NONE"),
+        "market",
+        "competitive",
+        &"f".repeat(40),
+        "o/r#7",
+        "hand",
+    );
+    let (calls, posted) = run_feed(&feed);
+    assert_eq!(calls, vec!["ratification-ee", "ratification-market"]);
+    // What the lane posts names this PR and this head, in the full grammar.
+    assert_eq!(posted.len(), 2);
+    for (_, body) in &posted {
+        let found = scan_markers(body);
+        assert_eq!(found.len(), 1, "{body}");
+        assert_eq!((found[0].block.as_deref(), found[0].sha.as_str()), (Some("o/r#7"), HEAD));
+    }
+    let keys = keys_marked(
+        &feed
+            .trusted_comments(7)
+            .unwrap()
+            .into_iter()
+            .chain(
+                posted
+                    .iter()
+                    .map(|(_, b)| Comment::new("fleet-bot[bot]", b)),
+            )
+            .collect::<Vec<_>>(),
+        HEAD,
+        "o/r#7",
+    );
+    assert_eq!(keys, vec![Key::Ee, Key::Market]);
+}
+
+#[test]
+fn a_legacy_marker_completes_its_key_but_reads_as_no_verdict() {
+    // The review happened (#14797: no re-dispatch), but the line cannot say
+    // what it concluded, so no reader takes an approval from it.
+    let feed = Feed::new();
+    feed.seed_legacy_marker(
+        "fleet-bot[bot]",
+        "NONE",
+        "market",
+        HEAD,
+        Some("## Market-key review: x\n\n**Overall verdict:** competitive.\n"),
+    );
+    let (calls, posted) = run_feed(&feed);
+    assert_eq!(calls, vec!["ratification-ee"], "only ee was missing");
+    assert_eq!(posted.len(), 1);
+    let comments = feed
+        .trusted_comments(7)
+        .unwrap()
+        .into_iter()
+        .chain(comments(&Sink {
+            posted: RefCell::new(posted),
+        }))
+        .map(|c| MarkerComment {
+            id: 0,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            url: String::new(),
+            body: c.body,
+        })
+        .collect::<Vec<_>>();
+    let s = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(s.ee.effective.as_ref().unwrap().verdict.as_deref(), Some("approve"));
+    let market = s.market.effective.as_ref().unwrap();
+    assert_eq!(market.format, MarkerFormat::Legacy);
+    assert_eq!((market.verdict.as_deref(), market.reviewer.as_deref()), (None, None));
 }
 
 #[test]
@@ -1459,8 +1658,8 @@ fn a_verified_empty_comment_list_still_selects_both_keys() {
 #[test]
 fn a_moved_head_loses_both_keys_even_with_old_markers() {
     let feed = Feed::new();
-    feed.seed_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
-    feed.seed_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
+    feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
+    feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let new_head = "f".repeat(40);
     feed.head.set(new_head.clone());
 
@@ -1490,7 +1689,7 @@ fn a_failed_post_for_the_missing_key_leaves_the_completed_key_alone() {
     }
 
     let feed = Feed::new();
-    feed.seed_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
+    feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let sink = Refusing;
     let instr = CountingInstr::default();
     let mut r = KeyedRunner {
@@ -1568,11 +1767,14 @@ impl PrSource for Live<'_> {
         &self,
         pr: u64,
         hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
+    ) -> Result<Vec<ChangedFile>, String> {
         self.inner.files(pr, hold)
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         Ok(comments(self.sink))
+    }
+    fn nwo(&self) -> Option<&str> {
+        Some("o/r")
     }
 }
 
@@ -1755,14 +1957,37 @@ mod gh_failure {
 // ---- #14834: the read-only status report -------------------------------------
 
 use crate::role_runner::ratification_lane::{
-    resolve_status, scan_markers, GhPrSource, MarkerComment, MarkerFormat,
+    resolve_status, GhPrSource, MarkerComment, MarkerFormat,
 };
 
 /// The head both real PR #98 fixture markers name.
 const DROP_HEAD: &str = "6a3cd2c43c31821fe93bbc18828c0eb6e06aa063";
 
-/// The lane's own wire marker, as the daemon posts it (PR #98 shape).
+/// The marker the lane posts: the grammar of 2AMLogic/2am
+/// `ratification/protocol.md` §1, as [`marker_body`] writes it (#15870), in
+/// a PR #98 comment — an approving verdict by default.
 fn lane_marker(key: &str) -> String {
+    lane_marker_with(
+        key,
+        if key == "ee" {
+            "approve"
+        } else {
+            "competitive"
+        },
+    )
+}
+
+/// [`lane_marker`] with an explicit verdict.
+fn lane_marker_with(key: &str, verdict: &str) -> String {
+    format!(
+        "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#98 sha={DROP_HEAD} \
+         reviewer=ratification-{key} date=2026-11-20T19:00:37Z -->\nreviewer=ratification-{key}\n"
+    )
+}
+
+/// The lane's retired first line (#13345), as the daemon posted it before
+/// #15870 — still on held PRs.
+fn legacy_marker(key: &str) -> String {
     format!("<!-- ratify:key={key} sha={DROP_HEAD} -->\nreviewer=ratification-{key}\n")
 }
 
@@ -1796,7 +2021,7 @@ fn status_picks_the_newest_marker_per_key_and_links_the_rest_once_as_superseded(
     let s = resolve_status(DROP_HEAD, "o/r", 98, &comments);
     let market = &s.market;
     assert_eq!(market.effective.as_ref().unwrap().comment_id, 3);
-    assert_eq!(market.effective.as_ref().unwrap().format, MarkerFormat::Hand);
+    assert_eq!(market.effective.as_ref().unwrap().format, MarkerFormat::RatifyKey);
     assert_eq!(
         market
             .superseded
@@ -1808,6 +2033,19 @@ fn status_picks_the_newest_marker_per_key_and_links_the_rest_once_as_superseded(
     );
     assert_eq!(s.ee.effective.as_ref().unwrap().comment_id, 4);
     assert!(s.ee.superseded.is_empty());
+    // The effective marker's own fields come with it: provenance and verdict.
+    let market = s.market.effective.as_ref().unwrap();
+    assert_eq!(
+        (market.verdict.as_deref(), market.reviewer.as_deref()),
+        (Some("adequate-for-catalog"), Some("01a1fa5f-0873-7071-a338-184a562cfa55"))
+    );
+    let ee = s.ee.effective.as_ref().unwrap();
+    assert_eq!(
+        (ee.verdict.as_deref(), ee.reviewer.as_deref()),
+        (Some("approve"), Some("ratification-ee"))
+    );
+    // So do the superseded ones.
+    assert_eq!(s.market.superseded[0].verdict.as_deref(), Some("competitive"));
 
     // Reversing the fixture moves nothing: ordering is the forge's creation
     // time, never the listing's order.
@@ -1846,11 +2084,11 @@ fn a_more_favorable_verdict_gives_a_comment_no_priority() {
 }
 
 #[test]
-fn both_marker_formats_compete_on_the_same_terms_in_either_direction() {
+fn the_newest_verdict_wins_and_a_legacy_marker_never_supersedes_one() {
     let nwo = "o/r";
-    // The real #98 pair: the lane marker came first, the hand marker later.
+    // The real #98 pair: a legacy lane marker came first, a hand marker later.
     let a = vec![
-        mc(7048105117, "2026-11-20T19:00:37Z", &lane_marker("market")),
+        mc(7048105117, "2026-11-20T19:00:37Z", &legacy_marker("market")),
         mc(
             7048390167,
             "2026-11-20T19:14:25Z",
@@ -1867,34 +2105,90 @@ fn both_marker_formats_compete_on_the_same_terms_in_either_direction() {
             .collect::<Vec<_>>(),
         vec![7048105117]
     );
-    // The mirror: a lane marker newer than a hand marker wins the same way.
+    // The mirror: the legacy marker is the newer one and still loses. It
+    // carries no verdict, so it cannot supersede a review that does — which
+    // is also the central gate's answer, since it ignores legacy markers.
     let b = vec![
         mc(1, "2026-11-20T19:00:37Z", &hand_marker("market", "competitive")),
-        mc(2, "2026-11-20T19:14:25Z", &lane_marker("market")),
+        mc(2, "2026-11-20T19:14:25Z", &legacy_marker("market")),
     ];
     let s = resolve_status(DROP_HEAD, nwo, 98, &b);
-    assert_eq!(s.market.effective.as_ref().unwrap().format, MarkerFormat::Lane);
+    let effective = s.market.effective.as_ref().unwrap();
+    assert_eq!(effective.comment_id, 1);
+    assert_eq!(effective.format, MarkerFormat::RatifyKey);
+    assert_eq!(effective.verdict.as_deref(), Some("competitive"));
+    assert_eq!(
+        s.market
+            .superseded
+            .iter()
+            .map(|l| l.comment_id)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    // Two verdict-carrying markers: the newest wins whatever it says.
+    let c = vec![
+        mc(1, "2026-11-20T19:00:37Z", &hand_marker("market", "competitive")),
+        mc(2, "2026-11-20T19:14:25Z", &lane_marker_with("market", "escalate")),
+    ];
+    let s = resolve_status(DROP_HEAD, nwo, 98, &c);
+    assert_eq!(s.market.effective.as_ref().unwrap().verdict.as_deref(), Some("escalate"));
+    assert_eq!(s.market.superseded[0].verdict.as_deref(), Some("competitive"));
+    // A legacy marker alone is still the review to read first — with no
+    // verdict to show for it.
+    let d = vec![mc(9, "2026-11-20T19:14:25Z", &legacy_marker("market"))];
+    let s = resolve_status(DROP_HEAD, nwo, 98, &d);
+    let effective = s.market.effective.as_ref().unwrap();
+    assert_eq!(effective.format, MarkerFormat::Legacy);
+    assert_eq!((effective.verdict.as_deref(), effective.reviewer.as_deref()), (None, None));
+    assert!(s.market.superseded.is_empty());
 }
 
 #[test]
 fn stale_head_and_foreign_pr_markers_are_neither_effective_nor_superseded() {
+    const TAIL: &str = "reviewer=hand date=2026-11-20T19:00:00Z -->";
     let stale = format!("<!-- ratify:key=ee sha={} -->", "f".repeat(40));
     let foreign_repo =
-        format!("<!-- RATIFY-KEY: ee verdict=approve block=other/repo#98 sha={DROP_HEAD} -->");
+        format!("<!-- RATIFY-KEY: ee verdict=approve block=other/repo#98 sha={DROP_HEAD} {TAIL}");
     let foreign_pr =
-        format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#99 sha={DROP_HEAD} -->");
-    let own = format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={DROP_HEAD} -->");
+        format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#99 sha={DROP_HEAD} {TAIL}");
+    let own = format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={DROP_HEAD} {TAIL}");
     let comments = vec![
         mc(1, "2026-11-20T19:00:00Z", &stale),
         mc(2, "2026-11-20T19:01:00Z", &foreign_repo),
         mc(3, "2026-11-20T19:02:00Z", &foreign_pr),
         mc(4, "2026-11-20T19:03:00Z", &own),
+        // A legacy marker at this head is eligible — and only superseded.
+        mc(5, "2026-11-20T19:04:00Z", &legacy_marker("ee")),
     ];
     let s = resolve_status(DROP_HEAD, "o/r", 98, &comments);
     assert_eq!(s.ee.effective.as_ref().unwrap().comment_id, 4);
-    assert!(
-        s.ee.superseded.is_empty(),
-        "markers for another head or PR are not this head's markers"
+    assert_eq!(
+        s.ee.superseded
+            .iter()
+            .map(|l| l.comment_id)
+            .collect::<Vec<_>>(),
+        vec![5]
+    );
+    // A legacy marker carries no PR identity, so it is this head's marker
+    // on whichever PR its comment sits; a canonical one follows its block=.
+    // Selection reads exactly what the report reads.
+    let foreign_only = &comments[..3];
+    let comments_of = |list: &[MarkerComment]| {
+        list.iter()
+            .map(|c| Comment::new("fleet[bot]", &c.body))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys_marked(&comments_of(foreign_only), DROP_HEAD, "o/r#98"),
+        vec![],
+        "markers for another head or PR complete nothing"
+    );
+    assert_eq!(keys_marked(&comments_of(&comments), DROP_HEAD, "o/r#98"), vec![Key::Ee]);
+    let own_and_stale: Vec<MarkerComment> = vec![comments[0].clone(), comments[3].clone()];
+    assert_eq!(
+        keys_marked(&comments_of(&own_and_stale), DROP_HEAD, "o/r#99"),
+        vec![],
+        "a canonical marker for #98 does not complete the key on #99"
     );
 }
 
@@ -1953,8 +2247,9 @@ fn indented_markdown_code_cannot_select_a_marker() {
 
 #[test]
 fn fenced_examples_end_only_at_a_matching_markdown_close() {
-    let lane_body = lane_marker("ee");
-    let lane = lane_body.lines().next().unwrap();
+    // One line of each format: both are hidden by the same fences.
+    let legacy = legacy_marker("ee");
+    let lane = legacy.lines().next().unwrap();
     let hand = hand_marker("market", "approve");
     for (opening, example, closing) in [
         ("````text", "~~~~", "`````  "),
@@ -1968,8 +2263,8 @@ fn fenced_examples_end_only_at_a_matching_markdown_close() {
         assert!(scan_markers(&inside).is_empty(), "{opening} / {example}");
         let marks = scan_markers(&format!("{inside}\n{closing}\n\n{lane}\n{hand}"));
         assert_eq!(marks.len(), 2, "{opening} / {closing}");
-        assert_eq!(marks[0].format, MarkerFormat::Lane);
-        assert_eq!(marks[1].format, MarkerFormat::Hand);
+        assert_eq!(marks[0].format, MarkerFormat::Legacy);
+        assert_eq!(marks[1].format, MarkerFormat::RatifyKey);
     }
 }
 
@@ -1985,11 +2280,27 @@ fn markdown_context_does_not_create_or_hide_a_standalone_marker() {
 }
 
 #[test]
-fn a_hand_marker_without_a_full_matching_sha_is_not_a_marker() {
+fn a_hand_marker_without_the_full_grammar_is_not_a_marker() {
     let short = format!("<!-- RATIFY-KEY: ee verdict=approve sha={} -->", "abc".repeat(7));
     let no_sha = "<!-- RATIFY-KEY: ee verdict=approve -->\n";
     assert!(scan_markers(&short).is_empty());
     assert!(scan_markers(no_sha).is_empty());
+    // Every reader of the grammar needs every field, in order, with a
+    // lowercase sha (#15870): a marker that drifts is "no key posted" to the
+    // central gate and to `ratify-key.sh release`, so it is none here either.
+    const TAIL: &str = "reviewer=hand date=2026-11-20T19:00:00Z -->";
+    for drifted in [
+        format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={DROP_HEAD} date=2026-11-20T19:00:00Z -->"),
+        format!("<!-- RATIFY-KEY: ee block=o/r#98 verdict=approve sha={DROP_HEAD} {TAIL}"),
+        format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={} {TAIL}", DROP_HEAD.to_ascii_uppercase()),
+        format!("<!-- RATIFY-KEY: ee verdict= block=o/r#98 sha={DROP_HEAD} {TAIL}"),
+        format!("<!-- RATIFY-KEY: ee verdict=two words block=o/r#98 sha={DROP_HEAD} {TAIL}"),
+        format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={DROP_HEAD} reviewer=a b {TAIL}"),
+    ] {
+        assert!(scan_markers(&drifted).is_empty(), "{drifted}");
+    }
+    let whole = format!("<!-- RATIFY-KEY: ee verdict=approve block=o/r#98 sha={DROP_HEAD} {TAIL}");
+    assert_eq!(scan_markers(&whole).len(), 1, "{whole}");
 }
 
 #[test]
@@ -2391,7 +2702,7 @@ mod launch_refusal {
             .posted
             .borrow()
             .iter()
-            .filter(|(_, b)| b.starts_with("<!-- ratify:key=ee "))
+            .filter(|(_, b)| b.starts_with("<!-- RATIFY-KEY: ee "))
             .count();
         (TickOutcome::from_run(&results, 0), ee_posts)
     }
@@ -2646,7 +2957,7 @@ mod bound {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             Prs {
                 author: "alice",
                 listed: 0.into(),
@@ -3101,9 +3412,9 @@ mod bound {
         assert_eq!(bench.records().len(), 2, "the file is valid again");
     }
 
-    /// The open PRs `heads` lists, where `files`' file list reads empty (how
-    /// `GhPrSource` reports a failed `pulls/<n>/files` read: no files, so
-    /// no ratification PR) and `comments`' comment list is unreadable.
+    /// The open PRs `heads` lists, where `files`' file list and `comments`'
+    /// comment list are unreadable (a failed `pulls/<n>/files` read is an
+    /// error, never an empty list: #15864).
     struct Shed {
         heads: Heads,
         files: Option<u64>,
@@ -3118,9 +3429,9 @@ mod bound {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             if self.files == Some(pr) {
-                Vec::new()
+                Err("HTTP 502".into())
             } else {
                 self.heads.files(pr, hold)
             }
@@ -3156,6 +3467,7 @@ mod bound {
         };
         let pass = bench.pass(&shed_files, &mut r, mins(11));
         assert_eq!(pass.results.len(), 1, "only PR #9 is dispatched");
+        assert_eq!(pass.unreadable, 1, "the unread file list is counted (#15864)");
         assert_eq!(bench.records(), capped, "PR #7's cap survives the failed read");
         // An unreadable comment list keeps it too.
         let shed_comments = Shed {

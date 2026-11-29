@@ -12,21 +12,41 @@
 //!
 //! A missing, disabled or malformed `ratificationLane` block yields
 //! [`Config::disabled`]; [`find_candidates`] on a disabled config returns
-//! nothing and never touches the source.
+//! nothing and never touches the source. A file list, a candidate file or a
+//! comment history that cannot be read selects nothing and is counted
+//! ([`find_candidates_counted`]): a failed read is never taken for an empty
+//! answer (#15864).
 //!
-//! # Key marker (wire format, emitted by [`post_markers`])
+//! # What a tick reads
 //!
-//! `<!-- ratify:key=<ee|market> sha=<40-hex head> -->`. A key is complete for
-//! a head when a trusted comment author (the source returns trusted comments
-//! only; a marker from an untrusted author is prose,
-//! `.loom/docs/comment-trust.md`) posted that marker for the **current**
-//! head — whatever verdict it records. A PR is selected while any key is
-//! incomplete, and a tick dispatches and posts **only the incomplete keys**
-//! (#14797): the completed key consumes no instruction read, session or post
-//! and no withheld count. A marker is
-//! posted only when the session's output parses as that key's review
-//! ([`parse_review`], #13762): a session that stops without a verdict posts
-//! nothing, so its head stays marker-less for that key and it is retried.
+//! [`run_lane_stats_with`] selects through [`super::ratification_settled`]
+//! (#15864): what selection positively read about a PR at its head is kept
+//! between ticks, so a PR that has not changed costs no forge read.
+//!
+//! # Key marker (wire format, emitted by [`post_markers`], #15870)
+//!
+//! `<!-- RATIFY-KEY: <ee|market> verdict=<token> block=<owner/name#pr>
+//! sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->` — one line, in that
+//! field order, the grammar of 2AMLogic/2am `ratification/protocol.md` §1.
+//! It is the one shape the central `2am/ratification` gate and
+//! `scripts/ratify-key.sh release` parse ([`scan_markers`] is its mirror), so
+//! a verdict the lane posts is the verdict they read.
+//!
+//! A key is complete for a head when a trusted comment author (the source
+//! returns trusted comments only; a marker from an untrusted author is prose,
+//! `.loom/docs/comment-trust.md`) posted a marker for the **current** head —
+//! whatever verdict it records. A PR is selected while any key is incomplete,
+//! and a tick dispatches and posts **only the incomplete keys** (#14797): the
+//! completed key consumes no instruction read, session or post and no
+//! withheld count. A marker is posted only when the session's output parses
+//! as that key's review ([`parse_review`], #13762): a session that stops
+//! without a verdict posts nothing, so its head stays marker-less for that
+//! key and it is retried.
+//!
+//! The lane's earlier `<!-- ratify:key=<k> sha=<sha> -->` line is **legacy**
+//! ([`MarkerFormat::Legacy`]): still read, never written. It completes its
+//! key (the review happened) but carries no verdict, so it never approves and
+//! never supersedes a marker that carries one.
 
 use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
@@ -117,12 +137,20 @@ pub struct OpenPr {
 pub trait PrSource {
     fn open_prs(&self) -> Vec<OpenPr>;
     /// The PR's change list with head content, as the hold's [`ratification::scan`]
-    /// reads it.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile>;
+    /// reads it. `Err` when the list itself could not be read (#15864): an
+    /// unread list is not an empty one, and [`ratification::scan`] of no
+    /// files is `Clear`. A successfully read empty list is `Ok(vec![])`.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
     /// The PR's comments by trusted authors only. `Err` when the listing
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String>;
+    /// The `owner/name` this source serves, when it knows it: with a PR
+    /// number it is the identity a marker's `block=` must name
+    /// ([`keys_marked`]).
+    fn nwo(&self) -> Option<&str> {
+        None
+    }
     /// Why the head content of `path` on `pr` could not be read (the `gh`
     /// exit status and bounded stderr), when the last [`PrSource::files`] call
     /// recorded one.
@@ -249,24 +277,17 @@ pub fn builder_sessions(comments: &[Comment]) -> Vec<String> {
         .collect()
 }
 
-/// Which keys carry a marker for `head_sha` in `comments`.
+/// Which keys carry a marker for `head_sha` in `comments`, on the PR that
+/// `block_id` (`owner/name#<pr>`) names. The parser and the eligibility rule
+/// are [`marker_for`] — the same one the status report uses
+/// ([`resolve_status`]), so selection and the report cannot disagree.
 #[must_use]
-pub fn keys_marked(comments: &[Comment], head_sha: &str) -> Vec<Key> {
-    let re =
-        Regex::new(r"<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->").expect("static");
+pub fn keys_marked(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec<Key> {
     let mut keys = Vec::new();
     for c in comments {
-        for cap in re.captures_iter(&c.body) {
-            if !cap[2].eq_ignore_ascii_case(head_sha) {
-                continue;
-            }
-            let k = if &cap[1] == "ee" {
-                Key::Ee
-            } else {
-                Key::Market
-            };
-            if !keys.contains(&k) {
-                keys.push(k);
+        for key in [Key::Ee, Key::Market] {
+            if marker_for(&c.body, key, head_sha, block_id).is_some() && !keys.contains(&key) {
+                keys.push(key);
             }
         }
     }
@@ -277,8 +298,8 @@ pub fn keys_marked(comments: &[Comment], head_sha: &str) -> Vec<Key> {
 /// market). A key is complete regardless of the verdict its marker records:
 /// `escalate` and `request-changes` reviews were still performed (#14797).
 #[must_use]
-pub fn missing_keys(comments: &[Comment], head_sha: &str) -> Vec<Key> {
-    let marked = keys_marked(comments, head_sha);
+pub fn missing_keys(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec<Key> {
+    let marked = keys_marked(comments, head_sha, block_id);
     [Key::Ee, Key::Market]
         .into_iter()
         .filter(|k| !marked.contains(k))
@@ -298,8 +319,8 @@ pub fn find_candidates(
     find_candidates_counted(cfg, lane_session, src).0
 }
 
-/// [`find_candidates`] plus the number of PRs not selected because a candidate
-/// file or comment history was unreadable.
+/// [`find_candidates`] plus the number of PRs not selected because their file
+/// list, a candidate file or their comment history was unreadable.
 #[must_use]
 pub fn find_candidates_counted(
     cfg: &Config,
@@ -312,7 +333,21 @@ pub fn find_candidates_counted(
     let mut out = Vec::new();
     let mut unreadable = 0;
     for pr in src.open_prs() {
-        let files = src.files(pr.number, &cfg.hold);
+        let files = match src.files(pr.number, &cfg.hold) {
+            Ok(f) => f,
+            Err(reason) => {
+                // Fail closed (#15864): an unread file list says nothing
+                // about the PR, so it is counted, never read as `Clear`.
+                unreadable += 1;
+                if warn_once(pr.number, &pr.head_sha, "files-unreadable", &reason) {
+                    log::warn!(
+                        "ratification_lane: PR #{} not selected; file list unreadable: {reason}",
+                        pr.number
+                    );
+                }
+                continue;
+            }
+        };
         let detail = |path: &str| src.read_failure(pr.number, path);
         match match_state(pr.number, &pr.head_sha, &files, &cfg.hold, &detail) {
             MatchState::Hold => {}
@@ -347,7 +382,12 @@ pub fn find_candidates_counted(
             });
             continue;
         }
-        let missing = missing_keys(&comments, &pr.head_sha);
+        // The marker's `block=` must name exactly this PR. A source that
+        // cannot name its repository (`PrSource::nwo`) yields an identity no
+        // marker carries, so a `block=` marker never completes a key through
+        // it — the fail-closed side (the key is dispatched again).
+        let block_id = format!("{}#{}", src.nwo().unwrap_or(""), pr.number);
+        let missing = missing_keys(&comments, &pr.head_sha, &block_id);
         if missing.is_empty() {
             continue;
         }
@@ -403,6 +443,18 @@ impl Key {
                 "uncompetitive",
                 "escalate",
             ],
+        }
+    }
+
+    /// The verdict tokens that count as this key's **approval**
+    /// (`ratification/protocol.md` §2 — the central `2am/ratification`
+    /// evaluator's `EE_APPROVING` and `MARKET_APPROVING`). Every other
+    /// allowed token is a review that was performed and did not approve.
+    #[must_use]
+    pub fn approving_tokens(self) -> &'static [&'static str] {
+        match self {
+            Key::Ee => &["approve"],
+            Key::Market => &["competitive", "adequate-for-catalog"],
         }
     }
 }
@@ -737,22 +789,42 @@ fn is_timestamp(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'+' | b'.'))
 }
 
-/// The comment body for one key: the wire marker (exactly the shape
-/// [`keys_marked`] parses), then a visible `reviewer=` line. `head_sha` is the
-/// head captured at selection time, never re-read.
+/// The comment body for one key. Its first line is the marker, in the one
+/// grammar every reader parses — 2AMLogic/2am `ratification/protocol.md` §1,
+/// read by the central `2am/ratification` gate, by
+/// `scripts/ratify-key.sh release` and by [`scan_markers`]:
 ///
-/// `verdict` is the extracted review text (#13762), appended after the marker
-/// line. It is bounded to [`MAX_VERDICT_CHARS`] (keeping the head, with an
-/// explicit truncation notice — the heading and verdict line survive) and its
-/// `<!--` / `-->` are escaped so it can
-/// never form or alter a marker that [`keys_marked`] would parse.
+/// `<!-- RATIFY-KEY: <key> verdict=<token> block=<owner/name#pr> sha=<40-hex head> reviewer=<role> date=<ISO-8601> -->`
+///
+/// The arguments are that line's fields in its order, each one token.
+/// `head_sha` is the head captured at selection time, never re-read, written
+/// lowercase as the grammar requires. `verdict` is the review's parsed token
+/// ([`ParsedReview::token`]), positive or negative, so a reader learns the
+/// verdict from the marker itself and not from prose. `block` and `date` are
+/// the lane's own: the PR under review, and when the lane posted.
+///
+/// After the marker: a visible `reviewer=` line, then `review` — the
+/// extracted review text (#13762), bounded to [`MAX_VERDICT_CHARS`] (keeping
+/// the head, with an explicit truncation notice — the heading and verdict
+/// line survive) and its `<!--` / `-->` escaped so it can never form or
+/// alter a marker that [`scan_markers`] would parse.
 #[must_use]
-pub fn marker_body(key: Key, head_sha: &str, reviewer: &str, verdict: Option<&str>) -> String {
+pub fn marker_body(
+    key: Key,
+    verdict: &str,
+    block: &str,
+    head_sha: &str,
+    reviewer: &str,
+    date: &str,
+    review: Option<&str>,
+) -> String {
+    let head_sha = head_sha.to_ascii_lowercase();
     let mut body = format!(
-        "<!-- ratify:key={} sha={head_sha} -->\nreviewer={reviewer}\nReviewed head: {head_sha}\n",
+        "<!-- RATIFY-KEY: {} verdict={verdict} block={block} sha={head_sha} reviewer={reviewer} date={date} -->\n\
+         reviewer={reviewer}\nReviewed head: {head_sha}\n",
         key.wire()
     );
-    if let Some(text) = verdict.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(text) = review.map(str::trim).filter(|t| !t.is_empty()) {
         body.push_str("\nVerdict:\n\n");
         body.push_str(&bound_verdict(text));
         body.push('\n');
@@ -816,8 +888,13 @@ impl WithheldClass {
 /// closed. One key's outcome never affects the other. A key this pass did
 /// not attempt (already complete for this head, #14797) contributes no
 /// result: no post and no withheld count.
+///
+/// `nwo` (`owner/name`) and `pr` are the marker's `block=`: the PR under
+/// review, so a reader can tell a marker for this PR from one copied over
+/// from another (#15870).
 pub fn post_markers(
     pr: u64,
+    nwo: &str,
     head_sha: &str,
     dispatched: &super::ratification_dispatch::Dispatched,
     sink: &dyn CommentSink,
@@ -828,6 +905,8 @@ pub fn post_markers(
         InvocationFailed, OutputMissing, PostFailed, PreLaunchFailed, VerdictInvalid,
         VerdictPlaceholder,
     };
+    let block = format!("{nwo}#{pr}");
+    let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     [Key::Ee, Key::Market]
         .into_iter()
         .filter_map(|key| {
@@ -837,7 +916,15 @@ pub fn post_markers(
                         Some(Ok(review)) => sink
                             .post(
                                 pr,
-                                &marker_body(key, head_sha, role_name(key), Some(&review.text)),
+                                &marker_body(
+                                    key,
+                                    &review.token,
+                                    &block,
+                                    head_sha,
+                                    role_name(key),
+                                    &date,
+                                    Some(&review.text),
+                                ),
                             )
                             .map(|()| KeyPost::Posted)
                             .unwrap_or_else(|e| {
@@ -972,34 +1059,13 @@ pub struct LanePass {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
-}
-
-/// A [`PrSource`] that keeps the `(pr, head)` of every PR its listing
-/// served (head lowercase), so a pass can tell a PR the forge no longer
-/// lists open at that head from one it merely could not read.
-struct Listed<'a> {
-    inner: &'a dyn PrSource,
-    listed: std::cell::RefCell<std::collections::HashSet<(u64, String)>>,
-}
-
-impl PrSource for Listed<'_> {
-    fn open_prs(&self) -> Vec<OpenPr> {
-        let prs = self.inner.open_prs();
-        self.listed.borrow_mut().extend(
-            prs.iter()
-                .map(|p| (p.number, p.head_sha.to_ascii_lowercase())),
-        );
-        prs
-    }
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
-        self.inner.files(pr, hold)
-    }
-    fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
-        self.inner.trusted_comments(pr)
-    }
-    fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
-        self.inner.read_failure(pr, path)
-    }
+    /// Open PRs answered from memory with no forge read (#15864): settled
+    /// at this head as not a ratification PR, or as one with both keys
+    /// marked.
+    pub settled: usize,
+    /// Open PRs with at least one forge read: a file list (and the head
+    /// content it leads to) or a comment history.
+    pub read: usize,
 }
 
 /// The bounded lane pass (#15315): selection exactly as
@@ -1017,6 +1083,11 @@ impl PrSource for Listed<'_> {
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
 /// still holds on this host.
+///
+/// Selection reads through [`super::ratification_settled`] (#15864): what a
+/// pass positively learned about a PR at its head is kept in `state.memory`,
+/// so a later pass reads the forge only for a PR that is new, has a new
+/// head, has a key still missing, or whose verdict has aged out.
 #[allow(clippy::too_many_arguments)]
 pub fn run_lane_stats_with(
     cfg: &Config,
@@ -1034,13 +1105,18 @@ pub fn run_lane_stats_with(
     };
     let (mut ledger, mut dirty) = load_ledger(state);
     let instructions = ratification_attempts::CachedInstructions::new(instructions, state.memory);
-    let prs = Listed {
-        inner: prs,
-        listed: std::cell::RefCell::default(),
-    };
+    let prs = super::ratification_settled::Remembered::new(
+        prs,
+        state.memory,
+        target_repo,
+        lane_session,
+        state.clock,
+    );
     let (selections, unreadable) = find_candidates_counted(cfg, lane_session, &prs);
     let mut pass = LanePass {
         unreadable,
+        settled: prs.settled(),
+        read: prs.read(),
         ..LanePass::default()
     };
     for sel in selections {
@@ -1098,7 +1174,7 @@ pub fn run_lane_stats_with(
                     &instructions,
                     runner,
                 );
-                let posts = post_markers(pr, &head_sha, &dispatched, sink);
+                let posts = post_markers(pr, target_repo, &head_sha, &dispatched, sink);
                 let ended = (state.clock)();
                 for (key, post) in &posts {
                     let KeyPost::Withheld(class, _) = post else {
@@ -1135,7 +1211,7 @@ pub fn run_lane_stats_with(
     // never the candidates, since a PR whose file list or comments failed to
     // read this pass is still open and must keep its cap. An empty listing
     // may be a failed read, so it forgets nothing.
-    let listed = prs.listed.into_inner();
+    let listed = prs.listed();
     let listed = (!listed.is_empty()).then_some(&listed);
     let now = (state.clock)();
     dirty |= ledger.prune(now, listed);
@@ -1207,7 +1283,8 @@ pub struct TickOutcome {
     pub ran: usize,
     /// Key markers posted.
     pub posted: usize,
-    /// PRs not selected because a candidate file's head content was unreadable.
+    /// PRs not selected because their file list, a candidate file's head
+    /// content or their comment history was unreadable.
     pub unreadable: usize,
     /// Keys not posted.
     pub withheld: usize,
@@ -1215,6 +1292,10 @@ pub struct TickOutcome {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
+    /// Open PRs answered from memory with no forge read (#15864).
+    pub settled: usize,
+    /// Open PRs with at least one forge read (#15864).
+    pub read: usize,
     /// One count per fixed class, first for EE and then for market.
     key_counts: [[usize; CLASSES_PER_KEY]; 2],
 }
@@ -1233,6 +1314,8 @@ impl TickOutcome {
             withheld: 0,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts: Default::default(),
         }
     }
@@ -1244,6 +1327,8 @@ impl TickOutcome {
         o.selected += pass.held;
         o.capped = pass.capped;
         o.deferred = pass.deferred;
+        o.settled = pass.settled;
+        o.read = pass.read;
         if o.reason == "nothing_to_do" && pass.held > 0 {
             o.reason = "held";
         }
@@ -1293,6 +1378,8 @@ impl TickOutcome {
             withheld,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts,
         }
     }
@@ -1301,7 +1388,7 @@ impl TickOutcome {
 /// Log the tick and emit its span (when spans are exported on this host).
 fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
     log::info!(
-        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={}",
+        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={} settled={} read={}",
         root.display(),
         o.reason,
         o.selected,
@@ -1311,7 +1398,9 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
         o.unreadable,
         o.withheld,
         o.capped,
-        o.deferred
+        o.deferred,
+        o.settled,
+        o.read
     );
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(tick_span(root, source, o, chrono::Utc::now()));
@@ -1332,7 +1421,11 @@ pub const KEY_WITHHELD: &str = "loom.ratification.withheld";
 pub const KEY_CAPPED: &str = "loom.ratification.capped";
 /// Missing keys a backoff kept from dispatch this tick (#15315).
 pub const KEY_DEFERRED: &str = "loom.ratification.deferred";
-const KEY_COUNT_START: usize = 10;
+/// Open PRs answered from memory with no forge read this tick (#15864).
+pub const KEY_SETTLED: &str = "loom.ratification.settled";
+/// Open PRs with at least one forge read this tick (#15864).
+pub const KEY_READ: &str = "loom.ratification.read";
+const KEY_COUNT_START: usize = 12;
 pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_REASON,
     KEY_SOURCE,
@@ -1344,6 +1437,8 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_WITHHELD,
     KEY_CAPPED,
     KEY_DEFERRED,
+    KEY_SETTLED,
+    KEY_READ,
     "loom.ratification.ee.posted",
     "loom.ratification.ee.pre_launch_failed",
     "loom.ratification.ee.invocation_failed",
@@ -1388,6 +1483,8 @@ pub fn tick_span(
     put(KEY_WITHHELD, o.withheld.to_string());
     put(KEY_CAPPED, o.capped.to_string());
     put(KEY_DEFERRED, o.deferred.to_string());
+    put(KEY_SETTLED, o.settled.to_string());
+    put(KEY_READ, o.read.to_string());
     for (key, count) in KEYS[KEY_COUNT_START..]
         .iter()
         .zip(o.key_counts.iter().flatten())
@@ -1414,7 +1511,8 @@ pub struct GhPrSource<'a> {
     pub root: &'a std::path::Path,
     pub nwo: &'a str,
     pub policy: &'a crate::comment_trust::TrustPolicy,
-    refs: std::cell::RefCell<std::collections::HashMap<u64, (String, String)>>,
+    /// `pr` -> the head the listing served it at, this pass.
+    refs: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -1453,82 +1551,120 @@ impl<'a> GhPrSource<'a> {
         }
     }
 
-    /// [`Self::get_detailed`], fail-open: `None` on any failure.
-    fn get(&self, endpoint: &str) -> Option<Value> {
-        self.get_detailed(endpoint).ok()
-    }
-
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
         super::ratification_dispatch::read_raw(self.root, &endpoint)
     }
 }
 
-impl PrSource for GhPrSource<'_> {
-    /// Every open PR; an unreadable list is "no candidates".
-    fn open_prs(&self) -> Vec<OpenPr> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls?state=open&per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
-        let mut prs = Vec::new();
-        for p in &list {
-            let (Some(number), Some(author), Some(head), Some(base)) = (
-                p.get("number").and_then(Value::as_u64),
-                p.pointer("/user/login").and_then(Value::as_str),
-                p.pointer("/head/sha").and_then(Value::as_str),
-                p.pointer("/base/sha").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            self.refs
-                .borrow_mut()
-                .insert(number, (head.to_string(), base.to_string()));
-            prs.push(OpenPr {
-                number,
-                author: author.to_string(),
-                head_sha: head.to_string(),
-            });
+/// Page budget of the open-PR listing: 10 x 100 open PRs, the budget the
+/// other open-PR readers use. A repo with more is an error from the shared
+/// listing, never a truncated list, and selects nothing.
+const LISTING_MAX_PAGES: usize = 10;
+
+/// `nwo`'s open PRs from the shared conditional listing (#15864): each page
+/// is an ETag read, so an unchanged page answers `304`, and the calls are
+/// accounted as `ratification.pr_list`. An unreadable or incomplete list is
+/// empty (logged once per reason); the pass then selects and forgets nothing.
+fn list_open(gh: &std::path::Path, root: &std::path::Path, nwo: &str) -> Vec<OpenPr> {
+    match crate::forge_pull_listing::list_open_pulls_cached_as(
+        "ratification.pr_list",
+        gh,
+        Some(root),
+        Some(nwo),
+        LISTING_MAX_PAGES,
+    ) {
+        Ok(pulls) => open_prs_from(pulls),
+        Err(why) => {
+            let why = format!("{why:#}");
+            if warn_once(0, nwo, "listing-unreadable", &why) {
+                log::warn!(
+                    "ratification_lane: open PRs of {nwo} not listed; nothing selected: {why}"
+                );
+            }
+            Vec::new()
         }
+    }
+}
+
+/// The shared listing's rows as the lane reads them. A row without an
+/// author or a head cannot be reviewed at a head and is left out.
+fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr> {
+    pulls
+        .into_iter()
+        .filter_map(|p| {
+            Some(OpenPr {
+                number: u64::from(p.number),
+                author: p.author?,
+                head_sha: p.head_sha.filter(|h| !h.is_empty())?,
+            })
+        })
+        .collect()
+}
+
+/// The change list in a `pulls/<n>/files` listing, without head content.
+///
+/// # Errors
+///
+/// The listing is not an array, or a record lacks its `filename` or
+/// `status` (#15864). A record the hold cannot place is not skipped: the
+/// file it stands for might be the one that declares ratification-by-merge,
+/// so the whole list counts as unread.
+fn changed_files(list: &Value) -> Result<Vec<ChangedFile>, String> {
+    let malformed = |what: &str| format!("file list could not be read: {what}");
+    let Value::Array(list) = list else {
+        return Err(malformed("the listing is not an array"));
+    };
+    list.iter()
+        .map(|f| {
+            let text = |key: &str| f.get(key).and_then(Value::as_str).map(str::to_string);
+            Ok(ChangedFile {
+                filename: text("filename").ok_or_else(|| malformed("a record has no filename"))?,
+                previous_filename: text("previous_filename"),
+                status: text("status").ok_or_else(|| malformed("a record has no status"))?,
+                head_content: None,
+            })
+        })
+        .collect()
+}
+
+impl PrSource for GhPrSource<'_> {
+    /// Every open PR ([`list_open`]); an unreadable list is "no candidates".
+    fn open_prs(&self) -> Vec<OpenPr> {
+        let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+        let prs = list_open(&gh, self.root, self.nwo);
+        self.refs
+            .borrow_mut()
+            .extend(prs.iter().map(|p| (p.number, p.head_sha.clone())));
         prs
     }
 
-    /// Head content is read only for paths the hold would scan.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
-        let (head, _base) = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
-        list.iter()
-            .filter_map(|f| {
-                let mut file = ChangedFile {
-                    filename: f.get("filename").and_then(Value::as_str)?.to_string(),
-                    previous_filename: f
-                        .get("previous_filename")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    status: f.get("status").and_then(Value::as_str)?.to_string(),
-                    head_content: None,
-                };
-                if file.status != "removed"
-                    && !head.is_empty()
-                    && ratification::is_candidate(&file, hold)
-                {
-                    match self.raw(&file.filename, &head) {
-                        Ok(text) => file.head_content = Some(text),
-                        Err(why) => {
-                            self.failures
-                                .borrow_mut()
-                                .insert((pr, file.filename.clone()), why);
-                        }
-                    }
+    /// Head content is read only for paths the hold would scan. A file list
+    /// that fails to read, does not parse or carries a record without a
+    /// name or status is an `Err` (#15864), never an empty list.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        let list = self
+            .get_detailed(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
+            .map_err(|why| format!("file list could not be read: {why}"))?;
+        let mut files = changed_files(&list)?;
+        let head = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
+        for file in &mut files {
+            if file.status == "removed"
+                || head.is_empty()
+                || !ratification::is_candidate(file, hold)
+            {
+                continue;
+            }
+            match self.raw(&file.filename, &head) {
+                Ok(text) => file.head_content = Some(text),
+                Err(why) => {
+                    self.failures
+                        .borrow_mut()
+                        .insert((pr, file.filename.clone()), why);
                 }
-                Some(file)
-            })
-            .collect()
+            }
+        }
+        Ok(files)
     }
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
@@ -1562,6 +1698,10 @@ impl PrSource for GhPrSource<'_> {
             }
         }
         Ok(comments)
+    }
+
+    fn nwo(&self) -> Option<&str> {
+        Some(self.nwo)
     }
 }
 
@@ -1607,15 +1747,16 @@ impl MarkerComment {
     }
 }
 
-/// The two wire shapes a key marker appears in (#14834). Both compete for
-/// "effective" on exactly the same terms.
+/// The two wire shapes a key marker appears in (#14834, #15870).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerFormat {
-    /// The lane's own `<!-- ratify:key=<k> sha=<40-hex> -->` first line.
-    Lane,
-    /// The hand-applied `<!-- RATIFY-KEY: <k> verdict=… block=… sha=… -->`
-    /// comment.
-    Hand,
+    /// The canonical `<!-- RATIFY-KEY: <k> verdict=… block=… sha=… reviewer=… date=… -->`
+    /// line: what the lane posts and what a hand-run key-apply posts — the
+    /// grammar every reader parses.
+    RatifyKey,
+    /// The lane's retired `<!-- ratify:key=<k> sha=<40-hex> -->` first line.
+    /// Read-only: it completes its key but carries no verdict.
+    Legacy,
 }
 
 impl MarkerFormat {
@@ -1623,8 +1764,8 @@ impl MarkerFormat {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            MarkerFormat::Lane => "ratify:key",
-            MarkerFormat::Hand => "RATIFY-KEY",
+            MarkerFormat::RatifyKey => "RATIFY-KEY",
+            MarkerFormat::Legacy => "ratify:key, legacy",
         }
     }
 }
@@ -1640,16 +1781,33 @@ pub struct MarkerFound {
     /// one. A block naming another repo or PR disqualifies the marker for
     /// this PR.
     pub block: Option<String>,
+    /// The `verdict=` token: this key's verdict as the reviewer wrote it in
+    /// the marker, positive or negative. `None` for a legacy marker, which
+    /// records that a review happened and not what it said.
+    pub verdict: Option<String>,
+    /// The `reviewer=` the marker names: the session or role run that
+    /// applied the key, its provenance. `None` for a legacy marker.
+    pub reviewer: Option<String>,
 }
 
 /// Every standalone key marker in `body` outside indented or fenced code
-/// and block quotes (#14834). A hand marker must carry a full 40-hex `sha` attribute.
+/// and block quotes (#14834).
+///
+/// A canonical marker must be the whole grammar of
+/// `ratification/protocol.md` §1, in its field order — the shape
+/// `infra/cloudflare/github-write/src/ratification.js` and
+/// `scripts/ratify-key.sh release` in 2AMLogic/2am parse. That is deliberate:
+/// a marker those readers treat as "no key posted" is no marker here either,
+/// so the two never disagree about whether a key is in. A legacy marker
+/// must carry a full 40-hex `sha`.
 #[must_use]
 pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
-    let lane_re = Regex::new(r"^<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->$")
+    let legacy_re = Regex::new(r"^<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->$")
         .expect("static");
-    let hand_re = Regex::new(r"^<!--\s*RATIFY-KEY:\s*(ee|market)((?:\s+[a-z-]+=[^\s<>]+)+)\s*-->$")
-        .expect("static");
+    let ratify_key_re = Regex::new(
+        r"^<!--\s*RATIFY-KEY:\s*(ee|market)\s+verdict=(\S+)\s+block=(\S+)\s+sha=([0-9a-f]{40})\s+reviewer=(\S+)\s+date=(\S+)\s*-->$",
+    )
+    .expect("static");
     let mut out = Vec::new();
     let visible = blank_block_code(body);
     for (line, visible_line) in body.lines().zip(visible.lines()) {
@@ -1662,34 +1820,23 @@ pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
             continue;
         }
         let t = line.trim();
-        if let Some(cap) = lane_re.captures(t) {
+        if let Some(cap) = legacy_re.captures(t) {
             out.push(MarkerFound {
                 key: wire_key(&cap[1]),
                 sha: cap[2].to_string(),
-                format: MarkerFormat::Lane,
+                format: MarkerFormat::Legacy,
                 block: None,
+                verdict: None,
+                reviewer: None,
             });
-        } else if let Some(cap) = hand_re.captures(t) {
-            let mut sha = None;
-            let mut block = None;
-            for attr in cap[2].split_whitespace() {
-                let Some((name, value)) = attr.split_once('=') else {
-                    continue;
-                };
-                match name {
-                    "sha" => sha = Some(value.to_string()),
-                    "block" => block = Some(value.to_string()),
-                    _ => {}
-                }
-            }
-            let Some(sha) = sha.filter(|s| is_full_sha(s)) else {
-                continue;
-            };
+        } else if let Some(cap) = ratify_key_re.captures(t) {
             out.push(MarkerFound {
                 key: wire_key(&cap[1]),
-                sha,
-                format: MarkerFormat::Hand,
-                block,
+                sha: cap[4].to_string(),
+                format: MarkerFormat::RatifyKey,
+                block: Some(cap[3].to_string()),
+                verdict: Some(cap[2].to_string()),
+                reviewer: Some(cap[5].to_string()),
             });
         }
     }
@@ -1709,6 +1856,27 @@ fn wire_key(name: &str) -> Key {
     }
 }
 
+/// The marker in `body` that counts for `key` at `head_sha` on the PR
+/// `block_id` (`owner/name#<pr>`) names — the one eligibility rule every
+/// reader applies (#14834, #15870): the marker names the exact head (a full
+/// 40-hex SHA, in either case), and its `block=` — which a canonical marker
+/// always carries — names exactly this PR. A marker naming another head or
+/// another PR is no marker for this PR. When one comment holds both shapes
+/// for the key, the verdict-carrying one is the marker.
+fn marker_for(body: &str, key: Key, head_sha: &str, block_id: &str) -> Option<MarkerFound> {
+    let mut found = scan_markers(body).into_iter().filter(|m| {
+        m.key == key
+            && m.sha.eq_ignore_ascii_case(head_sha)
+            && m.block.as_deref().is_none_or(|b| b == block_id)
+    });
+    let first = found.next()?;
+    Some(
+        found
+            .find(|m| m.format == MarkerFormat::RatifyKey)
+            .unwrap_or(first),
+    )
+}
+
 /// The link the report prints for one marker-carrying comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerLink {
@@ -1716,15 +1884,21 @@ pub struct MarkerLink {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub url: String,
     pub format: MarkerFormat,
+    /// The marker's `verdict=` token, when it carries one.
+    pub verdict: Option<String>,
+    /// The marker's `reviewer=`, when it carries one.
+    pub reviewer: Option<String>,
 }
 
 impl MarkerLink {
-    fn of(comment: &MarkerComment, format: MarkerFormat) -> Self {
+    fn of(comment: &MarkerComment, marker: &MarkerFound) -> Self {
         MarkerLink {
             comment_id: comment.id,
             created_at: comment.created_at,
             url: comment.url.clone(),
-            format,
+            format: marker.format,
+            verdict: marker.verdict.clone(),
+            reviewer: marker.reviewer.clone(),
         }
     }
 }
@@ -1733,9 +1907,10 @@ impl MarkerLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyStatus {
     pub key: Key,
-    /// The **effective** marker: the newest trusted marker naming exactly the
-    /// head — the review to read first. `None` when a complete read found
-    /// none: the key is missing at this head.
+    /// The **effective** marker: the review to read first — the newest
+    /// trusted `RATIFY-KEY` marker naming exactly the head; a legacy marker
+    /// only when the head has none that carries a verdict. `None` when a
+    /// complete read found neither: the key is missing at this head.
     pub effective: Option<MarkerLink>,
     /// Every other eligible marker comment at the same head, oldest first —
     /// the superseded duplicates the pre-#14800 retry pileup posted. Each
@@ -1751,14 +1926,27 @@ pub struct LaneStatus {
     pub market: KeyStatus,
 }
 
+impl LaneStatus {
+    /// One key's row.
+    #[must_use]
+    pub fn key(&self, key: Key) -> &KeyStatus {
+        match key {
+            Key::Ee => &self.ee,
+            Key::Market => &self.market,
+        }
+    }
+}
+
 /// Resolve the report for `head_sha` from the PR's **complete, trusted**
 /// comment history (`MarkerComment`s; the caller applied the same trust
-/// policy as every marker read). A marker is eligible when it names the exact
-/// head (a full 40-hex SHA), and its `block=` identity — when it carries one
-/// — names exactly this PR. Newest by forge comment creation time wins, the
-/// numeric comment id breaks ties, and both formats compete on the same
-/// terms. A marker naming another head or another PR is neither effective nor
-/// superseded: it is not a marker for this head.
+/// policy as every marker read). A marker is eligible by [`marker_for`].
+/// The effective marker is the newest eligible one by forge comment creation
+/// time, the numeric comment id breaking ties — except that a marker which
+/// carries a verdict always outranks a legacy one, which carries none,
+/// whatever their times: a line that cannot say what the review concluded
+/// never supersedes one that does, so the verdict read here is the verdict
+/// the central `2am/ratification` gate reads (it ignores legacy markers).
+/// Every other eligible comment is **superseded**, oldest first.
 #[must_use]
 pub fn resolve_status(
     head_sha: &str,
@@ -1771,15 +1959,10 @@ pub fn resolve_status(
         let mut eligible: Vec<MarkerLink> = comments
             .iter()
             .filter_map(|c| {
-                let marker = scan_markers(&c.body).into_iter().find(|m| {
-                    m.key == key
-                        && m.sha.eq_ignore_ascii_case(head_sha)
-                        && m.block.as_deref().is_none_or(|b| b == block_id)
-                })?;
-                Some(MarkerLink::of(c, marker.format))
+                marker_for(&c.body, key, head_sha, &block_id).map(|m| MarkerLink::of(c, &m))
             })
             .collect();
-        eligible.sort_by_key(|m| (m.created_at, m.comment_id));
+        eligible.sort_by_key(|m| (m.format == MarkerFormat::RatifyKey, m.created_at, m.comment_id));
         let effective = eligible.pop();
         KeyStatus {
             key,
@@ -1794,9 +1977,27 @@ pub fn resolve_status(
     }
 }
 
+/// What the status report reads from the PR's own record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRecord {
+    /// The current head, a full 40-hex SHA.
+    pub head_sha: String,
+    /// The PR's author as the forge reported it: `user.login`, `user.type`
+    /// and `author_association`, so [`crate::comment_trust::TrustPolicy`]
+    /// can say whether it is an operator.
+    pub author: crate::comment_trust::Author,
+}
+
 impl GhPrSource<'_> {
     /// The PR's current head SHA, or why it could not be read (#14834).
     pub fn pr_head(&self, pr: u64) -> Result<String, String> {
+        self.pr_record(pr).map(|r| r.head_sha)
+    }
+
+    /// The PR's head and author (#15870), or why the record could not be
+    /// read. The same fail-closed contract as the head check always had: a
+    /// missing or malformed head is an error, never a guess.
+    pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let inv =
@@ -1813,10 +2014,51 @@ impl GhPrSource<'_> {
                 if !is_full_sha(sha) {
                     return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
                 }
-                Ok(sha.to_string())
+                Ok(PrRecord {
+                    head_sha: sha.to_ascii_lowercase(),
+                    author: crate::comment_trust::Author::from_json(&record),
+                })
             }
             other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
         }
+    }
+
+    /// The PR's complete review history as the REST listing reports it, in
+    /// the forge's order (oldest first). Every record is checked before it
+    /// is returned: a review without a `state` or a `commit_id` cannot be
+    /// judged, so a listing that holds one is `Err` — the same fail-closed
+    /// contract as [`Self::marker_comments`], because an unreadable review
+    /// history cannot prove that no operator approved. A successfully read
+    /// empty history is `Ok(vec![])`. Reviews by a deleted account are
+    /// dropped: no login, no operator.
+    pub fn pr_reviews(&self, pr: u64) -> Result<Vec<Value>, String> {
+        let list = self
+            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews?per_page=100", self.nwo))
+            .map_err(|why| format!("reviews could not be read: {why}"))?;
+        let Value::Array(list) = list else {
+            return Err("reviews could not be read: listing was not an array".to_string());
+        };
+        const MALFORMED: &str = "reviews could not be read: malformed review record";
+        let mut out = Vec::new();
+        for row in list {
+            if row.get("state").and_then(Value::as_str).is_none()
+                || row.get("commit_id").and_then(Value::as_str).is_none()
+            {
+                return Err(MALFORMED.to_string());
+            }
+            if row.get("user") == Some(&Value::Null) {
+                continue;
+            }
+            if !row
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| !login.trim().is_empty())
+            {
+                return Err(MALFORMED.to_string());
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     /// The PR's complete issue-comment history as [`MarkerComment`]s —
@@ -2155,9 +2397,13 @@ mod tests {
             let posts = sink.0.borrow();
             assert_eq!(posts.len(), 1);
             assert_eq!(posts[0].0, 7);
-            assert!(posts[0]
-                .1
-                .starts_with(&format!("<!-- ratify:key=market sha={SHA} -->")));
+            assert!(
+                posts[0].1.starts_with(&format!(
+                "<!-- RATIFY-KEY: market verdict=uncompetitive block=fixture/example#7 sha={SHA} "
+            )),
+                "{}",
+                posts[0].1
+            );
             assert!(posts[0].1.contains("**Overall verdict:** uncompetitive"));
 
             let tick = TickOutcome::from_run_stats(&results, skipped, unreadable);
@@ -2269,8 +2515,8 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.prs.clone()
         }
-        fn files(&self, pr: u64, _hold: &ratification::Config) -> Vec<ChangedFile> {
-            self.files.get(&pr).cloned().unwrap_or_default()
+        fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.get(&pr).cloned().unwrap_or_default())
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             Ok(self.comments.get(&pr).cloned().unwrap_or_default())
@@ -2346,6 +2592,31 @@ mod tests {
         );
     }
 
+    /// #15430: a proposed record requiring the two keys before its own PR
+    /// merges is selected, both keys missing. A bare status line and an
+    /// ordinary request for two code reviews select nothing.
+    #[test]
+    fn a_record_requiring_the_keys_before_merge_is_a_candidate() {
+        let record = "Status: proposed.\n\n## Ratification\n\nRatification of this record takes both independent reviewer keys\n(`ratification/ee-key/`, `ratification/market-key/`) on the PR that carries it,\nplus the flip of its status line to `RATIFIED` — both in that same PR, before\nmerge.";
+        let path = "spec/decision-records/DR-0009.md";
+        let src = one_pr("alice", vec![file(path, record)], vec![]);
+        assert_eq!(
+            find_candidates(&enabled(), None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Ee, Key::Market]
+            }]
+        );
+        for clear in [
+            "Status: Proposed",
+            "**Status:** Proposed\n\nThis change needs two code reviews before it can be merged.",
+        ] {
+            let src = one_pr("alice", vec![file(path, clear)], vec![]);
+            assert!(find_candidates(&enabled(), None, &src).is_empty(), "{clear}");
+        }
+    }
+
     #[test]
     fn selection_is_the_holds_predicate() {
         let h = ratification::Config::default();
@@ -2384,7 +2655,7 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
             self.0.files(pr, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -2403,6 +2674,136 @@ mod tests {
         let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
         assert!(sel.is_empty());
         assert_eq!(unreadable, 1);
+    }
+
+    #[test]
+    fn unread_file_list_is_counted_not_read_as_no_files() {
+        /// Fake whose file-list read always fails (#15864).
+        struct Blind(Fake);
+        impl PrSource for Blind {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.0.open_prs()
+            }
+            fn files(
+                &self,
+                _pr: u64,
+                _hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                Err("exit 1: HTTP 502".into())
+            }
+            fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+                panic!("an unread file list must not reach the comment read")
+            }
+        }
+        let src = Blind(one_pr("alice", request(), vec![]));
+        let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
+        assert!(sel.is_empty(), "an unread list selects nothing");
+        assert_eq!(unreadable, 1, "and is counted, unlike a list read as empty");
+        // A list that was read and is empty is not a ratification PR and is
+        // not counted.
+        let empty = one_pr("alice", vec![], vec![]);
+        assert_eq!(find_candidates_counted(&enabled(), None, &empty), (vec![], 0));
+    }
+
+    #[test]
+    fn open_prs_from_keeps_only_rows_with_an_author_and_a_head() {
+        use crate::forge_pull_listing::RestPull;
+        let row = |number: u32, author: Option<&str>, head: Option<&str>| RestPull {
+            number,
+            state: "open".into(),
+            author: author.map(str::to_string),
+            head_sha: head.map(str::to_string),
+            ..RestPull::default()
+        };
+        let prs = open_prs_from(vec![
+            row(7, Some("alice"), Some(SHA)),
+            row(8, None, Some(SHA)),
+            row(9, Some("bob"), None),
+            row(10, Some("bob"), Some("")),
+        ]);
+        assert_eq!(
+            prs,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_pr_listing_is_conditional_and_an_unread_one_lists_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (log, down) = (dir.path().join("gh.log"), dir.path().join("down"));
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if test -f '{down}'; then
+  echo 'gh: Something went wrong (HTTP 502)' 1>&2
+  exit 1
+fi
+case "$*" in
+  *'If-None-Match'*)
+    printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+    echo 'gh: Not Modified (HTTP 304)' 1>&2
+    exit 1 ;;
+  *'repos/o/r/pulls?state=open'*)
+    printf 'HTTP/2.0 200 OK\r\nEtag: W/"p1"\r\n\r\n'
+    echo '[{{"number":7,"state":"open","user":{{"login":"alice"}},"head":{{"sha":"{SHA}"}}}}]' ;;
+  *) exit 64 ;;
+esac
+"#,
+            log = log.display(),
+            down = down.display(),
+        );
+        let gh = dir.path().join("fake-gh.sh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let first = list_open(&gh, dir.path(), "o/r");
+        let second = list_open(&gh, dir.path(), "o/r");
+        assert_eq!(
+            first,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+        assert_eq!(second, first, "the 304 serves the rows the 200 did");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 2, "one request per tick for one page: {calls:?}");
+        assert!(!calls[0].contains("If-None-Match"), "{calls:?}");
+        assert!(calls[1].contains(r#"If-None-Match: W/"p1""#), "{calls:?}");
+
+        // A listing that cannot be read lists nothing; it is not served
+        // from the last one.
+        std::fs::write(&down, "").unwrap();
+        assert!(list_open(&gh, dir.path(), "o/r").is_empty());
+    }
+
+    #[test]
+    fn changed_files_refuses_a_listing_it_cannot_place() {
+        let ok = json!([
+            {"filename": "spec/a.md", "status": "added"},
+            {"filename": "b.md", "status": "renamed", "previous_filename": "spec/b.md"}
+        ]);
+        let files = changed_files(&ok).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].previous_filename.as_deref(), Some("spec/b.md"));
+        assert!(files.iter().all(|f| f.head_content.is_none()));
+        assert_eq!(changed_files(&json!([])), Ok(vec![]), "a read, empty list is empty");
+        for bad in [
+            json!({"message": "Server Error"}),
+            json!([{"filename": "spec/a.md"}]),
+            json!([{"filename": "src/lib.rs", "status": "added"}, {"status": "added"}]),
+        ] {
+            let err = changed_files(&bad).unwrap_err();
+            assert!(err.starts_with("file list could not be read"), "{err}");
+        }
     }
 
     #[test]
@@ -2469,7 +2870,11 @@ mod tests {
             fn open_prs(&self) -> Vec<OpenPr> {
                 self.0.open_prs()
             }
-            fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+            fn files(
+                &self,
+                pr: u64,
+                hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
                 self.0.files(pr, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {

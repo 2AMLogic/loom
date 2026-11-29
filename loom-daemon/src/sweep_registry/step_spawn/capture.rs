@@ -269,6 +269,19 @@ pub(crate) fn seat_busy_exit_reason(
     .then_some(SEAT_BUSY_REASON)
 }
 
+/// The captain release outcome of a step that wrote no `LOOM_STEP_OUTCOME`
+/// line (#15818): a Builder step whose worktree carries its own
+/// `.no-changes-needed` marker concluded a no-op and releases `noop`; any
+/// other step releases `fallback`, the class its log or `failed` gives.
+/// Pure.
+pub(crate) fn unlined_release_class(marker_noop: bool, fallback: &'static str) -> &'static str {
+    if marker_noop {
+        StepOutcomeClass::Noop.as_str()
+    } else {
+        fallback
+    }
+}
+
 /// The release class of a step that wrote no `LOOM_STEP_OUTCOME` line: a
 /// Champion step's `CHAMPION-STEP` outcome folded onto the four classes
 /// ([`crate::step_dispatch::outcome_ledger::parse_outcome_line`]), read in
@@ -605,13 +618,30 @@ impl SweepRegistry {
         // the provider feedback that sets the flag (`reaper::finish_cancel`
         // does not run it), so it keeps its own release.
         let seat_busy = seat_busy_exit_reason(role, item, end, line.as_ref());
+        // #15818: a Builder that concluded with its marker alone wrote no
+        // line. Its claim release reads the marker as a no-op; the captain is
+        // told the same, so a fast deliberate no-op is never counted toward
+        // the fleet-wide fast-fail park (#13919).
+        let marker_noop = line.is_none()
+            && role == StepRole::Builder
+            && crate::sweep_registry::restore_to_ready::step_noop_marker(
+                &self.config.workspace_root,
+                item,
+                started_at,
+            )
+            .is_some();
         let release_class = if let Some(reason) = seat_busy {
             reason
         } else if provider_exhausted {
             crate::fleet_dispatch::table::PROVIDER_EXHAUSTED_OUTCOME
         } else {
             line.as_ref().map_or_else(
-                || release_class_fallback(&log_path, sweep_id, role, item),
+                || {
+                    unlined_release_class(
+                        marker_noop,
+                        release_class_fallback(&log_path, sweep_id, role, item),
+                    )
+                },
                 release_class_of_line,
             )
         };

@@ -83,8 +83,7 @@ impl RotationPolicy {
                 .and_then(|v| v.trim().parse::<u64>().ok())
         };
         RotationPolicy {
-            threshold_bytes: env_u64(ROTATE_BYTES_ENV)
-                .filter(|v| *v > 0)
+            threshold_bytes: crate::env_flag::env_positive::<u64>(ROTATE_BYTES_ENV)
                 .or(config.journal_rotate_bytes)
                 .unwrap_or(DEFAULT_ROTATE_BYTES),
             keep: env_u64(ROTATE_KEEP_ENV)
