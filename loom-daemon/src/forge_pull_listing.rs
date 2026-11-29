@@ -25,14 +25,27 @@
 //!
 //! The listing uses a fixed set of keys (one per page), but the per-PR reads
 //! add keys per distinct PR ever checked. Those entries store only a reduced
-//! body — `{"mergeable", "head_sha"}` under the `pull-` file prefix, the changed-file
-//! names under `files-` ([`pull_files_cached_as`], #10382; never the patches)
-//! — and both layers drop them [`PULL_ENTRY_MAX_AGE`] after their last `200`,
-//! the same bound as `forge_cached_view`'s `prune_stale`.
+//! body — `{"mergeable", "head_sha"}` under the `pull-` file prefix; the
+//! changed-file *records* (`filename`, `status`, `previous_filename`; never
+//! the patches) under `files-` ([`pull_file_records_cached_as`], #10382,
+//! #15877); a PR's comment pages as served under `comments-`
+//! ([`pull_comments_cached_as`], #15877) — and both layers drop them
+//! [`PULL_ENTRY_MAX_AGE`] after their last `200`, the same bound as
+//! `forge_cached_view`'s `prune_stale`.
 //!
 //! [`open_pulls_for_head_as`] is the by-head lookup (`pulls?head=owner:branch`,
 //! #10382) — a plain REST read: its callers are rare, and a per-branch ETag
 //! key would grow the cache without bound.
+//!
+//! Every read here is a [`ReadClass::Gate`] read by default: the per-PR reads
+//! are the write gates of the reconciliation passes (#12315). A background
+//! caller whose pass may skip a tick routes its listing, file or comment read
+//! as [`ReadClass::Hygiene`] instead, through the `*_deferrable` entry points
+//! ([`list_open_pulls_cached_deferrable`], [`pull_file_records_cached_deferrable`],
+//! [`pull_comments_cached_deferrable`], #15928): the router then sheds it at
+//! its headroom reserve (`forge.readPool.routing.shedPct`) before the last of
+//! a reader's budget is spent, and the read fails with [`store::ReadShed`]
+//! (downcast the error) rather than answering.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -43,6 +56,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::forge_etag_store as store;
+use crate::forge_identity::ReadClass;
 
 /// Rows per page — GitHub's REST maximum.
 pub const PER_PAGE: usize = 100;
@@ -58,10 +72,19 @@ const PULL_PREFIX: &str = "pull-";
 /// Disk filename prefix of the per-PR changed-file pages (#10382).
 const FILES_PREFIX: &str = "files-";
 
+/// Disk filename prefix of the per-PR comment pages (#15877).
+const COMMENTS_PREFIX: &str = "comments-";
+
 /// `GET pulls/{n}/files` stops at 3000 files — 30 pages of [`PER_PAGE`]. A walk
 /// that fills every page cannot tell "exactly 3000" from "truncated", so it
 /// is an error: a silently truncated set could hide an overlap.
 pub const MAX_FILE_PAGES: usize = 30;
+
+/// The page budget of a PR's comment history (`issues/{n}/comments`), the
+/// same 30 pages of [`PER_PAGE`]. GitHub truncates nothing here, but a walk
+/// that fills every page still cannot tell "exactly 3000" from "more": an
+/// incomplete history must never read as a complete one (#14797).
+pub const MAX_COMMENT_PAGES: usize = 30;
 
 /// An open PR as returned by `GET repos/{o}/{r}/pulls`, reduced to the fields
 /// the daemon's reconciliation passes consume.
@@ -157,6 +180,28 @@ pub fn list_open_pulls_cached_as(
     max_pages: usize,
 ) -> Result<Vec<RestPull>> {
     list_open_pulls_cached_within(caller, gh_bin, cwd, repo_override, max_pages, None)
+}
+
+/// [`list_open_pulls_cached_as`] routed as `class` (W4-C). A deferrable
+/// class ([`ReadClass::Hygiene`]) is shed — no request — when every reader
+/// that can see the repo is projected at or above the headroom reserve, so
+/// the rest of the bucket stays for [`ReadClass::Gate`] reads; a caller that
+/// can skip its pass uses it and treats the shed as "no listing this tick".
+///
+/// # Errors
+/// As [`list_open_pulls_cached_as`]; a shed listing is
+/// [`store::ReadShed`] (downcast the error to tell it from a failure).
+pub fn list_open_pulls_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    max_pages: usize,
+    class: ReadClass,
+) -> Result<Vec<RestPull>> {
+    let refresh = crate::credential_preflight::force_refresh_owner_credential;
+    let site = store::ConditionalRead::new(caller, PR_LIST_OPEN).deferrable(class);
+    list_open_pulls_at(site, gh_bin, cwd, repo_override, max_pages, &refresh)
 }
 
 /// [`list_open_pulls_cached_as`] on `forge` (#12312): Gitea's `/pulls`
@@ -324,14 +369,66 @@ pub fn pull_state_cached_as(
     parse_pull_state(&body).with_context(|| format!("parse REST pull JSON from {url}"))
 }
 
-/// The changed-file paths of PR `number`, via conditional
-/// `GET repos/{o}/{r}/pulls/{number}/files` pages (#10382: was the GraphQL
-/// `gh pr view --json files`). Each page is its own ETag'd read, so an
+/// One changed file of a PR, as `GET pulls/{n}/files` records it — reduced
+/// to what the ratification hold's detector reads (#15877). The patch is
+/// never kept.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileRecord {
+    pub filename: String,
+    /// `added` / `modified` / `removed` / `renamed` / `copied` / `changed` /
+    /// `unchanged`.
+    pub status: String,
+    /// The file's path before a rename or a copy.
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+}
+
+/// The changed-file records of PR `number`, via conditional
+/// `GET repos/{o}/{r}/pulls/{number}/files` pages (#15877; for a caller that
+/// needs each file's `status` and `previous_filename`, which the name-only
+/// [`pull_files_cached_as`] drops). Each page is its own ETag'd read, so an
 /// unchanged PR re-reads as free `304`s; paging stops at the first short page.
 ///
 /// # Errors
-/// Any failed or unparseable page, or a walk that fills all
-/// [`MAX_FILE_PAGES`] (GitHub's cap — the set may be truncated).
+/// Any failed or unparseable page, a record without its `filename` or
+/// `status`, or a walk that fills all [`MAX_FILE_PAGES`] (GitHub's cap — the
+/// set may be truncated).
+pub fn pull_file_records_cached_as(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+) -> Result<Vec<FileRecord>> {
+    pull_file_records_cached_deferrable(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate)
+}
+
+/// [`pull_file_records_cached_as`] routed as `class` (W4-C), for a
+/// background caller that fails closed on a shed: at the headroom reserve
+/// every page is shed — no request — and the walk fails with
+/// [`store::ReadShed`], never a shorter list.
+///
+/// # Errors
+/// As [`pull_file_records_cached_as`].
+pub fn pull_file_records_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+    class: ReadClass,
+) -> Result<Vec<FileRecord>> {
+    walk_file_pages(caller, gh_bin, cwd, repo_override, number, class, parse_file_records)
+}
+
+/// The changed-file paths of PR `number`: the same pages reduced to names
+/// (#10382: was the GraphQL `gh pr view --json files`). Lenient where the
+/// records are not — a row needs only its `filename` — so a caller that
+/// never reads `status` is not refused for its absence.
+///
+/// # Errors
+/// Any failed or unparseable page, a record without its `filename`, or a walk
+/// that fills all [`MAX_FILE_PAGES`].
 pub fn pull_files_cached_as(
     caller: &'static str,
     gh_bin: &Path,
@@ -339,15 +436,33 @@ pub fn pull_files_cached_as(
     repo_override: Option<&str>,
     number: u32,
 ) -> Result<BTreeSet<String>> {
+    Ok(
+        walk_file_pages(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate, parse_files)?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// `GET pulls/{n}/files` page by page, each page through `parse`: a full
+/// page is followed by the next, a short one ends the walk, and a page
+/// `parse` refuses fails the whole read. Each page is routed as `class`.
+fn walk_file_pages<T>(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+    class: ReadClass,
+    parse: impl Fn(&str) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
     let target = resolve(cwd, repo_override);
     let repo_path = target.repo.as_deref().unwrap_or("{owner}/{repo}");
-    let mut files = BTreeSet::new();
+    let mut files = Vec::new();
     for page in 1..=MAX_FILE_PAGES {
         let url = format!("repos/{repo_path}/pulls/{number}/files?per_page={PER_PAGE}&page={page}");
-        let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES);
+        let site = store::ConditionalRead::new(caller, ops::PR_DIFF_AND_FILES).deferrable(class);
         let body = conditional_get(site, gh_bin, cwd, &target, &url, Kind::Files)?;
-        let batch =
-            parse_files(&body).with_context(|| format!("parse REST files JSON from {url}"))?;
+        let batch = parse(&body).with_context(|| format!("parse REST files JSON from {url}"))?;
         let full = batch.len() >= PER_PAGE;
         files.extend(batch);
         if !full {
@@ -360,25 +475,124 @@ pub fn pull_files_cached_as(
     ))
 }
 
-/// The file names of one `GET pulls/{n}/files` page — the REST objects'
-/// `filename`, or the reduced name array a cached entry stores.
+/// The file names of one `pulls/{n}/files` page: each row's `filename`,
+/// nothing else asked of it.
 ///
 /// # Errors
-/// Malformed JSON.
+/// Malformed JSON, or a row that is not an object carrying its `filename`.
 pub fn parse_files(body: &str) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Row {
-        Name(String),
-        File { filename: String },
+    struct Row {
+        filename: String,
     }
     let rows: Vec<Row> = serde_json::from_str(body.trim())?;
-    Ok(rows
-        .into_iter()
-        .map(|r| match r {
-            Row::Name(n) | Row::File { filename: n } => n,
+    Ok(rows.into_iter().map(|r| r.filename).collect())
+}
+
+/// The changed-file records of one `pulls/{n}/files` page — the REST objects
+/// reduced to [`FileRecord`]'s three fields, which is also the shape a cached
+/// entry stores.
+///
+/// # Errors
+/// Malformed JSON, or a row that is not an object carrying its `filename`
+/// and `status`: the hold cannot place such a record, and the file it
+/// stands for might be the one that declares ratification-by-merge, so the
+/// whole page counts as unread rather than skipping it (#15864).
+pub fn parse_file_records(body: &str) -> Result<Vec<FileRecord>> {
+    let rows: Vec<FileRecord> = serde_json::from_str(body.trim())?;
+    Ok(rows)
+}
+
+/// Is `body` a changed-file entry in the record shape? Entries written
+/// before #15877 hold a bare name array (`["a.rs"]`): presenting their ETag
+/// would `304` forever with no `status`, so they are treated as a cache miss.
+fn is_current_files_entry(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| {
+            v.as_array().is_some_and(|rows| {
+                rows.iter().all(|r| {
+                    r.get("filename")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                        && r.get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                })
+            })
         })
-        .collect())
+}
+
+/// A PR's issue-comment history, via conditional
+/// `GET repos/{o}/{r}/issues/{number}/comments` pages (#15877): the rows
+/// exactly as the forge returned them, in order, so a caller applies its own
+/// record validation and author-trust filter to every row — the same on a
+/// cached page as on a fresh one. Each page is its own ETag'd read; paging
+/// stops at the first short page.
+///
+/// # Errors
+/// Any failed page, a page that is not an array of objects (a malformed
+/// record is the caller's to judge, but a page that is not a listing is
+/// unread), or a walk that fills all [`MAX_COMMENT_PAGES`].
+pub fn pull_comments_cached_as(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+) -> Result<Vec<serde_json::Value>> {
+    pull_comments_cached_deferrable(caller, gh_bin, cwd, repo_override, number, ReadClass::Gate)
+}
+
+/// [`pull_comments_cached_as`] routed as `class` (W4-C), for a background
+/// caller that fails closed on a shed: at the headroom reserve every page is
+/// shed — no request — and the walk fails with [`store::ReadShed`], never a
+/// shorter history.
+///
+/// # Errors
+/// As [`pull_comments_cached_as`].
+pub fn pull_comments_cached_deferrable(
+    caller: &'static str,
+    gh_bin: &Path,
+    cwd: Option<&Path>,
+    repo_override: Option<&str>,
+    number: u32,
+    class: ReadClass,
+) -> Result<Vec<serde_json::Value>> {
+    let target = resolve(cwd, repo_override);
+    let repo_path = target.repo.as_deref().unwrap_or("{owner}/{repo}");
+    let mut rows = Vec::new();
+    for page in 1..=MAX_COMMENT_PAGES {
+        let url =
+            format!("repos/{repo_path}/issues/{number}/comments?per_page={PER_PAGE}&page={page}");
+        let site = store::ConditionalRead::new(caller, ops::COMMENT_LIST).deferrable(class);
+        let body = conditional_get(site, gh_bin, cwd, &target, &url, Kind::Comments)?;
+        let batch = parse_comment_page(&body)
+            .with_context(|| format!("parse REST comments JSON from {url}"))?;
+        let full = batch.len() >= PER_PAGE;
+        rows.extend(batch);
+        if !full {
+            return Ok(rows);
+        }
+    }
+    Err(anyhow!(
+        "forge_pull_listing: PR #{number} fills all {MAX_COMMENT_PAGES} pages of comments; \
+         the history may be incomplete"
+    ))
+}
+
+/// One `issues/{n}/comments` page: its rows, each of which must be an
+/// object. Which objects are readable records, and whose they are, is the
+/// caller's contract ([`crate::comment_trust`]).
+///
+/// # Errors
+/// Malformed JSON, or a listing that is not an array of objects.
+pub fn parse_comment_page(body: &str) -> Result<Vec<serde_json::Value>> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(body.trim())?;
+    if rows.iter().any(|r| !r.is_object()) {
+        return Err(anyhow!("forge_pull_listing: a comment listing row is not an object"));
+    }
+    Ok(rows)
 }
 
 /// The open PRs whose head is `branch` in the repo `cwd` resolves to (or
@@ -548,16 +762,18 @@ fn resolve(cwd: Option<&Path>, repo_override: Option<&str>) -> store::Target {
 }
 
 /// Which cache an entry belongs to: the bounded-key listing pages, or the
-/// per-PR reads (reduced body, age-pruned) — mergeability or changed files.
+/// per-PR reads (reduced body, age-pruned) — mergeability, changed files or
+/// comments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Listing,
     Pull,
     Files,
+    Comments,
 }
 
 /// The disk prefixes of the age-pruned per-PR entries.
-const PER_PR_PREFIXES: [&str; 2] = [PULL_PREFIX, FILES_PREFIX];
+const PER_PR_PREFIXES: [&str; 3] = [PULL_PREFIX, FILES_PREFIX, COMMENTS_PREFIX];
 
 fn is_per_pr_file(name: &str) -> bool {
     PER_PR_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -581,9 +797,16 @@ fn conditional_get(
         Kind::Listing => store::entry_path_in(d, &cache_key),
         Kind::Pull => store::entry_path_with_prefix(d, PULL_PREFIX, &cache_key),
         Kind::Files => store::entry_path_with_prefix(d, FILES_PREFIX, &cache_key),
+        Kind::Comments => store::entry_path_with_prefix(d, COMMENTS_PREFIX, &cache_key),
     });
-    let sent = cached_entry(&cache_key, disk_path.as_deref())
-        .filter(|e| kind != Kind::Pull || is_current_pull_entry(&e.body));
+    // A stale-shape entry (a pre-#10382 `pull-`, a pre-#15877 names-only
+    // `files-`) is not presented: its ETag would `304` into a body this
+    // build cannot read. It is a miss, and the `200` overwrites it.
+    let sent = cached_entry(&cache_key, disk_path.as_deref()).filter(|e| match kind {
+        Kind::Pull => is_current_pull_entry(&e.body),
+        Kind::Files => is_current_files_entry(&e.body),
+        Kind::Listing | Kind::Comments => true,
+    });
     let sent_etag = sent.as_ref().map(|e| e.etag.as_str());
     let (status, response, stderr) =
         store::fetch_conditional(site, gh_bin, cwd, target, url, sent_etag)?;
@@ -606,14 +829,14 @@ fn conditional_get(
             if let Some(etag) = r.etag.clone() {
                 // A per-PR entry keeps only what a 304 must reproduce.
                 let stored = match kind {
-                    Kind::Listing => Some(r.body.clone()),
+                    Kind::Listing | Kind::Comments => Some(r.body.clone()),
                     Kind::Pull => parse_pull_state(&r.body).ok().map(|s| {
                         serde_json::json!({ "mergeable": s.mergeable, "head_sha": s.head_sha })
                             .to_string()
                     }),
-                    Kind::Files => parse_files(&r.body)
+                    Kind::Files => parse_file_records(&r.body)
                         .ok()
-                        .map(|f| serde_json::json!(f).to_string()),
+                        .and_then(|f| serde_json::to_string(&f).ok()),
                 };
                 if let Some(stored) = stored {
                     if let Some(path) = &disk_path {
