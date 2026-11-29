@@ -18,6 +18,45 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-29
 
+- **PR #15909**: docs: add generated TOC to ratification-lane.md
+- **PR #15907**: fix: resolve builder worktree paths via loom_worktree_root
+- **PR #15905**: fix: resolve .no-changes-needed marker path via worktree root
+- **PR #15903**: refactor: inject env lookup into RotationPolicy via resolve_with_env
+- **PR #15900**: fix(champion): name 0b's missing deliverable paths in Step 0c's verification child
+- **PR #15898**: fix: resolve .no-changes-needed marker probes through the configured worktree root
+- **PR #15897**: fix(champion): gate Step 0c's writes on STEP0A_OUTCOME
+- **PR #15894**: fix: book the ratification lane's per-PR reads and key its memory on the base ref
+- **PR #15888**: test: assert session_refusal_account on producer-emitted reasons
+- **PR #15885**: fix(doctor): verify the fetched PR base by ancestry instead of equality
+- **PR #15883**: refactor: read five remaining positive-u64 env overrides through env_positive
+- **PR #15882**: test: unit-test can_act() lease-identity resolution in the held Doctor handback
+- **PR #15876**: fix(ratification): emit RATIFY-KEY markers and read the gate in status
+- **PR #15868**: fix: count unlabelled "[Epic #N] Phase M" children as weak epic references
+- **PR #15825**: fix(work-docs): count closed-status bullets written inside the bold
+- **PR #15822**: fix(guide): match both closed-issue spellings in work_log_has_issue
+- **PR #15787**: refactor: remove redate-report verb and re-date chain gauges
+- **PR #15780**: fix: don't abort uninstall on hook entries without a command
+- **Issue #15908** (closed): sweep-wave-lifecycle.md:438 mid-builder-kill prose still names .loom/worktrees/issue-N
+- **Issue #15906** (closed): docs: stale generated TOC in defaults/docs/ratification-lane.md fails check-doc-tocs.sh on main
+- **Issue #15904** (closed): builder.md / builder-worktree.md cwd-assertion literals hardcode .loom/worktrees, ignoring the configured worktree root
+- **Issue #15902** (closed): /loom:sweep prompt literals for .no-changes-needed still hardcode .loom/worktrees, ignoring the configured worktree root
+- **Issue #15901** (closed): config-resolver: loom_resolve_config passes a config tier as one argv string; E2BIG once the private defaults exceed 128 KiB
+- **Issue #15899** (closed): config-resolver.sh: a config tier over 128 KB fails with 'jq: Argument list too long' (per-argument MAX_ARG_STRLEN, not ARG_MAX)
+- **Issue #15896** (closed): Champion Step 0c: the verification child filed for a missing deliverable does not name the path unless the agent hand-sets $UNCERTAINTY
+- **Issue #15889** (closed): ci_telemetry RotationPolicy::resolve has no _with_env variant, so its env tier is untestable in-suite
+- **Issue #15887** (closed): Champion Step 0c: guard the executable block on STEP0A_OUTCOME so an undecomposed epic cannot reach the operator ask
+- **Issue #15881** (closed): Marker probes for .no-changes-needed hardcode .loom/worktrees, ignoring the configured worktree root
+- **Issue #15878** (closed): doctor.md: baseRefOid lags live refs/heads/$PR_BASE on mergeable PRs, causing 'PR base moved during fetch' refusal
+- **Issue #15877** (closed): Ratification lane: attribute the per-PR file-list/content/comment reads, and key the settled memo on the base ref
+- **Issue #15870** (closed): Ratification: align Loom review markers with the central gate and detect operator-authored PRs before approval
+- **Issue #15861** (closed): Champion ignores "[Epic #N] Phase M" phase children that lack the loom:epic-phase label
+- **Issue #15821** (closed): work-docs check does not count `- **Issue #N (closed)**:` bullets, so their duplicates pass unnoticed
+- **Issue #15820** (closed): Guide's work_log_has_issue presence check misses `- **Issue #N (closed)**:` bullets, so a tick re-appends them as duplicates
+- **Issue #15817** (closed): Five positive-integer env-override chains remain inline in loom-daemon after #15808 (incl. a byte-equivalent duplicate of env_flag::env_positive)
+- **Issue #15777** (closed): uninstall-loom.sh aborts at Smart Remove when .claude/settings.json holds a hook entry without a string command
+- **Issue #15776** (closed): Remove redate-report and re-date chain telemetry: producer deleted, #10888 closed (#12063 slice 4)
+- **Issue #15432** (closed): Pin the session-refusal seat parse against the real reason producer (#15291 follow-up)
+- **Issue #14722** (closed): test: cover can_act() lease-identity resolution for the attended Doctor held handback
 - **PR #15872**: fix: redact daemon update's launchd diagnostic snapshot and share the launchctl print parsers
 - **PR #15880**: fix: make Guide's Step 5 docs-PR recheck self-sufficient
 - **PR #15823**: fix: record a marker-only Builder step as noop instead of failed
