@@ -76,37 +76,71 @@ impl Journal {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// How many times [`Self::lock`] reopens a journal that was retired out
+    /// from under the descriptor it had just locked (#15911).
+    const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
+        // #15911: `retire_if_drained` unlinks a drained journal while holding
+        // its lock. A writer that opened the path inside that window then
+        // locks an inode nothing links to, and its append — a run's usage
+        // span, written just after the backfill retired the journal —
+        // vanishes with the descriptor, having reported success. So the
+        // locked file is checked against the path and reopened when it is
+        // no longer the one there.
+        for _ in 0..Self::LINK_RETRIES {
+            let mut options = OpenOptions::new();
+            options.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&self.path)?;
+            Self::try_lock_for(&file, "trace journal busy")?;
+            if !Self::is_at_path(&file, &self.path) {
+                continue;
+            }
+            let len = file.metadata()?.len();
+            // A parent-directory fsync durably links a *newly created* journal;
+            // once the file holds a record that link is already stable, so
+            // repeating it on every lock spends a barrier and buys nothing
+            // (Issue #8643). The condition is "the journal is still empty", not
+            // "this call created the file", and that difference is what keeps the
+            // skip durability-neutral: creation happens before the lock is held,
+            // so another process can legitimately open a file this one created and
+            // has not yet fsynced. Whoever appends the FIRST record necessarily
+            // holds the lock on a zero-length journal and therefore fsyncs the
+            // directory before that record exists — no record is ever made durable
+            // ahead of the directory entry a reader has to reach it through.
+            if len == 0 {
+                File::open(parent)?.sync_all()?;
+                #[cfg(test)]
+                count_barrier(&PARENT_DIR_SYNCS);
+            }
+            anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
+            return Ok(file);
+        }
+        anyhow::bail!("trace journal retired while being locked")
+    }
+    /// Whether `file` is still the inode named at `path` — false once a retire
+    /// unlinked it. Not asked where an inode has no identity to compare.
+    fn is_at_path(file: &File, path: &Path) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            use std::os::unix::fs::MetadataExt;
+            let Ok(open) = file.metadata() else {
+                return false;
+            };
+            std::fs::metadata(path)
+                .is_ok_and(|at_path| at_path.dev() == open.dev() && at_path.ino() == open.ino())
         }
-        let file = options.open(&self.path)?;
-        Self::try_lock_for(&file, "trace journal busy")?;
-        let len = file.metadata()?.len();
-        // A parent-directory fsync durably links a *newly created* journal;
-        // once the file holds a record that link is already stable, so
-        // repeating it on every lock spends a barrier and buys nothing
-        // (Issue #8643). The condition is "the journal is still empty", not
-        // "this call created the file", and that difference is what keeps the
-        // skip durability-neutral: creation happens before the lock is held,
-        // so another process can legitimately open a file this one created and
-        // has not yet fsynced. Whoever appends the FIRST record necessarily
-        // holds the lock on a zero-length journal and therefore fsyncs the
-        // directory before that record exists — no record is ever made durable
-        // ahead of the directory entry a reader has to reach it through.
-        if len == 0 {
-            File::open(parent)?.sync_all()?;
-            #[cfg(test)]
-            count_barrier(&PARENT_DIR_SYNCS);
+        #[cfg(not(unix))]
+        {
+            let _ = (file, path);
+            true
         }
-        anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
-        Ok(file)
     }
     fn entries(file: &mut File) -> Result<Vec<Entry>> {
         file.seek(SeekFrom::Start(0))?;
