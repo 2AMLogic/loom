@@ -149,6 +149,9 @@ Every read is booked under its inventoried forge operation (#15877), so
 | comment pages | `ratification.pr_comments` | `comment.list` |
 | formal review history | `ratification.pr_reviews` | `review.list-formal` |
 | head content of a candidate file | `ratification.raw` | `git.read-objects` |
+| a PR's record (head and author) | `ratification.pr_head` | `pr.view-state` |
+| an instruction pin's commit | `ratification.pin_commit` | `git.read-objects` |
+| the target repo's visibility | `ratification.repo_private` | `repo.view` |
 
 The listing and the two per-PR listings are the shared conditional reader:
 each page is one ETag'd request, an unchanged page answers `304`, and what a
@@ -158,7 +161,9 @@ author-trust filter runs on a replayed page exactly as on a fresh one. The
 changed-file cache keeps only those three fields per record, never the patch.
 A page that fails to read is an error whether or not an ETag was presented:
 an unread page is never a shorter list. The head-content read is a plain
-request, charged every time. An idle tick therefore costs one conditional
+request, charged every time; so are the PR record read, a pin's commit
+resolution and the visibility check (#15912), each under its own operation
+and never `unknown`. An idle tick therefore costs one conditional
 request per page of a hundred open PRs (a listing of several pages
 revalidates its earlier pages once more) and nothing per PR. A listing that
 cannot be read, or that has more than ten pages, selects nothing and forgets
