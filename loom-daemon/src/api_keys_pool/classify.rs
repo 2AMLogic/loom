@@ -262,8 +262,9 @@ pub const SYNTHETIC_GOOGLE_SPEND_CAP_EVENT: &str = r#"{"type":"error","timestamp
 /// SYNTHETIC, **not** a capture (#14933): an empty prepay balance, answered
 /// `402 Payment Required`. Same wrapper and disclosure as
 /// [`SYNTHETIC_GOOGLE_PER_MINUTE_EVENT`]. `402` arrives as `data.statusCode`
-/// in the wrapper (not the structural `error.status` the event reader keys
-/// on), so the needle is what classifies it.
+/// in the wrapper (not the structural `error.status`), which
+/// `classify_error_event` reads for `402` since #15984; the `prepay
+/// balance` needle stays for the shape relayed as prose.
 pub const SYNTHETIC_GOOGLE_PREPAY_EVENT: &str = r#"{"type":"error","timestamp":1795300003000,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Prepay balance is 0. Please top up your account.","statusCode":402,"isRetryable":false,"responseBody":"{\"error\":{\"code\":402,\"message\":\"Prepay balance is 0. Please top up your account.\",\"status\":\"PAYMENT_REQUIRED\"}}","metadata":{"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"}}}}"#;
 
 /// The distinguishing text of a monthly spend-cap refusal (#14933): the one
@@ -280,6 +281,46 @@ pub const GOOGLE_SPEND_CAP_NEEDLE: &str = "spend cap";
 #[must_use]
 pub fn is_monthly_spend_cap(text: &str) -> bool {
     text.to_ascii_lowercase().contains(GOOGLE_SPEND_CAP_NEEDLE)
+}
+
+/// The distinguishing text of a Z.ai weekly/monthly refusal (code `1310`,
+/// #15572): a long-horizon allowance that belongs to the **account**, not to
+/// the model class of the launch that happened to hit it. Kept a named const
+/// (not an inline literal in [`PATTERNS`]) so the row and
+/// [`exhaustion_is_account_wide`] cannot drift apart — a test pins that.
+pub const WEEKLY_MONTHLY_EXHAUSTION_NEEDLE: &str = "weekly/monthly limit exhausted";
+
+/// `true` when `provider_text` carries a weekly/monthly exhaustion refusal
+/// ([`WEEKLY_MONTHLY_EXHAUSTION_NEEDLE`]), i.e. the whole account is out until
+/// its reset whatever model it is asked for. The 5-hour refusal
+/// (`usage limit reached for`) is deliberately **not** matched: it keeps the
+/// launch's class scope.
+#[must_use]
+pub fn exhaustion_is_account_wide(provider_text: &str) -> bool {
+    provider_text
+        .to_ascii_lowercase()
+        .contains(WEEKLY_MONTHLY_EXHAUSTION_NEEDLE)
+}
+
+/// The model class a bad mark for `classification` should be scoped to
+/// (#15572): `None` (account-wide) for an `Exhausted` weekly/monthly refusal,
+/// else the launch's own `launch_class`, unchanged.
+///
+/// Both mark writers — the egress proxy and the launch-log ingest — decide
+/// scope through this one function so they cannot disagree. `None` is already
+/// honoured by selection (`bad_marks`: an account-wide mark covers every
+/// class), so no select-side change is needed.
+#[must_use]
+pub fn mark_scope_class<'a>(
+    classification: Classification,
+    provider_text: &str,
+    launch_class: Option<&'a str>,
+) -> Option<&'a str> {
+    if classification == Classification::Exhausted && exhaustion_is_account_wide(provider_text) {
+        None
+    } else {
+        launch_class
+    }
 }
 
 /// The whole pattern table, grouped for readability only — precedence is
@@ -359,7 +400,7 @@ pub const PATTERNS: &[Pattern] = &[
     // which `super::reset` reads; neither says "rate limit", so before these
     // rows they fell through to the bare 429 and a 60 s cooldown.
     Pattern {
-        needle: "weekly/monthly limit exhausted",
+        needle: WEEKLY_MONTHLY_EXHAUSTION_NEEDLE,
         classification: Classification::Exhausted,
         provenance: Provenance::LiveCapture(OPENCODE_1_18_31_ZAI),
     },
@@ -461,14 +502,19 @@ fn mentions_http_status(lowered: &str, status: &str) -> bool {
 /// Read a native harness error **event** rather than prose: any line that
 /// parses as a JSON object with `"type":"error"` is inspected for its
 /// `error.type` / `error.status`, the shape of
-/// [`CAPTURED_OPENCODE_AUTH_EVENT`].
+/// [`CAPTURED_OPENCODE_AUTH_EVENT`] — and, for `402` only, for the
+/// `error.data.statusCode` OpenCode's Google wrapper reports the status as
+/// instead (#15984).
 ///
 /// Deliberately narrow on status codes: `401` is a credential fault, `402`
 /// (payment required) and `429` are allowance/rate signals, and **everything
 /// else — `403` included — is left unclassified**. A `403` is "forbidden" on
 /// some providers and "quota gone" on others; guessing would either strand a
 /// real exhaustion or bad-mark a healthy account, so an unrecognised status
-/// falls through to the text patterns like any other prose.
+/// falls through to the text patterns like any other prose. The nested
+/// lookup stays `402`-only for the same reason: a nested `429` is also how
+/// the Z.ai weekly/5-hour refusals arrive, and the prose table — not this
+/// pass, which runs first — is what reads them as `Exhausted`.
 fn classify_error_event(text: &str) -> Option<Classification> {
     let mut seen: Option<Classification> = None;
     for line in text.lines() {
@@ -485,9 +531,15 @@ fn classify_error_event(text: &str) -> Option<Classification> {
         let error = event.get("error").unwrap_or(&Value::Null);
         let kind = error.get("type").and_then(Value::as_str).unwrap_or("");
         let status = error.get("status").and_then(Value::as_i64);
+        let payment_required = status == Some(402)
+            || error
+                .get("data")
+                .and_then(|data| data.get("statusCode"))
+                .and_then(Value::as_i64)
+                == Some(402);
         let found = if kind.starts_with("provider.auth") || status == Some(401) {
             Some(Classification::CredentialFailure)
-        } else if status == Some(402) {
+        } else if payment_required {
             Some(Classification::Exhausted)
         } else if status == Some(429) {
             Some(Classification::RateLimited)
@@ -613,10 +665,8 @@ pub fn provider_lines(region: &str) -> String {
 /// # Why this is not just [`classify`] (#8521)
 ///
 /// `classify` assumes its input is the provider's/harness's own words — true
-/// when an operator hands it captured error output, false for the region
-/// [`super::ingest::classify_launch_log`] holds. That region is everything
-/// after a sweep's `sweep_id=` anchor (or a role tick's header), i.e. the
-/// **agent's entire transcript**, and both native harnesses are launched in a
+/// when an operator hands it captured error output. A retained launch log
+/// also contains the **agent's entire transcript**. Both native harnesses run in a
 /// JSON event mode — `pi --print --mode json`, `opencode run --format json`
 /// (`super::super::worker_spawn::harness`) — so the model's prose arrives
 /// inside event payloads that the substring table happily matched, because it
@@ -990,6 +1040,94 @@ mod tests {
         );
     }
 
+    /// #15984: OpenCode's Google wrapper reports a spent balance as HTTP 402
+    /// at `error.data.statusCode`, under whatever wording the provider used
+    /// that day. Three Judge leases ended without a verdict because the
+    /// structural reader looked only at `error.status` and the prose table
+    /// had no needle for `Payment requires credits.`. The control is the
+    /// issue's anonymised one; the classification is structural, not a needle.
+    #[test]
+    fn a_nested_402_in_an_error_event_classifies_as_exhausted_in_a_launch_region() {
+        let control = r#"{"type":"error","error":{"name":"APIError","data":{"message":"Payment requires credits.","statusCode":402,"isRetryable":false}}}"#;
+        assert_eq!(classify_launch_region(control, 1), Some(Classification::Exhausted));
+        // The structural pass is what classifies it — not a prose needle.
+        assert_eq!(classify_error_event(control), Some(Classification::Exhausted));
+        // Among Loom's markers and the agent's transcript, like a retained log.
+        let log = format!(
+            "# LOOM_LAUNCH {{\"schema\":1}}\n# LOOM_CLI_START runtime=opencode\n\
+             {{\"type\":\"text\",\"text\":\"working\"}}\n{control}\n"
+        );
+        assert_eq!(classify_launch_region(&log, 1), Some(Classification::Exhausted));
+        // A nested 403 stays unclassified, exactly like an outer one.
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"error","error":{"name":"APIError","data":{"message":"Forbidden.","statusCode":403,"isRetryable":false}}}"#,
+                1
+            ),
+            None
+        );
+        // The same `error` payload inside a transcript event — the agent's
+        // output, not the provider's — marks nothing.
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"tool_result","output":"done","error":{"name":"APIError","data":{"message":"Payment requires credits.","statusCode":402,"isRetryable":false}}}"#,
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            classify_launch_region(
+                r#"{"type":"text","text":"the provider said \"statusCode\":402"}"#,
+                1
+            ),
+            None
+        );
+        // A credential failure still outranks the nested 402, in either order.
+        for region in [
+            format!("{control}\n{CAPTURED_OPENCODE_AUTH_EVENT}\n"),
+            format!("{CAPTURED_OPENCODE_AUTH_EVENT}\n{control}\n"),
+        ] {
+            assert_eq!(
+                classify_launch_region(&region, 1),
+                Some(Classification::CredentialFailure),
+                "{region}"
+            );
+        }
+    }
+
+    /// #15984: the nested lookup is 402-only. A nested 429 is how the Z.ai
+    /// weekly/5-hour refusals and the Google spend cap all arrive, and it is
+    /// the prose table — not the bare status — that tells an exhausted seat
+    /// from a transient rate limit; the structural pass must keep declining
+    /// them, and keep keying 401 on the outer `error.status` alone.
+    #[test]
+    fn a_nested_429_or_401_is_left_to_the_prose_table() {
+        for exhausted in [
+            CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+            CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT,
+            SYNTHETIC_GOOGLE_SPEND_CAP_EVENT,
+        ] {
+            assert_eq!(classify_error_event(exhausted), None, "{exhausted}");
+            assert_eq!(
+                classify_launch_region(exhausted, 1),
+                Some(Classification::Exhausted),
+                "{exhausted}"
+            );
+        }
+        assert_eq!(
+            classify_launch_region(CAPTURED_ZAI_RATE_LIMIT_EVENT, 1),
+            Some(Classification::RateLimited)
+        );
+        assert_eq!(
+            classify_error_event(r#"{"type":"error","error":{"data":{"statusCode":429}}}"#),
+            None
+        );
+        assert_eq!(
+            classify_error_event(r#"{"type":"error","error":{"data":{"statusCode":401}}}"#),
+            None
+        );
+    }
+
     /// The spend-cap row and the month-start cooldown trigger
     /// (`is_monthly_spend_cap`) must stay the same text: if the row's needle
     /// drifted, a spend-cap refusal would classify `Exhausted` but keep the
@@ -1005,6 +1143,53 @@ mod tests {
         assert!(!is_monthly_spend_cap(SYNTHETIC_GOOGLE_PER_MINUTE_EVENT));
         assert!(!is_monthly_spend_cap(SYNTHETIC_GOOGLE_PREPAY_EVENT));
         assert!(!is_monthly_spend_cap("Error: insufficient balance"));
+    }
+
+    /// #15572: a weekly/monthly refusal is account-wide and a 5-hour one is
+    /// not; the row and the predicate share one needle, and
+    /// [`mark_scope_class`] drops the class only for `Exhausted` + weekly.
+    #[test]
+    fn a_weekly_refusal_is_account_wide_and_a_five_hour_refusal_is_not() {
+        let row = PATTERNS
+            .iter()
+            .find(|p| p.needle == WEEKLY_MONTHLY_EXHAUSTION_NEEDLE)
+            .expect("the weekly/monthly Exhausted row must exist");
+        assert_eq!(row.classification, Classification::Exhausted);
+
+        assert!(exhaustion_is_account_wide(CAPTURED_ZAI_WEEKLY_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide(CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide(CAPTURED_ZAI_RATE_LIMIT_EVENT));
+        assert!(!exhaustion_is_account_wide("Error: insufficient balance"));
+        // Case-insensitive, like the classifier itself.
+        assert!(exhaustion_is_account_wide("WEEKLY/MONTHLY LIMIT EXHAUSTED"));
+
+        let class = Some("glm-5.3-flash");
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, class),
+            None
+        );
+        // Weekly text with no parsable reset is still account-wide.
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, "Weekly/Monthly Limit Exhausted.", class),
+            None
+        );
+        // Everything else keeps the launch's class scope.
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::RateLimited, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, "insufficient balance", class),
+            class
+        );
+        assert_eq!(
+            mark_scope_class(Classification::Exhausted, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, None),
+            None
+        );
     }
 
     /// #8521: the automatic path's prose table must not read the model's own

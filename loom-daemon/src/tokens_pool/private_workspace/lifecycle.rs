@@ -1043,11 +1043,12 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
 /// scratch and report its dirty worktrees as preserved instead of stopping.
 ///
 /// Every seat is independent: a busy, stopped or non-idle seat is skipped
-/// with a reason (a retry is the next pass's job, not a failure), never
-/// holding up the others. `.identity` records and the private-clone
-/// invariants (an alternate only ever being the clone's own read-only
-/// origin mirror, #14680) are untouched — the in-container verb only ever
-/// removes step scratch and clean, published, merged-past-grace worktrees.
+/// with its typed reason ([`super::seat_reclaim::SeatSkip`] — a retry is the
+/// next pass's job, not a failure), never holding up the others. `.identity`
+/// records and the private-clone invariants (an alternate only ever being
+/// the clone's own read-only origin mirror, #14680) are untouched — the
+/// in-container verb only ever removes step scratch and clean, published,
+/// merged-past-grace worktrees.
 pub fn seat_reclaim(
     workspace: &Path,
     max_age_secs: i64,
@@ -1081,40 +1082,49 @@ pub fn seat_reclaim(
     out
 }
 
-/// One seat's pass; every early return is a skip reason, not an error worth
-/// failing the host pass over.
+/// One seat's pass; every early return is a typed skip, never an error worth
+/// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
+/// working as designed; every other step's failure is a seat the pass should
+/// have reached and could not, and the walk reports it at `warn` (#15968).
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
     max_age_secs: i64,
     grace_secs: i64,
-) -> Result<super::seat_reclaim::SeatReclaimOutcome, String> {
-    let dir = state_dir(&config.profile).map_err(|e| e.to_string())?;
+) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
+    use super::seat_reclaim::SeatSkip;
+    let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
-            "seat busy; a job holds the account lease (retry next pass)".to_owned()
+            SeatSkip::Busy
         } else {
-            error.to_string()
+            SeatSkip::Other(error.to_string())
         }
     })?;
     let state = docker::inspect(&config.container)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "session is stopped; nothing to reclaim this pass".to_owned())?;
-    docker::validate(config, &state).map_err(|e| e.to_string())?;
+        .map_err(|e| SeatSkip::Other(e.to_string()))?
+        .ok_or(SeatSkip::Stopped)?;
+    docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
     lease
         .recover(config, Some(&state))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| SeatSkip::Other(e.to_string()))?;
     if state["State"]["Running"] != true
-        || !docker::idle(Some(&state), &config.container).map_err(|e| e.to_string())?
+        || !docker::idle(Some(&state), &config.container)
+            .map_err(|e| SeatSkip::Other(e.to_string()))?
     {
-        return Err("seat is not running and idle; retry next pass".into());
+        return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
-        return Err("container id unavailable".into());
+        return Err(SeatSkip::Other("container id unavailable".into()));
     }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
     // identity, and the scope never widens past the account's own remotes.
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
-    docker::seat_reclaim(config, max_age_secs, grace_secs, &auth).map_err(|e| e.to_string())
+    // The image the container runs rides into the skip (#15968), so the
+    // warning names exactly what an operator has to update.
+    super::seat_reclaim::endpoint_skip(
+        docker::seat_reclaim(config, max_age_secs, grace_secs, &auth),
+        state["Config"]["Image"].as_str(),
+    )
 }

@@ -102,8 +102,8 @@ use crate::workspace_registry::WorkspaceRegistry;
 // with the repo does not belong in this file (#8243).
 mod owned_paths;
 use owned_paths::{
-    BUILD_ARTIFACT_LOCKFILE_BASENAMES, INSTALLED_SURFACE_PREFIXES, INSTALL_METADATA_PATH,
-    LOOM_OWNED_PREFIXES,
+    BUILD_ARTIFACT_LOCKFILE_BASENAMES, INSTALLED_SURFACE_FILES, INSTALLED_SURFACE_PREFIXES,
+    INSTALL_METADATA_PATH, LOOM_OWNED_PREFIXES,
 };
 
 // `WorkspaceHealthStates::find` (#11565) lives in its own sibling module.
@@ -179,9 +179,6 @@ pub const DEFAULT_GATE_MAX_DEFER_SECS: u64 = 1800;
 /// Default `buildGate.timeoutSeconds` when the config omits it (matches the
 /// #3749 schema example).
 pub const DEFAULT_BUILD_GATE_TIMEOUT_SECS: u64 = 600;
-
-/// Poll granularity while waiting for the gate command to finish.
-const GATE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Max bytes of captured gate-command output retained for the red-detail log
 /// line (the *tail* is kept — the failing assertion is usually last).
@@ -1007,10 +1004,7 @@ pub fn resolve_gate_load_threshold(repo_root: &Path) -> f64 {
 /// Env override for [`BUILD_GATE_MAX_DEFER_ENV`] — `None` unless set to a
 /// parseable value `> 0`.
 fn env_gate_max_defer_secs() -> Option<u64> {
-    std::env::var(BUILD_GATE_MAX_DEFER_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(BUILD_GATE_MAX_DEFER_ENV)
 }
 
 /// `buildGate.maxDeferSeconds` from config, filtered to `> 0`.
@@ -2193,13 +2187,21 @@ pub(crate) fn run_gate_tick_with_fns(
     Some(outcome)
 }
 
-/// If `path` falls under one of [`INSTALLED_SURFACE_PREFIXES`], return its
-/// `defaults/`-relative source counterpart path. `defaults/` source paths
-/// themselves are deliberately **not** in the mapping's domain — this only
-/// ever maps *installed* copies to their source, never the reverse, so a
-/// dirty `defaults/docs/x.md` (an operator editing the source directly)
-/// never matches here and stays non-ignorable.
+/// If `path` is one of [`INSTALLED_SURFACE_FILES`], or falls under one of
+/// [`INSTALLED_SURFACE_PREFIXES`], return its `defaults/`-relative source
+/// counterpart path. An exact entry is answered before the prefixes are
+/// tried. `defaults/` source paths themselves are deliberately **not** in
+/// the mapping's domain — this only ever maps *installed* copies to their
+/// source, never the reverse, so a dirty `defaults/docs/x.md` (an operator
+/// editing the source directly) never matches here and stays
+/// non-ignorable.
 fn installed_surface_defaults_counterpart(path: &str) -> Option<String> {
+    if let Some((_, defaults)) = INSTALLED_SURFACE_FILES
+        .iter()
+        .find(|(installed, _)| path == *installed)
+    {
+        return Some((*defaults).to_string());
+    }
     INSTALLED_SURFACE_PREFIXES
         .iter()
         .find_map(|(installed, defaults)| {
@@ -2596,92 +2598,47 @@ fn run_command_with_timeout(
     timeout: Duration,
     build_slot_held: bool,
 ) -> GateOutcome {
-    use std::fs::File;
-
-    let log_path =
-        std::env::temp_dir().join(format!("loom-main-health-gate-{}.log", uuid::Uuid::new_v4()));
-    let out_file = match File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!(
-                    "failed to create gate output file {}: {e}; main was NOT evaluated",
-                    log_path.display()
-                ),
-            );
-        }
-    };
-    let err_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!("failed to clone gate output file handle: {e}; main was NOT evaluated"),
-            );
-        }
-    };
-
-    let mut child = match Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
         .env(crate::build_slot::BUILD_SLOT_HELD_ENV, if build_slot_held { "1" } else { "0" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file))
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return GateOutcome::unevaluated(
-                UnevaluatedClass::SpawnFailure,
-                format!("failed to spawn gate command '{command}': {e}; main was NOT evaluated"),
-            );
-        }
-    };
+        .stdin(Stdio::null());
 
     let start = Instant::now();
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
+    match crate::proc_exec::run_bounded_to_file(cmd, timeout, "loom-main-health-gate-") {
+        Ok(out) => match out.completion() {
+            crate::proc_exec::FileCompletion::Exited(status) => {
                 if status.success() {
-                    break GateOutcome::Green {
+                    GateOutcome::Green {
                         elapsed: start.elapsed(),
-                    };
+                    }
+                } else {
+                    let tail = read_output_tail(out.path());
+                    classify_failed_exit(command, &status, &tail)
                 }
-                let tail = read_output_tail(&log_path);
-                break classify_failed_exit(command, &status, &tail);
             }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let tail = read_output_tail(&log_path);
-                    break GateOutcome::unevaluated(
-                        UnevaluatedClass::Timeout,
-                        format!(
-                            "gate command '{command}' timed out after {}s and was killed; main was NOT evaluated{}",
-                            timeout.as_secs(),
-                            format_tail(&tail)
-                        ),
-                    );
-                }
-                std::thread::sleep(GATE_POLL_INTERVAL);
+            crate::proc_exec::FileCompletion::TimedOut => {
+                let tail = read_output_tail(out.path());
+                GateOutcome::unevaluated(
+                    UnevaluatedClass::Timeout,
+                    format!(
+                        "gate command '{command}' timed out after {}s and was killed; main was NOT evaluated{}",
+                        timeout.as_secs(),
+                        format_tail(&tail)
+                    ),
+                )
             }
-            Err(e) => {
-                break GateOutcome::unevaluated(
-                    UnevaluatedClass::SpawnFailure,
-                    format!("failed to poll gate command '{command}': {e}; main was NOT evaluated"),
-                );
-            }
-        }
-    };
-
-    let _ = std::fs::remove_file(&log_path);
-    outcome
+        },
+        Err(crate::proc_exec::ExecError::Spawn(e)) => GateOutcome::unevaluated(
+            UnevaluatedClass::SpawnFailure,
+            format!("failed to spawn gate command '{command}': {e}; main was NOT evaluated"),
+        ),
+        Err(crate::proc_exec::ExecError::Collect(e)) => GateOutcome::unevaluated(
+            UnevaluatedClass::SpawnFailure,
+            format!("failed to poll gate command '{command}': {e}; main was NOT evaluated"),
+        ),
+    }
 }
 
 /// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of the gate's captured output.
@@ -2972,14 +2929,10 @@ pub fn effective_enabled(repo_root: &Path) -> bool {
 /// falls back to the default.
 #[must_use]
 pub fn resolve_interval() -> Duration {
-    std::env::var(MAIN_HEALTH_GATE_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .map_or_else(
-            || Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS),
-            Duration::from_secs,
-        )
+    crate::env_flag::env_positive(MAIN_HEALTH_GATE_INTERVAL_ENV).map_or_else(
+        || Duration::from_secs(DEFAULT_MAIN_HEALTH_GATE_INTERVAL_SECS),
+        Duration::from_secs,
+    )
 }
 
 // ============================================================================

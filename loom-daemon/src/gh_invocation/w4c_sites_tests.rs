@@ -35,7 +35,21 @@ fn every_deferrable_site_maps_a_shed_to_no_answer() {
     use crate::worktree_ops::{clean, gh};
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    let _g = install(exhausted());
+    // Serves the ratification lane's listing and file page (#15928): the one
+    // reads here that reach a fixture reader before a later read is shed.
+    // Every other site is shed before any request.
+    let lane_gh = super::test_support::stub(
+        root,
+        "w4c-lane-gh",
+        r#"case "$3" in
+  *'pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\nEtag: W/"p1"\r\n\r\n'
+    echo '[{"number":7,"state":"open","user":{"login":"alice"},"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"base":{"ref":"main"}}]' ;;
+  *'/pulls/7/files?'*) printf 'HTTP/2.0 200 OK\r\nEtag: W/"f1"\r\n\r\n'
+    echo '[{"filename":"ratification/requests/a.md","status":"added"}]' ;;
+  *) exit 64 ;;
+esac"#,
+    );
+    let _g = install(exhausted()).with_program(&lane_gh);
     let mut prev = 0;
     let mut step = |name: &str, ok: bool| {
         assert!(ok, "{name}: a shed must read as no answer");
@@ -79,6 +93,84 @@ fn every_deferrable_site_maps_a_shed_to_no_answer() {
         "telemetry.repo_identity",
         crate::telemetry::repo_identity::resolve("acme/w4c-shed-identity").is_none(),
     );
+
+    // #15928: the background ratification lane. Its conditional reads (the
+    // listing, the changed files, the comments) are shed by the store's own
+    // router, which must see them as deferrable; its plain reads (the head
+    // content, a pin's commit, the visibility) by the facade's. Each is "no
+    // answer": no listing, an unread list, `None`.
+    {
+        use crate::forge_etag_store as store;
+        use crate::forge_identity::{Placement, RouteDecision, RouteRequest};
+        use crate::role_runner::ratification_dispatch::{GhInstructionSource, InstructionSource};
+        use crate::role_runner::ratification_lane::{GhPrSource, Pin, PrSource};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let lane = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lane.path().join("reader")).unwrap();
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::single("fleet-bot"),
+            None,
+            Vec::new(),
+        );
+        let hold = crate::champion_hold::ratification::Config::default();
+        let pin = Pin {
+            repo: "o/instructions".into(),
+            path: "i.md".into(),
+            commit: "a".repeat(40),
+        };
+        let classes: Rc<RefCell<Vec<ReadClass>>> = Rc::new(RefCell::new(Vec::new()));
+        let reader = lane.path().join("reader");
+        let router = |shed_comments: bool| {
+            let classes = classes.clone();
+            let reader = reader.clone();
+            move |req: &RouteRequest<'_>| {
+                classes.borrow_mut().push(req.class);
+                let shed = !shed_comments
+                    || req
+                        .affinity_key
+                        .is_some_and(|url| url.contains("/comments?"));
+                if shed {
+                    exhausted().decision
+                } else {
+                    RouteDecision::Reader {
+                        dir: reader.clone(),
+                        app_id: "fixture-reader".into(),
+                        placement: Placement::Home,
+                    }
+                }
+            }
+        };
+        let source =
+            GhPrSource::new(lane.path(), "acme/shed", &policy).with_read_class(ReadClass::Hygiene);
+
+        // The listing, shed outright: no listing.
+        let all_shed = store::install_test_route(router(false));
+        step("ratification.pr_list", source.open_prs().is_empty());
+        drop(all_shed);
+
+        // The listing and the file list served, so the pass reaches its
+        // later reads: the comments shed, the head content shed.
+        let _mixed = store::install_test_route(router(true));
+        let prs = source.open_prs();
+        assert_eq!(prs.len(), 1, "the fixture listing is served");
+        step("ratification.pr_comments", source.trusted_comments(7).is_err());
+        let files = source.files(7, &hold).unwrap();
+        let raw_unread = files[0].head_content.is_none()
+            && source
+                .read_failure(7, "ratification/requests/a.md")
+                .is_some_and(|why| why.contains("loom-shed"));
+        step("ratification.raw", raw_unread);
+        let instructions = GhInstructionSource { root: lane.path() };
+        step("ratification.pin_commit", instructions.fetch(&pin).is_err());
+        step("ratification.repo_private", instructions.repo_is_private("acme/shed").is_none());
+        let classes = classes.borrow();
+        assert_eq!(classes.len(), 4, "listing, listing, files, comments: {classes:?}");
+        assert!(
+            classes.iter().all(|class| *class != ReadClass::Gate),
+            "a lane read asked as Gate: {classes:?}"
+        );
+    }
 
     // Every shed read was classified and routed to the derived / typed repo.
     for s in seen().iter().filter(|s| s.shed) {
