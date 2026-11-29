@@ -80,7 +80,7 @@ fn judge_no_longer_carries_its_own_empty_diff_predicate() {
 fn every_prompt_call_site_warns_when_the_guard_gives_no_answer() {
     for (rel, base, expected) in [
         ("defaults/.claude/commands/loom/judge.md", "origin/main", 2),
-        ("defaults/.claude/commands/loom/doctor.md", "\"$PR_BASE_SHA\"", 2),
+        ("defaults/.claude/commands/loom/doctor.md", "\"$BASE_TIP\"", 2),
     ] {
         let text = shipped(rel);
         let call = format!("RG=0; loom-daemon forge rebase-guard --base {base} || RG=$?");
@@ -90,6 +90,34 @@ fn every_prompt_call_site_warns_when_the_guard_gives_no_answer() {
             .count();
         assert_eq!(calls, expected, "{rel}: guard calls that capture the exit code");
         assert_eq!(warnings, expected, "{rel}: unanswered warnings");
+    }
+}
+
+/// The Doctor's base fetch is verified by ancestry, not equality (#15878):
+/// GitHub leaves `baseRefOid` at the commit the PR last synchronized with, so
+/// on a mergeable PR it lags the live base tip and an equality check refused
+/// every healthy PR whose base had moved. Both update recipes must carry the
+/// ancestor check, update onto the fetched tip, and never compare the fetched
+/// tip to the recorded base again.
+#[test]
+fn doctor_prompt_verifies_the_fetched_base_by_ancestry() {
+    let doctor = shipped("defaults/.claude/commands/loom/doctor.md");
+    let check = concat!(
+        "BASE_TIP=$(git rev-parse --verify 'FETCH_HEAD^{commit}') && ",
+        "git merge-base --is-ancestor \"$PR_BASE_SHA\" \"$BASE_TIP\" || ",
+        "{ echo \"PR base moved during fetch. Stop and recheck.\" >&2; exit 1; }"
+    );
+    assert_eq!(doctor.matches(check).count(), 2, "both update recipes check ancestry");
+    assert!(
+        !doctor.contains(")\" = \"$PR_BASE_SHA\" ]"),
+        "an equality check against the fetched tip is back"
+    );
+    for (stale, live) in [
+        ("git rebase \"$PR_BASE_SHA\"", "git rebase \"$BASE_TIP\""),
+        ("\"$PR_BASE_SHA\"...HEAD", "\"$BASE_TIP\"...HEAD"),
+    ] {
+        assert!(!doctor.contains(stale), "{stale}: an update onto the stale base");
+        assert_eq!(doctor.matches(live).count(), 2, "{live}: both recipes");
     }
 }
 

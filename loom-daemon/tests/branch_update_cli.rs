@@ -57,6 +57,7 @@ impl Tools {
         let answer = dir.path().join("repo.json");
         let pr_base = dir.path().join("pr-base");
         std::fs::write(&pr_base, "main\n").expect("default PR base");
+        let pr_base_sha = dir.path().join("pr-base-sha");
         write_executable(
             &dir.path().join("gh"),
             format!(
@@ -69,6 +70,7 @@ if [ "$1 $2 $3" = 'pr view 1' ]; then
     [ -n "$base" ]
     head=$(git ls-remote origin refs/heads/feature/x | cut -f1)
     base_sha=$(git ls-remote origin "refs/heads/$base" | cut -f1)
+    [ ! -f '{}' ] || base_sha=$(cat '{}')
     printf '1\tOPEN\tfeature/x\t%s\t%s\t%s\n' "$head" "$base" "$base_sha"
     exit 0
 fi
@@ -77,7 +79,9 @@ echo 'HTTP 403: Resource not accessible' >&2; exit 1
                 log.display(),
                 answer.display(),
                 answer.display(),
-                pr_base.display()
+                pr_base.display(),
+                pr_base_sha.display(),
+                pr_base_sha.display(),
             ),
         );
         #[cfg(unix)]
@@ -97,6 +101,17 @@ echo 'HTTP 403: Resource not accessible' >&2; exit 1
 
     fn pr_base(&self, base: &str) {
         std::fs::write(self.dir.path().join("pr-base"), base).expect("PR base");
+    }
+
+    /// The PR's recorded base (`baseRefOid`) when it is not the live ref tip.
+    fn pr_base_sha(&self, sha: Option<&str>) {
+        let p = self.dir.path().join("pr-base-sha");
+        match sha {
+            Some(s) => std::fs::write(p, s).expect("write"),
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     fn gh_calls(&self) -> usize {
@@ -516,6 +531,79 @@ fn a_sibling_push_after_claim_is_detected_and_survives() {
     assert!(live.starts_with(&sibling), "the sibling's commit survives: {live}");
 }
 
+/// main moves without a push to the PR, with a change that does not conflict,
+/// so the block's merge succeeds; the live tip is then the revert commit.
+fn advance_main_without_conflict(tmp: &tempfile::TempDir) {
+    let agent = tmp.path().join("agent");
+    ok(&agent, &["checkout", "-q", "main"]);
+    ok(&agent, &["revert", "--no-edit", "HEAD"]);
+    ok(&agent, &["push", "-q", "origin", "main"]);
+}
+
+/// GitHub leaves `baseRefOid` at the commit the PR last synchronized with, so
+/// on a mergeable PR it lags the live base tip (#15878). The Doctor's update
+/// must verify the fetched tip by ancestry and merge that tip: neither refuse
+/// the PR nor merge the stale recorded base.
+#[test]
+fn doctor_update_merges_the_live_base_tip_when_the_recorded_base_lags() {
+    let tools = Tools::new();
+    let (tmp, _origin, work, _their_merge) = merge_only_fixture(&tools);
+    let recorded = ok(&work, &["merge-base", "HEAD", "origin/main"]);
+    advance_main_without_conflict(&tmp);
+    let live = ok(&work, &["ls-remote", "origin", "refs/heads/main"]);
+    let tip = live.split('\t').next().unwrap().to_string();
+    assert_ne!(recorded, tip, "the recorded base lags the live tip");
+    tools.pr_base_sha(Some(&recorded));
+
+    let fix = "echo fix > g.txt && git add g.txt && git commit -q -m 'doctor: fix'";
+    let out = bash(&tools, &work, &doctor_push_script(fix));
+    assert!(
+        out.status.success(),
+        "a lagging baseRefOid must not refuse a mergeable PR: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        ok(&work, &["rev-parse", "HEAD^2"]),
+        tip,
+        "the merge took the live base tip, not the recorded base"
+    );
+    let head = ok(&work, &["rev-parse", "HEAD"]);
+    assert!(ok(&work, &["ls-remote", "origin", "refs/heads/feature/x"]).starts_with(&head));
+}
+
+/// A recorded base that is not an ancestor of the fetched tip — a force-pushed
+/// base, or a commit the checkout never fetched — still stops the update with
+/// the existing message, before any merge or push (#15878 keeps this fail
+/// closed).
+#[test]
+fn doctor_update_stops_when_the_recorded_base_is_not_an_ancestor_of_the_tip() {
+    let tools = Tools::new();
+    let (tmp, _origin, work, claim) = merge_only_fixture(&tools);
+    advance_main_without_conflict(&tmp);
+    // A commit the checkout has, but on a side line of the base.
+    ok(&work, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(work.join("side.txt"), "side\n").expect("write");
+    ok(&work, &["add", "side.txt"]);
+    ok(&work, &["commit", "-q", "-m", "side"]);
+    let side = ok(&work, &["rev-parse", "HEAD"]);
+    ok(&work, &["checkout", "-q", "feature/x"]);
+
+    for recorded in [side.as_str(), "0123456789012345678901234567890123456789"] {
+        tools.pr_base_sha(Some(recorded));
+        let out = bash(&tools, &work, &doctor_push_script(":"));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{recorded} must stop the update");
+        assert!(
+            err.contains("PR base moved during fetch. Stop and recheck."),
+            "{recorded}: {err}"
+        );
+        assert_eq!(ok(&work, &["rev-parse", "HEAD"]), claim);
+        assert!(ok(&work, &["status", "--porcelain"]).is_empty());
+        assert!(ok(&work, &["ls-remote", "origin", "refs/heads/feature/x"]).starts_with(&claim));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prompt scan
 // ---------------------------------------------------------------------------
@@ -542,8 +630,7 @@ fn role_prompts_never_rebase_or_force_unconditionally() {
                 if code.starts_with('#') {
                     continue;
                 }
-                if code.contains("git rebase origin/")
-                    || code.contains("git rebase \"$PR_BASE_SHA\"")
+                if code.contains("git rebase origin/") || code.contains("git rebase \"$BASE_TIP\"")
                 {
                     if code.contains("\"$BRANCH_UPDATE\" = rebase")
                         && block.contains("branch-update strategy")
