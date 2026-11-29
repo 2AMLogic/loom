@@ -1902,6 +1902,7 @@ fn a_tick_walks_past_an_inherited_red_doctor_row_and_the_cooldown_keeps_it_out()
         moved: false,
         closed: false,
         claim_held: false,
+        noop_marker: false,
     };
     let outcome = classify(Some(&line), Some(post));
     assert_eq!(outcome.class, OutcomeClass::Noop);
