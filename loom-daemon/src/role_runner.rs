@@ -2894,8 +2894,7 @@ pub fn observe_and_fire_idle(
             let tick_start = Instant::now();
             let joined = tokio::task::spawn_blocking(move || {
                 let mut runner = ScriptRoleInvocationRunner::new(run_root.clone());
-                // Cross-host collision detection (#4623) — detection only.
-                invoke_with_collision_probe(&mut runner, &run_root, name, &prompt, interval).outcome
+                run_idle_invocation(&mut runner, &run_root, name, &prompt, interval)
             })
             .await;
             let elapsed = tick_start.elapsed();
@@ -2962,6 +2961,49 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
         ratification_lane::tick_for_root(root, runner);
     }
     invocation
+}
+
+/// Run one idle-triggered role tick on the blocking thread and close its
+/// telemetry (#15910): the collision-probed invocation, then the durable
+/// `role_tick.outcome` record and the `loom.runtime.usage` /
+/// `loom.runtime.usage_missing` span under the tick's `loom.role_attempt`
+/// root — the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Before this helper the idle path
+/// kept only `.outcome` and discarded the trace, so an `onIdle` role (hermit,
+/// architect) reached the store as `loom.role_attempt` roots and
+/// `loom.runtime.run` spans that no usage record of either kind and no
+/// `role_tick.outcome` record ever named. Returns the outcome for
+/// [`log_outcome_for_root`].
+///
+/// **Must run on a blocking thread** ([`invoke_with_collision_probe`] shells
+/// out to `gh`; the emit scans transcripts and appends to journals).
+fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
+    runner: &mut R,
+    root: &Path,
+    role: &'static str,
+    prompt: &str,
+    interval: Duration,
+) -> RoleTickOutcome {
+    // Captured before the launch, as the interval path does: the usage read
+    // attributes by this tick's own window.
+    let started_at = chrono::Utc::now();
+    // `spawn_blocking` threads are reused; a listing an earlier tick on this
+    // thread read must not ride this tick's `pick.decision`.
+    crate::observability::pick_decision::clear_gate_listings();
+    let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    // Best-effort: it logs and swallows its own write failures, so a telemetry
+    // hiccup never changes whether the idle path reports its outcome.
+    crate::role_tick_telemetry::emit_for_tick_correlated(
+        root,
+        role,
+        started_at,
+        &invocation.outcome,
+        invocation.resolved,
+        invocation.trace,
+        invocation.unlaunched,
+    );
+    invocation.outcome
 }
 
 /// Render a caught panic payload (`Box<dyn Any + Send>`, as produced by
