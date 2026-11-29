@@ -61,6 +61,7 @@ test-champion-merge-risk-self-release.sh
 test-champion-pr-merge-digest-dedup.sh
 test-champion-pr-merge-hold-release.sh
 test-champion-pr-merge-negation-guard.sh
+test-champion-pr-merge-unblock-gates.sh
 test-champion-park-marker-dedupe.sh
 test-champion-post-claim-recheck.sh
 test-champion-premise-false-close.sh
@@ -121,6 +122,9 @@ test-filing-lock.sh
 test-fleet-check.sh
 test-forge-helpers.sh
 test-forge-helpers-rate-limit-fallback.sh
+# #15793: forge_detect / _load_gitea_config fail closed with a diagnostic when
+# loom_resolve_config fails. Hermetic: stub jq under mktemp -d, no network.
+test-forge-helpers-resolve-failure.sh
 test-forge-transient-classification.sh
 test-gh-cached.sh
 test-github-app-token.sh
@@ -158,6 +162,7 @@ test-guide-work-plan-debounce.sh
 test-guide-work-plan-held-approved-reason.sh
 test-guide-work-plan-held-issue-suffix.sh
 test-guide-work-plan-held-unbucketed-count.sh
+test-guide-work-plan-inventory-read-guard.sh
 test-guide-work-plan-operator-hold-exclude.sh
 test-guide-work-plan-provenance.sh
 test-guide-work-plan-ready-open-pr-exclude.sh
@@ -210,6 +215,7 @@ test-recover-orphaned-shepherds-diagnostics.sh
 test-repo-mismatch-fallback.sh
 test-require-daemon-bin.sh
 test-require-daemon-bin-provenance.sh
+test-resolve-config-checked.sh
 test-resync-installed-agent-skills-guard.sh
 test-resync-installed-agents-hooks.sh
 test-resync-installed-gh-config-guard.sh
@@ -397,3 +403,7 @@ test-guide-transient-first-at.sh
 # passthrough, the 0.19.1312 version floor, and the resync-keeps-the-setting
 # recheck (agents stay unpinned, config survives). Hermetic: mocks only.
 test-resolve-role-model.sh
+# #15532: spawn-agy.sh's v0.20.41 mandatory-pool daemon floor via
+# spawn-worker.sh handoff, self-pin precedence, malformed/failing --version, and
+# skip-switch immunity. Hermetic: controlled daemon/CLI stubs only.
+test-spawn-agy-daemon-floor.sh

@@ -1910,10 +1910,12 @@ carries `assessment_failed` / `assessment_errors` for automation.
 The above covers a stuck OPEN issue. A different, purely cosmetic case: a
 **closed** issue that still carries `loom:building` — `gh issue list --label
 loom:building` without `--state open` returns these as noise. The daemon's
-merge-observation pass (since #14905; `merge-pr.sh` used to) strips the label
+merge-observation pass (since #14905) strips the label
 from any issue a merge closes (`Closes #N` / `Fixes #N` / `Resolves #N`) —
 whoever made the merge, within one reconciliation tick, provided the host's
-`loom-daemon` is >= 0.20.29 — but issues closed by other means (manually, as a
+`loom-daemon` is >= 0.20.29. On a host with no live daemon, `merge-pr.sh`
+itself strips it (and resets a `Part of #N` issue) inline after its own
+merge (#15714) — but issues closed by other means (manually, as a
 duplicate, or `--reason "not planned"`) are not covered automatically —
 run `./.loom/scripts/clean-stale-building-labels.sh [--repo OWNER/NAME]
 [--dry-run]` to sweep those (idempotent, safe to re-run).
@@ -3243,8 +3245,10 @@ git merge --ff-only origin/main                 # bring defaults/ current
 **held back** one or more files that look like a local fix. On exit `3` everything
 else is applied and `.loom/install-metadata.json` records the withheld paths under
 `held_back` (the version stamp still advances; the daemon's install classifier treats
-a non-empty `held_back` as a resync owed, never as current). Review each file, then
-re-run with `--force`; the next run that holds nothing back clears `held_back`.
+a non-empty `held_back` as a resync owed, never as current, and so does the
+installer's same-version check, which lists the held paths and the resync dry run
+instead of offering a reinstall). Review each file, then re-run with `--force`; the
+next run that holds nothing back clears `held_back`.
 
 The last step is what actually commits and pushes the refreshed surfaces onto
 the primary clone's default branch — see "Landing a resync commit on the

@@ -191,6 +191,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`host.status`](#hoststatus) | gauges, OTLP only | `host_status.rs` (sampler), `observability/collector.rs`, `observability/otlp/mapping/host_status.rs` |
 | [`checkout.freshness`](#checkoutfreshness) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_freshness.rs` |
 | [`checkout.external_change`](#checkoutexternal_change) | log, OTLP only | `fleet_sync/checkout_ff/external_change.rs` |
+| [`checkout.fast_forward`](#checkoutfast_forward) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_fast_forward.rs` |
 | [`roster.change`](#rosterchange) | log, OTLP only | `fleet_sync/roster_clone.rs` |
 | [`daemon.run_state_request`](#daemonrun_state_request--who-asked-the-daemon-to-pause-drain-stop-or-restart) | log, OTLP only | `ipc.rs` (`handle_client` run-state verbs), `observability/run_state_request.rs` |
 | [`completion.narrated`](#completionnarrated--a-public-feed-completion-the-narration-sink-built) | log, OTLP only | *none: no longer emitted since #13946; the kind stays defined* |
@@ -2123,21 +2124,11 @@ ceiling is re-read from the repos' configs at most every 5 minutes; it is the
 largest enabled repo's, while `loom-daemon status` shows the primary
 workspace's, so on a host whose repos disagree the two can differ.
 
-Merge-chain re-date pressure (Issue #10163, `observability/ops/redate_chain.rs`). The re-date remedy itself is retired (#12063); these gauges remain to measure it reaching zero (#10888).
-These are `Gauge`s over a trailing 24 h window, sampled on the `host.health`
-cadence from local `git log` only, with no forge call. They are never labelled
-by PR or repo. Read them with `max` across hosts:
-
-| Metric | Unit | Labels | Meaning |
-|---|---|---|---|
-| `loom.merge.redate_prs` | `{pull_request}` | `state` ∈ `landed`, `pending`, `stuck` | PRs with at least one #8508 re-date commit. `stuck` is the subset of `pending` that has spent at least the default re-date budget (3). |
-| `loom.merge.redates_max` | `{redate}` | `state` ∈ `landed`, `pending` | the most re-dates any one PR took |
-| `loom.merge.time_to_land_max` | `s` | none | longest time from a PR's first re-date to its landing merge. Omitted when nothing landed. |
-
-`redate_prs` and `redates_max` are emitted every sample, zeros included. The
-per-PR rows are in `loom-daemon merge-pr redate-report --json` (`chains`); see
-[`daemon-reference.md`](daemon-reference.md) §"Re-dates per PR and time to
-land".
+Merge-chain re-date pressure (`loom.merge.redate_prs`, `loom.merge.redates_max`
+and `loom.merge.time_to_land_max`, Issue #10163) is retired: the #8508 re-date
+remedy went in #12063 slice 1 and the gauges that stayed to show it reaching
+zero (#10888) were removed in #15776. No daemon emits these names; they are
+retired, not reused.
 
 Long-running task liveness (Issue #10414, `observability/ops/liveness.rs`).
 `task_alive` is sampled every 60 s on its own ticker, not on the collector's
@@ -2489,7 +2480,7 @@ Tokens, providers and pools (Issues #8908, #8931):
 | `loom.egress.requests` / `.tokens` / `.latency` / `.ttft` | delta `Sum` | `{request}` / `{token}` / `s` / `s`; labels `provider`, `account` (the seat), `model`, `role`, `outcome` (`ok`/`error`), `reason` (classified code on an error), plus `kind` (`input`/`output`/`cache_read`/`cache_write`) on `.tokens` | egress-proxy observe mode (#11300), default off: one set per proxied provider request. Counts and classified codes only, never a body or credential |
 | `loom.egress.request` span | own root trace (derived from launch id, start, sequence) | `loom.egress.{seat,tap,profile,launch_id,status,latency_ms,ttft_ms,error_code,stream}`, `loom.runtime`, `loom.role`, `loom.issue`, `loom.pr_number`, `loom.sweep_id`, `loom.model`, `loom.tokens.*` | the per-request record behind the metrics above, carrying the ids too high-cardinality for a label |
 | `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled`); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No cost attributes for a model the rate card does not know (never a Sonnet fallback). Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
-| `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session recorded no tokens), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant); `loom.usage.scope`, `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known; a run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
+| `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session — or, for a Claude tick, the attributable transcript — recorded no tokens in the window), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — a Claude tick whose scan found no attributable transcript, #15911; Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant); `loom.usage.scope`, `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known; a run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
 
 Guard denies (Issue #11582):
 
@@ -3707,6 +3698,98 @@ invoked by a person *through Loom's own tagged environment* (a shell inheriting
 `GIT_REFLOG_ACTION=loom:...`) is indistinguishable from Loom. The `rebase`
 entries other than start/finish/abort are ignored, so one rebase is one or two
 records, not one per picked commit.
+
+### `checkout.fast_forward`
+
+One fast-forward that the daemon's own checkout pass performed on a managed
+checkout (Issue #15729). `checkout.external_change` reports every reflog entry
+that moved a checkout and was **not** Loom's; this is its counterpart for the
+one Loom write that moves a checkout forward, which was indistinguishable
+from a plain `git pull` by anything else. One record per fast-forward,
+emitted by the `checkout_ff` pass right after the merge. Envelopes carry
+`schema_version: 12`. **OTLP-only** (native: `false`), severity `INFO`,
+stamped at the **reflog entry's own time** (`at`), not when the daemon read
+it. The body is the record's JSON; the scalars ride as `loom.checkout.*`
+attributes, the same keys `checkout.external_change` exports
+(`CHECKOUT_FAST_FORWARD_LOG_ATTRIBUTE_KEYS`, which the collector's
+`transform/privacy` allowlists), plus `loom.repo` / `loom.repo.visibility`.
+Finding the entry takes a few local `git` calls around a merge the pass
+performs; it adds no network call and writes nothing.
+
+**Made before the exporter starts.** The startup pass moves a checkout right
+after a roll (the fast-forward runs inside it for that, #10869), and it runs
+before the OTLP exporter does, when nothing can be exported. A record made
+there is held in memory (at most 64, newest kept) and emitted by the first
+pass that exports, with `at` and `observed_at` still the move's own times. A
+daemon that restarts again before any pass exports loses them, as does a host
+that holds more than 64.
+
+**Which entry is the pass's.** The pass's `merge --ff-only` runs under
+`GIT_REFLOG_ACTION=loom:ff`, so git writes `loom:ff: Fast-forward`. Right
+before the merge the pass reads the checkout's `HEAD` reflog and the commit
+HEAD is at; right after a merge that succeeds it takes the one `loom:ff` entry
+**added since** that starts at that commit. So each of these produces no
+record: a stale tagged entry from an earlier pass; an entry something else
+wrote (a pull, a reset); a merge git had nothing to do, because the checkout
+was already at the tip (git writes no entry for it); two tagged entries from
+the same commit (another Loom pass moved the checkout meanwhile); and a
+reflog that cannot be read or was rewritten in between. Unknown is not a fact.
+The lookup is a local read and best-effort: it adds no network call, writes
+nothing, and a merge whose entry is not found moves the checkout just the
+same.
+
+| Field | Type | Notes |
+|---|---|---|
+| `change_id` | string | stable id: a hash of root, from, to and the reflog time, as on `checkout.external_change`; the same entry read twice is the same id |
+| `repo` | string? | `owner/repo` from `origin`, when it parses (`loom.repo`) |
+| `visibility` | `public` \| `private` | `private` until resolved (a missing tag never decodes to public) |
+| `root` | string | the registered root; body only |
+| `host` | string | the host whose pass moved it; also `host.name` on the Resource |
+| `ref` | string | the branch the pass moved, `refs/heads/<default>` (`loom.checkout.ref`). The entry is read from the checkout's `HEAD` reflog, which carries the same line |
+| `from_sha`, `to_sha` | string | the full commit before and after the move (`loom.checkout.from_sha`, `.to_sha`) |
+| `at` | RFC3339 | when git wrote the entry, to the second; the record time |
+| `observed_at` | RFC3339 | when the daemon read it; the log record's observed time |
+| `loom` | object | the observing build's provenance (required; a record without valid provenance is not emitted) |
+
+Attributes: `loom.checkout.change_id`, `.kind` (always `fast-forward`), `.ref`,
+`.from_sha`, `.to_sha`, and the build as `.version`, `.revision`,
+`.tree_state`, `.provenance_complete`.
+
+**Lookup by checkout.** "Who moved this checkout, and when" is one query over
+both kinds: they share `loom.repo`, `loom.checkout.ref`, `loom.checkout.from_sha`
+and `loom.checkout.to_sha`, and a `checkout.fast_forward` row names the host
+whose pass did it while a `checkout.external_change` row says only that the
+move was not Loom's.
+
+```sql
+SELECT timestamp,
+       attributes_string['loom.kind'] AS kind,
+       attributes_string['loom.checkout.kind'] AS move,
+       attributes_string['loom.checkout.from_sha'] AS from_sha,
+       attributes_string['loom.checkout.to_sha'] AS to_sha
+FROM signoz_logs.logs_v2
+WHERE attributes_string['loom.kind'] IN ('checkout.fast_forward', 'checkout.external_change')
+  AND resources_string['host.name'] = 'loom-crew-7'
+  AND JSONExtractString(body, 'root') = '/home/ubuntu/GitHub/loom'
+  AND timestamp >= now() - INTERVAL 1 DAY
+ORDER BY timestamp
+```
+
+To compare a row with the checkout itself: `from_sha` and `to_sha` are the two
+SHAs and `at` the time of one `loom:ff: Fast-forward` line of that checkout's
+`git reflog show HEAD --date=iso`. A checkout that
+`checkout.freshness` reports as `fast-forwarded` (`loom.checkout.state`) with
+no `checkout.fast_forward` row for the same pass moved without a record: it
+was already at the tip when the merge ran (git wrote no entry), or the entry
+could not be read or identified. Read its reflog for what brought it there.
+
+**Limits.** The record covers only a merge this pass performed in this daemon
+build. A checkout moved by the update script (`loom:update`), by a resync
+(`loom:resync`) or by an earlier build has none; the reflog entry is the
+evidence. Git invoked by a person *through Loom's own tagged environment* (a
+shell inheriting `GIT_REFLOG_ACTION=loom:ff`) is indistinguishable from the
+pass. **Zero rows on a host whose repositories did not advance is expected**,
+so the kind is exempt from the export-silence watch (`kind_silence.rs`).
 
 
 ### `roster.change`

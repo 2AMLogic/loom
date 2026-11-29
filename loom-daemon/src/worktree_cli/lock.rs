@@ -27,8 +27,19 @@
 //! - **Stale-PID recovery happens exactly once per acquisition.** A lock whose
 //!   recorded owner is dead is broken and retried; but only one retry, so two
 //!   processes racing to break the same stale lock cannot livelock.
+//! - **An unreadable lock is broken on age, never sooner (#15836).** `mkdir`
+//!   and the rename of `owner.json` into the new directory are two steps, and
+//!   the record can also go missing or be truncated — a full disk left a
+//!   0-byte one behind. Such a lock names no pid to probe and no token to
+//!   match, so neither stale-PID recovery nor `release` could clear it, and it
+//!   wedged every acquisition on the host until someone deleted it by hand.
+//!   `acquire` now breaks it once it is older than the caller's whole timeout
+//!   (a claimant between the two steps owns a fresh one), never breaks a
+//!   readable lock whose owner is alive, and takes the lock back itself when
+//!   its own record cannot be written.
 
 use crate::script_helpers::now_iso;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +58,10 @@ pub struct Owner {
     // which killed BOTH the holder-PID diagnostic and stale-lock recovery. A
     // lock whose owner is dead then never got reclaimed and every acquisition
     // timed out.
+    //
+    // An empty or truncated file is the remaining way into that same state —
+    // no pid can be read from it at all — and the age leg in `acquire` is what
+    // reclaims those (#15836).
     #[serde(default)]
     pub issue: u32,
     #[serde(default)]
@@ -66,7 +81,10 @@ pub enum AcquireError {
     /// the caller can name it — the suite asserts the pid appears in the
     /// timeout output.
     Timeout { holder_pid: Option<u32> },
-    /// The lock directory's parent could not be created.
+    /// The lock directory's parent could not be created, or the lock was
+    /// taken but its owner record could not be written. In the second case
+    /// the lock is released again before returning (#15836): a directory
+    /// nobody can prove ownership of is one nobody can release.
     Unusable(String),
 }
 
@@ -163,13 +181,50 @@ fn recorded(lock: &Path) -> Option<Owner> {
 /// # Errors
 /// [`AcquireError::Timeout`] when the deadline passes, carrying the holder's
 /// pid when readable; [`AcquireError::Unusable`] when the locks directory
-/// cannot be created.
+/// cannot be created, or when the lock was taken but its owner record could
+/// not be written — the lock is given back first, so nothing is left behind
+/// for the next caller to wedge on.
 pub fn acquire(
     repo: &Path,
     issue: u32,
     owner_pid: u32,
     timeout: Duration,
     poll: Duration,
+) -> Result<String, AcquireError> {
+    acquire_with(repo, issue, owner_pid, timeout, poll, record_owner)
+}
+
+/// How [`acquire_with`] writes a fresh lock's `owner.json`. A parameter for
+/// one reason: a unit test can fail that write without having to fill a disk.
+type RecordOwner = fn(&Path, &Owner) -> io::Result<()>;
+
+/// Write `owner` into the lock directory `lock`, atomically: a staged temp
+/// file renamed into place, so a concurrent reader sees the previous record
+/// or the new one, never a half-written one.
+fn record_owner(lock: &Path, owner: &Owner) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(owner).map_err(io::Error::other)?;
+    crate::fs_util::write_atomic(
+        &lock.join("owner.json"),
+        (json + "\n").as_bytes(),
+        crate::fs_util::AtomicOpts::default(),
+    )
+}
+
+/// How long ago `path` was last modified, or `None` when that cannot be read
+/// or lies in the future. `None` is the fail-closed answer: a lock that
+/// cannot be aged is never broken on age.
+fn age_of(path: &Path) -> Option<Duration> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
+fn acquire_with(
+    repo: &Path,
+    issue: u32,
+    owner_pid: u32,
+    timeout: Duration,
+    poll: Duration,
+    record: RecordOwner,
 ) -> Result<String, AcquireError> {
     let dir = locks_dir(repo);
     std::fs::create_dir_all(&dir).map_err(|e| AcquireError::Unusable(e.to_string()))?;
@@ -183,20 +238,29 @@ pub fn acquire(
         // fails when the directory already exists, which is what makes it a
         // lock at all.
         if std::fs::create_dir(&lock).is_ok() {
-            let pid = owner_pid;
-            let token = mint_token(pid);
+            let token = mint_token(owner_pid);
             let owner = Owner {
                 issue,
-                owner_pid: pid,
+                owner_pid,
                 token: token.clone(),
                 script: "worktree.sh".to_string(),
                 acquired_at: now_iso(),
             };
-            // Best-effort, exactly as the shell's heredoc was: a lock whose
-            // metadata could not be written is still HELD. Failing here would
-            // leave the directory behind with no owner and no releaser.
-            if let Ok(json) = serde_json::to_string_pretty(&owner) {
-                let _ = std::fs::write(lock.join("owner.json"), json + "\n");
+            // A lock is HELD only once its owner is on disk. Before #15836
+            // this write was best-effort and acquisition reported `Ok`
+            // regardless: on a full disk it left a 0-byte owner.json — a lock
+            // no `release` could remove (its token was never recorded) and no
+            // `acquire` could reclaim, so every worktree.sh on the host timed
+            // out until someone deleted the directory by hand. A failed write
+            // now gives the lock straight back. Nobody else can have touched
+            // a directory this fresh: it names no dead pid to break on, and
+            // the age leg below waits a whole `timeout`.
+            if let Err(e) = record(&lock, &owner) {
+                let _ = std::fs::remove_dir_all(&lock);
+                return Err(AcquireError::Unusable(format!(
+                    "cannot record the owner of {}: {e}",
+                    lock.display()
+                )));
             }
             return Ok(token);
         }
@@ -207,8 +271,21 @@ pub fn acquire(
 
         // Stale-lock recovery, ONCE. Two processes racing to break the same
         // dead lock must not livelock breaking each other's fresh one.
-        if let Some(pid) = holder_pid {
-            if !stale_retry_done && !crate::sweep_registry::is_pid_alive(pid) {
+        if !stale_retry_done {
+            // Leg 1: a readable record naming a dead owner. Decisive, at once.
+            let dead_owner =
+                holder_pid.is_some_and(|pid| !crate::sweep_registry::is_pid_alive(pid));
+            // Leg 2 (#15836): no readable pid at all — the record is missing,
+            // empty or truncated. Nothing here can probe such a holder, so
+            // age is the only evidence left, and it counts only once the lock
+            // is older than this caller's ENTIRE wait: a claimant that has
+            // `mkdir`ed but not yet renamed its record into place owns a
+            // fresh one. A zero timeout ages nothing, since every lock is 0s
+            // old.
+            let unreadable_and_aged = holder_pid.is_none()
+                && !timeout.is_zero()
+                && age_of(&lock).is_some_and(|age| age >= timeout);
+            if dead_owner || unreadable_and_aged {
                 let _ = std::fs::remove_dir_all(&lock);
                 stale_retry_done = true;
                 continue;
@@ -243,8 +320,8 @@ pub fn release(repo: &Path, token: &str) {
             let _ = std::fs::remove_dir_all(&lock);
         }
         // A lock with unreadable or absent metadata is NOT ours to remove
-        // either: we cannot prove it, so we leave it. The stale-PID path in
-        // `acquire` is what reclaims a genuinely abandoned one.
+        // either: we cannot prove it, so we leave it. The stale-PID and age
+        // paths in `acquire` are what reclaim a genuinely abandoned one.
         _ => {}
     }
 }

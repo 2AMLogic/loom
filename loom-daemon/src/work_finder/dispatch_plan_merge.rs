@@ -5,10 +5,8 @@
 //! `position` is an index into that host's own shaped pass-2 order, so two
 //! hosts' positions are not comparable — a fleet view that sorted on them
 //! would interleave by an accident of how much work each host happens to
-//! see. This module is the one place the fleet rule lives; the
-//! `2AMLogic/loom-ui` `web/src/workQueue.ts` is a port of it, and both are pinned
-//! to the same JSON fixture (`loom-daemon/tests/fixtures/dispatch-plan-merge.json`)
-//! so the two implementations cannot drift silently.
+//! see. The ordering cases live in
+//! `loom-daemon/tests/fixtures/dispatch-plan-merge.json`.
 //!
 //! # The rule
 //!
@@ -40,9 +38,8 @@
 //! host's own `.loom/config.json`, so host A's `weight: 6` and host B's
 //! `weight: 6` are different repos' operators making unrelated
 //! statements. Comparing them across hosts would let one host's local
-//! numbering reorder another's queue. It is not a merge input, here or in the
-//! dashboard port. Within a host it already shaped `position`, which is what
-//! the interleave consumes.
+//! numbering reorder another's queue. Each host uses its own weight when
+//! assigning `position`, which is what the interleave consumes.
 //!
 //! Wall-clock inputs (`created_at`, observation age) are not merge inputs
 //! either: the hosts already applied them inside their own comparators.
