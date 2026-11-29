@@ -1675,6 +1675,10 @@ if [[ -f "$WORKTREE_ABS/.claude/settings.json" ]]; then
     #             .loom/hooks/ path sits mid-body, behind no prefix) -- the
     #             two forms are recognized by the markers described at the jq
     #             call below.
+    #         `.command` is read as "" when absent: a non-command hook entry
+    #         (`type: prompt` / `http` / `agent`) is not Loom's and is kept.
+    #         An unguarded read raises under `set -e` and aborts the whole
+    #         uninstall (#15777).
     # Step 2: Clean up empty matcher entries and hook types
     # Step 3: Remove Loom-specific permissions
     LOOM_PERMS=$(jq -r '.permissions.allow // [] | .[]' "$LOOM_DEFAULTS_SETTINGS" 2>/dev/null)
@@ -1743,15 +1747,15 @@ if [[ -f "$WORKTREE_ABS/.claude/settings.json" ]]; then
        --arg wrapper_marker "${_PHOOK_WRAPPER_MARKER:-}" \
        --arg launcher_marker 'L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" ' "
       # Remove Loom hooks: every command shape a Loom writer emits
-      def loom_hook: (.command | startswith(\$hook_prefix))
-                      or (.command | startswith(\$quoted_hook_prefix))
-                      or (.command | startswith(\$legacy_hook_prefix))
-                      or ((.command | startswith(\"bash -c '\"))
+      def loom_hook: (.command // \"\") as \$c | (\$c | startswith(\$hook_prefix))
+                      or (\$c | startswith(\$quoted_hook_prefix))
+                      or (\$c | startswith(\$legacy_hook_prefix))
+                      or ((\$c | startswith(\"bash -c '\"))
                           and (((\$wrapper_marker | length) > 0
-                                and (.command | startswith(\"bash -c '\" + \$wrapper_marker))
-                                and (.command | contains(\"/.loom/hooks/\"))
-                                and (.command | contains(\"/defaults/hooks/\")))
-                               or (.command | contains(\$launcher_marker))));
+                                and (\$c | startswith(\"bash -c '\" + \$wrapper_marker))
+                                and (\$c | contains(\"/.loom/hooks/\"))
+                                and (\$c | contains(\"/defaults/hooks/\")))
+                               or (\$c | contains(\$launcher_marker))));
       (if .hooks then
         .hooks |= with_entries(
           .value |= map(

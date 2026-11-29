@@ -203,6 +203,35 @@ impl SweepRegistry {
     /// [`NOOP_COOLDOWN_ENABLE_ENV`]) — no state is written, mirroring
     /// [`Self::record_dispatch_failure`]'s disabled-path contract.
     pub(crate) fn record_noop_release(&mut self, issue: u32, reason: Option<String>) {
+        let released_by_sweep = self.live_issue_sweep_id(issue);
+        self.record_noop_release_by(issue, released_by_sweep, reason);
+    }
+
+    /// [`Self::record_noop_release`] on behalf of the dispatch `sweep_id`:
+    /// the step engine's own release of a Builder step that concluded with its
+    /// `.no-changes-needed` marker (#15818), doing what the sweep's Builder
+    /// does for itself through `record-noop-release.sh`. A self-report
+    /// attributes itself to the live sweep it finds; a release runs for a
+    /// dispatch it can name, which by then may no longer be `Running` (a
+    /// cancel) or known to this registry at all (startup adoption), and the
+    /// no-op hold counts a dispatch once by that id.
+    pub(crate) fn record_noop_release_for(
+        &mut self,
+        issue: u32,
+        sweep_id: &str,
+        reason: Option<String>,
+    ) {
+        self.record_noop_release_by(issue, Some(sweep_id.to_string()), reason);
+    }
+
+    /// [`Self::record_noop_release`] for the dispatch `released_by_sweep`
+    /// (`None`: none could be attributed).
+    fn record_noop_release_by(
+        &mut self,
+        issue: u32,
+        released_by_sweep: Option<String>,
+        reason: Option<String>,
+    ) {
         if !self.noop_cooldown_config.enabled {
             return;
         }
@@ -223,7 +252,6 @@ impl SweepRegistry {
         // reaper can recognise its own terminal outcome as the deliberate
         // conclusion it is rather than classifying it a second time as a
         // PR-less failure — see `noop_release_covers_dispatch`.
-        let released_by_sweep = self.live_issue_sweep_id(issue);
         let reason_for_hold = reason.clone();
         self.noop_cooldown.insert(
             issue,

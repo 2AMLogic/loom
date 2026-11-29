@@ -152,12 +152,7 @@ pub(crate) fn soft_read_json_object(path: &Path) -> Value {
 /// Run `git -C root <args>`, returning stdout on success (`None` on any
 /// failure: not a repo, missing ref, non-zero exit, non-UTF-8).
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = crate::git_utils::git_run(root, args).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -664,12 +659,8 @@ pub const DEFAULT_FLEET_CAPTAIN_ARM_TTL_SECS: u64 = 6 * 60 * 60;
 /// through to the next one, same soft-fail contract as [`fleet_captain`].
 #[must_use]
 pub fn fleet_captain_arm_ttl_secs(repo_root: &Path) -> u64 {
-    if let Ok(raw) = std::env::var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV) {
-        if let Ok(parsed) = raw.trim().parse::<u64>() {
-            if parsed > 0 {
-                return parsed;
-            }
-        }
+    if let Some(parsed) = crate::env_flag::env_positive::<u64>(FLEET_CAPTAIN_ARM_TTL_SECS_ENV) {
+        return parsed;
     }
     let effective = resolve_effective_config(repo_root);
     get_path(&effective, FLEET_CAPTAIN_ARM_TTL_SECS_KEY)
@@ -712,10 +703,8 @@ pub fn champion_merge_concurrency_in(effective: &Value) -> usize {
 /// unset key is `1`: today's one merge in flight per repo.
 #[must_use]
 pub fn champion_merge_concurrency(repo_root: &Path) -> usize {
-    if let Ok(raw) = std::env::var(CHAMPION_MERGE_CONCURRENCY_ENV) {
-        if let Some(parsed) = raw.trim().parse::<u64>().ok().filter(|v| *v > 0) {
-            return usize::try_from(parsed).unwrap_or(usize::MAX);
-        }
+    if let Some(parsed) = crate::env_flag::env_positive::<u64>(CHAMPION_MERGE_CONCURRENCY_ENV) {
+        return usize::try_from(parsed).unwrap_or(usize::MAX);
     }
     champion_merge_concurrency_in(&resolve_effective_config(repo_root))
 }
@@ -1490,6 +1479,22 @@ mod tests {
         assert_eq!(ttl, 60);
     }
 
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_fleet_captain_arm_ttl_secs_env_zero_or_garbage_falls_back_to_config() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(&dir.path().join(LEGACY_CONFIG_REL), r#"{"fleet": {"captainArmTtlSecs": 900}}"#);
+        for bad in ["0", "abc", ""] {
+            std::env::set_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV, bad);
+            assert_eq!(fleet_captain_arm_ttl_secs(dir.path()), 900, "env {bad:?}");
+        }
+        std::env::set_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV, " 60 ");
+        assert_eq!(fleet_captain_arm_ttl_secs(dir.path()), 60);
+        std::env::remove_var(FLEET_CAPTAIN_ARM_TTL_SECS_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
     // ===== Cross-language conformance fixture (#4039 AC) =====
     //
     // The same fixture tree (`defaults/scripts/tests/fixtures/config_resolver/`,
@@ -1799,5 +1804,39 @@ mod tests {
         ] {
             assert_eq!(champion_merge_concurrency_in(&key(bad.clone())), 1, "{bad}");
         }
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_champion_merge_concurrency_env_positive_wins_and_saturates() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            r#"{"champion": {"mergeConcurrencyPerRepo": 2}}"#,
+        );
+        std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, " 3 ");
+        assert_eq!(champion_merge_concurrency(dir.path()), 3);
+        std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, u64::MAX.to_string());
+        assert_eq!(champion_merge_concurrency(dir.path()), usize::MAX);
+        std::env::remove_var(CHAMPION_MERGE_CONCURRENCY_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_champion_merge_concurrency_env_zero_or_garbage_falls_back_to_config() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            r#"{"champion": {"mergeConcurrencyPerRepo": 2}}"#,
+        );
+        for bad in ["0", "abc", ""] {
+            std::env::set_var(CHAMPION_MERGE_CONCURRENCY_ENV, bad);
+            assert_eq!(champion_merge_concurrency(dir.path()), 2, "env {bad:?}");
+        }
+        std::env::remove_var(CHAMPION_MERGE_CONCURRENCY_ENV);
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
     }
 }
