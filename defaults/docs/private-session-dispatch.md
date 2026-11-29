@@ -227,7 +227,21 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `scratchReclaim.*` surface — no new flags — and reports reclaimed bytes
   and preserved reasons through `reaper.pass` spans (class `seat`, the span's
   repo label the seat's account name) instead of the host reaper's blanket
-  `preserved.private_workspace` wording for what it now handles.
+  `preserved.private_workspace` wording for what it now handles. It is
+  scheduled from the eager-reclaim pass below the free-space floor and, since
+  #15968, from the scheduled reaper's tick above it as well — at most one
+  walk per host per `scratchReclaim.minIntervalSecs` from both paths
+  together, under the same `scratchReclaim.enabled` gate. The walk's
+  completion line names each skipped seat's class
+  (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
+  `not-idle` are the pass working as designed and stay at `debug`; any other
+  skip — a session image that predates the verb, a protocol mismatch or a
+  failed exec (`image`), another error on the way to the verb (`error`) — is
+  one `warn` per walk, so at most one per host per cooldown, naming the
+  accounts, the verb and the cure (**update the session image**). A walk
+  that reached no seat at all turns the next eager-reclaim `ALERT` from
+  "ran out of candidates" into "the seat pass could not run" with that
+  cause; a walk whose seats ran and found nothing keeps the old wording.
 
 The preservation guarantee — a dirty, unpublished, open-PR or
 closed-unmerged worktree is never removed — is the **seat pass's** rule. A
