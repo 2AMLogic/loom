@@ -14,8 +14,8 @@
 //! # What is remembered
 //!
 //! [`ratification::scan`] is a pure function of the files at the PR's head
-//! and the hold's detector config, so its verdict for one `(repo, pr, head)`
-//! under one config is kept in process memory ([`SettledMemo`], inside
+//! and the hold's detector config, so its verdict for one `(repo, pr, head,
+//! base)` under one config is kept in process memory ([`SettledMemo`], inside
 //! [`LaneMemory`]) and answered from there ([`Recall`]):
 //!
 //! - **Clear**: nothing is read for the PR.
@@ -26,23 +26,30 @@
 //! - **Complete**: a Hold whose keys are both marked at this head. Nothing is
 //!   read.
 //!
-//! A new head or a changed detector config is a different question and is
-//! read from the forge. A verdict is also read again after
+//! A new head, a retargeted base or a changed detector config is a different
+//! question and is read from the forge: `pulls/{n}/files` is `base..head`, so
+//! a PR moved to another base without a push changes its own file list while
+//! its head stays the same. A PR the listing shows **without a base ref** is
+//! never answered from memory, either way: it is kept eligible (its head is
+//! known, so dropping it would skip its review), read fresh on every tick,
+//! and settles nothing — there is no base to key a verdict on (#15877).
+//!
+//! A verdict is also read again after
 //! [`VERDICT_HOURS`] (plus a per-PR spread, so the PRs a daemon start read
 //! together do not all expire in one tick), and a Complete after
-//! [`COMPLETE_MINUTES`]: a retargeted base, a deleted marker or a changed
-//! trust policy heals without a restart. The memory resets with the daemon,
-//! so a new build never answers from an older build's verdicts.
+//! [`COMPLETE_MINUTES`]: a deleted marker or a changed trust policy heals
+//! without a restart. The memory resets with the daemon, so a new build never
+//! answers from an older build's verdicts.
 //!
 //! # Fail closed
 //!
 //! Only a positively read answer is kept. A file list that could not be
 //! read, a candidate file whose head content could not be read
 //! ([`Verdict::Unreadable`]), a comment history that could not be read and a
-//! PR listed without a head keep nothing, so they are read again on the next
-//! tick. A Hold with a key still missing is never Complete. The lane session
-//! that built a PR is refused on every tick as before: its PR is not marked
-//! Complete under that session.
+//! PR listed without a head or a base keep nothing, so they are read again on
+//! the next tick. A Hold with a key still missing is never Complete. The lane
+//! session that built a PR is refused on every tick as before: its PR is not
+//! marked Complete under that session.
 
 use super::ratification_attempts::{lock, LaneMemory};
 use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource};
@@ -52,8 +59,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-/// How long a file verdict for `(repo, pr, head)` is answered from memory
-/// before the forge is read again.
+/// How long a file verdict for `(repo, pr, head, base)` is answered from
+/// memory before the forge is read again.
 pub const VERDICT_HOURS: i64 = 24;
 
 /// The verdict lifetime is spread over this many five-minute steps by PR
@@ -97,28 +104,46 @@ struct Entry {
     complete_until: Option<DateTime<Utc>>,
 }
 
-/// The remembered verdicts, by `(repo, pr, head)` (head lowercase).
-#[derive(Debug, Default)]
-pub struct SettledMemo {
-    entries: HashMap<(String, u64, String), Entry>,
+/// What a verdict answers for: one PR of one repo, at its head and the base
+/// it targets. `base_ref` is `None` when the listing showed no base ref —
+/// such a PR is never answered from memory and settles nothing (#15877).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrAt<'a> {
+    pub repo: &'a str,
+    pub pr: u64,
+    pub head_sha: &'a str,
+    pub base_ref: Option<&'a str>,
 }
 
-fn id(repo: &str, pr: u64, head_sha: &str) -> (String, u64, String) {
-    (repo.to_string(), pr, head_sha.to_ascii_lowercase())
+impl<'a> PrAt<'a> {
+    /// The base as a key holds it: `None` for an absent or blank ref.
+    fn base(&self) -> Option<&'a str> {
+        self.base_ref.map(str::trim).filter(|b| !b.is_empty())
+    }
+}
+
+/// The remembered verdicts, by `(repo, pr, head, base)` (head lowercase, the
+/// base ref as the forge lists it — a branch name is case-sensitive). A base
+/// is always present in a key: a PR listed without one settles nothing.
+#[derive(Debug, Default)]
+pub struct SettledMemo {
+    entries: HashMap<(String, u64, String, String), Entry>,
+}
+
+fn id(at: &PrAt<'_>, base: &str) -> (String, u64, String, String) {
+    (at.repo.to_string(), at.pr, at.head_sha.to_ascii_lowercase(), base.to_string())
 }
 
 impl SettledMemo {
-    /// What is remembered for `(repo, pr, head)` under `hold` at `now`.
+    /// What is remembered for `at` under `hold` at `now`. Without a base
+    /// there is nothing to key a verdict on, so the answer is
+    /// [`Recall::Unknown`] without a lookup.
     #[must_use]
-    pub fn recall(
-        &self,
-        repo: &str,
-        pr: u64,
-        head_sha: &str,
-        hold: &ratification::Config,
-        now: DateTime<Utc>,
-    ) -> Recall {
-        let Some(entry) = self.entries.get(&id(repo, pr, head_sha)) else {
+    pub fn recall(&self, at: &PrAt<'_>, hold: &ratification::Config, now: DateTime<Utc>) -> Recall {
+        let Some(base) = at.base() else {
+            return Recall::Unknown;
+        };
+        let Some(entry) = self.entries.get(&id(at, base)) else {
             return Recall::Unknown;
         };
         if entry.hold != *hold || entry.until <= now {
@@ -133,12 +158,11 @@ impl SettledMemo {
 
     /// Remember the verdict of a successfully read file list. An
     /// [`Verdict::Unreadable`] list is not a verdict: it keeps nothing and
-    /// drops whatever was kept. Returns whether a verdict was kept.
+    /// drops whatever was kept. A PR without a base keeps nothing either: it
+    /// is read again on every tick. Returns whether a verdict was kept.
     pub fn settle(
         &mut self,
-        repo: &str,
-        pr: u64,
-        head_sha: &str,
+        at: &PrAt<'_>,
         hold: &ratification::Config,
         files: &[ChangedFile],
         now: DateTime<Utc>,
@@ -155,16 +179,21 @@ impl SettledMemo {
                     .collect(),
             ),
             Verdict::Unreadable(_) => {
-                self.entries.remove(&id(repo, pr, head_sha));
+                if let Some(base) = at.base() {
+                    self.entries.remove(&id(at, base));
+                }
                 return false;
             }
         };
+        let Some(base) = at.base() else {
+            return false;
+        };
         self.entries.insert(
-            id(repo, pr, head_sha),
+            id(at, base),
             Entry {
                 hold: hold.clone(),
                 held,
-                until: verdict_until(pr, now),
+                until: verdict_until(at.pr, now),
                 complete_until: None,
             },
         );
@@ -173,8 +202,11 @@ impl SettledMemo {
 
     /// Remember that both keys are marked at this head. Only a live Hold can
     /// be complete; anything else keeps nothing.
-    pub fn complete(&mut self, repo: &str, pr: u64, head_sha: &str, now: DateTime<Utc>) {
-        if let Some(entry) = self.entries.get_mut(&id(repo, pr, head_sha)) {
+    pub fn complete(&mut self, at: &PrAt<'_>, now: DateTime<Utc>) {
+        let Some(base) = at.base() else {
+            return;
+        };
+        if let Some(entry) = self.entries.get_mut(&id(at, base)) {
             if entry.held.is_some() && entry.until > now {
                 entry.complete_until = Some(now + TimeDelta::minutes(COMPLETE_MINUTES));
             }
@@ -182,16 +214,18 @@ impl SettledMemo {
     }
 
     /// Drop expired verdicts and, when `current` is given, `repo`'s verdicts
-    /// whose `(pr, head)` is not in it: a closed PR or a replaced head.
+    /// whose `(pr, head, base)` is not in it: a closed PR, a replaced head or
+    /// a retargeted base.
     pub fn prune(
         &mut self,
         repo: &str,
         now: DateTime<Utc>,
-        current: Option<&HashSet<(u64, String)>>,
+        current: Option<&HashSet<(u64, String, Option<String>)>>,
     ) {
-        self.entries.retain(|(r, pr, head), entry| {
+        self.entries.retain(|(r, pr, head, base), entry| {
             entry.until > now
-                && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
+                && (r != repo
+                    || current.is_none_or(|c| c.contains(&(*pr, head.clone(), Some(base.clone())))))
         });
     }
 
@@ -209,17 +243,18 @@ impl SettledMemo {
 }
 
 /// A [`PrSource`] that answers from [`SettledMemo`] where it can and settles
-/// what it reads. It also keeps the `(pr, head)` of every PR its listing
-/// served, so a pass can tell a PR the forge no longer lists open at that
-/// head from one it merely could not read.
+/// what it reads. It also keeps the `(pr, head, base)` of every PR its
+/// listing served, so a pass can tell a PR the forge no longer lists open at
+/// that head and base from one it merely could not read.
 pub(super) struct Remembered<'a> {
     inner: &'a dyn PrSource,
     memory: &'a Mutex<LaneMemory>,
     repo: &'a str,
     lane_session: Option<&'a str>,
     clock: &'a dyn Fn() -> DateTime<Utc>,
-    /// `pr -> head` (lowercase) of every PR the listing served this pass.
-    heads: RefCell<HashMap<u64, String>>,
+    /// `pr -> (head lowercase, base)` of every PR the listing served this
+    /// pass; a blank base is `None`.
+    listed: RefCell<HashMap<u64, (String, Option<String>)>>,
     /// PRs answered from memory with no forge read this pass.
     settled: Cell<usize>,
     /// PRs with at least one forge read this pass.
@@ -240,18 +275,29 @@ impl<'a> Remembered<'a> {
             repo,
             lane_session,
             clock,
-            heads: RefCell::default(),
+            listed: RefCell::default(),
             settled: Cell::new(0),
             read: RefCell::default(),
         }
     }
 
-    /// The `(pr, head)` (head lowercase) of every PR the listing served.
+    /// The `(pr, head)` (head lowercase) of every PR the listing served —
+    /// what the attempt ledger and the backoffs are keyed on.
     pub(super) fn listed(&self) -> HashSet<(u64, String)> {
-        self.heads
+        self.listed
             .borrow()
             .iter()
-            .map(|(pr, head)| (*pr, head.clone()))
+            .map(|(pr, (head, _))| (*pr, head.clone()))
+            .collect()
+    }
+
+    /// The `(pr, head, base)` of every PR the listing served — what the
+    /// settled verdicts are keyed on.
+    pub(super) fn listed_at_bases(&self) -> HashSet<(u64, String, Option<String>)> {
+        self.listed
+            .borrow()
+            .iter()
+            .map(|(pr, (head, base))| (*pr, head.clone(), base.clone()))
             .collect()
     }
 
@@ -266,13 +312,14 @@ impl<'a> Remembered<'a> {
         self.read.borrow().len()
     }
 
-    /// The head `pr` was listed at this pass; `None` when it was not listed
-    /// or was listed without one (nothing to key a verdict on).
-    fn head_of(&self, pr: u64) -> Option<String> {
-        self.heads
+    /// Where `pr` was listed this pass: its head (never blank) and its base
+    /// (`None`: the listing showed no base ref, #15877). `None` when it was
+    /// not listed or was listed without a head — nothing to key a verdict on.
+    fn listed_at(&self, pr: u64) -> Option<(String, Option<String>)> {
+        self.listed
             .borrow()
             .get(&pr)
-            .filter(|h| !h.is_empty())
+            .filter(|(head, _)| !head.is_empty())
             .cloned()
     }
 }
@@ -280,22 +327,35 @@ impl<'a> Remembered<'a> {
 impl PrSource for Remembered<'_> {
     fn open_prs(&self) -> Vec<OpenPr> {
         let prs = self.inner.open_prs();
-        self.heads.borrow_mut().extend(
-            prs.iter()
-                .map(|p| (p.number, p.head_sha.to_ascii_lowercase())),
-        );
+        self.listed.borrow_mut().extend(prs.iter().map(|p| {
+            (
+                p.number,
+                (
+                    p.head_sha.to_ascii_lowercase(),
+                    p.base_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(str::to_string),
+                ),
+            )
+        }));
         prs
     }
 
     fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        let Some(head) = self.head_of(pr) else {
+        let Some((head, base)) = self.listed_at(pr) else {
             self.read.borrow_mut().insert(pr);
             return self.inner.files(pr, hold);
         };
         let now = (self.clock)();
-        let recalled = lock(self.memory)
-            .settled
-            .recall(self.repo, pr, &head, hold, now);
+        let at = PrAt {
+            repo: self.repo,
+            pr,
+            head_sha: &head,
+            base_ref: base.as_deref(),
+        };
+        let recalled = lock(self.memory).settled.recall(&at, hold, now);
         match recalled {
             // No file to scan is `Clear` to selection: the PR is passed over
             // and its comments are not read.
@@ -307,11 +367,10 @@ impl PrSource for Remembered<'_> {
             Recall::Unknown => {}
         }
         self.read.borrow_mut().insert(pr);
-        // An `Err` returns here with nothing kept.
+        // An `Err` returns here with nothing kept; so does a PR without a
+        // base (`settle` keeps nothing it cannot key).
         let files = self.inner.files(pr, hold)?;
-        lock(self.memory)
-            .settled
-            .settle(self.repo, pr, &head, hold, &files, now);
+        lock(self.memory).settled.settle(&at, hold, &files, now);
         Ok(files)
     }
 
@@ -319,15 +378,22 @@ impl PrSource for Remembered<'_> {
         self.read.borrow_mut().insert(pr);
         // An `Err` returns here with nothing kept.
         let comments = self.inner.trusted_comments(pr)?;
-        if let Some(head) = self.head_of(pr) {
-            let built_here = self
-                .lane_session
-                .is_some_and(|lane| builder_sessions(&comments).iter().any(|b| b == lane));
-            if !built_here && missing_keys(&comments, &head).is_empty() {
-                lock(self.memory)
-                    .settled
-                    .complete(self.repo, pr, &head, (self.clock)());
-            }
+        let Some((head, base)) = self.listed_at(pr) else {
+            return Ok(comments);
+        };
+        let built_here = self
+            .lane_session
+            .is_some_and(|lane| builder_sessions(&comments).iter().any(|b| b == lane));
+        // With no base there is nothing to mark complete: the PR is read
+        // again next tick.
+        if !built_here && missing_keys(&comments, &head).is_empty() {
+            let at = PrAt {
+                repo: self.repo,
+                pr,
+                head_sha: &head,
+                base_ref: base.as_deref(),
+            };
+            lock(self.memory).settled.complete(&at, (self.clock)());
         }
         Ok(comments)
     }

@@ -409,21 +409,23 @@ impl LaneMemory {
         }
     }
 
-    /// Drop expired backoffs and settled verdicts and, when `current` is
-    /// given, `repo`'s per-PR backoffs and verdicts whose `(pr, head)` is
-    /// not in it (critique A10).
+    /// Drop expired backoffs and settled verdicts and, when the sets are
+    /// given, `repo`'s per-PR backoffs whose `(pr, head)` is not in
+    /// `current` and verdicts whose `(pr, head, base)` is not in
+    /// `at_bases` (critique A10).
     pub fn prune(
         &mut self,
         repo: &str,
         now: DateTime<Utc>,
         current: Option<&HashSet<(u64, String)>>,
+        at_bases: Option<&HashSet<(u64, String, Option<String>)>>,
     ) {
         self.pin_backoff.retain(|_, until| *until > now);
         self.key_backoff.retain(|_, until| *until > now);
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
-        self.settled.prune(repo, now, current);
+        self.settled.prune(repo, now, at_bases);
     }
 
     /// Records kept for `path` because their save failed.

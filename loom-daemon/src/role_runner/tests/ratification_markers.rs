@@ -34,6 +34,7 @@ impl PrSource for Prs {
             number: 7,
             author: self.author.into(),
             head_sha: HEAD.into(),
+            base_ref: Some("main".into()),
         }]
     }
     fn files(
@@ -1123,12 +1124,20 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let reader = dir.path().join("reader");
     std::fs::create_dir(&reader).unwrap();
+    // The conditional reader (#15877): one `--include` request per page, the
+    // page named in the URL, each answered with a `200` and an ETag.
     let program = test_support::stub(
         dir.path(),
         "gh-comments",
-        r#"test "$1" = api && test "$2" = 'repos/o/r/issues/7/comments?per_page=100' && test "$3" = --paginate || exit 64
-cat "${0%/*}/reply"
-test ! -f "${0%/*}/failed""#,
+        r#"test "$1" = api && test "$2" = --include || exit 64
+case "$3" in
+  'repos/o/r/issues/7/comments?per_page=100&page=1') p=reply1 ;;
+  'repos/o/r/issues/7/comments?per_page=100&page=2') p=reply2 ;;
+  *) exit 64 ;;
+esac
+test ! -f "${0%/*}/failed" || exit 1
+printf 'HTTP/2.0 200 OK\r\nEtag: W/"c1"\r\n\r\n'
+cat "${0%/*}/$p""#,
     );
     let _routing = test_routing::install_with_program(
         test_routing::TestRouting {
@@ -1165,48 +1174,96 @@ test ! -f "${0%/*}/failed""#,
         "user":{"login":"fixture-owner","type":"User"}, "author_association":"OWNER", "body":null
     }]);
     let bare_row = json!([{"message":"incomplete comment record"}]);
-    let run =
-        |label, listing: String, failed: bool, expected_pins: &[&str], expected_unreadable| {
-            std::fs::write(dir.path().join("reply"), listing).unwrap();
-            let failure = dir.path().join("failed");
-            if failed {
-                std::fs::write(&failure, "").unwrap();
-            }
-            let instructions = CountingInstr {
-                private: Some(true),
-                ..Default::default()
-            };
-            let sink = Sink::default();
-            let mut runner = ok_runner();
-            let (_, _, unreadable) =
-                run_lane_stats(&cfg, None, "o/r", &source, &instructions, &sink, &mut runner);
-            if failed {
-                std::fs::remove_file(failure).unwrap();
-            }
-            assert_eq!(unreadable, expected_unreadable, "{label}: unreadable PRs");
-            assert_eq!(*instructions.fetches.borrow(), expected_pins, "{label}: instructions");
-            assert_eq!(
-                *instructions.visibility.borrow(),
-                u32::from(expected_pins.contains(&"market.md")),
-                "{label}: visibility reads"
-            );
-            assert_eq!(runner.calls as usize, expected_pins.len(), "{label}: sessions");
-            assert_eq!(sink.posted.borrow().len(), expected_pins.len(), "{label}: marker posts");
+    // A full first page (100 rows, the rest untrusted chatter) is what makes
+    // the reader go on to page two.
+    let full = |rows: serde_json::Value| {
+        let mut page = rows.as_array().cloned().unwrap();
+        while page.len() < crate::forge_pull_listing::PER_PAGE {
+            page.push(json!({"user":{"login":"stranger","type":"User"},
+                "author_association":"NONE","body":"chatter"}));
+        }
+        serde_json::Value::Array(page)
+    };
+    let run = |label,
+               page_one: String,
+               page_two: Option<String>,
+               failed: bool,
+               expected_pins: &[&str],
+               expected_unreadable| {
+        std::fs::write(dir.path().join("reply1"), page_one).unwrap();
+        std::fs::write(dir.path().join("reply2"), page_two.unwrap_or_else(|| "[]".into())).unwrap();
+        let failure = dir.path().join("failed");
+        if failed {
+            std::fs::write(&failure, "").unwrap();
+        }
+        let instructions = CountingInstr {
+            private: Some(true),
+            ..Default::default()
         };
+        let sink = Sink::default();
+        let mut runner = ok_runner();
+        let (_, _, unreadable) =
+            run_lane_stats(&cfg, None, "o/r", &source, &instructions, &sink, &mut runner);
+        if failed {
+            std::fs::remove_file(failure).unwrap();
+        }
+        assert_eq!(unreadable, expected_unreadable, "{label}: unreadable PRs");
+        assert_eq!(*instructions.fetches.borrow(), expected_pins, "{label}: instructions");
+        assert_eq!(
+            *instructions.visibility.borrow(),
+            u32::from(expected_pins.contains(&"market.md")),
+            "{label}: visibility reads"
+        );
+        assert_eq!(runner.calls as usize, expected_pins.len(), "{label}: sessions");
+        assert_eq!(sink.posted.borrow().len(), expected_pins.len(), "{label}: marker posts");
+    };
     let both = ["ee.md", "market.md"];
-    run("empty listing", "[]".into(), false, &both, 0);
-    run("readable ordinary and untrusted rows", ordinary.to_string(), false, &both, 0);
-    run("trusted marker", marked.to_string(), false, &["ee.md"], 0);
-    run("failed read", marked.to_string(), true, &[], 1);
-    run("invalid later page", format!("{marked}\n[{{"), false, &[], 1);
-    run("malformed row", bare_row.to_string(), false, &[], 1);
-    run("trusted row without a readable body", missing_body.to_string(), false, &[], 1);
+    run("empty listing", "[]".into(), None, false, &both, 0);
     run(
-        "valid marker before malformed row",
-        format!("{marked}\n{missing_body}"),
+        "readable ordinary and untrusted rows",
+        ordinary.to_string(),
+        None,
+        false,
+        &both,
+        0,
+    );
+    run("trusted marker", marked.to_string(), None, false, &["ee.md"], 0);
+    run("failed read", marked.to_string(), None, true, &[], 1);
+    // A torn second page fails the whole read closed, even after a good one.
+    run(
+        "invalid later page",
+        full(marked.clone()).to_string(),
+        Some("[{".into()),
         false,
         &[],
         1,
+    );
+    run("malformed row", bare_row.to_string(), None, false, &[], 1);
+    run(
+        "trusted row without a readable body",
+        missing_body.to_string(),
+        None,
+        false,
+        &[],
+        1,
+    );
+    // A valid marker on page one does not rescue a malformed row on page two.
+    run(
+        "valid marker before malformed row",
+        full(marked.clone()).to_string(),
+        Some(missing_body.to_string()),
+        false,
+        &[],
+        1,
+    );
+    // The marker on page two of a full history is still found and read.
+    run(
+        "marker on the second page",
+        full(json!([])).to_string(),
+        Some(marked.to_string()),
+        false,
+        &["ee.md"],
+        0,
     );
 }
 
@@ -1311,6 +1368,7 @@ impl PrSource for Feed {
             number: 7,
             author: self.author.into(),
             head_sha: self.head.replace(String::new()),
+            base_ref: Some("main".into()),
         }]
     }
     fn files(
@@ -2023,6 +2081,9 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
     let reader = dir.path().join("reader");
     std::fs::create_dir(&reader).unwrap();
     let calls = dir.path().join("calls");
+    // The comment history is the conditional reader's (#15877): one
+    // `--include` request per page, the page named in the URL, each answered
+    // with a `200` and an ETag.
     let program = test_support::stub(
         dir.path(),
         "gh-status",
@@ -2031,7 +2092,15 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
 test "$1" = api || exit 64
 case "$2" in
   repos/o/r/pulls/98) test ! -f "${{0%/*}}/prfail" || exit 1; cat "${{0%/*}}/pr" ;;
-  'repos/o/r/issues/98/comments?per_page=100') test "$3" = --paginate || exit 64; cat "${{0%/*}}/reply"; test ! -f "${{0%/*}}/failed" ;;
+  --include)
+    case "$3" in
+      'repos/o/r/issues/98/comments?per_page=100&page=1') p=reply1 ;;
+      'repos/o/r/issues/98/comments?per_page=100&page=2') p=reply2 ;;
+      *) exit 64 ;;
+    esac
+    test ! -f "${{0%/*}}/failed" || exit 1
+    printf 'HTTP/2.0 200 OK\r\nEtag: W/"c%s"\r\n\r\n' "$p"
+    cat "${{0%/*}}/$p" ;;
   *) exit 64 ;;
 esac"#,
             calls = calls.display(),
@@ -2066,8 +2135,10 @@ esac"#,
 
     // Two pages carrying several market AND ee markers. The newest market
     // marker (the hand marker) is on page one, the newest ee marker on page
-    // two: page and listing position never decide, creation time does.
-    let page_one = json!([
+    // two: page and listing position never decide, creation time does. Page
+    // one is filled to a hundred rows with untrusted chatter, which is what
+    // makes the reader go on to page two.
+    let mut page_one = json!([
         record(3, "2026-11-20T19:14:25Z", "fixture-owner", "OWNER", "User", &hand_marker("market", "adequate-for-catalog")),
         { "id": 4, "created_at": "2026-11-20T19:20:00Z", "html_url": "u4",
           "user": {"login": "unknown[bot]", "type": "Bot"}, "author_association": "NONE",
@@ -2075,6 +2146,17 @@ esac"#,
         { "id": 5, "created_at": "2026-11-20T19:21:00Z", "html_url": "u5",
           "user": null, "author_association": "NONE", "body": lane_marker("ee") }
     ]);
+    while page_one.as_array().unwrap().len() < crate::forge_pull_listing::PER_PAGE {
+        let id = 1_000_000 + page_one.as_array().unwrap().len() as u64;
+        page_one.as_array_mut().unwrap().push(record(
+            id,
+            "2026-11-20T19:30:00Z",
+            "stranger",
+            "NONE",
+            "User",
+            "chatter",
+        ));
+    }
     let page_two = json!([
         record(
             7048105117,
@@ -2102,7 +2184,8 @@ esac"#,
         )
     ]);
     std::fs::write(dir.path().join("pr"), pr.to_string()).unwrap();
-    std::fs::write(dir.path().join("reply"), format!("{page_one}\n{page_two}")).unwrap();
+    std::fs::write(dir.path().join("reply1"), page_one.to_string()).unwrap();
+    std::fs::write(dir.path().join("reply2"), page_two.to_string()).unwrap();
 
     let head = source.pr_head(98).expect("head");
     assert_eq!(head, DROP_HEAD);
@@ -2137,12 +2220,12 @@ esac"#,
     );
 
     // A torn second page fails the whole read closed.
-    std::fs::write(dir.path().join("reply"), format!("{page_one}\n[{{")).unwrap();
+    std::fs::write(dir.path().join("reply2"), "[{").unwrap();
     assert!(source.marker_comments(98).is_err());
 
     // A verified empty listing reads as empty — both keys genuinely missing,
     // not unreadable.
-    std::fs::write(dir.path().join("reply"), "[]").unwrap();
+    std::fs::write(dir.path().join("reply1"), "[]").unwrap();
     let empty = source
         .marker_comments(98)
         .expect("empty history is readable");
@@ -2156,12 +2239,13 @@ esac"#,
           "user": {"login": "fixture-owner", "type": "User"},
           "author_association": "OWNER", "body": lane_marker("market") }
     ]);
-    std::fs::write(dir.path().join("reply"), malformed.to_string()).unwrap();
+    std::fs::write(dir.path().join("reply1"), malformed.to_string()).unwrap();
     let err = source.marker_comments(98).unwrap_err();
     assert!(err.contains("malformed"), "{err}");
 
     // A failed gh read of either endpoint is an error, never empty.
-    std::fs::write(dir.path().join("reply"), format!("{page_one}\n{page_two}")).unwrap();
+    std::fs::write(dir.path().join("reply1"), page_one.to_string()).unwrap();
+    std::fs::write(dir.path().join("reply2"), page_two.to_string()).unwrap();
     std::fs::write(dir.path().join("failed"), "").unwrap();
     assert!(source.marker_comments(98).is_err());
     std::fs::remove_file(dir.path().join("failed")).unwrap();
@@ -2171,7 +2255,7 @@ esac"#,
 
     // A malformed captured head stops the actual status command before it
     // reads comment history, even when that history is readable.
-    std::fs::write(dir.path().join("reply"), "[]").unwrap();
+    std::fs::write(dir.path().join("reply1"), "[]").unwrap();
     for invalid in [
         "".to_string(),
         "a".repeat(39),
@@ -2190,14 +2274,24 @@ esac"#,
         .to_string();
         assert!(error.contains("head could not be read") && error.contains("40-hex"), "{error}");
         let after = std::fs::read_to_string(&calls).unwrap();
-        assert_eq!(after.strip_prefix(&before), Some("api repos/o/r/pulls/98\n"));
+        let delta: Vec<&str> = after
+            .strip_prefix(&before)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("/98"))
+            .collect();
+        assert_eq!(delta, ["api repos/o/r/pulls/98"], "the head read, then nothing of PR 98");
     }
 
-    // Every forge call was a read: `gh api <endpoint>` with no method verb.
+    // Every forge call was a read: `gh api <endpoint>` with no method verb
+    // other than GET.
     let seen = std::fs::read_to_string(&calls).unwrap();
     for line in seen.lines() {
         assert!(line.starts_with("api "), "non-api call: {line}");
-        assert!(!line.contains("-X") && !line.contains("--method"), "write call: {line}");
+        assert!(!line.contains("-X"), "write call: {line}");
+        if let Some(method) = line.split("--method ").nth(1) {
+            assert!(method.starts_with("GET"), "write call: {line}");
+        }
     }
 }
 
@@ -2639,6 +2733,7 @@ mod bound {
                     number: *number,
                     author: "alice".into(),
                     head_sha: head.clone(),
+                    base_ref: Some("main".into()),
                 })
                 .collect()
         }

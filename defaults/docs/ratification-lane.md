@@ -81,7 +81,7 @@ had still paid for all of it.
 
 The verdict of the hold's `scan` depends only on the files at the PR's head
 and the repo's detector config, so the lane keeps it in the daemon's memory,
-per `(repo, PR, head)`:
+per `(repo, PR, head, base)`:
 
 | Kept | Read on a later tick |
 |---|---|
@@ -89,15 +89,21 @@ per `(repo, PR, head)`:
 | **Hold**, a key still missing | the comment history only; the scanned files are kept |
 | **Complete**: Hold, and both keys marked at this head | nothing |
 
-A PR is read from the forge again when it has a new head, when
+A PR is read from the forge again when it has a new head, when it is
+retargeted to another base (`pulls/{n}/files` is `base..head`, so a PR moved
+to another branch without a push changes its own file list), when
 `champion.ratificationPaths` / `ratificationPhrases` change, when the daemon
 restarts (the memory is not written to disk, so a new build never answers
 from an older build's verdicts), and when what is kept ages out: a verdict
 after 24 hours, plus up to six hours spread by PR number so the PRs read in
 one tick do not all expire in one tick, and a Complete after one hour. The
-ageing is what lets a retargeted base, a deleted marker or a changed trust
-policy heal without a restart. A PR that is closed or listed at another head
-is forgotten on the next tick that lists the repo.
+ageing is what lets a deleted marker or a changed trust policy heal without a
+restart. A PR that is closed or listed at another head or base is forgotten on
+the next tick that lists the repo.
+
+A PR the listing shows **without a base ref** is never answered from memory.
+It is still reviewed — its head is known — but read fresh on every tick, and
+it keeps nothing and is never Complete (#15877).
 
 Only an answer that was positively read is kept, so the lane fails closed
 exactly as before:
@@ -117,12 +123,30 @@ A stale answer can only delay a key review. It cannot let a merge through:
 Champion's ratification hold ([`ratification-hold.md`](ratification-hold.md))
 reads the PR itself and does not use this memory.
 
-The open-PR listing is the shared conditional listing (`ratification.pr_list`
-in the forge-call accounting): an unchanged page answers `304`. An idle tick
-therefore costs one conditional request per page of a hundred open PRs (a
-listing of several pages revalidates its earlier pages once more) and
-nothing per PR. A listing that cannot be read, or that has more than ten
-pages, selects nothing and forgets nothing.
+Every read is booked under its inventoried forge operation (#15877), so
+`telemetry-query github-spend` reports each as charged, `304` or failed, not
+`unmeasured`:
+
+| Read | Accounting name | Operation |
+|---|---|---|
+| open-PR listing | `ratification.pr_list` | `pr.list-open` |
+| changed-file pages | `ratification.pr_files` | `pr.diff-and-files` |
+| comment pages | `ratification.pr_comments` | `comment.list` |
+| head content of a candidate file | `ratification.raw` | `git.read-objects` |
+
+The listing and the two per-PR listings are the shared conditional reader:
+each page is one ETag'd request, an unchanged page answers `304`, and what a
+`304` replays is what the `200` served — each file record's `status` and
+`previous_filename`, and the comment rows as the forge returned them, so the
+author-trust filter runs on a replayed page exactly as on a fresh one. The
+changed-file cache keeps only those three fields per record, never the patch.
+A page that fails to read is an error whether or not an ETag was presented:
+an unread page is never a shorter list. The head-content read is a plain
+request, charged every time. An idle tick therefore costs one conditional
+request per page of a hundred open PRs (a listing of several pages
+revalidates its earlier pages once more) and nothing per PR. A listing that
+cannot be read, or that has more than ten pages, selects nothing and forgets
+nothing.
 
 The memory is per daemon. Every host that manages a repo still runs the lane
 over it, so each host reads a new head once.
