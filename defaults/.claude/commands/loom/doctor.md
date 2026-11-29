@@ -1061,17 +1061,18 @@ PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --json "$PR_FIELDS" --jq "$P
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA <<< "$PR_SNAPSHOT" || exit 1
 [ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
 git check-ref-format "refs/heads/$PR_BASE" && git fetch --no-tags origin "refs/heads/$PR_BASE" || exit 1
-[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$PR_BASE_SHA" ] || { echo "PR base moved during fetch. Stop and recheck." >&2; exit 1; }
-if [ "$BRANCH_UPDATE" = rebase ]; then git rebase "$PR_BASE_SHA"; else git merge --no-ff -m "Merge origin/$PR_BASE into $BRANCH (Doctor: update before push)" "$PR_BASE_SHA"; fi || exit 1  # conflict: resolve, add, `--continue` / `git commit --no-edit`, resume here
+# Base check (#15878): the PR's recorded base lags the live tip on a mergeable PR, so require ancestry — not equality — and update onto the fetched tip.
+BASE_TIP=$(git rev-parse --verify 'FETCH_HEAD^{commit}') && git merge-base --is-ancestor "$PR_BASE_SHA" "$BASE_TIP" || { echo "PR base moved during fetch. Stop and recheck." >&2; exit 1; }
+if [ "$BRANCH_UPDATE" = rebase ]; then git rebase "$BASE_TIP"; else git merge --no-ff -m "Merge origin/$PR_BASE into $BRANCH (Doctor: update before push)" "$BASE_TIP"; fi || exit 1  # conflict: resolve, add, `--continue` / `git commit --no-edit`, resume here
 # Workflow-lint gate (#13896): the update above — and any conflict resolution in it — can textually union two copies of one setup block, leaving a touched workflow with a duplicate step id or a duplicate mapping key. GitHub rejects such a file at validation with zero jobs, so its gate vanishes and every rollup reads green. Lint every workflow the resolved result touched BEFORE pushing; a defect — or the lint being unable to run (a stale loom-daemon without the subcommand exits non-zero) — blocks the push and any "conflict resolved" claim. Fail closed: never treat silence as a pass.
-WL_FILES=$(git diff --name-only --diff-filter=ACMR "$PR_BASE_SHA"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
+WL_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_TIP"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
 [ -z "$WL_FILES" ] || loom-daemon workflow-lint $WL_FILES || { echo "Aborting: workflow-lint failed above — resolve the defect; do not push and do not claim the conflict resolved." >&2; exit 1; }
 if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-check-gate.sh --fix-hint "then push."; then
   echo "Aborting: version-bearing files out of sync after update (see BLOCKER:/Fix:)." >&2
   exit 1
 fi
 # Discard guard (#9282): rc 0 = BLOCKED, do NOT push; report its BLOCKER:/Fix:.
-RG=0; loom-daemon forge rebase-guard --base "$PR_BASE_SHA" || RG=$?
+RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 [ "$RG" = 0 ] && exit 1
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
 PR_CURRENT=$(gh pr view "$N" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
@@ -1527,12 +1528,13 @@ PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --json "$PR_FIELDS" --jq "$P
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA <<< "$PR_SNAPSHOT" || exit 1
 [ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
 git check-ref-format "refs/heads/$PR_BASE" && git fetch --no-tags origin "refs/heads/$PR_BASE" || exit 1
-[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$PR_BASE_SHA" ] || { echo "PR base moved during fetch. Stop and recheck." >&2; exit 1; }
-if [ "$BRANCH_UPDATE" = rebase ]; then git rebase "$PR_BASE_SHA"; else git merge --no-ff -m "Merge origin/$PR_BASE into $BRANCH (Doctor: resolve conflicts)" "$PR_BASE_SHA"; fi || exit 1
+# Base check (#15878): the PR's recorded base lags the live tip on a mergeable PR, so require ancestry — not equality — and update onto the fetched tip.
+BASE_TIP=$(git rev-parse --verify 'FETCH_HEAD^{commit}') && git merge-base --is-ancestor "$PR_BASE_SHA" "$BASE_TIP" || { echo "PR base moved during fetch. Stop and recheck." >&2; exit 1; }
+if [ "$BRANCH_UPDATE" = rebase ]; then git rebase "$BASE_TIP"; else git merge --no-ff -m "Merge origin/$PR_BASE into $BRANCH (Doctor: resolve conflicts)" "$BASE_TIP"; fi || exit 1
 # Conflict: resolve each file, `git add` it, then `git commit --no-edit` (merge) or `git rebase --continue`.
 
 # Workflow-lint gate (#13896): the merge above — and any conflict resolution in it — can textually union two copies of one setup block, leaving a touched workflow with a duplicate step id or a duplicate mapping key. GitHub rejects such a file at validation with zero jobs, so its gate vanishes and every rollup reads green. Lint every workflow the resolved result touched BEFORE pushing; a defect — or the lint being unable to run (a stale loom-daemon without the subcommand exits non-zero) — blocks the push and any "conflict resolved" claim. Fail closed: never treat silence as a pass.
-WL_FILES=$(git diff --name-only --diff-filter=ACMR "$PR_BASE_SHA"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
+WL_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_TIP"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
 [ -z "$WL_FILES" ] || loom-daemon workflow-lint $WL_FILES || { echo "Aborting: workflow-lint failed above — resolve the defect; do not push and do not claim the conflict resolved." >&2; exit 1; }
 
 # Version-gate: if it fires, stop and report; never hand-bump.
@@ -1542,7 +1544,7 @@ if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-che
 fi
 
 # Discard guard (#9282): rc 0 = BLOCKED, do NOT push; report its BLOCKER:/Fix:.
-RG=0; loom-daemon forge rebase-guard --base "$PR_BASE_SHA" || RG=$?
+RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 [ "$RG" = 0 ] && exit 1
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
 
