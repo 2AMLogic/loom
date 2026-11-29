@@ -174,6 +174,66 @@ fn a_withheld_pin_failure_for_one_key_leaves_the_other_dispatched() {
     assert!(r.calls.is_empty());
 }
 
+/// #15928: the lane's plain reads are `Hygiene` reads. With every reader at
+/// its headroom reserve the router sheds them — no request — and each fails
+/// closed: a shed pin resolution, instruction fetch or head content is an
+/// `Err` carrying the shed marker, a shed visibility is `None` (the market
+/// prompt then reads as public), and `dispatch` over a shed pin fails the key
+/// closed as `AttemptFailure::Pin` without launching a session.
+#[test]
+fn a_shed_plain_read_fails_closed_and_a_shed_pin_launches_nothing() {
+    use crate::forge_identity::{ExhaustCause, ReadClass, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{install, seen, TestRouting};
+    use crate::role_runner::ratification_dispatch::{
+        read_raw, AttemptFailure, GhInstructionSource,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let _routing = install(TestRouting {
+        decision: RouteDecision::Exhausted {
+            until: std::time::SystemTime::now() + std::time::Duration::from_secs(900),
+            cause: ExhaustCause::Budget,
+        },
+        env: DeriveEnv::default(),
+        checkout: CwdAnswer::Sole("owner/repo".into()),
+    });
+    let src = GhInstructionSource { root: root.path() };
+
+    let err = src.fetch(&pin("ee.md", EE_SHA)).unwrap_err();
+    assert!(err.contains("could not resolve keys/instructions@"), "{err}");
+    assert!(err.contains("loom-shed"), "{err}");
+    let err = read_raw(root.path(), "repos/keys/instructions/contents/ee.md?ref=x").unwrap_err();
+    assert!(err.contains("loom-shed"), "{err}");
+    assert_eq!(src.repo_is_private("owner/repo"), None, "a shed visibility is not a guess");
+    let asked: Vec<_> = seen()
+        .into_iter()
+        .map(|s| (s.op, s.class, s.shed))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("ratification.pin_commit", ReadClass::Hygiene, true),
+            ("ratification.raw", ReadClass::Hygiene, true),
+            ("ratification.repo_private", ReadClass::Hygiene, true),
+        ]
+    );
+
+    let mut r = Recorder::default();
+    let d = dispatch(
+        Some(&pin("ee.md", EE_SHA)),
+        Some(&pin("market.md", MKT_SHA)),
+        "owner/repo",
+        PR_REF,
+        &src,
+        &mut r,
+    );
+    assert!(matches!(d.ee, Some(KeyOutcome::FailedClosed(_))));
+    assert!(matches!(d.market, Some(KeyOutcome::FailedClosed(_))));
+    assert_eq!(d.failure(Key::Ee), Some(&AttemptFailure::Pin));
+    assert_eq!(d.failure(Key::Market), Some(&AttemptFailure::Pin));
+    assert!(r.calls.is_empty(), "no session is launched on a shed pin");
+}
+
 /// Issue #13749: the production runner rejects a role name that
 /// `resolve_and_admit` does not know, which the `Recorder` stub never
 /// exercised. This runner applies the real admission to each role name the

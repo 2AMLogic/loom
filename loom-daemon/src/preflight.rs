@@ -169,11 +169,7 @@ pub fn episode_id() -> String {
 }
 
 fn git_out(worktree: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(worktree)
-        .output()
-        .ok()?;
+    let out = crate::git_utils::git_run(worktree, args).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

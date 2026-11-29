@@ -2088,11 +2088,7 @@ pub fn resolve_interval_for_role_with_source(
     spec: &RoleSpec,
     config: &RoleRunnerConfig,
 ) -> (Duration, IntervalSource) {
-    if let Some(secs) = std::env::var(ROLE_RUNNER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-    {
+    if let Some(secs) = crate::env_flag::env_positive(ROLE_RUNNER_INTERVAL_ENV) {
         return (Duration::from_secs(secs), IntervalSource::Env);
     }
     if let Some(secs) = config.interval_secs {
@@ -2209,10 +2205,7 @@ pub fn log_role_runner_disabled(repo_root: &Path, config: &RoleRunnerConfig) {
 /// forbidden from producing anything.
 #[must_use]
 pub fn resolve_architect_max_proposals(config: &RoleRunnerConfig) -> u64 {
-    std::env::var(ARCHITECT_MAX_PROPOSALS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ARCHITECT_MAX_PROPOSALS_ENV)
         .or(config.architect_max_proposals)
         .unwrap_or(DEFAULT_ARCHITECT_MAX_PROPOSALS)
 }
@@ -2261,10 +2254,7 @@ pub fn default_max_concurrent() -> usize {
 /// alone, bound how many agents this daemon can have running.
 #[must_use]
 pub fn resolve_max_concurrent(config: &RoleRunnerConfig) -> usize {
-    std::env::var(ROLE_RUNNER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(ROLE_RUNNER_MAX_CONCURRENT_ENV)
         .or(config.max_concurrent)
         .unwrap_or_else(default_max_concurrent)
 }
@@ -2904,8 +2894,7 @@ pub fn observe_and_fire_idle(
             let tick_start = Instant::now();
             let joined = tokio::task::spawn_blocking(move || {
                 let mut runner = ScriptRoleInvocationRunner::new(run_root.clone());
-                // Cross-host collision detection (#4623) — detection only.
-                invoke_with_collision_probe(&mut runner, &run_root, name, &prompt, interval).outcome
+                run_idle_invocation(&mut runner, &run_root, name, &prompt, interval)
             })
             .await;
             let elapsed = tick_start.elapsed();
@@ -2972,6 +2961,75 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
         ratification_lane::tick_for_root(root, runner);
     }
     invocation
+}
+
+/// Run one idle-triggered role tick on the blocking thread and close its
+/// telemetry (#15910): the collision-probed invocation, then the durable
+/// `role_tick.outcome` record and the `loom.runtime.usage` /
+/// `loom.runtime.usage_missing` span under the tick's `loom.role_attempt`
+/// root — the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Before this helper the idle path
+/// kept only `.outcome` and discarded the trace, so an `onIdle` role (hermit,
+/// architect) reached the store as `loom.role_attempt` roots and
+/// `loom.runtime.run` spans that no usage record of either kind and no
+/// `role_tick.outcome` record ever named. Returns the outcome for
+/// [`log_outcome_for_root`].
+///
+/// **Must run on a blocking thread** ([`invoke_with_collision_probe`] shells
+/// out to `gh`; the emit scans transcripts and appends to journals).
+fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
+    runner: &mut R,
+    root: &Path,
+    role: &'static str,
+    prompt: &str,
+    interval: Duration,
+) -> RoleTickOutcome {
+    let started_at = begin_role_tick();
+    let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    close_role_tick(root, role, started_at, invocation)
+}
+
+/// Capture what a tick's close-of-tick telemetry needs **before** its launch
+/// (#15910, #15920), on the thread that runs the invocation: the start
+/// instant the usage read attributes by, and a clean slate for the gate
+/// listing the tick reads, so a listing an earlier tick on this thread read
+/// never rides this tick's `pick.decision`. Paired with `close_role_tick`
+/// after the invocation.
+fn begin_role_tick() -> chrono::DateTime<chrono::Utc> {
+    let started_at = chrono::Utc::now();
+    crate::observability::pick_decision::clear_gate_listings();
+    started_at
+}
+
+/// Close one role tick's telemetry (#15910, #15920) from the full invocation
+/// — the runner's `ResolvedLaunch`, `RoleTrace` and unlaunched failure, never
+/// just the outcome: the durable `role_tick.outcome` record and the
+/// `loom.runtime.usage` / `loom.runtime.usage_missing` span under the tick's
+/// `loom.role_attempt` root, the same close-of-tick emit
+/// ([`crate::role_tick_telemetry::emit_for_tick_correlated`]) the interval
+/// path performs in `concurrent_dispatch`. Returns the outcome for the
+/// caller.
+///
+/// Best-effort: the emit logs and swallows its own write failures, so a
+/// telemetry hiccup never changes the outcome a caller reports. **Blocking**
+/// (the emit scans transcripts and appends to journals).
+fn close_role_tick(
+    root: &Path,
+    role: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    invocation: invocation::InvocationOutcome,
+) -> RoleTickOutcome {
+    crate::role_tick_telemetry::emit_for_tick_correlated(
+        root,
+        role,
+        started_at,
+        &invocation.outcome,
+        invocation.resolved,
+        invocation.trace,
+        invocation.unlaunched,
+    );
+    invocation.outcome
 }
 
 /// Render a caught panic payload (`Box<dyn Any + Send>`, as produced by
@@ -3847,10 +3905,13 @@ use skip_counters::{
 pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
-// `role_runner/ratification_lane.rs`.
+// `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
+// `role_runner/ratification_gate.rs` (#15870).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
+pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_settled;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

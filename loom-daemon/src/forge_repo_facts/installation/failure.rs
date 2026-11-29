@@ -16,7 +16,7 @@
 //!   comes from the refused bucket and not from the host's ambient token.
 
 use crate::forge_bucket_book::Resource;
-use crate::forge_identity::{Failure, IdentityRole};
+use crate::forge_identity::{Evidence, Failure, IdentityRole};
 use crate::forge_listing::HttpResponse;
 use crate::rate_limit_breaker::report::FailureContext;
 
@@ -84,13 +84,24 @@ fn reader_failure(refusal: &Refusal<'_>) -> Option<Failure> {
     )
     .filter(Failure::is_app_wide);
     classified.or_else(|| {
-        // A rate limit named only in the body (no telling stderr or header).
+        // A rate limit `classify_failure` did not name: said only by the
+        // body, or by headers on a status that is not a 403 or 429. The
+        // status is the refusal's own either way, so the WARN names it.
         let r = r.filter(|r| super::is_rate_limited(r, refusal.stderr))?;
         let reset = r
             .ratelimit
             .reset_epoch
             .and_then(crate::forge_identity::epoch_time);
-        Some(Failure::rate_limited(Resource::Core).with_reset(reset))
+        let evidence = if crate::rate_limit_breaker::indicates_rate_limit(&r.body) {
+            Evidence::Body
+        } else {
+            Evidence::Unattributed
+        };
+        Some(
+            Failure::rate_limited(Resource::Core)
+                .with_reset(reset)
+                .attributed(Some(r.status), evidence),
+        )
     })
 }
 
@@ -117,4 +128,121 @@ fn report_writer(req: &Request<'_>, refusal: &Refusal<'_>) {
         response_head: refusal.head.map(str::to_string),
     };
     crate::rate_limit_breaker::global_observe_failure_ctx(&text, SNAPSHOT_CALLER, ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+    use crate::forge_identity::{scoped_note, ResetSource};
+    use crate::forge_listing::parse_http_response;
+
+    fn parsed(raw: &str) -> HttpResponse {
+        parse_http_response(raw).expect("a parseable response")
+    }
+
+    fn failure_of(response: Option<&HttpResponse>, stderr: &str) -> Option<Failure> {
+        reader_failure(&Refusal {
+            response,
+            stderr,
+            head: None,
+        })
+    }
+
+    /// The scoped WARN's parenthesis, with nothing consultable for the end.
+    fn note(failure: Failure) -> String {
+        scoped_note(
+            "940033",
+            failure,
+            "acme",
+            ResetSource::Default,
+            false,
+            UNIX_EPOCH + Duration::from_secs(1_900_000_000),
+        )
+    }
+
+    /// A rate limit only the body names reaches the fallback with the
+    /// refusal's status in hand: the WARN prints it, not `-` (#15932).
+    #[test]
+    fn a_body_only_rate_limit_is_withdrawn_with_its_status() {
+        let r = parsed(
+            "HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"API rate limit exceeded for installation ID 1.\"}",
+        );
+        let failure = failure_of(Some(&r), "gh: Forbidden (HTTP 403)").unwrap();
+        assert!(
+            matches!(
+                failure,
+                Failure::RateLimited {
+                    http_status: Some(403),
+                    evidence: Evidence::Body,
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(
+            note(failure),
+            "end from default; refusal reported remaining=- reset=-; http=403 evidence=body"
+        );
+    }
+
+    /// The fallback's header branches (a status the classifier does not act
+    /// on) carry the status too; with no body text to attribute, the failure
+    /// stays `unattributed` rather than claiming the body's word.
+    #[test]
+    fn a_header_only_fallback_carries_the_status_without_claiming_the_body() {
+        let reset = 1_900_000_500_i64;
+        let exhausted = parsed(&format!(
+            "HTTP/2.0 404 Not Found\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: {reset}\r\n\r\n{{\"message\":\"Not Found\"}}"
+        ));
+        let failure = failure_of(Some(&exhausted), "gh: Not Found (HTTP 404)").unwrap();
+        assert!(
+            matches!(
+                failure,
+                Failure::RateLimited {
+                    http_status: Some(404),
+                    evidence: Evidence::Unattributed,
+                    reset: Some(_),
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(
+            note(failure),
+            format!(
+                "end from default; refusal reported remaining=- reset={reset}; \
+                 http=404 evidence=unattributed"
+            )
+        );
+        let retry =
+            parsed("HTTP/2.0 404 Not Found\r\nRetry-After: 60\r\n\r\n{\"message\":\"Not Found\"}");
+        let failure = failure_of(Some(&retry), "gh: Not Found (HTTP 404)").unwrap();
+        let retry_note = note(failure);
+        assert!(retry_note.ends_with("; http=404 evidence=unattributed"), "{retry_note}");
+    }
+
+    /// A rate limit the stderr names never reaches the fallback: the
+    /// classifier attributes it, with the same status.
+    #[test]
+    fn a_stderr_rate_limit_is_attributed_by_the_classifier_with_its_status() {
+        let r = parsed("HTTP/2.0 403 Forbidden\r\n\r\n{}");
+        let failure =
+            failure_of(Some(&r), "gh: API rate limit exceeded for installation ID 1 (HTTP 403)")
+                .unwrap();
+        assert!(
+            matches!(
+                failure,
+                Failure::RateLimited {
+                    http_status: Some(403),
+                    evidence: Evidence::Text,
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
+    }
 }
