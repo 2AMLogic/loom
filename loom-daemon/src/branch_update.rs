@@ -51,7 +51,6 @@
 
 use crate::script_helpers::now_epoch_secs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -254,12 +253,7 @@ fn write_cache(path: &Path, nwo: &str, now: u64, settings: MergeSettings) {
 // ---------------------------------------------------------------------------
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = crate::git_utils::git_run(dir, args).ok()?;
     if !out.status.success() {
         return None;
     }
