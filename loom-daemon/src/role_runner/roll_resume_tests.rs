@@ -287,3 +287,329 @@ fn a_role_claim_relabeled_after_the_stop_is_not_the_paused_runs() {
     // No stop time and no breadcrumb time: nothing to compare with.
     claim_still_ours(Path::new("/nonexistent"), Path::new("/bin/false"), &claim, None).unwrap();
 }
+
+// ------------------------------------------------------------------------
+// Close-of-tick telemetry on a resumed tick (#15920)
+// ------------------------------------------------------------------------
+
+/// Point a resumed tick's telemetry reads at `tmp`: the role-tick journal at
+/// its default path under the root (no host override), and a private Claude
+/// projects dir, so the emit's transcript scan never reads the host's own.
+fn stage_tick_env(tmp: &Path) -> crate::env_test_support::EnvGuard {
+    let config = tmp.join("claude-config");
+    std::fs::create_dir_all(&config).unwrap();
+    crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", &config)
+        .and_set(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV, None)
+}
+
+/// The `role_tick.outcome` records written to `root`'s role-tick journal.
+fn tick_records(root: &Path) -> Vec<crate::telemetry::RoleTickOutcomeRecord> {
+    crate::sweep_outcomes::read_all_role_tick_outcomes(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(root),
+    )
+}
+
+/// Wait for a resumed run to end, whether `launch` handed back a handle still
+/// running, one that had already ended, or reported the failure itself.
+fn settled(launched: std::result::Result<RoleResumeHandle, RollResumeRefusal>) -> RoleResumeState {
+    match launched {
+        Ok(mut handle) => {
+            assert!(wait_for_condition(60_000, || handle.state() != RoleResumeState::Running));
+            handle.state()
+        }
+        Err(refusal) => {
+            assert_eq!(refusal.reason, REASON_RESUME_FAILED, "{refusal}");
+            RoleResumeState::Failed(refusal.detail)
+        }
+    }
+}
+
+/// AC: a resumed tick closes its telemetry as a live tick does — exactly one
+/// `role_tick.outcome` record for the role, carrying the launch the
+/// invocation resolved rather than the bare outcome — while the handle still
+/// receives that same outcome.
+#[test]
+#[serial]
+fn a_resumed_role_run_writes_its_tick_outcome_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    enabled(&root, r#""judge""#);
+    let _env = stage_tick_env(tmp.path());
+    let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+    let (record, release) = (root.join("record.log"), root.join("release"));
+    std::fs::write(&release, "").unwrap(); // exits at once
+    let script = spawn_script(&root, &record, &release, 0);
+    let in_progress = new_in_progress_guard();
+
+    let launched =
+        launch(&spec(&root, "judge", &script, &ws.gh), &in_progress, Duration::from_secs(60));
+
+    assert_eq!(
+        settled(launched),
+        RoleResumeState::Succeeded,
+        "the handle still gets its outcome"
+    );
+    let records = tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "judge");
+    assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Success);
+    assert!(
+        records[0].model.is_some(),
+        "the emit carried the launch the invocation resolved"
+    );
+    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+}
+
+/// AC: a resumed run that ends in failure writes the same single record, and
+/// the handle still reports how it failed.
+#[test]
+#[serial]
+fn a_resumed_role_run_that_fails_writes_its_tick_outcome_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    enabled(&root, r#""judge""#);
+    let _env = stage_tick_env(tmp.path());
+    let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+    let (record, release) = (root.join("record.log"), root.join("release"));
+    std::fs::write(&release, "").unwrap(); // exits at once
+    let script = spawn_script(&root, &record, &release, 3);
+    let in_progress = new_in_progress_guard();
+
+    let launched =
+        launch(&spec(&root, "judge", &script, &ws.gh), &in_progress, Duration::from_secs(60));
+
+    assert!(
+        matches!(settled(launched), RoleResumeState::Failed(_)),
+        "the handle still reports the failure"
+    );
+    let records = tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "judge");
+    assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Failure);
+    assert!(records[0].detail.is_some(), "the record says how it failed");
+    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+}
+
+/// AC: a resume refused before anything is spawned still emits, carrying the
+/// class its refusal site noted — the unlaunched half of the capture, not
+/// just the outcome.
+#[test]
+#[serial]
+fn a_resume_refused_before_its_spawn_writes_an_unlaunched_outcome_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    enabled(&root, r#""judge""#);
+    let _env = stage_tick_env(tmp.path());
+    let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+    let (record, release) = (root.join("record.log"), root.join("release"));
+    let script = spawn_script(&root, &record, &release, 0);
+    let in_progress = new_in_progress_guard();
+    // The saved session belongs to another runtime than the one the role
+    // resolves to (`spawn_bin` makes that `claude`).
+    let mut spec = spec(&root, "judge", &script, &ws.gh);
+    spec.launch.runtime = "opencode".to_string();
+
+    let launched = launch(&spec, &in_progress, Duration::from_secs(60));
+
+    assert!(matches!(settled(launched), RoleResumeState::Failed(_)));
+    let records = tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "judge");
+    assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Failure);
+    assert_eq!(records[0].failure_class.as_deref(), Some("resume-refused"));
+    assert!(!record.exists(), "nothing was spawned");
+}
+
+/// A spawn script standing in for a resumed Claude session, well enough for
+/// the tick's usage read: it lands a transcript for the role during the tick
+/// — the head names `/loom:judge`, one assistant record carries usage — then
+/// exits 0. The stamp is full precision (`%N`, nine fractional digits, which
+/// `parse_from_rfc3339` accepts): the tick's window opens at a nanosecond
+/// `started_at`, so a millisecond-truncated stamp could sort *before* the
+/// window and be excluded. Full precision makes that hazard structurally
+/// absent rather than improbable (#15920 review).
+fn transcript_spawn_script(root: &Path, transcript: &Path) -> PathBuf {
+    let script = root.join("fake-role-transcript-spawn.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\nmkdir -p \"{}\"\nts=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\ncat > \
+             \"{}\" <<EOF\n{{\"type\":\"user\",\"timestamp\":\"$ts\",\"message\":{{\"role\":\"user\",\
+             \"content\":\"<command-message>loom:judge</command-message>\\n<command-name>/loom:judge</\
+             command-name>\\n<command-args></command-args>\"}}}}\n{{\"type\":\"assistant\",\
+             \"timestamp\":\"$ts\",\"message\":{{\"model\":\"claude-sonnet-5\",\"usage\":{{\
+             \"input_tokens\":900,\"output_tokens\":120}}}}}}\nEOF\nexit 0\n",
+            transcript.parent().unwrap().display(),
+            transcript.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// What the tick's usage read had to work with, for a failed attribution:
+/// the record's window, the transcript the fixture wrote (listing, mtime,
+/// contents), the env the read resolves its projects dir from, and the role
+/// log the usage runtime is read from. A red here names its own cause rather
+/// than leaving a `None` to be guessed at (#15920 review).
+fn attribution_evidence(
+    root: &Path,
+    transcript: &Path,
+    record: &crate::telemetry::RoleTickOutcomeRecord,
+) -> String {
+    let dir = transcript.parent().unwrap();
+    let listing = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    let mtime = e.metadata().and_then(|m| m.modified()).ok();
+                    format!("{} mtime={mtime:?}", e.path().display())
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let role_log = crate::role_runner::role_log_path(&root.join(".loom").join("logs"), "judge");
+    format!(
+        "record: started_at={} duration_sec={} result={:?} runtime={:?}\n\
+         now={}\n\
+         CLAUDE_CONFIG_DIR={:?} projects_dir={:?} slug={}\n\
+         transcript dir {}: {listing:?}\n\
+         transcript contents: {:?}\n\
+         role log ({}): {:?}",
+        record.started_at.to_rfc3339(),
+        record.duration_sec,
+        record.result,
+        record.runtime,
+        chrono::Utc::now().to_rfc3339(),
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        crate::transcript_tokens::claude_projects_dir(),
+        crate::transcript_tokens::project_slug(root),
+        dir.display(),
+        std::fs::read_to_string(transcript),
+        role_log.display(),
+        std::fs::read_to_string(&role_log),
+    )
+}
+
+/// AC: with tracing on, the record is joined to the resumed tick's own
+/// `loom.role_attempt` root — which still carries the #11263 lineage — the
+/// usage the session spent lands as a `loom.runtime.usage` span under that
+/// root, and the join entry the launch opened is closed.
+#[test]
+#[serial]
+fn a_resumed_tick_closes_its_trace_join_entry_and_keeps_its_lineage() {
+    use crate::telemetry::trace::{journal::Journal, store::TraceStore, SpanName, SpanRecord};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    enabled(&root, r#""judge""#);
+    let _env = stage_tick_env(tmp.path());
+    // Tracing on, pointed at an exporter nothing listens on: the spans land
+    // in the local journals; nothing is sent.
+    let _enabled =
+        crate::env_test_support::EnvGuard::set(crate::observability::ENABLED_ENV, "true");
+    let _endpoint = crate::env_test_support::EnvGuard::set(
+        crate::observability::ENDPOINT_ENV,
+        "http://127.0.0.1:4318",
+    );
+    let _exporter =
+        crate::env_test_support::EnvGuard::set(crate::observability::EXPORTER_ENV, "otlp");
+    let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+    let transcript = crate::transcript_tokens::claude_projects_dir()
+        .expect("CLAUDE_CONFIG_DIR names the staged projects dir")
+        .join(crate::transcript_tokens::project_slug(&root))
+        .join("4910f978-64b9-4654-942a-dae6514e859c.jsonl");
+    let script = transcript_spawn_script(&root, &transcript);
+    let in_progress = new_in_progress_guard();
+    let spec = spec(&root, "judge", &script, &ws.gh);
+
+    let launched = launch(&spec, &in_progress, Duration::from_secs(60));
+
+    assert_eq!(settled(launched), RoleResumeState::Succeeded);
+    let records = tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    let usage = records[0].tokens_by_model.as_deref().unwrap_or_else(|| {
+        panic!(
+            "the session's own tokens are attributed to the tick\n{}",
+            attribution_evidence(&root, &transcript, &records[0])
+        )
+    });
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input, usage[0].output), (900, 120));
+    // The tick's spans: the one journal this fresh root's trace store holds.
+    let store = TraceStore::new(&root);
+    let spans: Vec<SpanRecord> = std::fs::read_dir(store.path(&root, "").parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .flat_map(|path| Journal::for_context(&path).completed().unwrap())
+        .collect();
+    let attempt = spans
+        .iter()
+        .find(|span| span.name == SpanName::RoleAttempt && span.parent_span_id.is_none())
+        .expect("the resumed tick's loom.role_attempt root");
+    assert_eq!(attempt.attributes["loom.role"], "judge");
+    let resumed_from = crate::observability::lifecycle::roll_interruption::RESUMED_FROM;
+    assert_eq!(
+        attempt.attributes[resumed_from].as_str(),
+        spec.launch.resume_of,
+        "#11263: the resumed attempt still names the run it continues"
+    );
+    let usage_spans: Vec<_> = spans
+        .iter()
+        .filter(|span| {
+            span.parent_span_id.as_ref() == Some(&attempt.context.span_id)
+                && span.name == SpanName::RuntimeUsage
+        })
+        .collect();
+    assert_eq!(usage_spans.len(), 1, "one loom.runtime.usage span under the tick root");
+    assert_eq!(usage_spans[0].attributes["loom.role"], "judge");
+    assert_eq!(usage_spans[0].attributes["loom.tokens.total"], "1020");
+    let joined = crate::sweep_outcomes::read_all_outcome_telemetry(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(&root),
+    )
+    .into_iter()
+    .find_map(|envelope| match envelope.record {
+        crate::telemetry::TelemetryRecord::RoleTickOutcome(_) => envelope.trace_context,
+        _ => None,
+    });
+    assert_eq!(joined, Some(attempt.context.clone()), "the record names the root");
+    let entry: crate::observability::runtime_usage::join::JoinEntry = serde_json::from_slice(
+        &std::fs::read(
+            root.join(crate::observability::runtime_usage::join::JOIN_DIR)
+                .join(format!(
+                    "{}-{}.json",
+                    attempt.context.trace_id.as_str(),
+                    attempt.context.span_id.as_str()
+                )),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry.role.as_deref(), Some("judge"));
+    assert!(entry.ended_at.is_some(), "the emit closed the join entry");
+    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+}
+
+/// A resume refused before its thread exists ran no tick, so it emits none.
+#[test]
+#[serial]
+fn a_resume_refused_before_its_thread_writes_no_outcome_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    enabled(&root, r#""curator""#); // `judge` is no longer listed
+    let _env = stage_tick_env(tmp.path());
+    let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+    let (record, release) = (root.join("record.log"), root.join("release"));
+    let script = spawn_script(&root, &record, &release, 0);
+    let in_progress = new_in_progress_guard();
+
+    let refusal =
+        launch(&spec(&root, "judge", &script, &ws.gh), &in_progress, Duration::from_secs(5))
+            .unwrap_err();
+
+    assert_eq!(refusal.reason, REASON_ROLE_DISABLED, "{refusal}");
+    assert!(tick_records(&root).is_empty(), "no tick ran, so nothing is emitted");
+}
