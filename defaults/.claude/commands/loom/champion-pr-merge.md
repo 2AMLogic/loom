@@ -4000,6 +4000,20 @@ Only `epic-complete-unpromoted` changes behavior here — the common
 `blocked-not-started` / `blocked-in-progress` / `not-epic` cases keep blocking
 exactly as before, so the correct common case is not weakened.
 
+**Restore vs. grant (#15942).** "All dependencies resolved" lifts
+`loom:blocked`; it never by itself grants `loom:issue`. An issue parked by the
+Curator *before* approval (`by=curator`, no `points:N`, no Champion
+evaluation) would otherwise jump straight into the Builder queue, and a split
+tracker whose last child just merged would be re-promoted (#13635). So the
+`ALL_RESOLVED=true` branch below runs the same two gates, in the same order,
+as `guide.md` → `check_and_unblock`: (1) `loom-daemon forge parent split-state
+--parent "$blocked"` — exit `1` (not split) continues; any other exit removes
+only `loom:blocked` (fail closed); (2) `was_previously_approved "$blocked"` —
+the function is inlined verbatim from `guide.md` → "Approval Archaeology"
+(`test-champion-pr-merge-unblock-gates.sh` pins the two copies byte-identical);
+`true` restores `loom:issue`, `false` removes only `loom:blocked` and the
+issue re-enters curation/approval.
+
 ```bash
 PR_NUMBER=$1
 CLOSED_ISSUE=$2
@@ -4017,6 +4031,19 @@ if [ -z "$BLOCKED_ISSUES" ]; then
   echo "No issues found blocked by #$CLOSED_ISSUE"
   exit 0
 fi
+
+# guide.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
+# check_and_unblock cannot diverge on what "previously approved" means
+# (#15942): edit both copies together; test-champion-pr-merge-unblock-gates.sh
+# fails on any drift.
+was_previously_approved() {
+  local number="$1"
+  # True if `loom:issue` appears anywhere in the issue's label event history.
+  # Per-issue /events + --paginate (#8742: repo-wide walk = ~300 calls on a
+  # miss, ~6-day horizon); ascending; existence-only, so `head -1` suffices.
+  [ -n "$(gh api --paginate "repos/{owner}/{repo}/issues/${number}/events?per_page=100" \
+    --jq ".[] | select(.event == \"labeled\" and .label.name == \"loom:issue\") | 1" 2>/dev/null | head -1)" ] && echo true || echo false
+}
 
 for blocked in $BLOCKED_ISSUES; do
   echo "Checking if #$blocked can be unblocked..."
@@ -4114,13 +4141,49 @@ for blocked in $BLOCKED_ISSUES; do
 
   if [ "$ALL_RESOLVED" = true ]; then
     echo "  All dependencies resolved - unblocking #$blocked"
-    gh issue edit "$blocked" --remove-label "loom:blocked" --add-label "loom:issue"
-    ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE)
-
-All dependencies are now resolved. This issue is ready for implementation.
+    # Resolved lifts `loom:blocked`; it never by itself grants `loom:issue`.
+    # guide.md → check_and_unblock's two gates, in its order (#15942).
+    #
+    # Split-parent gate (#13635): a tracker whose children are all closed is
+    # not work. `loom:issue` in its history can be an operator's accidental
+    # add/remove, so approval archaeology alone would promote it to a Builder.
+    # Exit 0 = split + all closed; 1 = not split; anything else = unreadable,
+    # which fails closed (no promotion).
+    split_out=$(loom-daemon forge parent split-state --parent "$blocked" 2>/dev/null); split_rc=$?
+    if [ "$split_rc" != "1" ]; then
+      gh issue edit "$blocked" --remove-label "loom:blocked"
+      if [ "$split_rc" = "0" ]; then
+        echo "  #$blocked: split parent, children all closed - loom:blocked removed, loom:issue NOT restored"
+        ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE): dependencies resolved, and this is a split tracker whose children are all closed (${split_out#SPLIT_ALL_CLOSED }). Not restoring \`loom:issue\`: the children carry the code, so a Builder has nothing to build. It re-enters intake/curation, where Curator can close it as already covered.
 
 ---
 *Automated by Champion role*"
+      else
+        echo "  #$blocked: children unreadable - loom:blocked removed, loom:issue NOT restored (fail closed)"
+        ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Could not read this issue's children, so \`loom:issue\` was not restored (fail closed); it re-enters intake/curation.
+
+---
+*Automated by Champion role*"
+      fi
+    elif [ "$(was_previously_approved "$blocked")" = "true" ]; then
+      # Approval archaeology: only an issue that carried `loom:issue` before it
+      # was blocked may have it RESTORED. Restoring re-queues it as approved.
+      gh issue edit "$blocked" --remove-label "loom:blocked" --add-label "loom:issue"
+      ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Restored \`loom:issue\` (previously approved). Ready for implementation.
+
+---
+*Automated by Champion role*"
+    else
+      # Blocked pre-approval (e.g. Curator-blocked): NOT promoted into the
+      # Builder queue — just clear loom:blocked and let it re-enter
+      # curation/approval.
+      echo "  #$blocked: not previously approved - loom:blocked removed, no loom:issue (re-enters curation/approval)"
+      gh issue edit "$blocked" --remove-label "loom:blocked"
+      ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Blocked before approval, so it re-enters curation/approval (\`loom:issue\` needs human/Champion approval).
+
+---
+*Automated by Champion role*"
+    fi
   fi
 done
 ```
