@@ -119,8 +119,10 @@ reads the PR itself and does not use this memory.
 
 The open-PR listing is the shared conditional listing (`ratification.pr_list`
 in the forge-call accounting): an unchanged page answers `304`. An idle tick
-therefore costs one conditional request per hundred open PRs and nothing per
-PR. A listing that cannot be read selects nothing and forgets nothing.
+therefore costs one conditional request per page of a hundred open PRs (a
+listing of several pages revalidates its earlier pages once more) and
+nothing per PR. A listing that cannot be read, or that has more than ten
+pages, selects nothing and forgets nothing.
 
 The memory is per daemon. Every host that manages a repo still runs the lane
 over it, so each host reads a new head once.

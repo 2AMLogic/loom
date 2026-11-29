@@ -12,7 +12,16 @@
 //!
 //! A missing, disabled or malformed `ratificationLane` block yields
 //! [`Config::disabled`]; [`find_candidates`] on a disabled config returns
-//! nothing and never touches the source.
+//! nothing and never touches the source. A file list, a candidate file or a
+//! comment history that cannot be read selects nothing and is counted
+//! ([`find_candidates_counted`]): a failed read is never taken for an empty
+//! answer (#15864).
+//!
+//! # What a tick reads
+//!
+//! [`run_lane_stats_with`] selects through [`super::ratification_settled`]
+//! (#15864): what selection positively read about a PR at its head is kept
+//! between ticks, so a PR that has not changed costs no forge read.
 //!
 //! # Key marker (wire format, emitted by [`post_markers`])
 //!
