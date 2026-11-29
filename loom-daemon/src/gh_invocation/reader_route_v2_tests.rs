@@ -6,7 +6,7 @@ use super::super::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation
 use crate::cmd_out::{CmdOutcome, Unavailable};
 use crate::forge_bucket_book::Resource;
 use crate::forge_identity::{
-    ExhaustCause, Failure, Placement, ReadClass, RouteDecision, RouteRequest,
+    Evidence, ExhaustCause, Failure, Placement, ReadClass, RouteDecision, RouteRequest,
 };
 use crate::proc_exec::Completion;
 use std::cell::RefCell;
@@ -360,6 +360,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: None,
         remaining: Some(0),
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let primary = primary_for(120);
     let secondary = Failure::RateLimited {
@@ -369,6 +371,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: Some(Duration::from_secs(10)),
         remaining: None,
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let headroom = Failure::RateLimited {
         resource: Resource::Graphql,
@@ -377,6 +381,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: None,
         remaining: Some(12),
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let classify = |stderr, status| {
         forge_identity::classify_failure_in(
