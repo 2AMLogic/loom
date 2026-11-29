@@ -4519,6 +4519,7 @@ mod prompt_cache_prefix;
 mod ratification_attempts;
 mod ratification_dispatch;
 mod ratification_markers;
+mod ratification_settled;
 mod residue_teardown;
 mod roster_fence;
 mod run_target_dir;
