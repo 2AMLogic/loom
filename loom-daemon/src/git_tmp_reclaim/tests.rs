@@ -1,28 +1,10 @@
 use super::*;
+use crate::test_git_helpers::run as git;
 use serial_test::serial;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 const HOUR: i64 = 3600;
-
-fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args([
-            "-c",
-            "user.name=loom-test",
-            "-c",
-            "user.email=loom-test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?} failed");
-}
 
 /// A real repository with one commit, repacked so `objects/pack` holds a
 /// genuine `pack-*.pack`/`.idx` pair alongside whatever debris a test adds.
@@ -320,6 +302,7 @@ fn a_real_git_child_with_cwd_in_the_repo_is_detected_and_blocks_reclaim() {
 
     // `git cat-file --batch` blocks reading stdin, so it stays alive with
     // its cwd in the repository until we close stdin.
+    // Hand-rolled on purpose: needs a live child with piped stdin; `git_out`/`run` wait for exit.
     let mut child = Command::new("git")
         .args(["cat-file", "--batch"])
         .current_dir(root)
