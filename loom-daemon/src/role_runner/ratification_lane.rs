@@ -12,7 +12,16 @@
 //!
 //! A missing, disabled or malformed `ratificationLane` block yields
 //! [`Config::disabled`]; [`find_candidates`] on a disabled config returns
-//! nothing and never touches the source.
+//! nothing and never touches the source. A file list, a candidate file or a
+//! comment history that cannot be read selects nothing and is counted
+//! ([`find_candidates_counted`]): a failed read is never taken for an empty
+//! answer (#15864).
+//!
+//! # What a tick reads
+//!
+//! [`run_lane_stats_with`] selects through [`super::ratification_settled`]
+//! (#15864): what selection positively read about a PR at its head is kept
+//! between ticks, so a PR that has not changed costs no forge read.
 //!
 //! # Key marker (wire format, emitted by [`post_markers`], #15870)
 //!
@@ -128,8 +137,10 @@ pub struct OpenPr {
 pub trait PrSource {
     fn open_prs(&self) -> Vec<OpenPr>;
     /// The PR's change list with head content, as the hold's [`ratification::scan`]
-    /// reads it.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile>;
+    /// reads it. `Err` when the list itself could not be read (#15864): an
+    /// unread list is not an empty one, and [`ratification::scan`] of no
+    /// files is `Clear`. A successfully read empty list is `Ok(vec![])`.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
     /// The PR's comments by trusted authors only. `Err` when the listing
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
@@ -308,8 +319,8 @@ pub fn find_candidates(
     find_candidates_counted(cfg, lane_session, src).0
 }
 
-/// [`find_candidates`] plus the number of PRs not selected because a candidate
-/// file or comment history was unreadable.
+/// [`find_candidates`] plus the number of PRs not selected because their file
+/// list, a candidate file or their comment history was unreadable.
 #[must_use]
 pub fn find_candidates_counted(
     cfg: &Config,
@@ -322,7 +333,21 @@ pub fn find_candidates_counted(
     let mut out = Vec::new();
     let mut unreadable = 0;
     for pr in src.open_prs() {
-        let files = src.files(pr.number, &cfg.hold);
+        let files = match src.files(pr.number, &cfg.hold) {
+            Ok(f) => f,
+            Err(reason) => {
+                // Fail closed (#15864): an unread file list says nothing
+                // about the PR, so it is counted, never read as `Clear`.
+                unreadable += 1;
+                if warn_once(pr.number, &pr.head_sha, "files-unreadable", &reason) {
+                    log::warn!(
+                        "ratification_lane: PR #{} not selected; file list unreadable: {reason}",
+                        pr.number
+                    );
+                }
+                continue;
+            }
+        };
         let detail = |path: &str| src.read_failure(pr.number, path);
         match match_state(pr.number, &pr.head_sha, &files, &cfg.hold, &detail) {
             MatchState::Hold => {}
@@ -1034,37 +1059,13 @@ pub struct LanePass {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
-}
-
-/// A [`PrSource`] that keeps the `(pr, head)` of every PR its listing
-/// served (head lowercase), so a pass can tell a PR the forge no longer
-/// lists open at that head from one it merely could not read.
-struct Listed<'a> {
-    inner: &'a dyn PrSource,
-    listed: std::cell::RefCell<std::collections::HashSet<(u64, String)>>,
-}
-
-impl PrSource for Listed<'_> {
-    fn open_prs(&self) -> Vec<OpenPr> {
-        let prs = self.inner.open_prs();
-        self.listed.borrow_mut().extend(
-            prs.iter()
-                .map(|p| (p.number, p.head_sha.to_ascii_lowercase())),
-        );
-        prs
-    }
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
-        self.inner.files(pr, hold)
-    }
-    fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
-        self.inner.trusted_comments(pr)
-    }
-    fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
-        self.inner.read_failure(pr, path)
-    }
-    fn nwo(&self) -> Option<&str> {
-        self.inner.nwo()
-    }
+    /// Open PRs answered from memory with no forge read (#15864): settled
+    /// at this head as not a ratification PR, or as one with both keys
+    /// marked.
+    pub settled: usize,
+    /// Open PRs with at least one forge read: a file list (and the head
+    /// content it leads to) or a comment history.
+    pub read: usize,
 }
 
 /// The bounded lane pass (#15315): selection exactly as
@@ -1082,6 +1083,11 @@ impl PrSource for Listed<'_> {
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
 /// still holds on this host.
+///
+/// Selection reads through [`super::ratification_settled`] (#15864): what a
+/// pass positively learned about a PR at its head is kept in `state.memory`,
+/// so a later pass reads the forge only for a PR that is new, has a new
+/// head, has a key still missing, or whose verdict has aged out.
 #[allow(clippy::too_many_arguments)]
 pub fn run_lane_stats_with(
     cfg: &Config,
@@ -1099,13 +1105,18 @@ pub fn run_lane_stats_with(
     };
     let (mut ledger, mut dirty) = load_ledger(state);
     let instructions = ratification_attempts::CachedInstructions::new(instructions, state.memory);
-    let prs = Listed {
-        inner: prs,
-        listed: std::cell::RefCell::default(),
-    };
+    let prs = super::ratification_settled::Remembered::new(
+        prs,
+        state.memory,
+        target_repo,
+        lane_session,
+        state.clock,
+    );
     let (selections, unreadable) = find_candidates_counted(cfg, lane_session, &prs);
     let mut pass = LanePass {
         unreadable,
+        settled: prs.settled(),
+        read: prs.read(),
         ..LanePass::default()
     };
     for sel in selections {
@@ -1200,7 +1211,7 @@ pub fn run_lane_stats_with(
     // never the candidates, since a PR whose file list or comments failed to
     // read this pass is still open and must keep its cap. An empty listing
     // may be a failed read, so it forgets nothing.
-    let listed = prs.listed.into_inner();
+    let listed = prs.listed();
     let listed = (!listed.is_empty()).then_some(&listed);
     let now = (state.clock)();
     dirty |= ledger.prune(now, listed);
@@ -1272,7 +1283,8 @@ pub struct TickOutcome {
     pub ran: usize,
     /// Key markers posted.
     pub posted: usize,
-    /// PRs not selected because a candidate file's head content was unreadable.
+    /// PRs not selected because their file list, a candidate file's head
+    /// content or their comment history was unreadable.
     pub unreadable: usize,
     /// Keys not posted.
     pub withheld: usize,
@@ -1280,6 +1292,10 @@ pub struct TickOutcome {
     pub capped: usize,
     /// Missing keys not dispatched because of a backoff.
     pub deferred: usize,
+    /// Open PRs answered from memory with no forge read (#15864).
+    pub settled: usize,
+    /// Open PRs with at least one forge read (#15864).
+    pub read: usize,
     /// One count per fixed class, first for EE and then for market.
     key_counts: [[usize; CLASSES_PER_KEY]; 2],
 }
@@ -1298,6 +1314,8 @@ impl TickOutcome {
             withheld: 0,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts: Default::default(),
         }
     }
@@ -1309,6 +1327,8 @@ impl TickOutcome {
         o.selected += pass.held;
         o.capped = pass.capped;
         o.deferred = pass.deferred;
+        o.settled = pass.settled;
+        o.read = pass.read;
         if o.reason == "nothing_to_do" && pass.held > 0 {
             o.reason = "held";
         }
@@ -1358,6 +1378,8 @@ impl TickOutcome {
             withheld,
             capped: 0,
             deferred: 0,
+            settled: 0,
+            read: 0,
             key_counts,
         }
     }
@@ -1366,7 +1388,7 @@ impl TickOutcome {
 /// Log the tick and emit its span (when spans are exported on this host).
 fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
     log::info!(
-        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={}",
+        "ratification_lane: tick root={} source={source} reason={} selected={} skipped={} ran={} posted={} unreadable={} withheld={} capped={} deferred={} settled={} read={}",
         root.display(),
         o.reason,
         o.selected,
@@ -1376,7 +1398,9 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
         o.unreadable,
         o.withheld,
         o.capped,
-        o.deferred
+        o.deferred,
+        o.settled,
+        o.read
     );
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(tick_span(root, source, o, chrono::Utc::now()));
@@ -1397,7 +1421,11 @@ pub const KEY_WITHHELD: &str = "loom.ratification.withheld";
 pub const KEY_CAPPED: &str = "loom.ratification.capped";
 /// Missing keys a backoff kept from dispatch this tick (#15315).
 pub const KEY_DEFERRED: &str = "loom.ratification.deferred";
-const KEY_COUNT_START: usize = 10;
+/// Open PRs answered from memory with no forge read this tick (#15864).
+pub const KEY_SETTLED: &str = "loom.ratification.settled";
+/// Open PRs with at least one forge read this tick (#15864).
+pub const KEY_READ: &str = "loom.ratification.read";
+const KEY_COUNT_START: usize = 12;
 pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_REASON,
     KEY_SOURCE,
@@ -1409,6 +1437,8 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     KEY_WITHHELD,
     KEY_CAPPED,
     KEY_DEFERRED,
+    KEY_SETTLED,
+    KEY_READ,
     "loom.ratification.ee.posted",
     "loom.ratification.ee.pre_launch_failed",
     "loom.ratification.ee.invocation_failed",
@@ -1453,6 +1483,8 @@ pub fn tick_span(
     put(KEY_WITHHELD, o.withheld.to_string());
     put(KEY_CAPPED, o.capped.to_string());
     put(KEY_DEFERRED, o.deferred.to_string());
+    put(KEY_SETTLED, o.settled.to_string());
+    put(KEY_READ, o.read.to_string());
     for (key, count) in KEYS[KEY_COUNT_START..]
         .iter()
         .zip(o.key_counts.iter().flatten())
@@ -1479,7 +1511,8 @@ pub struct GhPrSource<'a> {
     pub root: &'a std::path::Path,
     pub nwo: &'a str,
     pub policy: &'a crate::comment_trust::TrustPolicy,
-    refs: std::cell::RefCell<std::collections::HashMap<u64, (String, String)>>,
+    /// `pr` -> the head the listing served it at, this pass.
+    refs: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -1518,82 +1551,120 @@ impl<'a> GhPrSource<'a> {
         }
     }
 
-    /// [`Self::get_detailed`], fail-open: `None` on any failure.
-    fn get(&self, endpoint: &str) -> Option<Value> {
-        self.get_detailed(endpoint).ok()
-    }
-
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
         super::ratification_dispatch::read_raw(self.root, &endpoint)
     }
 }
 
-impl PrSource for GhPrSource<'_> {
-    /// Every open PR; an unreadable list is "no candidates".
-    fn open_prs(&self) -> Vec<OpenPr> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls?state=open&per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
-        let mut prs = Vec::new();
-        for p in &list {
-            let (Some(number), Some(author), Some(head), Some(base)) = (
-                p.get("number").and_then(Value::as_u64),
-                p.pointer("/user/login").and_then(Value::as_str),
-                p.pointer("/head/sha").and_then(Value::as_str),
-                p.pointer("/base/sha").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            self.refs
-                .borrow_mut()
-                .insert(number, (head.to_string(), base.to_string()));
-            prs.push(OpenPr {
-                number,
-                author: author.to_string(),
-                head_sha: head.to_string(),
-            });
+/// Page budget of the open-PR listing: 10 x 100 open PRs, the budget the
+/// other open-PR readers use. A repo with more is an error from the shared
+/// listing, never a truncated list, and selects nothing.
+const LISTING_MAX_PAGES: usize = 10;
+
+/// `nwo`'s open PRs from the shared conditional listing (#15864): each page
+/// is an ETag read, so an unchanged page answers `304`, and the calls are
+/// accounted as `ratification.pr_list`. An unreadable or incomplete list is
+/// empty (logged once per reason); the pass then selects and forgets nothing.
+fn list_open(gh: &std::path::Path, root: &std::path::Path, nwo: &str) -> Vec<OpenPr> {
+    match crate::forge_pull_listing::list_open_pulls_cached_as(
+        "ratification.pr_list",
+        gh,
+        Some(root),
+        Some(nwo),
+        LISTING_MAX_PAGES,
+    ) {
+        Ok(pulls) => open_prs_from(pulls),
+        Err(why) => {
+            let why = format!("{why:#}");
+            if warn_once(0, nwo, "listing-unreadable", &why) {
+                log::warn!(
+                    "ratification_lane: open PRs of {nwo} not listed; nothing selected: {why}"
+                );
+            }
+            Vec::new()
         }
+    }
+}
+
+/// The shared listing's rows as the lane reads them. A row without an
+/// author or a head cannot be reviewed at a head and is left out.
+fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr> {
+    pulls
+        .into_iter()
+        .filter_map(|p| {
+            Some(OpenPr {
+                number: u64::from(p.number),
+                author: p.author?,
+                head_sha: p.head_sha.filter(|h| !h.is_empty())?,
+            })
+        })
+        .collect()
+}
+
+/// The change list in a `pulls/<n>/files` listing, without head content.
+///
+/// # Errors
+///
+/// The listing is not an array, or a record lacks its `filename` or
+/// `status` (#15864). A record the hold cannot place is not skipped: the
+/// file it stands for might be the one that declares ratification-by-merge,
+/// so the whole list counts as unread.
+fn changed_files(list: &Value) -> Result<Vec<ChangedFile>, String> {
+    let malformed = |what: &str| format!("file list could not be read: {what}");
+    let Value::Array(list) = list else {
+        return Err(malformed("the listing is not an array"));
+    };
+    list.iter()
+        .map(|f| {
+            let text = |key: &str| f.get(key).and_then(Value::as_str).map(str::to_string);
+            Ok(ChangedFile {
+                filename: text("filename").ok_or_else(|| malformed("a record has no filename"))?,
+                previous_filename: text("previous_filename"),
+                status: text("status").ok_or_else(|| malformed("a record has no status"))?,
+                head_content: None,
+            })
+        })
+        .collect()
+}
+
+impl PrSource for GhPrSource<'_> {
+    /// Every open PR ([`list_open`]); an unreadable list is "no candidates".
+    fn open_prs(&self) -> Vec<OpenPr> {
+        let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+        let prs = list_open(&gh, self.root, self.nwo);
+        self.refs
+            .borrow_mut()
+            .extend(prs.iter().map(|p| (p.number, p.head_sha.clone())));
         prs
     }
 
-    /// Head content is read only for paths the hold would scan.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
-        let (head, _base) = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
-        list.iter()
-            .filter_map(|f| {
-                let mut file = ChangedFile {
-                    filename: f.get("filename").and_then(Value::as_str)?.to_string(),
-                    previous_filename: f
-                        .get("previous_filename")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    status: f.get("status").and_then(Value::as_str)?.to_string(),
-                    head_content: None,
-                };
-                if file.status != "removed"
-                    && !head.is_empty()
-                    && ratification::is_candidate(&file, hold)
-                {
-                    match self.raw(&file.filename, &head) {
-                        Ok(text) => file.head_content = Some(text),
-                        Err(why) => {
-                            self.failures
-                                .borrow_mut()
-                                .insert((pr, file.filename.clone()), why);
-                        }
-                    }
+    /// Head content is read only for paths the hold would scan. A file list
+    /// that fails to read, does not parse or carries a record without a
+    /// name or status is an `Err` (#15864), never an empty list.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        let list = self
+            .get_detailed(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
+            .map_err(|why| format!("file list could not be read: {why}"))?;
+        let mut files = changed_files(&list)?;
+        let head = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
+        for file in &mut files {
+            if file.status == "removed"
+                || head.is_empty()
+                || !ratification::is_candidate(file, hold)
+            {
+                continue;
+            }
+            match self.raw(&file.filename, &head) {
+                Ok(text) => file.head_content = Some(text),
+                Err(why) => {
+                    self.failures
+                        .borrow_mut()
+                        .insert((pr, file.filename.clone()), why);
                 }
-                Some(file)
-            })
-            .collect()
+            }
+        }
+        Ok(files)
     }
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
@@ -2444,8 +2515,8 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.prs.clone()
         }
-        fn files(&self, pr: u64, _hold: &ratification::Config) -> Vec<ChangedFile> {
-            self.files.get(&pr).cloned().unwrap_or_default()
+        fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.get(&pr).cloned().unwrap_or_default())
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             Ok(self.comments.get(&pr).cloned().unwrap_or_default())
@@ -2584,7 +2655,7 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
             self.0.files(pr, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -2603,6 +2674,136 @@ mod tests {
         let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
         assert!(sel.is_empty());
         assert_eq!(unreadable, 1);
+    }
+
+    #[test]
+    fn unread_file_list_is_counted_not_read_as_no_files() {
+        /// Fake whose file-list read always fails (#15864).
+        struct Blind(Fake);
+        impl PrSource for Blind {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.0.open_prs()
+            }
+            fn files(
+                &self,
+                _pr: u64,
+                _hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                Err("exit 1: HTTP 502".into())
+            }
+            fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+                panic!("an unread file list must not reach the comment read")
+            }
+        }
+        let src = Blind(one_pr("alice", request(), vec![]));
+        let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
+        assert!(sel.is_empty(), "an unread list selects nothing");
+        assert_eq!(unreadable, 1, "and is counted, unlike a list read as empty");
+        // A list that was read and is empty is not a ratification PR and is
+        // not counted.
+        let empty = one_pr("alice", vec![], vec![]);
+        assert_eq!(find_candidates_counted(&enabled(), None, &empty), (vec![], 0));
+    }
+
+    #[test]
+    fn open_prs_from_keeps_only_rows_with_an_author_and_a_head() {
+        use crate::forge_pull_listing::RestPull;
+        let row = |number: u32, author: Option<&str>, head: Option<&str>| RestPull {
+            number,
+            state: "open".into(),
+            author: author.map(str::to_string),
+            head_sha: head.map(str::to_string),
+            ..RestPull::default()
+        };
+        let prs = open_prs_from(vec![
+            row(7, Some("alice"), Some(SHA)),
+            row(8, None, Some(SHA)),
+            row(9, Some("bob"), None),
+            row(10, Some("bob"), Some("")),
+        ]);
+        assert_eq!(
+            prs,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_pr_listing_is_conditional_and_an_unread_one_lists_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (log, down) = (dir.path().join("gh.log"), dir.path().join("down"));
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if test -f '{down}'; then
+  echo 'gh: Something went wrong (HTTP 502)' 1>&2
+  exit 1
+fi
+case "$*" in
+  *'If-None-Match'*)
+    printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+    echo 'gh: Not Modified (HTTP 304)' 1>&2
+    exit 1 ;;
+  *'repos/o/r/pulls?state=open'*)
+    printf 'HTTP/2.0 200 OK\r\nEtag: W/"p1"\r\n\r\n'
+    echo '[{{"number":7,"state":"open","user":{{"login":"alice"}},"head":{{"sha":"{SHA}"}}}}]' ;;
+  *) exit 64 ;;
+esac
+"#,
+            log = log.display(),
+            down = down.display(),
+        );
+        let gh = dir.path().join("fake-gh.sh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let first = list_open(&gh, dir.path(), "o/r");
+        let second = list_open(&gh, dir.path(), "o/r");
+        assert_eq!(
+            first,
+            vec![OpenPr {
+                number: 7,
+                author: "alice".into(),
+                head_sha: SHA.into()
+            }]
+        );
+        assert_eq!(second, first, "the 304 serves the rows the 200 did");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 2, "one request per tick for one page: {calls:?}");
+        assert!(!calls[0].contains("If-None-Match"), "{calls:?}");
+        assert!(calls[1].contains(r#"If-None-Match: W/"p1""#), "{calls:?}");
+
+        // A listing that cannot be read lists nothing; it is not served
+        // from the last one.
+        std::fs::write(&down, "").unwrap();
+        assert!(list_open(&gh, dir.path(), "o/r").is_empty());
+    }
+
+    #[test]
+    fn changed_files_refuses_a_listing_it_cannot_place() {
+        let ok = json!([
+            {"filename": "spec/a.md", "status": "added"},
+            {"filename": "b.md", "status": "renamed", "previous_filename": "spec/b.md"}
+        ]);
+        let files = changed_files(&ok).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].previous_filename.as_deref(), Some("spec/b.md"));
+        assert!(files.iter().all(|f| f.head_content.is_none()));
+        assert_eq!(changed_files(&json!([])), Ok(vec![]), "a read, empty list is empty");
+        for bad in [
+            json!({"message": "Server Error"}),
+            json!([{"filename": "spec/a.md"}]),
+            json!([{"filename": "src/lib.rs", "status": "added"}, {"status": "added"}]),
+        ] {
+            let err = changed_files(&bad).unwrap_err();
+            assert!(err.starts_with("file list could not be read"), "{err}");
+        }
     }
 
     #[test]
@@ -2669,7 +2870,11 @@ mod tests {
             fn open_prs(&self) -> Vec<OpenPr> {
                 self.0.open_prs()
             }
-            fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+            fn files(
+                &self,
+                pr: u64,
+                hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
                 self.0.files(pr, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {

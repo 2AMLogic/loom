@@ -40,13 +40,13 @@ impl PrSource for Prs {
         &self,
         _pr: u64,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
-        vec![ChangedFile {
+    ) -> Result<Vec<ChangedFile>, String> {
+        Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
             status: "added".into(),
             head_content: Some("Ratified only on operator merge.".into()),
-        }]
+        }])
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         Ok(Vec::new())
@@ -1160,7 +1160,7 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             self.prs.files(pr, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -1382,13 +1382,13 @@ impl PrSource for Feed {
         &self,
         _pr: u64,
         _hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
-        vec![ChangedFile {
+    ) -> Result<Vec<ChangedFile>, String> {
+        Ok(vec![ChangedFile {
             filename: "ratification/requests/a.md".into(),
             previous_filename: None,
             status: "added".into(),
             head_content: Some("Ratified only on operator merge.".into()),
-        }]
+        }])
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         if let Some(why) = &self.fail_comments {
@@ -1767,7 +1767,7 @@ impl PrSource for Live<'_> {
         &self,
         pr: u64,
         hold: &crate::champion_hold::ratification::Config,
-    ) -> Vec<ChangedFile> {
+    ) -> Result<Vec<ChangedFile>, String> {
         self.inner.files(pr, hold)
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
@@ -2957,7 +2957,7 @@ mod bound {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             Prs {
                 author: "alice",
                 listed: 0.into(),
@@ -3412,9 +3412,9 @@ mod bound {
         assert_eq!(bench.records().len(), 2, "the file is valid again");
     }
 
-    /// The open PRs `heads` lists, where `files`' file list reads empty (how
-    /// `GhPrSource` reports a failed `pulls/<n>/files` read: no files, so
-    /// no ratification PR) and `comments`' comment list is unreadable.
+    /// The open PRs `heads` lists, where `files`' file list and `comments`'
+    /// comment list are unreadable (a failed `pulls/<n>/files` read is an
+    /// error, never an empty list: #15864).
     struct Shed {
         heads: Heads,
         files: Option<u64>,
@@ -3429,9 +3429,9 @@ mod bound {
             &self,
             pr: u64,
             hold: &crate::champion_hold::ratification::Config,
-        ) -> Vec<ChangedFile> {
+        ) -> Result<Vec<ChangedFile>, String> {
             if self.files == Some(pr) {
-                Vec::new()
+                Err("HTTP 502".into())
             } else {
                 self.heads.files(pr, hold)
             }
@@ -3467,6 +3467,7 @@ mod bound {
         };
         let pass = bench.pass(&shed_files, &mut r, mins(11));
         assert_eq!(pass.results.len(), 1, "only PR #9 is dispatched");
+        assert_eq!(pass.unreadable, 1, "the unread file list is counted (#15864)");
         assert_eq!(bench.records(), capped, "PR #7's cap survives the failed read");
         // An unreadable comment list keeps it too.
         let shed_comments = Shed {

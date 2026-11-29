@@ -434,40 +434,54 @@ else
   fail ".claude/settings.json missing"
 fi
 
-# Test 12b: Hook commands use ${CLAUDE_PROJECT_DIR} prefix (issue #3265)
-# Hooks must use ${CLAUDE_PROJECT_DIR}/.loom/hooks/... so they resolve regardless
-# of the agent's current working directory. Bare-relative paths fail when the
-# session cwd has moved into a subdirectory.
-echo "Test 12b: Hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+# Test 12b: Hook commands are anchored to the project root (issue #3265)
+# Every command that names a Loom hook script must resolve regardless of the
+# agent's current working directory -- a bare-relative path fails when the
+# session cwd has moved into a subdirectory. Two Loom-authored shapes do that:
+#   (a) a bare `${CLAUDE_PROJECT_DIR}/.loom/hooks/<hook>` path (unquoted, or
+#       the double-quoted spelling #6544 emitted), which Claude Code expands to
+#       an absolute path at hook-invocation time;
+#   (b) the launcher form (#15741, `_phook_project_cmd` in
+#       scripts/install/provision-hooks.sh): a single-quoted `bash -c '...'`
+#       body that resolves the project root itself and ends in `exit 0`.
+# Collect by substring, not `endswith(<hook>)`: the launcher ends in `exit 0'`
+# and the quoted bare form in `"`, so that selector reported both as "not
+# found" (#15775).
+echo "Test 12b: Hook commands are anchored to the project root"
 SETTINGS_FILE="$INSTALL_REPO/.claude/settings.json"
 if [[ -f "$SETTINGS_FILE" ]] && command -v jq &> /dev/null; then
   HOOK_PREFIX_FAIL=0
   for hook_name in guard-destructive.sh guard-loom-workflow.sh skill-router.sh methodology-inject.sh; do
-    # Collect every command in the settings.json that ends with this hook script.
+    # Collect every command in the settings.json that names this hook script.
     matches=$(jq -r --arg name "$hook_name" \
-      '[.. | objects | select(.command? != null) | .command | select(endswith($name))][]' \
+      '[.. | objects | select(.command? != null) | .command | select(contains(".loom/hooks/" + $name))][]' \
       "$SETTINGS_FILE" 2>/dev/null)
     if [[ -z "$matches" ]]; then
-      fail "Hook command for $hook_name not found in settings.json"
+      fail "Hook command for $hook_name not found in settings.json (no command names .loom/hooks/$hook_name)"
       HOOK_PREFIX_FAIL=1
       continue
     fi
     while IFS= read -r cmd; do
       [[ -z "$cmd" ]] && continue
-      # The literal string '${CLAUDE_PROJECT_DIR}' must appear at the start
-      # (not the expanded value -- the JSON stores the placeholder verbatim
-      # and Claude Code expands it at hook-invocation time).
-      if [[ "$cmd" != '${CLAUDE_PROJECT_DIR}/.loom/hooks/'* ]]; then
-        fail "Hook command does not use \${CLAUDE_PROJECT_DIR} prefix: $cmd"
-        HOOK_PREFIX_FAIL=1
-      fi
+      # Shape (a) matches the literal string '${CLAUDE_PROJECT_DIR}' (not the
+      # expanded value -- the JSON stores the placeholder verbatim and Claude
+      # Code expands it at hook-invocation time).
+      # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
+      case "$cmd" in
+        '${CLAUDE_PROJECT_DIR}/.loom/hooks/'*|'"${CLAUDE_PROJECT_DIR}/.loom/hooks/'*) ;; # (a)
+        "bash -c '"*"exit 0'") ;;                                              # (b)
+        *)
+          fail "Hook command is not anchored to the project root (needs the \${CLAUDE_PROJECT_DIR}/.loom/hooks/ prefix or the #15741 launcher form): $cmd"
+          HOOK_PREFIX_FAIL=1
+          ;;
+      esac
     done <<< "$matches"
   done
   if [[ $HOOK_PREFIX_FAIL -eq 0 ]]; then
-    pass "All Loom hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+    pass "All Loom hook commands are anchored to the project root (\${CLAUDE_PROJECT_DIR} prefix or #15741 launcher form)"
   fi
 else
-  fail "Cannot verify hook command prefixes (settings.json or jq missing)"
+  fail "Cannot verify hook command anchoring (settings.json or jq missing)"
 fi
 
 # Test 12c: No invalid Write(...) path rule in permissions.allow (issue #4072)

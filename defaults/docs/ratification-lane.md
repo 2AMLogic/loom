@@ -44,8 +44,11 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
 2. Selection finds open PRs that Champion's ratification hold would hold: the
    same predicate (`champion_hold::ratification::scan` returns `Hold`), so every
    spec/decision file declaring ratification-by-merge counts, not only status
-   flips. A candidate file that cannot be read is not selected (logged). A PR
-   whose current head already carries both markers is skipped. The head SHA is captured here.
+   flips. A file list or a candidate file that cannot be read is not selected
+   (logged, and counted `unreadable`). A PR whose current head already
+   carries both markers is skipped. The head SHA is captured here. What
+   selection reads from the forge, and what it keeps between ticks, is
+   [below](#what-a-tick-reads-15864).
 3. Only the keys still missing a current-head marker, and neither capped nor
    backed off ([Attempt bound](#attempt-bound-15315)), are dispatched (#14797),
    `ratification-ee` and `ratification-market`, in that order when both are
@@ -68,6 +71,62 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
    unaffected. A withheld key posts no marker, so it is still missing on a
    later tick; whether it is dispatched again at the same head is the
    attempt bound's decision, below.
+
+### What a tick reads (#15864)
+
+Selection needs three facts per open PR: its file list, the head content of
+each file the hold would scan, and (for a held PR) its comment history. A
+tick used to read all three for every open PR, on every root and every host,
+so the cost followed `open PRs x ticks x hosts` and a `nothing_to_do` tick
+had still paid for all of it.
+
+The verdict of the hold's `scan` depends only on the files at the PR's head
+and the repo's detector config, so the lane keeps it in the daemon's memory,
+per `(repo, PR, head)`:
+
+| Kept | Read on a later tick |
+|---|---|
+| **Clear**: no changed file declares ratification-by-merge | nothing |
+| **Hold**, a key still missing | the comment history only; the scanned files are kept |
+| **Complete**: Hold, and both keys marked at this head | nothing |
+
+A PR is read from the forge again when it has a new head, when
+`champion.ratificationPaths` / `ratificationPhrases` change, when the daemon
+restarts (the memory is not written to disk, so a new build never answers
+from an older build's verdicts), and when what is kept ages out: a verdict
+after 24 hours, plus up to six hours spread by PR number so the PRs read in
+one tick do not all expire in one tick, and a Complete after one hour. The
+ageing is what lets a retargeted base, a deleted marker or a changed trust
+policy heal without a restart. A PR that is closed or listed at another head
+is forgotten on the next tick that lists the repo.
+
+Only an answer that was positively read is kept, so the lane fails closed
+exactly as before:
+
+- a file list that fails to read, does not parse or carries a record without
+  a filename or status is an error, never an empty list (an empty list would
+  scan as Clear). The PR counts in `unreadable` and is read again next tick;
+- a candidate file whose head content cannot be read keeps nothing;
+- a comment history that cannot be read keeps nothing, so a PR is never
+  Complete on an unread history;
+- a Hold with a key missing, capped or backed off is never Complete: its
+  comment history is read every tick, because the cap and the backoffs end
+  with time, not with a push;
+- the session that built a PR is still refused on every tick.
+
+A stale answer can only delay a key review. It cannot let a merge through:
+Champion's ratification hold ([`ratification-hold.md`](ratification-hold.md))
+reads the PR itself and does not use this memory.
+
+The open-PR listing is the shared conditional listing (`ratification.pr_list`
+in the forge-call accounting): an unchanged page answers `304`. An idle tick
+therefore costs one conditional request per page of a hundred open PRs (a
+listing of several pages revalidates its earlier pages once more) and
+nothing per PR. A listing that cannot be read, or that has more than ten
+pages, selects nothing and forgets nothing.
+
+The memory is per daemon. Every host that manages a repo still runs the lane
+over it, so each host reads a new head once.
 
 ### Attempt bound (#15315)
 
@@ -140,7 +199,7 @@ to tell "read, and there are no markers" from "could not read". A comment
 listing that fails or does not parse is **unreadable**: the PR is skipped
 before any instruction read or session runs and counts in the tick's
 `unreadable` (a `degraded` tick), the same accounting as an unreadable
-candidate file. An unreadable list never authorizes a rerun — treating it as
+file list or candidate file. An unreadable list never authorizes a rerun — treating it as
 "no markers" would duplicate completed keys. A successfully read empty list
 selects both keys as missing.
 
@@ -163,8 +222,9 @@ including zeroes. Review content and diagnostic details stay off the span.
 
 The two `posted` fields sum to `loom.ratification.posted`. The other
 twelve sum to `loom.ratification.withheld`. A trusted marker for the current
-head skips that key, and an unreadable candidate counts once in
-`loom.ratification.unreadable`. Neither case adds a key outcome.
+head skips that key, and a PR whose file list, candidate file or comment
+history is unreadable counts once in `loom.ratification.unreadable`. Neither
+case adds a key outcome.
 
 Two header counts report the [attempt bound](#attempt-bound-15315), and are
 not key outcomes either: `loom.ratification.capped` counts missing keys not
@@ -173,6 +233,16 @@ missing keys not dispatched because of a backoff. A tick whose candidates
 were all readable but had every missing key capped or deferred has reason
 `held` (`selected` counts those candidates; `ran` does not). An unreadable
 PR still makes the tick `degraded`, and any dispatch makes it `ran`.
+
+Two more header counts say what the tick read
+([above](#what-a-tick-reads-15864)): `loom.ratification.settled` counts open
+PRs answered from memory with no forge read, and `loom.ratification.read`
+open PRs with at least one forge read (a file list, with the head content it
+leads to, or a comment history). Together they are the open PRs the tick
+listed. On a quiet repo `read` is the number of held PRs with a key still
+missing; a `read` that stays near the open-PR count means the memory is not
+holding (a daemon that restarts every tick, or a file list that keeps
+failing, which `unreadable` shows).
 
 ### Check retained counts after rollout
 
@@ -194,7 +264,8 @@ WITH
     ['loom.ratification.posted', 'loom.ratification.withheld'],
     arrayFlatten(arrayMap(k -> arrayMap(o -> concat('loom.ratification.', k, '.', o),
                                         outcomes), review_keys)),
-    ['loom.ratification.capped', 'loom.ratification.deferred']
+    ['loom.ratification.capped', 'loom.ratification.deferred',
+     'loom.ratification.settled', 'loom.ratification.read']
   ) AS fields,
   per_tick AS (
     SELECT argMax(attributes_string, timestamp) AS attrs
