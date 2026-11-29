@@ -75,7 +75,7 @@ fn fake_repo(n: u64) -> (tempfile::TempDir, std::path::PathBuf) {
     let gh = root.join("gh");
     std::fs::write(
         &gh,
-        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$*\" >> calls.log\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncase \"$*\" in\n  *check-runs*) sha=$(echo \"$*\" | sed -n 's#.*commits/\\([0-9a-f]*\\)/check-runs.*#\\1#p'); if [ -f \"checks-$sha.json\" ]; then cat \"checks-$sha.json\"; else cat checks.json; fi;;\n  */status*) cat status.json;;\n  *comments*) echo '[]';;\n  *) cat pulls.json;;\nesac\n",
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$*\" >> calls.log\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncase \"$*\" in\n  *check-runs*) sha=$(echo \"$*\" | sed -n 's#.*commits/\\([0-9a-f]*\\)/check-runs.*#\\1#p'); if [ -f \"checks-$sha.json\" ]; then cat \"checks-$sha.json\"; else cat checks.json; fi;;\n  */status*) cat status.json;;\n  *comments*) echo '[]';;\n  *pulls/[0-9]*) if [ -f pr.json ]; then cat pr.json; else exit 1; fi;;\n  *) cat pulls.json;;\nesac\n",
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -172,4 +172,39 @@ fn pending_rows_ahead_of_clear_ones_spend_the_read_budget() {
     assert_eq!(numbers, vec![behind + 1, behind + 2], "the clear PRs are served");
     let log = std::fs::read_to_string(root.join("calls.log")).unwrap();
     assert_eq!(log.matches("check-runs").count(), CI_SCREENED_ROWS, "reads stay at the budget");
+}
+
+/// The step draw's Judge spawn gate (#15972): the PR's current head is read
+/// once, then the per-head rule — young pending CI names the head, concluded
+/// CI, CI stuck past the cap and an unreadable PR page all answer `None`.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_judge_spawn_reads_its_own_head_for_running_ci() {
+    let (dir, gh) = fake_repo(1);
+    let root = dir.path();
+    std::fs::write(
+        root.join("pr.json"),
+        serde_json::to_vec(&json!({"number": 1, "head": {"sha": format!("{HEAD}1")}})).unwrap(),
+    )
+    .unwrap();
+    let ago = |h: i64| Some((Utc::now() - Duration::hours(h)).to_rfc3339());
+    let head = || {
+        clear_cache();
+        ci_pending_head(root, &gh, 1)
+    };
+
+    set_checks(root, &runs("in_progress", ago(1)));
+    assert_eq!(head(), Some(format!("{HEAD}1")), "CI running at the head");
+    set_checks(root, &runs("completed", ago(1)));
+    assert_eq!(head(), None, "CI concluded at the same head");
+    set_checks(root, &runs("queued", ago(7)));
+    assert_eq!(head(), None, "pending past the 6 h cap spawns, as it is drawn");
+
+    std::fs::remove_file(root.join("pr.json")).unwrap();
+    set_checks(root, &runs("in_progress", ago(1)));
+    assert_eq!(head(), None, "an unreadable PR page is not pending");
+    let log = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(log.matches("pulls/1").count(), 4, "one head read per ask: {log}");
+    assert_eq!(log.matches("check-runs").count(), 3, "CI is read only under a head: {log}");
 }
