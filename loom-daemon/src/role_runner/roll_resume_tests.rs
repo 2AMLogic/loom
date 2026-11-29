@@ -444,6 +444,51 @@ fn transcript_spawn_script(root: &Path, transcript: &Path) -> PathBuf {
     script
 }
 
+/// What the tick's usage read had to work with, for a failed attribution:
+/// the record's window, the transcript the fixture wrote (listing, mtime,
+/// contents), the env the read resolves its projects dir from, and the role
+/// log the usage runtime is read from. A red here names its own cause rather
+/// than leaving a `None` to be guessed at (#15920 review).
+fn attribution_evidence(
+    root: &Path,
+    transcript: &Path,
+    record: &crate::telemetry::RoleTickOutcomeRecord,
+) -> String {
+    let dir = transcript.parent().unwrap();
+    let listing = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    let mtime = e.metadata().and_then(|m| m.modified()).ok();
+                    format!("{} mtime={mtime:?}", e.path().display())
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let role_log = crate::role_runner::role_log_path(&root.join(".loom").join("logs"), "judge");
+    format!(
+        "record: started_at={} duration_sec={} result={:?} runtime={:?}\n\
+         now={}\n\
+         CLAUDE_CONFIG_DIR={:?} projects_dir={:?} slug={}\n\
+         transcript dir {}: {listing:?}\n\
+         transcript contents: {:?}\n\
+         role log ({}): {:?}",
+        record.started_at.to_rfc3339(),
+        record.duration_sec,
+        record.result,
+        record.runtime,
+        chrono::Utc::now().to_rfc3339(),
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        crate::transcript_tokens::claude_projects_dir(),
+        crate::transcript_tokens::project_slug(root),
+        dir.display(),
+        std::fs::read_to_string(transcript),
+        role_log.display(),
+        std::fs::read_to_string(&role_log),
+    )
+}
+
 /// AC: with tracing on, the record is joined to the resumed tick's own
 /// `loom.role_attempt` root — which still carries the #11263 lineage — the
 /// usage the session spent lands as a `loom.runtime.usage` span under that
@@ -480,10 +525,12 @@ fn a_resumed_tick_closes_its_trace_join_entry_and_keeps_its_lineage() {
     assert_eq!(settled(launched), RoleResumeState::Succeeded);
     let records = tick_records(&root);
     assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
-    let usage = records[0]
-        .tokens_by_model
-        .as_deref()
-        .expect("the session's own tokens are attributed to the tick");
+    let usage = records[0].tokens_by_model.as_deref().unwrap_or_else(|| {
+        panic!(
+            "the session's own tokens are attributed to the tick\n{}",
+            attribution_evidence(&root, &transcript, &records[0])
+        )
+    });
     assert_eq!(usage.len(), 1);
     assert_eq!((usage[0].input, usage[0].output), (900, 120));
     // The tick's spans: the one journal this fresh root's trace store holds.
