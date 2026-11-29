@@ -481,7 +481,10 @@ fn the_status_command_surfaces_the_collision_and_reads_only() {
 test "$1" = api || exit 64
 case "$2" in
   repos/o/r/pulls/9) cat "${{0%/*}}/pr" ;;
-  'repos/o/r/issues/9/comments?per_page=100') test "$3" = --paginate || exit 64; cat "${{0%/*}}/comments" ;;
+  --include) case "$3" in
+    *'/issues/9/comments?per_page=100&page=1') printf 'HTTP/2.0 200 OK\r\nEtag: W/"c9"\r\n\r\n'; cat "${{0%/*}}/comments" ;;
+    *) exit 64 ;;
+  esac ;;
   'repos/o/r/pulls/9/reviews?per_page=100') test "$3" = --paginate || exit 64; test ! -f "${{0%/*}}/revfail" || exit 1; cat "${{0%/*}}/reviews" ;;
   *) exit 64 ;;
 esac"#,
@@ -567,13 +570,13 @@ esac"#,
     let own_reads: Vec<&str> = lines
         .iter()
         .copied()
-        .filter(|l| l.starts_with("api repos/o/r/"))
+        .filter(|l| l.starts_with("api repos/o/r/") || l.starts_with("api --include repos/o/r/"))
         .collect();
     assert_eq!(
         own_reads,
         vec![
             "api repos/o/r/pulls/9",
-            "api repos/o/r/issues/9/comments?per_page=100 --paginate",
+            "api --include repos/o/r/issues/9/comments?per_page=100&page=1",
             "api repos/o/r/pulls/9/reviews?per_page=100 --paginate",
         ],
         "{seen}"

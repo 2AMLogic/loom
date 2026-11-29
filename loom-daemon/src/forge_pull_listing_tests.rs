@@ -295,9 +295,14 @@ fn a_per_pr_entry_stores_only_mergeable_and_head_and_stale_ones_are_pruned() {
 }
 
 /// A fake `gh` for `pulls/<n>/files` pages (#10382): pages `1..=full_pages`
-/// carry [`PER_PAGE`] files each, the next page one file. Each page has its
-/// own ETag and answers `304` when that ETag is presented. `pulls?head=`
-/// answers with `head_rows`.
+/// carry [`PER_PAGE`] files each, the next page one file. Each page's ETag
+/// names its PR and page (`W/"f<n>.<p>"`), so one test's entry is never
+/// another's. Row `i` of a page
+/// is `p{page}/f{i}.rs`; every third row is a rename (`previous_filename`
+/// set, the metadata the ratification hold reads, #15877), every fifth a
+/// removal. Each page has its own ETag and answers `304` when that ETag is
+/// presented. `pulls?head=` answers with `head_rows`. A `fail` file beside
+/// the script makes every files page a `502`.
 fn write_files_gh(dir: &Path, full_pages: usize, head_rows: &str) -> (PathBuf, PathBuf) {
     let log = dir.join("gh.log");
     let script = format!(
@@ -309,21 +314,30 @@ case "$*" in
     echo '{head_rows}'
     exit 0 ;;
 esac
+if test -f '{fail}'; then
+  echo 'gh: Something went wrong (HTTP 502)' 1>&2
+  exit 1
+fi
 p="${{3##*page=}}"
+n="${{3#*/pulls/}}"; n="${{n%%/*}}"
 case "$*" in
-  *"If-None-Match: W/\"f$p\""*)
+  *"If-None-Match: W/\"f$n.$p\""*)
     printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
     exit 1 ;;
 esac
-printf 'HTTP/2.0 200 OK\r\nEtag: W/"f%s"\r\n\r\n' "$p"
+printf 'HTTP/2.0 200 OK\r\nEtag: W/"f%s.%s"\r\n\r\n' "$n" "$p"
 if [ "$p" -le {full_pages} ]; then n={per_page}; else n=1; fi
 i=0; sep='['
 while [ "$i" -lt "$n" ]; do
-  printf '%s{{"filename":"p%s/f%s.rs","patch":"@@ big"}}' "$sep" "$p" "$i"; sep=','; i=$((i+1))
+  r=$((i % 3)); d=$((i % 5))
+  if test "$r" -eq 2; then prev=',"previous_filename":"p'"$p"'/old/f'"$i"'.rs"'; else prev=''; fi
+  if test "$d" -eq 4; then st=removed; elif test "$r" -eq 2; then st=renamed; else st=modified; fi
+  printf '%s{{"filename":"p%s/f%s.rs","status":"%s","patch":"@@ big"%s}}' "$sep" "$p" "$i" "$st" "$prev"; sep=','; i=$((i+1))
 done
 echo ']'
 "#,
         log = log.display(),
+        fail = dir.join("fail").display(),
         per_page = PER_PAGE,
     );
     let bin = dir.join("fake-files-gh.sh");
@@ -337,11 +351,55 @@ echo ']'
 }
 
 #[test]
-fn file_rows_parse_from_rest_objects_and_the_reduced_name_array() {
-    let rest = r#"[{"filename":"a.rs","status":"modified","patch":"@@"},{"filename":"b.md"}]"#;
+fn file_rows_parse_from_rest_objects_and_the_reduced_record_shape() {
+    use crate::forge_pull_listing::{parse_file_records, FileRecord};
+    // The REST object carries more than the record keeps; the patch never
+    // survives the parse.
+    let rest = r#"[{"filename":"a.rs","status":"modified","patch":"@@","sha":"abc"},
+        {"filename":"b.md","status":"renamed","previous_filename":"old/b.md"}]"#;
     assert_eq!(parse_files(rest).unwrap(), vec!["a.rs", "b.md"]);
-    assert_eq!(parse_files(r#"["a.rs","b.md"]"#).unwrap(), vec!["a.rs", "b.md"]);
+    assert_eq!(
+        parse_file_records(rest).unwrap(),
+        vec![
+            FileRecord {
+                filename: "a.rs".into(),
+                status: "modified".into(),
+                previous_filename: None
+            },
+            FileRecord {
+                filename: "b.md".into(),
+                status: "renamed".into(),
+                previous_filename: Some("old/b.md".into())
+            }
+        ]
+    );
+    // A `304` replays the reduced shape: the same three fields, no patch.
+    let reduced = serde_json::to_string(&parse_file_records(rest).unwrap()).unwrap();
+    assert_eq!(parse_file_records(&reduced).unwrap(), parse_file_records(rest).unwrap());
+    assert!(!reduced.contains("patch"));
+    // The names view asks only for `filename` (the merge-sequence fixtures
+    // carry no `status`), and reads the record shape back.
+    assert_eq!(parse_files(r#"[{"filename":"a.rs"}]"#).unwrap(), ["a.rs"]);
+    assert_eq!(parse_files(&reduced).unwrap(), ["a.rs", "b.md"]);
+    assert!(parse_files(r#"["a.rs"]"#).is_err(), "a bare name is not a row");
     assert!(parse_files(r#"{"message":"Not Found"}"#).is_err());
+}
+
+/// #15864 / #15877: a record the hold cannot place is not skipped — the file
+/// it stands for might be the one that declares ratification-by-merge.
+#[test]
+fn a_file_page_it_cannot_place_is_an_error_not_a_shorter_list() {
+    use crate::forge_pull_listing::parse_file_records;
+    for bad in [
+        r#"{"message":"Not Found"}"#,
+        r#"["a.rs","b.md"]"#,
+        r#"[{"filename":"a.rs"}]"#,
+        r#"[{"filename":"a.rs","status":"added"},{"status":"added"}]"#,
+        r#"[{"filename":"a.rs","status":7}]"#,
+    ] {
+        let err = parse_file_records(bad).unwrap_err();
+        assert!(!err.to_string().is_empty(), "{bad}");
+    }
 }
 
 #[cfg(unix)]
@@ -358,6 +416,63 @@ fn changed_files_page_until_a_short_page_and_union_the_pages() {
     assert!(lines[1].contains("pulls/7/files?per_page=100&page=2"), "{lines:?}");
 }
 
+/// #15877: the records keep each file's `status` and `previous_filename`
+/// across pages, on a fresh read and on a `304` replay alike.
+#[cfg(unix)]
+#[test]
+fn file_records_keep_rename_and_removal_metadata_fresh_and_on_a_304() {
+    use crate::forge_pull_listing::{pull_file_records_cached_as, FileRecord};
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_files_gh(dir.path(), 1, "[]");
+    let fresh = pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).unwrap();
+    assert_eq!(fresh.len(), PER_PAGE + 1);
+    let rec = |filename: &str, status: &str, previous_filename: Option<&str>| FileRecord {
+        filename: filename.into(),
+        status: status.into(),
+        previous_filename: previous_filename.map(str::to_string),
+    };
+    assert_eq!(fresh[0], rec("p1/f0.rs", "modified", None));
+    assert_eq!(fresh[2], rec("p1/f2.rs", "renamed", Some("p1/old/f2.rs")));
+    assert_eq!(fresh[4], rec("p1/f4.rs", "removed", None));
+    assert_eq!(
+        fresh[PER_PAGE],
+        rec("p2/f0.rs", "modified", None),
+        "page two is read and merged"
+    );
+
+    // The second walk presents both ETags; every 304 serves the records
+    // the 200 did, metadata included.
+    let replayed = pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).unwrap();
+    assert_eq!(replayed, fresh);
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[2].contains(r#"If-None-Match: W/"f7.1""#), "{lines:?}");
+    assert!(lines[3].contains(r#"If-None-Match: W/"f7.2""#), "{lines:?}");
+}
+
+/// A failed page is an error, never an empty or short list — on a cold read
+/// and on a warm one whose ETag the forge no longer honours.
+#[cfg(unix)]
+#[test]
+fn a_failed_files_page_is_an_error_cold_or_warm() {
+    use crate::forge_pull_listing::pull_file_records_cached_as;
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_files_gh(dir.path(), 0, "[]");
+    let fail = dir.path().join("fail");
+    std::fs::write(&fail, "").unwrap();
+    let err = pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).unwrap_err();
+    assert!(format!("{err:#}").contains("502"), "{err:#}");
+    assert_eq!(log_lines(&log).len(), 1, "nothing served from a failed page");
+
+    // Warm the cache, then fail the forge: the stored ETag is presented and
+    // the failure is still a failure.
+    std::fs::remove_file(&fail).unwrap();
+    let warm = pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).unwrap();
+    assert_eq!(warm.len(), 1);
+    std::fs::write(&fail, "").unwrap();
+    assert!(pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_walk_that_fills_githubs_file_cap_is_an_error_not_a_truncated_set() {
@@ -370,7 +485,7 @@ fn a_walk_that_fills_githubs_file_cap_is_an_error_not_a_truncated_set() {
 
 #[cfg(unix)]
 #[test]
-fn a_files_entry_stores_only_names_serves_a_304_and_is_age_pruned() {
+fn a_files_entry_stores_only_records_serves_a_304_and_is_age_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let store_dir = dir.path().join("store");
     {
@@ -410,14 +525,231 @@ fn a_files_entry_stores_only_names_serves_a_304_and_is_age_pruned() {
         .to_string();
     assert!(name.starts_with(FILES_PREFIX), "{name}");
     let entry = store::read_disk_entry(&written[0]).unwrap();
-    assert_eq!(entry.body, r#"["p1/f0.rs"]"#, "names only, never the patch");
+    assert_eq!(
+        entry.body, r#"[{"filename":"p1/f0.rs","status":"modified","previous_filename":null}]"#,
+        "the three record fields, never the patch"
+    );
 
     // A second read presents the ETag; the 304 serves the reduced body.
     let second = pull_files_cached_as("test", &gh, Some(dir.path()), None, 9).unwrap();
     assert_eq!(first, second);
     let lines = log_lines(&log);
-    assert!(lines[1].contains(r#"If-None-Match: W/"f1""#), "{lines:?}");
-    cache().lock().unwrap().retain(|_, e| e.etag != r#"W/"f1""#);
+    assert!(lines[1].contains(r#"If-None-Match: W/"f9.1""#), "{lines:?}");
+    cache()
+        .lock()
+        .unwrap()
+        .retain(|_, e| e.etag != r#"W/"f9.1""#);
+}
+
+/// #15877: an entry written by the names-only build must not be presented —
+/// its ETag would `304` into a body with no `status`. It is a miss, and the
+/// `200` overwrites it in the record shape.
+#[cfg(unix)]
+#[test]
+fn a_legacy_names_only_files_entry_is_a_cache_miss() {
+    use crate::forge_pull_listing::pull_file_records_cached_as;
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store_dir)
+            .unwrap();
+    }
+    store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    let _guard = StoreGuard;
+    let (gh, log) = write_files_gh(dir.path(), 0, "[]");
+
+    // What the names-only build left behind, under the very ETag the stub
+    // honours, at the entry's own key.
+    let target = store::resolve_target(Some(dir.path()), None);
+    let url = format!("repos/{{owner}}/{{repo}}/pulls/7/files?per_page={PER_PAGE}&page=1");
+    let key = store::daemon_cache_key(Some(dir.path()), &target, &url);
+    let entry = store::entry_path_with_prefix(&store_dir, FILES_PREFIX, &key);
+    std::fs::write(&entry, r#"{"etag":"W/\"f7.1\"","body":"[\"p1/f0.rs\"]"}"#).unwrap();
+
+    let records = pull_file_records_cached_as("test", &gh, Some(dir.path()), None, 7).unwrap();
+    assert_eq!(records[0].status, "modified", "re-read, not served from the name array");
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 1, "one unconditional request: {lines:?}");
+    assert!(
+        !lines[0].contains("If-None-Match"),
+        "the stale entry was not presented: {lines:?}"
+    );
+    assert_eq!(
+        store::read_disk_entry(&entry).unwrap().body,
+        r#"[{"filename":"p1/f0.rs","status":"modified","previous_filename":null}]"#,
+        "overwritten in the record shape"
+    );
+}
+
+/// A fake `gh` for `issues/<n>/comments` pages: page 1 carries
+/// [`PER_PAGE`] rows (or `page_one_rows`, when fewer), page 2 `page_two`.
+/// Each page's ETag names its PR and page (`W/"c<n>.<p>"`) and answers `304`
+/// when it is presented. A
+/// `fail` file beside the script fails every page; a `fail2` file only
+/// page 2.
+fn write_comments_gh(dir: &Path, page_one_rows: usize, page_two: &str) -> (PathBuf, PathBuf) {
+    let log = dir.join("gh.log");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+p="${{3##*page=}}"
+n="${{3#*/issues/}}"; n="${{n%%/*}}"
+if test -f '{fail}' || {{ test "$p" = 2 && test -f '{fail2}'; }}; then
+  echo 'gh: Something went wrong (HTTP 502)' 1>&2
+  exit 1
+fi
+case "$*" in
+  *"If-None-Match: W/\"c$n.$p\""*)
+    printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+    exit 1 ;;
+esac
+printf 'HTTP/2.0 200 OK\r\nEtag: W/"c%s.%s"\r\n\r\n' "$n" "$p"
+if test "$p" != 1; then echo '{page_two}'; exit 0; fi
+i=0; sep='['
+while [ "$i" -lt {rows} ]; do
+  printf '%s{{"id":%s,"body":"comment %s"}}' "$sep" "$i" "$i"; sep=','; i=$((i+1))
+done
+echo ']'
+"#,
+        log = log.display(),
+        fail = dir.join("fail").display(),
+        fail2 = dir.join("fail2").display(),
+        rows = page_one_rows,
+    );
+    let bin = dir.join("fake-comments-gh.sh");
+    std::fs::write(&bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (bin, log)
+}
+
+/// #15877: a PR's comment history is read page by page, the rows exactly as
+/// the forge returned them, and an unchanged page replays as a `304`.
+#[cfg(unix)]
+#[test]
+fn comment_pages_are_read_in_order_and_replayed_from_the_etag() {
+    use crate::forge_pull_listing::{parse_comment_page, pull_comments_cached_as};
+    let dir = tempfile::tempdir().unwrap();
+    let two = r#"[{"id":900,"body":"last"}]"#;
+    let (gh, log) = write_comments_gh(dir.path(), PER_PAGE, two);
+    let rows = pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).unwrap();
+    assert_eq!(rows.len(), PER_PAGE + 1, "page two is read and merged");
+    assert_eq!(rows[0]["id"], 0);
+    assert_eq!(rows[PER_PAGE - 1]["id"], PER_PAGE - 1);
+    assert_eq!(rows[PER_PAGE]["body"], "last");
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains("--include repos/o/r/issues/7/comments?per_page=100&page=1"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains("--include repos/o/r/issues/7/comments?per_page=100&page=2"),
+        "{lines:?}"
+    );
+
+    // Unchanged: both pages answer 304 and serve what the 200 did.
+    assert_eq!(
+        pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).unwrap(),
+        rows
+    );
+    let lines = log_lines(&log);
+    assert!(lines[2].contains(r#"If-None-Match: W/"c7.1""#), "{lines:?}");
+    assert!(lines[3].contains(r#"If-None-Match: W/"c7.2""#), "{lines:?}");
+
+    // A short first page ends the walk: page two is never asked for.
+    let short = tempfile::tempdir().unwrap();
+    let (gh, log) = write_comments_gh(short.path(), 3, two);
+    assert_eq!(
+        pull_comments_cached_as("test", &gh, Some(short.path()), Some("o/r"), 8)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(log_lines(&log).len(), 1);
+
+    // A page that is not a listing of objects is unread.
+    assert!(parse_comment_page(r#"{"message":"Not Found"}"#).is_err());
+    assert!(parse_comment_page(r#"["plain"]"#).is_err());
+    assert!(parse_comment_page("[{").is_err());
+    assert_eq!(parse_comment_page("[]").unwrap().len(), 0);
+}
+
+/// A failed comment page — the first, or a later one — is an error, never a
+/// shorter history; and so is one that fails after a warm read.
+#[cfg(unix)]
+#[test]
+fn a_failed_comment_page_is_an_error_cold_or_warm() {
+    use crate::forge_pull_listing::pull_comments_cached_as;
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = write_comments_gh(dir.path(), PER_PAGE, r#"[{"id":900}]"#);
+    let fail = dir.path().join("fail");
+    let fail2 = dir.path().join("fail2");
+    std::fs::write(&fail, "").unwrap();
+    assert!(pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).is_err());
+    std::fs::remove_file(&fail).unwrap();
+
+    // Page one reads, page two fails: the whole history is unread.
+    std::fs::write(&fail2, "").unwrap();
+    assert!(pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).is_err());
+    assert_eq!(log_lines(&log).len(), 3, "page one, then the failed page two");
+    std::fs::remove_file(&fail2).unwrap();
+
+    let whole = pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).unwrap();
+    assert_eq!(whole.len(), PER_PAGE + 1);
+    std::fs::write(&fail, "").unwrap();
+    assert!(pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).is_err());
+}
+
+/// #15877: the per-PR entries the lane reads through are age-pruned and
+/// named under their own prefix, like the mergeability and files entries.
+#[cfg(unix)]
+#[test]
+fn a_comments_entry_stores_the_page_and_is_age_pruned() {
+    use crate::forge_pull_listing::pull_comments_cached_as;
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&store_dir)
+            .unwrap();
+    }
+    store::set_test_daemon_store_dir(Some(store_dir.clone()));
+    let _guard = StoreGuard;
+    let old = SystemTime::now() - PULL_ENTRY_MAX_AGE - Duration::from_secs(60);
+    let stale = store_dir.join("comments-00000000deadbeef.json");
+    std::fs::write(&stale, r#"{"etag":"W/\"x\"","body":"[]"}"#).unwrap();
+    let f = std::fs::File::options().write(true).open(&stale).unwrap();
+    f.set_modified(old).unwrap();
+
+    let (gh, _) = write_comments_gh(dir.path(), 2, "[]");
+    let rows = pull_comments_cached_as("test", &gh, Some(dir.path()), Some("o/r"), 7).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(!stale.exists(), "a comments- entry past the max age is pruned");
+    let written: Vec<_> = std::fs::read_dir(&store_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("comments-"));
+    assert_eq!(
+        store::read_disk_entry(&written[0]).unwrap().body.trim_end(),
+        r#"[{"id":0,"body":"comment 0"},{"id":1,"body":"comment 1"}]"#,
+        "the page as served: trust is the caller's to judge on every read"
+    );
 }
 
 #[cfg(unix)]
@@ -482,9 +814,10 @@ fn the_open_pr_listing_is_shed_not_sent_to_the_writer_when_readers_are_out_of_bu
 /// #12315: `pull_state_cached_as` and `pull_files_cached_as` are the write
 /// gates of the claim-reconciliation passes (every decision re-reads the PR it
 /// acts on through them), so they must stay [`ReadClass::Gate`] — never shed
-/// when the readers are out of budget. Neither sets a class: they ride the
-/// [`store::ConditionalRead`] default, so pin both the default and that no
-/// site in these two functions downgrades it with `.deferrable(..)`.
+/// when the readers are out of budget. No site here sets a class: they ride
+/// the [`store::ConditionalRead`] default, so pin both the default and that
+/// no function building a read for them (the files walk, #15877) or for the
+/// lane's comment pages (#15877) downgrades it with `.deferrable(..)`.
 #[test]
 fn the_per_pr_write_gate_reads_are_gate_class() {
     use crate::forge_identity::ReadClass;
@@ -492,7 +825,11 @@ fn the_per_pr_write_gate_reads_are_gate_class() {
     assert_eq!(site.class, ReadClass::Gate, "the conditional-read default must stay Gate");
 
     let src = include_str!("forge_pull_listing.rs");
-    for name in ["pub fn pull_state_cached_as", "pub fn pull_files_cached_as"] {
+    for name in [
+        "pub fn pull_state_cached_as",
+        "fn walk_file_pages",
+        "pub fn pull_comments_cached_as",
+    ] {
         let start = src.find(name).unwrap_or_else(|| panic!("{name} moved"));
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").expect("function end")];
