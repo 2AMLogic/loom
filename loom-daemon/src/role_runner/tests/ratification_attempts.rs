@@ -242,10 +242,10 @@ fn backoffs_are_scoped_to_the_pin_the_repo_key_or_the_pr() {
 
     // Prune: expired entries always go; per-PR entries for PRs no longer
     // current go only when the caller passes the current set.
-    m.prune("o/r", soon, None);
+    m.prune("o/r", soon, None, None);
     assert!(m.deferred(&slot("o/r", 7, Key::Ee, ee_pin), soon));
     let current: HashSet<(u64, String)> = [(8, HEAD.to_string())].into_iter().collect();
-    m.prune("o/r", soon, Some(&current));
+    m.prune("o/r", soon, Some(&current), None);
     assert!(!m.deferred(&slot("o/r", 7, Key::Ee, ee_pin), soon));
 }
 

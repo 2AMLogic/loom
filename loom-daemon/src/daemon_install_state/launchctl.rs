@@ -4,6 +4,7 @@
 //! grows when the LOADED-but-not-running branch (#8086) is added.
 
 use super::{probe_output, PROBE_TIMEOUT};
+use crate::restart_verify::parse_launchctl_pid;
 use std::process::Command;
 
 /// Current uid via `id -u`. Bounded by [`PROBE_TIMEOUT`]; a hung `id` degrades
@@ -18,8 +19,10 @@ pub(super) fn current_uid() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Parse `launchctl print <domain>/<label>` output for a live pid — mirrors
-/// the watchdog's `awk -F'= ' '/^[[:space:]]*pid = /{...; print $2; exit}'`.
+/// Parse `launchctl print <domain>/<label>` output for a live pid — through
+/// [`crate::restart_verify::parse_launchctl_pid`], the one `pid = ` parser in
+/// the crate (#15853; the watchdog's `awk -F'= ' '/^[[:space:]]*pid = /{...;
+/// print $2; exit}'`).
 /// `domain` is an already-resolved launchd domain (see
 /// [`resolve_launchd_domain_detailed`]) — the caller resolves it once and
 /// reuses it for both this probe and any human-readable detail string,
@@ -62,19 +65,10 @@ pub(super) fn launchctl_probe(domain: &str, label: &str) -> LaunchctlProbe {
             pid: None,
         };
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut pid = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("pid = ") {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(p) = digits.parse::<u32>() {
-                pid = Some(p);
-                break;
-            }
-        }
+    LaunchctlProbe {
+        loaded: true,
+        pid: parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout)),
     }
-    LaunchctlProbe { loaded: true, pid }
 }
 
 pub(super) fn launchctl_pid(domain: &str, label: &str) -> Option<u32> {

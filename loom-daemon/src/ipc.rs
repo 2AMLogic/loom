@@ -1230,12 +1230,16 @@ async fn cancel_sweep_nonblocking(
 /// concurrent `ListSweeps`/`GetSweepStatus` is not starved on the same mutex
 /// for that duration.
 ///
-/// The breaker checks, registry resolution, headroom advisory, and model
-/// resolution ahead of the split are unchanged from the previous
-/// `handle_request` arm (still lock-scoped exactly as before — none of them
-/// is the hazard this issue targets; see the module doc above
-/// `assess_dispatch_headroom` for why they are safe to hold the lock
-/// through). `PrSet` dispatch has no long poll to split around
+/// The breaker check + registry resolution
+/// ([`resolve_dispatch_target_with_breaker`]), the headroom advisory
+/// ([`record_dispatch_headroom_advisory`]) and the result mapping
+/// ([`dispatch_result_to_response`]) are the helpers `handle_request`'s
+/// synchronous `DispatchSweep` fallback also runs (#15850), so the two paths
+/// cannot drift. They and the model resolution ahead of the split are
+/// unchanged from the previous `handle_request` arm and stay lock-scoped
+/// exactly as before — none of them is the hazard this issue targets; see
+/// the module doc above `assess_dispatch_headroom` for why they are safe to
+/// hold the lock through. `PrSet` dispatch has no long poll to split around
 /// ([`SweepRegistry::dispatch_prset_inner`]'s doc comment) and is fully
 /// handled inside `begin_issue_dispatch`, returned as `BeginIssueDispatch::Done`
 /// — unchanged behavior for that kind.
@@ -1243,10 +1247,72 @@ async fn cancel_sweep_nonblocking(
 mod private_dispatch;
 use private_dispatch::dispatch_sweep_nonblocking;
 
+/// Pre-dispatch gate shared by both `DispatchSweep` entry points — the
+/// production [`dispatch_sweep_nonblocking`] and `handle_request`'s
+/// synchronous fallback (#15850) — so the two cannot drift. The daemon's own
+/// internal polling loops already pause against the GitHub rate-limit
+/// circuit breaker (#4429/#4440/#4666) during cooldown; this gives an
+/// explicit `dispatch_sweep` the same pause, hard-blocking by default and
+/// yielding to `force: true`. Then dispatch-only registry resolution (Issue
+/// #4299), ahead of any lock on the resolved registry. `Err` carries the
+/// refusal [`Response`] verbatim for the caller to return (same
+/// `result_large_err` allowance as [`resolve_dispatch_registry`]).
+#[allow(clippy::result_large_err)]
+fn resolve_dispatch_target_with_breaker(
+    sweep_registry: &Arc<Mutex<SweepRegistry>>,
+    workspace_pool: &Arc<WorkspacePool>,
+    workspace_root: Option<&str>,
+    kind: &crate::types::SweepKind,
+    force: bool,
+) -> Result<Arc<Mutex<SweepRegistry>>, Response> {
+    if let Some(refusal) = rate_limit_dispatch_refusal(
+        kind,
+        crate::rate_limit_breaker::global_snapshot().as_ref(),
+        force,
+    ) {
+        return Err(refusal);
+    }
+    resolve_dispatch_registry(sweep_registry, workspace_pool, workspace_root)
+}
+
+/// Headroom advisory (#4234, Gap 1 of #4231's decomposition), shared by both
+/// `DispatchSweep` entry points (#15850): consult the same dynamic
+/// concurrency cap the autonomous work finder applies to its own dispatches,
+/// advise — never gate — a dispatch that would push occupancy at/over it,
+/// and log the attempt's headroom summary. See the module docs above
+/// [`assess_dispatch_headroom`] for the full rationale and the "never the
+/// blocking refresh under this lock" hazard.
+///
+/// Takes the **already-locked** registry so each caller keeps its own lock
+/// boundary: `handle_request` holds the lock from here through its
+/// synchronous dispatch, while [`dispatch_sweep_nonblocking`] takes it for
+/// this call alone, ahead of `begin_issue_dispatch`.
+fn record_dispatch_headroom_advisory(
+    sr: &mut SweepRegistry,
+    event_bus: &Arc<EventBus>,
+    kind: &crate::types::SweepKind,
+) {
+    let repo_root = sr.config().workspace_root.clone();
+    let headroom = assess_dispatch_headroom(sr, &repo_root);
+    let low_headroom = dispatch_would_meet_or_exceed_headroom(&headroom);
+    emit_dispatch_headroom_advisory_on_change(event_bus, &repo_root, low_headroom, &headroom, kind);
+    log::info!(
+        "dispatch_sweep: {:?}; \
+         headroom occupancy={} dynamic_cap={} (tokens={} [informational \
+         only, not capacity-limiting since #5270])",
+        kind,
+        headroom.occupancy,
+        headroom.dynamic_cap,
+        headroom.token_axis_limit
+    );
+}
+
 /// Shared `Result<DispatchOutcome> -> Response` mapping for `DispatchSweep`
-/// (Issue #6592) — used by both `dispatch_sweep_nonblocking` and (via
-/// `dispatch_error_response`) its `begin_issue_dispatch` error path. Mirrors
-/// the mapping the previous single `handle_request` arm inlined.
+/// (Issue #6592), used by every path that runs a dispatch: both
+/// [`dispatch_sweep_nonblocking`] and `handle_request`'s synchronous
+/// `DispatchSweep` fallback (#15850, which retired that arm's drifted inline
+/// copy), plus — via `dispatch_error_response` — its `begin_issue_dispatch`
+/// error path.
 fn dispatch_result_to_response(
     kind: &crate::types::SweepKind,
     result: Result<crate::sweep_registry::DispatchOutcome>,
@@ -1281,6 +1347,12 @@ fn dispatch_error_response(kind: &crate::types::SweepKind, e: anyhow::Error) -> 
             // reproducing it.
             log::log!(level, "dispatch_sweep: {kind:?} failed: {e:#}");
             Response::Error {
+                // #5210: `{e:#}` (anyhow's alternate Display) walks the full
+                // `.context()` chain instead of printing only the outermost
+                // context, so a specific inner failure (e.g.
+                // `resolve_spawn_bin`'s "spawn-worker.sh not found under
+                // ...") reaches the MCP client instead of being silently
+                // collapsed into "failed to spawn sweep child".
                 message: format!("dispatch_sweep failed: {e:#}"),
             }
         }
@@ -2895,7 +2967,9 @@ fn handle_request(
         // (mirrors the #3807 `CancelSweep` split above). This synchronous
         // fallback (holding the lock across the full guard chain + spawn +
         // poll) remains for direct/unit-test callers where lock contention is
-        // irrelevant.
+        // irrelevant. Its pre-dispatch gate, headroom advisory and result
+        // mapping are the helpers it shares with `dispatch_sweep_nonblocking`
+        // (#15850), so the two paths cannot drift.
         Request::DispatchSweep {
             kind,
             idempotency_key,
@@ -2906,33 +2980,14 @@ fn handle_request(
             force,
             dispatch_origin,
         } => {
-            // GitHub rate-limit circuit breaker (#4429/#4440, gap closed by
-            // #4666): the daemon's own internal polling loops (work-finder,
-            // claim/quarantine reconciliation, epic supervisor, role-runner)
-            // already pause against this breaker during cooldown — but until
-            // now an explicit `dispatch_sweep` never consulted it, so a
-            // brand-new sweep/judge/champion session could still be
-            // dispatched while the shared forge rate-limit budget was in a
-            // known cooldown. See [`rate_limit_dispatch_refusal`]'s doc
-            // comment for why the decision itself is a pure, `force`-aware
-            // helper rather than inlined here. Hard-blocks by default;
-            // `force: true` overrides it.
-            if let Some(refusal) = rate_limit_dispatch_refusal(
-                &kind,
-                crate::rate_limit_breaker::global_snapshot().as_ref(),
-                force,
-            ) {
-                return refusal;
-            }
-            // Dispatch-only resolution (Issue #4299): consults the workspace
-            // registry for the explicit-param-absent case instead of always
-            // trusting the daemon's own cwd. See `resolve_dispatch_registry`'s
-            // doc comment for the full precedence and why this differs from
-            // `resolve_registry` (used by the read paths below).
-            let target = match resolve_dispatch_registry(
+            // Shared with `dispatch_sweep_nonblocking` (#15850): the
+            // rate-limit breaker, then dispatch-only registry resolution.
+            let target = match resolve_dispatch_target_with_breaker(
                 sweep_registry,
                 workspace_pool,
                 workspace_root.as_deref(),
+                &kind,
+                force,
             ) {
                 Ok(target) => target,
                 Err(response) => return response,
@@ -2940,80 +2995,25 @@ fn handle_request(
             let mut sr = target
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            record_dispatch_headroom_advisory(&mut sr, event_bus, &kind);
             // Model resolution (issue #3944): an explicit `model` param still
             // wins, but an ABSENT one falls back to `autonomous.model` in
             // `.loom/config.json` and then the shipped non-premium default —
             // never the operator's interactive CLI default. This mirrors the
             // autonomous work-finder / epic-supervisor dispatch paths so every
-            // daemon-dispatched child is pinned to an explicit model.
-            let repo_root = sr.config().workspace_root.clone();
-
-            // Headroom advisory (#4234, Gap 1 of #4231's decomposition): consult
-            // the same dynamic concurrency cap the autonomous work finder
-            // applies to its own dispatches, and advise — never gate — an
-            // explicit `dispatch_sweep` call that would push occupancy at/over
-            // it. See the module docs above this arm for the full rationale and
-            // the "never the blocking refresh under this lock" hazard.
-            let headroom = assess_dispatch_headroom(&mut sr, &repo_root);
-            let low_headroom = dispatch_would_meet_or_exceed_headroom(&headroom);
-            emit_dispatch_headroom_advisory_on_change(
-                event_bus,
-                &repo_root,
-                low_headroom,
-                &headroom,
+            // daemon-dispatched child is pinned to an explicit model. Model
+            // intent survives until the shared runtime-admission boundary.
+            dispatch_result_to_response(
                 &kind,
-            );
-
-            // Model intent survives until the shared runtime-admission boundary.
-            log::info!(
-                "dispatch_sweep: {:?}; \
-                 headroom occupancy={} dynamic_cap={} (tokens={} [informational \
-                 only, not capacity-limiting since #5270])",
-                kind,
-                headroom.occupancy,
-                headroom.dynamic_cap,
-                headroom.token_axis_limit
-            );
-            match sr.dispatch_with_model(
-                &kind,
-                idempotency_key,
-                crate::sweep_registry::DispatchModel::Request(model.as_deref()),
-                effort.as_deref(),
-                depends_on,
-                crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
-            ) {
-                Ok(outcome) => Response::SweepDispatched {
-                    sweep_id: outcome.sweep_id,
-                    pid: outcome.pid,
-                    token_name: outcome.token_name,
-                    log_path: outcome.log_path,
-                },
-                Err(e) => match e.downcast::<crate::runtime_admission::RuntimeRejection>() {
-                    Ok(rejection) => Response::RuntimeRejected(rejection),
-                    Err(e) => {
-                        // Issue #5236: the pre-dispatch `log::info!` above only
-                        // ever logs the *attempt*, never the failure — until
-                        // now, the daemon's own log had no record of why a
-                        // dispatch failed at all, only the caller's response
-                        // did (#5210/#5218 fixed the caller-facing half). Log
-                        // the same full error chain at WARN so an operator
-                        // reading `loom-daemon`'s log (not just the MCP/CLI
-                        // response) can diagnose a dispatch failure without
-                        // reproducing it.
-                        log::warn!("dispatch_sweep: {kind:?} failed: {e:#}");
-                        Response::Error {
-                            // #5210: `{e:#}` (anyhow's alternate Display) walks
-                            // the full `.context()` chain instead of printing
-                            // only the outermost context, so a specific inner
-                            // failure (e.g. `resolve_spawn_bin`'s
-                            // "spawn-worker.sh not found under ...") reaches
-                            // the MCP client instead of being silently
-                            // collapsed into "failed to spawn sweep child".
-                            message: format!("dispatch_sweep failed: {e:#}"),
-                        }
-                    }
-                },
-            }
+                sr.dispatch_with_model(
+                    &kind,
+                    idempotency_key,
+                    crate::sweep_registry::DispatchModel::Request(model.as_deref()),
+                    effort.as_deref(),
+                    depends_on,
+                    crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
+                ),
+            )
         }
 
         Request::ListSweeps {
