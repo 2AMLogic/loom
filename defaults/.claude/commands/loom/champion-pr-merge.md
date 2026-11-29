@@ -1502,12 +1502,18 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
+# #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
+# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
+# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
+# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
 resync_waiver_eval() {
-  local out rc=0 line
+  local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>/dev/null) || rc=$?
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer"; return 0; }
+  errf=$(mktemp)
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
+  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
@@ -1524,7 +1530,10 @@ Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER
 above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
 as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
 `RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
-`$RESYNC_WAIVER_REASON` in the hold bullet.
+`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
+example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
+file the proof found outside the install set), which is what tells an operator whether the fix is
+a producer change or a file to move. Never restate it as only "waiver proof did not hold".
 
 **Vetted CI-workflow change (#12677, operator ruling 2026-10-17).** A change
 to a CI workflow is not red on blast radius *because it is a workflow* when
