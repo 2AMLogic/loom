@@ -266,12 +266,17 @@ from its `LOOM_DAEMON_SELF_BIN` / `loom_locate_daemon_bin` selection, or by
 dispatch). A missing handoff, missing or non-executable path, non-zero
 `--version` exit, unrecognized version line, or version `< 0.20.41` refuses at
 exit **78** (`LOOM_SKIP_DAEMON_VERSION_PREFLIGHT` does not bypass this spend
-control). Historical `v0.20.41`–`v0.20.43` binaries already enforce the pool
-and are supported through `.loom/scripts/spawn-worker.sh`, which supplies the
-handoff; invoking `loom-daemon spawn-worker` directly without that wrapper
-requires a worker build that supplies its own identity (`>= 0.20.44`), and a
-bare `.loom/scripts/spawn-agy.sh` invocation always refuses because it cannot
-establish which worker selected a pool account.
+control). Every release from `v0.20.41` on enforces the pool and is supported
+through `.loom/scripts/spawn-worker.sh`, which supplies the handoff — that
+includes every release cut before the native handoff landed, whichever one a
+host runs. Invoking `loom-daemon spawn-worker` directly without that wrapper
+requires a build containing the `worker_spawn` `current_exe()` handoff from
+#15556 (`02d19dd6e`, `loom-daemon/src/worker_spawn/mod.rs`), which supplies
+its own identity. No published release contained that commit when this was
+written, so there is no numeric direct-dispatch floor to quote; `git tag
+--contains 02d19dd6e --list 'v*' --sort=version:refname` names the earliest
+release that does. A bare `.loom/scripts/spawn-agy.sh` invocation always
+refuses because it cannot establish which worker selected a pool account.
 
 - **Supported roles**: none for dispatch; the pilot is **verification-only**.
   Its one task is a one-shot read-only prompt: read a disposable workspace
