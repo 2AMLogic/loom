@@ -1489,3 +1489,257 @@ fn opencode_step_close_preserves_launch_runtime_and_writes_newly_available_token
     assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
     assert_eq!(spans[0].attributes["loom.tokens.input"], "10");
 }
+
+/// #15911 AC4(a, b): a spawned Claude tick whose transcript has no token rows
+/// (`no_usage_tokens`, while keeping observed `actions`) or has no attributable
+/// transcripts at all (`no_attributable_usage`) journals a `usage_missing` span
+/// under its root instead of silently leaving neither usage span.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn spawned_claude_tick_with_empty_scan_or_no_transcripts_journals_usage_missing() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+
+    // (a) Transcript exists and is readable, with an observed forge action, but
+    // recorded zero token rows in the window.
+    let mut empty_usage = role_head("judge");
+    empty_usage.push_str(&restamp_now(&bash_line("gh pr comment 42 --body lgtm")));
+    let (journal_path, _env) = stage_tick_env(dir.path(), &root, "judge", &empty_usage);
+    let store = TraceStore::new(&root);
+    let exec_a = "role-judge-empty-scan";
+    let saved_a = store.load_or_create(&root, exec_a).unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(RoleTrace {
+            context: saved_a.context.clone(),
+            execution: exec_a.to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal_path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].tokens_by_model, None);
+    assert_eq!(
+        records[0].actions.as_ref().map(|a| a.comments_posted),
+        Some(1),
+        "observed transcript actions stay populated even when token rows are empty"
+    );
+    let spans_a = Journal::for_context(&store.path(&root, exec_a))
+        .completed()
+        .unwrap();
+    assert_eq!(spans_a.len(), 1, "expected one usage_missing span, got {spans_a:?}");
+    assert_eq!(spans_a[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans_a[0].attributes["loom.usage.missing_reason"], "no_usage_tokens");
+    assert_eq!(spans_a[0].attributes["loom.runtime"], "claude");
+
+    // (b) No attributable transcripts at all (only another role's session).
+    let (_journal_b, _env_b) = stage_tick_env(dir.path(), &root, "judge", &role_head("curator"));
+    let exec_b = "role-judge-no-transcripts";
+    let saved_b = store.load_or_create(&root, exec_b).unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(RoleTrace {
+            context: saved_b.context.clone(),
+            execution: exec_b.to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let spans_b = Journal::for_context(&store.path(&root, exec_b))
+        .completed()
+        .unwrap();
+    assert_eq!(spans_b.len(), 1, "expected one usage_missing span, got {spans_b:?}");
+    assert_eq!(spans_b[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans_b[0].attributes["loom.usage.missing_reason"], "no_attributable_usage");
+    assert_eq!(spans_b[0].attributes["loom.runtime"], "claude");
+}
+
+/// #15911: a reader's own reason is never replaced; the unnamed cases are
+/// `no_usage_tokens` (read, no token row) and `no_attributable_usage`
+/// (nothing read), with `no_step_log` naming an unreadable step log first.
+#[test]
+fn unnamed_missing_names_only_what_the_reader_left_unnamed() {
+    use crate::observability::runtime_usage::missing::UsageMissing;
+
+    let rows = TranscriptScan {
+        tokens_by_model: vec![totals("m", 1, 1)],
+        actions: Some(RoleTickActions::default()),
+    };
+    let empty = TranscriptScan {
+        tokens_by_model: Vec::new(),
+        actions: Some(RoleTickActions::default()),
+    };
+    assert_eq!(unnamed_missing(Some(&rows), false), None);
+    assert_eq!(unnamed_missing(Some(&rows), true), None);
+    assert_eq!(unnamed_missing(Some(&empty), false), Some(UsageMissing::NoUsageTokens));
+    assert_eq!(unnamed_missing(Some(&empty), true), Some(UsageMissing::NoUsageTokens));
+    assert_eq!(unnamed_missing(None, true), Some(UsageMissing::NoStepLog));
+    assert_eq!(unnamed_missing(None, false), Some(UsageMissing::NoAttributableUsage));
+}
+
+/// #15911 AC1, AC4(c): when a spawned tick/step has no resolvable trace context
+/// — whether usage was measured or missing — the daemon logs a warning naming
+/// the role, the sweep id, and the cause instead of dropping the span silently.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn spawned_tick_without_resolvable_trace_logs_role_sweep_id_and_reason() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+
+    // Case 1: measured usage exists, but no trace context or sidecar exists.
+    let mut transcript = role_head("builder")
+        .replace("<command-args></command-args>", "<command-args>42</command-args>");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 100, 25)));
+    let (_journal, _env) = stage_tick_env(dir.path(), &root, "builder", &transcript);
+    let log = write_step_log(dir.path(), "step-builder-42-untraced", "");
+    let logs_measured = crate::test_log_capture::capture_logs(|| {
+        emit_for_step(
+            &root,
+            "builder",
+            started,
+            &RoleTickOutcome::Success,
+            Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+            StepTelemetry {
+                failure: None,
+                sweep_id: "step-builder-42-untraced",
+                trace_context: None,
+                step_outcome: None,
+                item: (42, false),
+                stage: "builder",
+                log_path: &log,
+                runtime: None,
+            },
+        );
+    });
+    assert!(
+        logs_measured.iter().any(|(lvl, msg)| {
+            *lvl == log::Level::Warn
+                && msg.contains("builder")
+                && msg.contains("step-builder-42-untraced")
+                && msg.contains("no resolvable trace")
+        }),
+        "expected warn naming role, sweep_id and missing trace for measured usage; got: {logs_measured:?}"
+    );
+
+    // Case 2: usage is missing (`no_step_log`) and no trace context exists.
+    let absent_log = dir.path().join("absent-step.log");
+    let logs_missing = crate::test_log_capture::capture_logs(|| {
+        emit_for_step(
+            &root,
+            "judge",
+            started,
+            &RoleTickOutcome::Failure("fixture".to_string()),
+            None,
+            StepTelemetry {
+                failure: None,
+                sweep_id: "step-judge-99-untraced",
+                trace_context: None,
+                step_outcome: None,
+                item: (99, true),
+                stage: "judge",
+                log_path: &absent_log,
+                runtime: Some("opencode"),
+            },
+        );
+    });
+    assert!(
+        logs_missing.iter().any(|(lvl, msg)| {
+            *lvl == log::Level::Warn
+                && msg.contains("judge")
+                && msg.contains("step-judge-99-untraced")
+                && msg.contains("no_step_log")
+        }),
+        "expected warn naming role, sweep_id and no_step_log; got: {logs_missing:?}"
+    );
+}
+
+/// #15911: a step's `role_tick.outcome` envelope carries the step's resolved
+/// trace context (`step_context` or surviving `TraceStore` sidecar), so the
+/// exported log record joins the step's trace as well as its `loom.sweep_id`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn step_outcome_envelope_carries_resolved_step_trace_context() {
+    use crate::telemetry::trace::store::TraceStore;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", "");
+    let store = TraceStore::new(&root);
+    let sweep_id = "step-judge-77-trace";
+    let saved = store.load_or_create(&root, sweep_id).unwrap();
+    // Simulate backfill having already retired the sidecar before capture ran,
+    // leaving only `closed_context` handed to `emit_for_step`.
+    store.complete(&root, sweep_id).unwrap();
+    let log = write_step_log(dir.path(), sweep_id, "");
+    emit_for_step(
+        &root,
+        "judge",
+        Utc::now() - chrono::Duration::seconds(10),
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        StepTelemetry {
+            failure: None,
+            sweep_id,
+            trace_context: Some(&saved.context),
+            step_outcome: Some(("verdict".to_string(), "approved".to_string())),
+            item: (77, true),
+            stage: "judge",
+            log_path: &log,
+            runtime: None,
+        },
+    );
+    let envelopes = crate::sweep_outcomes::read_all_outcome_telemetry(&journal);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0].trace_context.as_ref(), Some(&saved.context));
+
+    // A close that kept no context still joins through the surviving sidecar.
+    let sweep_id = "step-judge-78-sidecar";
+    let saved = store.load_or_create(&root, sweep_id).unwrap();
+    let log = write_step_log(dir.path(), sweep_id, "");
+    emit_for_step(
+        &root,
+        "judge",
+        Utc::now() - chrono::Duration::seconds(10),
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        StepTelemetry {
+            failure: None,
+            sweep_id,
+            trace_context: None,
+            step_outcome: Some(("verdict".to_string(), "approved".to_string())),
+            item: (78, true),
+            stage: "judge",
+            log_path: &log,
+            runtime: None,
+        },
+    );
+    let envelopes = crate::sweep_outcomes::read_all_outcome_telemetry(&journal);
+    assert_eq!(envelopes.len(), 2);
+    assert_eq!(envelopes[1].trace_context.as_ref(), Some(&saved.context));
+}
