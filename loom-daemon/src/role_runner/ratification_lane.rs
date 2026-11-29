@@ -117,8 +117,10 @@ pub struct OpenPr {
 pub trait PrSource {
     fn open_prs(&self) -> Vec<OpenPr>;
     /// The PR's change list with head content, as the hold's [`ratification::scan`]
-    /// reads it.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile>;
+    /// reads it. `Err` when the list itself could not be read (#15864): an
+    /// unread list is not an empty one, and [`ratification::scan`] of no
+    /// files is `Clear`. A successfully read empty list is `Ok(vec![])`.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
     /// The PR's comments by trusted authors only. `Err` when the listing
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
@@ -298,8 +300,8 @@ pub fn find_candidates(
     find_candidates_counted(cfg, lane_session, src).0
 }
 
-/// [`find_candidates`] plus the number of PRs not selected because a candidate
-/// file or comment history was unreadable.
+/// [`find_candidates`] plus the number of PRs not selected because their file
+/// list, a candidate file or their comment history was unreadable.
 #[must_use]
 pub fn find_candidates_counted(
     cfg: &Config,
@@ -312,7 +314,21 @@ pub fn find_candidates_counted(
     let mut out = Vec::new();
     let mut unreadable = 0;
     for pr in src.open_prs() {
-        let files = src.files(pr.number, &cfg.hold);
+        let files = match src.files(pr.number, &cfg.hold) {
+            Ok(f) => f,
+            Err(reason) => {
+                // Fail closed (#15864): an unread file list says nothing
+                // about the PR, so it is counted, never read as `Clear`.
+                unreadable += 1;
+                if warn_once(pr.number, &pr.head_sha, "files-unreadable", &reason) {
+                    log::warn!(
+                        "ratification_lane: PR #{} not selected; file list unreadable: {reason}",
+                        pr.number
+                    );
+                }
+                continue;
+            }
+        };
         let detail = |path: &str| src.read_failure(pr.number, path);
         match match_state(pr.number, &pr.head_sha, &files, &cfg.hold, &detail) {
             MatchState::Hold => {}
@@ -991,7 +1007,7 @@ impl PrSource for Listed<'_> {
         );
         prs
     }
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
         self.inner.files(pr, hold)
     }
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -1464,6 +1480,32 @@ impl<'a> GhPrSource<'a> {
     }
 }
 
+/// The change list in a `pulls/<n>/files` listing, without head content.
+///
+/// # Errors
+///
+/// The listing is not an array, or a record lacks its `filename` or
+/// `status` (#15864). A record the hold cannot place is not skipped: the
+/// file it stands for might be the one that declares ratification-by-merge,
+/// so the whole list counts as unread.
+fn changed_files(list: &Value) -> Result<Vec<ChangedFile>, String> {
+    let malformed = |what: &str| format!("file list could not be read: {what}");
+    let Value::Array(list) = list else {
+        return Err(malformed("the listing is not an array"));
+    };
+    list.iter()
+        .map(|f| {
+            let text = |key: &str| f.get(key).and_then(Value::as_str).map(str::to_string);
+            Ok(ChangedFile {
+                filename: text("filename").ok_or_else(|| malformed("a record has no filename"))?,
+                previous_filename: text("previous_filename"),
+                status: text("status").ok_or_else(|| malformed("a record has no status"))?,
+                head_content: None,
+            })
+        })
+        .collect()
+}
+
 impl PrSource for GhPrSource<'_> {
     /// Every open PR; an unreadable list is "no candidates".
     fn open_prs(&self) -> Vec<OpenPr> {
@@ -1494,41 +1536,32 @@ impl PrSource for GhPrSource<'_> {
         prs
     }
 
-    /// Head content is read only for paths the hold would scan.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
-        let Some(Value::Array(list)) =
-            self.get(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
-        else {
-            return Vec::new();
-        };
+    /// Head content is read only for paths the hold would scan. A file list
+    /// that fails to read, does not parse or carries a record without a
+    /// name or status is an `Err` (#15864), never an empty list.
+    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        let list = self
+            .get_detailed(&format!("repos/{}/pulls/{pr}/files?per_page=100", self.nwo))
+            .map_err(|why| format!("file list could not be read: {why}"))?;
+        let mut files = changed_files(&list)?;
         let (head, _base) = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
-        list.iter()
-            .filter_map(|f| {
-                let mut file = ChangedFile {
-                    filename: f.get("filename").and_then(Value::as_str)?.to_string(),
-                    previous_filename: f
-                        .get("previous_filename")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    status: f.get("status").and_then(Value::as_str)?.to_string(),
-                    head_content: None,
-                };
-                if file.status != "removed"
-                    && !head.is_empty()
-                    && ratification::is_candidate(&file, hold)
-                {
-                    match self.raw(&file.filename, &head) {
-                        Ok(text) => file.head_content = Some(text),
-                        Err(why) => {
-                            self.failures
-                                .borrow_mut()
-                                .insert((pr, file.filename.clone()), why);
-                        }
-                    }
+        for file in &mut files {
+            if file.status == "removed"
+                || head.is_empty()
+                || !ratification::is_candidate(file, hold)
+            {
+                continue;
+            }
+            match self.raw(&file.filename, &head) {
+                Ok(text) => file.head_content = Some(text),
+                Err(why) => {
+                    self.failures
+                        .borrow_mut()
+                        .insert((pr, file.filename.clone()), why);
                 }
-                Some(file)
-            })
-            .collect()
+            }
+        }
+        Ok(files)
     }
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
@@ -2269,8 +2302,8 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.prs.clone()
         }
-        fn files(&self, pr: u64, _hold: &ratification::Config) -> Vec<ChangedFile> {
-            self.files.get(&pr).cloned().unwrap_or_default()
+        fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.get(&pr).cloned().unwrap_or_default())
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             Ok(self.comments.get(&pr).cloned().unwrap_or_default())
@@ -2409,7 +2442,7 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
             self.0.files(pr, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -2428,6 +2461,56 @@ mod tests {
         let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
         assert!(sel.is_empty());
         assert_eq!(unreadable, 1);
+    }
+
+    #[test]
+    fn unread_file_list_is_counted_not_read_as_no_files() {
+        /// Fake whose file-list read always fails (#15864).
+        struct Blind(Fake);
+        impl PrSource for Blind {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.0.open_prs()
+            }
+            fn files(
+                &self,
+                _pr: u64,
+                _hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                Err("exit 1: HTTP 502".into())
+            }
+            fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+                panic!("an unread file list must not reach the comment read")
+            }
+        }
+        let src = Blind(one_pr("alice", request(), vec![]));
+        let (sel, unreadable) = find_candidates_counted(&enabled(), None, &src);
+        assert!(sel.is_empty(), "an unread list selects nothing");
+        assert_eq!(unreadable, 1, "and is counted, unlike a list read as empty");
+        // A list that was read and is empty is not a ratification PR and is
+        // not counted.
+        let empty = one_pr("alice", vec![], vec![]);
+        assert_eq!(find_candidates_counted(&enabled(), None, &empty), (vec![], 0));
+    }
+
+    #[test]
+    fn changed_files_refuses_a_listing_it_cannot_place() {
+        let ok = json!([
+            {"filename": "spec/a.md", "status": "added"},
+            {"filename": "b.md", "status": "renamed", "previous_filename": "spec/b.md"}
+        ]);
+        let files = changed_files(&ok).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].previous_filename.as_deref(), Some("spec/b.md"));
+        assert!(files.iter().all(|f| f.head_content.is_none()));
+        assert_eq!(changed_files(&json!([])), Ok(vec![]), "a read, empty list is empty");
+        for bad in [
+            json!({"message": "Server Error"}),
+            json!([{"filename": "spec/a.md"}]),
+            json!([{"filename": "src/lib.rs", "status": "added"}, {"status": "added"}]),
+        ] {
+            let err = changed_files(&bad).unwrap_err();
+            assert!(err.starts_with("file list could not be read"), "{err}");
+        }
     }
 
     #[test]
@@ -2494,7 +2577,11 @@ mod tests {
             fn open_prs(&self) -> Vec<OpenPr> {
                 self.0.open_prs()
             }
-            fn files(&self, pr: u64, hold: &ratification::Config) -> Vec<ChangedFile> {
+            fn files(
+                &self,
+                pr: u64,
+                hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
                 self.0.files(pr, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
