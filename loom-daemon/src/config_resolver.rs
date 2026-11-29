@@ -152,12 +152,7 @@ pub(crate) fn soft_read_json_object(path: &Path) -> Value {
 /// Run `git -C root <args>`, returning stdout on success (`None` on any
 /// failure: not a repo, missing ref, non-zero exit, non-UTF-8).
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = crate::git_utils::git_run(root, args).ok()?;
     if !out.status.success() {
         return None;
     }
