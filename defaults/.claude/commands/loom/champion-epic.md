@@ -412,10 +412,11 @@ done
 
 An epic naming no path-shaped deliverable satisfies this vacuously — the same
 evidence standard "Epic Completion" below closes on. A **non-empty** `$MISSING`
-downgrades the candidate to 0c's operator ask, which must name the missing path
-and must **not** assert completion. The grep is a floor: if you can *see* the
-epic promising an artifact it did not capture, verify that too, and ask rather
-than close when you cannot.
+downgrades the candidate to 0c's **verification child**, whose body names the
+missing path (0c fills `$UNCERTAINTY` from `$MISSING`) — a route to an agent, not
+an operator ask — and must **not** assert completion. The grep is a floor: if you
+can *see* the epic promising an artifact it did not capture, verify that too, and
+ask rather than close when you cannot.
 
 #### 0c. Close, or ask the operator to
 
@@ -476,6 +477,11 @@ elif [ "${EPIC_CHILD_STRONG_CLOSED:-0}" -eq 0 ]; then
   if [ -z "${UNCERTAINTY:-}" ]; then
     UNCERTAINTY="containment was never established (prose references only)."
   fi
+fi
+# 0b's missing path(s) lead $UNCERTAINTY so the verification child (or a ranked
+# decision) names what to check; what the branches above recorded follows (#15896).
+if [ -n "${MISSING:-}" ]; then
+  UNCERTAINTY="deliverable path(s) ${MISSING# } not found on origin/${DEFAULT_BRANCH:-main}. ${UNCERTAINTY:-}"
 fi
 if [ -n "${MISSING:-}" ] && [ "$VERIFY_STATE" != "completed" ]; then
   CLOSE_DIRECTLY=no

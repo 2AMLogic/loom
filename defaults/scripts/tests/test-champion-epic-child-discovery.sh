@@ -371,8 +371,8 @@ run_step0c() { # run_step0c <case-name> <env assignments...>
             "$@" bash -c '
                 EPIC_NUMBER=23
                 EPIC_JSON='\''{"body":"","comments":[]}'\''
-                MISSING=""
-                UNCERTAINTY=""
+                MISSING="${MISSING:-}"
+                UNCERTAINTY="${UNCERTAINTY:-}"
                 source "$1"
                 discover_epic_children o/r 23
                 source "$2"
@@ -441,6 +441,59 @@ if grep -qF "operator-decision" "$TMP/writes-genuine-complete.log"; then
 else
     pass "0c (control: genuine complete): did not call operator-decision apply"
 fi
+if grep -qF "create-issue.sh" "$TMP/writes-genuine-complete.log"; then
+    fail "0c (control: genuine complete): must NOT file a verification child"
+else
+    pass "0c (control: genuine complete): did not file a verification child"
+fi
+
+# Case D1: Case D's shape with one deliverable absent from the default branch
+# (#15896). 0c files a verification child whose body names the path — the
+# leading space is the one 0b's loop accumulates — and neither closes nor asks.
+run_step0c missing-path-named \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    DEFAULT_BRANCH=main \
+    MISSING=" x/y.spice"
+check "0c (missing path): files the verification child under the epic" \
+    "$TMP/writes-missing-path-named.log" 'create-issue.sh --parent 23 --label loom:triage'
+check "0c (missing path): child body carries the verification marker" \
+    "$TMP/writes-missing-path-named.log" "<!-- champion:epic-verification-child:23 -->"
+check "0c (missing path): child body names the path" \
+    "$TMP/writes-missing-path-named.log" "x/y.spice"
+check "0c (missing path): child body names the ref that was checked" \
+    "$TMP/writes-missing-path-named.log" "origin/main"
+if grep -qE "gh issue close|operator-decision" "$TMP/writes-missing-path-named.log"; then
+    fail "0c (missing path): must neither close nor ask"
+else
+    pass "0c (missing path): neither closed nor asked"
+fi
+
+# Case D2: a hand-set $UNCERTAINTY (a verification the epic body states) with a
+# non-empty $MISSING — the hand-set text is kept, and the path is named with it.
+run_step0c preset-uncertainty-kept \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    DEFAULT_BRANCH=main \
+    MISSING=" x/y.spice" \
+    UNCERTAINTY="the epic body states: confirm the LVS run"
+check "0c (pre-set UNCERTAINTY + missing path): hand-set text is preserved" \
+    "$TMP/writes-preset-uncertainty-kept.log" "the epic body states: confirm the LVS run"
+check "0c (pre-set UNCERTAINTY + missing path): child body still names the path" \
+    "$TMP/writes-preset-uncertainty-kept.log" "x/y.spice"
+
+# Case D3: every path is named, the ref follows $DEFAULT_BRANCH, and a $MISSING
+# without 0b's leading space still reads as a list.
+run_step0c two-paths-other-branch \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json" \
+    DEFAULT_BRANCH=master \
+    MISSING="a/b.spice c/d.spice"
+check "0c (two paths, master): names every path and the default branch" \
+    "$TMP/writes-two-paths-other-branch.log" "deliverable path(s) a/b.spice c/d.spice not found on origin/master."
 
 # Case E: incomplete discovery in 0c -> zero writes.
 run_step0c incomplete-discovery \
