@@ -69,6 +69,7 @@ test-champion-promotion-throughput.sh
 test-champion-ratification-hold.sh
 test-doctor-champion-hold-conflict.sh
 test-champion-resync-waiver.sh
+test-champion-stack-root-notice.sh
 test-champion-standing-authorization.sh
 test-champion-targeted-modes.sh
 test-champion-terminal-verdicts.sh
@@ -149,6 +150,7 @@ test-guide-superseding-block-merge-state.sh
 test-guide-work-log-rotation.sh
 test-guide-unblock-open-crossrepo.sh
 test-guide-split-parent-unblock.sh
+test-guide-stack-roots.sh
 test-guide-skip-docs.sh
 test-guide-work-log-debounce.sh
 test-guide-work-log-issue-out-of-order.sh
