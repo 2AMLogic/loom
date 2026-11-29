@@ -1564,6 +1564,25 @@ impl<'a> GhPrSource<'a> {
         .map_err(|why| format!("comments could not be read: {why:#}"))
     }
 
+    /// A paginated REST listing as one JSON array, booked as
+    /// `ratification.pr_reviews` (`review.list-formal`): the PR's formal
+    /// review history. Any failed or unparseable read is an `Err` with the
+    /// bounded `gh` failure detail.
+    fn get_detailed(&self, endpoint: &str) -> Result<Value, String> {
+        let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+        let inv =
+            crate::claim_reconciliation::gh_call::read("ratification.pr_reviews", &gh, self.root)
+                .args(["api", endpoint, "--paginate"]);
+        match inv.run() {
+            crate::cmd_out::CmdOutcome::Ran(out) if out.status.success() => {
+                crate::comment_trust::parse_listing(&out.stdout)
+                    .map(Value::Array)
+                    .ok_or_else(|| "listing did not parse".to_string())
+            }
+            other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+        }
+    }
+
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
         super::ratification_dispatch::read_raw(self.root, &endpoint)
@@ -2966,7 +2985,15 @@ cat "${{0%/*}}/$body"
     #[test]
     fn the_trust_filter_applies_to_a_replayed_comment_page_too() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = marker_body(Key::Market, SHA, "ratification-market", None);
+        let marker = marker_body(
+            Key::Market,
+            "competitive",
+            "ratification-market",
+            SHA,
+            "r",
+            "2026-11-20",
+            None,
+        );
         let comments = json!([
             {"id": 1, "created_at": "2026-11-20T19:00:00Z", "html_url": "u1",
              "user":{"login":"fixture-owner","type":"User"}, "author_association":"OWNER", "body":marker},

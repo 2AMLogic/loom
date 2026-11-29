@@ -133,6 +133,7 @@ Every read is booked under its inventoried forge operation (#15877), so
 | open-PR listing | `ratification.pr_list` | `pr.list-open` |
 | changed-file pages | `ratification.pr_files` | `pr.diff-and-files` |
 | comment pages | `ratification.pr_comments` | `comment.list` |
+| formal review history | `ratification.pr_reviews` | `review.list-formal` |
 | head content of a candidate file | `ratification.raw` | `git.read-objects` |
 
 The listing and the two per-PR listings are the shared conditional reader:
