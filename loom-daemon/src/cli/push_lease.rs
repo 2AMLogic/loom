@@ -483,10 +483,9 @@ mod tests {
         // right before the rebase, where the check is a tautology.
         let mut guarded = 0;
         for block in doctor.split("```").skip(1).step_by(2) {
-            let (Some(rebase), true) = (
-                block.find("git rebase \"$PR_BASE_SHA\""),
-                block.contains("--force-with-lease=\"$"),
-            ) else {
+            let (Some(rebase), true) =
+                (block.find("git rebase \"$BASE_TIP\""), block.contains("--force-with-lease=\"$"))
+            else {
                 continue;
             };
             if block.contains("PUSH_LEASE_SHA=$(git rev-parse HEAD)\n") {
