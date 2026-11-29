@@ -41,6 +41,32 @@ fn a_failed_notice_names_the_reason_and_a_verdict_gets_none() {
     assert!(outcome_notice_body(&run(OutcomeClass::Refused, "claimed", "s"), None).is_none());
 }
 
+/// #15818: the `Failed` notice asserts no marker check. Whether the step's
+/// own `.no-changes-needed` marker was in its worktree is its claim release's
+/// finding (`restore_to_ready/step_restore.rs`), and a step whose forge read
+/// failed never had one made; the body says only what the ledger recorded,
+/// as #8912 fixed for the same literal in `prless_retry.rs`.
+#[test]
+fn a_failed_notice_asserts_no_marker_check() {
+    let body = outcome_notice_body(&run(OutcomeClass::Failed, "unclassified", "s"), None)
+        .expect("a failed step gets a notice");
+    assert!(
+        !body.contains(".no-changes-needed"),
+        "must not assert a marker check this path does not perform: {body}"
+    );
+    assert!(
+        body.contains("recorded this pass as failed, not as a deliberate no-op"),
+        "{body}"
+    );
+    // The noop notice is where the marker is quoted, and still is.
+    let noop = outcome_notice_body(
+        &run(OutcomeClass::Noop, "no_changes_needed", "s"),
+        Some("already fixed on main"),
+    )
+    .unwrap();
+    assert!(noop.contains("already fixed on main"), "{noop}");
+}
+
 /// #14634: the typed preflight reason flows into the receipt verbatim — the
 /// launcher's boundary token, never free-form diagnostic text.
 #[test]

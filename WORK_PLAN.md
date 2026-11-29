@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-27T17:07:37Z (snapshot; compare against live labels)_
+_Generated: 2026-11-28T06:21:38Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -23,6 +23,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#15066**: feat: reap agent per-ticket scratch roots on the worktree volume *(held: champion merge-risk hold)*
 - **#15071**: feat: relay private-seat preparation Git reads through the fleet gateway *(held: champion merge-risk hold)*
 - **#15099**: feat: share codex account holds across fleet hosts on the heartbeat *(held: champion merge-risk hold)*
+- **#15101**: fix: refuse writer seat jobs before lease when no writer is published *(held: champion merge-risk hold)*
 - **#15133**: feat: read Builder claim and split-parent evidence from Gitea *(held: champion merge-risk hold)*
 - **#15224**: fix: scan rm targets behind function-definition and group openers in rm-scope guard *(held: Local worktree pr-15224 holding feature/issue-15221 is dirty at b680d5547 behind PR head ccbf98811; preserved untouched per dirty-worktree refusal policy)*
 - **#15307**: refactor(prompts): load-gate the docs-only fast path bodies (#15236) *(held: champion merge-risk hold)*
@@ -31,6 +32,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#15411**: Gate private-clone sealed admission on the session image's own capabilities *(held: champion merge-risk hold)*
 - **#15429**: fix: recognize explicit merge-ratification denials and deferrals *(held: champion merge-risk hold)*
 - **#15434**: Share the live-sweep and checkpoint checks for issue and step logs *(held: champion merge-risk hold)*
+- **#15451**: fix: hold records that require both reviewer keys before their PR merges *(held: champion merge-risk hold)*
 - **#15459**: fix: make the installer's same-version gate report held-back paths *(held: champion merge-risk hold)*
 - **#15480**: fix: prune stale manifest entries for commands, agents and skills *(held: champion merge-risk hold)*
 - **#15485**: fix: sweep abandoned agy per-launch HOMEs at the next launch *(held: champion critical-file hold)*
@@ -46,6 +48,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#15584**: refactor: add proc_exec::run_bounded_to_file for combined-log runners *(held: champion merge-risk hold)*
 - **#15589**: fix(worktree-root): propagate config lookup failure status *(held: champion merge-risk hold)*
 - **#15616**: refactor: share PR-diff file-list transport across Champion carve-out verbs *(held: champion merge-risk hold)*
+- **#15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded *(held: champion merge-risk hold)*
+- **#15660**: fix: keep worktree.sh's guards in force on a tools-only install *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -62,7 +66,6 @@ _None._
 - **#12993**: Shadow evaluation of the new Champion (2026-10-20): 1/95 holds cleared — ranked remaining causes + fixtures *(held)*
 - **#14112**: Private-clone session image follows the daemon release tag; recreate idle private sessions at a daemon roll
 - **#14465**: Serve hold diagnostics, curation labels and blocker notifications from loom-tools *(held)*
-- **#14474**: Expose worktree operations through the shared Rust CLI
 - **#14566**: Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row *(held)*
 - **#15308**: main CI red since 11:10Z: install-compat (session-exec claude-seat vs requires_daemon 0.20.5) and E0308 in daemon tests
 - **#15553**: test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378
@@ -71,7 +74,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#15620**: Consolidate 8 hand-rolled libc::flock file-lock wrappers in loom-daemon onto a shared fs_util::FileLock
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -80,9 +83,7 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 - **#13820**: Remove the loom-api crate: reads a database the daemon does not write, 3 of 5 endpoints query tables nothing creates — open PR #14046 (held)
 - **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (held)
 - **#14455**: Codex Curator steps are dispatched to stopped, unprovisioned seats and end SANDBOX_UNAVAILABLE every time — open PR #14498 (held)
-- **#14474**: Expose worktree operations through the shared Rust CLI — open PR #14514 (approved)
 - **#14626**: Private-clone admission contains the winning seat twice per admission — open PR #14696 (held)
-- **#14712**: resync: a no-op resync warns that it stamped the canonical loom_source_remote, but leaves the stale one — open PR #14769 (approved)
 - **#14714**: Held Doctor repairs leave stale approvals outside the Judge queue — open PR #14715 (held)
 - **#14876**: clean: stale-branch pass deletes a mis-prefixed 'heads/<name>' branch and fails permanently on PR-fetch ref residue — open PR #14916 (held)
 
@@ -94,6 +95,7 @@ Issues currently being built (`loom:building`).
 - **#14112**: Private-clone session image follows the daemon release tag; recreate idle private sessions at a daemon roll
 - **#14376**: Refuse a peer-owned claim before handing a new worktree to a Builder
 - **#14460**: held_back residue: install-loom.sh's "already installed" gate still reads the stamp alone, and three install_compat doc comments are stale
+- **#14476**: Verify the installed create, enter and remove workflow without a daemon
 - **#14560**: Work-finder completion gaps leave the Fleet queue stale
 - **#14935**: Fetch private-seat clones through the configured fleet Git read relay
 - **#14936**: Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing
@@ -126,6 +128,13 @@ Issues currently being built (`loom:building`).
 - **#15588**: Make pr-worktree.sh stop when worktree root config resolution fails
 - **#15605**: Consolidate duplicated PR file-list pagination and head-content plumbing across the four forge PR-diff verbs
 - **#15617**: Retire sweep_registry::reaper::output_with_timeout and route its 13 remaining callers onto proc_exec::run_bounded
+- **#15652**: Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
+- **#15714**: resync: attended merge-pr.sh skips post-merge reconciliation; manifest keeps retired command files
+- **#15718**: Consumer installs keep rjwalters/loom in install-time files: resync-installed.sh never refreshes .loom/README.md or the dated guides, and nothing migrates or flags .loom/config
+- **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store
+- **#15730**: Consolidate triplicated recursive directory-sync loops in init/file_ops.rs
+- **#15732**: test: 4 forge_gateway tests fail under umask 0002 because the fixture's gh-ok marker is written group-writable
+- **#15741**: Restore launcher wiring for project hooks during resync and install
 
 ## PRs Awaiting Review
 
@@ -134,6 +143,8 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#12969**: feat: age-bound Codex rollout history in live profiles *(held)*
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
+- **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
+- **#15742**: test: pin gh-ok marker mode to 0600 in forge_gateway fixtures
 
 ## Approved (Awaiting Merge)
 
@@ -144,14 +155,13 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#14108**: fix(private_workspace): forward the freshest owner token, not a fixed primary-first one — closes #13933 *(held: champion merge-risk hold)*
 - **#14384**: fix: require native ownership before handing a fresh worktree to a Builder — closes #14376 *(held: champion merge-risk hold)*
 - **#14498**: fix: pass over unprovisioned and sandbox-held Codex seats before a draw — closes #14455 *(held: champion merge-risk hold)*
-- **#14514**: feat(tools): share worktree CLI operations and read routing — closes #14474
 - **#14696**: fix(dispatch): admit on the containment proof the walk already took — closes #14626 *(held: champion merge-risk hold)*
 - **#14715**: fix: send verified Champion-held Doctor repairs back to Judge — closes #14714 *(held: champion merge-risk hold)*
-- **#14769**: fix: skip source-remote lookup on no-op resyncs — closes #14712
 - **#14916**: fix: enumerate cleanup branch candidates by full ref under residue refs — closes #14876 *(held: champion merge-risk hold)*
 - **#15066**: feat: reap agent per-ticket scratch roots on the worktree volume — closes #14952 *(held: champion merge-risk hold)*
 - **#15071**: feat: relay private-seat preparation Git reads through the fleet gateway — closes #14935 *(held: champion merge-risk hold)*
 - **#15099**: feat: share codex account holds across fleet hosts on the heartbeat — closes #15091 *(held: champion merge-risk hold)*
+- **#15101**: fix: refuse writer seat jobs before lease when no writer is published — closes #14936 *(held: champion merge-risk hold)*
 - **#15133**: feat: read Builder claim and split-parent evidence from Gitea — closes #14938 *(held: champion merge-risk hold)*
 - **#15224**: fix: scan rm targets behind function-definition and group openers in rm-scope guard — closes #15221 *(held: Local worktree pr-15224 holding feature/issue-15221 is dirty at b680d5547 behind PR head ccbf98811; preserved untouched per dirty-worktree refusal policy)*
 - **#15307**: refactor(prompts): load-gate the docs-only fast path bodies (#15236) — closes #15236 *(held: champion merge-risk hold)*
@@ -160,7 +170,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#15411**: Gate private-clone sealed admission on the session image's own capabilities — closes #15397 *(held: champion merge-risk hold)*
 - **#15429**: fix: recognize explicit merge-ratification denials and deferrals — closes #15377 *(held: champion merge-risk hold)*
 - **#15434**: Share the live-sweep and checkpoint checks for issue and step logs — closes #15421 *(held: champion merge-risk hold)*
-- **#15451**: fix: hold records that require both reviewer keys before their PR merges — closes #15430
+- **#15451**: fix: hold records that require both reviewer keys before their PR merges — closes #15430 *(held: champion merge-risk hold)*
 - **#15459**: fix: make the installer's same-version gate report held-back paths — closes #14460 *(held: champion merge-risk hold)*
 - **#15480**: fix: prune stale manifest entries for commands, agents and skills — closes #15475 *(held: champion merge-risk hold)*
 - **#15485**: fix: sweep abandoned agy per-launch HOMEs at the next launch — closes #15109 *(held: champion critical-file hold)*
@@ -176,7 +186,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#15584**: refactor: add proc_exec::run_bounded_to_file for combined-log runners — closes #15581 *(held: champion merge-risk hold)*
 - **#15589**: fix(worktree-root): propagate config lookup failure status — closes #15588 *(held: champion merge-risk hold)*
 - **#15616**: refactor: share PR-diff file-list transport across Champion carve-out verbs — closes #15605 *(held: champion merge-risk hold)*
-- **#15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded — closes #15617
+- **#15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded — closes #15617 *(held: champion merge-risk hold)*
+- **#15660**: fix: keep worktree.sh's guards in force on a tools-only install — closes #14476 *(held: champion merge-risk hold)*
+- **#15740**: refactor: consolidate init directory-sync loops into one helper — closes #15730
 
 ## Proposed
 
@@ -236,7 +248,6 @@ Issues carrying `loom:curated`.
 - **#14461**: Serve the remaining forge actions through the shared loom-tools dispatcher *(curated)* *(held)*
 - **#14464**: Expose park records and operator decisions through loom-tools *(curated)* *(held)*
 - **#14465**: Serve hold diagnostics, curation labels and blocker notifications from loom-tools *(curated)* *(held)*
-- **#14474**: Expose worktree operations through the shared Rust CLI *(curated)*
 - **#14530**: Live-verify the admitted loom-tools forge writes against a controlled repository *(curated)* *(held)*
 - **#14534**: recover --publish: CLI discovers the daemon's workspace root without an exported variable (AC1 of #14433) *(curated)* *(held)*
 - **#14553**: Live-verify the migrated merge-queue actions in tools-only session mode (#14520 AC3 remainder) *(curated)* *(held)*
@@ -246,7 +257,6 @@ Issues carrying `loom:curated`.
 - **#14626**: Private-clone admission contains the winning seat twice per admission *(curated)*
 - **#14665**: Live verification: post-fix Codex usage-missing breakdown and the 17 unaccounted runs (#14664) *(curated)* *(held)*
 - **#14685**: Live-verify Docker retention per-evaluation summaries on a containerd-store worker (#14679 follow-up) *(curated)* *(held)*
-- **#14712**: resync: a no-op resync warns that it stamped the canonical loom_source_remote, but leaves the stale one *(curated)*
 - **#14714**: Held Doctor repairs leave stale approvals outside the Judge queue *(curated)*
 - **#14741**: pricing: gpt-6.2-astra is not on the pricing card; every Codex step is costed at the Sonnet fallback *(curated)* *(held)*
 - **#14765**: Live verification: session_reconcile creates an App-only private-clone seat after #14744 *(curated)* *(held)*
@@ -296,6 +306,16 @@ Issues carrying `loom:curated`.
 - **#15553**: test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378 *(curated)*
 - **#15588**: Make pr-worktree.sh stop when worktree root config resolution fails *(curated)*
 - **#15605**: Consolidate duplicated PR file-list pagination and head-content plumbing across the four forge PR-diff verbs *(curated)*
+- **#15692**: Triage remaining hand-rolled Command::new("git") sites in test code after the test_git_helpers consolidation *(curated)* *(held)*
+- **#15713**: resync: prune_stale_manifest_entries() cannot prune retired .claude/commands/loom/* entries (#14012 gap) *(curated)* *(held)*
+- **#15714**: resync: attended merge-pr.sh skips post-merge reconciliation; manifest keeps retired command files *(curated)*
+- **#15718**: Consumer installs keep rjwalters/loom in install-time files: resync-installed.sh never refreshes .loom/README.md or the dated guides, and nothing migrates or flags .loom/config *(curated)*
+- **#15719**: resync manifest prune misses retired .claude/commands/loom/* entries (classifier narrower than the synced surface map) *(curated)* *(held)*
+- **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)*
+- **#15732**: test: 4 forge_gateway tests fail under umask 0002 because the fixture's gh-ok marker is written group-writable *(curated)*
+- **#15741**: Restore launcher wiring for project hooks during resync and install *(curated)*
+- **#15744**: resync manifest prune (#14012) cannot clear stale .claude/commands/loom/ entries *(curated)*
+- **#15745**: resync: installed_files is pruned but never extended — manifest under-claims newly shipped payload files (36 → 80 unlisted across one resync) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -321,15 +341,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 34 |
+| Operator merge-risk holds | 38 |
 | Very important | 0 |
-| Important | 9 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 36 |
+| Important | 8 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 44 |
 | Held, no other bucket | 80 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 38 |
-| Curated | 114 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 39 |
+| Curated | 122 |
 | Architect / Hermit proposals | 7 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

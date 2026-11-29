@@ -338,9 +338,11 @@ fn pin_id(pin: &Pin) -> PinId {
 }
 
 /// What the lane remembers between passes, in process memory: the
-/// pinned-instruction cache, the backoffs and ledger records whose save
-/// failed. One per process ([`process_memory`]), shared by every root and
-/// locked only briefly, never across a session (critique A9).
+/// pinned-instruction cache, the backoffs, ledger records whose save
+/// failed and what selection settled about each PR at its head
+/// ([`super::ratification_settled`], #15864). One per process
+/// ([`process_memory`]), shared by every root and locked only briefly, never
+/// across a session or a forge read (critique A9).
 #[derive(Debug, Default)]
 pub struct LaneMemory {
     /// Pinned instruction bodies: content at a full 40-hex commit never
@@ -356,6 +358,9 @@ pub struct LaneMemory {
     /// Ledger records whose save failed, by ledger path: merged into the
     /// next load so a host still stops at the cap when the disk refuses.
     unsaved: HashMap<PathBuf, Vec<AttemptRecord>>,
+    /// What selection settled about each `(repo, pr, head)`, so an unchanged
+    /// PR is not read again on every tick (#15864).
+    pub(super) settled: super::ratification_settled::SettledMemo,
 }
 
 /// One key of one candidate PR, as the backoffs key it.
@@ -404,8 +409,9 @@ impl LaneMemory {
         }
     }
 
-    /// Drop expired backoffs and, when `current` is given, `repo`'s per-PR
-    /// backoffs whose `(pr, head)` is not in it (critique A10).
+    /// Drop expired backoffs and settled verdicts and, when `current` is
+    /// given, `repo`'s per-PR backoffs and verdicts whose `(pr, head)` is
+    /// not in it (critique A10).
     pub fn prune(
         &mut self,
         repo: &str,
@@ -417,6 +423,7 @@ impl LaneMemory {
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        self.settled.prune(repo, now, current);
     }
 
     /// Records kept for `path` because their save failed.

@@ -246,6 +246,7 @@ pub mod forge_merge_queue;
 pub mod forge_mirror;
 pub mod forge_parser;
 pub mod forge_pr_congestion;
+pub(crate) mod forge_pr_diff;
 pub mod forge_priority_labels;
 pub mod forge_probe;
 pub mod forge_pull_listing;
@@ -287,6 +288,12 @@ pub mod host_status;
 /// single-sourced (#14861). Each pass owns its own instance — a shared
 /// timestamp would let one pass suppress the other two.
 pub(crate) mod host_wide_cooldown;
+/// The daemon's one bridge from synchronous code to async HTTP (#15661): the
+/// runtime that synchronous callers of its outbound HTTP clients (fleet
+/// dispatch, the forge mirror) spawn their requests onto, and the class those
+/// clients log a transport error under. It is only built and spawned onto,
+/// never entered with `block_on`.
+pub(crate) mod http_bridge;
 pub mod hyperparams;
 pub mod idle_exit;
 pub mod inflight;
@@ -466,7 +473,8 @@ pub mod telemetry;
 pub mod telemetry_join;
 pub mod terminal;
 pub mod terminal_restore;
-/// Test-only hermetic git helpers shared by the orphan-stack test modules.
+/// Test-only hermetic git helpers shared by every in-crate test module that
+/// drives real repositories (see the module docs for what "hermetic" pins).
 #[cfg(test)]
 pub mod test_git_helpers;
 /// Test-only capturing logger (see module docs) — single-sourced so the crate's
