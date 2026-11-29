@@ -180,11 +180,20 @@ cp "$SCRIPTS_DIR/spawn-agy.sh" "$SCRIPTS_DIR/spawn-generic-launch.sh" \
 cp -R "$SCRIPTS_DIR/lib" "$FAKE_ROOT/.loom/scripts/lib"
 chmod +x "$FAKE_ROOT/.loom/scripts/spawn-agy.sh" \
     "$FAKE_ROOT/.loom/scripts/spawn-generic-launch.sh" "$FAKE_ROOT/.loom/scripts/spawn-generic.sh"
-# The shipped manifest when this suite runs from the source tree; an installed
-# copy has none beside it and relies on the daemon's compiled-in fallback.
-AGY_MANIFEST="$SCRIPTS_DIR/../../runtimes/agy.json"
+# The shipped manifest: defaults/runtimes/agy.json in the source tree, or the
+# resynced .loom/runtimes/ copy beside an installed suite (#4688). With neither,
+# the suite relies on the daemon's compiled-in fallback -- except in a source
+# tree, where the file is tracked and a miss is a path regression that must not
+# fall through to that fallback unnoticed (#15493).
+AGY_MANIFEST="$SCRIPTS_DIR/../runtimes/agy.json"
 if [[ -f "$AGY_MANIFEST" ]]; then
     cp "$AGY_MANIFEST" "$FAKE_ROOT/.loom/runtimes/agy.json"
+elif [[ -f "$SCRIPTS_DIR/../../loom-daemon/Cargo.toml" ]]; then
+    # A checkout carrying the daemon's source is the source tree -- the same
+    # test lib/require-daemon-bin.sh makes.
+    echo "FATAL: a source tree ships the agy manifest, but it is not at $AGY_MANIFEST" >&2
+    echo "  The fixture would silently fall back to the daemon's compiled-in manifest (#15493)." >&2
+    exit 1
 fi
 # Everything below drives the INSTALLED copy; the syntax/permission checks
 # above deliberately kept asserting against the tracked source file.
