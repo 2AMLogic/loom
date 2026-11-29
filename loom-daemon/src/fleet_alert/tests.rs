@@ -385,4 +385,43 @@ fn settings_block_and_defaults() {
     assert_eq!(s.debounce_ticks, 5);
 }
 
+#[test]
+#[serial_test::serial]
+fn settings_env_positive_overrides_block() {
+    let block = serde_json::json!({"reminderHours": 12, "debounceTicks": 4, "intervalSecs": 120});
+    std::env::set_var(REMINDER_HOURS_ENV, " 3 ");
+    std::env::set_var(DEBOUNCE_ENV, "7");
+    std::env::set_var(INTERVAL_ENV, "30");
+    let s = Settings::from_block(Some(&block));
+    assert_eq!(s.reminder, Duration::from_secs(3 * 3600));
+    assert_eq!(s.debounce_ticks, 7);
+    assert_eq!(s.interval, Duration::from_secs(30));
+    std::env::remove_var(REMINDER_HOURS_ENV);
+    std::env::remove_var(DEBOUNCE_ENV);
+    std::env::remove_var(INTERVAL_ENV);
+}
+
+#[test]
+#[serial_test::serial]
+fn settings_env_zero_or_garbage_falls_back_to_block_then_default() {
+    let block = serde_json::json!({"reminderHours": 12, "debounceTicks": 4, "intervalSecs": 120});
+    for bad in ["0", "abc", ""] {
+        std::env::set_var(REMINDER_HOURS_ENV, bad);
+        std::env::set_var(DEBOUNCE_ENV, bad);
+        std::env::set_var(INTERVAL_ENV, bad);
+        let s = Settings::from_block(Some(&block));
+        assert_eq!(s.reminder, Duration::from_secs(12 * 3600), "reminder env {bad:?}");
+        assert_eq!(s.debounce_ticks, 4, "debounce env {bad:?}");
+        assert_eq!(s.interval, Duration::from_secs(120), "interval env {bad:?}");
+    }
+    std::env::set_var(REMINDER_HOURS_ENV, "0");
+    let d = Settings::from_block(None);
+    assert_eq!(d.reminder, Duration::from_secs(DEFAULT_REMINDER_HOURS * 3600));
+    assert_eq!(d.debounce_ticks, DEFAULT_DEBOUNCE_TICKS);
+    assert_eq!(d.interval, Duration::from_secs(DEFAULT_INTERVAL_SECS));
+    std::env::remove_var(REMINDER_HOURS_ENV);
+    std::env::remove_var(DEBOUNCE_ENV);
+    std::env::remove_var(INTERVAL_ENV);
+}
+
 use std::sync::Arc;
