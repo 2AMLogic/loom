@@ -18,6 +18,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-29
 
+- **PR #15922**: fix: role tick close always records usage or why it is missing; a late span survives journal retire
+- **Issue #15911** (closed): Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span)
+- **PR #15919**: fix: book ratification's last three forge reads under inventoried ops
+- **PR #15918**: fix: emit close-of-tick telemetry on idle-triggered role ticks
+- **PR #15915**: fix(tests): make test-spawn-agy.sh copy the shipped agy manifest
+- **Issue #15923** (closed): config-resolver.sh: jq --argjson hits E2BIG when a config tier exceeds 128 KiB; create-pr.sh exits 126, every other lookup silently returns defaults
+- **Issue #15912** (closed): Ratification lane: the last three unattributed ratification.* reads (pr_head, pin_commit, repo_private)
+- **Issue #15910** (closed): Telemetry: hermit role ticks journal no usage record of either kind (no loom.runtime.usage, no usage_missing, no role_tick.outcome), on every runtime
+- **Issue #15921** (closed): config-resolver.sh: a defaults.json over 128 KB fails with 'jq: Argument list too long' (E2BIG) and create-issue.sh exits silently
+- **Issue #15917** (closed): config-resolver.sh passes defaults.json to jq as one argv string; past 128 KB it is E2BIG (Argument list too long)
+- **Issue #15916** (closed): config-resolver.sh: jq --argjson exceeds MAX_ARG_STRLEN once shipped defaults.json passes 128 KiB, breaking create-issue.sh
+- **Issue #15493** (closed): test-spawn-agy.sh resolves the shipped agy manifest one directory too high, so the fixture copy never runs
 - **PR #15909**: docs: add generated TOC to ratification-lane.md
 - **PR #15907**: fix: resolve builder worktree paths via loom_worktree_root
 - **PR #15905**: fix: resolve .no-changes-needed marker path via worktree root
