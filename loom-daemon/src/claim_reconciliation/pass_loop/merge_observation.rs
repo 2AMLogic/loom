@@ -148,6 +148,17 @@
 //! branch that advanced past the merged head is `not-landed` and its
 //! worktree is preserved rather than guessed at.
 //!
+//! **A replay does not reach a later Builder's worktree** (#15959). This
+//! pass is asynchronous: it re-runs the cleanup for every record whose
+//! `worktree-cleanup` pass has not completed — each tick, for as long as the
+//! record lasts ([`INCOMPLETE_RECORD_TTL_SECS`]) — and a multi-increment
+//! issue reuses `feature/issue-<N>`, so the convention path can hold a
+//! worktree created AFTER the merge being replayed: a fresh, clean checkout
+//! of `origin/main` whose HEAD already contains the merged head, which the
+//! landed ladder answers "landed". The record's pinned `merged_at` arms the
+//! orchestrator's created-after-merge gate (`post_merge_cleanup::provenance`)
+//! for exactly that tree, and it is preserved.
+//!
 //! # Fail direction
 //!
 //! Every pass is best-effort, exactly as in the shell: nothing here can
@@ -673,6 +684,11 @@ fn worktree_cleanup(
         preserve_env: world.preserve,
         worktree_path_override: String::new(),
         remove_ignored: false,
+        // #15959: the merge instant arms the created-after-merge gate. The
+        // record's own, so a replay against a worktree some later Builder
+        // created at the same path reads "newer than the merge" and
+        // preserves it.
+        merged_at: Some(rec.merged_at.clone()),
     };
     let mut facts = cleanup::Facts {
         close_targets: Some(targets.to_string()),
