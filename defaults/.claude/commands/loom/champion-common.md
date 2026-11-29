@@ -285,7 +285,7 @@ because the two callers need different confidence:
 | Tier | Sources | Who may act on it |
 |---|---|---|
 | **Strong** (containment) | (a) `loom:epic-phase` children carrying the phase marker **or** an anchored `[Epic #N] Phase M` title (#15856), (b) native GitHub sub-issues, (c) `- [ ] #N` task-list entries in the epic body, (e) issues carrying `<!-- loom:parent #N -->` (`create-issue.sh --parent`), (f) same-repo `#N` refs in a `<!-- loom:park Blocked by: #N … -->` record in the epic body | Step 2's classification, and `champion-epic.md` → "Step 0" **including its autonomous close** |
-| **Weak** (reference, not containment) | (d) issues whose title or body merely names `Epic #N` — including a `[Epic #N] Phase M`-titled child without the `loom:epic-phase` label, which the label listing of (a) can never return (#15861); `#N` cells in an epic-body table are deliberately **not** read at all (too loose to promote, #10935) | Never on its own — it may only downgrade `champion-epic.md`'s Step 0 to an operator ask (a closed weak child makes a candidate low-confidence, an open one `WEAK_OPEN > 0` downgrades a completion candidate to that same ask), and it never affects Step 2 |
+| **Weak** (reference, not containment) | (d) issues whose title or body merely names `Epic #N` — including a `[Epic #N] Phase M`-titled child without the `loom:epic-phase` label, which the label listing of (a) can never return (#15861); `#N` cells in an epic-body table are deliberately **not** read at all (too loose to promote, #10935) | Never on its own — it may only route `champion-epic.md`'s Step 0 to an operator ask (a closed weak child makes a candidate low-confidence; any open one `WEAK_OPEN > 0` with `STRONG_OPEN == 0` routes Step 0 to that same ask, whether containment children are closed or absent), and it never affects Step 2 |
 
 **Source (a) reads a title as well as a marker (#15856).** A phase issue
 filed directly — by the operator or another role — commonly carries the
@@ -316,9 +316,11 @@ locally: a stray match can only add a weak child, never a strong one.
 
 ```bash
 # Sets EPIC_CHILD_STRONG_{OPEN,CLOSED}, EPIC_CHILD_WEAK_{OPEN,CLOSED},
-# EPIC_CHILD_SOURCES (comma list of the sources that actually contributed),
-# EPIC_CHILD_DISCOVERY_COMPLETE (yes|no — "no" when any source read failed or a
-# list was truncated; the counts are then a lower bound, #10935).
+# EPIC_CHILD_WEAK_OPEN_NUMS (sorted comma-separated "#N" list of open weak
+# references, empty when none), EPIC_CHILD_SOURCES (comma list of the sources
+# that actually contributed), EPIC_CHILD_DISCOVERY_COMPLETE (yes|no — "no" when
+# any source read failed or a list was truncated; the counts are then a lower
+# bound, #10935).
 # $1 = "owner/repo", $2 = epic number.
 discover_epic_children() {
   local repo="$1" num="$2" marker="loom:epic:$2:phase:" srcs=""
@@ -420,6 +422,7 @@ discover_epic_children() {
   EPIC_CHILD_STRONG_CLOSED=$(printf '%s' "$strong" | jq '[.[] | select(.state=="CLOSED")] | length')
   EPIC_CHILD_WEAK_OPEN=$(printf '%s' "$weak" | jq '[.[] | select(.state=="OPEN")] | length')
   EPIC_CHILD_WEAK_CLOSED=$(printf '%s' "$weak" | jq '[.[] | select(.state=="CLOSED")] | length')
+  EPIC_CHILD_WEAK_OPEN_NUMS=$(printf '%s' "$weak" | jq -r '[.[] | select(.state=="OPEN") | .number] | sort | map("#\(.)") | join(", ")')
   [ "$(printf '%s' "$a" | jq 'length')" -gt 0 ] && srcs="$srcs,phase-marker"
   [ "$(printf '%s' "$b" | jq 'length')" -gt 0 ] && srcs="$srcs,sub-issues"
   [ "$(printf '%s' "$c" | jq 'length')" -gt 0 ] && srcs="$srcs,task-list"

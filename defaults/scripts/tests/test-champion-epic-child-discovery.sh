@@ -46,7 +46,10 @@ awk '/^discover_epic_children\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$COMMON" > 
 # projects only the requested fields), WEAK_FIXTURE=<json file> (rows the
 # `Epic #23` search may return, served the way GitHub's `in:` qualifier narrows
 # a search: a row matches when its title or its body names the epic, whichever
-# of the two the query asks for), GH_CALL_LOG=<file> (one line per call).
+# of the two the query asks for), EMPTY_CONTAINMENT=1 (epic body has no
+# task-list/park refs and no parent-marker children), GH_CALL_LOG=<file> (one
+# line per call), GH_WRITE_LOG=<file> (records write invocations such as
+# `issue close`).
 cat > "$TMP/gh" <<'STUB'
 #!/usr/bin/env bash
 args="$*"
@@ -56,6 +59,9 @@ for a in "$@"; do [[ "$prev" == "--jq" ]] && jqexpr="$a"; prev="$a"; done
 emit() { if [[ -n "$jqexpr" ]]; then printf '%s' "$1" | jq -rc "$jqexpr"; else printf '%s' "$1"; fi; }
 case "$1 $2" in
   "api repos/o/r/issues/23/sub_issues") echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "issue close")
+    [[ -n "${GH_WRITE_LOG:-}" ]] && echo "gh issue close $3" >> "$GH_WRITE_LOG"
+    exit 0 ;;
   "issue list")
     [[ -n "${FAIL_LIST:-}" ]] && { echo "rate limited" >&2; exit 1; }
     label=""; fields=""; prev=""
@@ -84,7 +90,9 @@ case "$1 $2" in
                 ((($s | split(",") | index("body"))  != null) and ((.body  // "") | test("Epic #23([^0-9]|$)"))))
               | with_entries(select(.key as $k | ($f | split(",") | index($k)) != null))]' "$WEAK_FIXTURE")"
         else emit '[]'; fi ;;
-      *'loom:parent #23'*) emit '[{"number":103,"state":"OPEN","body":"x\n<!-- loom:parent #23 -->"},{"number":104,"state":"OPEN","body":"<!-- loom:parent #230 -->"}]' ;;
+      *'loom:parent #23'*)
+        if [[ -n "${EMPTY_CONTAINMENT:-}" ]]; then emit '[]'
+        else emit '[{"number":103,"state":"OPEN","body":"x\n<!-- loom:parent #23 -->"},{"number":104,"state":"OPEN","body":"<!-- loom:parent #230 -->"}]'; fi ;;
       *) emit '[]' ;;
     esac ;;
   "issue view")
@@ -93,6 +101,8 @@ case "$1 $2" in
       if [[ -n "${BIG_TASKLIST:-}" ]]; then
         body=""; for i in $(seq 200 320); do body="$body- [x] #$i\n"; done
         emit "{\"body\":\"$body\"}"
+      elif [[ -n "${EMPTY_CONTAINMENT:-}" ]]; then
+        emit '{"body":"Epic overview without task list or park record"}'
       else
         emit '{"body":"- [x] #24\n<!-- loom:park Blocked by: #50 by=curator at=2026-10-01T00:00:00Z -->\n| item | #99 |"}'
       fi
@@ -214,10 +224,14 @@ echo "Test 6: an unlabelled \"[Epic #N] Phase M\" child is a weak reference, nev
 # #6837 closed) with bodies that do not name the epic — the shape neither
 # source (a) nor a body search can see. #24 is a strong child the search
 # returns too; it must not be counted a second time.
-run_weak() { # run_weak <env assignments...> -> "weak_open weak_closed strong_open strong_closed complete sources"
+run_weak() { # run_weak <env assignments...> -> "weak_open weak_closed strong_open strong_closed complete sources|weak_open_nums"
     env PATH="$TMP:$PATH" "$@" bash -c '
         source "$1"; discover_epic_children o/r 23
-        echo "$EPIC_CHILD_WEAK_OPEN $EPIC_CHILD_WEAK_CLOSED $EPIC_CHILD_STRONG_OPEN $EPIC_CHILD_STRONG_CLOSED $EPIC_CHILD_DISCOVERY_COMPLETE $EPIC_CHILD_SOURCES"
+        printf "%s %s %s %s %s %s|%s\n" \
+            "$EPIC_CHILD_WEAK_OPEN" "$EPIC_CHILD_WEAK_CLOSED" \
+            "$EPIC_CHILD_STRONG_OPEN" "$EPIC_CHILD_STRONG_CLOSED" \
+            "$EPIC_CHILD_DISCOVERY_COMPLETE" "$EPIC_CHILD_SOURCES" \
+            "$EPIC_CHILD_WEAK_OPEN_NUMS"
     ' _ "$TMP/fn.sh" 2>/dev/null
 }
 cat > "$TMP/unlabeled.json" <<'FX'
@@ -228,19 +242,213 @@ cat > "$TMP/unlabeled.json" <<'FX'
   {"number":24,"state":"CLOSED","title":"task-list child","body":"Part of Epic #23","labels":[]}
 ]
 FX
-read -r wopen wclosed sopen sclosed complete srcs <<<"$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json")"
+out_weak="$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json")"
+read -r wopen wclosed sopen sclosed complete srcs <<<"${out_weak%%|*}"
+wnums="${out_weak#*|}"
 eq "unlabelled titled child, open: weak-open" "$wopen" "1"
 eq "unlabelled titled children, closed: weak-closed" "$wclosed" "2"
+eq "open weak reference numbers exported" "$wnums" "#400"
 eq "strong-open unchanged (an unlabelled title is not containment)" "$sopen" "1"
 eq "strong-closed unchanged (the searched task-list child #24 is not double-counted)" "$sclosed" "2"
 eq "finding an unlabelled titled child leaves discovery complete" "$complete" "yes"
 [[ "$srcs" == *prose-reference* ]] && pass "listed under prose-reference" || fail "prose-reference missing from sources ($srcs)"
 check "source (d) searches titles as well as bodies" "$COMMON" 'Epic #$num\" in:title,body'
 check "0a: a completion candidate needs WEAK_OPEN == 0" "$EPIC" '`STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (discovery complete)'
-check "0a: an open weak reference downgrades a completion candidate to the operator ask" "$EPIC" 'but `WEAK_OPEN > 0`'
+check "0a: any open weak reference with STRONG_OPEN == 0 routes to the operator ask" "$EPIC" '`STRONG_OPEN == 0` and `WEAK_OPEN > 0`'
 check "0c: the autonomous close requires WEAK_OPEN == 0" "$EPIC" '`STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (0a'"'"'s completion candidate'
+check "0d: phase-progression title-only row requires loom:epic-phase" "$EPIC" 'One `loom:epic-phase` child still open, **carrying a phase marker or an `[Epic #N] Phase M` title**'
 read -r _ _ _ _ complete _ <<<"$(run_weak WEAK_FIXTURE="$TMP/unlabeled.json" BIG_PAGE_D=1)"
 eq "a full weak page still marks discovery incomplete" "$complete" "no"
+
+echo "Test 7: Step 0a routing and Step 0c executable action enforce WEAK_OPEN (#15861)"
+# Extract the real Step 0a routing block and Step 0c block (`VERIFY_MARKER=`
+# through its final `fi`) directly from champion-epic.md and execute them with
+# stubbed writes — never trust prose alone.
+awk '/^# Step 0a routing/{f=1} f&&/^```$/{exit} f{print}' "$EPIC" > "$TMP/step0a.sh"
+[[ -s "$TMP/step0a.sh" ]] || { echo "FAIL: Step 0a routing block not found in $EPIC"; exit 1; }
+awk '/^VERIFY_MARKER="/{f=1} f&&/^```$/{exit} f{print}' "$EPIC" > "$TMP/step0c.sh"
+[[ -s "$TMP/step0c.sh" ]] || { echo "FAIL: Step 0c block not found in $EPIC"; exit 1; }
+if bash -n "$TMP/step0a.sh" && bash -n "$TMP/step0c.sh"; then
+    pass "extracted Step 0a and Step 0c shell blocks pass bash -n"
+else
+    fail "extracted Step 0a or Step 0c shell block failed bash -n"
+fi
+
+# Stub loom-daemon, post-comment.sh, and create-issue.sh in an isolated workdir.
+mkdir -p "$TMP/work/.loom/scripts"
+cat > "$TMP/loom-daemon" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "operator-decision" && "$2" == "apply" ]]; then
+  echo "loom-daemon operator-decision apply $3" >> "$GH_WRITE_LOG"
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--input" && -n "${DECISION_CAPTURE:-}" ]]; then
+      cp "$a" "$DECISION_CAPTURE"
+    fi
+    prev="$a"
+  done
+  exit 0
+fi
+echo "loom-daemon $*" >> "$GH_WRITE_LOG"
+exit 0
+STUB
+chmod +x "$TMP/loom-daemon"
+cat > "$TMP/work/.loom/scripts/post-comment.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "post-comment.sh $1" >> "$GH_WRITE_LOG"
+[[ -n "${COMMENT_CAPTURE:-}" ]] && printf '%s\n' "$*" > "$COMMENT_CAPTURE"
+exit 0
+STUB
+chmod +x "$TMP/work/.loom/scripts/post-comment.sh"
+cat > "$TMP/work/.loom/scripts/create-issue.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "create-issue.sh $*" >> "$GH_WRITE_LOG"
+exit 0
+STUB
+chmod +x "$TMP/work/.loom/scripts/create-issue.sh"
+
+run_step0a() { # run_step0a <env assignments...> -> prints STEP0A_OUTCOME
+    env PATH="$TMP:$PATH" "$@" bash -c '
+        source "$1"; discover_epic_children o/r 23
+        source "$2"
+        echo "$STEP0A_OUTCOME"
+    ' _ "$TMP/fn.sh" "$TMP/step0a.sh" 2>/dev/null
+}
+
+cat > "$TMP/only-weak-open.json" <<'FX'
+[
+  {"number":400,"state":"OPEN","title":"[Epic #23] Phase 5 measurement","body":"","labels":[]}
+]
+FX
+cat > "$TMP/weak-open-and-closed.json" <<'FX'
+[
+  {"number":400,"state":"OPEN","title":"[Epic #23] Phase 5 measurement","body":"","labels":[]},
+  {"number":401,"state":"CLOSED","title":"[Epic #23] Phase 2b","body":"","labels":[]}
+]
+FX
+cat > "$TMP/weak-closed-only.json" <<'FX'
+[
+  {"number":401,"state":"CLOSED","title":"[Epic #23] Phase 2b","body":"","labels":[]}
+]
+FX
+cat > "$TMP/seven-closed-strong.json" <<'FX'
+[
+  {"number":301,"state":"CLOSED","title":"[Epic #23] Phase 1","body":"","labels":["loom:epic-phase"]},
+  {"number":302,"state":"CLOSED","title":"[Epic #23] Phase 2","body":"","labels":["loom:epic-phase"]},
+  {"number":303,"state":"CLOSED","title":"[Epic #23] Phase 3","body":"","labels":["loom:epic-phase"]},
+  {"number":304,"state":"CLOSED","title":"[Epic #23] Phase 4","body":"","labels":["loom:epic-phase"]},
+  {"number":305,"state":"CLOSED","title":"[Epic #23] Phase 5","body":"","labels":["loom:epic-phase"]},
+  {"number":306,"state":"CLOSED","title":"[Epic #23] Phase 6","body":"","labels":["loom:epic-phase"]},
+  {"number":307,"state":"CLOSED","title":"[Epic #23] Phase 7","body":"","labels":["loom:epic-phase"]}
+]
+FX
+
+eq "0a: all-zero (no strong, no weak) stays undecomposed" \
+    "$(run_step0a EMPTY_CONTAINMENT=1)" "undecomposed"
+eq "0a: empty containment + one open unlabelled title match -> downgraded-weak-open" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 WEAK_FIXTURE="$TMP/only-weak-open.json")" "downgraded-weak-open"
+eq "0a: empty containment + one open + one closed weak reference -> downgraded-weak-open" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 WEAK_FIXTURE="$TMP/weak-open-and-closed.json")" "downgraded-weak-open"
+eq "0a: empty containment + closed weak only -> low-confidence-weak-closed" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 WEAK_FIXTURE="$TMP/weak-closed-only.json")" "low-confidence-weak-closed"
+eq "0a: 7 closed containment + 1 open weak -> downgraded-weak-open" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/seven-closed-strong.json" WEAK_FIXTURE="$TMP/only-weak-open.json")" "downgraded-weak-open"
+eq "0a: 7 closed containment + 0 open weak -> completion-candidate" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/seven-closed-strong.json" WEAK_FIXTURE="$TMP/weak-closed-only.json")" "completion-candidate"
+eq "0a: incomplete discovery -> incomplete" \
+    "$(run_step0a EMPTY_CONTAINMENT=1 PHASE_FIXTURE="$TMP/seven-closed-strong.json" BIG_PAGE_D=1)" "incomplete"
+
+run_step0c() { # run_step0c <case-name> <env assignments...>
+    local cname="$1"; shift
+    : > "$TMP/writes-$cname.log"
+    rm -f "$TMP/decision-$cname.json" "$TMP/comment-$cname.txt"
+    (
+        cd "$TMP/work" || exit 1
+        env PATH="$TMP:$PATH" \
+            GH_WRITE_LOG="$TMP/writes-$cname.log" \
+            DECISION_CAPTURE="$TMP/decision-$cname.json" \
+            COMMENT_CAPTURE="$TMP/comment-$cname.txt" \
+            "$@" bash -c '
+                EPIC_NUMBER=23
+                EPIC_JSON='\''{"body":"","comments":[]}'\''
+                MISSING=""
+                UNCERTAINTY=""
+                source "$1"
+                discover_epic_children o/r 23
+                source "$2"
+            ' _ "$TMP/fn.sh" "$TMP/step0c.sh"
+    )
+}
+
+# Case A: 7 closed containment children + 1 open weak reference (#400).
+run_step0c seven-closed-one-weak-open \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/only-weak-open.json"
+if grep -qF "gh issue close" "$TMP/writes-seven-closed-one-weak-open.log"; then
+    fail "0c (7 closed strong + open weak #400): must NOT call gh issue close"
+else
+    pass "0c (7 closed strong + open weak #400): did not call gh issue close"
+fi
+check "0c (7 closed strong + open weak #400): invoked operator-decision apply" \
+    "$TMP/writes-seven-closed-one-weak-open.log" "loom-daemon operator-decision apply 23"
+check "0c (7 closed strong + open weak #400): decision JSON names #400" \
+    "$TMP/decision-seven-closed-one-weak-open.json" "#400"
+eq "0c (7 closed strong + open weak #400): recommends keeping open (b)" \
+    "$(jq -r '.recommended' "$TMP/decision-seven-closed-one-weak-open.json")" "b"
+check "0c (7 closed strong + open weak #400): posted completion-ask marker comment" \
+    "$TMP/comment-seven-closed-one-weak-open.txt" "<!-- champion:epic-completion-ask -->"
+
+# Case B: empty containment + 1 open unlabelled title match (#400) as only child.
+run_step0c only-weak-open \
+    EMPTY_CONTAINMENT=1 \
+    WEAK_FIXTURE="$TMP/only-weak-open.json"
+if grep -qF "gh issue close" "$TMP/writes-only-weak-open.log"; then
+    fail "0c (only open weak #400): must NOT call gh issue close"
+else
+    pass "0c (only open weak #400): did not call gh issue close"
+fi
+check "0c (only open weak #400): invoked operator-decision apply" \
+    "$TMP/writes-only-weak-open.log" "loom-daemon operator-decision apply 23"
+check "0c (only open weak #400): decision JSON names #400" \
+    "$TMP/decision-only-weak-open.json" "#400"
+eq "0c (only open weak #400): recommends keeping open (b)" \
+    "$(jq -r '.recommended' "$TMP/decision-only-weak-open.json")" "b"
+
+# Case C: empty containment + 1 open (#400) + 1 closed (#401) weak reference.
+run_step0c weak-open-and-closed \
+    EMPTY_CONTAINMENT=1 \
+    WEAK_FIXTURE="$TMP/weak-open-and-closed.json"
+if grep -qF "gh issue close" "$TMP/writes-weak-open-and-closed.log"; then
+    fail "0c (open #400 + closed #401 weak): must NOT call gh issue close"
+else
+    pass "0c (open #400 + closed #401 weak): did not call gh issue close"
+fi
+check "0c (open #400 + closed #401 weak): invoked operator-decision apply" \
+    "$TMP/writes-weak-open-and-closed.log" "loom-daemon operator-decision apply 23"
+check "0c (open #400 + closed #401 weak): decision JSON names #400" \
+    "$TMP/decision-weak-open-and-closed.json" "#400"
+
+# Case D: control — 7 closed containment children + 0 open weak -> closes directly.
+run_step0c genuine-complete \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    WEAK_FIXTURE="$TMP/weak-closed-only.json"
+check "0c (control: 7 closed strong, 0 open weak): calls gh issue close 23" \
+    "$TMP/writes-genuine-complete.log" "gh issue close 23"
+if grep -qF "operator-decision" "$TMP/writes-genuine-complete.log"; then
+    fail "0c (control: genuine complete): must NOT call operator-decision apply"
+else
+    pass "0c (control: genuine complete): did not call operator-decision apply"
+fi
+
+# Case E: incomplete discovery in 0c -> zero writes.
+run_step0c incomplete-discovery \
+    EMPTY_CONTAINMENT=1 \
+    PHASE_FIXTURE="$TMP/seven-closed-strong.json" \
+    BIG_PAGE_D=1
+eq "0c (incomplete discovery): produces zero writes" \
+    "$(wc -l < "$TMP/writes-incomplete-discovery.log" | tr -d ' ')" "0"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"

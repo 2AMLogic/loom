@@ -358,6 +358,21 @@ THIS_REPO=$(git remote get-url origin 2>/dev/null \
   | sed -E 's#^(git@[^:]+:|https?://[^/]+/)##; s#\.git$##')
 discover_epic_children "$THIS_REPO" "$EPIC_NUMBER"
 EPIC_BODY=$(printf '%s\n' "$EPIC_JSON" | jq -r '.body // ""')   # fetched by the guard above
+
+# Step 0a routing (matches the table below; executable so tests exercise it directly):
+if [ "$EPIC_CHILD_DISCOVERY_COMPLETE" != "yes" ]; then
+  STEP0A_OUTCOME=incomplete
+elif [ "$EPIC_CHILD_STRONG_OPEN" -gt 0 ]; then
+  STEP0A_OUTCOME=open-containment
+elif [ "$EPIC_CHILD_WEAK_OPEN" -gt 0 ]; then
+  STEP0A_OUTCOME=downgraded-weak-open
+elif [ "$EPIC_CHILD_STRONG_CLOSED" -gt 0 ]; then
+  STEP0A_OUTCOME=completion-candidate
+elif [ "$EPIC_CHILD_WEAK_CLOSED" -gt 0 ]; then
+  STEP0A_OUTCOME=low-confidence-weak-closed
+else
+  STEP0A_OUTCOME=undecomposed
+fi
 ```
 
 **Do NOT substitute "Detecting Phase Completion" below for this.** That query
@@ -368,12 +383,12 @@ here would reproduce the #6516 blind spot.
 
 | Discovery result | Outcome |
 |---|---|
-| `STRONG_CLOSED == 0` and `WEAK_CLOSED == 0` — no children found by any source | **Not a completion candidate.** An epic that was never decomposed is exactly what the structural criteria are for → continue to **Step 0.5** (which declines unless the author declared a tracking epic, #13874) and on to Step 1 |
-| `STRONG_OPEN > 0` — containment children still open | Not complete → continue to **Step 0.5**, which stands the epic down if those children were created by someone other than Step 3 (#7666); an epic Champion decomposed itself falls through Step 0.5 to Step 1, and "Phase Progression" handles its next phase |
-| `EPIC_CHILD_DISCOVERY_COMPLETE=no` — a source read failed or a list was truncated (#10935) | **Never a completion candidate**, whatever the counts say (they are a lower bound: the open child that was missed is exactly the sky130-sar-adc#23 / #103 failure). End the pass for this epic with no close, no comment and no label; the next pass re-runs discovery. Do not file a verification child for a transient read failure |
-| `STRONG_OPEN == 0` and `STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (discovery complete) | **Completion candidate** → 0b |
-| `STRONG_OPEN == 0` and `STRONG_CLOSED > 0` but `WEAK_OPEN > 0` — every containment child is closed, yet an open issue names this epic without containment: a `[Epic #N] Phase M`-titled child that lacks the `loom:epic-phase` label (source (a) cannot list it, #15861) or a prose `Epic #N` mention | **Downgraded candidate**: the open reference may be a real phase child → 0c's operator ask naming the open references, **never** an autonomous close |
-| No strong children at all, but `WEAK_OPEN == 0` and `WEAK_CLOSED > 0` | **Low-confidence candidate**: prose references only, containment never established → 0c's operator ask, **never** an autonomous close |
+| `EPIC_CHILD_DISCOVERY_COMPLETE=no` — a source read failed or a list was truncated (#10935) | **Never a completion candidate** (`incomplete`), whatever the counts say (they are a lower bound: the open child that was missed is exactly the sky130-sar-adc#23 / #103 failure). End the pass for this epic with no close, no comment and no label; the next pass re-runs discovery. Do not file a verification child for a transient read failure |
+| `STRONG_OPEN == 0`, `STRONG_CLOSED == 0`, `WEAK_OPEN == 0`, and `WEAK_CLOSED == 0` — no children found by any source (discovery complete) | **Not a completion candidate** (`undecomposed`). An epic that was never decomposed is exactly what the structural criteria are for → continue to **Step 0.5** (which declines unless the author declared a tracking epic, #13874) and on to Step 1 |
+| `STRONG_OPEN > 0` — containment children still open (discovery complete) | Not complete (`open-containment`) → continue to **Step 0.5**, which stands the epic down if those children were created by someone other than Step 3 (#7666); an epic Champion decomposed itself falls through Step 0.5 to Step 1, and "Phase Progression" handles its next phase |
+| `STRONG_OPEN == 0` and `STRONG_CLOSED > 0` and `WEAK_OPEN == 0` (discovery complete) | **Completion candidate** (`completion-candidate`) → 0b |
+| `STRONG_OPEN == 0` and `WEAK_OPEN > 0` (discovery complete — whether `STRONG_CLOSED > 0` or `STRONG_CLOSED == 0`, and whatever `WEAK_CLOSED` is) — no open containment child, yet an open issue names this epic without containment: a `[Epic #N] Phase M`-titled child that lacks the `loom:epic-phase` label (source (a) cannot list it, #15861) or a prose `Epic #N` mention | **Downgraded candidate** (`downgraded-weak-open`): the open reference may be a real phase child (including when it is the epic's only found child, or paired with closed weak references) → 0c's operator ask naming the open references (`$EPIC_CHILD_WEAK_OPEN_NUMS`), **never** an autonomous close |
+| `STRONG_OPEN == 0`, `STRONG_CLOSED == 0`, `WEAK_OPEN == 0`, and `WEAK_CLOSED > 0` (discovery complete) | **Low-confidence candidate** (`low-confidence-weak-closed`): prose references only, containment never established → 0c's operator ask, **never** an autonomous close |
 
 #### 0b. Verify the deliverables the epic itself names
 
@@ -439,12 +454,40 @@ VERIFY_STATE=$(gh issue list --state=all --limit=50 --search "\"champion:epic-ve
 #   judgement — everything else (criterion 4's comment, prose-only containment,
 #     an open weak reference: WEAK_OPEN > 0).
 RESIDUE_KIND=judgement
-[ -n "$MISSING" ] && RESIDUE_KIND=machine-checkable
-[ "$VERIFY_STATE" = "not-planned" ] && { RESIDUE_KIND=judgement; UNCERTAINTY="the verification child was closed as not planned, so the check never ran. ${UNCERTAINTY:-}"; }
+if [ -n "${MISSING:-}" ]; then RESIDUE_KIND=machine-checkable; fi
+if [ "$VERIFY_STATE" = "not-planned" ]; then
+  RESIDUE_KIND=judgement
+  UNCERTAINTY="the verification child was closed as not planned, so the check never ran. ${UNCERTAINTY:-}"
+fi
 
-CLOSE_DIRECTLY=yes   # only when all four hold (or VERIFY_STATE=completed waives 2 and 4); any doubt at all makes it "no"
+# Enforce criterion 1, discovery completeness, and verification state in code
+# before any close (#15861). A caller may pre-set CLOSE_DIRECTLY=no (e.g. for
+# criterion 3 or 4); any shell-verifiable failure below forces CLOSE_DIRECTLY=no.
+CLOSE_DIRECTLY="${CLOSE_DIRECTLY:-yes}"
+WEAK_REFS=""
+if [ "${EPIC_CHILD_WEAK_OPEN:-0}" -gt 0 ]; then
+  CLOSE_DIRECTLY=no
+  RESIDUE_KIND=judgement
+  WEAK_REFS="${EPIC_CHILD_WEAK_OPEN_NUMS:-($EPIC_CHILD_WEAK_OPEN open)}"
+  UNCERTAINTY="open weak reference(s) $WEAK_REFS name Epic #$EPIC_NUMBER without containment (may be an unlabelled phase child). ${UNCERTAINTY:-}"
+elif [ "${EPIC_CHILD_STRONG_CLOSED:-0}" -eq 0 ]; then
+  CLOSE_DIRECTLY=no
+  RESIDUE_KIND=judgement
+  if [ -z "${UNCERTAINTY:-}" ]; then
+    UNCERTAINTY="containment was never established (prose references only)."
+  fi
+fi
+if [ -n "${MISSING:-}" ] && [ "$VERIFY_STATE" != "completed" ]; then
+  CLOSE_DIRECTLY=no
+fi
+if [ "$VERIFY_STATE" = "open" ] || [ "$VERIFY_STATE" = "not-planned" ]; then
+  CLOSE_DIRECTLY=no
+fi
 
-if [ "$CLOSE_DIRECTLY" = "yes" ]; then
+if [ "${EPIC_CHILD_DISCOVERY_COMPLETE:-no}" != "yes" ] || [ "${EPIC_CHILD_STRONG_OPEN:-0}" -gt 0 ]; then
+  # 0a: incomplete discovery (no writes) or open containment children (Step 0.5 owns it).
+  :
+elif [ "$CLOSE_DIRECTLY" = "yes" ]; then
   # Same close as "Epic Completion" below, reached without a phase marker.
   gh issue close "$EPIC_NUMBER" --comment "<!-- champion:epic-completion-close -->
 **Champion: Epic Complete — Closing**
@@ -477,24 +520,40 @@ Every child of epic #$EPIC_NUMBER is closed (discovered via: $EPIC_CHILD_SOURCES
   else
     DECISION_MARKER="<!-- champion:epic-completion-ask -->"
     printf '%s\n' "$EPIC_JSON" | jq -e --arg m "$DECISION_MARKER" \
-      '.comments[] | select(.body | contains($m))' >/dev/null || {
+      '.comments[]? | select((.body // "") | contains($m))' >/dev/null || {
       DECISION_FILE=$(mktemp)
+      if [ "${EPIC_CHILD_WEAK_OPEN:-0}" -gt 0 ]; then
+        if [ "${EPIC_CHILD_STRONG_CLOSED:-0}" -gt 0 ]; then
+          DECISION_QUESTION="Epic #$EPIC_NUMBER has every containment child closed, but open weak reference(s) ($WEAK_REFS) remain — close it?"
+        else
+          DECISION_QUESTION="Epic #$EPIC_NUMBER has open weak reference(s) ($WEAK_REFS) and no containment children — keep it open or close it?"
+        fi
+        DECISION_REC="b"
+      elif [ "${EPIC_CHILD_STRONG_CLOSED:-0}" -eq 0 ]; then
+        DECISION_QUESTION="Epic #$EPIC_NUMBER has only closed weak references (no containment children) — close it?"
+        DECISION_REC="a"
+      else
+        DECISION_QUESTION="Epic #$EPIC_NUMBER has every containment child closed — close it?"
+        DECISION_REC="a"
+      fi
       # jq --arg, not a heredoc: $UNCERTAINTY can quote a comment ("/newlines).
-      jq -n --arg n "$EPIC_NUMBER" --arg src "$EPIC_CHILD_SOURCES" --arg u "${UNCERTAINTY:-}" '{
-        question: "Epic #\($n) has every containment child closed — close it?",
+      jq -n --arg n "$EPIC_NUMBER" --arg src "$EPIC_CHILD_SOURCES" --arg u "${UNCERTAINTY:-}" \
+        --arg q "$DECISION_QUESTION" --arg rec "$DECISION_REC" '{
+        question: $q,
         context: "Children found via: \($src). \($u)",
         options: [
           {id: "a", label: "Close the epic as delivered",
-           why: "Matches the closed children; right if the residue named above is out of scope for the epic."},
+           why: "Right if the epic is delivered and the residue named above is out of scope."},
           {id: "b", label: "Keep it open and name what is outstanding",
            why: "Right if the residue is real work; costs one more decomposition round."}],
-        recommended: "a"}' > "$DECISION_FILE"
+        recommended: $rec}' > "$DECISION_FILE"
       loom-daemon operator-decision apply "$EPIC_NUMBER" --input "$DECISION_FILE" \
         && ./.loom/scripts/post-comment.sh "$EPIC_NUMBER" --body "$DECISION_MARKER
-**Champion: This Epic Looks Complete — Close?** Posted as a ranked decision above.
+**Champion: Epic Completion Needs Operator Decision** — Posted as a ranked decision above.
 
 ---
 *Automated by Champion role*"
+      rm -f "$DECISION_FILE"
     }
   fi
 fi
@@ -502,10 +561,10 @@ fi
 
 `$UNCERTAINTY` is the one specific reason this is not a close — 0b's missing
 path, "containment was never established (prose references only)", 0a's open
-weak reference (`WEAK_OPEN > 0`: name the open issues — an unlabelled
-`[Epic #N] Phase M` child may be a real phase of this epic, #15861), or
-criterion 4's outstanding-content comment. A bare "not confident" does not
-satisfy it.
+weak reference (`WEAK_OPEN > 0`: populated automatically from
+`$EPIC_CHILD_WEAK_OPEN_NUMS` — an unlabelled `[Epic #N] Phase M` child may be a
+real phase of this epic, #15861), or criterion 4's outstanding-content comment.
+A bare "not confident" does not satisfy it.
 `$RESIDUE_KIND` is assigned in the block above: `machine-checkable` for 0b's
 non-empty `$MISSING` and for a verification the epic body itself states;
 `judgement` for prose-only containment, an open weak reference,
@@ -531,12 +590,12 @@ defined by:
 | Verification child closed as completed (`VERIFY_STATE=completed`), no other open child | Autonomous close — criteria 2 and 4 waived for the residue it covered (#10935) |
 | Verification child closed as not planned | Ranked `operator-decision`, `judgement` residue. **No** close |
 | Only prose "Epic #N" references, all closed | Ranked `operator-decision` (2–4 options). **No** close, no bare `loom:operator` |
-| Every containment child closed, but an open issue names `Epic #N` without containment — an unlabelled `[Epic #N] Phase M` child (#15861) or a prose mention (`WEAK_OPEN > 0`) | Ranked `operator-decision`, `judgement` residue, naming the open references. **No** close |
+| No open containment child (every containment child closed, or none at all), and an open issue names `Epic #N` without containment — an unlabelled `[Epic #N] Phase M` child (#15861, including when it is the epic's only child or alongside closed weak references) or a prose mention (`STRONG_OPEN == 0`, `WEAK_OPEN > 0`) | Ranked `operator-decision`, `judgement` residue, naming the open references (`$EPIC_CHILD_WEAK_OPEN_NUMS`). **No** close |
 | Open child linked only by `<!-- loom:parent #N -->` or the epic's park record (the sky130-sar-adc#23 shape) | Counted as a strong open child → no completion ask; Step 0.5 stands down |
 | A discovery source read failed, or the task list exceeds the cap (`EPIC_CHILD_DISCOVERY_COMPLETE=no`) | No close, no ask, no label this pass; retried next pass |
-| No children found by any source (undecomposed epic) | Falls through Step 0.5 (no children, does not fire) → Step 1 → Step 2's 6 criteria, byte-for-byte the pre-existing behavior |
-| One child still open, **carrying a phase marker or an `[Epic #N] Phase M` title** (a Champion-style phase issue, #15856) | Falls through Step 0.5 to Step 1; "Phase Progression" unaffected |
-| One child still open, **discovered without a phase marker or an `[Epic #N] Phase M` title** (Curator decomposition / sub-issues / task list) | Step 0.5's tracking-umbrella stand-down: one comment per body hash, then silence. **No** structural evaluation, no `loom:operator` (#7666) |
+| No children found by any source (all four counts zero — undecomposed epic) | Falls through Step 0.5 (no children, does not fire) → Step 1 → Step 2's 6 criteria, byte-for-byte the pre-existing behavior |
+| One `loom:epic-phase` child still open, **carrying a phase marker or an `[Epic #N] Phase M` title** (a Champion-style phase issue, #15856; without `loom:epic-phase`, a title-only match is weak — see the `WEAK_OPEN > 0` row above) | Falls through Step 0.5 to Step 1; "Phase Progression" unaffected |
+| One strong child still open, **discovered without a `loom:epic-phase` phase marker or labelled `[Epic #N] Phase M` title** (Curator decomposition / sub-issues / task list) | Step 0.5's tracking-umbrella stand-down: one comment per body hash, then silence. **No** structural evaluation, no `loom:operator` (#7666) |
 
 **Invariants a future edit must preserve:**
 
@@ -546,9 +605,11 @@ defined by:
   query re-blinds the check to every epic Champion did not decompose itself.
 - **Nothing closes on prose alone.** Weak (`Epic #N` mention) evidence may only
   reach the operator ask; autonomous closure requires containment. The same
-  holds in the other direction: an *open* weak reference (`WEAK_OPEN > 0`,
-  e.g. an unlabelled `[Epic #N] Phase M` child, #15861) demotes a completion
-  candidate to that ask — a completion candidate needs `WEAK_OPEN == 0`.
+  holds in the other direction: an *open* weak reference (`WEAK_OPEN > 0` with
+  `STRONG_OPEN == 0`, e.g. an unlabelled `[Epic #N] Phase M` child, #15861 —
+  whether containment children are closed or absent) routes to that operator
+  ask naming the open issue numbers — a completion candidate needs
+  `WEAK_OPEN == 0`.
 - **A failed or truncated read is never "no children".** Discovery that did not
   complete must not reach 0b/0c's close, however many children closed (#10935).
 - **The operator is asked only through a ranked decision.** A machine-checkable
