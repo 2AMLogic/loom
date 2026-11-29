@@ -18,6 +18,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-28
 
+- **Issue #15852** (closed): config-resolver.sh passes each config tier as one jq argument; a defaults.json over 128 KiB fails every caller with E2BIG (create-issue.sh exits 126)
+- **Issue #15849** (closed): loom_resolve_config: a defaults.json over 128 KiB fails jq with 'Argument list too long' and the effective config is silently empty
+- **Issue #15848** (closed): config-resolver.sh passes the defaults tier as one argv string; over MAX_ARG_STRLEN every script that resolves config dies with "Argument list too long"
+- **Issue #15847** (closed): config-resolver.sh passes the defaults tier as one jq --argjson; over 128 KiB it fails with E2BIG and create-pr.sh exits 126
+- **Issue #15846** (closed): config-resolver.sh: a config tier over 128 KiB breaks every script that sources it (jq: Argument list too long)
+- **Issue #15844** (closed): config-resolver.sh: each config tier is one jq argv string, so a defaults.json over 128 KB fails execve (E2BIG) and create-issue.sh exits 126 silently
+- **Issue #15842** (closed): config-resolver.sh: a defaults tier over 128 KiB makes every jq --argjson merge fail with E2BIG (create-issue.sh exits 126)
+- **Issue #15835** (closed): Judge: gh-front 'read shed' makes post-verdict.sh refuse an approval whose CI is verifiably green (exit 5)
+- **Issue #15834** (closed): config-resolver.sh: a defaults.json over 128 KB breaks every script that resolves config (jq: Argument list too long)
+- **Issue #15833** (closed): config-resolver.sh: jq fails with E2BIG when a config tier exceeds MAX_ARG_STRLEN (128 KiB), breaking create-issue.sh
+- **Issue #15832** (closed): config-resolver.sh: jq E2BIG once defaults.json exceeds MAX_ARG_STRLEN (128 KiB), breaking create-issue.sh silently
+- **Issue #15830** (closed): config-resolver.sh passes config tiers as jq argv, so any tier over 128 KiB breaks every config-resolving script (E2BIG)
+- **Issue #15826** (closed): config-resolver.sh: a >128 KiB private defaults.json breaks every script via jq --argjson (Argument list too long); create-issue.sh exits 126
+- **PR #15816**: fix: parse numstat -z so a rename's post-image path is unambiguous
+- **PR #15804**: refactor: declare each MetricName wire name once in a table macro
+- **PR #15803**: test: reject pinned observed_at stamps in merge-observation fixtures
+- **PR #15800**: test: stamp merge-observation fixtures with a fresh observed_at
+- **PR #15795**: fix: reassemble git's brace-form rename paths in numstat rows
+- **PR #15792**: refactor: remove dead prompt_changes residue from git_utils
 - **Issue #15810** (closed): Parse `git diff --numstat -z` so a rename's post-image path is unambiguous
 - **Issue #15815** (closed): config-resolver.sh passes config tiers as jq argv; a defaults.json over MAX_ARG_STRLEN (131072 B) kills create-issue.sh with exit 126
 - **Issue #15812** (closed): config-resolver.sh: a config tier of 131072+ bytes breaks jq (Argument list too long, exit 126)
