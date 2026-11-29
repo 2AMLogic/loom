@@ -575,7 +575,7 @@ pub fn apply(
     if !git_ok(dir, &["check-ref-format", &base_ref]) {
         return ApplyOutcome::Failed(format!("--base {base:?} is not a valid branch name"));
     }
-    match git_relaid(dir, &["fetch", "--no-tags", "origin", &base_ref]) {
+    match git_relaid(dir, &["fetch", "--no-tags", "origin", "--", &base_ref]) {
         Ok(status) if status.success() => {}
         Ok(status) => {
             return ApplyOutcome::Failed(format!(
@@ -618,10 +618,10 @@ pub fn apply(
             if let Some(m) = message {
                 a.extend(["-m", m]);
             }
-            a.push(fetched.tip.as_str());
+            a.extend(["--", fetched.tip.as_str()]);
             (Update::Merged, a)
         }
-        Strategy::Rebase => (Update::Rebased, vec!["rebase", fetched.tip.as_str()]),
+        Strategy::Rebase => (Update::Rebased, vec!["rebase", "--", fetched.tip.as_str()]),
     };
     let update = if already {
         Update::AlreadyUpToDate
