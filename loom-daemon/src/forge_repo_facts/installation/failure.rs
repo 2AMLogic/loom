@@ -142,12 +142,15 @@ fn report_writer(req: &Request<'_>, refusal: &Refusal<'_>) {
 
 #[cfg(test)]
 mod tests {
+    //! A test that asserts a mode-dependent value passes the [`RoutingMode`]
+    //! explicitly (`failure_of_in`), so no test reads `LOOM_READ_ROUTING`
+    //! (#15955).
     #![allow(clippy::unwrap_used)]
 
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::forge_identity::{scoped_note, ResetSource};
+    use crate::forge_identity::{scoped_note, ResetSource, RoutingMode};
     use crate::forge_listing::parse_http_response;
 
     /// [`reader_failure`] on one parsed `gh api --include` response.
@@ -294,11 +297,14 @@ mod tests {
         assert!(retry_note.ends_with("; http=403 evidence=unattributed"), "{retry_note}");
     }
 
-    /// A rate limit the stderr names never reaches the fallback: the
-    /// classifier attributes it, with the same status.
+    /// A rate limit the stderr names never reaches the fallback: the failure
+    /// is the classifier's own value, unchanged. The mode is pinned to scoped
+    /// (#15955), whose value keeps the refusal's `403` and names the text as
+    /// its evidence; the fallback would claim nothing (`Unattributed`).
     #[test]
-    fn a_stderr_rate_limit_is_attributed_by_the_classifier_with_its_status() {
-        let failure = failure_of(
+    fn a_stderr_named_rate_limit_is_the_classifiers_value_not_the_fallbacks() {
+        let failure = failure_of_in(
+            RoutingMode::Scoped,
             "HTTP/2.0 403 Forbidden\r\n\r\n{}",
             "gh: API rate limit exceeded for installation ID 1 (HTTP 403)",
         )

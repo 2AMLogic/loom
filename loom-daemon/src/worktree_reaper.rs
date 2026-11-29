@@ -859,6 +859,17 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // pressure-gated deep pass, which then sees the bytes it freed.
     let _ = crate::git_tmp_reclaim::run_for(repo_root);
 
+    // #15968: the private-workspace seat walk on the reaper's own cadence.
+    // The eager tier-1 trigger fires only below the free-space floor, so
+    // with space free the seat volumes were never looked at, and by the
+    // first walk the disk was already in trouble. The same enable gate,
+    // host-wide cooldown and single-flight guard govern both paths, so still
+    // at most one walk per host per cooldown; scheduled, never awaited
+    // (#14777). A walk that reached no seat leaves its cause for the eager
+    // pass's alert (`seat_reclaim::last_walk_cause`) and moves nothing in
+    // any eager-reclaim ledger.
+    let _ = crate::tokens_pool::private_workspace::seat_reclaim::schedule_from_reaper(repo_root);
+
     // #5919: the primary checkout's OWN build artifacts — the one thing
     // neither pass above can reach, and the leak that took hosts to 1.9 GiB
     // free. Fires only under disk pressure, holds the machine build slot, and
