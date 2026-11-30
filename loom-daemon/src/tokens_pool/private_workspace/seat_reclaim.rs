@@ -19,6 +19,15 @@
 //!   clean, fully published, and whose branch has a confirmed **merged** PR
 //!   at that exact tip past the existing reaper grace
 //!   (`autonomous.worktreeReaper.gracePeriodSecs`).
+//! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
+//!   carrying no linked worktree, no dirty files, no unpublished branch or
+//!   stranded detached commit, and unused past
+//!   `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` (default 168h
+//!   / 7d). Keeps `.git` intact; the next `prepare_target` re-materializes
+//!   the working tree. The single primary clone (`repo`) keeps its working
+//!   tree because `bundle::observe` and `worker_setup::setup` evaluate
+//!   `/workspace/repo/.loom/scripts/provision-codex-hooks.sh` on every job
+//!   admission across the seat.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -102,6 +111,12 @@ use crate::worktree_ops::clean_owner::PrAtHead;
 // The verb (container side)
 // ============================================================================
 
+/// Default idle clone working-tree eviction age floor in seconds (7 days,
+/// #16005). Used when a caller invokes `private-workspace seat-reclaim`
+/// without an explicit `--clone-max-age-secs`.
+pub const DEFAULT_CLONE_MAX_AGE_SECS: i64 =
+    (crate::scratch_reclaim::DEFAULT_CLONE_MAX_AGE_HOURS as i64) * 3600;
+
 #[derive(clap::Args)]
 pub struct SeatReclaimArgs {
     #[arg(long)]
@@ -110,6 +125,11 @@ pub struct SeatReclaimArgs {
     /// `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`.
     #[arg(long)]
     pub max_age_secs: i64,
+    /// Idle clone working-tree age floor in seconds (#16005); the host
+    /// resolves it from
+    /// `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours`.
+    #[arg(long, default_value_t = DEFAULT_CLONE_MAX_AGE_SECS)]
+    pub clone_max_age_secs: i64,
     /// Post-merge grace in seconds; the host resolves it from
     /// `autonomous.worktreeReaper.gracePeriodSecs`.
     #[arg(long)]
@@ -118,12 +138,12 @@ pub struct SeatReclaimArgs {
 
 /// One item the pass removed (#14889): what the host logs per item and
 /// exports as one `reaper.removal` span. `path` is relative to the seat
-/// volume (`cache/judge-42`, `repo/.loom/worktrees/issue-7`), so an operator
-/// can tell a cached scratch entry from a top-level one without ever seeing
-/// a host path.
+/// volume (`cache/judge-42`, `repo/.loom/worktrees/issue-7`, `work/<slug>`),
+/// so an operator can tell a cached scratch entry from a top-level one without
+/// ever seeing a host path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedItem {
-    /// `worktree` or `scratch`.
+    /// `worktree`, `scratch`, or `tree`.
     pub kind: String,
     /// The item's path relative to the seat volume.
     pub path: String,
@@ -182,7 +202,8 @@ pub struct SeatReclaimOutcome {
     pub worktrees_failed: usize,
     /// The preserve wording of every worktree left in place.
     pub preserved: Vec<String>,
-    /// Bytes freed by worktree removals plus scratch removals.
+    /// Bytes freed by worktree removals, scratch removals, and clone
+    /// working-tree evictions.
     pub bytes: u64,
     /// Step-scratch entries removed (cache and top-level).
     pub scratch_removed: usize,
@@ -190,9 +211,25 @@ pub struct SeatReclaimOutcome {
     pub scratch_scanned: usize,
     /// Bytes freed by scratch removals alone.
     pub scratch_bytes: u64,
-    /// One record per successful removal, worktrees and scratch alike
-    /// (#14889). Absent from a counts-only seat image (serde default), which
-    /// still yields the summaries and counts above.
+    /// Materialized additional-clone working trees evaluated (#16005).
+    #[serde(default)]
+    pub trees_scanned: usize,
+    /// Idle additional-clone working trees evicted (#16005).
+    #[serde(default)]
+    pub trees_removed: usize,
+    /// Eligible clone working-tree evictions that failed (#16005).
+    #[serde(default)]
+    pub trees_failed: usize,
+    /// Bytes freed by clone working-tree evictions alone (#16005).
+    #[serde(default)]
+    pub tree_bytes: u64,
+    /// Preserve wording for each additional clone whose working tree was kept
+    /// (#16005).
+    #[serde(default)]
+    pub trees_preserved: Vec<String>,
+    /// One record per successful removal, worktrees, scratch, and trees alike
+    /// (#14889, #16005). Absent from a counts-only seat image (serde default),
+    /// which still yields the summaries and counts above.
     #[serde(default)]
     pub removed: Vec<RemovedItem>,
     /// A Git error that stopped the worktree half's inspection (#14889).
@@ -221,6 +258,7 @@ pub(super) fn seat_reclaim(
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
     reap_merged_worktrees(&root, args, pr_at_head, now, &mut outcome);
+    evict_idle_trees(&root, args, now, &mut outcome);
     Ok(outcome)
 }
 
@@ -335,17 +373,29 @@ fn reclaim_scratch(
 // Worktree reap (merged-only, clean-only, in-volume)
 // ============================================================================
 
+struct VolumeClone {
+    path: PathBuf,
+    repository: String,
+    identity_record: PathBuf,
+    is_primary: bool,
+}
+
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
 /// `work/.identity/<slug>.json` record. A staging dir (`.cloning-*`) and an
 /// unrecorded directory are not ours to touch and are not enumerated.
-fn volume_clones(root: &Path) -> Vec<(PathBuf, String)> {
+fn volume_clones(root: &Path) -> Vec<VolumeClone> {
     let mut clones = Vec::new();
     let primary_record = root.join("identity.json");
     let primary = root.join("repo");
     if primary.is_dir() {
         if let Ok(Some((repository, _))) = repository::recorded_identity(&primary_record) {
-            clones.push((primary, repository));
+            clones.push(VolumeClone {
+                path: primary,
+                repository,
+                identity_record: primary_record,
+                is_primary: true,
+            });
         }
     }
     let work = root.join("work");
@@ -361,7 +411,12 @@ fn volume_clones(root: &Path) -> Vec<(PathBuf, String)> {
             }
             let record = identities.join(format!("{name}.json"));
             if let Ok(Some((repository, _))) = repository::recorded_identity(&record) {
-                clones.push((entry.path(), repository));
+                clones.push(VolumeClone {
+                    path: entry.path(),
+                    repository,
+                    identity_record: record,
+                    is_primary: false,
+                });
             }
         }
     }
@@ -381,11 +436,11 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    'pass: for (repo, repository) in volume_clones(root) {
+    'pass: for recorded in volume_clones(root) {
         let clone = CloneUnderInspection {
             root,
-            path: &repo,
-            repository: &repository,
+            path: &recorded.path,
+            repository: &recorded.repository,
         };
         let entries = match repository::worktree_entries(clone.path) {
             Ok(entries) => entries,
@@ -500,6 +555,168 @@ fn inspect_entry(
             } else {
                 outcome.worktrees_failed += 1;
             }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Idle clone working-tree eviction (#16005)
+// ============================================================================
+
+/// Evict the checked-out working trees of idle additional clones (`work/<slug>`)
+/// while keeping `.git` intact (#16005). Runs after [`reap_merged_worktrees`]
+/// so a clone whose last merged worktree was reaped in the same pass becomes
+/// eligible immediately.
+///
+/// The single primary clone (`repo`) is never a candidate: `bundle::observe`
+/// and `worker_setup::setup` read `/workspace/repo/.loom/scripts/provision-codex-hooks.sh`
+/// on every admission across the seat without preparing `/workspace/repo`.
+fn evict_idle_trees(
+    root: &Path,
+    args: &SeatReclaimArgs,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) {
+    if outcome.inspection_error.is_some() {
+        return;
+    }
+    for clone in volume_clones(root) {
+        if clone.is_primary {
+            continue;
+        }
+        let Ok(canonical) = clone.path.canonicalize() else {
+            outcome.trees_scanned += 1;
+            outcome
+                .trees_preserved
+                .push(format!("clone state unreadable ({})", relative(root, &clone.path)));
+            continue;
+        };
+        if canonical != clone.path || !canonical.starts_with(root) {
+            outcome.trees_scanned += 1;
+            outcome
+                .trees_preserved
+                .push(format!("clone outside the private volume ({})", relative(root, &canonical)));
+            continue;
+        }
+        if !canonical.join(".git").is_dir() {
+            outcome.inspection_error =
+                Some(format!("clone {} is missing .git directory", relative(root, &canonical)));
+            break;
+        }
+        let entries = match repository::working_tree_entries(&canonical) {
+            Ok(entries) => entries,
+            Err(_) => {
+                outcome.trees_scanned += 1;
+                outcome
+                    .trees_preserved
+                    .push(format!("clone state unreadable ({})", relative(root, &canonical)));
+                continue;
+            }
+        };
+        if entries.is_empty() {
+            // Already evicted or an empty/unborn clone with nothing checked out.
+            continue;
+        }
+        outcome.trees_scanned += 1;
+        let rel = relative(root, &canonical);
+        let candidate = CloneTreeCandidate {
+            root,
+            canonical: &canonical,
+            identity_record: &clone.identity_record,
+            entries: &entries,
+            rel: &rel,
+        };
+        if let Err(error) = inspect_clone_tree(&candidate, args.clone_max_age_secs, now, outcome) {
+            outcome.inspection_error = Some(error.to_string());
+            break;
+        }
+    }
+}
+
+struct CloneTreeCandidate<'a> {
+    root: &'a Path,
+    canonical: &'a Path,
+    identity_record: &'a Path,
+    entries: &'a [PathBuf],
+    rel: &'a str,
+}
+
+fn inspect_clone_tree(
+    candidate: &CloneTreeCandidate<'_>,
+    clone_max_age_secs: i64,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) -> anyhow::Result<()> {
+    let CloneTreeCandidate {
+        root,
+        canonical,
+        identity_record,
+        entries,
+        rel,
+    } = *candidate;
+    let worktrees = repository::worktree_entries(canonical)?;
+    if worktrees
+        .iter()
+        .any(|w| w.path.canonicalize().ok().as_ref() != Some(&canonical.to_path_buf()))
+    {
+        outcome
+            .trees_preserved
+            .push(format!("linked worktree in use ({rel})"));
+        return Ok(());
+    }
+    let work = repository::inspect_recoverable_work(root, canonical)?;
+    if !work.dirty_worktrees.is_empty() {
+        outcome
+            .trees_preserved
+            .push(format!("uncommitted changes in clone ({rel})"));
+        return Ok(());
+    }
+    if let Some(first) = work.branches.first() {
+        outcome
+            .trees_preserved
+            .push(format!("unpushed commits on branch {} ({rel})", first.branch));
+        return Ok(());
+    }
+    if !work.detached.is_empty() {
+        outcome
+            .trees_preserved
+            .push(format!("unpushed commits on detached HEAD ({rel})"));
+        return Ok(());
+    }
+    let Ok(modified) = std::fs::metadata(identity_record).and_then(|m| m.modified()) else {
+        outcome
+            .trees_preserved
+            .push(format!("clone state unreadable ({rel})"));
+        return Ok(());
+    };
+    let modified: DateTime<Utc> = modified.into();
+    let age_secs = (now - modified).num_seconds();
+    if !crate::scratch_reclaim::is_reclaimable_age(age_secs, clone_max_age_secs) {
+        outcome
+            .trees_preserved
+            .push(format!("clone used recently, grace period not passed ({rel})"));
+        return Ok(());
+    }
+    match repository::evict_working_tree(canonical, entries) {
+        Ok(bytes) => {
+            outcome.trees_removed += 1;
+            outcome.tree_bytes += bytes;
+            outcome.bytes += bytes;
+            outcome.removed.push(RemovedItem {
+                kind: "tree".into(),
+                path: rel.to_owned(),
+                branch: None,
+                tip: None,
+                bytes: Some(bytes),
+            });
+        }
+        Err(error) => {
+            log::debug!(
+                "seat_reclaim: could not evict working tree {}: {error}",
+                canonical.display()
+            );
+            outcome.trees_failed += 1;
         }
     }
     Ok(())
@@ -649,6 +866,23 @@ impl SeatReclaimReport {
             .sum()
     }
 
+    /// Idle clone working trees evicted across every seat that ran (#16005).
+    #[must_use]
+    pub fn trees_removed(&self) -> usize {
+        self.seats
+            .iter()
+            .filter_map(|walk| walk.result.as_ref().ok())
+            .map(|outcome| outcome.trees_removed)
+            .sum()
+    }
+
+    /// Whether any seat removed a worktree, scratch entry, or idle clone
+    /// working tree.
+    #[must_use]
+    pub fn reclaimed_anything(&self) -> bool {
+        self.worktrees_removed() > 0 || self.scratch_removed() > 0 || self.trees_removed() > 0
+    }
+
     /// Bytes freed across every seat that ran.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -666,10 +900,11 @@ impl SeatReclaimReport {
             return format!("skipped: {reason}");
         }
         format!(
-            "{} seat(s): {} worktree(s), {} scratch entries ({})",
+            "{} seat(s): {} worktree(s), {} scratch entries, {} tree(s) ({})",
             self.seats.len(),
             self.worktrees_removed(),
             self.scratch_removed(),
+            self.trees_removed(),
             crate::fs_util::human_size(self.bytes())
         )
     }
@@ -784,8 +1019,12 @@ pub(super) fn report_seat(
     // carrier, never a host path (`reaper::pass_span` takes the final
     // component only).
     let seat = Path::new("/private-workspace-seats").join(account);
-    let worktree_bytes = outcome.bytes.saturating_sub(outcome.scratch_bytes);
+    let worktree_bytes = outcome
+        .bytes
+        .saturating_sub(outcome.scratch_bytes)
+        .saturating_sub(outcome.tree_bytes);
     let preserved: Vec<&str> = outcome.preserved.iter().map(String::as_str).collect();
+    let trees_preserved: Vec<&str> = outcome.trees_preserved.iter().map(String::as_str).collect();
     reaper::publish(
         &seat,
         &reaper::Pass {
@@ -805,11 +1044,11 @@ pub(super) fn report_seat(
         &reaper::Pass {
             class: "seat",
             phase: reaper::PHASE_RECLAIM,
-            scanned: outcome.scratch_scanned,
-            removed: outcome.scratch_removed,
-            failed: 0,
-            preserved: Vec::new(),
-            bytes: outcome.scratch_bytes,
+            scanned: outcome.scratch_scanned + outcome.trees_scanned,
+            removed: outcome.scratch_removed + outcome.trees_removed,
+            failed: outcome.trees_failed,
+            preserved: trees_preserved.clone(),
+            bytes: outcome.scratch_bytes + outcome.tree_bytes,
             backed_up: 0,
             backup_refs: Vec::new(),
         },
@@ -829,18 +1068,20 @@ pub(super) fn report_seat(
             outcome.removed.len()
         );
     }
-    if outcome.worktrees_removed > 0 || outcome.scratch_removed > 0 {
+    if outcome.worktrees_removed > 0 || outcome.scratch_removed > 0 || outcome.trees_removed > 0 {
         log::info!(
-            "private_workspace seat_reclaim: seat {account} removed {} worktree(s) and {} \
-             scratch entries ({}) — preserved {preserved:?}",
+            "private_workspace seat_reclaim: seat {account} removed {} worktree(s), {} \
+             scratch entries, {} tree(s) ({}) — preserved worktrees={preserved:?} \
+             trees={trees_preserved:?}",
             outcome.worktrees_removed,
             outcome.scratch_removed,
+            outcome.trees_removed,
             crate::fs_util::human_size(outcome.bytes),
         );
     } else {
         log::debug!(
             "private_workspace seat_reclaim: seat {account} (took {:?}s) nothing to reclaim — \
-             preserved {preserved:?}",
+             preserved worktrees={preserved:?} trees={trees_preserved:?}",
             elapsed.as_secs(),
         );
     }
@@ -1038,10 +1279,15 @@ fn run_walk(workspace: &Path) -> SeatReclaimReport {
     let max_age_secs =
         i64::try_from(crate::scratch_reclaim::resolve_max_age_hours(&config).saturating_mul(3600))
             .unwrap_or(i64::MAX);
+    let clone_max_age_secs = i64::try_from(
+        crate::scratch_reclaim::resolve_clone_max_age_hours(&config).saturating_mul(3600),
+    )
+    .unwrap_or(i64::MAX);
     let grace_secs = crate::worktree_reaper::resolve_grace_period(
         &crate::worktree_reaper::read_worktree_reaper_config(workspace),
     );
-    let seats = super::lifecycle::seat_reclaim(workspace, max_age_secs, grace_secs);
+    let seats =
+        super::lifecycle::seat_reclaim(workspace, max_age_secs, clone_max_age_secs, grace_secs);
 
     for walk in &seats {
         match &walk.result {
@@ -1058,7 +1304,7 @@ fn run_walk(workspace: &Path) -> SeatReclaimReport {
         skipped: None,
         seats,
     };
-    if report.worktrees_removed() > 0 || report.scratch_removed() > 0 {
+    if report.reclaimed_anything() {
         log::info!(
             "private_workspace seat_reclaim: {} reclaimed across {} seat(s)",
             report.summary(),
@@ -1355,6 +1601,20 @@ mod tests {
         SeatReclaimArgs {
             account: "fixture".into(),
             max_age_secs,
+            clone_max_age_secs: DEFAULT_CLONE_MAX_AGE_SECS,
+            grace_secs,
+        }
+    }
+
+    fn args_with_clone_age(
+        max_age_secs: i64,
+        clone_max_age_secs: i64,
+        grace_secs: i64,
+    ) -> SeatReclaimArgs {
+        SeatReclaimArgs {
+            account: "fixture".into(),
+            max_age_secs,
+            clone_max_age_secs,
             grace_secs,
         }
     }
@@ -1956,10 +2216,15 @@ mod tests {
             worktrees_removed: 1,
             worktrees_failed: 0,
             preserved: vec!["PR still open".into()],
-            bytes: 100,
+            bytes: 300,
             scratch_removed: 2,
             scratch_scanned: 2,
             scratch_bytes: 40,
+            trees_scanned: 2,
+            trees_removed: 1,
+            trees_failed: 0,
+            tree_bytes: 200,
+            trees_preserved: vec!["uncommitted changes in clone (work/other)".into()],
             removed: Vec::new(),
             inspection_error: None,
         };
@@ -1980,8 +2245,11 @@ mod tests {
         };
         assert_eq!(report.worktrees_removed(), 1);
         assert_eq!(report.scratch_removed(), 2);
-        assert_eq!(report.bytes(), 100);
+        assert_eq!(report.trees_removed(), 1);
+        assert!(report.reclaimed_anything());
+        assert_eq!(report.bytes(), 300);
         assert!(report.summary().contains("worktree"));
+        assert!(report.summary().contains("1 tree(s)"));
         let skipped = SeatReclaimReport {
             skipped: Some("disabled".into()),
             seats: Vec::new(),
@@ -2313,8 +2581,11 @@ mod tests {
             counter.set(counter.get() + 1);
             Ok((false, String::new()))
         }));
-        let skip =
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        let skip = endpoint_skip(
+            docker::seat_reclaim(&config, 3600, DEFAULT_CLONE_MAX_AGE_SECS, 60, &auth),
+            image,
+        )
+        .unwrap_err();
         assert_eq!(execs.get(), 1, "one exec: the verb's, no probe before it");
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert_eq!(skip.token(), "image");
@@ -2332,8 +2603,11 @@ mod tests {
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             Ok(r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string())
         }));
-        let skip =
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        let skip = endpoint_skip(
+            docker::seat_reclaim(&config, 3600, DEFAULT_CLONE_MAX_AGE_SECS, 60, &auth),
+            image,
+        )
+        .unwrap_err();
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert!(
             skip.to_string()
@@ -2390,7 +2664,7 @@ mod tests {
         assert!(
             line.contains(
                 "off-tick walk from /origin finished in 9.0s — 13 seat(s): 0 \
-                           worktree(s), 0 scratch entries (0B) [agent-1=1.4s:skip(image), \
+                           worktree(s), 0 scratch entries, 0 tree(s) (0B) [agent-1=1.4s:skip(image), \
                            agent-2=0.8s:skip(image), "
             ),
             "{line}"
@@ -2631,6 +2905,428 @@ mod tests {
             "{scheduling:?}"
         );
         assert!(!walk_in_flight_for_test());
+    }
+
+    // ===================================================================
+    // Idle clone working-tree eviction (#16005)
+    // ===================================================================
+
+    impl Volume {
+        /// Prepare an additional clone under `work/<slug>` from its own bare/
+        /// initialized remote, returning `(clone_path, identity_record_path,
+        /// remote_path)`.
+        fn additional_clone(&self, slug: &str) -> (PathBuf, PathBuf, PathBuf) {
+            let remote = self._temp.path().join(format!("remote-{slug}"));
+            std::fs::create_dir(&remote).unwrap();
+            raw_git(&remote, &["init", "-b", "main"]);
+            configure(&remote);
+            std::fs::create_dir_all(remote.join("src")).unwrap();
+            std::fs::write(remote.join("fixture"), format!("payload-{slug}")).unwrap();
+            std::fs::write(remote.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+            raw_git(&remote, &["add", "."]);
+            raw_git(&remote, &["commit", "-m", "initial"]);
+            let args = repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: None,
+                slug: Some(slug.into()),
+                mirror_objects: None,
+            };
+            repository::prepare(&self.root, &args).unwrap();
+            configure(&self.root.join("work").join(slug));
+            (
+                self.root.join("work").join(slug),
+                self.root
+                    .join("work/.identity")
+                    .join(format!("{slug}.json")),
+                remote,
+            )
+        }
+    }
+
+    /// Non-`.git` top-level entries currently materialized in `clone`.
+    fn materialized_entries(clone: &Path) -> Vec<String> {
+        std::fs::read_dir(clone)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name != ".git").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idle_clone_evicts_working_tree_keeps_git_and_prepare_restores_it() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, remote) = volume.additional_clone("acme-widget-01234567");
+        assert!(clone.join("fixture").is_file());
+        assert!(clone.join("src/lib.rs").is_file());
+
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(10));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.trees_scanned, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_failed, 0);
+        assert!(outcome.tree_bytes > 0);
+        assert_eq!(outcome.bytes, outcome.tree_bytes);
+        assert!(outcome.trees_preserved.is_empty(), "{:?}", outcome.trees_preserved);
+        assert!(
+            materialized_entries(&clone).is_empty(),
+            "working tree must be completely gone: {:?}",
+            materialized_entries(&clone)
+        );
+        assert!(clone.join(".git").is_dir(), ".git stays intact");
+
+        // Typed reaper record: kind="tree", volume-relative path, bytes.
+        assert_eq!(
+            outcome.removed,
+            vec![RemovedItem {
+                kind: "tree".into(),
+                path: "work/acme-widget-01234567".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(outcome.tree_bytes),
+            }]
+        );
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            report_seat("agent-2", &outcome, std::time::Duration::from_secs(1));
+        });
+        let removal = captured
+            .spans
+            .iter()
+            .find(|s| s.name.as_str() == "reaper.removal")
+            .expect("reaper.removal span exported for evicted tree");
+        assert_eq!(removal.attributes["loom.reaper.removal.kind"], "tree");
+        assert_eq!(removal.attributes["loom.reaper.removal.path"], "work/acme-widget-01234567");
+        assert_eq!(removal.attributes["loom.reaper.removal.bytes"], outcome.tree_bytes.to_string());
+
+        // `accounts session recover` sees an evicted clone as clean, not dirty.
+        let recover_outcome = repository::recover(
+            &volume.root,
+            &repository::RecoverArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                publish: false,
+                discard: false,
+                issue: None,
+                branch: Vec::new(),
+                worktree: Vec::new(),
+                validate_worktrees: false,
+                slug: Some("acme-widget-01234567".into()),
+            },
+        )
+        .unwrap();
+        assert!(recover_outcome.dirty_worktrees.is_empty(), "{recover_outcome:?}");
+        assert!(recover_outcome.branches.is_empty());
+        assert!(recover_outcome.detached.is_empty());
+
+        // A second pass on an already-evicted clone is a quiet no-op.
+        let second = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now + Duration::hours(1),
+        )
+        .unwrap();
+        assert_eq!(second.trees_scanned, 0, "{second:?}");
+        assert_eq!(second.trees_removed, 0);
+        assert!(second.removed.is_empty());
+
+        // Advance origin and prepare the clone again: the tree re-materializes
+        // cleanly and picks up the new upstream commit.
+        std::fs::write(remote.join("new_file.txt"), "after-eviction").unwrap();
+        raw_git(&remote, &["add", "."]);
+        raw_git(&remote, &["commit", "-m", "advance"]);
+        let prepared = repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: Some("feature/issue-99".into()),
+                slug: Some("acme-widget-01234567".into()),
+                mirror_objects: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.revision.len(), 40);
+        assert_eq!(
+            std::fs::read_to_string(clone.join("fixture")).unwrap(),
+            "payload-acme-widget-01234567"
+        );
+        assert_eq!(
+            std::fs::read_to_string(clone.join("src/lib.rs")).unwrap(),
+            "pub fn answer() -> u32 { 42 }\n"
+        );
+        assert_eq!(std::fs::read_to_string(clone.join("new_file.txt")).unwrap(), "after-eviction");
+    }
+
+    #[test]
+    fn clones_with_dirty_unpublished_worktree_recent_skewed_or_primary_state_are_preserved() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+
+        // Primary `repo` clone aged past threshold, carrying Loom's hook
+        // provisioner that `bundle::observe` reads on every job: never evicted.
+        std::fs::create_dir_all(volume.remote.join(".loom/scripts")).unwrap();
+        std::fs::write(volume.remote.join(".loom/scripts/provision-codex-hooks.sh"), "#!/bin/sh\n")
+            .unwrap();
+        raw_git(&volume.remote, &["add", "."]);
+        raw_git(&volume.remote, &["commit", "-m", "hooks"]);
+        repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: volume.remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: None,
+                slug: None,
+                mirror_objects: None,
+            },
+        )
+        .unwrap();
+        set_mtime(&volume.root.join("identity.json"), now - Duration::days(30));
+
+        // 1. Dirty clone (untracked file), aged past threshold.
+        let (dirty, dirty_rec, _) = volume.additional_clone("dirty-clone-11111111");
+        std::fs::write(dirty.join("wip.txt"), "uncommitted").unwrap();
+        set_mtime(&dirty_rec, now - Duration::days(10));
+
+        // 2. Unpublished branch, aged past threshold.
+        let (unpub, unpub_rec, _) = volume.additional_clone("unpub-clone-22222222");
+        raw_git(&unpub, &["switch", "-c", "feature/local-only"]);
+        std::fs::write(unpub.join("local.txt"), "commit").unwrap();
+        raw_git(&unpub, &["add", "."]);
+        raw_git(&unpub, &["commit", "-m", "local"]);
+        raw_git(&unpub, &["switch", "--detach", "origin/main"]);
+        set_mtime(&unpub_rec, now - Duration::days(10));
+
+        // 3. Stranded detached HEAD commit, aged past threshold.
+        let (detached, detached_rec, _) = volume.additional_clone("detached-clone-33333333");
+        std::fs::write(detached.join("stranded.txt"), "detached").unwrap();
+        raw_git(&detached, &["add", "."]);
+        raw_git(&detached, &["commit", "-m", "stranded"]);
+        set_mtime(&detached_rec, now - Duration::days(10));
+
+        // 4. Live linked worktree (open PR so worktree reap keeps it), aged past threshold.
+        let (linked, linked_rec, linked_remote) = volume.additional_clone("linked-clone-44444444");
+        let wt = linked.join(".loom/worktrees/issue-50");
+        raw_git(
+            &linked,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/issue-50",
+                wt.to_string_lossy().as_ref(),
+            ],
+        );
+        std::fs::write(wt.join("wt.txt"), "in-progress").unwrap();
+        raw_git(&wt, &["add", "."]);
+        raw_git(&wt, &["commit", "-m", "wt"]);
+        raw_git(
+            &wt,
+            &[
+                "push",
+                linked_remote.to_string_lossy().as_ref(),
+                "feature/issue-50",
+            ],
+        );
+        raw_git(&wt, &["fetch", "origin"]);
+        set_mtime(&linked_rec, now - Duration::days(10));
+
+        // 5. Recently used clone (mtime 2 days ago < 7 day default).
+        let (recent, recent_rec, _) = volume.additional_clone("recent-clone-55555555");
+        set_mtime(&recent_rec, now - Duration::days(2));
+
+        // 6. Clock-skewed clone (future mtime): never reclaimable even at 0s floor.
+        let (skewed, skewed_rec, _) = volume.additional_clone("skewed-clone-66666666");
+        set_mtime(&skewed_rec, now + Duration::hours(3));
+
+        // 7. Empty/unborn clone (0 commits, no working tree files): skipped cleanly.
+        let empty_clone = volume.root.join("work/empty-clone-77777777");
+        std::fs::create_dir_all(&empty_clone).unwrap();
+        raw_git(&empty_clone, &["init", "-b", "main"]);
+        std::fs::write(
+            volume.root.join("work/.identity/empty-clone-77777777.json"),
+            serde_json::json!({
+                "protocol": super::super::PROTOCOL,
+                "account": "fixture",
+                "repository": "https://github.com/acme/empty",
+                "container_id": "test-container",
+                "revision": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        set_mtime(
+            &volume.root.join("work/.identity/empty-clone-77777777.json"),
+            now - Duration::days(30),
+        );
+
+        let lookup = |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            if branch == "feature/issue-50" {
+                PrAtHead::Open
+            } else {
+                PrAtHead::NoPr
+            }
+        };
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.trees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.trees_scanned, 6, "{outcome:?}");
+        assert!(volume
+            .repo()
+            .join(".loom/scripts/provision-codex-hooks.sh")
+            .is_file());
+        for kept in [&dirty, &unpub, &detached, &linked, &recent, &skewed] {
+            assert!(kept.join("fixture").is_file(), "{} lost its tree", kept.display());
+        }
+        let reasons = outcome.trees_preserved.join("\n");
+        assert!(
+            reasons.contains("uncommitted changes in clone (work/dirty-clone-11111111)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "unpushed commits on branch feature/local-only (work/unpub-clone-22222222)"
+            ),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains("unpushed commits on detached HEAD (work/detached-clone-33333333)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains("linked worktree in use (work/linked-clone-44444444)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "clone used recently, grace period not passed (work/recent-clone-55555555)"
+            ),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "clone used recently, grace period not passed (work/skewed-clone-66666666)"
+            ),
+            "{reasons}"
+        );
+
+        // Even with clone_max_age_secs = 0, the future-dated clone is preserved.
+        let zero_floor =
+            seat_reclaim(&volume.root, &args_with_clone_age(24 * 3600, 0, 3600), &lookup, now)
+                .unwrap();
+        assert!(skewed.join("fixture").is_file(), "clock-skewed clone must stay");
+        assert!(
+            zero_floor
+                .trees_preserved
+                .iter()
+                .any(|r| r.contains("skewed-clone-66666666")),
+            "{:?}",
+            zero_floor.trees_preserved
+        );
+    }
+
+    #[test]
+    fn steady_state_seat_volume_keeps_only_recently_used_clone_trees() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+
+        let mut stale = Vec::new();
+        for i in 0..5 {
+            let (clone, record, remote) = volume.additional_clone(&format!("stale-repo-{i:08}"));
+            // Also give one stale clone a merged-past-grace linked worktree:
+            // `reap_merged_worktrees` removes it first so the same pass evicts
+            // the now-idle clone's working tree too.
+            if i == 0 {
+                let wt = clone.join(".loom/worktrees/issue-1");
+                raw_git(
+                    &clone,
+                    &[
+                        "worktree",
+                        "add",
+                        "-b",
+                        "feature/issue-1",
+                        wt.to_string_lossy().as_ref(),
+                    ],
+                );
+                std::fs::write(wt.join("done.txt"), "merged").unwrap();
+                raw_git(&wt, &["add", "."]);
+                raw_git(&wt, &["commit", "-m", "done"]);
+                raw_git(&wt, &["push", remote.to_string_lossy().as_ref(), "feature/issue-1"]);
+                raw_git(&wt, &["fetch", "origin"]);
+            }
+            set_mtime(&record, now - Duration::days(14));
+            stale.push(clone);
+        }
+
+        let mut recent = Vec::new();
+        for i in 0..2 {
+            let (clone, record, _) = volume.additional_clone(&format!("recent-repo-{i:08}"));
+            set_mtime(&record, now - Duration::days(1));
+            recent.push(clone);
+        }
+
+        let lookup = |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            if branch == "feature/issue-1" {
+                PrAtHead::Merged(merged_days_ago(30))
+            } else {
+                PrAtHead::NoPr
+            }
+        };
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_scanned, 7, "{outcome:?}");
+        assert_eq!(outcome.trees_removed, 5, "{outcome:?}");
+        assert_eq!(outcome.trees_preserved.len(), 2, "{:?}", outcome.trees_preserved);
+        for clone in &stale {
+            assert!(
+                materialized_entries(clone).is_empty(),
+                "stale clone {} still has working tree files",
+                clone.display()
+            );
+            assert!(clone.join(".git").is_dir());
+        }
+        for clone in &recent {
+            assert!(
+                !materialized_entries(clone).is_empty(),
+                "recent clone {} lost its working tree",
+                clone.display()
+            );
+        }
     }
 
     // ===================================================================

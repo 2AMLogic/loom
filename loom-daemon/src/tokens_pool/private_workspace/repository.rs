@@ -557,6 +557,7 @@ fn prepare_revision(
         borrow_published(&repo, &objects, fresh_clone)?;
     }
     git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
+    restore_evicted_tree(&repo)?;
     reap_finished_worktrees(&root, &repo, &args.repository, has_finished_pr, reaped)?;
     clean_worktrees(&root, &repo, &args.account)?;
     // Unpublished commits are only stranded when no branch names them:
@@ -1068,10 +1069,95 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             outcome.discarded.push(name.clone());
         }
     }
-    outcome.branches = unpublished_branches(&repo)?;
-    outcome.detached = stranded_heads(&repo)?;
-    outcome.dirty_worktrees = dirty_worktrees(root, &repo)?;
+    let remaining = inspect_recoverable_work(root, &repo)?;
+    outcome.branches = remaining.branches;
+    outcome.detached = remaining.detached;
+    outcome.dirty_worktrees = remaining.dirty_worktrees;
     Ok(outcome)
+}
+
+/// The clone-level unpublished/dirty state `accounts session recover` reports
+/// (#14030, #14458) and `seat-reclaim` consults before evicting an idle
+/// clone's working tree (#16005).
+pub(super) struct CloneRecoverableWork {
+    pub(super) branches: Vec<UnpublishedBranch>,
+    pub(super) detached: Vec<DetachedWork>,
+    pub(super) dirty_worktrees: Vec<DirtyWorktree>,
+}
+
+pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<CloneRecoverableWork> {
+    Ok(CloneRecoverableWork {
+        branches: unpublished_branches(repo)?,
+        detached: stranded_heads(repo)?,
+        dirty_worktrees: dirty_worktrees(root, repo)?,
+    })
+}
+
+/// Marker recording that `seat-reclaim` evicted this clone's working tree
+/// while keeping `.git` (#16005). Stored as a regular file under `.git/info/`
+/// (never a symlink, preserving [`private_metadata`]).
+pub(super) const TREE_EVICTED_MARKER: &str = ".git/info/loom-tree-evicted";
+
+pub(super) fn is_tree_evicted(repo: &Path) -> bool {
+    repo.join(TREE_EVICTED_MARKER).is_file()
+}
+
+/// Re-materialize an idle clone's working tree if `seat-reclaim` evicted it
+/// (#16005). Restores tracked files from `HEAD` without touching untracked
+/// files, then clears the marker before [`clean_worktrees`] runs.
+fn restore_evicted_tree(repo: &Path) -> Result<()> {
+    if !is_tree_evicted(repo) {
+        return Ok(());
+    }
+    if git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        git(repo, &["checkout", "--force", "HEAD"])?;
+    }
+    match std::fs::remove_file(repo.join(TREE_EVICTED_MARKER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Non-`.git` direct children of `repo` (#16005).
+pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(repo)? {
+        let entry = entry?;
+        if entry.file_name() != std::ffi::OsStr::new(".git") {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Evict `repo`'s checked-out working tree while keeping `.git` intact
+/// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
+/// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than
+/// misclassified as uncommitted deletions. Never follows symlinks.
+pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<u64> {
+    let bytes: u64 = entries
+        .iter()
+        .map(|p| crate::fs_util::tree_size_bytes(p))
+        .fold(0u64, u64::saturating_add);
+    crate::fs_util::write_atomic(
+        &repo.join(TREE_EVICTED_MARKER),
+        b"1\n",
+        crate::fs_util::AtomicOpts::default(),
+    )?;
+    for entry in entries {
+        if entry.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            continue;
+        }
+        let res = match std::fs::symlink_metadata(entry) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(entry),
+            Ok(_) => std::fs::remove_file(entry),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        res?;
+    }
+    Ok(bytes)
 }
 
 fn clone_state(path: &Path) -> Result<CloneState> {
@@ -1091,7 +1177,11 @@ fn clone_state(path: &Path) -> Result<CloneState> {
 }
 
 fn is_dirty(path: &Path) -> Result<bool> {
-    Ok(!git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty())
+    let evicted = is_tree_evicted(path);
+    let status = git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    Ok(status
+        .lines()
+        .any(|line| !(evicted && line.starts_with(" D "))))
 }
 
 /// The local work a move must leave exactly as it found it: every branch tip,
@@ -1490,6 +1580,7 @@ const DIRTY_PATH_LIMIT: usize = 10;
 /// keeping each changed path on a single line. Both prefixes are literal in
 /// a quoted path, so status of any tracked edit is preserved verbatim.
 pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
+    let evicted = is_tree_evicted(path);
     let status = git(
         path,
         &[
@@ -1503,6 +1594,9 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     Ok(status
         .lines()
         .filter(|line| {
+            if evicted && line.starts_with(" D ") {
+                return false;
+            }
             !line.strip_prefix("?? ").is_some_and(|path| {
                 let path = path.strip_prefix('"').unwrap_or(path);
                 path.starts_with(".loom/lease-renew/") || path.starts_with(".cache/")
