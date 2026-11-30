@@ -26,6 +26,8 @@
 //!   recorded in the outcome ledger (#11909).
 //! - [`gather_budget`]: which repos a tick gathers before its wall-clock
 //!   deadline, and where the next tick resumes (#12074).
+//! - [`hold_release`]: the per-head bound's own `loom:operator` hold, lifted
+//!   on a new head or a CI state change so the PR gets one more look (#15967).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
@@ -35,6 +37,7 @@
 pub mod driver;
 pub mod gather;
 pub mod gather_budget;
+pub mod hold_release;
 pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;

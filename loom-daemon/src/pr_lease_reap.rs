@@ -23,9 +23,11 @@
 //! claimant's behalf: it stops its renewer, rewrites its lease marker to
 //! `loom:pr-lease-released`, and for a Judge whose PR is still waiting for a
 //! verdict it writes the same no-verdict record a release would, plus
-//! `reaped=timeout`. The record is written unconditionally on CI state: a
-//! pass that burned the whole ceiling is exactly the pass the backstop exists
-//! to count.
+//! `reaped=timeout` — and, since #15967, for a Doctor whose PR is unmoved at
+//! its lease's head the same no-change record. The record is written
+//! unconditionally on CI state: a pass that burned the whole ceiling is
+//! exactly the pass the backstop exists to count, toward the windowed hold
+//! and toward the per-head bound alike.
 //!
 //! The reap runs immediately after the termination, while the dead lease is
 //! still live (renewed at most one renewal interval ago), so no peer can have
