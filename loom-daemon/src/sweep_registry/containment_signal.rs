@@ -43,9 +43,10 @@ pub struct ContainmentSignal {
     /// The containment SHAPE this dispatch used, from the marker's
     /// `containment=<kind>` token (issue #8403): `claude-ephemeral` for
     /// `spawn-claude.sh`'s per-sweep container, `native-ephemeral` for a
-    /// Pi/OpenCode worker's. `None` for a marker written before the token
-    /// existed — a containerized dispatch whose shape is simply unrecorded,
-    /// never a claim that it was uncontained.
+    /// Pi/OpenCode worker's, `claude-session` / `opencode-session` for a
+    /// per-seat step (#14371 / #14370). `None` for a marker written before the
+    /// token existed — a containerized dispatch whose shape is simply
+    /// unrecorded, never a claim that it was uncontained.
     pub kind: Option<String>,
 }
 

@@ -8,6 +8,7 @@ use std::{
     process::Command,
 };
 
+#[derive(Clone)]
 pub(super) struct State {
     /// This launch's own private directory. Nothing else may read or write it.
     pub directory: PathBuf,
@@ -16,6 +17,10 @@ pub(super) struct State {
     /// (#8663, [`super::shared`]).
     pub workspace: PathBuf,
     pub auth: Option<Vec<u8>>,
+    /// This process is the in-container copy running inside an OpenCode seat
+    /// (issue #14370): the container owns the XDG homes, so `configure` leaves
+    /// them alone. Read once in [`prepare`]; `false` for a [`create`]d state.
+    pub seat: bool,
 }
 
 pub(super) fn prepare(root: &Path) -> Result<State> {
@@ -25,6 +30,7 @@ pub(super) fn prepare(root: &Path) -> Result<State> {
     let auth = std::env::var_os("LOOM_NATIVE_AUTH_FILE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let seat = seat_active_from(|key| std::env::var_os(key));
     let root = root
         .canonicalize()
         .context("cannot resolve native workspace")?;
@@ -44,12 +50,24 @@ pub(super) fn prepare(root: &Path) -> Result<State> {
                 .with_context(|| format!("unsafe native harness directory override: {key}"))?;
         }
     }
-    create(&root, base.as_deref(), dirs::home_dir().as_deref(), auth.as_deref())
+    let mut state = create(&root, base.as_deref(), dirs::home_dir().as_deref(), auth.as_deref())?;
+    state.seat = seat;
+    Ok(state)
 }
 
 fn validate_override(root: &Path, path: &Path) -> Result<()> {
     outside_repositories(root, path)?;
     outside_repositories(root, &canonical_destination(path)?)
+}
+
+/// Whether this process is the in-container copy running inside an OpenCode
+/// seat (issue #14370): the seat transport sets
+/// `tokens_pool::opencode_seat::ACTIVE_ENV` on the exec and nothing else does.
+/// Blank is unset, like every Loom toggle. Over an injected lookup so the
+/// rule is testable without the process environment.
+fn seat_active_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    env(crate::tokens_pool::opencode_seat::ACTIVE_ENV)
+        .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -296,6 +314,7 @@ pub(super) fn create(
         directory,
         workspace,
         auth,
+        seat: false,
     })
 }
 
@@ -412,6 +431,19 @@ impl State {
                 private_directory(&path)?;
                 command.env(key, path);
             }
+        } else if self.seat {
+            // #14370: inside an OpenCode seat the container itself owns
+            // `XDG_DATA_HOME` / `XDG_CONFIG_HOME` — the seat's registered
+            // directories, disjoint per seat and persistent across its steps.
+            // Relocating them per launch would put `auth.json` back into a
+            // throwaway directory and defeat the one login the seat holds.
+            // The seat transport never forwards an external snapshot; refuse
+            // one here too rather than let it be copied over the seat's login.
+            ensure!(
+                self.auth.is_none(),
+                "LOOM_NATIVE_AUTH_FILE cannot be used inside an OpenCode seat: the seat holds \
+                 its own login in its data directory"
+            );
         } else {
             // #11400: redirecting XDG_CONFIG_HOME also hides `gh`'s own
             // `hosts.yml`, so a role tick whose daemon authenticates through
