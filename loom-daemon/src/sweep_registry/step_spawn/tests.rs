@@ -275,13 +275,18 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
 
 /// The gate holds only young running CI (#15972, the draw's rule): CI
 /// concluded, CI stuck past the 6 h cap, and an unreadable read all answer
-/// `None`, so the step spawns as before.
+/// `None`, so the step spawns as before — and so does a head whose only
+/// young pending check runs beside a completed failure a Judge can read
+/// mid-run (#15946): its snapshot settles RED and the verdict reads that
+/// job's log through the API, so the step spawns instead of waiting the
+/// sibling out.
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn the_judge_spawn_gate_fails_open_like_the_draw() {
     let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
     let running = serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "in_progress",
         "started_at": ago(1)}]});
+    let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
     for (why, checks, pr_page, held) in [
         ("CI running at the head", running.clone(), true, true),
         (
@@ -299,6 +304,15 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
             false,
         ),
         ("an unreadable read", running, false, false),
+        (
+            "a completed failure beside running CI",
+            serde_json::json!({"total_count": 2, "check_runs": [
+                {"name": "m5a-fast", "status": "completed", "conclusion": "failure", "started_at": ago(1),
+                 "html_url": job, "details_url": job},
+                {"name": "tools", "status": "in_progress", "started_at": ago(1)}]}),
+            true,
+            false,
+        ),
     ] {
         let dir = tempdir().unwrap();
         let (gh, calls) = fake_ci_gh(dir.path());
