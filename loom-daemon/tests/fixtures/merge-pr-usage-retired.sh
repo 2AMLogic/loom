@@ -13,16 +13,31 @@
 #   * VERBATIM, character for character: the whole `show_help` function —
 #     its name, its four-space indent, the UNQUOTED `cat << EOF` heredoc and
 #     every body line, copied from merge-pr.sh at the parent of this slice's
-#     commit.
+#     commit, except at the DELIBERATE REVISIONS listed below.
 #   * RECONSTRUCTED: nothing. Only this header was added. The retired caller
 #     (`if [[ $1 == --help || $1 == -h ]]; then show_help; exit 0; fi`) is
 #     not copied: tests/merge_pr_usage_differential.rs calls `show_help`
 #     directly and compares its stdout with the port's.
 #
+# DELIBERATE REVISIONS
+#
+# The body is no longer byte-identical to the pre-#8191 heredoc where a
+# later issue deliberately changed the help text. Each one is applied to
+# this body and to usage.txt in the SAME commit, so the differential keeps
+# pinning the port to ONE frozen text and still fails on an edit to either
+# file alone:
+#
+#   * #15258: scoped the --no-cleanup-* and LOOM_PRESERVE_WORKTREE caveats
+#     to what each one controls.
+#   * #15749: stated the no-daemon case from #15714 — the two --no-cleanup-*
+#     flags, and a LOOM_PRESERVE_WORKTREE=1 in the script's own environment,
+#     apply on GitHub's default path when no running loom-daemon watches the
+#     workspace.
+#
 # DO NOT "fix" anything here. If the Rust should diverge from this, that is a
-# deliberate behaviour change that belongs in its own issue, and this file
-# should be left alone while the test's expectation is updated with a comment
-# saying why.
+# deliberate behaviour change that belongs in its own issue: land it by
+# editing this body and usage.txt together, as the revisions above were, with
+# a comment in tests/merge_pr_usage_differential.rs saying why.
 # Function to show help
 show_help() {
     cat << EOF
@@ -39,13 +54,15 @@ Supports both GitHub and Gitea forges. Forge detection is automatic
 Options:
   --no-cleanup-worktree  Skip local worktree AND local branch cleanup
                          after merge. It has no effect on GitHub's default
-                         path (no --worktree-path, no --remove-ignored): the
-                         daemon's merge-observation pass owns cleanup there
-                         (#14905) and cannot see this flag. On a non-GitHub
-                         forge, or alongside --worktree-path or
-                         --remove-ignored, it skips only this script's own
-                         inline cleanup; on GitHub the daemon's pass can
-                         still clean up when it observes the merge.
+                         path (no --worktree-path, no --remove-ignored) while
+                         a loom-daemon that watches this workspace is running:
+                         the daemon's merge-observation pass owns cleanup there
+                         (#14905) and cannot see this flag. With no such daemon
+                         the script cleans up inline and the flag applies
+                         (#15714). On a non-GitHub forge, or alongside
+                         --worktree-path or --remove-ignored, it skips only this
+                         script's own inline cleanup; on GitHub the daemon's
+                         pass can still clean up when it observes the merge.
                          LOOM_PRESERVE_WORKTREE=1 in the daemon's environment
                          makes that merge-observation pass skip cleanup (the
                          periodic reapers have their own settings).
@@ -108,13 +125,16 @@ Options:
                          Pass this to always print manual instructions instead.
                          Like --no-cleanup-worktree it has no effect on
                          GitHub's default path (no --worktree-path, no
-                         --remove-ignored): there the daemon's
+                         --remove-ignored) while a loom-daemon that watches
+                         this workspace is running: the daemon's
                          merge-observation pass owns primary-checkout cleanup
-                         (#14905) and cannot see this flag. On a non-GitHub
-                         forge, or alongside --worktree-path or
-                         --remove-ignored, it skips only this script's own
-                         inline cleanup; on GitHub the daemon's pass can
-                         still clean up when it observes the merge.
+                         there (#14905) and cannot see the flag. With no such
+                         daemon the script cleans up inline and the flag
+                         applies (#15714). On a non-GitHub forge, or
+                         alongside --worktree-path or --remove-ignored, it
+                         skips only this script's own inline cleanup; on
+                         GitHub the daemon's pass can still clean up when it
+                         observes the merge.
                          LOOM_PRESERVE_WORKTREE=1 in the daemon's environment
                          makes that merge-observation pass skip cleanup (the
                          periodic reapers have their own settings).
@@ -130,9 +150,10 @@ By default, the local worktree AND the local branch it held are cleaned up
 after a successful merge (#4100). Pass --no-cleanup-worktree to skip both
 (e.g., when other terminals may have their CWD inside the worktree, or you
 want to keep a branch with unpushed commits) wherever this script runs the
-cleanup itself: a non-GitHub forge, or --worktree-path / --remove-ignored.
-On GitHub's default path the flag has no effect (see "Cleanup ownership"
-below).
+cleanup itself: a non-GitHub forge, --worktree-path / --remove-ignored, or
+a GitHub checkout that no running loom-daemon watches (#15714). On GitHub's
+default path, while such a daemon is running, the flag has no effect (see
+"Cleanup ownership" below).
 
 Cleanup is restricted to Loom-managed worktrees (those under
 .loom/worktrees/issue-N that contain a .loom-managed sentinel file written
@@ -140,17 +161,20 @@ by worktree.sh). User-provisioned worktrees at other paths are never
 removed by the default code path. Set LOOM_PRESERVE_WORKTREE=1 in the
 script's environment to skip its inline cleanup.
 
-Cleanup ownership on GitHub (#14905): unless --worktree-path or
---remove-ignored is passed, this script runs no cleanup itself. The daemon's
-merge-observation pass removes the worktree, deletes its local branch and
-auto-cleans the primary checkout on its own later tick, under the same
-safety gates. It cannot see --no-cleanup-worktree or --no-cleanup-primary,
-so both flags have no effect there, and neither does a
-LOOM_PRESERVE_WORKTREE=1 set only for this script: the pass reads that
-variable from the daemon's own environment, which is that pass's one
-opt-out. It does not control the periodic worktree and primary-checkout
-reapers, which have their own enable settings and eligibility checks and
-can still reap an eligible merged worktree after its grace period.
+Cleanup ownership on GitHub (#14905): while a loom-daemon that watches this
+workspace is running, and unless --worktree-path or --remove-ignored is
+passed, this script runs no cleanup itself. The daemon's merge-observation
+pass removes the worktree, deletes its local branch and auto-cleans the
+primary checkout on its own later tick, under the same safety gates. It
+cannot see --no-cleanup-worktree or --no-cleanup-primary, so both flags have
+no effect there, and neither does a LOOM_PRESERVE_WORKTREE=1 set only for
+this script: the pass reads that variable from the daemon's own
+environment, which is that pass's one opt-out. It does not control the
+periodic worktree and primary-checkout reapers, which have their own enable
+settings and eligibility checks and can still reap an eligible merged
+worktree after its grace period. With no such daemon the script runs the
+cleanup itself, and both flags and a LOOM_PRESERVE_WORKTREE=1 in its own
+environment apply (#15714).
 
 Local branch deletion (#4100): every cleanup path — including the case
 where no worktree exists at all — attempts to delete the merged PR's local
@@ -169,8 +193,10 @@ safe — the tip-matches-head safety check above passed, the primary
 checkout's working tree is clean, and it has no stash entries. In that case
 the script checks out the default branch there and force-deletes the merged
 branch automatically instead of just printing instructions. Pass
---no-cleanup-primary to always print the manual instructions instead; on
-GitHub's default path it has no effect (see "Cleanup ownership" above).
+--no-cleanup-primary to always print the manual instructions instead. On
+GitHub's default path it has no effect while a loom-daemon that watches this
+workspace is running (see "Cleanup ownership" above); with no such daemon
+the script cleans up inline and the flag applies (#15714).
 
 When --worktree-path <dir> is passed explicitly, the operator is taking
 responsibility for the cleanup decision: the sentinel guard is bypassed
@@ -190,10 +216,12 @@ Precedence (highest wins) for cleanup this script runs itself:
                                   with --worktree-path)
   3. --worktree-path <dir>        (explicit path; bypasses sentinel)
   4. default: .loom/worktrees/issue-N or pr-N + sentinel guard
-On GitHub's default path (see "Cleanup ownership" above) no
---no-cleanup-* flag applies: the daemon's merge-observation pass cleans up
-on its own, and LOOM_PRESERVE_WORKTREE=1 in the daemon's environment is
-that pass's only opt-out (the periodic reapers are separate).
+On GitHub's default path (see "Cleanup ownership" above), while a
+loom-daemon that watches this workspace is running, no --no-cleanup-* flag
+applies: the daemon's merge-observation pass cleans up on its own, and
+LOOM_PRESERVE_WORKTREE=1 in the daemon's environment is that pass's only
+opt-out (the periodic reapers are separate). With no such daemon this
+script runs the cleanup itself and the precedence above applies (#15714).
 
 Exit codes:
   0 = merged (or --help) · 1 = failed
@@ -211,11 +239,12 @@ Examples:
 
   ./.loom/scripts/merge-pr.sh 123 --no-cleanup-worktree
     Merges PR but skips this script's own inline worktree cleanup (a
-    non-GitHub forge, --worktree-path or --remove-ignored). On GitHub the
-    daemon's merge-observation pass can still remove the worktree and branch
-    when it observes the merge, regardless of this flag; to make that pass
-    skip cleanup, set LOOM_PRESERVE_WORKTREE=1 in the daemon's environment
-    (the periodic reapers have their own settings).
+    non-GitHub forge, --worktree-path, --remove-ignored, or a GitHub
+    checkout that no running loom-daemon watches). On GitHub the
+    daemon's merge-observation pass can still remove the worktree and
+    branch when it observes the merge, regardless of this flag; to make
+    that pass skip cleanup, set LOOM_PRESERVE_WORKTREE=1 in the daemon's
+    environment (the periodic reapers have their own settings).
 
   ./.loom/scripts/merge-pr.sh 123 --worktree-path ../adhoc-wt
     Merges PR #123 and removes the worktree at ../adhoc-wt plus its
@@ -224,9 +253,10 @@ Examples:
   ./.loom/scripts/merge-pr.sh 123 --no-cleanup-primary
     Merges PR but always prints manual instructions instead of
     auto-cleaning a branch checked out in the primary repo checkout during
-    this script's own inline cleanup (a non-GitHub forge, --worktree-path or
-    --remove-ignored). On GitHub the daemon's merge-observation pass can
-    still switch the primary checkout to the default branch and delete the
+    this script's own inline cleanup (a non-GitHub forge, --worktree-path,
+    --remove-ignored, or a GitHub checkout that no running loom-daemon
+    watches). On GitHub the daemon's merge-observation pass can still
+    switch the primary checkout to the default branch and delete the
     merged branch when it observes the merge, regardless of this flag.
 
   ./.loom/scripts/merge-pr.sh 123 --allow-unapproved
