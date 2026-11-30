@@ -3,10 +3,12 @@
 //! exit codes. Lives here, not in `main.rs`, for the frozen-`main.rs` reason
 //! `PremiseCheckArgs` gives.
 
+use crate::operator_decision::attest::KEY_CONFIG_PATH;
 use crate::operator_decision::cli::{
     self, apply, default_repo_root, read_input, validate_cmd, ApplyRequest, Target, WorkflowWriter,
 };
-use crate::operator_decision::resolve::Unattended;
+use crate::operator_decision::resolution::Effect;
+use crate::operator_decision::resolve::{self, ResolveForge, Unattended};
 use crate::shell_quote::shell_quote;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -63,13 +65,24 @@ pub(crate) enum OperatorDecisionCommand {
     /// reviewed. Attended only: needs a terminal and a typed confirmation, and
     /// refuses under a dispatched sweep. `premise-check` then lets a deliberate
     /// reversal proceed for an `--effect proceed` resolution it can verify.
+    ///
+    /// An attended chat session has no terminal (#15384): `--prepare` prints
+    /// the reviewed slate for a trusted client to show the operator, and
+    /// `--confirmation` records a client-issued attestation over that slate.
     Resolve {
         /// Issue whose published decision is being resolved.
-        #[arg(value_name = "ISSUE", required_unless_present = "from")]
+        #[arg(
+            value_name = "ISSUE",
+            required_unless_present_any = ["from", "confirmation"]
+        )]
         issue: Option<u64>,
 
         /// The approved option's `id` from the decision block.
-        #[arg(long, value_name = "ID", required_unless_present = "from")]
+        #[arg(
+            long,
+            value_name = "ID",
+            required_unless_present_any = ["from", "confirmation"]
+        )]
         option: Option<String>,
 
         /// Batch mode (#15108): a file of `owner/repo#issue=option` lines
@@ -97,6 +110,30 @@ pub(crate) enum OperatorDecisionCommand {
         /// Show the review (option, scope digests) and record nothing.
         #[arg(long = "dry-run")]
         dry_run: bool,
+
+        /// Print the reviewed slate (#15384) for a trusted client to show the
+        /// operator before it attests: every item's repo, issue, option and
+        /// digests, the effect, the release choice and a one-time nonce.
+        /// Records nothing and needs no terminal; the slate is what
+        /// `--confirmation` verifies an attestation over.
+        #[arg(long, conflicts_with_all = ["dry_run", "confirmation"])]
+        prepare: bool,
+
+        /// Record a trusted client's attestation over a `--prepare` slate
+        /// (#15384): a file holding the marker line
+        /// `<!-- loom:operator-attestation … -->` followed by that slate
+        /// verbatim. Verified against the key named by
+        /// `operatorDecision.trustedClientKey` in config; with no key
+        /// configured this is refused. Refused under a dispatched sweep. The
+        /// effect and release choice come from the slate, not from flags.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with_all = [
+                "issue", "option", "from", "repo", "dry_run", "prepare", "release", "effect"
+            ]
+        )]
+        confirmation: Option<PathBuf>,
 
         /// Target repository; defaults to the checkout's remote.
         #[arg(long, value_name = "OWNER/REPO")]
@@ -154,15 +191,24 @@ impl OperatorDecisionCommand {
     /// `resolve` reads the decision even as a preview, but a recording run that
     /// is not attended, or names an unknown effect, refuses before any forge
     /// call, so it must not be turned into a mode error first (exit 5/2 stay).
+    /// `--prepare` is read-only like `--dry-run`, and `--confirmation` refuses
+    /// a dispatched or keyless run itself (exit 5), so neither is gated here.
     pub(crate) fn reaches_forge(&self) -> bool {
         match self {
             OperatorDecisionCommand::Validate { .. } => false,
             OperatorDecisionCommand::Apply { new, dry_run, .. } => !(*new && *dry_run),
             OperatorDecisionCommand::Resolve {
-                effect, dry_run, ..
+                effect,
+                dry_run,
+                prepare,
+                confirmation,
+                ..
             } => {
                 crate::operator_decision::resolution::Effect::parse(effect).is_ok()
-                    && (*dry_run || crate::operator_decision::resolve::require_attended().is_ok())
+                    && (*dry_run
+                        || *prepare
+                        || confirmation.is_some()
+                        || crate::operator_decision::resolve::require_attended().is_ok())
             }
         }
     }
@@ -224,19 +270,35 @@ impl OperatorDecisionCommand {
                 effect,
                 release,
                 dry_run,
+                prepare,
+                confirmation,
                 repo,
-            } => match (issue, option, from) {
-                (Some(n), Some(opt), None) => {
-                    run_resolve(writer, n, opt, &effect, release, dry_run, repo, &mut out, &mut err)
+            } => {
+                if let Some(path) = confirmation {
+                    run_resolve_attested(writer, path, &mut out, &mut err)
+                } else {
+                    match (issue, option, from) {
+                        (Some(n), Some(opt), None) if prepare => {
+                            run_prepare(writer, n, opt, &effect, release, repo, &mut out, &mut err)
+                        }
+                        (Some(n), Some(opt), None) => run_resolve(
+                            writer, n, opt, &effect, release, dry_run, repo, &mut out, &mut err,
+                        ),
+                        (None, None, Some(path)) if prepare => {
+                            run_prepare_batch(writer, path, &effect, release, &mut out, &mut err)
+                        }
+                        (None, None, Some(path)) => run_resolve_batch(
+                            writer, path, &effect, release, dry_run, &mut out, &mut err,
+                        ),
+                        _ => {
+                            eprintln!(
+                                "ERROR: pass an ISSUE and --option ID, or --from FILE|- (not both)"
+                            );
+                            cli::exit::USAGE
+                        }
+                    }
                 }
-                (None, None, Some(path)) => {
-                    run_resolve_batch(writer, path, &effect, release, dry_run, &mut out, &mut err)
-                }
-                _ => {
-                    eprintln!("ERROR: pass an ISSUE and --option ID, or --from FILE|- (not both)");
-                    cli::exit::USAGE
-                }
-            },
+            }
         };
         std::process::exit(code)
     }
@@ -375,6 +437,188 @@ fn run_resolve_batch(
     resolve::resolve_batch(&mut forge_for, &policy, &req, &mut confirm, out, err)
 }
 
+/// `--prepare` on the single form (#15384): review the issue and print its
+/// one-item slate. Needs no terminal; records nothing but the nonce.
+#[allow(clippy::too_many_arguments)]
+fn run_prepare(
+    writer: WorkflowWriter,
+    issue: u64,
+    option: String,
+    effect: &str,
+    release: bool,
+    repo: Option<String>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let effect = match Effect::parse(effect) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return cli::exit::USAGE;
+        }
+    };
+    let root = default_repo_root();
+    let repo = match writer.forge(root.clone(), repo).repo() {
+        Ok(r) => r.to_ascii_lowercase(),
+        Err(e) => {
+            let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
+            return cli::exit::FORGE;
+        }
+    };
+    let item = resolve::ResolveItem {
+        repo,
+        issue,
+        option,
+    };
+    run_prepare_items(writer, &root, vec![item], effect, release, out, err)
+}
+
+/// `--prepare --from` (#15384): review the slate file and print its items.
+fn run_prepare_batch(
+    writer: WorkflowWriter,
+    from: PathBuf,
+    effect: &str,
+    release: bool,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let effect = match Effect::parse(effect) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return cli::exit::USAGE;
+        }
+    };
+    let text = match read_input(&from) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return cli::exit::USAGE;
+        }
+    };
+    let items = match resolve::parse_items(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: --from: {e}");
+            return cli::exit::USAGE;
+        }
+    };
+    let root = default_repo_root();
+    run_prepare_items(writer, &root, items, effect, release, out, err)
+}
+
+/// The shared half of both `--prepare` forms (#15384): the nonce ledger, a
+/// note when no key could ever verify a confirmation, then the review.
+fn run_prepare_items(
+    writer: WorkflowWriter,
+    root: &Path,
+    items: Vec<resolve::ResolveItem>,
+    effect: Effect,
+    release: bool,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    use crate::operator_decision::attest;
+    if attest::TrustedKey::from_config(&crate::config_resolver::resolve_effective_config(root))
+        .is_none()
+    {
+        let _ = writeln!(
+            err,
+            "operator-decision: no trusted client key is configured ({KEY_CONFIG_PATH}), so a \
+             --confirmation over this slate cannot verify until one is named"
+        );
+    }
+    let store = match attest::NonceStore::open() {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "operator-decision: REFUSED - {why}; nothing was recorded");
+            return cli::exit::REFUSED;
+        }
+    };
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
+        Box::new(
+            writer
+                .forge(root.to_path_buf(), Some(repo.to_string()))
+                .with_call_site("operator_decision.resolve"),
+        )
+    };
+    resolve::prepare(
+        &mut forge_for,
+        &policy,
+        &resolve::PrepareRequest {
+            items,
+            effect,
+            release,
+        },
+        &store,
+        attest::now_unix(),
+        out,
+        err,
+    )
+}
+
+/// `--confirmation` (#15384): a dispatched run is refused before the
+/// attestation is read; with no trusted client key the path is disabled and
+/// the refusal is the terminal path's; otherwise the attestation is verified,
+/// its nonce taken, and the attested items recorded.
+fn run_resolve_attested(
+    writer: WorkflowWriter,
+    path: PathBuf,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    use crate::operator_decision::attest;
+    if let Err(why) = resolve::require_not_dispatched() {
+        eprint!("{}", unattended_refusal_head(why));
+        return resolve::UNATTENDED;
+    }
+    let root = default_repo_root();
+    let effective = crate::config_resolver::resolve_effective_config(&root);
+    let Some(key) = attest::TrustedKey::from_config(&effective) else {
+        eprint!("{}", no_trusted_key_refusal(resolve::require_attended().err()));
+        return resolve::UNATTENDED;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: --confirmation {}: {e}", path.display());
+            return cli::exit::USAGE;
+        }
+    };
+    let att = match attest::parse_attestation(&text) {
+        Ok(a) => a,
+        Err(why) => {
+            let _ = writeln!(
+                err,
+                "operator-decision: REFUSED - the attestation does not parse: {why}; nothing \
+                 was recorded"
+            );
+            return cli::exit::REFUSED;
+        }
+    };
+    let store = match attest::NonceStore::open() {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "operator-decision: REFUSED - {why}; nothing was recorded");
+            return cli::exit::REFUSED;
+        }
+    };
+    let policy = crate::comment_trust::TrustPolicy::for_root(&root);
+    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
+        Box::new(
+            writer
+                .forge(root.clone(), Some(repo.to_string()))
+                .with_call_site("operator_decision.resolve"),
+        )
+    };
+    let checker = attest::Checker {
+        key: &key,
+        store: &store,
+    };
+    resolve::resolve_attested(&mut forge_for, &policy, &checker, &att, attest::now_unix(), out, err)
+}
+
 /// What a `--from -` slate is reprinted as: a recording run needs the
 /// terminal on stdin for its confirmation.
 const STDIN_SLATE_PLACEHOLDER: &str = "<slate-file>";
@@ -431,6 +675,12 @@ impl ResolveForm<'_> {
     }
 }
 
+/// The first line of every unattended `resolve` refusal: the refusal itself,
+/// with its cause. A dispatched run gets this line and nothing else.
+fn unattended_refusal_head(why: Unattended) -> String {
+    format!("operator-decision: REFUSED - an operator resolution is an attended action: {why}\n")
+}
+
 /// The stderr text of an unattended `resolve` refusal (#15973). A dispatched
 /// run gets the bare refusal alone — it must not be coached — while a shell
 /// with no terminal also gets the fix: the exact command to paste into a
@@ -441,9 +691,7 @@ fn unattended_refusal(
     effect: &str,
     release: bool,
 ) -> String {
-    let mut text = format!(
-        "operator-decision: REFUSED - an operator resolution is an attended action: {why}\n"
-    );
+    let mut text = unattended_refusal_head(why);
     if let Unattended::NoTerminal = why {
         text.push_str(
             "operator-decision: this shell has no terminal on stdin/stderr, so the attended \
@@ -458,6 +706,39 @@ fn unattended_refusal(
                  needs the terminal on stdin for its typed confirmation: save the slate to a \
                  file and pass its path in place of the placeholder.\n",
             );
+        }
+    }
+    text
+}
+
+/// The stderr text of a `--confirmation` run with no trusted client key
+/// configured (#15384): the attested path is disabled, so the terminal path is
+/// the only one. `unattended` is what the terminal gate said about this
+/// session — `None` when it would pass, so the caller is told to type the
+/// confirmation instead.
+fn no_trusted_key_refusal(unattended: Option<Unattended>) -> String {
+    let mut text = format!(
+        "operator-decision: REFUSED - no trusted client key is configured \
+         ({KEY_CONFIG_PATH} in .loom/config.json), so a --confirmation attestation cannot be \
+         verified: the terminal path is the only one\n"
+    );
+    match unattended {
+        None => text.push_str(
+            "operator-decision: this session has a terminal: run the same resolve without \
+             --confirmation and type the confirmation\n",
+        ),
+        Some(why) => {
+            text.push_str(&unattended_refusal_head(why));
+            if let Unattended::NoTerminal = why {
+                text.push_str(
+                    "operator-decision: this shell has no terminal on stdin/stderr. An agent \
+                     harness's shell passthrough (for example a `!` prefix) runs commands \
+                     without a terminal. Paste the resolve into a separate terminal window, in \
+                     the same checkout: `resolve <ISSUE> --option <ID>` for one issue, \
+                     `resolve --from <slate-file>` for a batch, and type the confirmation \
+                     there.\n",
+                );
+            }
         }
     }
     text
@@ -569,5 +850,93 @@ mod tests {
         let text =
             unattended_refusal(Unattended::NoTerminal, single("it's", None), "proceed", false);
         assert!(text.contains("--option 'it'\\''s'"), "{text}");
+    }
+
+    /// `loom-daemon operator-decision resolve <args>` as the binary parses it.
+    fn resolve_args(args: &[&str]) -> Result<OperatorDecisionCommand, clap::Error> {
+        use crate::cli::script_ports::ScriptPortCommand;
+        use crate::cli::Commands;
+        let argv: Vec<String> = std::iter::once("loom-daemon")
+            .chain(["operator-decision", "resolve"])
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect();
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        crate::cli::whole_cli_parse::try_parse_cli(&refs).map(|cli| match cli.command {
+            Some(Commands::ScriptPorts(ScriptPortCommand::OperatorDecision(cmd))) => cmd,
+            _ => panic!("not operator-decision"),
+        })
+    }
+
+    #[test]
+    fn prepare_and_confirmation_parse_and_conflict_with_what_they_replace() {
+        for args in [
+            vec!["7", "--option", "a", "--prepare"],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--prepare",
+                "--release",
+                "--effect",
+                "proceed",
+            ],
+            vec!["--from", "slate.txt", "--prepare"],
+            vec!["--from", "-", "--prepare", "--effect", "defer"],
+            vec!["--confirmation", "att.txt"],
+        ] {
+            assert!(resolve_args(&args).is_ok(), "{args:?}");
+        }
+        for args in [
+            vec!["7", "--option", "a", "--prepare", "--dry-run"],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--prepare",
+                "--confirmation",
+                "att.txt",
+            ],
+            vec!["--confirmation", "att.txt", "7", "--option", "a"],
+            vec!["--confirmation", "att.txt", "--effect", "reject"],
+            vec!["--confirmation", "att.txt", "--release"],
+            vec!["--confirmation", "att.txt", "--repo", "o/r"],
+            vec!["--confirmation", "att.txt", "--from", "s.txt"],
+            vec!["--confirmation", "att.txt", "--dry-run"],
+            vec!["--prepare"],
+        ] {
+            assert!(resolve_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    /// Both new modes refuse for themselves (exit 5) rather than being turned
+    /// into a mode error before they run (#15384).
+    #[test]
+    fn a_prepare_or_confirmation_run_reaches_the_forge_gate() {
+        let prepare = resolve_args(&["7", "--option", "a", "--prepare"]).unwrap();
+        assert!(prepare.reaches_forge());
+        let batch = resolve_args(&["--from", "s.txt", "--prepare"]).unwrap();
+        assert!(batch.reaches_forge());
+        let confirmation = resolve_args(&["--confirmation", "att.txt"]).unwrap();
+        assert!(confirmation.reaches_forge());
+    }
+
+    #[test]
+    fn a_keyless_confirmation_is_refused_as_the_terminal_path_is() {
+        let text = no_trusted_key_refusal(Some(Unattended::NoTerminal));
+        assert!(text.contains("no trusted client key is configured"), "{text}");
+        assert!(text.contains(KEY_CONFIG_PATH), "{text}");
+        assert!(text.starts_with("operator-decision: REFUSED - "), "{text}");
+        assert!(text.contains(NO_TERMINAL_CAUSE.trim_end()), "{text}");
+        assert!(text.contains("resolve <ISSUE> --option <ID>"), "{text}");
+        assert!(text.contains("resolve --from <slate-file>"), "{text}");
+
+        let text = no_trusted_key_refusal(None);
+        assert!(text.contains("run the same resolve without --confirmation"), "{text}");
+        assert!(!text.contains("no terminal"), "{text}");
+
+        let text = no_trusted_key_refusal(Some(Unattended::Dispatched("LOOM_SWEEP_ID")));
+        assert!(text.contains("LOOM_SWEEP_ID is set"), "{text}");
+        assert!(!text.contains("Paste"), "a dispatched run is not coached: {text}");
     }
 }

@@ -18,7 +18,23 @@
 //!
 //! Forge access goes through [`ResolveForge`] so every ordering rule is tested
 //! against a recording fake.
+//!
+//! # The attested path (#15384)
+//!
+//! [`require_attended`] stays the default. An attended chat session has no
+//! terminal for its agent's shell, so the operator's ruling lets a
+//! **confirmation issued by a trusted client** stand in for the typed one, and
+//! only when config names that client's public key
+//! ([`super::attest::KEY_CONFIG_PATH`]). `--prepare` runs the same review,
+//! binds it into a slate with a one-time nonce and records nothing;
+//! `--confirmation` verifies the client's attestation over exactly that slate,
+//! takes the nonce, and only then runs the same re-read, record, read-back and
+//! release steps. A dispatched run is refused before the attestation is read
+//! ([`require_not_dispatched`]), and every invalid attestation records nothing
+//! and releases nothing. [`super::attest`] owns the slate, the nonce ledger
+//! and the signature; this file owns the order.
 
+use super::attest::{self, Attestation, Checker, NonceStore, Slate, SlateItem};
 use super::cli::exit;
 use super::render::extract_block;
 use super::resolution::{
@@ -110,13 +126,26 @@ fn check_attended(
     stdin_terminal: bool,
     stderr_terminal: bool,
 ) -> Result<(), Unattended> {
-    if let Some(v) = dispatched {
-        return Err(Unattended::Dispatched(v));
-    }
+    check_dispatched(dispatched)?;
     if !(stdin_terminal && stderr_terminal) {
         return Err(Unattended::NoTerminal);
     }
     Ok(())
+}
+
+/// The dispatched leg of [`check_attended`] alone.
+fn check_dispatched(dispatched: Option<&'static str>) -> Result<(), Unattended> {
+    match dispatched {
+        Some(v) => Err(Unattended::Dispatched(v)),
+        None => Ok(()),
+    }
+}
+
+fn dispatched_marker() -> Option<&'static str> {
+    UNATTENDED_ENV
+        .iter()
+        .copied()
+        .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
 }
 
 /// `Ok` only for an attended terminal session: stdin and stderr are TTYs and
@@ -129,13 +158,21 @@ fn check_attended(
 pub fn require_attended() -> Result<(), Unattended> {
     use std::io::IsTerminal;
     check_attended(
-        UNATTENDED_ENV
-            .iter()
-            .copied()
-            .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty())),
+        dispatched_marker(),
         std::io::stdin().is_terminal(),
         std::io::stderr().is_terminal(),
     )
+}
+
+/// The attested path's gate (#15384): a trusted client's signature stands in
+/// for the typed confirmation, so no terminal is required — but a dispatched
+/// run is still refused, whatever it presents.
+///
+/// # Errors
+///
+/// The dispatched-run marker that is set.
+pub fn require_not_dispatched() -> Result<(), Unattended> {
+    check_dispatched(dispatched_marker())
 }
 
 fn one_line(s: &str) -> String {
@@ -694,6 +731,7 @@ fn write_retry_block(
     outcomes: &[BatchOutcome],
     effect: Effect,
     release: bool,
+    attested: bool,
     out: &mut dyn Write,
 ) {
     // Walk backwards through the operations as they finished. All review
@@ -712,13 +750,20 @@ fn write_retry_block(
         return;
     }
     let release_flag = if release { " --release" } else { "" };
+    let prepare = if attested { "--prepare " } else { "" };
     let _ = writeln!(out, "{RETRY_BEGIN}");
     let _ = writeln!(out, "# Save this block as retry.txt and rerun:");
     let _ = writeln!(
         out,
-        "#   loom-daemon operator-decision resolve --from retry.txt --effect {}{release_flag}",
+        "#   loom-daemon operator-decision resolve {prepare}--from retry.txt --effect {}{release_flag}",
         effect.as_str()
     );
+    if attested {
+        let _ = writeln!(
+            out,
+            "# A confirmed run then needs a fresh attestation over that --prepare output."
+        );
+    }
     retry.sort_unstable_by_key(|o| o.input_index);
     for outcome in retry {
         let _ = writeln!(out, "{}", outcome.target);
@@ -726,40 +771,136 @@ fn write_retry_block(
     let _ = writeln!(out, "{RETRY_END}");
 }
 
-/// Batch `resolve` (#15108, #15385): review EVERY item first — each prints its
-/// own `REPO=`/`ISSUE=`/…/`SCOPE_DIGEST=` block under an `ITEM=i/N` header —
-/// then take ONE typed confirmation naming how many items were reviewed
-/// (`resolve <N>`), then run the same record/re-read/verify/release steps per
-/// item. After a confirmed batch, prints a per-item summary table in input
-/// order (including items refused at review and separating verified receipts
-/// from failed hold releases) and, if any requests still need a retry, a
-/// ready-to-save `--from` block containing those items. A refused or failed item
-/// does not stop the others; the exit code is `0` only when every item
-/// completed, otherwise the first non-zero item code wins — review-phase codes
-/// before record-phase ones. `forge_for` builds the forge for one item's
-/// repository.
-pub fn resolve_batch(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
-    policy: &TrustPolicy,
-    req: &BatchRequest,
-    confirm: &mut dyn FnMut(&str) -> bool,
+/// What happens once every item is reviewed: the three ways a slate is
+/// confirmed (or not recorded at all) share one recording sequence.
+enum Mode<'a> {
+    /// Show the review and record nothing.
+    DryRun,
+    /// Print the reviewed slate under a fresh nonce and record nothing
+    /// (#15384); the ledger to issue it from, and the time to issue it at.
+    Prepare(&'a NonceStore, u64),
+    /// The operator types `resolve <reviewed count>` at a terminal.
+    Typed(&'a mut dyn FnMut(&str) -> bool),
+    /// A verified attestation already covers exactly these items (#15384).
+    Attested(&'a Slate),
+}
+
+/// The slate line for one reviewed item: exactly what its record will carry.
+fn slate_item(r: &Reviewed) -> SlateItem {
+    SlateItem {
+        repo: r.resolution.repo.clone(),
+        issue: r.issue,
+        option: r.resolution.option.clone(),
+        decision: r.resolution.decision.clone(),
+        option_digest: r.resolution.option_digest.clone(),
+        scope: r.resolution.scope.clone(),
+    }
+}
+
+/// `--prepare`'s output (#15384): the reviewed slate, verbatim, so a client
+/// can hand the operator exactly what it will sign.
+fn write_prepared(
+    store: &NonceStore,
+    now: u64,
+    bind: (Effect, bool),
+    reviewed: &[(usize, Reviewed)],
+    first_bad: Option<i32>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if req.release && req.effect != Effect::Proceed {
+    let (effect, release) = bind;
+    let items: Vec<SlateItem> = reviewed.iter().map(|(_, r)| slate_item(r)).collect();
+    if items.is_empty() {
+        return first_bad.unwrap_or(exit::REFUSED);
+    }
+    let issued = store.issue(
+        |nonce| {
+            let slate = Slate {
+                nonce: nonce.to_string(),
+                effect,
+                release,
+                items: items.clone(),
+            };
+            slate.digest()
+        },
+        now,
+    );
+    let nonce = match issued {
+        Ok(n) => n,
+        Err(why) => {
+            let reason = format!("could not issue a slate nonce: {why}");
+            let _ = writeln!(err, "operator-decision: REFUSED - {reason}; nothing was recorded");
+            return exit::REFUSED;
+        }
+    };
+    let slate = Slate {
+        nonce,
+        effect,
+        release,
+        items,
+    };
+    let _ = writeln!(out, "{}", attest::PREPARED);
+    let _ = writeln!(out, "SLATE_DIGEST={}", slate.digest());
+    let _ = writeln!(out, "{}", attest::SLATE_BEGIN);
+    let _ = writeln!(out, "{}", slate.document());
+    let _ = writeln!(out, "{}", attest::SLATE_END);
+    first_bad.unwrap_or(exit::OK)
+}
+
+/// One run over a slate of items, in any of the resolve forms.
+struct SlateRun<'a> {
+    items: &'a [ResolveItem],
+    effect: Effect,
+    release: bool,
+    mode: Mode<'a>,
+}
+
+/// Every multi-item resolve runs through here — the terminal batch (#15108),
+/// `--prepare` and `--confirmation` (#15384) — so the recording sequence is
+/// one code path in all three:
+///
+/// review EVERY item first — each prints its own
+/// `REPO=`/`ISSUE=`/…/`SCOPE_DIGEST=` block under an `ITEM=i/N` header —
+/// then confirm the reviewed set as a whole (one typed `resolve <N>`, or an
+/// attestation that already covers exactly these items), then run the same
+/// record/re-read/verify/release steps per item. Under an attestation the
+/// re-review must match the slate item for item: a decision or proposal that
+/// changed after the operator approved it is refused for that item alone.
+///
+/// After a confirmed batch, prints a per-item summary table in input order
+/// (including items refused at review and separating verified receipts from
+/// failed hold releases) and, if any requests still need a retry, a
+/// ready-to-save `--from` block containing those items. A refused or failed
+/// item does not stop the others; the exit code is `0` only when every item
+/// completed, otherwise the first non-zero item code wins — review-phase codes
+/// before record-phase ones. `forge_for` builds the forge for one item's
+/// repository.
+fn run_slate(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    run: SlateRun<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (items, effect, release, mode) = (run.items, run.effect, run.release, run.mode);
+    if release && effect != Effect::Proceed {
         let _ = writeln!(err, "operator-decision: --release applies only to --effect proceed");
         return exit::USAGE;
     }
-    let n = req.items.len();
+    let n = items.len();
+    let attested = match &mode {
+        Mode::Attested(slate) => Some(*slate),
+        _ => None,
+    };
     let mut reviewed: Vec<(usize, Reviewed)> = Vec::new();
     let mut outcomes = Vec::with_capacity(n);
     let mut first_bad: Option<i32> = None;
-    let skipped_release = if req.release {
+    let skipped_release = if release {
         ReleaseStatus::Skipped
     } else {
         ReleaseStatus::NotRequested
     };
-    for (i, item) in req.items.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
         let mut forge = forge_for(&item.repo);
         match review_detailed(
@@ -768,11 +909,34 @@ pub fn resolve_batch(
             &item.repo,
             item.issue,
             item.option.trim(),
-            req.effect,
+            effect,
             out,
             err,
         ) {
-            Ok(r) => reviewed.push((i, r)),
+            Ok(r) => {
+                let approved =
+                    attested.is_none_or(|slate| slate.items.get(i) == Some(&slate_item(&r)));
+                if !approved {
+                    let reason = format!(
+                        "{}#{}: the decision, the proposal or the option changed after the \
+                         operator approved it; nothing was recorded for this item. Run --prepare \
+                         again",
+                        item.repo, item.issue
+                    );
+                    let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
+                    first_bad.get_or_insert(exit::REFUSED);
+                    outcomes.push(BatchOutcome {
+                        input_index: i,
+                        target: item.canonical_line(),
+                        code: exit::REFUSED,
+                        receipt: ReceiptStatus::Unverified,
+                        release: skipped_release,
+                        failure: Some(("review", reason)),
+                    });
+                    continue;
+                }
+                reviewed.push((i, r));
+            }
             Err(e) => {
                 first_bad.get_or_insert(e.code);
                 outcomes.push(BatchOutcome {
@@ -789,10 +953,16 @@ pub fn resolve_batch(
     let k = reviewed.len();
     let _ = writeln!(out, "BATCH_ITEMS={n}");
     let _ = writeln!(out, "BATCH_REVIEWED={k}");
-    let _ = writeln!(out, "RELEASE={}", req.release);
-    if req.dry_run {
-        let _ = writeln!(out, "DRY_RUN=true");
-        return first_bad.unwrap_or(exit::OK);
+    let _ = writeln!(out, "RELEASE={release}");
+    match mode {
+        Mode::DryRun => {
+            let _ = writeln!(out, "DRY_RUN=true");
+            return first_bad.unwrap_or(exit::OK);
+        }
+        Mode::Prepare(store, now) => {
+            return write_prepared(store, now, (effect, release), &reviewed, first_bad, out, err);
+        }
+        Mode::Typed(_) | Mode::Attested(_) => {}
     }
     if k == 0 {
         let _ = writeln!(
@@ -801,16 +971,26 @@ pub fn resolve_batch(
         );
         return first_bad.unwrap_or(exit::REFUSED);
     }
-    let expected = format!("{BATCH_CONFIRM_WORD} {k}");
-    if !confirm(&expected) {
-        let _ = writeln!(err, "operator-decision: REFUSED - not confirmed; nothing was recorded");
-        return exit::REFUSED;
+    let attested_run = matches!(mode, Mode::Attested(_));
+    match mode {
+        Mode::Typed(confirm) => {
+            let expected = format!("{BATCH_CONFIRM_WORD} {k}");
+            if !confirm(&expected) {
+                let _ = writeln!(
+                    err,
+                    "operator-decision: REFUSED - not confirmed; nothing was recorded"
+                );
+                return exit::REFUSED;
+            }
+        }
+        Mode::Attested(_) => {}
+        Mode::DryRun | Mode::Prepare(..) => return first_bad.unwrap_or(exit::OK),
     }
     for (i, r) in &reviewed {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
-        let item = &req.items[*i];
+        let item = &items[*i];
         let mut forge = forge_for(&item.repo);
-        let rec = record_detailed(&mut *forge, policy, r, req.release, out, err);
+        let rec = record_detailed(&mut *forge, policy, r, release, out, err);
         if rec.code != exit::OK {
             first_bad.get_or_insert(rec.code);
         }
@@ -830,8 +1010,120 @@ pub fn resolve_batch(
     let mut input_order: Vec<_> = outcomes.iter().collect();
     input_order.sort_unstable_by_key(|o| o.input_index);
     write_batch_summary(&input_order, out);
-    write_retry_block(&outcomes, req.effect, req.release, out);
+    write_retry_block(&outcomes, effect, release, attested_run, out);
     first_bad.unwrap_or(exit::OK)
+}
+
+/// Batch `resolve` (#15108): review every item, take ONE typed confirmation
+/// naming how many were reviewed (`resolve <N>`), then record. Returns the
+/// exit code; [`run_slate`] documents the sequence.
+pub fn resolve_batch(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &BatchRequest,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mode = if req.dry_run {
+        Mode::DryRun
+    } else {
+        Mode::Typed(confirm)
+    };
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode,
+        },
+        out,
+        err,
+    )
+}
+
+/// A `--prepare` run (#15384): what to review, and what a confirmation of it
+/// would record.
+#[derive(Debug, Clone)]
+pub struct PrepareRequest {
+    pub items: Vec<ResolveItem>,
+    pub effect: Effect,
+    pub release: bool,
+}
+
+/// `--prepare` (#15384), either resolve form: review every item and print the
+/// slate a trusted client shows the operator before it attests. Records
+/// nothing and needs no terminal; the only write is the nonce. A `--release`
+/// without `--effect proceed` is a usage error, as everywhere. Returns the
+/// exit code: non-zero when an item was refused at review, as a dry run.
+pub fn prepare(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &PrepareRequest,
+    store: &NonceStore,
+    now: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode: Mode::Prepare(store, now),
+        },
+        out,
+        err,
+    )
+}
+
+/// `--confirmation` (#15384), either resolve form: the attestation is checked
+/// against the trusted key and its nonce taken **before any forge write**;
+/// a refused attestation records nothing and takes nothing. The attested
+/// items then run the same review, record, read-back and release steps as a
+/// confirmed batch. Returns the exit code.
+pub fn resolve_attested(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    checker: &Checker,
+    att: &Attestation,
+    now: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let slate = match checker.accept(att, now) {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "operator-decision: REFUSED - {why}; nothing was recorded");
+            return exit::REFUSED;
+        }
+    };
+    let items: Vec<ResolveItem> = slate
+        .items
+        .iter()
+        .map(|it| ResolveItem {
+            repo: it.repo.clone(),
+            issue: it.issue,
+            option: it.option.clone(),
+        })
+        .collect();
+    let (effect, release) = (slate.effect, slate.release);
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &items,
+            effect,
+            release,
+            mode: Mode::Attested(&slate),
+        },
+        out,
+        err,
+    )
 }
 
 #[cfg(test)]
