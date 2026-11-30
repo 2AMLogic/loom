@@ -18,7 +18,7 @@
 //! | # | Check | State when it fails |
 //! |---|---|---|
 //! | 1 | `origin/HEAD` names the default branch (never a guessed `main`) | `no-default-branch` |
-//! | 2 | HEAD is on it (not another branch, not detached) | `wrong-branch` (a clean one is first put back, #13588) |
+//! | 2 | HEAD is on it (not another branch, not detached) | `wrong-branch` (a clean one is first put back, #13588; one with a tracked change too once held for two hours, #16000) |
 //! | 3 | no rebase, merge, cherry-pick, bisect or revert in progress | `mid-operation` |
 //! | 4 | no main-health gate run is building in this checkout | `gate-in-flight` |
 //! | 4 | the daemon's self-update is not running in this checkout | `self-update-in-flight` |
@@ -748,7 +748,11 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
         net.last_head = None;
         net.fast_forward = None;
         let low_before = net.low_disk;
-        let found = attempt(env, root, &mut net);
+        // The last pass's verdict and when that state began: how long the
+        // checkout's hold has stood, which the self-heal asks before it saves
+        // a tracked change that is not Loom's (#16000).
+        let held = memory.seen.get(root).map(|s| (s.state, s.since));
+        let found = attempt(env, root, held, &mut net);
         let now = (env.clock)();
         let fast_forward = net.fast_forward.take();
         let report = memory.record(root, found, now, &mut pass.transitions);
@@ -932,8 +936,14 @@ fn refresh(
     Ok(None)
 }
 
-/// The rules, in order, for one checkout.
-fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
+/// The rules, in order, for one checkout. `held` is the last pass's verdict
+/// and when that state began, for the self-heal (#16000).
+fn attempt(
+    env: &Env<'_>,
+    root: &Path,
+    held: Option<(CheckoutState, DateTime<Utc>)>,
+    net: &mut Net,
+) -> Decided {
     use CheckoutState as S;
     let mut found = Found::default();
     let local = || env.bound(git::LOCAL_TIMEOUT);
@@ -946,7 +956,7 @@ fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
         return found.end(S::NoDefaultBranch, why.to_string());
     };
     found.branch = Some(branch.clone());
-    self_heal::heal(env, root, &branch, net);
+    self_heal::heal(env, root, &branch, held, net);
     found.head = git::head(root, local());
 
     // 2. HEAD is on it.

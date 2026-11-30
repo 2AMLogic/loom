@@ -4,7 +4,9 @@
 //! token at all, and they are what a future simplification would delete.
 
 use super::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 fn repo() -> tempfile::TempDir {
@@ -327,9 +329,15 @@ fn a_failed_owner_write_gives_the_lock_back() {
     // could reclaim. A lock whose owner cannot be recorded is not held.
     let d = repo();
     let lock = lock_path(d.path());
-    let err = acquire_with(d.path(), 1, std::process::id(), FAST, POLL, |_, _| {
-        Err(std::io::Error::other("simulated ENOSPC"))
-    })
+    let err = acquire_with(
+        d.path(),
+        1,
+        std::process::id(),
+        FAST,
+        POLL,
+        |_, _| Err(std::io::Error::other("simulated ENOSPC")),
+        &|| {},
+    )
     .expect_err("a lock whose owner could not be recorded must not be reported as held");
     assert!(matches!(err, AcquireError::Unusable(_)), "got {err:?}");
     assert!(!lock.exists(), "the unrecorded lock directory must be removed, not left wedged");
@@ -383,4 +391,178 @@ fn owner_json_field_names_are_contract() {
     }
     assert!(raw.contains("\"worktree.sh\""), "script name is contract too");
     release(d.path(), &token);
+}
+
+// --- #15838: a stale verdict must not outlive the lock it was about ---
+
+/// Not a live process on any platform Loom runs on.
+const DEAD: u32 = 0x7fff_fffe;
+
+/// Write a lock record naming `owner_pid` and `token` into `lock`.
+fn write_record(lock: &Path, owner_pid: u32, token: &str) {
+    let owner = Owner {
+        issue: 7,
+        owner_pid,
+        token: token.to_string(),
+        script: "worktree.sh".to_string(),
+        acquired_at: crate::script_helpers::now_iso(),
+    };
+    std::fs::write(lock.join("owner.json"), serde_json::to_string(&owner).unwrap()).unwrap();
+}
+
+/// Stage the lock every case below starts from: one whose recorded owner is
+/// dead — what a crashed `worktree.sh` leaves behind.
+fn stage_dead_lock(d: &Path) -> PathBuf {
+    let lock = lock_path(d);
+    std::fs::create_dir_all(&lock).unwrap();
+    write_record(&lock, DEAD, "the-dead-acquisition");
+    lock
+}
+
+#[test]
+fn a_stale_verdict_cannot_remove_the_lock_another_waiter_took_in_its_gap() {
+    // The interleaving of #15838. Waiters A and B both read the same dead
+    // record. A breaks the lock and takes it. B must not then act on the
+    // record IT read by removing what is now A's live lock.
+    let d = repo();
+    let lock = stage_dead_lock(d.path());
+    let token_a = OnceLock::new();
+
+    let b = acquire_with(d.path(), 2, std::process::id(), FAST, POLL, record_owner, &|| {
+        // B has read the dead record. Before it acts on that, A does the
+        // whole of what the winner does: break the stale lock, take it.
+        let won = acquire(d.path(), 1, std::process::id(), FAST, POLL)
+            .expect("A breaks the stale lock and takes it");
+        token_a
+            .set(won)
+            .expect("B judges the lock stale only once: A's is alive");
+    });
+
+    let token_a = token_a.get().expect("A took the lock");
+    match b {
+        Err(AcquireError::Timeout { holder_pid }) => assert_eq!(
+            holder_pid,
+            Some(std::process::id()),
+            "B must wait behind A and name A, the holder it can see, when it gives up"
+        ),
+        other => panic!(
+            "B must not hold the lock A holds — two concurrent `git worktree add`: {other:?}"
+        ),
+    }
+    let still = recorded(&lock).expect("A's lock must have survived B's stale verdict");
+    assert_eq!(still.token, *token_a, "the lock must still be A's");
+    assert!(
+        !break_guard_path(&lock).exists(),
+        "B must take the guard back off the disk when it declines"
+    );
+    release(d.path(), token_a);
+    assert!(!lock.exists(), "A's own release still works");
+}
+
+#[test]
+fn a_lock_recreated_with_the_same_pid_is_not_the_one_judged_stale() {
+    // What tells "the same acquisition" from "the same pid again" is the
+    // token. A lock re-created by a holder whose pid happens to be the one
+    // the dead record named is not the stale lock, and must survive exactly
+    // as A's did above. Outside the test that pid is alive, so no later round
+    // judges the lock stale either; here it cannot be made alive, so B is
+    // given a single round.
+    let d = repo();
+    let lock = stage_dead_lock(d.path());
+
+    let b =
+        acquire_with(d.path(), 2, std::process::id(), Duration::ZERO, POLL, record_owner, &|| {
+            // Another waiter broke the stale lock first; what is on disk now is a
+            // new acquisition that records the same pid.
+            std::fs::remove_dir_all(&lock).unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            write_record(&lock, DEAD, "a-new-acquisition");
+        });
+
+    assert!(
+        matches!(b, Err(AcquireError::Timeout { .. })),
+        "B must neither take nor remove a lock that is not the one it judged stale: {b:?}"
+    );
+    let still = recorded(&lock).expect("the new lock must have survived B's stale verdict");
+    assert_eq!(still.token, "a-new-acquisition");
+    assert!(
+        !break_guard_path(&lock).exists(),
+        "B must take the guard back off the disk when it declines"
+    );
+}
+
+#[test]
+fn a_guard_another_breaker_holds_is_waited_on_not_stolen() {
+    // The guard is how breakers take turns. A waiter that finds it taken —
+    // a breaker is inside its microsecond hold — must wait, not take the
+    // lock from under the breaker that holds the guard.
+    let d = repo();
+    let lock = stage_dead_lock(d.path());
+    let guard = break_guard_path(&lock);
+    std::fs::create_dir(&guard).unwrap();
+
+    let err = acquire(d.path(), 2, std::process::id(), FAST, POLL)
+        .expect_err("the stale lock is not this waiter's to break while another holds the guard");
+    assert!(matches!(err, AcquireError::Timeout { .. }), "got {err:?}");
+    assert_eq!(recorded(&lock).expect("the lock is untouched").token, "the-dead-acquisition");
+    assert!(guard.is_dir(), "a guard in use is left alone");
+}
+
+#[test]
+fn a_guard_a_killed_breaker_left_behind_is_reclaimed_by_age() {
+    // A breaker can be killed inside the hold, and would otherwise wedge
+    // stale recovery for good. The guard is held for microseconds, so one
+    // that has been there for seconds is abandoned.
+    let d = repo();
+    let lock = stage_dead_lock(d.path());
+    let guard = break_guard_path(&lock);
+    std::fs::create_dir(&guard).unwrap();
+    std::fs::File::open(&guard)
+        .unwrap()
+        .set_modified(SystemTime::now() - BREAK_GUARD_STALE_AFTER - Duration::from_secs(1))
+        .unwrap();
+
+    let token = acquire(d.path(), 2, std::process::id(), FAST, POLL)
+        .expect("an abandoned guard must not wedge stale recovery");
+    assert_eq!(
+        recorded(&lock).expect("readable").token,
+        token,
+        "the stale lock was broken and taken"
+    );
+    assert!(!guard.exists(), "and the guard, reclaimed, was taken back off the disk");
+    release(d.path(), &token);
+}
+
+#[test]
+fn waiters_racing_to_break_one_stale_lock_never_hold_it_together() {
+    // The interleaving above, produced by scheduling instead of by the hook.
+    // Not what guards the fix — a loaded machine may never land the
+    // preemption — but the only case here in which the guard is genuinely
+    // contended.
+    let d = repo();
+    stage_dead_lock(d.path());
+    let holding = AtomicUsize::new(0);
+    let most_at_once = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                let token = acquire(d.path(), 3, std::process::id(), Duration::from_secs(10), POLL)
+                    .expect("everyone gets a turn once the lock is free");
+                let now = holding.fetch_add(1, Ordering::SeqCst) + 1;
+                most_at_once.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+                // Counted out BEFORE the release: past this point the next
+                // waiter may legitimately hold the lock.
+                holding.fetch_sub(1, Ordering::SeqCst);
+                release(d.path(), &token);
+            });
+        }
+    });
+
+    assert_eq!(
+        most_at_once.load(Ordering::SeqCst),
+        1,
+        "two waiters held the worktree-add lock at once"
+    );
 }

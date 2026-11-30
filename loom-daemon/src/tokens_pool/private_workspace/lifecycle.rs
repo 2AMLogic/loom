@@ -1254,6 +1254,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
 pub fn seat_reclaim(
     workspace: &Path,
     max_age_secs: i64,
+    clone_max_age_secs: i64,
     grace_secs: i64,
 ) -> Vec<super::seat_reclaim::SeatWalkResult> {
     use super::super::account_registry::{account_inventory, AccountProvider};
@@ -1274,7 +1275,8 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
-        let result = seat_reclaim_one(workspace, &config, max_age_secs, grace_secs);
+        let result =
+            seat_reclaim_one(workspace, &config, max_age_secs, clone_max_age_secs, grace_secs);
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
@@ -1292,6 +1294,7 @@ fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
     max_age_secs: i64,
+    clone_max_age_secs: i64,
     grace_secs: i64,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
     use super::seat_reclaim::SeatSkip;
@@ -1326,7 +1329,7 @@ fn seat_reclaim_one(
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
     super::seat_reclaim::endpoint_skip(
-        docker::seat_reclaim(config, max_age_secs, grace_secs, &auth),
+        docker::seat_reclaim(config, max_age_secs, clone_max_age_secs, grace_secs, &auth),
         state["Config"]["Image"].as_str(),
     )
 }

@@ -1110,9 +1110,13 @@ REPO="$(make_fixture)"
 # machine-level install fallback (step 4 of loom_locate_daemon_bin) -- on a
 # host with a genuine machine-level Loom install, leaving $HOME/
 # LOOM_DAEMON_BIN_DIR untouched would let that step resolve the real binary
-# and defeat this fixture (#5183).
+# and defeat this fixture (#5183). $CARGO_TARGET_DIR is neutralized for the
+# same reason (#16016): a dispatched agent exports one, and once its build
+# gate has compiled a loom-daemon there the resolver's redirect rung
+# (_loom_daemon_repo_candidates, #6208) hands this "missing binary" fixture
+# a real, fresh build.
 NO_BIN_HOME="$(mktemp -d)"
-OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN PATH="/usr/bin:/bin" HOME="$NO_BIN_HOME" \
+OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN -u CARGO_TARGET_DIR PATH="/usr/bin:/bin" HOME="$NO_BIN_HOME" \
     LOOM_DAEMON_BIN_DIR="/nonexistent" bash "$SCRIPT" 2>&1)"
 RC=$?
 rm -rf "$NO_BIN_HOME"
@@ -1335,12 +1339,16 @@ FAKE_DAEMON_EOF
 }
 
 # run_with_stale_bin <repo> <pattern>... -- resync <repo> with the only PATH
-# loom-daemon a fake emitting <pattern>...; sets $OUT and $RC.
+# loom-daemon a fake emitting <pattern>...; sets $OUT and $RC. $CARGO_TARGET_DIR
+# is unset on the invocation (#16016): the resolver's redirect rung (#6208) is
+# hoisted above PATH by the refresh's LOOM_PREFER_REPO_BUILD=1, so a dispatched
+# agent's build-gate output would otherwise outrank the fake and the "stale
+# binary" these fixtures model would never be the one that runs.
 run_with_stale_bin() {
     local repo="$1" stale home; shift
     stale="$(mktemp -d "${TMPDIR:-/tmp}/fake-path.XXXXXX")"; home="$(mktemp -d)"
     make_fake_daemon_bin "$stale/loom-daemon" "$@"
-    OUT="$(cd "$repo" && env -u LOOM_DAEMON_BIN PATH="$stale:/usr/bin:/bin" HOME="$home" \
+    OUT="$(cd "$repo" && env -u LOOM_DAEMON_BIN -u CARGO_TARGET_DIR PATH="$stale:/usr/bin:/bin" HOME="$home" \
         LOOM_DAEMON_BIN_DIR="/nonexistent" bash "$SCRIPT" 2>&1)"
     RC=$?; rm -rf "$home" "$stale"
 }
@@ -1465,6 +1473,24 @@ if grep -qxF ".loom/concierge/" "$REPO/.gitignore"; then
     pass "(#11323) without a source post_init.rs the managed block is left untouched"
 else
     fail "(#11323) the guard rewrote the block although no source pattern list was available"
+fi
+
+# #6208: the redirect rung the fixtures above deliberately switch off. With
+# nothing else resolving, a $CARGO_TARGET_DIR-redirected build IS what the
+# refresh uses -- the positive half of #16016, so neutralizing the variable in
+# the missing/stale fixtures never leaves this rung uncovered. A distinctive
+# pattern only the redirected fake emits proves it was the binary that ran.
+echo "Test group 12z: gitignore refresh uses a \$CARGO_TARGET_DIR-redirected build when nothing else resolves (#6208)"
+REPO="$(make_fixture)"
+CTD_FAKE="$(mktemp -d "${TMPDIR:-/tmp}/fake-ctd.XXXXXX")"; CTD_HOME="$(mktemp -d)"
+make_fake_daemon_bin "$CTD_FAKE/debug/loom-daemon" ".loom-in-use" ".fake-ctd-redirect-pattern/"
+OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN PATH="/usr/bin:/bin" HOME="$CTD_HOME" \
+    LOOM_DAEMON_BIN_DIR="/nonexistent" CARGO_TARGET_DIR="$CTD_FAKE" bash "$SCRIPT" 2>&1)"
+RC=$?; rm -rf "$CTD_HOME" "$CTD_FAKE"
+if [[ $RC -eq 0 ]] && grep -qxF ".fake-ctd-redirect-pattern/" "$REPO/.gitignore"; then
+    pass "(#6208) a \$CARGO_TARGET_DIR-redirected build refreshes the managed block when nothing else resolves"
+else
+    fail "(#6208) the \$CARGO_TARGET_DIR-redirected build was not used by the gitignore refresh (rc=$RC)"
 fi
 
 # --- (#4285) targeted loom-workspace package.json version field edit --------
