@@ -793,6 +793,178 @@ assert_deny_env "create-issue.sh: heredoc fed to bash executes" "$AGENT" \
 git checkout nosuchref
 EOF" "$PC_REPO"
 
+# --- #16098: the judge.md approval spelling, with double-quoted variables ------
+# Same state as the #15504 block above. judge.md writes every approval as
+# `post-verdict.sh <number> approved "$VERDICT_SHA" --review-started
+# "$REVIEW_STARTED" --issue-body-sha "<N>=$ISSUE_HASH_N"`, because a Judge
+# captures those values at review start, and #15504 admitted literals only --
+# so the prescribed spelling was still denied in a primary checkout during an
+# agent step. Inside double quotes a BARE name performs no substitution, no
+# word splitting and no globbing, so it is admitted in the four value
+# positions of the verdict opener and nowhere else; the deny rows below pin
+# every neighbouring spelling that could execute back to deny.
+vq='./.loom/scripts/post-verdict.sh'
+vq_body="git checkout nosuchref
+EOF"
+assert_allow_env "verdict variable: --review-started takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --review-started takes a braced double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: the judge.md approval spelling in every value position" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: braced variables, a variable PR number and a variable issue number" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\${REVIEW_STARTED}\" --issue-body-sha \"\$N=\${ISSUE_HASH_N}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$ISSUE_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha mixes a variable number with a literal hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$N=0123456789abcdef\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a variable sha on its own" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: variable flag values in either order, --issue-body-sha repeating" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$ISSUE_HASH_7\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"8=\$ISSUE_HASH_8\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: literal and variable values side by side" "$AGENT" \
+    "$vq 1 approved abc --review-started $verdict_ts --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: changes-requested with variable values" "$AGENT" \
+    "$vq 1 changes-requested \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: without the leading ./" "$AGENT" \
+    ".loom/scripts/post-verdict.sh \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a name may begin with an underscore and carry digits" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$_REVIEW_STARTED_1\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a cat file-write block may follow the variable-valued opener" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body
+cat > $PC_WT/examples.md <<'EOF'
+git commit -m x
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backtick substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-\$(git checkout nosuchref)}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an array subscript carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED[\$(git checkout nosuchref)]}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backticks adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after a braced variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: arithmetic expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$((1+1))\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the positional sha" "$AGENT" \
+    "$vq 1 approved \"\$(git checkout nosuchref)\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the PR number" "$AGENT" \
+    "$vq \"\$(git checkout nosuchref)\" approved abc --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution inside --issue-body-sha" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \$REVIEW_STARTED --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in the positional sha" "$AGENT" \
+    "$vq 1 approved \$VERDICT_SHA --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+# The masker requires the verdict opener to be the first non-blank line, so no
+# assignment in the same command can establish an admitted variable -- with or
+# without a live substitution on that earlier line.
+assert_deny_env "verdict variable: an assignment on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=$verdict_ts
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment carrying command substitution on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=\$(git checkout nosuchref)
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment prefix on the opener line" "$AGENT" \
+    "REVIEW_STARTED=x $vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-variable double-quoted timestamp" "$AGENT" \
+    "$vq 1 approved abc --review-started \"not-a-ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a double-quoted RFC 3339 timestamp is not a variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"$verdict_ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-hex --issue-body-sha composite" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=zzzz\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an --issue-body-sha composite with an empty hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an indirect expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${!REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a length expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${#REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier without command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-x}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a variable in a flag name" "$AGENT" \
+    "$vq 1 approved abc \"\$FLAG\" x --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a blank inside the quotes" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED \" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: two quoted variables glued together" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\"\"\$X\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: '<' after the variable name" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED<<\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: --body-file takes a variable, not stdin" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file \"\$BODY\" <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: commit chained on the opener line" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: checkout after the heredoc terminator" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted heredoc delimiter" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+# The allowance is scoped to the verdict opener: the issue-filing and file-write
+# openers take literal words only, as before.
+assert_deny_env "gh issue create: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "gh issue create --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "cat: a double-quoted variable target stays outside the allowance" "$AGENT" \
+    "cat > \"\$NOTES\" <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
 assert_allow_env "worktree.sh invocation is allowed" "$AGENT" "./.loom/scripts/worktree.sh 5" "$PC_REPO"
 assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/merge-pr.sh 5" "$PC_REPO"
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"
