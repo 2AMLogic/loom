@@ -1025,7 +1025,9 @@ pub(crate) enum ForgeAction {
     /// re-reads: if more opposite-verdict same-head markers exist than its gate
     /// saw (`seen-opposite=N` on the gate line), a rival landed concurrently.
     /// Changes-requested wins. Prints `LOOM-VERDICT-RECONCILE
-    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; exits 0, 0, 11 (an approval
+    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; a `STABLE` / `PREVAILS`
+    /// whose own comment a re-read listed only on read N carries ` listed-after=N`
+    /// (#16004). Exits 0, 0, 11 (an approval
     /// that lost: post a superseding marker, flip the labels), 12 (an identical
     /// concurrent verdict with a lower comment id exists: this caller's own
     /// comment was withdrawn, apply no labels) or 1.
