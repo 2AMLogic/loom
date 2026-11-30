@@ -63,8 +63,9 @@ resolution.
 
 `gh api -F`/`--field` takes typed input and expands `@<path>` to file input
 or `@-` to stdin. `-f`/`--raw-field` sends a literal string. The wrapper
-classifies both field pairs, every non-GET method form and `--input` as
-non-reads for caching and retry purposes.
+classifies both field pairs in every spelling `gh` accepts — separated,
+joined (`--field=k=v`) or shorthand-joined (`-fk=v`; #16059) — every non-GET
+method form and `--input` as non-reads for caching and retry purposes.
 
 Cacheability is a **read allow-list** (#16049), not a write deny-list: a shape
 is cached only when `is_read_invocation` positively classifies it as a read —
@@ -168,8 +169,9 @@ unbounded behavior; a non-numeric or negative value falls back to the default.
 - A timed-out **read** is **retried once** after a ~2 s backoff. "Read" is
   the same allow-list that decides cacheability (above), so it is positively
   classified, not assumed: `gh api` with no non-GET `-X`/`--method` in
-  either form, no `-f`/`--raw-field`/`-F`/`--field` (#14011) and no
-  `--input`; otherwise a `view`/`list`/`search`/`status` subcommand.
+  either form, no `-f`/`--raw-field`/`-F`/`--field` in any spelling
+  (#14011, #16059) and no `--input`; otherwise a
+  `view`/`list`/`search`/`status` subcommand.
 - **Nothing else is ever retried** — mutations, and any shape the allow-list
   does not recognize (`gh api --method=POST`, `--input`, `workflow run`,
   `pr ready`, …; #16049). A timed-out write may already have landed, and a

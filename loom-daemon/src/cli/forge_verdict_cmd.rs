@@ -265,6 +265,11 @@ fn opposite_of(kind: VerdictKind) -> VerdictKind {
 /// `forge verdict-reconcile` (read-only): after the post and label transition,
 /// re-read the PR and say whether a rival verdict landed at the same head
 /// after this caller's gate read (a cross-host race the host lock cannot see).
+///
+/// A re-read that succeeds without listing this caller's own comment is the
+/// forge's read-after-write lag (#15992), so it is re-read with a bounded
+/// backoff until the comment shows up ([`gate::reconcile_until_visible`]); a
+/// failed read keeps the reader's own #14002 retry and nothing more.
 pub(crate) fn verdict_reconcile(
     pr: u64,
     repo: &str,
@@ -276,10 +281,22 @@ pub(crate) fn verdict_reconcile(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
-    let outcome =
-        gate::reconcile(kind, sha, seen_opposite, seen_same_max_id, nonce, comments.as_deref());
+    let outcome = gate::reconcile_until_visible(
+        kind,
+        sha,
+        seen_opposite,
+        seen_same_max_id,
+        nonce,
+        || {
+            crate::comment_trust::records::fetch_trusted_comments(
+                repo,
+                &pr.to_string(),
+                &root,
+                false,
+            )
+        },
+        crate::forge_retry::thread_sleep,
+    );
     // The loser of an identical-verdict race withdraws its own comment, so
     // exactly one stands. A failed delete is an unconfirmed state, not a pass.
     if let gate::Reconciled::Duplicate(id) = &outcome {

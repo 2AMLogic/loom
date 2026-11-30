@@ -75,6 +75,13 @@ zstd = "0.14.0"
 # `display`); `serde` is deliberately off — the provisioner walks the document
 # tree directly rather than deserializing a profile's config into typed structs.
 toml_edit = "0.25"
+# Ed25519 verification of client-issued operator-decision attestations
+# (#15384): `operator-decision resolve --confirmation` trusts a signature the
+# daemon checks against a public key named in config; it never holds the
+# signing key. Pure Rust, so neither the glibc floor nor the bundled-native
+# pattern above is touched. Verification only — key generation needs no
+# `rand_core` feature here.
+ed25519-dalek = "3.0"
 
 [build-dependencies]
 # The install payload (#10717): `build.rs` packs the tracked `defaults/` tree
