@@ -346,26 +346,28 @@ fn image_deferred(reason: DeferReason) -> Outcome {
 /// running, on an explicit image, or newer than this daemon, changes nothing.
 /// A busy account is retried next pass; every other failure is returned so the
 /// caller's failure accounting sees it instead of reading the seat as healthy.
+/// The label is permanent on a rolled seat, so the call may run a whole roll:
+/// its result is returned for the caller to account for, never dropped.
 pub(super) fn settle_interrupted_roll(
     account: &AccountDescriptor,
     inspect: &Value,
     inputs: &PassInputs<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Rolled>> {
     if !inspect["Config"]["Labels"][REPLACES_LABEL].is_string() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(host) = inputs.host_version.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     if !matches!((inputs.is_private_clone)(account), Ok(true)) {
-        return Ok(());
+        return Ok(None);
     }
     let name = account.id.name.as_str();
     let release = release_session_image(&host.to_string());
     let is_held = || inputs.index.is_held(name);
     match (inputs.roll_private)(account, &release, &is_held) {
-        Ok(_) => Ok(()),
-        Err(error) if error.downcast_ref::<AccountBusy>().is_some() => Ok(()),
+        Ok(rolled) => Ok(Some(rolled)),
+        Err(error) if error.downcast_ref::<AccountBusy>().is_some() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -593,7 +595,45 @@ fn reconcile_private_image(
     // the original under a backup name. Settling it is not an image upgrade,
     // so it precedes the no-downgrade and already-attempted checks, and a
     // failure surfaces as this pass's error (failure and backoff accounting).
-    settle_interrupted_roll(account, inspect, inputs)?;
+    // A pair already attempted this process was settled or restored in-process;
+    // the permanent label must not re-run a failing roll on every pass.
+    if running != release
+        && account_mem.skew.private.attempted.as_ref()
+            == Some(&(running.to_owned(), release.clone()))
+    {
+        log::debug!(
+            "session_reconcile: {container}: image roll already attempted for {running} -> {release}"
+        );
+        return Ok(None);
+    }
+    let settled = match settle_interrupted_roll(account, inspect, inputs) {
+        Ok(settled) => settled,
+        Err(error) => {
+            // The settle can run the full roll: a failed replacement consumes
+            // the pair exactly as the roll below would (one attempt per pair).
+            if error.is::<RollAttempted>() && running != release {
+                let mem = &mut account_mem.skew;
+                mem.private.attempted = Some((running.to_owned(), release.clone()));
+                mem.private.pull = None;
+            }
+            return Err(error);
+        }
+    };
+    if matches!(settled, Some(Rolled::Recreated)) {
+        let mem = &mut account_mem.skew;
+        mem.private.attempted = Some((running.to_owned(), release.clone()));
+        mem.private.pull = None;
+        mem.deferred = None;
+        account_mem.awaiting_confirm = true;
+        log::warn!(
+            "session_reconcile: {container}: ran {running}, not this daemon's release image; \
+             recreated it from {release} against its existing volume and profile"
+        );
+        return Ok(Some(Outcome::PrivateImageRecreated {
+            from: running.to_owned(),
+            to: release,
+        }));
+    }
     let mem = &mut account_mem.skew;
     if running == release {
         mem.private = PrivateImageMemory::default();

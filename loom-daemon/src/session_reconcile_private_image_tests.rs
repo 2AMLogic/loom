@@ -598,3 +598,51 @@ fn a_failed_recovery_is_a_failed_pass_not_a_running_one() {
         "the failure backs off instead of clearing the account's failure state"
     );
 }
+
+#[test]
+#[serial]
+fn a_running_seat_carrying_the_replaces_label_is_recreated_once_by_the_settle_roll() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    // The label is permanent on a seat a roll produced, and the real roll does not clear it.
+    lifecycle
+        .runner()
+        .replaces
+        .lock()
+        .unwrap()
+        .insert(container_name("alice"), "d".repeat(64));
+    let asked = Cell::new(0);
+    let roll = rolling(lifecycle.runner().clone(), &asked);
+    let mut state = ReconcileState::default();
+    let out = roll_pass(&mut lifecycle, &env, &private(), &roll, &mut state, 0);
+    assert!(matches!(out.as_slice(), [Outcome::PrivateImageRecreated { .. }]), "{out:?}");
+    assert_eq!(asked.get(), 1, "one roll, not a settle plus a second ask");
+}
+
+#[test]
+#[serial]
+fn a_failed_replacement_from_the_settle_roll_consumes_the_pair() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    lifecycle
+        .runner()
+        .replaces
+        .lock()
+        .unwrap()
+        .insert(container_name("alice"), "e".repeat(64));
+    let rolls = Cell::new(0);
+    let failing = |_: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        rolls.set(rolls.get() + 1);
+        Err(anyhow::anyhow!("docker run {image} failed").context(private_workspace::RollAttempted))
+    };
+    let mut state = ReconcileState::default();
+    let out = roll_pass(&mut lifecycle, &env, &private(), &failing, &mut state, 0);
+    assert!(matches!(&out[..], [Outcome::Failed { .. }]), "{out:?}");
+    assert_eq!(rolls.get(), 1);
+    // Past the failure backoff the pair is already spent: not attempted again.
+    let out = roll_pass(&mut lifecycle, &env, &private(), &failing, &mut state, 100_000);
+    assert_eq!(rolls.get(), 1, "not churned again");
+    assert_eq!(out, vec![Outcome::Running]);
+}
