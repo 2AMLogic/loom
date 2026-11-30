@@ -30,7 +30,9 @@
 //! Champion's merge step (batch and targeted `--pr`) calls `forge merge-queue
 //! step` before `merge-pr.sh` (#10256 Phase B3); `merge-pr.sh` itself does not
 //! invoke the handoff. The
-//! read-only `status`, `preflight`, and `mode` verbs are always available.
+//! read-only `status`, `forecast`, `preflight`, and `mode` verbs are always
+//! available. [`forecast`] replays the queue locally with `git merge-tree`
+//! (#16047).
 //!
 //! # CLI exit codes
 //!
@@ -46,6 +48,7 @@ pub mod authz;
 pub mod clear_gate;
 mod closed_issue_claims;
 pub mod events;
+pub mod forecast;
 pub mod forge;
 pub mod gh_lifecycle;
 pub mod github;
@@ -100,6 +103,17 @@ pub enum MergeQueueCmd {
     Status {
         #[arg(value_name = "PR")]
         pr: u32,
+        #[arg(long, value_name = "NWO")]
+        repo: Option<String>,
+    },
+    /// Rehearse the live merge queue (#16047): replay every queued head, in
+    /// position order, onto the default branch with `git merge-tree` and
+    /// report per entry `clean`, `conflict` (with paths), `unknown` (with a
+    /// reason) or `stale`. Reads only: no forge mutation, no change to the
+    /// working tree, index or any ref. Exit 0 once every entry answered,
+    /// 3 when any is `stale` or `unknown`.
+    Forecast {
+        /// Repository, `owner/repo`. Default: the repository of the CWD.
         #[arg(long, value_name = "NWO")]
         repo: Option<String>,
     },
@@ -210,8 +224,8 @@ impl MergeQueueCmd {
     /// - `enqueue`, `dequeue`, `handoff` and `revoke` are vetted by
     ///   `write_target` (a credential probe against the target) *before* the
     ///   handler's direct-mode refusal, so they reach the forge in every mode;
-    /// - `mode`, `preflight`, `status`, `group-check` and `authorize-check` are
-    ///   mode-independent and always may.
+    /// - `mode`, `preflight`, `status`, `forecast`, `group-check` and
+    ///   `authorize-check` are mode-independent and always may.
     #[must_use]
     pub(crate) fn reaches_forge(&self, mode: &Result<ResolvedMergeMode, MergeModeError>) -> bool {
         let Ok(resolved) = mode else {
@@ -225,6 +239,7 @@ impl MergeQueueCmd {
             Self::Mode
             | Self::Preflight { .. }
             | Self::Status { .. }
+            | Self::Forecast { .. }
             | Self::Enqueue { .. }
             | Self::Dequeue { .. }
             | Self::Handoff { .. }
@@ -406,6 +421,7 @@ pub fn run(cmd: &MergeQueueCmd, env: &Env) -> Report {
                 )
             })
         }),
+        MergeQueueCmd::Forecast { repo } => forecast::run(env, repo.as_ref()),
         MergeQueueCmd::Enqueue {
             pr,
             approved_sha,

@@ -977,6 +977,7 @@ fn capabilities_list_the_served_forge_verbs() {
         "forge check-claim",
         "forge wait-checks",
         "forge merge-queue status",
+        "forge merge-queue forecast",
         "forge merge-queue enqueue",
         "forge merge-queue dequeue",
         "forge merge-queue reconcile",
