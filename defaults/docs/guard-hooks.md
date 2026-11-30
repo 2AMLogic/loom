@@ -2164,6 +2164,21 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   Linked worktrees have distinct per-worktree Git directories. A separate
   Git directory can live outside the primary checkout, even inside an
   independent repository. Only the workspace's primary checkout is in scope.
+- **Registered roots' primary checkouts too** (#15499). On a multi-workspace
+  host a sibling Loom workspace's primary clone is a repository other than
+  `LOOM_WORKSPACE`'s, and a stray commit there parks it off the default branch
+  exactly as in the agent's own. The guard therefore also protects the primary
+  checkout of every root the machine workspace registry lists — the daemon's
+  `~/.loom/workspaces.json`, or `$LOOM_WORKSPACES_PATH` when set
+  (`loom-daemon/src/workspace_registry.rs`). A repository is a registered
+  root's when its Git common directory is the root's, so a symlinked root, a
+  root with a separate Git directory, and a root that is itself a linked
+  worktree path (its clone behind it) all resolve; the path string is never
+  compared. A missing, unreadable or malformed registry means no extra roots —
+  the verdict is then exactly what it was without one — never an error or a
+  deny. The registry is read only after a command has matched the mutation
+  prefilter and resolved to a primary checkout outside `LOOM_WORKSPACE`, so no
+  other path pays for it.
 - **Fail closed when `LOOM_WORKSPACE` is unusable** — unset, empty, relative,
   not an existing directory, or not inside a working tree (a bare repository) —
   the guard applies to *every* primary checkout. No `.loom/` marker is
@@ -2188,7 +2203,8 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   working tree (restoring that file takes `git checkout -- -`, which stays
   allowed).
 - **Allowed**: everything inside a linked worktree; anything in a repository
-  other than the workspace's; checkout/switch whose target
+  that is neither the workspace's nor a registered root's (an unregistered
+  clone is a stranger, as before); checkout/switch whose target
   is `main`/`master` (the Auditor's `git checkout -B main origin/main`);
   `git checkout -- <path>` and `git checkout <path>` file restores (a path
   present in the working tree, or tracked — including one deleted from the
@@ -2267,7 +2283,9 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
 - **Toggle**: `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0` (env, agent's own
   environment) or `"guards": {"primaryCheckoutMutation": false}` in
   `.loom/config.json`. Default on.
-- Tests: `tests/hooks/test-guard-destructive-primary-checkout.sh`.
+- Tests: `tests/hooks/test-guard-destructive-primary-checkout.sh`, which
+  exports `LOOM_WORKSPACES_PATH` to a scratch file so no case ever reads the
+  operator's real registry.
 
 ### Stash-Stack Scope Guard (`guards.stashScope` / `LOOM_GUARD_STASH_SCOPE`)
 
@@ -2764,7 +2782,7 @@ The last three are read by the primary-checkout mutation guard, not as behaviour
 
 This is also called out directly in the dispatched agent's own brief — see `defaults/roles/builder.md` → "Build Verification During Implementation" — rather than left as a fact an agent has to already know to look up here.
 
-**`LOOM_WORKSPACE` joins that class (#15483).** The dispatcher exports it into every dispatched child, and the primary-checkout mutation guard reads it to decide which checkout is the workspace's (see "Primary-Checkout Mutation Guard" above). A suite that asserts a commit in a primary checkout is denied during an agent step gets the opposite verdict for a fixture outside the ambient workspace, because only the workspace's own checkout is in scope. Loom's own `tests/hooks` harness unsets it for that reason; run another repo's guard suite with it stripped before trusting a failure:
+**`LOOM_WORKSPACE` joins that class (#15483).** The dispatcher exports it into every dispatched child, and the primary-checkout mutation guard reads it to decide which checkout is the workspace's (see "Primary-Checkout Mutation Guard" above). A suite that asserts a commit in a primary checkout is denied during an agent step gets the opposite verdict for a fixture outside the ambient workspace, because only the workspace's own checkout — and, since #15499, a registered root's — is in scope. Loom's own `tests/hooks` harness unsets it for that reason; run another repo's guard suite with it stripped before trusting a failure:
 
 ```bash
 env -u LOOM_WORKSPACE <test-suite-command>

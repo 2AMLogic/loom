@@ -12948,6 +12948,44 @@ primary_checkout_common_dir() (
     cd -P -- "$common" 2>/dev/null && pwd -P
 )
 
+# The roots the machine workspace registry lists (#15499) — the daemon's own
+# file ($LOOM_WORKSPACES_PATH, else ~/.loom/workspaces.json; see
+# loom-daemon/src/workspace_registry.rs), one absolute root per line. Only
+# `workspaces[].root` is read, which is all the daemon's loader accepts. A
+# missing, unreadable or malformed registry yields nothing, so the verdict for
+# a repository outside LOOM_WORKSPACE is then exactly what it was without a
+# registry: never an error, never a deny. jq is a hard dependency of this hook
+# (verified before its input is parsed).
+primary_checkout_registry_roots() {
+    local path="${LOOM_WORKSPACES_PATH:-${HOME:+$HOME/.loom/workspaces.json}}"
+    [[ -n "$path" ]] || return 0
+    jq -r '.workspaces[]?.root? // empty | select(type == "string" and startswith("/"))' "$path" 2>/dev/null || :
+}
+
+# Does a registered root's repository have `$1` — the physical Git common
+# directory primary_checkout_common_dir resolves — as its own common directory
+# (#15499)? A sibling Loom workspace's primary clone parks off the default
+# branch exactly as the agent's own does. The registry is read once per hook
+# run, and only once a command has already resolved to a primary checkout
+# outside LOOM_WORKSPACE, so no other path pays for it. In the standard
+# checkout layout a root's `.git` directory IS that common directory, so the
+# comparison is one stat pair with no fork; only a `.git` file (a separate Git
+# directory, or a linked worktree) or no `.git` at all resolves it with git.
+primary_checkout_registry_protected() {
+    local common="$1" root
+    if [[ -z "${_pcm_registry_loaded:-}" ]]; then
+        _pcm_registry_loaded=1
+        _pcm_registry_roots=$(primary_checkout_registry_roots)
+    fi
+    while IFS= read -r root; do
+        [[ -n "$root" && -d "$root" ]] || continue   # a root removed since it was registered
+        [[ "$root/.git" -ef "$common" ]] && return 0
+        [[ -d "$root/.git" ]] && continue   # standard layout: already compared, no fork
+        [[ "$(primary_checkout_common_dir "$root")" -ef "$common" ]] && return 0
+    done <<< "$_pcm_registry_roots"
+    return 1
+}
+
 # =============================================================================
 # PRIMARY-CHECKOUT MUTATION (#13589) — deny `git commit`, `git switch`,
 # `git checkout -b/-B/--detach`, and `git checkout <branch|sha>` when the
@@ -12966,14 +13004,20 @@ primary_checkout_common_dir() (
 # directory but have their own Git directories. With no usable LOOM_WORKSPACE
 # the guard fails closed and denies any primary checkout.
 #
+# Also protected (#15499): every root the machine workspace registry lists. On
+# a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's", and a stray commit there parks it
+# off the default branch exactly as in the agent's own.
+# primary_checkout_registry_protected() says when the registry is read.
+#
 # Allowed shapes (legitimate primary-clone callers):
 #   - checkout/switch whose target is main or master (Auditor's
 #     `git checkout -B main origin/main`, `git checkout main`)
 #   - `git checkout -- <path>` / `git checkout <path>` (file restore: a path
 #     present in the working tree, or tracked — incl. one deleted from the
 #     worktree) and -h
-#   - anything inside a linked worktree, anything in a repository other than
-#     the workspace's, and all of worktree.sh,
+#   - anything inside a linked worktree, anything in a repository that is
+#     neither the workspace's nor a registered root's, and all of worktree.sh,
 #     check-main-clean.sh, resync-installed.sh, merge-pr.sh, version.sh (their
 #     internal git calls are invisible to this hook; only the top-level command
 #     text is scanned).
@@ -13022,7 +13066,10 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
         _pcm_common=$(primary_checkout_common_dir "$_pcm_cwd") || continue
         _pcm_git_dir=$(git -C "$_pcm_cwd" rev-parse --absolute-git-dir 2>/dev/null) || continue
         [[ "$_pcm_git_dir" -ef "$_pcm_common" ]] || continue   # linked worktree
-        [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] && continue   # independent repository
+        if [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] \
+           && ! primary_checkout_registry_protected "$_pcm_common"; then
+            continue   # independent repository: neither the workspace's nor a registered root's
+        fi
 
         # #15003: args arrive PCMSEP-joined (\036, see
         # resolve_primary_mutations) so a quoted token containing spaces

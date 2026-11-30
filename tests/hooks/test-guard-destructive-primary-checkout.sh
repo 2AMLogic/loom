@@ -21,6 +21,13 @@ set -euo pipefail
 unset LOOM_SWEEP_ID LOOM_WORKTREE_PATH
 AGENT="LOOM_SWEEP_ID=step-builder-1-1"
 
+# Hermetic too (#15499): with a usable LOOM_WORKSPACE the guard also protects
+# every root the machine workspace registry lists, reading $LOOM_WORKSPACES_PATH
+# — else the operator's real ~/.loom/workspaces.json. Point it at a scratch
+# file so no case ever consults the real one; the #15499 block writes entries.
+PC_REGISTRY_DIR=$(mktemp -d 2>/dev/null)
+export LOOM_WORKSPACES_PATH="$PC_REGISTRY_DIR/workspaces.json"
+
 echo -e "${YELLOW}--- Primary-checkout mutation guard (#13589) ---${NC}"
 
 PC_REPO=$(make_wt_repo_linked)
@@ -632,6 +639,223 @@ assert_deny_env "a linked workspace still protects its primary checkout with a s
 assert_deny_env "LOOM_WORKSPACE unset: a primary checkout with a separate Git directory is denied" \
     "" "git commit -m x" "$PC_SEPARATE"
 
+# --- #15499: a root the machine workspace registry lists is protected too ---
+# On a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's" — exactly the #15483 allowance above
+# — yet a stray commit there parks it off the default branch as surely as in
+# the agent's own. The guard consults the daemon's registry only at that point
+# (LOOM_WORKSPACES_PATH, exported above to a scratch file), and identifies a
+# registered root by its Git common directory, never by its path string.
+PC_SIBLING="$PC_OUTSIDE/sibling"          # a registered sibling's primary clone
+PC_SIBLING_WT="$PC_OUTSIDE/sibling-wt"    # a linked worktree of that clone
+git clone -q "$PC_REPO" "$PC_SIBLING" >/dev/null 2>&1
+git -C "$PC_SIBLING" branch other >/dev/null 2>&1
+git -C "$PC_SIBLING" worktree add -q --detach "$PC_SIBLING_WT" >/dev/null 2>&1
+pc_registry() {   # list exactly the given roots in the scratch registry
+    jq -n --args '{version: 1, workspaces: [$ARGS.positional[] | {root: ., weight: 1}]}' "$@" \
+        > "$LOOM_WORKSPACES_PATH"
+}
+# run_guard_env takes one assignment; this takes any number ahead of the hook.
+pc_check() {   # $1 = deny|allow, $2 = description, $3 = hook output, $4 = exit code, $5 = FAIL context
+    local want="$1" desc="$2" out="$3" code="${4:-0}" ctx="${5:-}" got=none
+    if echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+        got=deny
+    elif [[ $code -eq 0 ]] && ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        got=allow
+    fi
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        [[ -n "$ctx" ]] && echo -e "       $ctx"
+        echo -e "       Expected: $want (exit $code); got: $got"
+        echo -e "       $out"
+    fi
+}
+pc_verdict() {   # $1 = deny|allow, $2 = description, $3 = command, $4 = cwd, $5... = VAR=value
+    local want="$1" desc="$2" cmd="$3" cwd="$4" out code=0
+    shift 4
+    out=$(make_input "$cmd" "$cwd" | env "$@" "$GUARD" 2>&1) || code=$?
+    pc_check "$want" "$desc" "$out" "$code" "Command: $cmd (env: $*, cwd: $cwd)"
+}
+
+# DENY: a registered sibling's primary clone, LOOM_WORKSPACE naming repo A
+pc_registry "$PC_SIBLING"
+assert_deny_env "registered sibling: git commit in its primary is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "registered sibling: git switch <branch> in its primary is denied" "$PC_WS" \
+    "git switch other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout <branch> in its primary is denied" "$PC_WS" \
+    "git checkout other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout -b in its primary is denied" "$PC_WS" \
+    "git checkout -b x" "$PC_SIBLING"
+assert_deny_env "registered sibling: gh pr checkout in its primary is denied" "$PC_WS" \
+    "gh pr checkout 7" "$PC_SIBLING"
+assert_deny_env "registered sibling: cd <sibling> && git commit from the workspace cwd is denied" "$PC_WS" \
+    "cd $PC_SIBLING && git commit -q -m second" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <sibling> commit from a worktree cwd is denied" "$PC_WS" \
+    "git -C $PC_SIBLING commit -q -m second" "$PC_WT"
+assert_deny_env "registered sibling: LOOM_WORKSPACE naming a linked worktree still denies it" \
+    "LOOM_WORKSPACE=$PC_WT" "git commit -q -m second" "$PC_SIBLING"
+
+# ALLOW: everything that was out of scope stays out of scope
+assert_allow_env "registered sibling: an unregistered independent repository is still allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_allow_env "registered sibling: the unregistered repository nested in the workspace is still allowed" \
+    "$PC_WS" "git commit -q -m second" "$PC_NESTED"
+assert_allow_env "registered sibling: a commit inside the sibling's own linked worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+assert_allow_env "registered sibling: a file restore in the sibling primary is allowed" "$PC_WS" \
+    "git checkout -- somefile" "$PC_SIBLING"
+assert_allow_env "registered sibling: a return to the default branch in the sibling primary is allowed" \
+    "$PC_WS" "git checkout $DEFAULT_BR" "$PC_SIBLING"
+assert_allow_env "registered sibling: read-only git in the sibling primary is allowed" "$PC_WS" \
+    "git status" "$PC_SIBLING"
+
+# ADDED to the workspace's own protection, not substituted for it
+assert_deny_env "registered sibling: the workspace's own primary is still denied" "$PC_WS" \
+    "git commit -m x" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <workspace primary> commit from the sibling is still denied" \
+    "$PC_WS" "git -C $PC_REPO commit -m x" "$PC_SIBLING"
+
+# LOOM_WORKSPACES_PATH is the seam (and what keeps this suite off the real
+# registry): pointed elsewhere, the sibling is a stranger again.
+pc_verdict allow "LOOM_WORKSPACES_PATH naming another file: the sibling is allowed" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$PC_REGISTRY_DIR/none.json"
+pc_verdict deny "LOOM_WORKSPACES_PATH naming the listing: the sibling is denied" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$LOOM_WORKSPACES_PATH"
+
+# With LOOM_WORKSPACES_PATH unset the registry is ~/.loom/workspaces.json —
+# the daemon's own default — and is honoured the same way.
+PC_HOME="$PC_REGISTRY_DIR/home"
+mkdir -p "$PC_HOME/.loom"
+pc_registry "$PC_SIBLING"
+cp "$LOOM_WORKSPACES_PATH" "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check deny "LOOM_WORKSPACES_PATH unset: a root under the default ~/.loom path is denied" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+: > "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check allow "LOOM_WORKSPACES_PATH unset: an empty default registry protects nothing extra" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+unset pc_out pc_code
+
+# A missing, unreadable or malformed registry means "no extra roots": the
+# stranger stays allowed exactly as on main, the workspace's own protection is
+# untouched, and nothing reaches hook-errors.log (the hook logs errors there,
+# not to stderr). Where a shape could carry the sibling's root it does, so a
+# lenient parser would turn these allows into denies.
+pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
+    local shape="$1"
+    [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
+    rm -f "$LOOM_WORKSPACES_PATH"
+    case "$shape" in
+        missing) ;;
+        unreadable) mkdir "$LOOM_WORKSPACES_PATH" ;;   # unparseable for every user, root included
+        empty) : > "$LOOM_WORKSPACES_PATH" ;;
+        truncated) printf '{"version": 1, "workspaces": [{"root": "%s"' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        not-json) printf 'not json at all' > "$LOOM_WORKSPACES_PATH" ;;
+        wrong-shape) printf '{"workspaces": "%s"}' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        bare-array) printf '[{"root": "%s"}]' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        rootless) printf '%s' '{"workspaces": [{}, {"weight": 1}, {"root": 42}, {"root": ""}, {"root": "relative"}]}' \
+            > "$LOOM_WORKSPACES_PATH" ;;
+    esac
+}
+for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
+    pc_bad_registry "$_pc_shape"
+    _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
+        "git commit -q -m second" "$PC_SIBLING"
+    assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
+        "git commit -m x" "$PC_REPO"
+    _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    TOTAL=$((TOTAL + 1))
+    if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: bad registry ($_pc_shape): no hook error"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: bad registry ($_pc_shape): no hook error"
+        echo "       hook-errors.log grew by:"; tail -n +"$((_pc_err_before + 1))" "$pc_hookerr"
+    fi
+done
+unset _pc_shape _pc_err_before _pc_err_after
+
+# Edge: an entry that no longer exists on disk is skipped; the rest still count.
+pc_registry "$PC_OUTSIDE/removed-long-ago" "$PC_SIBLING"
+assert_deny_env "stale entry: a registered sibling beside a root that no longer exists is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+pc_registry "$PC_OUTSIDE/removed-long-ago"
+assert_allow_env "stale entry: a registry of only missing roots protects nothing extra" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+
+# Edge: a symlinked root — identity is the Git directory, not the path string.
+PC_LINK="$PC_OUTSIDE/sibling-link"
+ln -s "$PC_SIBLING" "$PC_LINK"
+pc_registry "$PC_LINK"
+assert_deny_env "symlinked root: the clone behind the link is denied by its real path" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "symlinked root: and reached through the link" "$PC_WS" \
+    "git commit -q -m second" "$PC_LINK"
+
+# Edge: a registry root that is itself a linked worktree path — the clone
+# behind it is protected, the worktree itself stays allowed (as for
+# LOOM_WORKSPACE naming a linked worktree, above).
+pc_registry "$PC_SIBLING_WT"
+assert_deny_env "registered linked worktree: a commit in the clone behind it is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_allow_env "registered linked worktree: a commit inside the worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+
+# Edge: a registered root with a separate Git directory (.git is a file, so the
+# directory identity must be resolved rather than compared) — and the
+# repository merely holding that metadata stays a stranger.
+pc_registry "$PC_SEPARATE"
+assert_deny_env "registered separate Git dir: its primary checkout is denied" "$PC_WS" \
+    "git commit -m x" "$PC_SEPARATE"
+assert_allow_env "registered separate Git dir: the repository holding that metadata is allowed" "$PC_WS" \
+    "git commit -m x" "$PC_FIXTURE"
+
+# Cost: the registry is read only once a command has matched the mutation
+# prefilter AND resolved to a primary checkout outside LOOM_WORKSPACE — so the
+# workspace's own primary, a worktree, and a non-mutation command never pay for
+# it. A FIFO as the registry path blocks any reader, so a prompt verdict proves
+# no read happened (the denies above are the positive control).
+pc_registry
+PC_FIFO="$PC_REGISTRY_DIR/registry.fifo"
+mkfifo "$PC_FIFO"
+pc_no_read() {   # $1 = description, $2 = command, $3 = cwd: the hook must finish unaided
+    local desc="$1" cmd="$2" cwd="$3" rc="$PC_REGISTRY_DIR/rc" i
+    rm -f "$rc"
+    # This shell is the FIFO's only holder, so the release below can never
+    # block, and closing fd 3 is the EOF that ends a reader for good.
+    exec 3<>"$PC_FIFO"
+    ( exec 3>&-; make_input "$cmd" "$cwd" | env LOOM_WORKSPACE="$PC_REPO" LOOM_WORKSPACES_PATH="$PC_FIFO" \
+        "$GUARD" >"$PC_REGISTRY_DIR/out" 2>&1 || true; : > "$rc" ) &
+    for ((i = 0; i < 100; i++)); do [[ -f "$rc" ]] && break; sleep 0.1; done
+    TOTAL=$((TOTAL + 1))
+    if [[ -f "$rc" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        echo '{}' > "$PC_FIFO"   # release a reader that must never have opened the registry
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       The hook blocked reading the registry: $cmd (cwd: $cwd)"
+    fi
+    exec 3>&-
+    wait
+}
+pc_no_read "no registry read: the workspace's own primary (denied by LOOM_WORKSPACE alone)" \
+    "git commit -m x" "$PC_REPO"
+pc_no_read "no registry read: a commit inside a linked worktree" "git commit -m x" "$PC_WT"
+pc_no_read "no registry read: a non-mutation command in a stranger's primary" "git status" "$PC_SIBLING"
+pc_no_read "no registry read: quoted text mentioning git commit" "echo 'git commit -m x'" "$PC_SIBLING"
+
 # FAIL CLOSED: an unusable LOOM_WORKSPACE keeps the wider rule (any primary checkout)
 assert_deny_env "LOOM_WORKSPACE unset: a commit in an independent repository is still denied" "" \
     "git commit -q -m second" "$PC_FIXTURE"
@@ -672,6 +896,6 @@ mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"
 assert_allow_env "toggle off via config allows" "$AGENT" "git commit -m x" "$PC_CFG"
 
-rm -rf "$PC_REPO" "$PC_CFG"
+rm -rf "$PC_REPO" "$PC_CFG" "$PC_REGISTRY_DIR"
 echo ""
 print_summary
