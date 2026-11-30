@@ -3366,104 +3366,13 @@ create_loom_agents_md_if_missing() {
 
 create_loom_agents_md_if_missing
 
-# normalize_source_remote <url>
-#   Canonical `https://<host>/<owner>/<repo>.git` form of a git remote URL
-#   (#11680). Hosts whose Loom checkout was cloned over SSH stamped
-#   `git@github.com:o/r.git` while the rest stamped `https://github.com/o/r.git`,
-#   so the tracked loom_source_remote flipped whenever consecutive resyncs came
-#   from different hosts -- the same per-host-field churn #9174 removed for
-#   loom_commit. Handles the scp form (`[user@]host:owner/repo[.git]`),
-#   `ssh://[user@]host[:port]/owner/repo[.git]` and `http(s)://` (userinfo is
-#   dropped, so a token embedded in an https remote never reaches the file).
-#   Anything else -- a local path, `file://` -- is returned unchanged, and an
-#   empty remote stays empty.
-normalize_source_remote() {
-    local url="$1" rest hostpart host path
-    case "$url" in
-        "")
-            return 0
-            ;;
-        ssh://*|http://*|https://*)
-            rest="${url#*://}"
-            [[ "$rest" == */* ]] || { printf '%s' "$url"; return 0; }
-            hostpart="${rest%%/*}"
-            path="${rest#*/}"
-            host="${hostpart##*@}"
-            # An ssh:// port is transport detail, not part of the repo identity.
-            [[ "$url" == ssh://* ]] && host="${host%%:*}"
-            ;;
-        *://*)
-            printf '%s' "$url"
-            return 0
-            ;;
-        *:*)
-            hostpart="${url%%:*}"
-            # `./a:b` or `/tmp/x:y` is a path, not scp syntax.
-            [[ "$hostpart" == */* ]] && { printf '%s' "$url"; return 0; }
-            host="${hostpart##*@}"
-            path="${url#*:}"
-            ;;
-        *)
-            printf '%s' "$url"
-            return 0
-            ;;
-    esac
-    path="${path#/}"
-    path="${path%/}"
-    path="${path%.git}"
-    if [[ -z "$host" || -z "$path" ]]; then
-        printf '%s' "$url"
-        return 0
-    fi
-    printf 'https://%s/%s.git' "$host" "$path"
-}
-
-# canonicalize_source_remote <normalized-url>
-#   After the org transfer (#14170) a clone whose `origin` still names the old
-#   owner stamped that stale URL into every consumer's tracked
-#   loom_source_remote. Git never rewrites the remote, so only the forge knows
-#   the current name: the REST `repos/<o>/<r>` endpoint follows the transfer
-#   redirect and reports the canonical `full_name` (#14222).
-#   Only `https://github.com/<o>/<r>.git` is looked up. Everything else -- other
-#   hosts, local paths, `gh` missing, offline, a timeout, an odd answer -- is
-#   returned unchanged and silently: this is fail-open, it never fails the
-#   resync. When the canonical name differs (case-insensitively) the rebuilt
-#   URL is printed and ONE warning goes to stderr.
-canonicalize_source_remote() {
-    local url="$1" slug owner repo canonical canonical_lc slug_lc
-    if [[ "$url" != https://github.com/*/*.git ]]; then
-        printf '%s' "$url"
-        return 0
-    fi
-    slug="${url#https://github.com/}"
-    slug="${slug%.git}"
-    if [[ ! "$slug" =~ ^[^/]+/[^/]+$ ]] || ! command -v gh >/dev/null 2>&1; then
-        printf '%s' "$url"
-        return 0
-    fi
-    owner="${slug%%/*}"
-    repo="${slug#*/}"
-    # A non-zero exit discards whatever was printed: only a clean answer counts.
-    canonical="$(
-        {
-            # shellcheck source=lib/bounded-run.sh
-            source "$(dirname "${BASH_SOURCE[0]}")/lib/bounded-run.sh" &&
-                bounded_run 10 gh api "repos/$owner/$repo" --jq .full_name
-        } 2>/dev/null </dev/null
-    )" || canonical=""
-    # Lower-case via tr, not ${var,,}: the script must also run under stock
-    # macOS /bin/bash 3.2 (#7749), which has no case-modifier expansion and
-    # aborts the helper (writing an empty loom_source_remote) on one.
-    canonical_lc="$(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]')"
-    slug_lc="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$canonical" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] \
-        && [[ "$canonical_lc" != "$slug_lc" ]]; then
-        warn "The Loom source clone's origin remote is stale: it names $slug but GitHub now reports $canonical. Stamping the canonical URL into loom_source_remote; update the clone with: git -C \"$SOURCE_ROOT\" remote set-url origin https://github.com/$canonical.git"
-        printf 'https://github.com/%s.git' "$canonical"
-        return 0
-    fi
-    printf '%s' "$url"
-}
+# normalize_source_remote (#11680) and canonicalize_source_remote (#14222) live
+# in lib/source-remote.sh, shared with the install-time stamp in
+# scripts/install/loom-source-path.sh (#16118): the two writers of the tracked
+# loom_source_remote field go through one implementation, so a form one of them
+# corrects can no longer be stamped raw by the other and flip back here.
+# shellcheck source=lib/source-remote.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/source-remote.sh"
 
 restamp_metadata() {
     local meta="$WRITE_ROOT/.loom/install-metadata.json"
@@ -3510,7 +3419,15 @@ restamp_metadata() {
     # actually resolved to, so it tracks a repointed sidecar rather than
     # freezing whatever was recorded at install time. Best-effort: empty when
     # SOURCE_ROOT isn't a git checkout or has no `origin` configured.
-    remote="$(normalize_source_remote "$(git -C "$SOURCE_ROOT" remote get-url origin 2>/dev/null || true)")"
+    # #16118: the normalizers are shared with the installer through
+    # lib/source-remote.sh. A tree that lost it keeps the recorded remote
+    # rather than stamping an empty one into this tracked file.
+    if declare -F normalize_source_remote >/dev/null 2>&1; then
+        remote="$(normalize_source_remote "$(git -C "$SOURCE_ROOT" remote get-url origin 2>/dev/null || true)")"
+    else
+        remote="$(sed -n 's/.*"loom_source_remote"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
+        warn "loom_source_remote left as recorded: lib/source-remote.sh is missing next to resync-installed.sh (#16118)."
+    fi
     # #10717: requires_daemon (the compatibility contract, #10716) travels with
     # the files, so it is read from the tree they came from, the same way
     # scripts/install/loom-source-path.sh reads it at install time. A source
