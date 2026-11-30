@@ -45,9 +45,13 @@
 //! # Read-only, and what it writes anyway
 //!
 //! Nothing here can reach a forge mutation: both reads are GraphQL queries
-//! and no mutation document exists in this module. The working tree, the index
-//! and every ref are untouched — heads are fetched with
-//! `--no-write-fetch-head` and no refspec destination, so only objects land.
+//! and no mutation document exists in this module. The working tree, the
+//! index, `HEAD` and `FETCH_HEAD` are never written: every fetch runs with
+//! `--no-write-fetch-head` and no refspec destination. A head is fetched
+//! from `refs/pull/<n>/head`, which matches no configured refspec and so
+//! moves no ref; the base is fetched from `refs/heads/<branch>`, which maps
+//! through `remote.origin.fetch`, so like any fetch it may fast-forward
+//! `refs/remotes/origin/<branch>`.
 //! Two kinds of unreferenced object are written to the object store: the
 //! result trees of `merge-tree` and, after each clean step, a commit wrapping
 //! that tree with the two merged commits as parents (`git commit-tree`),
@@ -877,16 +881,24 @@ impl Replayer {
             == 0)
     }
 
-    /// Fetch `spec` from `origin` into the object store only — no refspec
-    /// destination, no `FETCH_HEAD`, no tags, no auto-maintenance — and
-    /// confirm `sha` is then present.
+    /// Fetch `spec` from `origin` and confirm `sha` is then present: no
+    /// refspec destination, no `FETCH_HEAD`, no tags, no auto-maintenance,
+    /// no write to the worktree, the index or `HEAD`. The caller's `spec`
+    /// is the base, `refs/heads/<branch>`, which maps through
+    /// `remote.origin.fetch` — so like any fetch it may fast-forward
+    /// `refs/remotes/origin/<branch>`.
     fn ensure_commit(&self, spec: &str, sha: &str) -> bool {
         self.has_commit(sha).unwrap_or(false)
             || (self.fetch(&[spec]).is_ok() && self.has_commit(sha).unwrap_or(false))
     }
 
-    /// Fetch `specs` from `origin` into the object store only. `Ok` only for
-    /// a zero exit: git aborts a fetch with one unknown ref whole.
+    /// Fetch `specs` from `origin` with no refspec destination and no
+    /// `FETCH_HEAD`: the worktree, the index and `HEAD` stay untouched. A
+    /// spec that maps through `remote.origin.fetch` — the base's
+    /// `refs/heads/<branch>`, unlike a head's `refs/pull/<n>/head` — may
+    /// fast-forward `refs/remotes/origin/<branch>`, as any fetch would.
+    /// `Ok` only for a zero exit: git aborts a fetch with one unknown ref
+    /// whole.
     fn fetch(&self, specs: &[&str]) -> Result<(), UnknownReason> {
         let mut args: Vec<&str> = vec![
             "fetch",

@@ -110,8 +110,9 @@ pub enum MergeQueueCmd {
     /// position order, onto the default branch with `git merge-tree` and
     /// report per entry `clean`, `conflict` (with paths), `unknown` (with a
     /// reason) or `stale`. Reads only: no forge mutation, no change to the
-    /// working tree, index or any ref. Exit 0 once every entry answered,
-    /// 3 when any is `stale` or `unknown`.
+    /// working tree, index, `HEAD` or `FETCH_HEAD`; fetching the base may
+    /// fast-forward `refs/remotes/origin/<branch>`, as any fetch would.
+    /// Exit 0 once every entry answered, 3 when any is `stale` or `unknown`.
     Forecast {
         /// Repository, `owner/repo`. Default: the repository of the CWD.
         #[arg(long, value_name = "NWO")]
