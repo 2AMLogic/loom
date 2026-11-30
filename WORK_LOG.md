@@ -18,6 +18,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16101**: docs(check-claim): state the GitHub bound and Gitea's per-leg read costs
+- **Issue #15162** (closed): Gitea claim probe: open-PR leg drops GitHub's feature/issue-N head widening, and walks every pull
 - **PR #16099**: fix: require X-Total-Count on the Gitea claim probe's comments read
 - **Issue #15160** (closed): Gitea claim probe reads issue comments as a single unpaginated page
 - **PR #16096**: test: use reacquire at two post-release lease sites in recover_tests
