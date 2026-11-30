@@ -14,7 +14,7 @@ Full architecture context: **ADR-0017**,
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's own `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code
+The base image's own `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code
 CLI, `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid
 `1000`, `/workspace`) is unchanged — see
 [`docker/worker/README.md`](../worker/README.md) for that contract in full.
