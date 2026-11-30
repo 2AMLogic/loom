@@ -48,7 +48,7 @@ Loom has three hold labels, each with one meaning:
 | Label | Meaning | Release |
 |---|---|---|
 | `loom:blocked` | Waiting on something outside the item: another change merging, a capability, a dependency. The park record or a `Blocked by #N` line says what. Also Champion's own merge-risk and critical-file PR holds (#11861, "Champion's PR holds" below) | A role or a human, once the blocker resolves. Nothing lifts it automatically, with one carve-out (#13331): `merge-pr.sh`'s cleared-blocker notice (`notify-cleared-blockers`) swaps `loom:blocked` for `loom:curated` on an issue whose park records are all `by=curator`, name a blocker, and whose every blocker has merged or closed (no unticked dependency, no `loom:operator`/`loom:frozen`/hard-exclusion label); it never adds `loom:issue`. The daemon's release pass stays retired (#11301). `check-stale-blocked` and `merge-pr.sh`'s cleared-blocker notice report cleared blockers; see [`park-record.md`](park-record.md). Champion releases its own PR holds |
-| `loom:operator` | A human must act or decide. The body says which: a ```` ```decision ```` block is a ruling ([`operator-decision.md`](operator-decision.md)); otherwise the comment names the step; a `Blocked by #N` line says the human action waits on something named | A human removes it. Nothing else does |
+| `loom:operator` | A human must act or decide. The body says which: a ```` ```decision ```` block is a ruling ([`operator-decision.md`](operator-decision.md)); otherwise the comment names the step; a `Blocked by #N` line says the human action waits on something named | A human removes it. Nothing else does, with one exception: the daemon's own per-head hold (#15967, a `<!-- loom:no-change-hold … -->` comment), which it also lifts itself on a new head, a change in the head's CI state or `lease pr backstop-clear` ([`lease-record.md`](lease-record.md) § "The per-head bound") |
 | `loom:frozen` | Not now; don't touch (#11743). No agent or daemon path reads it as work, comments on it or relabels it | A human removes it |
 
 Every hold is a park, on issues and pull requests alike: dispatch step 2.7
@@ -62,6 +62,12 @@ refuses it before its first write
 ([`targeted-role-invocation.md`](targeted-role-invocation.md)), and an
 explicit user instruction does not override it. Only a human removes it. The
 automation's own waits use `loom:blocked`, which the automation re-evaluates.
+The one hold the automation both applies and releases is the daemon's
+per-head bound (#15967): when a PR's no-change review passes at one head
+reach `rework.noChangePassesPerHead`, `lease pr release` holds it for the
+operator, and the step tick lifts that hold — and only that one, by its own
+`<!-- loom:no-change-hold … -->` record — on a new head or a change in the
+head's CI state, for exactly one more look.
 
 ### How the old labels map
 
@@ -174,7 +180,9 @@ filing it in the wrong repo or drop it silently.
 
 > `loom:operator`: the engine will not work this item further; a human is the
 > only transition out. No exception: since #11861 Champion's own PR holds are
-> `loom:blocked`, which Champion re-evaluates.
+> `loom:blocked`, which Champion re-evaluates. The daemon's per-head hold
+> (#15967) is the one `loom:operator` the engine releases itself, and only on
+> a new head or a CI state change at the same head — never on time.
 
 ## Priority labels are not holds (#11103)
 
@@ -219,6 +227,7 @@ the migration table in `priority-model.md`.
 | Champion (issue close) | Holds a merged PR's linked **issue** open because one of its acceptance criteria needs out-of-band verification and no `loom:ac-verified` marker attests it | `loom:operator` (#6883) — `champion-pr-merge.md`, Step 4; per-repo off switch `champion.outOfBandAcGate=false` (#12703, first use: 2AMLogic/loom-ui) |
 | Champion (promotion) | A proposal's only recurring finding is an open dependency | `loom:blocked` + one park record per blocker (#11860, #11861) — Step 4 `park-record apply --blocked-by` |
 | Curator / Builder / Doctor / Judge | Encounters work that needs a ruling or a human's hands | `loom:operator` (#11795) — "Routing to a human" above |
+| Daemon (the per-head bound, #15967) | A PR's no-change review passes at one head (Judge without a verdict, Doctor without a change) reach `rework.noChangePassesPerHead`; `lease pr release` / `reap` writes the evidence comment and the label | `loom:operator` — `lease-record.md` § "The per-head bound"; lifted by a new head, a CI state change, `backstop-clear` or a human |
 | Human | Applies the label directly to any issue or PR | Always available |
 
 ## Champion's PR holds (#11861)

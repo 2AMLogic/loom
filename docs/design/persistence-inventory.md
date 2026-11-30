@@ -29,7 +29,7 @@ into consumer repos.
 `defaults/`, `mcp-loom/`, `loom-api/` and `docs/` are written in full.
 
 **Writer recount (2026-11-25, `main` at `dd56506cc`).** The stores in §13’s
-“Before” column have **22 distinct write/recovery implementations**. Each table
+“Before” column have **21 distinct write/recovery implementations**. Each table
 row below counts once. Stores that delegate persistence to the same writer share
 a row. Independently maintained writers count separately, even when they perform
 the same filesystem operations. A writer’s rotation, replay or cleanup is part
@@ -53,7 +53,6 @@ below and in E1, E9 and T11 use this revision.
 | T3 | Appends a rework event and prunes oversized logs by rewriting the newest lines. | `rework_events.rs:206-215`, `rework_events.rs:226-245` |
 | T4 (log and seen set) | One operation creates the event’s deduplication marker, appends the log and removes the marker if the append fails. | `forge_merge_queue/events.rs:162-184` |
 | T5 (guide) | The guide script appends its telemetry line. | `defaults/scripts/guide-docs-telemetry.sh:209` |
-| T5 (merge admission) | The merge-admission script has its own append. | `defaults/scripts/merge-admission-telemetry.sh:231` |
 | T6 | Appends one model-statistics record to the experiment log. | `script_helpers/sweep_experiment.rs:320-341` |
 | T7 | Repairs the CI journal’s torn tail on open and rotates according to the export cursor. | `ci_telemetry/journal.rs:47-49`, `ci_telemetry/export.rs:515-546` |
 | T8 | Commits units to the durable ledger, replays missing envelopes and compacts the ledger. | `ci_telemetry/ledger.rs:720`, `ci_telemetry/poll.rs:628-636`, `ci_telemetry/ledger.rs:965` |
@@ -65,6 +64,9 @@ below and in E1, E9 and T11 use this revision.
 Two execution stores in §13 have retired writers and contribute zero. E13’s
 spawn-loop writer was removed in v0.11.0 (`worktree_ops/liveness.rs:62-63`).
 E14’s daemon-state file retired with the daemon-brain state (`init/post_init.rs:92-95`).
+One telemetry writer counted at `dd56506cc` has since retired: T5’s merge-admission
+half, `defaults/scripts/merge-admission-telemetry.sh`, removed by #15935 after
+#12063 slice 2 deleted its only producer. T5’s guide half still counts.
 C8 was a proposed snapshot and had no store in the “Before” column.
 
 **Contents**
@@ -193,7 +195,7 @@ prove a claim *dead on this host* (`worktree_ops/orphan_recovery.rs:15-18`).
 | T2 | Role-tick telemetry | `<ws>/.loom/logs/role-tick-telemetry.jsonl` (`sweep_outcomes.rs:584`) | `append_role_tick_telemetry` (`sweep_outcomes.rs:628`) ← `role_tick_telemetry.rs:778` | `read_all_role_tick_outcomes` | Queue of record for `role_tick.outcome` | Envelope | Rotates at 64 MiB (`sweep_outcomes.rs:605`) | **J2** stream `role_tick` |
 | T3 | Rework events | `<ws>/.loom/logs/sweep-rework-events.jsonl` (`rework_events.rs:72`, `:137`) | `rework_events.rs:207` | `sweep_registry/outcome_journal/rework.rs` | Local append log | Per-line kind | Append; none | **J2** stream `rework` |
 | T4 | Merge-queue events + dedupe set | `<root>/.loom/logs/merge-queue-events.jsonl` and `<root>/.loom/state/merge-queue/seen` (`forge_merge_queue/events.rs:141-142`) | `forge_merge_queue/events.rs:162`, `:176` | Operators, `pr-latency` | Local append log. The seen directory provides restart-safe dedupe. | Per-line kind | The dedupe set prevents repeats after a restart | **J2** stream `merge_queue`. Dedupe becomes a keyed J2 projection. |
-| T5 | Shell telemetry logs | `<ws>/.loom/logs/guide-docs-telemetry.jsonl` (`defaults/scripts/guide-docs-telemetry.sh:55`), `<ws>/.loom/logs/merge-admission-telemetry.jsonl` (`defaults/scripts/merge-admission-telemetry.sh:65`) | Those scripts. The shape copies the T1 envelope by hand. | Operators | Local logs | Hand-copied envelope | Append; none | **J2** through a `loom-daemon telemetry append` subcommand (ADR-0018 language policy) |
+| T5 | Shell telemetry logs | `<ws>/.loom/logs/guide-docs-telemetry.jsonl` (`defaults/scripts/guide-docs-telemetry.sh:55`). The merge-admission half, `<ws>/.loom/logs/merge-admission-telemetry.jsonl`, retired with `defaults/scripts/merge-admission-telemetry.sh` (#15935) | The guide script. The shape copies the T1 envelope by hand. | Operators | Local logs | Hand-copied envelope | Append; none | **J2** through a `loom-daemon telemetry append` subcommand (ADR-0018 language policy) |
 | T6 | Sweep model stats | `<root>/.loom/stats/sweep-model-stats.jsonl` (`script_helpers/sweep_experiment.rs:45`) | `append_record` (`script_helpers/sweep_experiment.rs:440`) | `defaults/scripts/agent-metrics.sh` | Experiment log | Unversioned | Append | **J2** stream `experiment` |
 | T7 | CI telemetry journal | `<root>/.loom/logs/ci-telemetry.jsonl` + `.N` rotations (`ci_telemetry/mod.rs:432`, `ci_telemetry/rotation.rs:92`) | `ci_telemetry/journal.rs:47` (open as writer, under the cycle lock), `:122` (append) | Export (`ci_telemetry/export.rs`) | Export queue of record for `ci.*` | Envelope | Opening as writer repairs a torn tail. Readers never repair. Rotates only behind the export cursor (#11045). | **J2** stream `ci`. This is the model J2 generalises. |
 | T8 | CI dedupe ledger | `<root>/.loom/state/ci-telemetry/seen.jsonl` (`ci_telemetry/poll.rs:420`) | `ci_telemetry/ledger.rs:382` | The poller | **Commit point**: a unit's fsynced ledger line, including its full envelopes, comes before the journal write | Six line types | Replays only what the journal lacks. Compaction at `ci_telemetry/ledger.rs:763`. | **PROJECTION** (keys and watermarks only; Q4) |

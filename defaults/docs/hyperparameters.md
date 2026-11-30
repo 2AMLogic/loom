@@ -31,7 +31,8 @@ host config → repo config — see `config_resolver.rs`).
     },
     "rework": {
       "buildBackoffHigh": 40,
-      "buildBackoffLow": 25
+      "buildBackoffLow": 25,
+      "noChangePassesPerHead": 3
     }
   }
 }
@@ -57,6 +58,7 @@ below. Types/ranges are strict **on this surface** (see Validation).
 | `lifecycle` | `idleExitMinutes` | 60 | 1–10080 | Idle-exit turnaround (#4467) | `autonomous.idleExit.idleMinutes` | `LOOM_AUTONOMOUS_IDLE_EXIT_MINUTES` |
 | `rework` | `buildBackoffHigh` | 40 | 1–100000 | Per-repo PR-debt level that engages a repo's build back-off (#9410, #10624) | `autonomous.workFinder.buildBackoff.high` | — |
 | `rework` | `buildBackoffLow` | 25 | 0–100000, `< high` | Per-repo PR-debt level that releases it | `autonomous.workFinder.buildBackoff.low` | — |
+| `rework` | `noChangePassesPerHead` | 3 | 1–100 (integer) | The per-head bound on review re-dispatch (#15967): the most no-change review passes (a Judge pass without a verdict, a Doctor pass without a change) one PR head gets before the PR is held for the operator with `loom:operator`. Read at every release and reap; the windowed Judge backstop (#11855) is unchanged beside it. See [The per-head bound](#the-per-head-bound-15967). Hot-applies | — | — |
 | `champion` | `prSlice` | 10 | 1–1000 | PR rows Champion handles before the promotion pass (#10753) | — | `LOOM_CHAMPION_PR_SLICE` |
 | `champion` | `promotionSlice` | 3 | 1–100 | Fresh promotion verdicts per pause while PR rows remain | — | `LOOM_CHAMPION_PROMOTION_SLICE` |
 | `champion` | `tier2Cap` | 2 | 0–100 (0 disables) | No-level promotions per repo per pass (old Tier 2 cap, mapped by population #11512) | — | `LOOM_CHAMPION_TIER2_CAP` |
@@ -143,6 +145,30 @@ daemon does not yet export block values into role sessions (follow-up
 on #10753): until it does, a config value is digested but only the env
 var changes Champion's behaviour.
 
+### The per-head bound (#15967)
+
+`rework.noChangePassesPerHead` (default **3**) is the limit the Judge
+no-verdict backstop's second count trips at ([`lease-record.md`](lease-record.md)
+§ "Judge no-verdict backstop"). A release or a reap that leaves a PR where its
+lease found it writes a record on the PR: a Judge pass that reached no verdict
+(`verdict=none`), a Doctor pass that did not push (`role=doctor …
+`verdict=none`: the PR is still at the head its lease recorded, whatever the
+labels did — a hand-back to review at the same head counts). Records are
+counted **per head**, across both
+roles and whatever the `loom:*` labels did in between, and never age out of
+the count. When a release makes the count reach the limit, the PR is held for
+the operator: one comment with the evidence, `loom:operator`, and a
+`hold.transition` record of reason `no-change-hold` carrying `loom.hold.role`
+and `loom.hold.count`. The hold lifts on a new head, when the head's CI state
+changes (one more look), when `lease pr backstop-clear` rewrites the records,
+or when a human removes the label; time alone never lifts it.
+
+The limit is read where it is used — `lease pr release` runs in the role's
+own process, which has no startup capture — so a committed edit applies
+without a restart. `LOOM_JUDGE_BACKSTOP=0` turns the hold off with the rest of
+the backstop (records are still written); a PR already carrying `loom:operator`
+is left alone.
+
 ### Role-runner knobs (`autonomous.roleRunner.*`)
 
 These are not hyperparameter-surface fields: they live under `autonomous.roleRunner`
@@ -186,8 +212,9 @@ Notes:
 
 - Tranche-1 fields **hot-apply** (#9768): `maxConcurrent`, the item-draw
   knobs (#12185), idle exit, and the backoff pair re-read config every tick,
-  and the lease TTL re-resolves
-  from the layer on every lease check — a committed-block edit lands without
+  the lease TTL re-resolves
+  from the layer on every lease check, and `noChangePassesPerHead` (#15967)
+  is read at every release and reap — a committed-block edit lands without
   a daemon restart. The exception is `dispatch.tickIntervalSecs`, which still
   needs a restart (#12090). (The single-knob env vars are process
   environment: fixed at launch, as always.)

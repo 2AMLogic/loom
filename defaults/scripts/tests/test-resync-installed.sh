@@ -30,7 +30,14 @@
 #   (l2) symlinked SOURCE file -> resolved to its content (not a copied link),
 #        appears in the per-file report (updated/unchanged), destination-side
 #        symlink protection (l) is unaffected (#5222)
-#   (m) recorded loom_source gone -> clear error, exit 1
+#   (m) recorded loom_source gone -> clear error, exit 1 (the #8961 daemon
+#       fallback neutralized on that invocation only, #16008)
+#   (m2) .loom/loom-source-path -> nonexistent directory: same error, exit 1
+#   (m3) .loom/loom-source-path -> existing-but-empty tree: same error, never
+#        a false "already in sync" (#6780)
+#   (m4) the #8961 rung (m) neutralizes, pinned positively: with a capable
+#        loom-daemon resolved, a source-less repo is handed to
+#        `resync-payload --workspace <repo>` (#16008)
 #   (n) metadata re-stamp -> loom_version/loom_commit/last_resync present after apply
 #   (#6032) re-stamp also STRIPS a legacy loom_source field, on both the jq
 #       and (jq-unavailable) python3 fallback code paths; a fixture with no
@@ -688,12 +695,20 @@ else
 fi
 
 # --- (m) recorded loom_source gone -> clear error, exit 1 --------------------
+# The #8961 rung right after resolve_defaults() hands a source-less repo to
+# `loom-daemon resync-payload` whenever a capable daemon resolves. On a
+# provisioned worker one does (on $PATH), so this run exited 0 and the group
+# failed (319/321) while CI, which has no built daemon, stayed green (#16008).
+# Point the resolver at a nonexistent binary on this invocation only: the rung
+# is skipped deterministically and the script's own error is what gets
+# asserted. The rung itself is pinned by (m4) below and by
+# test-resync-installed-payload-fallback.sh.
 echo "Test group 11: recorded loom_source moved/deleted errors clearly"
 REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"                       # no dogfood defaults/ tree
 rm -f "$REPO/.loom/loom-source-path"           # no source sidecar
 printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)" || RC=$?
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m) missing source tree exits 1"
 else
@@ -712,7 +727,10 @@ REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"
 printf '%s/does-not-exist\n' "$REPO" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m): without it a provisioned host's daemon is
+# invoked here too, and only its refusal (no install metadata -> exit 1) leads
+# back to the error this group asserts.
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m2) nonexistent loom-source-path target exits 1"
 else
@@ -745,7 +763,8 @@ rm -rf "$STALE_SRC"
 mkdir -p "$STALE_SRC/defaults"   # exists, but no hooks/ or scripts/ under it
 printf '%s\n' "$STALE_SRC" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m) and (m2).
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m3) stale/empty source tree exits 1"
 else
@@ -760,6 +779,49 @@ if ! grep -qi "already in sync" <<<"$OUT"; then
     pass "(m3) stale/empty source tree never reports a false 'already in sync'"
 else
     fail "(m3) stale/empty source tree falsely reported 'already in sync'. Got: $OUT"
+fi
+
+# --- (m4) the #8961 rung (m) neutralizes, pinned positively: the SAME source-
+# less fixture with a capable `loom-daemon` resolved is handed to
+# `resync-payload --workspace <repo>` and the script exits with the daemon's
+# code (0). Deliberately a stub, never the host's daemon, so the result is the
+# same on a provisioned worker and in CI. The full hand-off contract (--dry-run
+# forwarded, exit codes carried, a refusal or an older daemon still ending in
+# (m)'s error) is test-resync-installed-payload-fallback.sh; this is its Case 1
+# co-located with (m) so the pair reads as one story (#16008). ----------------
+echo "Test group 11d: a capable loom-daemon takes the #8961 resync-payload hand-off for a source-less repo (#16008)"
+PAYLOAD_STUB_DIR="$WORKDIR/payload-stub"
+mkdir -p "$PAYLOAD_STUB_DIR"
+PAYLOAD_STUB="$PAYLOAD_STUB_DIR/loom-daemon"
+cat > "$PAYLOAD_STUB" <<'PAYLOAD_STUB_EOF'
+#!/usr/bin/env bash
+# Stand-in for a loom-daemon that has `resync-payload`: the --help probe
+# succeeds, a real invocation appends its argv to $PAYLOAD_STUB_LOG (one call
+# per line) and exits 0. Any other verb is unknown (exit 1).
+if [[ "${1:-}" == "resync-payload" ]]; then
+    [[ " $* " == *" --help "* ]] && exit 0
+    printf '%s\n' "$*" >> "$PAYLOAD_STUB_LOG"
+    exit 0
+fi
+exit 1
+PAYLOAD_STUB_EOF
+chmod +x "$PAYLOAD_STUB"
+REPO="$(make_fixture)"
+rm -rf "$REPO/defaults"                       # the (m) fixture, shape for shape
+rm -f "$REPO/.loom/loom-source-path"
+printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
+PAYLOAD_STUB_LOG="$WORKDIR/payload-stub.log"; : > "$PAYLOAD_STUB_LOG"
+RC=0; OUT="$(cd "$REPO" && PAYLOAD_STUB_LOG="$PAYLOAD_STUB_LOG" LOOM_DAEMON_BIN="$PAYLOAD_STUB" bash "$SCRIPT" 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+    pass "(m4) source-less repo + capable loom-daemon exits 0 via the resync-payload hand-off"
+else
+    fail "(m4) source-less repo + capable loom-daemon did not exit 0 (got $RC). Got: $OUT"
+fi
+# The script hands the daemon the root git reports (a physical path), not $REPO.
+if [[ "$(cat "$PAYLOAD_STUB_LOG")" == "resync-payload --workspace $(git -C "$REPO" rev-parse --show-toplevel)" ]]; then
+    pass "(m4) loom-daemon invoked exactly once, with 'resync-payload --workspace <repo>'"
+else
+    fail "(m4) unexpected resync-payload argv. Got: $(cat "$PAYLOAD_STUB_LOG")"
 fi
 
 # --- (n) metadata re-stamp ---------------------------------------------------
