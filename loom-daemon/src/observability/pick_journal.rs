@@ -164,6 +164,13 @@ pub enum JournalEntry {
         /// `decision`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence_pct: Option<u8>,
+        /// The role whose pass tripped the per-head bound (#15967), on a
+        /// `no-change-hold`. Absent on every other hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// How many no-change passes tripped it (#15967). Absent elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
 }
 
@@ -825,6 +832,33 @@ pub fn record_hold(
             confirmed,
             entered_at,
             confidence_pct,
+            role: None,
+            count: None,
+        });
+    }
+}
+
+/// Journal the per-head bound's hold on PR `number` (#15967): a
+/// `hold.transition` `add` of reason `no-change-hold`, naming the role whose
+/// pass tripped it and how many passes did. `confirmed` is whether the label
+/// write held. Best-effort, a no-op outside a journaled run.
+pub fn record_bound_hold(number: u64, role: &str, count: usize, confirmed: bool) {
+    use crate::judge_backstop::{HOLD_REASON_CODE, HOLD_TRIGGER};
+    if journal_path().is_none() {
+        return;
+    }
+    if let Ok(number) = u32::try_from(number) {
+        append(&JournalEntry::Hold {
+            at: Utc::now(),
+            number,
+            transition: crate::telemetry::kinds::hold_transition::transition::ADD.to_string(),
+            reason_code: HOLD_REASON_CODE.to_string(),
+            trigger: HOLD_TRIGGER.to_string(),
+            confirmed,
+            entered_at: None,
+            confidence_pct: None,
+            role: Some(role.to_string()),
+            count: u32::try_from(count).ok(),
         });
     }
 }
