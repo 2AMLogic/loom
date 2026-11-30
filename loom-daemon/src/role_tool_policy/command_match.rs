@@ -169,15 +169,25 @@ pub enum GhPrMergeCheck {
 }
 
 /// Classify a command line for the merge-redirect guard (#15570).
-///
-/// A found merge outranks budget exhaustion: `merge-pr.sh` is the remedy for
-/// it, while exhaustion alone means only that the command was too tangled to
-/// analyze.
 #[must_use]
 pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
     reset_generated_text_budget();
     let mut hits = Vec::new();
     analyze_str(command, None, 0, &mut hits);
+    classify_gh_pr_merge_hits(&hits)
+}
+
+/// Classify the analyzed hits of one command line for the merge-redirect
+/// guard.
+///
+/// A found merge outranks budget exhaustion: `merge-pr.sh` is the remedy for
+/// it, while exhaustion alone means only that the command was too tangled to
+/// analyze. Any other `gh-pr-merge` evidence denies as a merge too (#16039):
+/// the capability means a merge could not be ruled out, so an evidence this
+/// function does not know fails closed instead of falling through to
+/// [`GhPrMergeCheck::Clean`].
+#[must_use]
+fn classify_gh_pr_merge_hits(hits: &[Hit]) -> GhPrMergeCheck {
     let found = |evidence: &str| {
         hits.iter()
             .any(|h| h.capability == GH_PR_MERGE && h.evidence == evidence)
@@ -186,6 +196,8 @@ pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
         GhPrMergeCheck::MergeDetected
     } else if found(ANALYSIS_BUDGET_EXHAUSTED) {
         GhPrMergeCheck::BudgetExhausted
+    } else if hits.iter().any(|h| h.capability == GH_PR_MERGE) {
+        GhPrMergeCheck::MergeDetected
     } else {
         GhPrMergeCheck::Clean
     }

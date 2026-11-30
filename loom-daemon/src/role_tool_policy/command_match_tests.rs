@@ -1182,6 +1182,31 @@ fn check_gh_pr_merge_separates_clean_from_the_two_denials() {
 }
 
 #[test]
+fn check_gh_pr_merge_fails_closed_on_an_unknown_evidence() {
+    // #16039: the capability means a merge could not be ruled out, whatever the
+    // evidence says. A third evidence added later must deny on arrival, not
+    // fall through to `Clean` (an allow) until someone remembers to classify it.
+    const UNKNOWN: &str = "some-future-evidence";
+    for evidence in [UNKNOWN, ""] {
+        let hits = vec![Hit::new(GH_PR_MERGE, evidence)];
+        let check = classify_gh_pr_merge_hits(&hits);
+        assert!(!matches!(check, GhPrMergeCheck::Clean), "evidence {evidence:?}");
+        assert_eq!(check, GhPrMergeCheck::MergeDetected, "evidence {evidence:?}");
+    }
+    // It neither hides a found merge nor denies an unrelated capability.
+    let hits = vec![
+        Hit::new(GH_PR_MERGE, UNKNOWN),
+        Hit::new(GH_PR_MERGE, GH_PR_MERGE),
+    ];
+    assert_eq!(classify_gh_pr_merge_hits(&hits), GhPrMergeCheck::MergeDetected);
+    assert_eq!(classify_gh_pr_merge_hits(&[]), GhPrMergeCheck::Clean);
+    assert_eq!(
+        classify_gh_pr_merge_hits(&[Hit::new("remote-shell", UNKNOWN)]),
+        GhPrMergeCheck::Clean
+    );
+}
+
+#[test]
 fn variables_expanding_each_other_do_not_multiply_the_scan() {
     // Twenty variables that each expand the next three: 3^16 expansion paths, but
     // only twenty distinct texts. No merge anywhere, so the answer is no, quickly.
