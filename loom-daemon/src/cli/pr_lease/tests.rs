@@ -532,8 +532,9 @@ const AUTHOR: &str =
 /// `<dir>/fail_reads` (`<lo> <hi>`) fails the comment reads numbered `lo..=hi`
 /// (from 0, the pre-check) as a throttled forge would, and `<dir>/fail_patch`
 /// fails every PATCH after recording it. `<dir>/labels` logs every label
-/// write (the per-head bound's `loom:operator`, #15967) and `<dir>/bodies`
-/// the full body of every POST.
+/// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
+/// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/bodies` holds the full body of every POST.
 /// Every call runs under a lock, so claimants on several threads see one
 /// consistent comment list, as they would on the forge.
 fn fake_gh(dir: &Path) -> PathBuf {
@@ -548,6 +549,7 @@ case " $* " in
   *"/issues/"*"/labels"*)
     echo "$*" >> "$D/labels"
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     exit 0 ;;
   *" POST "*)
     [ -f "$D/fail_post_ratelimit" ] && {{
