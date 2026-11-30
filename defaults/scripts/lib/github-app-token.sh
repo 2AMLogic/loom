@@ -151,7 +151,8 @@ _github_app_cfg_read() {
 # from inside the token flow (JWT signing) resolves the same App.
 #
 # A failed config resolve (jq itself) returns the resolver's status -- never
-# 1 -- with `_GH_APP_LAST_ERROR` naming it (#15873). Before, the resolve was
+# 1 (a resolver status of 1 is mapped to 2, #16021) -- with
+# `_GH_APP_LAST_ERROR` naming it (#15873). Before, the resolve was
 # piped straight into jq, so a failure left `writer` empty and both keys empty
 # too: `github_app_configured` then reported "not configured", which every
 # caller takes as "fall back to ambient (a personal) auth" -- the #15793
@@ -172,6 +173,10 @@ _github_app_load_config() {
     cfg=$(loom_resolve_config_checked "$root" "github-app-token") || rc=$?
     if [[ "$rc" -ne 0 ]]; then
       _GH_APP_LAST_ERROR="config resolution failed (rc=$rc) for $root; resync .loom/scripts or check jq"
+      # 1 is "not configured" to every caller -- the ambient-auth fallback
+      # (#15873) -- and a failed resolve must never arrive as that, whatever
+      # jq exited with (#16021). The message keeps the resolver's own status.
+      [[ "$rc" -ne 1 ]] || rc=2
       return "$rc"
     fi
     if [[ -n "$_GH_APP_OWNER" && -z "$_GH_APP_ID" && -z "$_GH_APP_KEY_PATH" ]]; then
