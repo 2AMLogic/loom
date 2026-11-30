@@ -18,6 +18,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16044**: test: seat-reclaim deferral tests wait on the folded verdict
+- **PR #16040**: feat: evict idle private-clone working trees in seat reclaim
+- **PR #16038**: fix: record the daemon's own loom:operator hold in the label registry
+- **PR #16027**: fix: rescue stranded checkouts held by a stale lock or non-Loom dirt
+- **Issue #16036** (closed): seat_reclaim: finish_held_walk waits on the in-flight flag, which settle_walk now clears before the verdicts are folded
+- **Issue #16029** (closed): Label registry still says loom:operator is "removed by a human" after the per-head bound (#15967)
+- **Issue #16005** (closed): Codex seat volumes: evict idle clones' working trees (the largest part of a seat has no reclaim path)
 - **PR #16012**: fix: arm the ci_wait hold on a ci_pending refuse in the captain table
 - **PR #16034**: test: isolate resync daemon-binary fixtures from CARGO_TARGET_DIR
 - **PR #16030**: docs: document the primary-checkout guard's doc-only allowed shapes
