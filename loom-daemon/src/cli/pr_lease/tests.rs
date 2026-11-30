@@ -545,7 +545,7 @@ D="{d}"
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
 trap 'rmdir "$D/lock"' EXIT
 case " $* " in
-  *"/issues/"*"/labels "*)
+  *"/issues/"*"/labels"*)
     echo "$*" >> "$D/labels"
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
     exit 0 ;;

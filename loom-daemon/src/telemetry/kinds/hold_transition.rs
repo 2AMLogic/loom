@@ -68,7 +68,7 @@ pub mod reason {
     pub const MERGE_RISK_PASS: &str = "merge-risk-pass";
     /// The per-head bound held a PR for the operator: too many review passes
     /// at one head changed nothing (#15967). Carries `role` and `count`.
-    pub const NO_CHANGE_HOLD: &str = "no-change-hold";
+    pub const NO_CHANGE_HOLD: &str = crate::judge_backstop::HOLD_REASON_CODE;
 }
 
 /// The `hold.transition` record.

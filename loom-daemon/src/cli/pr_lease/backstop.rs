@@ -109,25 +109,26 @@ impl Gh {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// Remove `label` from `pr`; whether it held. The multi-label endpoint
-    /// takes the name in a JSON body, so no label character needs escaping.
+    /// Remove `label` from `pr`; whether it is now off. The name goes in the
+    /// URL path (percent-encoded): `DELETE …/issues/{pr}/labels` with no name
+    /// removes **every** label. A 404 means the label was already absent, the
+    /// desired end state.
     pub(crate) fn remove_label(&self, pr: u64, label: &str) -> bool {
         let Ok(nwo) = self.write_repo.as_ref() else {
             return false;
         };
-        self.inv("pr_lease.remove_label", AccessIntent::Write, ops::ISSUE_EDIT_LABELS)
-            .args([
-                "api",
-                "-X",
-                "DELETE",
-                &format!("repos/{nwo}/issues/{pr}/labels"),
-                "-f",
-                &format!("names[]={label}"),
-                "--silent",
-            ])
+        let path =
+            format!("repos/{nwo}/issues/{pr}/labels/{}", super::super::labels_migrate::enc(label));
+        match self
+            .inv("pr_lease.remove_label", AccessIntent::Write, ops::ISSUE_EDIT_LABELS)
+            .args(["api", "-X", "DELETE", &path, "--silent"])
             .run()
             .into_result()
-            .is_ok_and(|o| o.status.success())
+        {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => String::from_utf8_lossy(&o.stderr).contains("404"),
+            Err(_) => false,
+        }
     }
 
     /// The trusted hold comments on `pr` (`loom:no-change-hold` records,

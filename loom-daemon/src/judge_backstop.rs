@@ -97,8 +97,9 @@
 //! line. The label is the hold: no role draws a `loom:operator` PR. The
 //! daemon lifts its own hold when the head moves or when the head's CI state
 //! changes ([`hold_release`]), which buys one more look; time alone never
-//! does, and a human removing the label does too. The count never resets at
-//! a head except through `backstop-clear`, which rewrites the records.
+//! does, and a human removing the label does too. The count is not reset at
+//! a head except through `backstop-clear`, which rewrites the records inside
+//! `WINDOW_HOURS`; an older record at the same head survives it.
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;

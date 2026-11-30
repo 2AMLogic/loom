@@ -968,8 +968,9 @@ release can tell a pass that pushed (the head moved) from one that did not.
   `backstop-clear`; or when a **human removes the label**. Time alone never
   lifts it. A look that changes nothing again writes another record and trips
   the bound again (a new hold record with the CI now seen). A PR already
-  carrying `loom:operator` is left alone, an unreadable record list or CI
-  fails open (nothing held), and `LOOM_JUDGE_BACKSTOP=0` turns the hold off
+  carrying `loom:operator` is left alone, an unreadable record list fails
+  open (nothing held), unreadable CI does not (the hold is still applied with
+  `ci=-` and released by a new head only), and `LOOM_JUDGE_BACKSTOP=0` turns the hold off
   with the rest of the backstop. Rules: `loom-daemon/src/judge_backstop.rs`,
   `cli/pr_lease.rs`, `step_dispatch/hold_release.rs`.
 - **A Judge the timeout kills is still counted (#11931).** The role runner

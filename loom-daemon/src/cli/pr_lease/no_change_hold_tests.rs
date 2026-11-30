@@ -340,7 +340,7 @@ fn backstop_clear_lifts_the_daemons_hold_with_the_records() {
     assert_eq!(
         label_writes(dir.path()),
         vec![
-            "api -X DELETE repos/acme/widgets/issues/77/labels -f names[]=loom:operator --silent"
+            "api -X DELETE repos/acme/widgets/issues/77/labels/loom%3Aoperator --silent"
                 .to_string()
         ]
     );
