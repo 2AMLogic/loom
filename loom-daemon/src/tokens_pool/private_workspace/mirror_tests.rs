@@ -591,7 +591,7 @@ fn a_config_this_module_never_wrote_refuses_the_fetch_before_git_runs() {
 // --- Session wiring --------------------------------------------------------
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
+#[serial_test::serial]
 fn refreshing_a_session_skips_unproved_mirrors_without_creating_anything() {
     let _fork = tests::fork_guard();
     let root = tempfile::tempdir().unwrap();

@@ -294,9 +294,12 @@ pub(crate) enum ForgeAction {
         #[arg(long)]
         required_only: bool,
 
-        /// No early RED (#12011): a failing check is RED only once nothing
-        /// is still pending; until then the wait stays pending (→ TIMEOUT).
-        /// For a changes-requested verdict that must name the failing test.
+        /// No early RED (#12011): a failing check waits only while its job
+        /// log cannot be read — a non-Actions failure waits until nothing is
+        /// still pending; an Actions failure is RED at once, its completed
+        /// job's log being readable mid-run (#15946). Until then the wait
+        /// stays pending (→ TIMEOUT). For a changes-requested verdict that
+        /// must name the failing test.
         #[arg(long)]
         settle_red: bool,
 
@@ -346,12 +349,12 @@ pub(crate) enum ForgeAction {
     /// lease (`LOOM_LEASE_TTL_MINUTES`), remote `feature/issue-N` branch.
     ///
     /// Exits `0` BLOCKED with the reason token on stdout (`OPEN_PR #X` /
-    /// `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `BUILDING` /
+    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRIAGE` / `BUILDING` /
     /// `LEASE_ALREADY_HELD <host> <sweep-id>` /
     /// `BRANCH_EXISTS feature/issue-N`), `1` verified safe to claim, `5`
-    /// fail closed (a leg could not answer — NOT an all-clear), `3` Gitea
-    /// decline. `--force-claim` overrides the label/lease/branch legs only —
-    /// it never overrides `OPEN_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN` or
+    /// when the probe cannot establish a verdict. GitHub and Gitea use the
+    /// same verdicts. `--force-claim` overrides the label/lease/branch legs only —
+    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN` or
     /// `OPERATOR`.
     #[command(name = "check-claim")]
     CheckClaim {
@@ -583,10 +586,10 @@ pub(crate) enum ForgeAction {
     /// is `<file>`'s diff in PR `<pr>` nothing but a version-string change?
     /// Champion's `critical-files` criterion's version-only carve-out (#6147).
     ///
-    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the six
+    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the five
     /// version-bearing files (`package.json`, `mcp-loom/package.json`,
     /// `mcp-loom/package-lock.json`, `loom-daemon/Cargo.toml`,
-    /// `loom-api/Cargo.toml`, `Cargo.lock`), the paginated
+    /// `Cargo.lock`), the paginated
     /// `pulls/<pr>/files` read succeeded, the file carries a non-empty
     /// `patch`, and every changed line is the version line. Every other
     /// outcome — a forge error, unparseable JSON, the file absent, no
@@ -1673,6 +1676,10 @@ mod write_target_tests {
         });
         assert_eq!(write_target(&revoke), Some(None));
         assert_eq!(write_target(&mq(Mq::Mode)), None, "mode is a read");
+        let forecast = mq(Mq::Forecast {
+            repo: Some("acme/w".into()),
+        });
+        assert_eq!(write_target(&forecast), None, "forecast only reads (#16047)");
     }
 
     /// #10256: the deferred slot still parses every verb, and a full build
@@ -1721,7 +1728,7 @@ mod write_target_tests {
                     .find_subcommand("forge")
                     .and_then(|f| f.find_subcommand("merge-queue"))
                     .expect("forge merge-queue is registered");
-                ["mode", "reconcile", "handoff", "step", "revoke"]
+                ["mode", "reconcile", "handoff", "step", "revoke", "forecast"]
                     .into_iter()
                     .filter(|verb| mq.find_subcommand(verb).is_none())
                     .collect::<Vec<_>>()

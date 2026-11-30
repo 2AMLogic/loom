@@ -205,6 +205,7 @@ impl ForgeAction {
                 MergeQueueCmd::Mode
                 | MergeQueueCmd::Preflight { .. }
                 | MergeQueueCmd::Status { .. }
+                | MergeQueueCmd::Forecast { .. }
                 | MergeQueueCmd::Enqueue { .. }
                 | MergeQueueCmd::Dequeue { .. }
                 | MergeQueueCmd::Reconcile { .. }

@@ -216,12 +216,42 @@ fn sweep_identity_precedence() {
 #[test]
 fn the_lease_body_starts_with_its_marker_and_a_renewal_changes_it() {
     let me = who(Role::Doctor, "s");
-    let first = lease_body(&me, 7, None);
+    let first = lease_body(&me, 7, None, None);
     assert_eq!(first.lines().next(), Some(me.lease_marker().as_str()));
     assert!(!first.contains("loom:provenance"));
-    let renewed = lease_body(&me, 7, Some(now()));
+    let renewed = lease_body(&me, 7, Some(now()), None);
     assert_ne!(first, renewed);
     assert_eq!(parse_record(&renewed), Some(Record::Lease(me)));
+}
+
+/// #15967: a Doctor lease's claim-time head rides the marker as a fifth token
+/// past `step=`, and the renewer keeps it on every renewal.
+#[test]
+fn a_doctor_lease_keeps_its_claim_time_head_through_renewal() {
+    let mut me = who(Role::Doctor, "s");
+    me.step = Some(StepRole::Doctor);
+    let marker = me.lease_marker_at(Some(HEAD));
+    assert_eq!(
+        marker,
+        format!(
+            "<!-- loom:pr-lease role=doctor host={} sweep=s step=doctor head={HEAD} -->",
+            me.host
+        )
+    );
+    assert_eq!(lease_marker_without_head(&me), me.lease_marker());
+    assert_eq!(
+        parse_record(&marker),
+        Some(Record::Lease(me.clone())),
+        "identity ignores the head"
+    );
+    assert_eq!(lease_head(&marker).as_deref(), Some(HEAD));
+    let renewed = lease_body(&me, 7, Some(now()), Some(HEAD));
+    assert_eq!(renewed.lines().next(), Some(marker.as_str()));
+    assert_eq!(lease_head(&renewed).as_deref(), Some(HEAD));
+}
+
+fn lease_marker_without_head(me: &Identity) -> String {
+    me.lease_marker_at(None)
 }
 
 // ---- renewer ------------------------------------------------------------
@@ -501,7 +531,10 @@ const AUTHOR: &str =
 /// `<dir>/checks` the head's check runs; without them both are unreadable.
 /// `<dir>/fail_reads` (`<lo> <hi>`) fails the comment reads numbered `lo..=hi`
 /// (from 0, the pre-check) as a throttled forge would, and `<dir>/fail_patch`
-/// fails every PATCH after recording it.
+/// fails every PATCH after recording it. `<dir>/labels` logs every label
+/// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
+/// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/bodies` holds the full body of every POST.
 /// Every call runs under a lock, so claimants on several threads see one
 /// consistent comment list, as they would on the forge.
 fn fake_gh(dir: &Path) -> PathBuf {
@@ -513,6 +546,11 @@ D="{d}"
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
 trap 'rmdir "$D/lock"' EXIT
 case " $* " in
+  *"/issues/"*"/labels"*)
+    echo "$*" >> "$D/labels"
+    [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
+    exit 0 ;;
   *" POST "*)
     [ -f "$D/fail_post_ratelimit" ] && {{
       echo 'gh: API rate limit exceeded for installation ID 151241341 (HTTP 403)' >&2
@@ -529,6 +567,7 @@ case " $* " in
     id=$(cat "$D/next"); echo $((id + 1)) > "$D/next"
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows"
     echo "$first" >> "$D/posted"
+    printf '%s\n--\n' "$body" >> "$D/bodies"
     echo "$id" ;;
   *" DELETE "*)
     echo "$*" >> "$D/deleted"
@@ -1006,7 +1045,7 @@ fn a_released_row_no_longer_reads_as_a_held_claim() {
     // The fake `gh` keeps only a row's first line; restore the full body
     // the real forge holds (claim prose plus a renewal line) so the release
     // is observed against a live-shaped row. The claim's post took id 500.
-    let live = lease_body(&a, 77, Some(Utc::now()));
+    let live = lease_body(&a, 77, Some(Utc::now()), None);
     let json = live
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
@@ -1983,6 +2022,11 @@ fn all_clears_only_what_check_would_answer_held_backstop() {
 
 #[path = "release_skip_tests.rs"]
 mod release_skip;
+
+// ---- the per-head bound: the operator hold (#15967) ----------------------
+
+#[path = "no_change_hold_tests.rs"]
+mod no_change_hold;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.

@@ -41,6 +41,13 @@
 # lacks its label (#10605). Companion labels a verdict ADDS (loom:ci-failure,
 # loom:merge-conflict on a changes-requested) stay with the caller.
 #
+# READ-AFTER-WRITE LAG (#15992): right after the post, a re-read of the PR's
+# comments can succeed and still not list the new comment. `verdict-reconcile`
+# re-reads with a bounded backoff for it; if it is still not listed, this
+# script exits 8 saying the verdict IS posted and naming the two verdict verbs
+# to run a little later — never a re-run of this command, whose dedupe read
+# would be just as blind and would post a duplicate verdict comment.
+#
 # What this script deliberately does NOT do: decide FRESH/STALE/
 # UNVERIFIABLE — that reasoning, and the marker FORMAT it depends on, stays
 # single-sourced in verdict-staleness-guard.sh; this script's job is only to
@@ -560,7 +567,7 @@ if [[ "$VERDICT" == "approved" ]]; then
   PENDING_NEXT="Nothing was posted. Do NOT add loom:pr: release your claim, leave loom:review-requested, and re-evaluate once CI settles on this head."
   case "$CI_TOKEN" in
     LOOM-CHECKS-GREEN|LOOM-CHECKS-NONE) [[ -n "$CI_SHA" && "$CI_SHA" == "$SHA"* ]] || ci_refuse "checks were read for ${CI_SHA:-an unknown head}, not the reviewed head $SHA" "$PENDING_NEXT" 5 ;;
-    LOOM-CHECKS-RED) ci_refuse "a check on $SHA is failing (required or not — an all-CI policy refuses both)" "Nothing was posted. Follow judge.md \"When CI Fails\" / judge-ci-red.md (finished run, named test, flake route) before any changes-requested (loom:ci-failure); if the only failure is an external approval-required workflow, point at the operator rather than the Doctor." 6 ;;
+    LOOM-CHECKS-RED) ci_refuse "a check on $SHA is failing (required or not — an all-CI policy refuses both)" "Nothing was posted. Follow judge.md \"When CI Fails\" / judge-ci-red.md (readable job log, named test, flake route) before any changes-requested (loom:ci-failure); if the only failure is an external approval-required workflow, point at the operator rather than the Doctor." 6 ;;
     LOOM-CHECKS-TIMEOUT|LOOM-CHECKS-NO-RUN) ci_refuse "checks on $SHA are pending (or empty while contexts are required; NO-RUN = no Actions run at all, likely a skip-CI marker, #11389)" "$PENDING_NEXT" 5 ;;
     LOOM-CHECKS-HEAD-MOVED) ci_refuse "the PR head moved during inspection" "$PENDING_NEXT" 5 ;;
     LOOM-CHECKS-ERROR) ci_refuse "the checks could not be read" "$PENDING_NEXT" 5 ;;
@@ -761,12 +768,30 @@ superseded_approval() {
   echo "post-verdict.sh: the approval on PR #$PR was SUPERSEDED by a concurrent changes-requested verdict at the same head; it does not stand: $1" >&2
   exit 7
 }
+# #15992: the reconcile re-read SUCCEEDED and did not list this caller's own
+# verdict comment, even after the verb's bounded re-reads — the forge's
+# read-after-write lag (a listing read right after the post can still come
+# back without it). The comment IS on the forge, so re-running this command is
+# exactly wrong: inside the lag its dedupe read is just as blind, returns
+# PROCEED, and posts a second identical verdict (PR #14046 got two). The
+# remedy is the verdict verbs alone, once the lag clears: the reconcile first
+# (it withdraws a duplicate, or reports a superseding verdict), and the labels
+# only when it exits 0. $1 = the verb's answer, $2 = what became of the approval.
+own_verdict_not_visible() {
+  printf 'post-verdict.sh: the %s verdict on PR #%s IS POSTED (comment nonce %s) — do NOT post it again. A re-read of the PR'"'"'s comments succeeded but did not list it yet (#15992, read-after-write lag on the forge): %s\n' "$VERDICT" "$PR" "$NONCE" "${1:0:300}" >&2
+  echo "$2. Do NOT re-run this command now: inside the lag its dedupe read is just as blind and would post a duplicate verdict comment. Wait ~2 min, then run only these (the labels only when the reconcile exits 0):" >&2
+  printf '  loom-daemon forge verdict-reconcile %s --repo %s --verdict %s --sha %s --seen-opposite %s --seen-same-max-id %s --nonce %s &&\n  loom-daemon forge verdict-labels %s --repo %s --verdict %s%s\n' "$PR" "$REPO" "$VERDICT" "$SHA" "$SEEN_OPP" "$SEEN_SAME" "$NONCE" "$PR" "$REPO" "$VERDICT" "${VL_SHA_ARGS[*]+ --sha $SHA}" >&2
+}
 SEEN_OPP=0 SEEN_SAME=0; [[ "$VG_OUT" =~ seen-opposite=([0-9]+) ]] && SEEN_OPP="${BASH_REMATCH[1]}"; [[ "$VG_OUT" =~ seen-same-max-id=([0-9]+) ]] && SEEN_SAME="${BASH_REMATCH[1]}"
 RC_RC=0; RC_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC_RC=$?
 case "$RC_RC:$RC_OUT" in
   "0:LOOM-VERDICT-RECONCILE STABLE"*|"0:LOOM-VERDICT-RECONCILE PREVAILS"*) ;; # PREVAILS: our labels below win over a rival approval's
   "12:LOOM-VERDICT-RECONCILE DUPLICATE"*) echo "post-verdict.sh: an identical $VERDICT verdict landed first on PR #$PR at $SHA; this duplicate comment was withdrawn and no labels were touched (#10581): $RC_OUT" >&2; exit 0 ;;
   "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC_OUT" ;;
+  # Same UNREAD family as a failed read below, but the comment IS posted: never advise re-running this command for it (#15992).
+  "1:LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE"*)
+     if [[ "$VERDICT" == "approved" ]]; then own_verdict_not_visible "$RC_OUT" "The approval is NOT live (no loom:pr applied)"; exit 8; fi
+     own_verdict_not_visible "$RC_OUT" "Its changes-requested label is applied below (the safe side); the cross-host arbitration itself is still pending" ;; # changes-requested: labels below, the safe side
   *) printf 'post-verdict.sh: %s verdict on PR #%s posted, but the cross-host reconcile was unconfirmed (#10581): %s\n' "$VERDICT" "$PR" "${RC_OUT:0:300}" >&2
      [[ "$VERDICT" == "approved" ]] && { echo "The approval is NOT live (no loom:pr applied). Re-run this command; the gate dedupes the comment and retries the arbitration." >&2; exit 8; } ;; # changes-requested: labels below, the safe side
 esac
@@ -791,7 +816,13 @@ if [[ "$VERDICT" == "approved" ]]; then
        if [[ "$DEL_RC" -ne 0 ]]; then
          WITHDRAWN="loom:pr could NOT be withdrawn (the DELETE failed), so the unconfirmed approval may still be actionable. Remove it now: gh pr edit $PR --repo $REPO --remove-label loom:pr"
        fi
-       echo "post-verdict.sh: the approval on PR #$PR was posted and labelled, but the post-label re-arbitration was unconfirmed (#10581): ${RC2_OUT:0:300}. $WITHDRAWN. Re-run this command." >&2; exit 8 ;;
+       if [[ "$RC2_OUT" == "LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE"* ]]; then
+         # #15992: the approval comment IS posted (this re-read succeeded without listing it), so the remedy is the verdict verbs later — never this command again.
+         own_verdict_not_visible "$RC2_OUT" "$WITHDRAWN"
+       else
+         echo "post-verdict.sh: the approval on PR #$PR was posted and labelled, but the post-label re-arbitration was unconfirmed (#10581): ${RC2_OUT:0:300}. $WITHDRAWN. Re-run this command." >&2
+       fi
+       exit 8 ;;
   esac
 fi
 

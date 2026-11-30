@@ -448,6 +448,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge merge-queue mode",
     "forge merge-queue preflight",
     "forge merge-queue status",
+    "forge merge-queue forecast",
     "forge merge-queue enqueue",
     "forge merge-queue dequeue",
     "forge merge-queue reconcile",

@@ -35,6 +35,13 @@
 //!   `updated_at`, at most [`MAX_MARKER_READS`] reads per tick. The read
 //!   fails open: a held PR without its records is drawn, and the pre-claim
 //!   still stands it down.
+//! - **the per-head bound's release** (#15967, [`super::hold_release`]): the
+//!   trusted comments of the open PRs carrying `loom:operator` (the same
+//!   cache), and for one whose hold record names the PR's current head the
+//!   head's CI fingerprint, at most [`super::hold_release::MAX_HOLD_RELEASE_READS`]
+//!   fresh reads per repo per tick. A hold whose head moved, or whose CI
+//!   state changed, is lifted in place: the label comes off and the record
+//!   is marked, so the PR gets one more look.
 //!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
@@ -114,6 +121,9 @@ pub struct Gathered {
     /// The item listing failed and the rows are the last good one
     /// ([`LAST_GOOD_TTL`] old at most).
     pub stale_listing: bool,
+    /// The repo's review lane is parked on this cause (#15971): its Judge
+    /// and Doctor steps leave the pool.
+    pub parked: Option<super::review_lane_park::Cause>,
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -722,7 +732,7 @@ fn backstop_cache() -> &'static Mutex<BackstopCache> {
 /// The trusted comments of PR `pr` of `slug` cached for its row's
 /// `updated_at` ([`pull_markers`]' cache rule), for the backstop check
 /// (#15097); `None` when not cached. The lock is held for the lookup only.
-fn backstop_comments_cached(
+pub(super) fn backstop_comments_cached(
     slug: &str,
     pr: u32,
     updated_at: &Option<String>,
@@ -739,7 +749,7 @@ fn backstop_comments_cached(
 /// for its row's `updated_at` (#15097); `None` when they cannot be read (the
 /// step is drawn). The lock is held for the insert only, never across the
 /// comment read.
-fn backstop_comments_read(
+pub(super) fn backstop_comments_read(
     slug: &str,
     root: &Path,
     pr: u32,
@@ -834,6 +844,7 @@ pub struct Listed {
     items: Vec<Item>,
     pulls_complete: bool,
     stale_listing: bool,
+    parked: Option<super::review_lane_park::Cause>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -1047,7 +1058,37 @@ pub fn list(
             );
         }
     }
-    snapshot.note_live_reads(landed_reads, marker_reads + backstop_reads.get(), ci_fallbacks.get());
+    // #15967: the per-head bound's own `loom:operator` hold lifts on a new
+    // head or a change in the head's CI state — exactly one more look.
+    let (holds_lifted, hold_reads) = super::hold_release::release_holds(
+        &slug,
+        root,
+        &rows,
+        &heads,
+        Path::new(&gh_bin),
+        Instant::now(),
+    );
+    if holds_lifted > 0 {
+        log::debug!(
+            "work_finder: {slug}: {holds_lifted} no-change hold(s) released for one more look"
+        );
+    }
+    // #15971: the repo-level breaker over those holds — once one cause holds
+    // enough of the repo's PRs, its Judge and Doctor steps are parked and one
+    // operator item names the cause.
+    let parked = super::review_lane_park::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        main_red,
+        stale_listing,
+    );
+    snapshot.note_live_reads(
+        landed_reads,
+        marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
+        ci_fallbacks.get(),
+    );
     let released: HashSet<u32> = rows
         .iter()
         .filter(|r| r.is_pull_request && has(&r.labels, "loom:auto-merge-ok"))
@@ -1098,6 +1139,7 @@ pub fn list(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     }))
 }
 
@@ -1118,6 +1160,7 @@ pub fn finish(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1138,6 +1181,7 @@ pub fn finish(
         inputs: draw,
         pulls_complete,
         stale_listing,
+        parked,
     }
 }
 

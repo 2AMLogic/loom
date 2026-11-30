@@ -22,7 +22,17 @@ use std::rc::Rc;
 const ENGINE: &str = "engine-a";
 const IMAGE: &str = "example/private-session:pinned";
 const CONTAINER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ORIGINAL_IMAGE_ID: &str =
+    "sha256:abababababababababababababababababababababababababababababababab";
 const OTHER_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementFailure {
+    Create,
+    Start,
+    Control,
+    RemoveOriginal,
+}
 
 /// One fake engine: containers and volumes as `docker inspect` would report
 /// them, the local images, and every call made against it.
@@ -58,6 +68,20 @@ struct Engine {
     /// What the sealed-bundle probe of a configured override image prints
     /// (#14451); `None` fails the probe.
     probe_output: Option<String>,
+    /// `docker pull` fails: the image is neither local nor obtainable (#14112).
+    pull_fails: bool,
+    /// The control-provisioning helper run fails (#14112).
+    provision_fails: bool,
+    /// Stage of an idle seat replacement at which Docker refuses the operation.
+    replacement_failure: Option<ReplacementFailure>,
+    /// A worker appears in the seat while an image is being pulled: the seat
+    /// changed between a roll's two looks at it (#14112).
+    busy_after_pull: bool,
+    /// Per-container `private-workspace capabilities` answers (#15397): a
+    /// container (by name or id) absent here reports the current-image
+    /// answer (`sealed_trust` true); `false` simulates a session image that
+    /// predates sealed support.
+    sealed_trust: BTreeMap<String, bool>,
     calls: Vec<Vec<String>>,
     created: u32,
 }
@@ -161,20 +185,45 @@ impl Engine {
                     bail!("Docker image failed (exit status: 1)")
                 }
             }
+            ["pull", image] => {
+                if self.pull_fails {
+                    bail!("fake Docker: pull failed");
+                }
+                self.images.push((*image).to_owned());
+                if self.busy_after_pull {
+                    let name = self.containers.keys().next().cloned();
+                    if let Some(processes) = name.as_deref().and_then(|n| self.processes.get_mut(n))
+                    {
+                        processes.push("codex exec".into());
+                    }
+                }
+                Ok(String::new())
+            }
             ["start", _] if self.start_times_out => Err(docker_cli::DockerTimedOut {
                 subcommand: "start".into(),
                 secs: docker_cli::DOCKER_CALL_TIMEOUT.as_secs(),
             }
             .into()),
-            ["start", container] => {
+            ["rename", target, new_name] => {
+                let name = self.find_name(target).context("no such container")?;
+                anyhow::ensure!(!self.containers.contains_key(*new_name), "name in use");
+                let mut state = self.containers.remove(&name).unwrap();
+                state["Name"] = json!(format!("/{new_name}"));
+                self.containers.insert((*new_name).to_owned(), state);
+                if let Some(processes) = self.processes.remove(&name) {
+                    self.processes.insert((*new_name).to_owned(), processes);
+                }
+                Ok(String::new())
+            }
+            ["start", target] => {
+                let container = self.find_name(target).context("no such container")?;
                 let state = self
                     .containers
-                    .get_mut(*container)
+                    .get_mut(&container)
                     .context("no such container")?;
                 if !self.start_dies {
                     state["State"]["Running"] = json!(true);
-                    self.processes
-                        .insert((*container).to_owned(), idle_processes());
+                    self.processes.insert(container, idle_processes());
                 }
                 Ok(String::new())
             }
@@ -184,6 +233,9 @@ impl Engine {
                 .context("fake Docker: bundle probe failed"),
             ["run", rest @ ..] if rest.contains(&"--rm") => {
                 if rest.ends_with(&["private-workspace", "provision-controls"]) {
+                    if self.provision_fails && !rest.contains(&ORIGINAL_IMAGE_ID) {
+                        bail!("Docker run failed (fake: provisioning)");
+                    }
                     Ok(json!({"protocol": PROTOCOL, "status": "ready"}).to_string())
                 } else {
                     // The fresh-volume `chown` initializer.
@@ -191,12 +243,29 @@ impl Engine {
                 }
             }
             ["run", rest @ ..] => {
+                if self.replacement_failure == Some(ReplacementFailure::Create) {
+                    bail!("Docker run failed (fake: create)");
+                }
                 let run = parse_run(rest);
+                anyhow::ensure!(!self.containers.contains_key(&run.name), "name in use");
+                assert!(
+                    self.containers
+                        .values()
+                        .all(|c| c["State"]["Running"] == false
+                            || !run.mounts.iter().any(|m| (m["Destination"] == ROOT
+                                || m["Destination"] == PROFILE)
+                                && c["Mounts"].as_array().unwrap().contains(m))),
+                    "two running owners of a workspace volume or profile"
+                );
                 self.created += 1;
                 let id = format!("{:0>64}", format!("c{}", self.created));
                 let name = run.name.clone();
-                let container = run.inspect(&id, true);
+                let start_failed = self.replacement_failure == Some(ReplacementFailure::Start);
+                let container = run.inspect(&id, !start_failed);
                 self.containers.insert(name.clone(), container);
+                if start_failed {
+                    bail!("Docker run failed (fake: container created but failed to start)");
+                }
                 self.processes.insert(name, idle_processes());
                 Ok(id)
             }
@@ -205,6 +274,11 @@ impl Engine {
             }
             ["exec", target, "loom-daemon", "private-workspace", "control"] => {
                 // Addressed by immutable id, never by name.
+                if self.replacement_failure == Some(ReplacementFailure::Control)
+                    && *target != CONTAINER_ID
+                {
+                    bail!("replacement control probe failed");
+                }
                 assert_eq!(target.len(), 64, "control probe must address the container id");
                 self.find(target).context("no such container")?;
                 let profile = self
@@ -221,6 +295,16 @@ impl Engine {
                     managed: true,
                 };
                 Ok(serde_json::to_string(&report)?)
+            }
+            ["exec", target, "loom-daemon", "private-workspace", "capabilities"] => {
+                // #15397: addressed by immutable id like the control probe,
+                // and the default answer is a current image.
+                assert_eq!(target.len(), 64, "capabilities probe must address the container id");
+                let supported = self
+                    .find_name(target)
+                    .map(|name| self.sealed_trust.get(&name).copied().unwrap_or(true))
+                    .unwrap_or(true);
+                Ok(json!({"sealed_trust": supported}).to_string())
             }
             ["exec", rest @ ..] if rest.contains(&"prepare") => {
                 Ok(json!({"protocol": PROTOCOL, "revision": "a".repeat(40)}).to_string())
@@ -251,7 +335,14 @@ impl Engine {
                 self.processes.remove(&name);
                 Ok(String::new())
             }
-            ["rm", container] => {
+            ["rm", container] | ["rm", "-f", container] => {
+                if self.replacement_failure == Some(ReplacementFailure::RemoveOriginal)
+                    && self
+                        .find(container)
+                        .is_some_and(|c| c["Id"] == CONTAINER_ID)
+                {
+                    bail!("Docker rm failed (fake)");
+                }
                 let name = self.find_name(container).context("no such container")?;
                 self.containers.remove(&name);
                 self.processes.remove(&name);
@@ -270,7 +361,8 @@ impl Engine {
                 Some(match args.as_slice() {
                     ["start", c] => format!("start {c}"),
                     ["stop", .., c] => format!("stop {c}"),
-                    ["rm", c] => format!("rm {c}"),
+                    ["rename", c, name] => format!("rename {c} {name}"),
+                    ["rm", c] | ["rm", "-f", c] => format!("rm {c}"),
                     ["volume", "create", .., v] => format!("volume create {v}"),
                     ["volume", "rm", v] => format!("volume rm {v}"),
                     ["run", rest @ ..] if rest.contains(&"--rm") => {
@@ -359,6 +451,7 @@ impl Run {
     fn inspect(&self, id: &str, running: bool) -> Value {
         json!({
             "Id": id,
+            "Image": ORIGINAL_IMAGE_ID,
             "Name": format!("/{}", self.name),
             "State": {"Running": running, "Restarting": false, "Paused": false},
             "ExecIDs": null,
@@ -536,7 +629,11 @@ impl Env {
         f(&mut self.engine.borrow_mut());
     }
     fn seed_container(&self, id: &str, running: bool) {
-        let container = session_container(&self.config, id, running, IMAGE);
+        self.seed_container_on(id, running, IMAGE);
+    }
+    /// [`Env::seed_container`] with the seat created from `image` (#14112).
+    fn seed_container_on(&self, id: &str, running: bool, image: &str) {
+        let container = session_container(&self.config, id, running, image);
         self.with(|e| {
             e.containers
                 .insert(self.config.container.clone(), container);
@@ -601,6 +698,10 @@ impl Env {
     }
     fn held(&self) -> bool {
         session_hold::held_across(std::slice::from_ref(&self.account.credential_reference))
+    }
+    /// An unattended image roll of alice's seat onto `image` (#14112).
+    fn roll_to(&self, image: &str) -> Result<Rolled> {
+        roll(self.workspace.path(), "alice", image, &|| Ok(()))
     }
 }
 
@@ -1180,7 +1281,7 @@ fn a_wedged_start_surfaces_the_typed_timeout_and_releases_the_lease() {
     // The reconcile pass keys on this type to end the pass as Docker-unavailable.
     assert!(error.downcast_ref::<docker_cli::DockerTimedOut>().is_some(), "{error:#}");
     // The flock went with the failed recovery; the account is not wedged.
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 #[test]
@@ -1347,7 +1448,7 @@ fn session_recover_follows_the_job_guard_policy_and_scopes_every_clone() {
         Some("LOOM_PRIVATE_REPOSITORY=https://forge.example/a/c")
     );
     // The lease went with the finished call; the account is not wedged.
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 /// #14433: `recover --publish` for a GitHub clone with no write credential
@@ -2003,7 +2104,7 @@ fn rebind_keeps_the_registration_when_the_worker_refuses_a_wrong_repository() {
     assert!(message(&error).contains("wrong repository"), "{error:#}");
     assert_eq!(registered(&env), [OLD_URL]);
     assert_eq!(destructive(&env), Vec::<String>::new());
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 // ---- #14451: accounts.session.image / extraMounts on a private-clone seat ----
@@ -2364,13 +2465,518 @@ fn without_the_configuration_a_private_start_is_unchanged() {
     env.seed_volume();
     let status = operator_start(&env, None).unwrap();
     let runs = created_runs(&env);
-    assert_eq!(runs[0].image, crate::tokens_pool::session_lifecycle::DEFAULT_SESSION_IMAGE);
+    assert_eq!(runs[0].image, release());
     assert_eq!(runs[0].mounts.len(), 2 + bundle::PROFILE_CONTROLS.len());
     assert!(!runs[0].labels.contains_key("loom.extra-mounts"));
     assert_eq!(probes(&env), 0);
     assert!(status.extra_mounts.is_empty());
     let text = std::fs::read_to_string(env.dir.join("workspace.json")).unwrap();
     assert!(!text.contains("extra_mounts") && !text.contains("session_image"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #14112: the seat's image follows the daemon's release.
+// ---------------------------------------------------------------------------
+
+const LEGACY_LATEST: &str = "ghcr.io/2amlogic/loom-worker-session:latest";
+
+/// The release image of the daemon under test.
+fn release() -> String {
+    crate::tokens_pool::session_lifecycle::release_session_image(
+        crate::tokens_pool::session_lifecycle::DAEMON_RELEASE_TAG,
+    )
+}
+
+#[test]
+#[serial]
+fn a_private_start_without_an_image_uses_the_daemons_release_image() {
+    use crate::tokens_pool::session_lifecycle::{DAEMON_RELEASE_TAG, DEFAULT_SESSION_IMAGE};
+    let env = setup();
+    env.seed_volume();
+    let status = operator_start(&env, None).unwrap();
+    // The tag the release workflow publishes, never the mutable `:latest`.
+    assert!(release().ends_with(DAEMON_RELEASE_TAG), "{}", release());
+    assert_ne!(release(), DEFAULT_SESSION_IMAGE);
+    assert_eq!(created_runs(&env)[0].image, release());
+    // The stock image is not recorded as a configured one: `recover` of a
+    // missing stock seat still refuses to invent an image.
+    assert_eq!(recorded(&env).session_image, None);
+    assert_eq!(status.image.as_deref(), Some(release().as_str()));
+    assert_eq!(status.expected_image.as_deref(), Some(release().as_str()));
+    // A plain start never swaps a running seat's image, not even for an
+    // explicit one: that takes a stop first.
+    let error = operator_start(&env, Some(IMAGE)).unwrap_err();
+    assert!(message(&error).contains("session image differs"), "{error:#}");
+}
+
+#[test]
+#[serial]
+fn private_status_names_the_expected_image_beside_the_running_one() {
+    let read = |env: &Env| status(env.workspace.path(), "alice").unwrap();
+    // A seat a roll left behind: the two differ, and the difference is reported.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    let stale = read(&env);
+    assert_eq!(stale.image.as_deref(), Some(LEGACY_LATEST));
+    assert_eq!(stale.expected_image.as_deref(), Some(release().as_str()));
+    assert_eq!(stale.image_difference(), Some((LEGACY_LATEST, release().as_str())));
+    let json = serde_json::to_value(&stale).unwrap();
+    assert_eq!(json["image"], LEGACY_LATEST);
+    assert_eq!(json["expected_image"], release().as_str());
+    // On the release image, as Docker records it with the pull's digest
+    // (#13479): expected and running agree.
+    env.seed_container_on(CONTAINER_ID, true, &format!("{}@sha256:{}", release(), "a".repeat(64)));
+    let current = read(&env);
+    assert_eq!(current.expected_image.as_deref(), Some(release().as_str()));
+    assert_eq!(current.image_difference(), None);
+    // A recorded override is what the seat is expected on.
+    let env = setup();
+    env.seed_volume();
+    env.with(|e| e.images.push(DERIVED.into()));
+    let mut config = env.config.clone();
+    config.session_image = Some(DERIVED.into());
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+    env.seed_container_on(CONTAINER_ID, true, DERIVED);
+    let pinned = read(&env);
+    assert_eq!(pinned.expected_image.as_deref(), Some(DERIVED));
+    assert_eq!(pinned.image_difference(), None, "matching configured digest pin");
+    env.seed_container_on(CONTAINER_ID, true, OTHER_DERIVED);
+    assert_eq!(read(&env).image_difference(), Some((OTHER_DERIVED, DERIVED)));
+    // An image outside the stock repositories expects itself.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let explicit = read(&env);
+    assert_eq!(explicit.expected_image.as_deref(), Some(IMAGE));
+    // No container and nothing recorded: unknown, not the release image.
+    let env = setup();
+    let unknown = read(&env);
+    assert_eq!(unknown.image, None);
+    assert_eq!(unknown.expected_image, None);
+    assert_eq!(unknown.image_difference(), None);
+}
+
+#[test]
+#[serial]
+fn an_explicit_stock_tag_or_digest_follows_the_release() {
+    use crate::tokens_pool::session_lifecycle::SESSION_IMAGE_REPOSITORY;
+
+    for image in [
+        format!("{SESSION_IMAGE_REPOSITORY}:0.20.30"),
+        format!("{SESSION_IMAGE_REPOSITORY}@sha256:{}", "a".repeat(64)),
+    ] {
+        let env = setup();
+        env.seed_volume();
+        let started = operator_start(&env, Some(&image)).unwrap();
+        assert_eq!(started.image_difference(), Some((image.as_str(), release().as_str())));
+        assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Recreated);
+        assert_eq!(created_runs(&env).last().unwrap().image, release());
+    }
+}
+
+#[test]
+#[serial]
+fn an_idle_seat_on_a_stale_stock_image_is_recreated_on_the_release_image_and_keeps_everything() {
+    for stale in [
+        LEGACY_LATEST,
+        "ghcr.io/rjwalters/loom-worker-session:latest",
+    ] {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, stale);
+        let profile = env.config.profile.clone();
+        let before = (
+            std::fs::read_to_string(env.dir.join("workspace.json")).unwrap(),
+            std::fs::read_to_string(profile.join("auth.json")).unwrap(),
+            env.engine().volumes.clone(),
+        );
+        assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Recreated);
+        let calls = env.engine().calls.clone();
+        let first = |verb: &str| {
+            calls
+                .iter()
+                .position(|call| call.first().is_some_and(|arg| arg == verb))
+                .unwrap_or_else(|| panic!("no `{verb}` call in {calls:?}"))
+        };
+        assert!(first("pull") < first("stop"), "{calls:?}");
+        assert!(first("stop") < first("run"), "{calls:?}");
+        assert_eq!(
+            env.mutations(),
+            [
+                format!("stop {CONTAINER_ID}"),
+                format!("rename {CONTAINER_ID} {}-previous-{CONTAINER_ID}", env.config.container),
+                "run --rm provision-controls".into(),
+                format!("run {}", release()),
+                "exec setup".into(),
+                "exec control".into(),
+                format!("rm {CONTAINER_ID}"),
+            ]
+        );
+        assert_eq!(env.engine().containers.len(), 1);
+        // The account volume (and every clone on it), the credentials and
+        // the seat's record are exactly as they were; no `prepare` ran.
+        assert_eq!(
+            (
+                std::fs::read_to_string(env.dir.join("workspace.json")).unwrap(),
+                std::fs::read_to_string(profile.join("auth.json")).unwrap(),
+                env.engine().volumes.clone(),
+            ),
+            before
+        );
+        assert!(calls.iter().all(|c| !c.iter().any(|a| a == "prepare")));
+        let state = env.engine().containers[&env.config.container].clone();
+        assert_ne!(state["Id"], CONTAINER_ID, "a fresh container");
+        assert_eq!(state["Config"]["Image"], release().as_str());
+        assert!(state["State"]["Running"] == true);
+        assert!(state["Mounts"].as_array().unwrap().iter().any(|m| {
+            m["Type"] == "volume" && m["Name"] == env.config.volume && m["Destination"] == ROOT
+        }));
+        docker::validate_settings(&env.config, &state).unwrap();
+        let status = status(env.workspace.path(), "alice").unwrap();
+        assert_eq!(status.image.as_deref(), Some(release().as_str()));
+        assert_eq!(status.expected_image.as_deref(), Some(release().as_str()));
+        // A second roll finds nothing to do and touches nothing.
+        let done = env.mutations().len();
+        assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Unchanged);
+        assert_eq!(env.mutations().len(), done);
+    }
+}
+
+#[test]
+#[serial]
+fn a_seat_a_job_or_worker_is_using_defers_its_roll_and_is_never_interrupted() {
+    // Another holder of the exclusive account lease (a job, a sweep, a
+    // lifecycle command): typed busy, and not one container call.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    let holder = lease::Lease::acquire(&env.dir).unwrap();
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.downcast_ref::<AccountBusy>().is_some(), "{error:#}");
+    assert_eq!(env.engine().calls, vec![vec!["info", "--format", "{{.ID}}"]]);
+    drop(holder);
+
+    // No lease names it, but a worker is alive inside the seat.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| {
+        e.processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.downcast_ref::<AccountBusy>().is_some(), "{error:#}");
+    assert_eq!(env.mutations(), Vec::<String>::new(), "{:?}", env.engine().calls);
+    assert_eq!(env.engine().containers[&env.config.container]["State"]["Running"], true);
+    // Nothing was pulled for a seat that could not be rolled.
+    assert!(!env.engine().calls.iter().any(|c| c[0] == "pull"));
+
+    // A live exec record under a durable job lease: the stale-lease refusal
+    // stands, and the seat is not touched either.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    save(&env.dir.join("job.json"), &stale_job(CONTAINER_ID)).unwrap();
+    let id = exec_id(1);
+    env.seed_exec(&id, exec_record(&id, CONTAINER_ID, true, json!(null), 99));
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+    assert!(env.dir.join("job.json").exists());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    env.with(|e| e.containers.get_mut(&env.config.container).unwrap()["ExecIDs"] = json!(null));
+    assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Recreated);
+    assert!(!env.dir.join("job.json").exists());
+
+    // A stopped seat is the recovery's, not the roll's: it is started in
+    // place, and a later pass rolls it once it runs.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, false, LEGACY_LATEST);
+    assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Unchanged);
+    assert_eq!(env.mutations(), Vec::<String>::new());
+}
+
+#[test]
+#[serial]
+fn a_roll_that_fails_after_the_pull_leaves_the_previous_container_intact() {
+    // The new image cannot provision the profile's controls.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.provision_fails = true);
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(message(&error).contains("Docker run failed"), "{error:#}");
+    assert!(
+        env.engine()
+            .calls
+            .iter()
+            .any(|c| c[0] == "pull" && c[1] == release()),
+        "the image was obtained first"
+    );
+    // The previous container is exactly as it was, and usable.
+    let state = env.engine().containers[&env.config.container].clone();
+    assert_eq!(state["Id"], CONTAINER_ID);
+    assert_eq!(state["Config"]["Image"], LEGACY_LATEST);
+    assert_eq!(state["State"]["Running"], true);
+    assert!(status(env.workspace.path(), "alice").unwrap().running);
+    assert!(env.recover(None).unwrap().running);
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+
+    // An operator hold appearing at the mutation boundary: the same.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    let error =
+        roll(env.workspace.path(), "alice", &release(), &|| Err(OperatorHeld.into())).unwrap_err();
+    assert!(error.downcast_ref::<OperatorHeld>().is_some(), "{error:#}");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    // The hold written by `stop` is honoured whatever the caller probes.
+    session_hold::write_hold(&env.config.profile, session_hold::now_unix_ms()).unwrap();
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.downcast_ref::<OperatorHeld>().is_some(), "{error:#}");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // The seat got busy between the roll's two looks at it: deferred, intact.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.busy_after_pull = true);
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.downcast_ref::<AccountBusy>().is_some(), "{error:#}");
+    assert!(env.mutations().is_empty());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    assert_eq!(env.engine().containers[&env.config.container]["State"]["Running"], true);
+}
+
+#[test]
+#[serial]
+fn an_unobtainable_release_image_is_reported_and_nothing_is_touched() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    env.with(|e| e.pull_fails = true);
+    let error = env.roll_to(&release()).unwrap_err();
+    assert!(error.downcast_ref::<ImageUnavailable>().is_some(), "{error:#}");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    assert_eq!(env.engine().containers[&env.config.container]["State"]["Running"], true);
+}
+
+#[test]
+#[serial]
+fn an_override_seat_and_an_image_outside_the_stock_repositories_are_kept() {
+    // A recorded override (#14451): the fix for its skew is a rebuilt image.
+    let env = setup();
+    env.seed_volume();
+    env.with(|e| e.images.push(DERIVED.into()));
+    let mut config = env.config.clone();
+    config.session_image = Some(DERIVED.into());
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+    env.seed_container_on(CONTAINER_ID, true, DERIVED);
+    assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Kept);
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // An image outside the stock repositories.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Kept);
+    assert_eq!(env.mutations(), Vec::<String>::new());
+    assert_eq!(env.engine().containers[&env.config.container]["Config"]["Image"], IMAGE);
+    assert!(!env.engine().calls.iter().any(|c| c[0] == "pull"));
+}
+
+#[test]
+#[serial]
+fn a_failed_replacement_restores_the_original_running_seat_before_returning() {
+    use ReplacementFailure::{Control, Create, RemoveOriginal, Start};
+    for (failure, expected) in [
+        (Create, "Docker run failed"),
+        (Start, "Docker run failed"),
+        (Control, "replacement control probe failed"),
+        (RemoveOriginal, "Docker rm failed"),
+    ] {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+        let record = std::fs::read(env.dir.join("workspace.json")).unwrap();
+        env.with(|e| e.replacement_failure = Some(failure));
+        let err = env.roll_to(&release()).unwrap_err();
+        assert!(message(&err).contains(expected), "{failure:?}: {err:#}");
+        assert!(!message(&err).contains("rollback failed"), "{failure:?}: {err:#}");
+        assert!(
+            env.engine().calls.iter().any(|args| args.ends_with(&[
+                ORIGINAL_IMAGE_ID.to_owned(),
+                "private-workspace".into(),
+                "provision-controls".into()
+            ])),
+            "restore controls from the exact original image"
+        );
+        // No separate recover or retry. The canonical name resolves to the same usable seat.
+        assert_eq!(env.engine().containers.len(), 1, "{failure:?}");
+        let seat = status(env.workspace.path(), "alice").unwrap();
+        assert_eq!(seat.container_id.as_deref(), Some(CONTAINER_ID));
+        assert_eq!(seat.image.as_deref(), Some(LEGACY_LATEST));
+        assert!(seat.running);
+        docker::setup(&env.config).unwrap();
+        docker::control(&env.config, CONTAINER_ID).unwrap();
+        assert_eq!(std::fs::read(env.dir.join("workspace.json")).unwrap(), record);
+        assert!(env.config.profile.join("auth.json").is_file());
+    }
+}
+
+#[test]
+#[serial]
+fn a_roll_can_only_share_mounts_with_its_exact_stopped_original() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    docker::command(&["rename", CONTAINER_ID, "old"]).unwrap();
+    let create = |retained| docker::create_replacing(&env.config, &release(), retained);
+    assert!(create(Some(CONTAINER_ID)).is_err(), "original is running");
+    docker::command(&["stop", CONTAINER_ID]).unwrap();
+    assert!(create(None).is_err(), "ordinary create still refuses a stopped peer");
+    assert!(create(Some(OTHER_ID)).is_err(), "a different stopped peer");
+    assert_eq!(env.engine().containers.len(), 1);
+    create(Some(CONTAINER_ID)).unwrap();
+}
+
+/// Leave the seat as a roll that died after renaming its stopped original
+/// (`replacement: false`), or after its replacement started (`true`).
+fn interrupt_roll(env: &Env, replacement: bool) -> String {
+    let backup = format!("{}-previous-{CONTAINER_ID}", env.config.container);
+    docker::command(&["stop", CONTAINER_ID]).unwrap();
+    docker::command(&["rename", CONTAINER_ID, &backup]).unwrap();
+    if replacement {
+        docker::provision_controls(&env.config, &release()).unwrap();
+        docker::create_replacing(&env.config, &release(), Some(CONTAINER_ID)).unwrap();
+    }
+    backup
+}
+
+/// Exactly one container owns the volume and profile, and it is usable.
+fn assert_sole_usable_owner(env: &Env) -> Value {
+    let engine = env.engine();
+    assert_eq!(engine.containers.len(), 1, "{:?}", engine.names());
+    let state = engine.containers[&env.config.container].clone();
+    assert_eq!(state["State"]["Running"], true);
+    docker::validate_settings(&env.config, &state).unwrap();
+    state
+}
+
+#[test]
+#[serial]
+fn a_fresh_reconciler_restores_the_original_when_a_roll_died_before_its_replacement() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    interrupt_roll(&env, false);
+    assert!(env.engine().find(&env.config.container).is_none());
+    // The reconcile pass reaches a stopped or missing seat through `recover`.
+    assert!(env.recover(None).unwrap().running);
+    let state = assert_sole_usable_owner(&env);
+    assert_eq!(state["Id"], CONTAINER_ID, "the original, by its immutable identity");
+    // And an unattended roll behaves the same from the same wreckage.
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    interrupt_roll(&env, false);
+    env.roll_to(&release()).unwrap();
+    assert_sole_usable_owner(&env);
+}
+
+#[test]
+#[serial]
+fn a_fresh_reconciler_finishes_a_verified_replacement_and_removes_the_original() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    interrupt_roll(&env, true);
+    // The ownership check still refuses the stopped original as a peer.
+    let named = env.engine().containers[&env.config.container].clone();
+    assert!(docker::validate(&env.config, &named).is_err());
+    assert_eq!(env.roll_to(&release()).unwrap(), Rolled::Unchanged);
+    let state = assert_sole_usable_owner(&env);
+    assert_ne!(state["Id"], CONTAINER_ID);
+    assert_eq!(state["Config"]["Image"], release().as_str());
+    assert!(env
+        .engine()
+        .find(&format!("{}-previous-{CONTAINER_ID}", env.config.container))
+        .is_none());
+}
+
+#[test]
+#[serial]
+fn an_unverified_replacement_is_discarded_and_the_original_restored() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    interrupt_roll(&env, true);
+    env.with(|e| {
+        let key = env.config.container.clone();
+        e.containers.get_mut(&key).unwrap()["State"]["Running"] = json!(false);
+    });
+    env.recover(None).unwrap();
+    let state = assert_sole_usable_owner(&env);
+    assert_eq!(state["Id"], CONTAINER_ID);
+}
+
+#[test]
+#[serial]
+fn an_unrelated_occupant_of_the_session_name_keeps_the_ownership_refusal() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+    let backup = interrupt_roll(&env, false);
+    env.seed_container_on(OTHER_ID, true, release().as_str());
+    let before = env.mutations().len();
+    assert!(env.roll_to(&release()).is_err());
+    assert_eq!(env.mutations().len(), before, "nothing was touched");
+    assert!(env.engine().find(&backup).is_some());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], OTHER_ID);
+}
+
+/// The backup name is the reconcile pass's evidence of an interrupted roll
+/// (#16053): exactly `<container>-previous-<64 hex>`, of this container only.
+#[test]
+fn a_backup_is_this_containers_original_under_a_64_hex_id() {
+    let container = container_name("alice");
+    assert_eq!(
+        super::backup_id(&format!("{container}-previous-{CONTAINER_ID}"), &container),
+        Some(CONTAINER_ID)
+    );
+    for name in [
+        container.clone(),
+        format!("{container}-previous-{}", CONTAINER_ID.replace('a', "g")),
+        format!("{container}-previous-{CONTAINER_ID}-copy"),
+        format!("{container}-previous-{}", &CONTAINER_ID[..63]),
+        format!("{container}-other-{CONTAINER_ID}"),
+        format!("{}-previous-{CONTAINER_ID}", container_name("bob")),
+        format!("{}-previous-{CONTAINER_ID}", container_name("alice-extra")),
+    ] {
+        assert_eq!(super::backup_id(&name, &container), None, "{name}");
+    }
+}
+
+#[test]
+#[serial]
+fn the_locked_roll_keeps_a_newer_stock_release() {
+    let env = setup();
+    env.seed_volume();
+    let newer = format!("ghcr.io/2amlogic/loom-worker-session:0.20.43@sha256:{}", "a".repeat(64));
+    env.seed_container_on(OTHER_ID, true, &newer);
+    assert_eq!(
+        env.roll_to("ghcr.io/2amlogic/loom-worker-session:0.20.42")
+            .unwrap(),
+        Rolled::Kept
+    );
+    assert!(env.mutations().is_empty());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], OTHER_ID);
 }
 
 /// Give a disposable workspace the same Codex provider manifest as a launch.
@@ -2828,9 +3434,25 @@ fn concurrent_judge_draws_share_one_idle_seat() {
             "{case}: {record:?}"
         );
     };
-    let assert_falls_through = |case: &str| assert_falls_through_with(case, "no idle seat");
-
-    assert_falls_through("hook trust unproven");
+    // #15397: junk profile controls are neither recorded nor sealable, so
+    // the seat is `missing` and excluded from the guarded draw before any
+    // Docker work — the pool itself reports the unproven hook trust, not a
+    // launch that fails in-container seconds later.
+    let assert_falls_through_unavailable = |case: &str| {
+        let (runtime, record, selection) = draw(case.to_owned());
+        assert_eq!(runtime, "claude", "{case}: {record:?}");
+        assert!(selection.is_none(), "{case}");
+        let passed = record
+            .passed_over
+            .iter()
+            .find(|reason| reason.starts_with("codex: unavailable(codex_accounts"))
+            .expect("the pool names the unproven hook trust");
+        assert!(
+            passed.contains("guard hook not ready on Codex profile(s) alice"),
+            "{case}: {passed}"
+        );
+    };
+    assert_falls_through_unavailable("hook trust unproven");
     let controls = tempfile::tempdir().unwrap();
     let trusted = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
     for name in bundle::PROFILE_CONTROLS {
@@ -2852,7 +3474,18 @@ fn concurrent_judge_draws_share_one_idle_seat() {
     crate::test_git_helpers::run(root, &["remote", "set-url", "origin", &env.config.repository]);
 
     env.seed_container(CONTAINER_ID, false);
-    assert_falls_through("container stopped");
+    // A stopped session is a failed seat, not contention: the walk reports
+    // its own refusal (#15397) instead of masking it as "no idle seat".
+    let (runtime, record, selection) = draw("container stopped".into());
+    assert_eq!(runtime, "claude");
+    assert!(selection.is_none());
+    assert!(
+        record.passed_over.iter().any(|passed| passed.starts_with(
+            "codex: not-admitted(no eligible seat could be prepared (1 of 1 eligible \
+                 seats idle): alice failed: private account session is not running"
+        )),
+        "{record:?}"
+    );
     env.seed_container(CONTAINER_ID, true);
 
     let barrier = Barrier::new(2);
@@ -2974,6 +3607,9 @@ fn concurrent_judge_draws_share_one_idle_seat() {
 /// so a draw can pass a busy seat over (#14578).
 struct Seat {
     dir: PathBuf,
+    /// The seat's account profile, so a test can reshape its trust state
+    /// after seeding (#15397).
+    profile: PathBuf,
 }
 
 fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
@@ -3046,7 +3682,7 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
         e.volumes
             .insert(config.volume.clone(), volume_json(&config.volume, &labels));
     });
-    Seat { dir }
+    Seat { dir, profile }
 }
 
 /// The `concurrent_judge_draws_share_one_idle_seat` fixture, with a Builder
@@ -3059,6 +3695,14 @@ fn builder_draw_env(env: &Env, trusted: bool) -> Seat {
         &env.config.container,
     )
     .unwrap();
+    // A healthy primary seat: recorded trust, so the draw offers it (a
+    // private profile whose trust is `missing` is excluded before the walk
+    // walks at all, #15397) and its containment needs no image probe.
+    let controls = tempfile::tempdir().unwrap();
+    let recorded = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
+    }
     let bob = seed_seat(env, "bob", OTHER_ID, trusted);
     let root = env.workspace.path();
     crate::test_git_helpers::run(root, &["init", "-q"]);
@@ -3472,7 +4116,7 @@ fn an_explicit_profile_pin_keeps_binding_while_its_seat_is_busy() {
         "{passed}"
     );
     // The pinned draw never touched the idle seat.
-    drop(lease::Lease::acquire(&bob.dir).unwrap());
+    drop(super::tests::reacquire(&bob.dir));
     drop(held);
     drop(super::tests::reacquire(&env.dir));
 }
@@ -3495,7 +4139,19 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
     ]);
     let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
     let env = setup();
-    let bob = builder_draw_env(&env, false);
+    let bob = builder_draw_env(&env, true);
+    // Bob is idle but his proof fails: a sealed registration on an image
+    // without sealed support (#15397) — the modern shape of an idle seat
+    // that cannot prove containment. A merely-unsealable profile is now
+    // `missing`, excluded from the draw before the walk ever runs.
+    let controls = tempfile::tempdir().unwrap();
+    let sealed = super::containment_tests::profile(controls.path(), Some(&[]), &[]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(sealed.join(file), bob.profile.join(file)).unwrap();
+    }
+    env.with(|e| {
+        e.sealed_trust.insert(container_name("bob"), false);
+    });
     let tokens = tempfile::tempdir().unwrap();
     std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
     let _tokens_env = crate::env_test_support::EnvGuard::set(
@@ -3505,7 +4161,7 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
     let root = env.workspace.path();
     let held = lease::Lease::acquire(&env.dir).unwrap();
 
-    // Bob is idle but untrusted: the walk reports his own containment
+    // Bob is idle but unprovable: the walk reports his own containment
     // refusal, never "busy", and counts his seat idle (#14578).
     let mut draw = builder_draw(root);
     let (_, record, selection, seat_unavailable) = draw("builder-10".into());
@@ -3522,9 +4178,305 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
     );
     assert!(passed.contains("alice busy"), "{passed}");
     assert!(passed.contains("bob failed: "), "{passed}");
+    // The draw record's wording is capped at SUMMARY_DETAIL_MAX, so the
+    // stale-image refusal is named by its opening words.
+    assert!(passed.contains("bob failed: sealed regist"), "{passed}");
     assert!(!passed.contains("bob busy"), "{passed}");
     drop(super::tests::reacquire(&bob.dir));
     drop(held);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+// ---------------------------------------------------------------------------
+// #15397: a sealed seat on a session image that predates sealed support is
+// skipped in the bounded walk — the host refuses it before launching, and a
+// recorded seat is selected instead.
+// ---------------------------------------------------------------------------
+
+/// Make the fixture's own seat (`alice`) the incident's shape: a sealable
+/// registration on a container whose image predates sealed support.
+fn seal_alice_on_a_stale_image(env: &Env) {
+    let controls = tempfile::tempdir().unwrap();
+    let sealed = super::containment_tests::profile(controls.path(), Some(&[]), &[]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(sealed.join(file), env.config.profile.join(file)).unwrap();
+    }
+    env.with(|e| {
+        e.sealed_trust.insert(env.config.container.clone(), false);
+    });
+}
+
+/// Whether the engine saw a capabilities probe for one specific container id.
+fn probed_capabilities(engine: &Engine, id: &str) -> bool {
+    engine.calls.iter().any(|call| {
+        let call: Vec<&str> = call.iter().map(String::as_str).collect();
+        call.as_slice()
+            == [
+                "exec",
+                id,
+                "loom-daemon",
+                "private-workspace",
+                "capabilities",
+            ]
+    })
+}
+
+/// The bounded Contained walk (Builder/Doctor) skips a `sealed` seat whose
+/// container reports no sealed support and admits the recorded seat instead
+/// — and the recorded seat is never probed at all.
+#[test]
+#[serial]
+fn a_builder_walk_skips_a_stale_image_seat_and_admits_the_recorded_one() {
+    // Crate-wide `LOOM_CODEX_HOME` lock (#15174): the clear-list below takes it
+    // so it cannot race the `codex_home_env`-keyed tests that pin the variable.
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let bob = builder_draw_env(&env, true);
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    seal_alice_on_a_stale_image(&env);
+    let tokens = tempfile::tempdir().unwrap();
+    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
+    let _tokens_env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
+        tokens.path(),
+    );
+    let root = env.workspace.path();
+
+    let mut draw = builder_draw(root);
+    let (runtime, _, selection, seat_unavailable) = draw("builder-12".into());
+    assert_eq!(runtime, "codex");
+    assert!(!seat_unavailable, "a stale image is not a busy pool");
+    assert_eq!(selection.as_ref().unwrap().name, "bob");
+    // The stale seat was probed for sealed support by its container id; the
+    // recorded seat spent zero extra Docker execs.
+    assert!(
+        probed_capabilities(&env.engine(), CONTAINER_ID),
+        "the sealed seat was asked for its image's capabilities"
+    );
+    assert!(!probed_capabilities(&env.engine(), OTHER_ID), "a recorded seat is never probed");
+    drop(selection);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// The fixture for the guarded Idle walk (Champion/Judge): a Judge draw table
+/// over the fixture's own seat, plus the same environment guards the other
+/// draw tests use.
+fn judge_draw_env(env: &Env) {
+    crate::tokens_pool::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let root = env.workspace.path();
+    crate::test_git_helpers::run(root, &["init", "-q"]);
+    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for file in [
+        "roles/judge.json",
+        "runtimes/codex.json",
+        "runtimes/claude.json",
+    ] {
+        let dest = root.join(".loom").join(file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(shipped.join(file), dest).unwrap();
+    }
+    for runtime in ["codex", "claude"] {
+        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    save(
+        &root.join(".loom/config.json"),
+        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
+    )
+    .unwrap();
+}
+
+/// One Judge draw over [`judge_draw_env`]'s table, reporting the runtime it
+/// chose, the draw record, the held selection and the preparer's
+/// seat-availability verdict.
+fn judge_draw(
+    root: &Path,
+) -> impl FnMut(
+    String,
+) -> (
+    String,
+    std::boxed::Box<crate::runtime_preference::role_draw::RoleDrawRecord>,
+    Option<dispatch::Selection>,
+    bool,
+) + '_ {
+    let draw = |owner: String| {
+        let mut preparer =
+            containment::Preparer::new(root, JobKind::Role, None, owner, Box::new(|_, _| None));
+        let result = crate::runtime_preference::role_draw::with_seed(1, || {
+            crate::runtime_preference::resolve_runtime_contained(
+                root,
+                "judge",
+                None,
+                1_800_000_000,
+                crate::runtime_preference::DispatchContext {
+                    intent: crate::runtime_preference::Intent::Dispatch,
+                    role_tick: true,
+                },
+                &mut preparer,
+            )
+        });
+        let crate::runtime_preference::Decision::Preference {
+            resolution, draw, ..
+        } = result.unwrap()
+        else {
+            panic!("expected the role draw");
+        };
+        let held = preparer.take().map(|(selection, _)| selection);
+        (
+            resolution.chosen.unwrap().admitted.runtime,
+            draw.unwrap(),
+            held,
+            preparer.seat_unavailable(),
+        )
+    };
+    move |owner| draw(owner)
+}
+
+/// The guarded Idle walk (Champion/Judge) skips a `sealed` seat on a stale
+/// image and reserves the recorded one instead.
+#[test]
+#[serial]
+fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_JUDGE",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    judge_draw_env(&env);
+    let bob = seed_seat(&env, "bob", OTHER_ID, true);
+    seal_alice_on_a_stale_image(&env);
+    let tokens = tempfile::tempdir().unwrap();
+    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
+    let _tokens_env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
+        tokens.path(),
+    );
+    let root = env.workspace.path();
+
+    let mut draw = judge_draw(root);
+    let (runtime, _, selection, seat_unavailable) = draw("judge-12".into());
+    assert_eq!(runtime, "codex");
+    assert!(!seat_unavailable, "a stale image is not a busy pool");
+    assert_eq!(selection.as_ref().unwrap().name, "bob");
+    assert!(
+        probed_capabilities(&env.engine(), CONTAINER_ID),
+        "the sealed seat was asked for its image's capabilities"
+    );
+    assert!(!probed_capabilities(&env.engine(), OTHER_ID), "a recorded seat is never probed");
+    drop(selection);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// When every seat a guarded Idle role could use fails its own preparation —
+/// the incident's all-`sealed`-on-stale-images fleet — the walk reports each
+/// refusal by name instead of masking them as "no idle seat", the draw falls
+/// through to the next tap, and the pool is never counted as busy.
+#[test]
+#[serial]
+fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_JUDGE",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    judge_draw_env(&env);
+    seal_alice_on_a_stale_image(&env);
+    let tokens = tempfile::tempdir().unwrap();
+    std::fs::write(tokens.path().join("fixture.token"), "sk-ant-oat-fixture\n").unwrap();
+    let _tokens_env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_TOKENS_DIR_ENV,
+        tokens.path(),
+    );
+    let root = env.workspace.path();
+
+    // The walk itself: a NoEligibleSeat naming the stale image, never the
+    // pool-level "no idle seat".
+    let error = match dispatch::Selection::prepare_idle(
+        root,
+        None,
+        JobKind::Role,
+        None,
+        "judge-13",
+        "judge",
+    ) {
+        Ok(_) => panic!("a walk with only stale-image seats must refuse"),
+        Err(error) => error,
+    };
+    let exhausted = error
+        .downcast_ref::<dispatch::NoEligibleSeat>()
+        .expect("the walk's own refusal, not the pool's");
+    assert!(!exhausted.all_busy);
+    assert!(!error.to_string().contains(dispatch::NO_IDLE_SEAT), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("no eligible seat could be prepared (1 of 1 eligible seats idle)"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("alice failed: sealed registration is unsupported"),
+        "{error}"
+    );
+
+    // The draw falls through to the next tap with the same diagnosis, and
+    // never counts the failed seat as a busy pool.
+    let mut draw = judge_draw(root);
+    let (runtime, record, selection, seat_unavailable) = draw("judge-14".into());
+    assert_eq!(runtime, "claude");
+    assert!(selection.is_none());
+    assert!(!seat_unavailable, "a proof failure is not a busy pool");
+    assert!(
+        record.passed_over.iter().any(|passed| passed.starts_with(
+            "codex: not-admitted(no eligible seat could be prepared (1 of 1 eligible \
+                 seats idle): alice failed: sealed registration is unsupported"
+        )),
+        "{record:?}"
+    );
     drop(super::tests::reacquire(&env.dir));
 }
 
@@ -3783,7 +4735,7 @@ fn a_named_manual_exec_refuses_on_its_own_busy_seat_never_another() {
     assert!(env.engine().calls.iter().flatten().all(|arg| {
         arg != &bob_config.container && arg != &bob_config.volume && arg != OTHER_ID
     }));
-    drop(lease::Lease::acquire(&bob.dir).unwrap());
+    drop(super::tests::reacquire(&bob.dir));
     assert!(lease::read(&bob.dir).unwrap().is_none());
     assert!(!bob.dir.join("last-job.json").exists());
     assert!(!bob.dir.join(lease::ADMISSION).exists());

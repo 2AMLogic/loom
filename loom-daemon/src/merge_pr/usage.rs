@@ -60,7 +60,7 @@ mod tests {
         // after `$(...)` strips it, so a second one would print a blank line.
         assert!(USAGE.ends_with('\n'));
         assert!(!USAGE.ends_with("\n\n"));
-        assert_eq!(USAGE.lines().count(), 207);
+        assert_eq!(USAGE.lines().count(), 222);
     }
 
     #[test]
@@ -93,6 +93,56 @@ mod tests {
             "7 = held by a sequencing order",
         ] {
             assert!(USAGE.contains(needle), "usage text lost {needle:?}");
+        }
+    }
+
+    #[test]
+    fn usage_scopes_the_no_cleanup_no_effect_claims_to_a_running_daemon() {
+        // #15749: since #15714 the two flags (and a LOOM_PRESERVE_WORKTREE=1
+        // in this script's own environment) apply on GitHub's default path
+        // when no running loom-daemon watches the workspace. Every "no
+        // effect" claim must be scoped to a running daemon, and the
+        // pre-#15714 unconditional sentences must not come back. Whitespace
+        // runs are collapsed before comparing, so a reflow cannot break it.
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let option_block = |flag: &str| {
+            let mut lines = USAGE
+                .lines()
+                .skip_while(|line| !line.starts_with(&format!("  {flag} ")));
+            let first = lines.next().unwrap_or_default();
+            flat(
+                &std::iter::once(first)
+                    .chain(lines.take_while(|line| !line.starts_with("  --")))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        for flag in ["--no-cleanup-worktree", "--no-cleanup-primary"] {
+            let block = option_block(flag);
+            assert!(!block.is_empty(), "{flag}: option block not found");
+            assert!(
+                block.contains("while a loom-daemon that watches this workspace is running"),
+                "{flag}: the no-effect claim is not scoped to a running daemon"
+            );
+            assert!(
+                block.contains(
+                    "With no such daemon the script cleans up inline and the flag applies (#15714)"
+                ),
+                "{flag}: the no-daemon case (#15714) is not stated"
+            );
+        }
+        let text = flat(USAGE);
+        for retired in [
+            "It has no effect on GitHub's default path (no --worktree-path, no --remove-ignored): the daemon's",
+            "Like --no-cleanup-worktree it has no effect on GitHub's default path (no --worktree-path, no --remove-ignored): there",
+            "On GitHub's default path the flag has no effect (see \"Cleanup ownership\" below).",
+            "on GitHub's default path it has no effect (see \"Cleanup ownership\" above).",
+            "On GitHub's default path (see \"Cleanup ownership\" above) no --no-cleanup-* flag applies:",
+        ] {
+            assert!(
+                !text.contains(retired),
+                "pre-#15714 unconditional claim is back: {retired:?}"
+            );
         }
     }
 

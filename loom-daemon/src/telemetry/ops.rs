@@ -353,6 +353,11 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.main_red.sha",
     "loom.main_red.action",
     "loom.main_red.source",
+    // `review_lane.park` spans (#15971): one change to a repo's parked review
+    // lane — the cause's `ci=` token, how many PRs it holds, and the action.
+    "loom.review_lane_park.ci",
+    "loom.review_lane_park.holds",
+    "loom.review_lane_park.action",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id

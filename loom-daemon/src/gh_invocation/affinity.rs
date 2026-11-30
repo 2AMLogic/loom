@@ -15,8 +15,11 @@
 //!   `--paginate`, `--hostname` and `--cache`, which only shape or transport
 //!   the same response. Both value spellings are dropped: the separate
 //!   (`-H v`, `--jq v`), the `--x=v` and the pflag glued short form
-//!   (`-HIf-None-Match:…`, `-q.x`, `-q=.x`).
+//!   (`-HIf-None-Match:…`, `-q.x`, `-q=.x`), and the same flag bundled behind
+//!   `gh api`'s valueless `-i` (`-iHIf-None-Match:…`, `-iq.x`), which gh
+//!   reads as `-i` plus that flag (#16076).
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 
 /// Flags that shape or transport a response, and take a value.
@@ -43,6 +46,14 @@ fn is_glued_short(arg: &str) -> bool {
         .any(|f| arg.len() > 2 && arg.starts_with(f))
 }
 
+/// The short-flag cluster bundled behind `gh api`'s valueless `-i`, with the
+/// `i`s stripped (`-iXPOST` -> `XPOST`, `-ii` -> `""`); `None` for any other
+/// token. Only `gh api` is unwrapped: elsewhere `-i` is another flag.
+fn behind_include(arg: &str) -> Option<&str> {
+    arg.strip_prefix("-i")
+        .map(|rest| rest.trim_start_matches('i'))
+}
+
 /// Separator between kept arguments: a byte no argv element normally holds,
 /// so `["a b"]` and `["a", "b"]` never collide.
 const SEP: char = '\u{1f}';
@@ -52,10 +63,20 @@ const SEP: char = '\u{1f}';
 /// filter — share a key and therefore a reader.
 #[must_use]
 pub fn affinity_key(args: &[OsString]) -> String {
+    let api = args.first().is_some_and(|a| a == "api");
     let mut kept: Vec<String> = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy();
+        let arg: Cow<'_, str> = match if api { behind_include(&arg) } else { None } {
+            // `-i`, `-ii` or `-i=true`: nothing is left to keep or drop.
+            Some(rest) if rest.is_empty() || rest.starts_with('=') => {
+                i += 1;
+                continue;
+            }
+            Some(rest) => Cow::Owned(format!("-{rest}")),
+            None => arg,
+        };
         let (name, inline_value) = match arg.split_once('=') {
             Some((n, _)) if n.starts_with("--") => (n, true),
             _ => (arg.as_ref(), false),
@@ -138,6 +159,60 @@ mod tests {
         ] {
             assert_eq!(key(variant), bare, "{variant:?}");
         }
+    }
+
+    #[test]
+    fn a_flag_bundled_behind_include_drops_or_normalizes_like_its_own_token() {
+        let bare = key(&["api", "repos/acme/hot/issues/7"]);
+        for variant in [
+            &["api", "-ii", "repos/acme/hot/issues/7"][..],
+            &["api", "-i=true", "repos/acme/hot/issues/7"][..],
+            &["api", "-i=false", "repos/acme/hot/issues/7"][..],
+            &[
+                "api",
+                "-iH",
+                "If-None-Match: \"a\"",
+                "repos/acme/hot/issues/7",
+            ][..],
+            &["api", "-iHIf-None-Match: \"a\"", "repos/acme/hot/issues/7"][..],
+            &["api", "-iq", ".state", "repos/acme/hot/issues/7"][..],
+            &["api", "-iq.state", "repos/acme/hot/issues/7"][..],
+            &["api", "-it{{.x}}", "repos/acme/hot/issues/7"][..],
+            // `-H` takes a value: `iXPOST` is the header.
+            &["api", "-HiXPOST", "repos/acme/hot/issues/7"][..],
+        ] {
+            assert_eq!(key(variant), bare, "{variant:?}");
+        }
+        // What is read is kept, however it is spelled: `-iXGET` is `-XGET`
+        // and `-iX GET` is `-X GET`.
+        for bundled in [
+            &["api", "-iXGET", "repos/acme/hot/issues/7"][..],
+            &["api", "-iX", "GET", "repos/acme/hot/issues/7"][..],
+            &["api", "-i", "-XGET", "repos/acme/hot/issues/7"][..],
+        ] {
+            assert_ne!(key(bundled), bare, "{bundled:?}");
+        }
+        assert_eq!(
+            key(&["api", "-iXGET", "repos/acme/hot/issues/7"]),
+            key(&["api", "-XGET", "repos/acme/hot/issues/7"])
+        );
+        assert_eq!(
+            key(&["api", "-iX", "GET", "repos/acme/hot/issues/7"]),
+            key(&["api", "-X", "GET", "repos/acme/hot/issues/7"])
+        );
+        assert_eq!(
+            key(&["api", "-i", "-X", "GET", "repos/acme/hot/issues/7"]),
+            key(&["api", "-X", "GET", "repos/acme/hot/issues/7"])
+        );
+    }
+
+    #[test]
+    fn only_gh_api_unbundles_the_include() {
+        // Elsewhere `-i` is another flag (`pr checks -i` is `--interval`):
+        // the token is kept exactly as written.
+        let kept = ["pr", "checks", "9", "-iH", "x"].join(&SEP.to_string());
+        assert_eq!(key(&["pr", "checks", "9", "-iH", "x"]), kept);
+        assert_ne!(key(&["pr", "checks", "9", "-ii"]), key(&["pr", "checks", "9"]));
     }
 
     #[test]

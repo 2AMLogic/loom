@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::fleet_dispatch::proto::{HeartbeatRequest, LiveStep, ParkEndCause, RefusalReason};
+use crate::fleet_dispatch::proto::{
+    HeartbeatRequest, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST, REFUSE_REASONS,
+};
+use crate::sweep_registry::step_spawn::CI_PENDING_REASON;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -813,6 +816,112 @@ fn a_ci_wait_release_keeps_the_streak_and_a_longer_hold() {
     assert!(t.release_outcome(at(1900), B, &id, CI_WAIT_OUTCOME));
     let c = t.cooldown(at(1900), "acme/w", 9, "champion_merge").unwrap();
     assert_eq!((c.until, c.streak), (at(1900 + 300), 1), "streak kept");
+}
+
+// ------------------------------------------- `ci_pending` refuse (#15981)
+
+#[test]
+fn a_ci_pending_refuse_drops_the_row_and_arms_the_flat_ci_wait_hold() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    // Another host cannot refuse A's assignment, and that arms nothing.
+    assert_eq!(t.refuse(at(101), B, &id, CI_PENDING_REASON), RefuseOutcome::Unknown);
+    assert!(t.row("acme/w", 9).is_some(), "the row is still A's");
+    assert!(t.cooldown(at(101), "acme/w", 9, "judge").is_none());
+    // The owner's refuse drops the row like any stale reason, and arms the
+    // flat `ci_wait` hold for the refused assignment, not a ladder rung.
+    assert_eq!(t.refuse(at(101), A, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    assert!(t.row("acme/w", 9).is_none(), "the row itself is gone");
+    let c = t.cooldown(at(101), "acme/w", 9, "judge").unwrap();
+    assert_eq!(c.until, at(101 + 300));
+    assert_eq!(c.streak, 0);
+    assert_eq!(c.set_by_outcome, CI_WAIT_OUTCOME);
+    assert_eq!(c.set_by_assignment_id, id);
+    // Every host, the refuser included, is refused by the hold itself, with
+    // the remaining time as the retry.
+    for host in [A, B, C] {
+        let (d, cooled) = t.claim_traced(at(200), host, "acme/w", 9, "judge");
+        assert_eq!(refusal(&d), (RefusalReason::Held, None), "{host}");
+        assert_eq!(retry(&d), 201, "{host}");
+        assert_eq!(
+            cooled.as_ref().map(|c| c.set_by_outcome.as_str()),
+            Some(CI_WAIT_OUTCOME),
+            "{host}"
+        );
+    }
+    assert!(matches!(
+        t.claim(at(400), C, "acme/w", 9, "judge"),
+        ClaimDecision::Refused { .. }
+    ));
+    // Another step on the item is free.
+    granted_id(&t.claim(at(400), B, "acme/w", 9, "builder"));
+    let other = t.row("acme/w", 9).unwrap().assignment_id.clone();
+    assert!(t.release(B, &other));
+    // At the hold's end the triple is claimable again.
+    granted_id(&t.claim(at(401), C, "acme/w", 9, "judge"));
+}
+
+#[test]
+fn every_other_refuse_reason_still_drops_the_row_and_arms_nothing() {
+    assert!(REFUSE_REASONS.contains(&CI_PENDING_REASON));
+    let mut t = three_hosts(at(100));
+    let mut item = 0;
+    for reason in REFUSE_REASONS
+        .iter()
+        .filter(|r| **r != REFUSE_CLAIM_LOST && **r != CI_PENDING_REASON)
+    {
+        item += 1;
+        let id = granted_id(&t.claim(at(100), A, "acme/w", item, "judge"));
+        assert_eq!(t.refuse(at(101), A, &id, reason), RefuseOutcome::Dropped, "{reason}");
+        assert!(t.row("acme/w", item).is_none(), "{reason}");
+        assert!(t.cooldown(at(101), "acme/w", item, "judge").is_none(), "{reason}");
+        // Offerable again at once.
+        granted_id(&t.claim(at(102), B, "acme/w", item, "judge"));
+    }
+    assert!(item >= 3, "the reason list shrank: {item}");
+}
+
+#[test]
+fn a_ci_pending_refuse_keeps_the_streak_and_a_longer_hold() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "champion_merge"));
+    assert!(t.release_outcome(at(100), A, &id, "noop"));
+    // The 30 min hold ends at 1900; claim just after and find CI still running.
+    t.heartbeat(at(1900), B, &hb(B, vec![], 8));
+    let id = granted_id(&t.claim(at(1900), B, "acme/w", 9, "champion_merge"));
+    assert_eq!(t.refuse(at(1900), B, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    let c = t.cooldown(at(1900), "acme/w", 9, "champion_merge").unwrap();
+    assert_eq!((c.until, c.streak), (at(1900 + 300), 1), "streak kept");
+
+    // A longer hold already in force is not shortened: a host running the
+    // step outside fleet mode lists it live inside the 30 min hold.
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    assert!(t.release_outcome(at(100), A, &id, "noop"));
+    t.heartbeat(at(200), B, &hb(B, vec![live("acme/w", 9, "judge", Some("outside-1"))], 8));
+    assert_eq!(t.refuse(at(210), B, "outside-1", CI_PENDING_REASON), RefuseOutcome::Dropped);
+    let c = t.cooldown(at(210), "acme/w", 9, "judge").unwrap();
+    assert_eq!(
+        (c.until, c.streak, c.set_by_outcome.as_str()),
+        (at(1900), 1, "noop"),
+        "the release's hold stands"
+    );
+}
+
+#[test]
+fn a_ci_pending_refuse_arms_nothing_when_ci_wait_is_zero() {
+    let policy = Policy {
+        ci_wait: Duration::ZERO,
+        ..Policy::default()
+    };
+    let mut t = Table::new("epoch-0001", policy, at(0), BTreeSet::new());
+    assert!(!t.in_grace(at(90)));
+    t.heartbeat(at(100), A, &hb(A, vec![], 8));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "judge"));
+    assert_eq!(t.refuse(at(101), A, &id, CI_PENDING_REASON), RefuseOutcome::Dropped);
+    assert!(t.row("acme/w", 9).is_none());
+    assert!(t.cooldown(at(101), "acme/w", 9, "judge").is_none());
+    granted_id(&t.claim(at(102), A, "acme/w", 9, "judge"));
 }
 
 #[test]

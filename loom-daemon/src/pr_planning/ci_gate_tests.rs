@@ -1,6 +1,7 @@
 //! #11971: Judge is not served a PR while CI is pending at its head.
 use super::ci_gate::{cached, ci_pending, clear_cache, CI_SCREENED_ROWS};
 use super::*;
+use crate::judge_backstop::CI_PAGE;
 use chrono::{Duration, TimeZone, Utc};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -11,6 +12,85 @@ fn runs(status: &str, started: Option<String>) -> Value {
 
 fn no_statuses() -> Value {
     json!({"state": "pending", "statuses": []})
+}
+
+/// #15946 (operator ruling 2026-11-30): a head that already has a completed
+/// failing check whose job a Judge can read mid-run is not held from Judge.
+/// Its `wait-checks --settle-red` snapshot settles RED on that failure and
+/// the verdict reads the job's log through the API, so refusing the step
+/// until a sibling check (an hour-long `tools`, say) ends only delayed a
+/// verdict whose evidence was final: one empty spawn per cooldown. The
+/// failure is read from the check-run pages the gate already reads, under
+/// `decide_settled`'s own rule: every failing check addressable — one that
+/// is not holds the whole head, as it holds the whole verdict there.
+#[test]
+fn a_completed_failure_beside_running_ci_does_not_hold_the_pr_from_judge() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 14, 12, 0, 0).unwrap();
+    let started = (now - Duration::hours(1)).to_rfc3339();
+    let row = |name: &str, status: &str, conclusion: Option<&str>, url: &str| {
+        json!({"name": name, "status": status, "conclusion": conclusion, "started_at": started,
+               "html_url": url, "details_url": url})
+    };
+    let job = "https://github.com/o/r/actions/runs/46261570701/job/141612323651";
+    let running = row("tools", "in_progress", None, job);
+    let failed = row("m5a-fast", "completed", Some("failure"), job);
+    let page = |rows: Vec<Value>| json!({"total_count": rows.len(), "check_runs": rows});
+
+    let mut reads = 0;
+    assert!(
+        !ci_pending(HEAD, now, |_, path| {
+            reads += 1;
+            Some(if path.contains("/status?") {
+                no_statuses()
+            } else {
+                page(vec![failed.clone(), running.clone()])
+            })
+        }),
+        "a readable failure lifts the hold"
+    );
+    assert_eq!(reads, 1, "no read beyond the first check-run page");
+
+    assert!(pending(page(vec![running.clone()]), no_statuses()), "running alone still holds");
+    let external = row("lint", "completed", Some("failure"), "https://ci.example/build/9");
+    assert!(
+        pending(page(vec![external.clone(), running.clone()]), no_statuses()),
+        "a failure no Actions read can address holds, fail closed"
+    );
+    assert!(
+        pending(page(vec![external, failed.clone(), running.clone()]), no_statuses()),
+        "one unaddressable failure among addressable ones holds, as `decide_settled` holds"
+    );
+    let authz = row(
+        crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT,
+        "completed",
+        Some("failure"),
+        "https://ci.example/authz/1",
+    );
+    assert!(
+        !pending(page(vec![authz, failed.clone(), running.clone()]), no_statuses()),
+        "the authorization context never counts"
+    );
+
+    // Two pages, the failure on the second: still lifted, at no read beyond
+    // the pages the pending rule already read.
+    let green = row("lint", "completed", Some("success"), job);
+    let first = json!({"total_count": 102, "check_runs": vec![green; CI_PAGE]});
+    let second = page(vec![failed.clone(), running.clone()]);
+    let mut reads = 0;
+    assert!(
+        !ci_pending(HEAD, now, |_, path| {
+            reads += 1;
+            Some(if path.contains("/status?") {
+                no_statuses()
+            } else if path.contains("&page=2") {
+                second.clone()
+            } else {
+                first.clone()
+            })
+        }),
+        "a failure on a later page lifts the hold too"
+    );
+    assert_eq!(reads, 2, "one read per check-run page: {reads}");
 }
 
 /// `ci_pending` over one check-run page and one combined status.

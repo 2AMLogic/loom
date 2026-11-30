@@ -29,7 +29,7 @@ into consumer repos.
 `defaults/`, `mcp-loom/`, `loom-api/` and `docs/` are written in full.
 
 **Writer recount (2026-11-25, `main` at `dd56506cc`).** The stores in §13’s
-“Before” column have **22 distinct write/recovery implementations**. Each table
+“Before” column have **21 distinct write/recovery implementations**. Each table
 row below counts once. Stores that delegate persistence to the same writer share
 a row. Independently maintained writers count separately, even when they perform
 the same filesystem operations. A writer’s rotation, replay or cleanup is part
@@ -53,7 +53,6 @@ below and in E1, E9 and T11 use this revision.
 | T3 | Appends a rework event and prunes oversized logs by rewriting the newest lines. | `rework_events.rs:206-215`, `rework_events.rs:226-245` |
 | T4 (log and seen set) | One operation creates the event’s deduplication marker, appends the log and removes the marker if the append fails. | `forge_merge_queue/events.rs:162-184` |
 | T5 (guide) | The guide script appends its telemetry line. | `defaults/scripts/guide-docs-telemetry.sh:209` |
-| T5 (merge admission) | The merge-admission script has its own append. | `defaults/scripts/merge-admission-telemetry.sh:231` |
 | T6 | Appends one model-statistics record to the experiment log. | `script_helpers/sweep_experiment.rs:320-341` |
 | T7 | Repairs the CI journal’s torn tail on open and rotates according to the export cursor. | `ci_telemetry/journal.rs:47-49`, `ci_telemetry/export.rs:515-546` |
 | T8 | Commits units to the durable ledger, replays missing envelopes and compacts the ledger. | `ci_telemetry/ledger.rs:720`, `ci_telemetry/poll.rs:628-636`, `ci_telemetry/ledger.rs:965` |
@@ -65,6 +64,9 @@ below and in E1, E9 and T11 use this revision.
 Two execution stores in §13 have retired writers and contribute zero. E13’s
 spawn-loop writer was removed in v0.11.0 (`worktree_ops/liveness.rs:62-63`).
 E14’s daemon-state file retired with the daemon-brain state (`init/post_init.rs:92-95`).
+One telemetry writer counted at `dd56506cc` has since retired: T5’s merge-admission
+half, `defaults/scripts/merge-admission-telemetry.sh`, removed by #15935 after
+#12063 slice 2 deleted its only producer. T5’s guide half still counts.
 C8 was a proposed snapshot and had no store in the “Before” column.
 
 **Contents**
@@ -193,7 +195,7 @@ prove a claim *dead on this host* (`worktree_ops/orphan_recovery.rs:15-18`).
 | T2 | Role-tick telemetry | `<ws>/.loom/logs/role-tick-telemetry.jsonl` (`sweep_outcomes.rs:584`) | `append_role_tick_telemetry` (`sweep_outcomes.rs:628`) ← `role_tick_telemetry.rs:778` | `read_all_role_tick_outcomes` | Queue of record for `role_tick.outcome` | Envelope | Rotates at 64 MiB (`sweep_outcomes.rs:605`) | **J2** stream `role_tick` |
 | T3 | Rework events | `<ws>/.loom/logs/sweep-rework-events.jsonl` (`rework_events.rs:72`, `:137`) | `rework_events.rs:207` | `sweep_registry/outcome_journal/rework.rs` | Local append log | Per-line kind | Append; none | **J2** stream `rework` |
 | T4 | Merge-queue events + dedupe set | `<root>/.loom/logs/merge-queue-events.jsonl` and `<root>/.loom/state/merge-queue/seen` (`forge_merge_queue/events.rs:141-142`) | `forge_merge_queue/events.rs:162`, `:176` | Operators, `pr-latency` | Local append log. The seen directory provides restart-safe dedupe. | Per-line kind | The dedupe set prevents repeats after a restart | **J2** stream `merge_queue`. Dedupe becomes a keyed J2 projection. |
-| T5 | Shell telemetry logs | `<ws>/.loom/logs/guide-docs-telemetry.jsonl` (`defaults/scripts/guide-docs-telemetry.sh:55`), `<ws>/.loom/logs/merge-admission-telemetry.jsonl` (`defaults/scripts/merge-admission-telemetry.sh:65`) | Those scripts. The shape copies the T1 envelope by hand. | Operators | Local logs | Hand-copied envelope | Append; none | **J2** through a `loom-daemon telemetry append` subcommand (ADR-0018 language policy) |
+| T5 | Shell telemetry logs | `<ws>/.loom/logs/guide-docs-telemetry.jsonl` (`defaults/scripts/guide-docs-telemetry.sh:55`). The merge-admission half, `<ws>/.loom/logs/merge-admission-telemetry.jsonl`, retired with `defaults/scripts/merge-admission-telemetry.sh` (#15935) | The guide script. The shape copies the T1 envelope by hand. | Operators | Local logs | Hand-copied envelope | Append; none | **J2** through a `loom-daemon telemetry append` subcommand (ADR-0018 language policy) |
 | T6 | Sweep model stats | `<root>/.loom/stats/sweep-model-stats.jsonl` (`script_helpers/sweep_experiment.rs:45`) | `append_record` (`script_helpers/sweep_experiment.rs:440`) | `defaults/scripts/agent-metrics.sh` | Experiment log | Unversioned | Append | **J2** stream `experiment` |
 | T7 | CI telemetry journal | `<root>/.loom/logs/ci-telemetry.jsonl` + `.N` rotations (`ci_telemetry/mod.rs:432`, `ci_telemetry/rotation.rs:92`) | `ci_telemetry/journal.rs:47` (open as writer, under the cycle lock), `:122` (append) | Export (`ci_telemetry/export.rs`) | Export queue of record for `ci.*` | Envelope | Opening as writer repairs a torn tail. Readers never repair. Rotates only behind the export cursor (#11045). | **J2** stream `ci`. This is the model J2 generalises. |
 | T8 | CI dedupe ledger | `<root>/.loom/state/ci-telemetry/seen.jsonl` (`ci_telemetry/poll.rs:420`) | `ci_telemetry/ledger.rs:382` | The poller | **Commit point**: a unit's fsynced ledger line, including its full envelopes, comes before the journal write | Six line types | Replays only what the journal lacks. Compaction at `ci_telemetry/ledger.rs:763`. | **PROJECTION** (keys and watermarks only; Q4) |
@@ -204,7 +206,7 @@ prove a claim *dead on this host* (`worktree_ops/orphan_recovery.rs:15-18`).
 | T13 | `gh` invocation failures | `<host tmp>/loom-gh-invocations/failures-<hour>.jsonl` (`gh_invocation/telemetry.rs` `record_dir`, `forge_call_stats_sink.rs` `hour_file`; prefix `"failures-"`) | `forge_call_stats_sink.rs` `append_hourly` (called by `record_failure`) | **None** (write-only; traced on `main` at `39fc3853c`, 2026-11-29). T12's `forge_call_stats_ingest.rs` `drain` opens only the `calls-<hour>.jsonl` paths built by `forge_call_stats_sink.rs` `sink_file`, in its own directory, so it never reads this sink. The one code reader, `gh_invocation/telemetry.rs` `read_records` ("tests and future views"), is called only from `telemetry_tests.rs`. No ingest pass exists. | Per-host | Row | Pruned after 24 h (`RETAIN_HOURS`, `gh_invocation/telemetry.rs:134`) | **RETAIN**, on design rather than a reader: a single-writer, owner-only host-tmp evidence sink (pruned after 24 h) that exists so failures which never reach a gateway leave evidence on the host (`gh_invocation/telemetry.rs` module docs), as with T12. By §2's letter a write-only store is a DELETE candidate; adding an ingest pass or retiring the sink is a design call this inventory does not make. |
 | T14 | Pick journal | `<host tmp>/loom-pick-journal/<role>-<n>.jsonl` (`observability/pick_journal.rs:103`) | `observability/pick_journal.rs:237` | Ingest | Per-tick diagnostics | Row | Tmp | **RETAIN** |
 | T15 | Trace joins | `<ws>/.loom/logs/trace-joins/` (`observability/runtime_usage/join.rs:40`) | Same modules | Exporter | Derived join artifacts | Row | Locked segments | **RETAIN** (derived, bounded) |
-| T16 | Activity database | `~/.loom/activity.db` (`daemon_service.rs:259`, `limit_calibration.rs:343`), SQLite with 23 `CREATE TABLE IF NOT EXISTS` tables (19 from `activity/schema.rs:17` onward, 4 in `activity/tuning.rs`) | IPC handlers, transcript ingest, weekly-point sampler, tuning | `loom-daemon stats`, usage report, limit calibration. **`loom-api` reads `<workspace>/.loom/activity.db` instead** (`loom-api/src/main.rs:59`, `:194`) | Analytics store | `CREATE TABLE IF NOT EXISTS` plus ad-hoc `PRAGMA table_info` migrations (`activity/schema.rs:613-643`) | SQLite | **RETAIN** (analytics, not a journal). **FIX**: `loom-api` path divergence. E6 deleted. |
+| T16 | Activity database | `~/.loom/activity.db` (`daemon_service.rs:259`, `limit_calibration.rs:343`), SQLite with 23 `CREATE TABLE IF NOT EXISTS` tables (19 from `activity/schema.rs:17` onward, 4 in `activity/tuning.rs`) | IPC handlers, transcript ingest, weekly-point sampler, tuning | `loom-daemon stats`, usage report, limit calibration. **`loom-api` read `<workspace>/.loom/activity.db` instead** (`loom-api/src/main.rs:59`, `:194`) until the crate was removed (#14046) | Analytics store | `CREATE TABLE IF NOT EXISTS` plus ad-hoc `PRAGMA table_info` migrations (`activity/schema.rs:613-643`) | SQLite | **RETAIN** (analytics, not a journal). The `loom-api` path divergence (D9) retired with the crate (#14046). E6 deleted. |
 | T17 | Release signature evidence | `<repo>/.loom/logs/signature-evidence.jsonl` (`release_fetch/evidence.rs:67`, `:430-438`) | `release_fetch/evidence.rs:445` | Release adoption | Security audit | Schema-versioned records | Append without fsync. Rotates to one `.1` file past a size cap (`release_fetch/evidence.rs:449-453`). | **RETAIN** (audit; separate trust domain) |
 
 ## 5. Inventory: configuration and configuration-snapshot concern
@@ -247,7 +249,7 @@ These were found by the R3-R5 sweeps and are listed so the coverage claim is
 complete. None of them holds execution, telemetry or configuration-snapshot
 data. They are **RETAIN**.
 
-- **Locks and mutexes**, which hold no data: `.loom/locks/{build-slot, issue-filing, worktree-add, docs-guide-lock}` (`build_slot.rs`, `filing_lock.rs`, `worktree_cli/lock.rs`); the machine in-flight registry `owner.json` (`inflight.rs:97`); the ceiling control lock (`runtime_preference/ceiling.rs:123`); token-pool `.lock` siblings; the native binding locks (`native_tools/provision/shared.rs`).
+- **Locks and mutexes**, which hold no data: `.loom/locks/{build-slot, issue-filing, worktree-add, worktree-add.break, docs-guide-lock}` (`build_slot.rs`, `filing_lock.rs`, `worktree_cli/lock.rs` — the `.break` sibling is the transient guard a stale `worktree-add` lock is broken under, #15838); the machine in-flight registry `owner.json` (`inflight.rs:97`); the ceiling control lock (`runtime_preference/ceiling.rs:123`); token-pool `.lock` siblings; the native binding locks (`native_tools/provision/shared.rs`).
 - **Credentials**, which are secret-bearing and stay outside every repo per policy: `~/.loom/tokens/` and its `.bad_tokens`, allowlist, failure counts, rotation cursor, `ranking.json`, `.ranking.weekly.json`, `.ranking.classes.json` (`tokens.rs:68`, `tokens_pool/*`); session holds (`tokens_pool/session_hold.rs:55`); `.session-managed.json` (`tokens_pool/session_lifecycle.rs:531`); account health (`tokens_pool/health.rs:431`); codex profiles and the profile ledger (`tokens_pool/paths.rs:90`, `tokens_pool/profile_ledger.rs:37`); the API-key pool and its `.bad_accounts.json`, `.limits.json`, `.sync_state.json` (`api_keys_pool/paths.rs:54`, `api_keys_pool/bad_marks.rs:58`, `api_keys_pool/limits.rs:42`, `api_keys_pool/sync.rs:61`); the private-workspace leases (`tokens_pool/private_workspace/lease.rs:24`); the forge identity sidecar (`forge_identity/sidecar.rs:22`); and `.loom/gh-config*/`.
 - **Caches**, rebuildable from their sources: the forge ETag / listing cache (`forge_etag_store.rs:60`); the package cache (`native_readiness/package_cache.rs:369`); `usage-cache.json` (`script_helpers/usage.rs:150`); `pr-merge-state.json` (`sweep_outcome_summary.rs:588`); the transcript archive manifests (`activity/transcript_archive.rs:29`); the token-ranking refresh summaries (`token_ranking_refresh.rs`).
 - **Install and provisioning artifacts**: `.loom/manifest.json` (`defaults/scripts/verify-install.sh:117`); the daemon install-state record (`daemon_update/provision/txn.rs:69`); the native session record (`native_tools/provision/reap.rs:63`); the resync pins (`resync_pin.rs:242`); release adoption (`release_fetch/source.rs:109`); fleet experiments (`script_helpers/fleet_experiment/lifecycle.rs:92`).
@@ -267,7 +269,7 @@ data. They are **RETAIN**.
 | D6 | **PR-less tally** reconstructed from T1 plus two sidecars | `sweep_registry/prless_retry/durable.rs:1-40` | An execution decision reads a telemetry journal |
 | D7 | **Dispatch lineage** read back from T1 on every dispatch | `sweep_registry/start_facts.rs:1-5`, `:33` | Telemetry is on the dispatch path, with a whole-file read |
 | D8 | **Failed-roll target** in H1 `roll_attempt` and H4 | `auto_update/pause_resume/attempt.rs:16-35` | Intentional (the rollback path reads H4). Kept, and documented in Q7. |
-| D9 | **Activity DB location**: daemon `~/.loom/activity.db` vs. `loom-api` `<workspace>/.loom/activity.db` | `daemon_service.rs:259` vs. `loom-api/src/main.rs:59` | `loom-api` reads a different (likely empty) database. **FIX**. |
+| D9 | **Activity DB location**: daemon `~/.loom/activity.db` vs. `loom-api` `<workspace>/.loom/activity.db` | `daemon_service.rs:259` vs. `loom-api/src/main.rs:59` | At `febfc4335`, `loom-api` read a different (likely empty) database. **Retired** rather than repaired: the operator ruled `remove` on #13820 (2026-11-17), and PR #14046 (`1be2118c6`, 2026-11-30) deleted the crate, so no second path remains to fix. |
 
 ## 9. Target design: one journal per concern
 
@@ -536,7 +538,7 @@ dead-store cleanup, so that each Phase 4 group can be approved on its own.
 | | 3c | Outcome readers → J1/J2: summary, overhead, `start_facts` lineage, PR-less floor | same |
 | | 3d | Export from J2 cursors. T10/T11 kept in shadow. | `persistence.telemetry.read` |
 | | 3e | Status and config readers → J3 (C6, C7) | `persistence.config.read` |
-| | 3f | **FIX** independent of the gate: `loom-api` activity.db path (D9) and atomic `owner.json` writes (E2) | Ordinary change |
+| | 3f | **FIX** independent of the gate: atomic `owner.json` writes (E2). The `loom-api` activity.db path item (D9) is retired: #13820 ruled `remove` and #14046 (`1be2118c6`) deleted the crate | Ordinary change |
 | **4 (retire; explicit operator approval of each diff)** — 4-5 issues | 4a | Zero-writer or zero-reader formats: E6 (+ IPC `ClaimIssue`), E11, E12, E13 reader, E14 reader | No (format deletion) |
 | | 4b | Execution legacy: E1, E3 files, E8, E9 sidecars, E10; E5 depending on Q5 | No |
 | | 4c | Telemetry legacy: T1-T6 per-kind files, T10, T11 | No |
@@ -592,5 +594,6 @@ sources (D1).
 - Forge authority for issues, PRs, labels, leases and park records (#5057,
   ADR-0025), and every forge-side store.
 - Credential stores, caches, locks, install artifacts and audit logs (§7).
-- The `activity.db` analytics schema, apart from deleting E6 and fixing D9.
+- The `activity.db` analytics schema, apart from deleting E6. The other
+  exception, fixing D9, was retired with the `loom-api` crate (#14046).
 - Any code, schema migration or reader change in this phase.
