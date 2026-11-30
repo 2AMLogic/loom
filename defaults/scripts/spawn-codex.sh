@@ -870,12 +870,15 @@ fi
 # `requires-daemon: session-exec >= <version>` marker (the first of them; both
 # name the same floor) rather than a second copy of the version, so the floor a
 # refusal quotes and the floor scripts/check-daemon-subcommand-versions.sh
-# enforces are the same string (#15879, #15986). Same leading-whitespace grammar
-# as that gate's marker scan. Prints nothing when the marker is missing or
-# unreadable: `|| true` keeps a read failure from turning the refusal into a
-# `set -e` abort, and the caller's `${…:+}` then keeps the version-less wording.
+# enforces are the same string (#15879, #15986). The read is
+# lib/locate-daemon-bin.sh's `_loom_daemon_declared_floor`, the one marker
+# parser with that gate's full whitespace grammar (#15995). Prints nothing when
+# the marker is missing or unreadable, and — the lib is sourced only when
+# present — when there is no parser to ask; each case degrades to the
+# version-less wording, never a `set -e` abort on the refusal path.
 _codex_session_exec_floor() {
-    sed -n '/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= /{s/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= \([0-9][0-9.]*\).*$/\1/p;q;}' "${BASH_SOURCE[0]}" 2>/dev/null || true
+    declare -F _loom_daemon_declared_floor >/dev/null 2>&1 || return 0
+    _loom_daemon_declared_floor "${BASH_SOURCE[0]}" session-exec
 }
 
 # --- Session container boundary (issue #9979; operator ruling 2026-10-03) ---

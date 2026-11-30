@@ -1,0 +1,1 @@
+../.claude/commands/loom/resync-pr-upstream-defects.md

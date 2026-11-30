@@ -16,6 +16,8 @@
 #     timeout (#13927)
 #   - #15992: a posted verdict the re-read does not list yet (the forge's
 #     read-after-write lag) is re-read, never re-posted, and never advised to be
+#   - #16004: a lag the REAL verb waited out is answered `STABLE listed-after=N`
+#     and recorded by the script, and the verdict still goes live
 #
 # test-post-verdict.sh pins the shell wiring with a mock daemon; the decision
 # rules are unit-tested in loom-daemon/src/verdict_gate/tests.rs. This suite is
@@ -647,6 +649,10 @@ check "exit 0: the approval went live once the comment was listed" 0 "$RC"
 check "posted exactly once" 15996 "$POSTED"
 check "loom:pr only" "loom:pr " "$LABELS"
 lacks "nothing to repair" "$OUT" "IS POSTED"
+# #16004: the REAL verb answers that waited-out lag as `STABLE listed-after=2` (a
+# suffix the STABLE arm still matches), and the script records the lag on stderr.
+contains "records the lag the real verb waited out, naming the read" "$OUT" "approved verdict comment on PR #15996 was listed only on read 2 of the post-write reconcile (read-after-write lag on the forge, #16004)"
+check "exactly one lag line: the post-label re-read listed it at once" 1 "$(grep -c 'was listed only on read' <<<"$OUT")"
 
 echo "== a hung review read refuses with distinct timeout wording (#13927) =="
 # The gate's formal-reviews fetch wedges (never returns). The approval must be

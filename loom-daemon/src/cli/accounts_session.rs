@@ -41,7 +41,8 @@ pub(crate) enum SessionAction {
         #[arg(long, default_value = "main", requires = "private_clone")]
         base: String,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -59,7 +60,8 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         force: bool,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -71,7 +73,8 @@ pub(crate) enum SessionAction {
         #[arg(value_name = "NAME")]
         name: String,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -429,6 +432,20 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
+            if super::accounts_session_opencode::is_opencode(&provider) {
+                if private_clone.is_some() {
+                    anyhow::bail!("--private-clone is Codex-only; an OpenCode seat mounts its own state directories");
+                }
+                return super::accounts_session_opencode::run(
+                    super::accounts_session_opencode::Op::Start {
+                        name,
+                        image,
+                        mount_workspace: workspace_arg,
+                    },
+                    workspace,
+                    json,
+                );
+            }
             if super::accounts_session_claude::is_claude(&provider)? {
                 if private_clone.is_some() {
                     anyhow::bail!("--private-clone is Codex-only; a Claude seat mounts its own state directory");
@@ -534,6 +551,13 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
+            if super::accounts_session_opencode::is_opencode(&provider) {
+                return super::accounts_session_opencode::run(
+                    super::accounts_session_opencode::Op::Stop { name, force },
+                    workspace,
+                    json,
+                );
+            }
             if super::accounts_session_claude::is_claude(&provider)? {
                 return super::accounts_session_claude::run(
                     super::accounts_session_claude::Op::Stop { name, force },
@@ -580,6 +604,13 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
+            if super::accounts_session_opencode::is_opencode(&provider) {
+                return super::accounts_session_opencode::run(
+                    super::accounts_session_opencode::Op::Status { name },
+                    workspace,
+                    json,
+                );
+            }
             if super::accounts_session_claude::is_claude(&provider)? {
                 return super::accounts_session_claude::run(
                     super::accounts_session_claude::Op::Status { name },

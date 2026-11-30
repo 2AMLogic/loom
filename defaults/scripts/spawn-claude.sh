@@ -1331,12 +1331,15 @@ if [[ "$_has_seats" == true ]]; then
         # requires-daemon: session-exec >= 0.20.34   #14371 — `session-exec claude-seat` first ships in 0.20.34; v0.20.33 lacks it.
         # The refusal quotes that marker rather than a second copy of the version, so
         # the floor it names and the floor this gate enforces cannot drift (#15879).
-        # `|| true`: under `set -e` an unreadable ${BASH_SOURCE[0]} must degrade the
-        # message to the version-less wording, never replace the exit-78 refusal with
-        # an abort.
-        _seat_floor="$(sed -n '/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= /{s/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= \([0-9][0-9.]*\).*$/\1/p;q;}' "${BASH_SOURCE[0]}" 2>/dev/null || true)"
+        # The read is lib/locate-daemon-bin.sh's `_loom_daemon_declared_floor` — the
+        # one marker parser carrying the gate's full whitespace grammar — and sits
+        # on the refusal path only, so a happy-path seat dispatch spawns no sed for
+        # it (#15995). An unreadable marker or ${BASH_SOURCE[0]} reads as nothing,
+        # which degrades the message to the version-less wording, never the
+        # refusal to an abort.
         _seat_bin="$(loom_resolve_self_daemon_bin)"
         if [[ -z "$_seat_bin" ]] || ! "$_seat_bin" session-exec claude-seat --help >/dev/null 2>&1; then
+            _seat_floor="$(_loom_daemon_declared_floor "${BASH_SOURCE[0]}" session-exec)"
             log_error "The selected Claude seat requires an updated loom-daemon${_seat_floor:+ >= $_seat_floor} with session-exec claude-seat"
             exit 78
         fi

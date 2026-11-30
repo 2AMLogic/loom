@@ -890,6 +890,7 @@ check_and_unblock() {
   # Pull requests (#8925): a SEPARATE enumeration (`gh issue list` never
   # surfaces a PR) — see "Problem: Stuck Blocked Issues".
   check_and_unblock_prs
+  guide_stack_roots                # #15970: a stack whose root cannot progress -> the root gets an owner
   convert_awaiting_revision_parks  # #10936: unnamed awaiting-revision parks -> revise path
   release_due_transient_parks      # #13606: expired `--transient` parks release by `until`
 }
@@ -901,6 +902,153 @@ Load the full PR sweep, including its reason-only evidence helper, from
 `.loom/docs/park-record.md#the-unblock-sweeps-pr-side-functions`. Run
 `check_and_unblock_prs` to restore the review lane or hand a cleared conflict
 to Doctor. Verify any reported reason-only candidate through that section.
+
+### Stack Roots: a chain whose root cannot progress (#15970)
+
+**This is the one place the root-ownership rule is written.** Champion's
+`champion-pr-merge.md` → "Part 1c" points here and does only its own half: it
+never merges a stack member, and it posts one notice per chain on the root.
+
+A stack is a chain of open PRs, each targeting the previous one's branch.
+Nothing in it can merge until its **root** — the PR based on the default
+branch, or on a branch no open PR heads — lands. When the root is a draft,
+carries no label any role's queue reads, or conflicts with its base, the
+whole chain waits forever while the repo reads as quiet: zero ready issues,
+a set of Champion holds, nobody's item. On 2026-11-29 two repos sat three
+days like that (twelve and eight PRs). The landing mechanics already exist
+(`merge-pr.sh` retargets each child as its parent merges); what was missing
+is an owner for the root. **Guide is that owner.** Run this once per triage
+cycle, right after `check_and_unblock_prs`.
+
+`loom-daemon forge pr-stack --roots` finds every such chain in one read and
+prints one line per stack: the root and its head sha, the members, the lines
+off the default branch, and the root's `root_state` (`draft`, `unlabelled`,
+`conflicting`; `ok` when none) with its `lane`. **Guide acts once per chain
+per root head sha**; a second pass is a silent skip.
+
+| Root `lane=` | Meaning | Guide |
+|---|---|---|
+| `unowned` | No label gives the root an owner — `draft` / `unlabelled` / `conflicting` are its only obstacles | **Act**, below |
+| `frozen`, `external` | Hard exclusion (`hard-exclusion-labels.sh`) | Nothing — never comment, never relabel |
+| `held` | `loom:blocked` / `loom:operator` (or a retired name): a decision is pending | Nothing — the unblock sweep or the operator owns it |
+| `review`, `approved`, `changes-requested`, `claimed` | Already in a lane | Nothing — it is moving — **unless the root is a draft**: no lane owner un-drafts it, so Guide runs `gh pr ready` and comments once, and writes **no label** (the lane stays) |
+
+Acting on an `unowned` root, in order: mark a draft ready (`gh pr ready`),
+then route it — to **Doctor** (`loom:changes-requested` + `loom:merge-conflict`,
+the existing conflict-handoff pair, only where `loom-daemon park-record
+guide-conflict-route` answers `enabled`) when it is `conflicting`, otherwise
+to **review** (`loom:review-requested`, so Judge takes the chain root-first).
+When Guide must not or cannot do one of those steps — the root is a fork's
+branch (`fork=1`), a write fails, or conflict routing answers anything but
+`enabled` — the chain becomes **one ranked decision on the root**
+(`loom-daemon operator-decision apply`, per `label-state-machine.md` →
+"Routing to a human"): never a bare `loom:operator`, never one per member.
+
+```bash
+# pr_stack_field <LINE> <KEY> — one `key=value` field of a LOOM-PR-STACK
+# line (every value is one shell word). The same parser as champion-pr-merge.md.
+pr_stack_field() {
+  printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
+# stack_root_body_has <ROOT> <NEEDLE> — does the root's description contain
+# NEEDLE? Asks after the operator-decision start marker (one hold per decision).
+stack_root_body_has() {
+  "$GH_READ" pr view "$1" --json body --jq .body | grep -qF -- "$2"
+}
+
+# stack_root_has_marker <ROOT> <MARKER> — does the root carry a comment that
+# STARTS with MARKER? A raw comment grep, like Champion's: it only suppresses
+# a repeat, it grants nothing (#5371: startswith, not a quote).
+stack_root_has_marker() {
+  [ "$("$GH_READ" pr view "$1" --json comments --jq "[.comments[].body] | any(startswith(\"$2\"))")" = "true" ]
+}
+
+# guide_stack_root_decide <ROOT> <MEMBERS> <WHY> <STEP> — the ONE operator ask
+# per chain: a ranked decision on the root (label-state-machine.md → "Routing
+# to a human"; apply writes the decision block, then loom:operator). A root
+# that already carries a decision is left alone: never a second hold on it.
+guide_stack_root_decide() {
+  local root="$1" members="$2" why="$3" step="$4"
+  if stack_root_body_has "$root" "loom:operator-decision:start"; then
+    echo "stack root #$root already carries an operator decision — no second ask"; return 0
+  fi
+  jq -n --arg root "$root" --arg members "$members" --arg why "$why" --arg step "$step" \
+    '{question: ("Should #" + $root + ", the root of a " + $members + "-PR stack, be moved forward by hand?"),
+      context: ("#" + $root + " is " + $why + ". Guide could not " + $step + ", and nothing in the stack can merge until this root lands."),
+      options: [
+        {id: "a", label: "Fix the root by hand and send it to review",
+         why: "Unblocks every member at once; costs the operator the one step Guide could not do."},
+        {id: "b", label: "Close the root and its stack",
+         why: "Ends the wait if the work is abandoned; worst when the work is wanted, since every member leaves the queue."}],
+      recommended: "a",
+      context_links: ["#" + $root]}' \
+    | loom-daemon operator-decision apply "$root" --input - >/dev/null \
+    && echo "stack root #$root: operator decision filed — $step"
+}
+
+# guide_stack_root <LINE> — act ONCE per chain per root head sha on one
+# LOOM-PR-STACK line. Idempotent: an act marker on the root stops a re-act
+# after someone undid the labels; a decision block stops a second ask; and a
+# root that has left the `unowned` lane (the usual result of acting) is
+# skipped by the lane check alone. Prints what it did; silent on a repeat.
+guide_stack_root() {
+  local line="$1" root head lane state members base fork route marker where
+  root=$(pr_stack_field "$line" root); head=$(pr_stack_field "$line" root_head)
+  lane=$(pr_stack_field "$line" lane); state=$(pr_stack_field "$line" root_state)
+  members=$(pr_stack_field "$line" members); base=$(pr_stack_field "$line" root_base)
+  fork=$(pr_stack_field "$line" fork)
+  [ -n "$root" ] && [ -n "$head" ] && [ -n "$state" ] || { echo "stack-root line unreadable — skipping"; return 0; }
+  # Who may act: an unowned root with any obstacle; a root already in a lane
+  # only for a draft (nobody in that lane un-drafts it). Anything else is
+  # held / frozen / external, or moving — and Champion's notice uses this same gate.
+  case "$lane" in
+    unowned) [ "$state" != ok ] || return 0 ;;
+    review|approved|changes-requested|claimed) case "$state" in *draft*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
+  marker="<!-- loom:guide-stack-root root=$root head=$head -->"
+  stack_root_has_marker "$root" "$marker" && { echo "stack root #$root already handled at this head"; return 0; }
+  [ "$fork" = 1 ] && { guide_stack_root_decide "$root" "$members" "$state" "act on a fork's branch ($base)"; return 0; }
+  case "$state" in
+    *draft*) gh pr ready "$root" 2>/dev/null || { guide_stack_root_decide "$root" "$members" "$state" "mark it ready (gh pr ready failed)"; return 0; } ;;
+  esac
+  if [ "$lane" != unowned ]; then
+    # Un-drafted; the lane already has its owner, so no label is written.
+    ./.loom/scripts/post-comment.sh "$root" --pr --body "$marker
+**Guide: stack root marked ready** — $members open PRs are stacked on #$root, which was still a draft in its \`$lane\` lane. It is ready for review now; the lane's owner continues from here and no label was changed."
+    "$GH_READ" --clear-cache
+    echo "stack root #$root: draft -> ready (lane $lane kept)"
+    return 0
+  fi
+  case "$state" in
+    *conflicting*)
+      route=$(loom-daemon park-record guide-conflict-route --base-ref "$base" 2>/dev/null)
+      if [ "$route" != enabled ]; then
+        guide_stack_root_decide "$root" "$members" "$state" "route it to Doctor (conflict routing answered: ${route:-nothing})"
+        return 0
+      fi
+      gh pr edit "$root" --add-label "loom:changes-requested" --add-label "loom:merge-conflict" \
+        || { guide_stack_root_decide "$root" "$members" "$state" "route it to Doctor (the label write failed)"; return 0; }
+      where="Doctor, with the conflict" ;;
+    *)
+      gh pr edit "$root" --add-label "loom:review-requested" \
+        || { guide_stack_root_decide "$root" "$members" "$state" "send it to review (the label write failed)"; return 0; }
+      where="review, root-first" ;;
+  esac
+  ./.loom/scripts/post-comment.sh "$root" --pr --body "$marker
+**Guide: stack root moved forward** — $members open PRs are stacked on #$root, which could not progress ($state). It is ready for review and goes to $where now; the chain lands bottom-up as \`merge-pr.sh\` retargets each base after its parent merges. Members need no action while the root is in review."
+  "$GH_READ" --clear-cache   # your own write must not be masked by your own cache
+  echo "stack root #$root: $state -> $where"
+}
+
+# The sweep: one resolver read, then one act per stranded chain. An
+# unanswered resolver (exit 5) prints nothing, so the cycle simply skips.
+guide_stack_roots() {
+  local line
+  loom-daemon forge pr-stack --roots 2>/dev/null | while IFS= read -r line; do guide_stack_root "$line"; done
+}
+```
 
 ### Awaiting-Revision Parks → Revise Path (#10936)
 
