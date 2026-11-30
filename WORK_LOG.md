@@ -18,6 +18,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16080**: docs(merge-queue): narrow forecast's read-only claim; add pin test
+- **Issue #16070** (closed): forecast: 'every ref untouched' over-states the base fetch, which fast-forwards refs/remotes/origin/<branch>
+- **PR #16075**: fix: gate the private image roll settle on a surviving backup
+- **Issue #16053** (closed): Private image roll: an unavailable release image reached through the settle step skips the pull backoff
 - **PR #16074**: test: serialize the LOOM_MIRROR_ROOT writer in mirror_tests on the default serial key
 - **Issue #16063** (closed): private_workspace tests race on the process-global LOOM_MIRROR_ROOT across two serial_test lock keys (plain cargo test)
 - **PR #16073**: fix: see a gh api flag bundled behind -i (-iXPOST, -ifbody=x) in gh-cached and the cwd-route method
