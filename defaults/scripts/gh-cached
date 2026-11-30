@@ -445,9 +445,11 @@ def api_is_read(args: list[str]) -> bool:
 
     Not a read: a method flag other than GET in either form — separated
     (`-X POST`, `--method POST`) or joined (`-XPOST`, `--method=POST`) — any
-    field flag (literal `-f`/`--raw-field`, typed `-F`/`--field`, #14011), an
-    `--input` body, or a method flag with no value. Real `gh` switches to
-    POST when fields or `--input` are present even without a method flag."""
+    field flag (literal `-f`/`--raw-field`, typed `-F`/`--field`, #14011) in
+    every spelling gh accepts, separated (`-f k=v`), joined (`--field=k=v`) or
+    shorthand-joined (`-fk=v`, `-Fk=@-`; #16059), an `--input` body, or a
+    method flag with no value. Real `gh` switches to POST when fields or
+    `--input` are present even without a method flag."""
     for i, arg in enumerate(args):
         if arg in ("-X", "--method"):
             if i + 1 >= len(args) or args[i + 1].upper() != "GET":
@@ -458,7 +460,7 @@ def api_is_read(args: list[str]) -> bool:
         elif arg.startswith("-X"):
             if arg[2:].upper() != "GET":
                 return False
-        if arg in ("-f", "--field", "-F", "--raw-field", "--input") or arg.startswith("--input="):
+        if arg.split("=", 1)[0] in ("-f", "--field", "-F", "--raw-field", "--input") or arg.startswith(("-f", "-F")):
             return False
     return True
 

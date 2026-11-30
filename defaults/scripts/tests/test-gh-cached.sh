@@ -608,6 +608,11 @@ stall_expires_once "gh api --input body.json" api repos/o/r/issues/42/comments -
 stall_expires_once "gh workflow run build.yml" workflow run build.yml
 stall_expires_once "gh pr ready 42" pr ready 42
 stall_expires_once "gh api --method POST (control)" api repos/o/r/releases --method POST
+# Joined field-flag forms (#16059): gh accepts --field=k=v and -fk=v, and
+# switches to POST when a field is present with no method flag, so each is a
+# write that must get no retry — same as the separated forms above.
+stall_expires_once "gh api --field=body=x (joined form)" api repos/o/r/issues/42/comments --field=body=x
+stall_expires_once "gh api -fbody=x (shorthand-joined form)" api repos/o/r/issues/42/comments -fbody=x
 
 # A genuine read still gets its one bounded retry.
 stall_retries_once() {  # <label> <args...>
@@ -626,9 +631,11 @@ stall_retries_once "gh api with no method flag" api repos/o/r/issues/42/comments
 # module. ONE allow-list — is_read_invocation — decides both the retry policy
 # (run_gh) and cacheability (parse_gh_args): what is not positively a read is
 # neither retried nor cached. Field flags (typed -F/--field incl. -F body=@-,
-# literal -f/--raw-field), every non-GET method form (separated or joined),
-# --input bodies and subcommands outside the view/list/search/status family are
-# NOT reads; field-less and GET-shaped API calls are.
+# literal -f/--raw-field) in every spelling gh accepts — separated, joined
+# (--field=k=v) or shorthand-joined (-fk=v; #16059) — every non-GET method form
+# (separated or joined), --input bodies and subcommands outside the
+# view/list/search/status family are NOT reads; field-less and GET-shaped API
+# calls are, whatever other flags they carry.
 python3 -B - "$GH_CACHED" <<'PY'
 import importlib.util, sys
 from importlib.machinery import SourceFileLoader
@@ -641,6 +648,13 @@ writes = [
     ["api", "repos/o/r/issues/42/comments", "--raw-field", "body=x"],
     ["api", "repos/o/r/issues/42/comments", "-F", "body=@-"],
     ["api", "repos/o/r/issues/42/comments", "-f", "body=x"],
+    ["api", "repos/o/r/issues/42/comments", "--field"],
+    ["api", "repos/o/r/issues/42/comments", "--field=body=x"],
+    ["api", "repos/o/r/issues/42/comments", "--raw-field=body=x"],
+    ["api", "repos/o/r/issues/42/comments", "-fbody=x"],
+    ["api", "repos/o/r/issues/42/comments", "-f=body=x"],
+    ["api", "repos/o/r/issues/42/comments", "-Fbody=@-"],
+    ["api", "repos/o/r/issues/42/comments", "-X", "GET", "--field=k=v"],
     ["api", "repos/o/r/issues/42/labels", "-X", "POST", "-f", "labels[]=loom:pr"],
     ["api", "repos/o/r/releases", "--method", "POST"],
     ["api", "repos/o/r/releases", "--method=POST"],
@@ -669,6 +683,8 @@ reads = [
     ["api", "repos/o/r/issues/42", "--method=GET"],
     ["api", "repos/o/r/issues/42", "--method", "get"],
     ["api", "repos/o/r/issues/42/comments?page=2", "--paginate"],
+    ["api", "repos/o/r/issues/42", "-i"],
+    ["api", "repos/o/r/issues/42", "-H", "Accept: application/vnd.github+json", "--jq", ".number"],
     ["pr", "list", "--state", "open"],
     ["issue", "view", "42", "--json", "labels"],
     ["label", "list", "--limit", "100"],
@@ -695,7 +711,7 @@ if bad:
     print("; ".join(bad))
     sys.exit(1)
 PY
-assert_eq "0" "$?" "one read allow-list classifies fields, non-GET method forms, --input and unknown subcommands as non-reads on BOTH predicates; GET-shaped API reads and view/list stay reads (#14011, #16049)"
+assert_eq "0" "$?" "one read allow-list classifies fields (separated, joined and shorthand-joined), non-GET method forms, --input and unknown subcommands as non-reads on BOTH predicates; GET-shaped API reads and view/list stay reads (#14011, #16049, #16059)"
 
 # The SAME classifier decides cacheability: a shape that is not positively a
 # read is never cached either, while the GET-shaped control still is. A stub
@@ -724,6 +740,8 @@ not_cached() {  # <label> <args...>
 }
 not_cached "gh api --method=POST" api repos/o/r/releases --method=POST
 not_cached "gh api --input body.json" api repos/o/r/issues/42/comments --input body.json
+not_cached "gh api --field=body=x (joined form)" api repos/o/r/issues/42/comments --field=body=x
+not_cached "gh api -fbody=x (shorthand-joined form)" api repos/o/r/issues/42/comments -fbody=x
 not_cached "gh workflow run build.yml" workflow run build.yml
 reset_cache
 ghc_ok api repos/o/r/issues/42 --method=GET >/dev/null
