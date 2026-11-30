@@ -1208,13 +1208,14 @@ async fn an_operator_clear_lifts_the_no_progress_hold_but_a_ttl_expiry_does_not(
 // #13942: the heartbeat answer publishes the captain's token probe.
 // -----------------------------------------------------------------
 
-/// A server with a token-probe pool dir holding one ranking row.
+/// A server with a token-probe pool dir holding one ranking row, written at
+/// a pinned mtime — the probe instant a cycle is identified by.
 fn probing_server(
     node_name: &str,
     ranking: &str,
 ) -> (Arc<Server<StaticIdentity>>, tempfile::TempDir) {
     let pool = tempfile::tempdir().unwrap();
-    std::fs::write(pool.path().join(".ranking"), ranking).unwrap();
+    write_ranking_at(pool.path(), ranking, UNIX_EPOCH);
     let clock = Arc::new(ManualClock::default());
     let s = Arc::new(
         Server::new(
@@ -1261,7 +1262,9 @@ fn a_server_without_a_pool_dir_omits_the_field() {
 
 /// The captain-side per-account record is one per distinct probe cycle, not
 /// one per heartbeat: a second heartbeat over the same `.ranking` emits
-/// nothing, a rewritten `.ranking` emits the new cycle.
+/// nothing, a rewritten `.ranking` emits the new cycle. Both writes pin their
+/// `.ranking` mtime — the cycle's identity — since a rewrite landing inside
+/// the filesystem clock's granularity is the same cycle (#16023).
 #[test]
 fn the_per_account_cycle_record_fires_once_per_cycle() {
     let (s, pool) = probing_server("node-a", "agent-1|available|0.42\n");
@@ -1283,8 +1286,11 @@ fn the_per_account_cycle_record_fires_once_per_cycle() {
     });
     assert_eq!(cycle(&again), 0, "the same cycle is not re-emitted");
 
-    std::fs::write(pool.path().join(".ranking"), "agent-1|available|0.10\nagent-2|error\n")
-        .unwrap();
+    write_ranking_at(
+        pool.path(),
+        "agent-1|available|0.10\nagent-2|error\n",
+        UNIX_EPOCH + Duration::from_secs(2),
+    );
     let (_, next) = crate::observability::ops::capture::capture(|| {
         let _ = s.handle(A, "/v1/heartbeat", beat.as_bytes());
     });
