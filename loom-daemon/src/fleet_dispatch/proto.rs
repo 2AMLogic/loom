@@ -75,7 +75,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 20] = [
+pub const REFUSE_REASONS: [&str; 21] = [
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
@@ -98,6 +98,9 @@ pub const REFUSE_REASONS: [&str; 20] = [
     // `step_spawn::give_back` substitutes this for the step's own reason when
     // the local draw could not reserve a seat (#14512).
     crate::session_exec::refusal::SEAT_BUSY_REASON,
+    // A Judge step refused at spawn for CI still running at its head
+    // (#15972): a wait, like `backstop_hold`, not a fault.
+    crate::sweep_registry::step_spawn::CI_PENDING_REASON,
 ];
 
 #[cfg(test)]

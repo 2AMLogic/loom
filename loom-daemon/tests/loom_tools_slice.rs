@@ -977,6 +977,7 @@ fn capabilities_list_the_served_forge_verbs() {
         "forge check-claim",
         "forge wait-checks",
         "forge merge-queue status",
+        "forge merge-queue forecast",
         "forge merge-queue enqueue",
         "forge merge-queue dequeue",
         "forge merge-queue reconcile",
@@ -1413,6 +1414,107 @@ fn operator_decision_resolve_batch_usage_errors_match() {
         tmp.path(),
     );
     assert_eq!(o.status.code(), Some(2));
+}
+
+/// #15384: a `--confirmation` run refuses under a dispatched sweep before it
+/// reads the attestation, in both roots — the attested path replaces the
+/// terminal, never the dispatched-run check.
+#[test]
+fn operator_decision_confirmation_refuses_a_dispatched_run_before_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let args = [
+        "operator-decision",
+        "resolve",
+        "--confirmation",
+        "/nonexistent/att.txt",
+    ];
+    for bin in [TOOLS, DAEMON] {
+        let mut c = base(bin, tmp.path(), tmp.path());
+        c.args(args).env("LOOM_SWEEP_ID", "sweep-x");
+        let o = run(c, None);
+        assert_eq!(o.status.code(), Some(5));
+        let e = String::from_utf8_lossy(&o.stderr);
+        assert!(e.contains("LOOM_SWEEP_ID is set"), "{e}");
+        assert!(!e.contains("No such file"), "{e}");
+    }
+}
+
+/// #15384: with no trusted client key configured the attested path is
+/// disabled: the terminal path's exit 5, in both roots, before the
+/// attestation is read.
+#[test]
+fn operator_decision_confirmation_without_a_key_is_refused_as_unattended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = parity(
+        &[
+            "operator-decision",
+            "resolve",
+            "--confirmation",
+            "/nonexistent/att.txt",
+        ],
+        None,
+        tmp.path(),
+        tmp.path(),
+    );
+    assert_eq!(o.status.code(), Some(5));
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("no trusted client key is configured"), "{e}");
+    assert!(e.contains("operatorDecision.trustedClientKey"), "{e}");
+    assert!(e.contains("no terminal"), "{e}");
+    assert!(!e.contains("No such file"), "{e}");
+}
+
+/// #15384: with a key configured, `--confirmation` reads the file — a missing
+/// one is a usage error (2) and a malformed one a refusal (1), in both roots
+/// and before any forge call.
+#[test]
+fn operator_decision_confirmation_with_a_key_reads_the_attestation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let public = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+    std::fs::write(
+        tmp.path().join(".loom/config.json"),
+        format!(
+            r#"{{"operatorDecision":{{"trustedClientKey":{{"id":"test-client","publicKey":"ed25519:{public}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let missing = parity(
+        &[
+            "operator-decision",
+            "resolve",
+            "--confirmation",
+            "/nonexistent/att.txt",
+        ],
+        None,
+        tmp.path(),
+        tmp.path(),
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    let e = String::from_utf8_lossy(&missing.stderr);
+    assert!(e.contains("--confirmation /nonexistent/att.txt"), "{e}");
+    assert!(!e.contains("no trusted client key"), "{e}");
+
+    let bad = tmp.path().join("att.txt");
+    std::fs::write(&bad, "not an attestation\n").unwrap();
+    let malformed = parity(
+        &[
+            "operator-decision",
+            "resolve",
+            "--confirmation",
+            bad.to_str().unwrap(),
+        ],
+        None,
+        tmp.path(),
+        tmp.path(),
+    );
+    assert_eq!(malformed.status.code(), Some(1));
+    let e = String::from_utf8_lossy(&malformed.stderr);
+    assert!(e.contains("does not parse") && e.contains("nothing was recorded"), "{e}");
 }
 
 /// The online forms need a forge. With none, both roots fail on the first read

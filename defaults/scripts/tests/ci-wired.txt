@@ -195,7 +195,6 @@ test-loom-status.sh
 test-mcp-config.sh
 test-mcp-pnpm-selfrepair.sh
 test-memory-budget.sh
-test-merge-admission-telemetry.sh
 test-merge-pr-app-permission-fallback.sh
 test-merge-pr-expected-head.sh
 test-merge-pr-pr-state.sh
@@ -217,6 +216,7 @@ test-recover-orphaned-shepherds-diagnostics.sh
 test-repo-mismatch-fallback.sh
 test-require-daemon-bin.sh
 test-require-daemon-bin-provenance.sh
+test-resolve-config-checked.sh
 test-resync-installed-agent-skills-guard.sh
 test-resync-installed-agents-hooks.sh
 test-resync-installed-gh-config-guard.sh
@@ -404,3 +404,7 @@ test-guide-transient-first-at.sh
 # passthrough, the 0.19.1312 version floor, and the resync-keeps-the-setting
 # recheck (agents stay unpinned, config survives). Hermetic: mocks only.
 test-resolve-role-model.sh
+# #15532: spawn-agy.sh's v0.20.41 mandatory-pool daemon floor via
+# spawn-worker.sh handoff, self-pin precedence, malformed/failing --version, and
+# skip-switch immunity. Hermetic: controlled daemon/CLI stubs only.
+test-spawn-agy-daemon-floor.sh

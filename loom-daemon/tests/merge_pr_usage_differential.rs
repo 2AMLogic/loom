@@ -1,7 +1,7 @@
 //! Differential test: `loom-daemon merge-pr usage` must print the bytes the
-//! retired `merge-pr.sh` `show_help` heredoc printed (#8191 slice), and
-//! `merge-pr.sh --help` must still print exactly those bytes through the new
-//! call site.
+//! retired `merge-pr.sh` `show_help` heredoc printed (#8191 slice) plus the
+//! deliberate revisions recorded in the fixture, and `merge-pr.sh --help`
+//! must still print exactly those bytes through the new call site.
 //!
 //! # Why a differential for text
 //!
@@ -16,7 +16,16 @@
 //!
 //! - **Compare against a FROZEN copy**, never the live script: the oracle is
 //!   `tests/fixtures/merge-pr-usage-retired.sh`, whose header says what is
-//!   verbatim (all of `show_help`) and what is not (nothing).
+//!   verbatim (all of `show_help`) and what is not (nothing but its own
+//!   header). The body is no longer byte-identical to the pre-#8191 heredoc
+//!   where a later issue deliberately changed the help text: the fixture's
+//!   DELIBERATE REVISIONS list is the record. The latest is #15749, which
+//!   added the no-daemon case from #15714 to the `--no-cleanup-*` text
+//!   (#15258 set the precedent). Each revision edits the fixture body and
+//!   `usage.txt` in the same commit, so this differential still pins the
+//!   port to ONE frozen text and still fails on an edit to either file
+//!   alone; what that text must say is pinned by the unit tests in
+//!   `merge_pr/usage.rs`.
 //! - **Exercise the refusal through its real caller**: the fallback tests run
 //!   the real `merge-pr.sh --help` with an unusable `LOOM_DAEMON_BIN`, rather
 //!   than asserting on a function in isolation.

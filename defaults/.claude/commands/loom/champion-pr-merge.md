@@ -272,6 +272,8 @@ eligible again, not this loop continuing on to the 6 criteria below.
 
 `loom:pr` + `loom:blocked` is legal only as Champion's own hold (#11861):
 never strip `loom:pr` from it. The classifier above decides whose park it is.
+Part 2 is the one exception, and it is the guard's, not yours: a **stale**
+approval on Champion's own hold is retired with the hold kept (#15867, below).
 
 ### Part 1c: Stacked on another open PR, any branch name (#15970)
 
@@ -349,6 +351,30 @@ again.
 but deliberately **not** cleared by the guard (it will not un-park a PR a human
 or the capped-PR recovery pass deliberately held). They are still not merge-
 eligible: exit 12 means do not merge, cleared or not.
+
+**One hold is Champion's own, and there the guard does clear (#15867).** A held
+PR whose branch was refreshed after the hold — `state=champion-hold`, so
+`loom:pr` + `loom:blocked` and nothing else parked, a trusted
+`champion:hold-state head=<sha>` record standing, and the approval's verdict-sha
+naming a head that is gone — used to deadlock here: STALE, clear suppressed, so
+Judge never saw the new head, this pass never reached the hold's own re-record
+at the new head (#14833), and `merge-pr.sh --release-hold` refused forever on
+the head mismatch. The guard now retires that approval exactly as on an unheld
+PR — auto-merge disarmed, `loom:pr` swapped for `loom:review-requested`, the
+old/new SHA comment posted, with a note that the hold stays — and never writes
+`loom:blocked`. `CLEARED=1` in its output tells that from a suppressed clear;
+`continue` to the next PR either way. Judge's `pr-queue` serves a
+`loom:review-requested` + `loom:blocked` PR with a standing hold marker
+(#11861) and reviews the new head with the hold on; once Judge approves, the PR
+is `loom:pr` + `loom:blocked` at the new head, the guard answers `0`, and this
+pass reaches `merge-risk` / `critical-files`, whose release paths record the
+hold at that head or release it — the step `merge-pr.sh --release-hold` was
+waiting for. In between, do not re-add `loom:pr`, strip `loom:blocked`, or read
+the swap as a foreign park: the operator's standing decision is kept, and only
+an approval no tree can answer for is retired. Every other parked shape —
+another actor's `loom:blocked`, a person's `loom:operator` / `loom:frozen`
+beside it, a held rejection (Doctor's round trip), an approval with no marker
+(#9258) — is still suppressed exactly as before.
 
 ---
 
@@ -1611,12 +1637,18 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
+# #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
+# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
+# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
+# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
 resync_waiver_eval() {
-  local out rc=0 line
+  local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>/dev/null) || rc=$?
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer"; return 0; }
+  errf=$(mktemp)
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
+  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
@@ -1633,7 +1665,10 @@ Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER
 above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
 as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
 `RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
-`$RESYNC_WAIVER_REASON` in the hold bullet.
+`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
+example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
+file the proof found outside the install set), which is what tells an operator whether the fix is
+a producer change or a file to move. Never restate it as only "waiver proof did not hold".
 
 **Vetted CI-workflow change (#12677, operator ruling 2026-10-17).** A change
 to a CI workflow is not red on blast radius *because it is a workflow* when
@@ -2431,12 +2466,11 @@ its critical-file caveat, or its role as sticky-hold release path (a).
 **Migration note (retired config knob)**: `champion.auto_merge_max_lines` is **no longer read** — an existing key in `.loom/config.json` is inert and can be deleted. A repo that used a low value to keep Champion conservative should rely instead on this criterion's conservative bias, hold individual PRs by removing `loom:pr`, or stop running the auto-merge pass.
 
 ### `critical-files`: Critical File Exclusion Check
-- [ ] No changes to critical configuration or infrastructure files, **except** a version-only diff hunk in one of the 6 version-bearing files (see "Version-only diff carve-out" below), a `Cargo.toml` / `package.json` edit with no suspect line (see "Suspect-line carve-out" below), or a workflow change with `WF_BLAST=green`
+- [ ] No changes to critical configuration or infrastructure files, **except** a version-only diff hunk in one of the 5 version-bearing files (see "Version-only diff carve-out" below), a `Cargo.toml` / `package.json` edit with no suspect line (see "Suspect-line carve-out" below), or a workflow change with `WF_BLAST=green`
 
 **Critical file patterns** (do NOT auto-merge if PR modifies any of these):
 - `Cargo.toml` - root dependency changes
 - `loom-daemon/Cargo.toml` - daemon dependency changes
-- `loom-api/Cargo.toml` - api dependency changes
 - `package.json` - npm dependency changes
 - `.github/workflows/*` - CI/CD pipeline changes
 - `*migrations/*` - database migration directories (Django/Alembic/Rails-style `migrations/` folders; the pattern has no leading `/`, so root-level layouts like Alembic/Flask-Migrate's `migrations/versions/*.py` match too) — **not** a bare `migration` substring, which false-positived on the intentional `docs/migration/` documentation directory (#5723)
@@ -2461,7 +2495,6 @@ FILES=$(gh api "repos/{owner}/{repo}/pulls/<number>/files" --paginate --jq '.[].
 CRITICAL_PATTERNS=(
   "Cargo.toml"
   "loom-daemon/Cargo.toml"
-  "loom-api/Cargo.toml"
   "package.json"
   ".github/workflows/"
   # Deliberately NO bare ".sql" (#9357) — "why doesn't my .sql file hold?":
@@ -2473,7 +2506,7 @@ CRITICAL_PATTERNS=(
   "_migration.py"
 )
 
-# Version-only diff carve-out (#6147): a version bump rewrites exactly these 6
+# Version-only diff carve-out (#6147): a version bump rewrites exactly these 5
 # files with nothing but a version-string change. Since #7743 it comes from a
 # post-merge workflow, not the PR (CI now forbids a hand-edit) — the carve-out
 # still applies: that commit lands with exactly this shape. Without this carve-out, every one of them trips a CRITICAL_PATTERNS
@@ -2482,7 +2515,7 @@ CRITICAL_PATTERNS=(
 # #6114, #6118, #6137, #6142, #6146) that permanently blocked auto-merge with
 # no override (`loom:auto-merge-ok` overrides only the merge-risk criterion, not critical-files).
 # The decision is `loom-daemon forge version-only-diff` (#9611): exit 0 ONLY
-# when $file is exactly one of the 6 version-bearing files (never a substring
+# when $file is exactly one of the 5 version-bearing files (never a substring
 # match), the paginated file-list read succeeded, the file has a non-empty
 # patch, and every changed (+/-) line is that format's version line. ANY
 # non-zero exit — not eligible, a forge error, 2 (a daemon predating the
@@ -2673,15 +2706,15 @@ echo "PASS: No critical files modified (or only version-only carve-out files)"
 textual check — it never becomes a judgment call, and it fails closed: when
 `loom-daemon forge version-only-diff` cannot prove a version-only diff, for any
 reason, the file fails the `critical-files` criterion (#9611). It applies file-by-file:
-a PR that touches `loom-api/Cargo.toml` with only the version bump AND
+a PR that touches `loom-daemon/Cargo.toml` with only the version bump AND
 `package.json` with a real new dependency still fails the `critical-files` criterion overall
-(on `package.json`), even though `loom-api/Cargo.toml` alone would have
+(on `package.json`), even though `loom-daemon/Cargo.toml` alone would have
 passed. The carve-out is independent of the `merge-risk` criterion — it only ever removes
 this one criterion's veto on the mechanical version-sync files; the PR's
 actual substantive changes (in whichever other files it touches) still go
 through the `merge-risk` criterion's normal merge-risk judgment as usual. Do **not**
 generalize this pattern to any other critical file or any other kind of
-"trivial-looking" diff — it is scoped to exactly these 6 filenames and
+"trivial-looking" diff — it is scoped to exactly these 5 filenames and
 exactly a version-string line change.
 
 **Suspect-line carve-out (#12999, operator ruling 2026-10-21)**: a critical-file hit is not a blanket veto on every edit to it. For a `Cargo.toml`-family or `package.json`-family hit that `version_only_diff` did not clear, the check-loop calls `suspect_critical_diff`, which wraps `loom-daemon forge suspect-critical-diff <pr> <file>`. Only a clean exit 0 with `SUSPECT=0` passes. It holds when a changed line is in a dependency, dev/build/target dependency, `[patch.*]`, `[replace]` or `[features]` table, is a `build =` / `links =` / `git =` / `registry =` / `path =` source key (a target table's own `path =` under `[[bin]]`, `[[bench]]`, `[[test]]`, `[[example]]` or `[lib]` is not one), or, in `package.json`, sits under `dependencies` / `devDependencies` / `optionalDependencies` / `peerDependencies` / `overrides` / `resolutions` or is a `preinstall` / `install` / `postinstall` / `prepare` script. A suspect hit emits the FAIL line with the matched line and its section, and passes that line on to the hold comment as `$CRITERION3_SUSPECT_LINE` / `$CRITERION3_SUSPECT_SECTION`. The verb takes an explicit `OWNER/REPO` (`--repo`, else resolved from the cwd; it never sends a `{owner}/{repo}` placeholder), and a forge read failure keeps its HTTP status and message in the verb's stderr, which the hold comment shows as `$CRITERION3_SUSPECT_ERROR`. Every other outcome is a hold: no patch, an unparseable hunk, an unreadable head file for a hunk whose section the patch does not show, a forge error, exit 2 from an older daemon, 126/127 for no binary. A `.github/workflows/*` hit passes only on `WF_BLAST=green` (the `merge-risk` criterion's `ci_workflow_blast_eval`); red, none, or an unreadable read holds. `migrations/` and `_migration.py` hits still hold on any change, unless an `additiveMigrations` class (#13102) applies. The carve-out never widens `CRITICAL_PATTERNS` and never judges anything but these two manifest families; `Cargo.lock` and `package-lock.json` keep today's version-only treatment.

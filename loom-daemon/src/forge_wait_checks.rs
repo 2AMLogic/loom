@@ -33,13 +33,17 @@
 //!
 //! `--timeout 0` takes exactly one poll (a snapshot). A RED is reported as
 //! soon as a failing check is terminal, without waiting for the rest —
-//! unless `--settle-red` (#12011): then RED only once nothing observed is
-//! pending (the required set does not hold it back, #12022); a failure seen while
-//! the run is still going keeps the wait pending (→ `TIMEOUT`, with a
-//! `wait-checks: --settle-red: already failing: …` stderr note). The Judge
-//! uses it before a changes-requested verdict, which must name the failing
-//! test from a finished log; refusing callers (approval, merge) keep the
-//! early RED. See [`verdict::decide_settled`].
+//! unless `--settle-red` (#12011): then a failing check whose job an Actions
+//! read can address is RED at once, whatever is still pending (its job has
+//! completed, and `GET …/actions/jobs/<job_id>/logs` serves its log while
+//! the run goes on — operator ruling 2026-11-30, #15946), while a failing
+//! check with no Actions run id (a non-Actions check, a legacy status) keeps
+//! the wait pending while any other check runs (→ `TIMEOUT`, with a
+//! `wait-checks: --settle-red: already failing: …` stderr note): it fails
+//! closed, since no Actions read can name its test. The Judge uses it before
+//! a changes-requested verdict, which must name the failing test or step
+//! from that job's log; refusing callers (approval, merge) keep the early
+//! RED. See [`verdict::decide_settled`].
 //!
 //! # Zero rows
 //!
@@ -224,7 +228,8 @@ impl Clock for RealClock {
 pub struct Opts {
     pub timeout: Duration,
     pub required_only: bool,
-    /// `--settle-red` (#12011): no RED while anything is still pending.
+    /// `--settle-red` (#12011): no RED while a check in a failing check's run
+    /// is still pending (#15946).
     pub settle_red: bool,
     /// Base branch for the required-context lookup in SHA mode; `None` =
     /// the repository's default branch.
