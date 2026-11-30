@@ -1208,12 +1208,24 @@ loom-daemon forge wait-checks <PR_NUMBER> --timeout 20
 
 ### Step 2: Fetch Logs for Each Failure
 
-For each failing check, fetch the relevant logs:
+For each failing check, fetch the relevant logs. Step 1's snapshot is early RED
+(no `--settle-red`), so the failing check's run may still be in progress, and
+`gh run view --log-failed` refuses then (`run <RUN_ID> is still in progress`,
+no log). On that refusal read the finished job's log through the API instead;
+do not wait for the run (#16081):
 
 ```bash
 # RUN_ID: 3rd field of a RED stderr line (else gh run list --limit 5)
 gh run view <RUN_ID> --log-failed | tail -100
+# Refused as "still in progress": list the run's failed jobs, then read each one's log
+gh api repos/{owner}/{repo}/actions/runs/<RUN_ID>/jobs --paginate --jq '.jobs[] | select(.conclusion=="failure") | "\(.id)\t\(.name)"'
+gh api --allow-escape-sequences repos/{owner}/{repo}/actions/jobs/<JOB_ID>/logs | tail -100
 ```
+
+`--allow-escape-sequences` is required for the log read —
+without it `gh api` exits 1 with an empty body (CI logs carry terminal escape
+sequences). A failed job whose log is still not readable leaves the verdict's
+named test and job URL: plan with those, not with a wait.
 
 ### Step 3: Create Comprehensive Fix Plan
 
@@ -1297,7 +1309,7 @@ An unreadable required-context lookup leaves the result *unknown*, never green: 
 err="$(mktemp)"; out="$(loom-daemon forge wait-checks <PR_NUMBER> --timeout 1200 2>"$err")"; first="${out%%$'\n'*}"
 case "$first" in
   LOOM-CHECKS-GREEN*|LOOM-CHECKS-NONE*) ;;   # settled green
-  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id> per failure; gh run view <run_id> --log-failed
+  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id> per failure; logs (Step 2): gh run view <run_id> --log-failed, else gh api repos/{owner}/{repo}/actions/jobs/<job_id>/logs if still in progress
   LOOM-CHECKS-TIMEOUT*|LOOM-CHECKS-HEAD-MOVED*|LOOM-CHECKS-ERROR*) echo "CI unsettled after the bounded wait; hand back to Judge" ;;
   *) gh pr checks <PR_NUMBER> ;;             # no sentinel (older binary / Gitea): one snapshot, no loop
 esac
