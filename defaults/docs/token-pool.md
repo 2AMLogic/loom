@@ -1362,8 +1362,9 @@ earlier one) and validating provider/account/exit-code before trusting it:
   spawnable no matter how many times it had already died.
 
 Both share the same log-parsing primitives
-(`sweep_registry::parse_terminal_result_after` /
-`sweep_registry::parse_token_name_after`) rather than each reimplementing
+(`sweep_registry::parse_terminal_result_in` over each surface's own bounded
+log region, and `sweep_registry::parse_token_name_after` /
+`parse_token_name_in`) rather than each reimplementing
 terminal-line parsing. If a third dispatch surface starts running the codex
 runtime, it needs its own producer wired the same way — the gate above never
 writes a hold, it only ever reads one.
