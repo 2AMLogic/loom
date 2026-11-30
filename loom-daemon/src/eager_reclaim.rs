@@ -733,13 +733,15 @@ fn record_report(repo_root: &Path, report: &EagerReclaimReport) -> PassLedger {
     *ledger
 }
 
-/// Fold one completed off-tick seat walk's verdict into the originating
-/// root's ledger (#14777), exactly once, from the walk worker's completion
-/// path: a walk that removed something resets the empty-pass streak (the
-/// pass that scheduled it was not empty after all); a walk that removed
-/// nothing delivers the increment that pass deferred. A walk that never ran
-/// (a skipped report) carries no verdict. Why a walk could not run is not
-/// the ledger's to keep — it is host-wide, with the walk (#15968).
+/// Fold one completed off-tick seat walk's verdict into `repo_root`'s ledger
+/// (#14777), exactly once, from the walk worker's completion path: a walk
+/// that removed something resets the empty-pass streak (the pass that
+/// deferred to it was not empty after all); a walk that removed nothing
+/// delivers the increment that pass deferred. Called once per root that
+/// deferred to the walk — its origin, or any root whose eager pass found it
+/// in flight (#15980). A walk that never ran (a skipped report) carries no
+/// verdict. Why a walk could not run is not the ledger's to keep — it is
+/// host-wide, with the walk (#15968).
 pub(crate) fn record_seat_verdict(
     repo_root: &Path,
     report: &crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport,
