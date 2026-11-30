@@ -65,7 +65,9 @@ gh api repos/{owner}/{repo}/actions/runs/<run_id>/jobs --jq '.jobs[] | select(.c
   gh api --allow-escape-sequences repos/{owner}/{repo}/actions/jobs/<id>/logs | grep -E 'FAILED|FAIL |panicked|^failures:|error(\[|:)' | head -40
   ```
   `--allow-escape-sequences` is required: a runner log carries ANSI color
-  codes, and without it `gh api` exits 1 printing nothing (measured).
+  codes, and without it `gh api` exits 1 printing nothing (measured). A `gh`
+  too old for the flag rejects it (`unknown flag`): run the same command
+  without it, as `ci_telemetry` falls back to.
 
 Write down the failing **test** (full path, e.g.
 `observability::sender::tests::a_batch_is_cut_at_the_byte_budget_and_never_below_one_envelope`).
@@ -109,20 +111,24 @@ the normal verdict, and the tracker comment keeps attempt 1 on record.
 
 ## 4. Flake route: record, then rerun once
 
-1. **Record it** (#7789: a retry records, it does not hide). If an open
-   tracker exists, comment on it: the test, the PR, the head SHA, the run and
-   job URLs, and "attempt 1, rerun requested by Judge". Otherwise (none, or
-   only closed ones, which you link) file one:
+1. **Record it** (#7789: a retry records, it does not hide) — once per head.
+   If an open tracker exists, comment on it: the test, the PR, the head SHA,
+   the run and job URLs, and "attempt 1, rerun requested by Judge". Otherwise
+   (none, or only closed ones, which you link) file one:
    `./.loom/scripts/create-issue.sh --title "test flake: <test> fails on <job>" --label loom:triage --body-file <scratch file>`
-   with the same facts plus why the diff cannot reach it.
+   with the same facts plus why the diff cannot reach it. A comment on that
+   tracker already naming this head (an earlier pass left it while the run
+   was in progress) is the record: add nothing.
 2. **Rerun — only once the failing run is `completed`.** While it is still
    `in_progress`, do not rerun: both `forge rerun <run_id> --failed` and
    `forge rerun --job <job_id>` are refused (`HTTP 403 … This workflow … is
    already running`, measured 2026-11-30). The flake is recorded above, so
    hand back per judge.md "When CI is Pending" with no verdict, exactly as
-   after a successful rerun below; a daemon Judge step is drawn again once
-   the run finishes, and that pass finds the tracker comment already naming
-   this head and goes straight to the rerun. On a `completed` run:
+   after a successful rerun below. The spawn gate admits a mid-run red, so a
+   daemon Judge step is drawn again after its cooldown: while the run is
+   still going, each such pass ends here the same way, with nothing new
+   recorded; once the run has completed, that pass goes straight to the
+   rerun. On a `completed` run:
    `loom-daemon forge rerun <run_id> --failed`, and branch on its sentinel as
    `ci-refusals-reference.md` shows. On `LOOM-RERUN-DENIED …` or `ERROR`, go
    to step 5 and quote the refusal in the verdict — unless the refusal says
