@@ -4045,6 +4045,123 @@ else
 fi
 echo ""
 
+# --- #16118: the install-time stamp shares the resync's remote normalizers ---
+# `loom_source_remote` is a TRACKED field that every host's install and resync
+# writes. resync-installed.sh normalizes the source clone's origin (#11680) and
+# canonicalizes a transferred one (#14222), but the install-time stamp wrote the
+# raw `git remote get-url origin`. A host installing from an SSH-cloned or
+# pre-transfer source therefore stamped `git@github.com:o/r.git` or a stale
+# owner into every consumer it installed, and the next host's resync flipped
+# it back -- a metadata-only commit per host per tick. The installer must go
+# through the SAME implementation as the resync, not a second copy, so feed
+# the real helper scratch clones carrying the offending origins and assert
+# the stamped value. Each case runs under the installers' own `set -euo
+# pipefail` (install.sh and install-loom.sh both set it): the helper must
+# return 0 there, never abort the install.
+echo "Test: the install-time loom_source_remote stamp is the canonical https form (#16118)"
+SOURCE_REMOTE_LIB="$LOOM_ROOT/defaults/scripts/lib/source-remote.sh"
+SOURCE_REMOTE_RESYNC_SRC='source "$(dirname "${BASH_SOURCE[0]}")/lib/source-remote.sh"'
+if [[ -f "$SOURCE_REMOTE_LIB" ]] && grep -qF 'source-remote.sh' "$LOOM_SOURCE_PATH_HELPER" \
+  && grep -qF "$SOURCE_REMOTE_RESYNC_SRC" "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$LOOM_SOURCE_PATH_HELPER"; then
+  pass "the installer and the resync both source defaults/scripts/lib/source-remote.sh, and neither keeps its own copy (#16118)"
+else
+  fail "normalize_source_remote is not shared through defaults/scripts/lib/source-remote.sh by both writers (#16118)"
+fi
+
+# make_remote_gh_stub <dir> <stdout> <exit>: a `gh` that records its argv and
+# answers, so the install-time canonical lookup is exercised without network.
+make_remote_gh_stub() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/gh.calls"\n[ -n "%s" ] && echo "%s"\nexit %s\n' \
+    "$1" "$2" "$2" "$3" > "$1/gh"
+  chmod +x "$1/gh"
+}
+
+# remote_stamp_case <name> <origin|""> [gh-bin-dir]: what the install-time
+# stamp records for a fresh clone whose origin is <origin> (none when empty).
+# The subshell mirrors the installers' output helpers -- `warning`, no `warn`
+# -- and sends that helper to stderr as the real ones do, so the notice the
+# stale-origin branch emits never lands in the captured stamp (run_stamp_case
+# reads it separately).
+remote_stamp_case() (
+  set -euo pipefail
+  local clone="$TEST_DIR/remote-origin-$1"
+  create_temp_repo "$clone"
+  if [[ -n "$2" ]]; then
+    git -C "$clone" remote add origin "$2"
+  fi
+  if [[ -n "${3:-}" ]]; then
+    export PATH="$3:$PATH"
+  fi
+  unset -f warn 2>/dev/null || true
+  warning() { printf 'WARN: %s\n' "$*" >&2; }
+  # shellcheck source=/dev/null
+  source "$LOOM_SOURCE_PATH_HELPER"
+  loom_source_remote_url "$clone"
+)
+
+# run_stamp_case <name> <origin|""> [gh-bin-dir]: sets GOT16118 (the stamp),
+# RC16118 and ERR16118 (stderr, where the stale-origin notice goes).
+run_stamp_case() {
+  GOT16118="" RC16118=0 ERR16118=""
+  GOT16118="$(remote_stamp_case "$@" 2>"$TEST_DIR/remote-stamp.err")" || RC16118=$?
+  ERR16118="$(cat "$TEST_DIR/remote-stamp.err" 2>/dev/null || true)"
+}
+
+# A `gh` that always fails: exercises the fail-open path and keeps every
+# non-transfer case off the network.
+GH_FAIL_16118="$TEST_DIR/gh-fail-16118"
+make_remote_gh_stub "$GH_FAIL_16118" "" 1
+
+i=0
+while IFS='|' read -r IN WANT; do
+  i=$((i + 1))
+  run_stamp_case "form-$i" "$IN" "$GH_FAIL_16118"
+  if [[ "$RC16118" -ne 0 ]]; then
+    fail "(#16118) origin '$IN': loom_source_remote_url exited $RC16118 under set -euo pipefail"
+  elif [[ "$GOT16118" == "$WANT" && -z "$ERR16118" ]]; then
+    pass "(#16118) origin '$IN' stamps '$WANT' at install time"
+  else
+    fail "(#16118) origin '$IN' stamps '$GOT16118' at install time (want '$WANT'; stderr: $ERR16118)"
+  fi
+done <<'EOF'
+git@github.com:2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+git@github.com:2AMLogic/loom|https://github.com/2AMLogic/loom.git
+ssh://git@github.com/2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+ssh://git@gitea.example:2222/o/r|https://gitea.example/o/r.git
+https://x-access-token:SECRET@github.com/o/r.git|https://github.com/o/r.git
+/srv/local/loom|/srv/local/loom
+file:///srv/loom.git|file:///srv/loom.git
+|
+EOF
+
+# The stale-owner correction (#14222): a clone whose origin still names the
+# pre-transfer owner is stamped with the canonical one at install time, through
+# the same single lookup the resync makes.
+GH_MOVED_16118="$TEST_DIR/gh-moved-16118"
+make_remote_gh_stub "$GH_MOVED_16118" "NewOrg/loom" 0
+run_stamp_case moved "git@github.com:OldOrg/loom.git" "$GH_MOVED_16118"
+if [[ "$RC16118" -eq 0 && "$GOT16118" == "https://github.com/NewOrg/loom.git" ]]; then
+  pass "(#16118) a transferred origin is stamped with the canonical owner at install time (#14222 reused)"
+else
+  fail "(#16118) transferred origin stamps '$GOT16118' (rc=$RC16118; want https://github.com/NewOrg/loom.git)"
+fi
+if [[ "$(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)" == "api repos/OldOrg/loom --jq .full_name" ]]; then
+  pass "(#16118) the install-time stamp makes exactly one canonical remote lookup"
+else
+  fail "(#16118) unexpected gh calls at install time: $(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)"
+fi
+MOVED_CLONE_16118="$TEST_DIR/remote-origin-moved"
+if [[ "$(grep -c 'origin remote is stale' <<<"$ERR16118")" == 1 ]] \
+  && grep -qF "git -C \"$MOVED_CLONE_16118\" remote set-url origin https://github.com/NewOrg/loom.git" <<<"$ERR16118"; then
+  pass "(#16118) the install-time stale-origin warning names the clone to repoint, once"
+else
+  fail "(#16118) expected one stale-origin warning naming $MOVED_CLONE_16118; got: $ERR16118"
+fi
+echo ""
+
 # Run the installers' actual metadata writers on fresh targets without running
 # dependency builds, host provisioning, or Full Install's forge workflow.
 echo "Test: Quick Install, Full Install and resync record the source compatibility floor (#14740)"

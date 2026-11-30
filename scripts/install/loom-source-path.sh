@@ -73,15 +73,44 @@ warn_if_ephemeral_loom_source_path() {
   fi
 }
 
+# The shared loom_source_remote normalizers (defaults/scripts/lib/source-remote.sh,
+# #16118) live two levels up from this file and ship to consumers, so the
+# install-time stamp and resync-installed.sh correct the URL the same way.
+# Resolved to an absolute path ONCE, at source time: the installers `cd` into
+# the target before the stamp is written, so a relative path would not survive
+# to the call. Empty when the tree has no such lib (a fixture, an older
+# checkout); the stamp then records the raw remote, as it did before #16118.
+_LOOM_SOURCE_REMOTE_LIB_DIR="$(cd "${BASH_SOURCE[0]%/*}/../../defaults/scripts/lib" 2>/dev/null && pwd)" || _LOOM_SOURCE_REMOTE_LIB_DIR=""
+_LOOM_SOURCE_REMOTE_LIB="${_LOOM_SOURCE_REMOTE_LIB_DIR:+$_LOOM_SOURCE_REMOTE_LIB_DIR/source-remote.sh}"
+unset _LOOM_SOURCE_REMOTE_LIB_DIR
+
 # Best-effort: resolve <path>'s `origin` remote URL, if it is a git checkout
 # with one configured. Empty output (not an error) when unavailable -- callers
 # treat a blank remote as "unknown", never as a fatal condition (#6780 AC3:
 # recording the remote lets a vanished local clone still be identified/
 # re-resolved, but its absence must never block an install).
+#
+# The value is the canonical `https://<host>/<owner>/<repo>.git` form the resync
+# stamps (#11680), with a transferred owner resolved (#14222): this is a
+# TRACKED field, and a raw origin -- `git@github.com:o/r.git` from an SSH
+# clone, a pre-transfer owner -- made every consumer a host installed differ
+# from the rest of the fleet, which the next resync flipped back (#16118).
+# Both corrections are the shared lib's, never a copy here.
 loom_source_remote_url() {
-  local path="$1"
+  local path="$1" url
   [[ -n "$path" && -d "$path" ]] || return 0
-  git -C "$path" remote get-url origin 2>/dev/null || true
+  url="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
+  [[ -n "$url" ]] || return 0
+  if ! declare -F normalize_source_remote >/dev/null 2>&1 \
+    && [[ -n "$_LOOM_SOURCE_REMOTE_LIB" && -f "$_LOOM_SOURCE_REMOTE_LIB" ]]; then
+    # shellcheck source=/dev/null
+    source "$_LOOM_SOURCE_REMOTE_LIB"
+  fi
+  if declare -F normalize_source_remote >/dev/null 2>&1; then
+    canonicalize_source_remote "$(normalize_source_remote "$url")" "$path"
+    return 0
+  fi
+  printf '%s' "$url"
 }
 
 # The install-metadata.json `requires_daemon` line for the source tree at
