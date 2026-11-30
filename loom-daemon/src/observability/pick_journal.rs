@@ -106,8 +106,9 @@ pub enum JournalEntry {
         head_sha: Option<String>,
     },
     /// A write a daemon subcommand made with its own forge calls, which the
-    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`)
-    /// and `operator-decision apply` (`escalated`). `by` names the command.
+    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`),
+    /// `operator-decision apply` (`escalated`) and `forge doctor-handback`
+    /// (`handed_back`, #16102). `by` names the command.
     Applied {
         at: DateTime<Utc>,
         number: u32,
@@ -115,7 +116,9 @@ pub enum JournalEntry {
         action: String,
         by: String,
         /// The head the write was made against, when the caller knew it
-        /// (`forge verdict-labels --sha`, #12362).
+        /// (`forge verdict-labels --sha`, #12362), or the head `pulls/{pr}`
+        /// reported once `forge doctor-handback` confirmed the PR is at the
+        /// pushed SHA (#16102).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_sha: Option<String>,
     },
@@ -781,6 +784,21 @@ pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_
             head_sha: head_sha.filter(|s| !s.is_empty()).map(str::to_string),
         });
     }
+}
+
+/// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
+pub const DOCTOR_HANDBACK_BY: &str = "doctor-handback";
+
+/// The `action` of the hand-back write `forge doctor-handback` journals
+/// (#16102).
+pub const HANDED_BACK_ACTION: &str = "handed_back";
+
+/// Journal a Doctor hand-back on PR `pr` (#16102): `head_sha` is the head
+/// `pulls/{pr}` reported once the hand-back confirmed the PR is at the pushed
+/// SHA, so the Doctor step's record names the repaired head. A no-op outside
+/// a journaled run; makes no forge call.
+pub fn record_handback(pr: u64, head_sha: &str) {
+    record_applied_at(pr, true, HANDED_BACK_ACTION, DOCTOR_HANDBACK_BY, Some(head_sha));
 }
 
 /// Journal a successful Champion merge lease release only in the journal

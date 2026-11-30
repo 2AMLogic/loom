@@ -39,7 +39,17 @@ impl Fixture {
     fn defaults(&self) {
         self.route("/pulls?state=all&limit=50&page=1", json!([]));
         self.route("/issues/12", issue(12, "open", &[]));
-        self.route("/issues/12/comments", json!([]));
+        self.comments(json!([]), Some(0));
+    }
+
+    /// The issue's comments as Gitea answers them: the listing and the
+    /// `X-Total-Count` it advertises (1.24 sends the full count on every
+    /// answer; `None` models a read that carries none).
+    fn comments(&self, rows: Value, total: Option<usize>) {
+        let mut reply = Reply::json("200 OK", rows);
+        reply.total_count = total;
+        self.stub
+            .route(&format!("{REPO}/issues/12/comments"), reply);
     }
 
     fn permission(&self, login: &str, level: &str) {
@@ -280,11 +290,60 @@ fn only_trusted_live_unyielded_leases_block_dispatcher_owned_claims() {
     ] {
         let f = Fixture::new();
         f.route("/issues/12", issue(12, "open", &["loom:building"]));
-        f.route("/issues/12/comments", rows);
+        f.comments(rows.clone(), rows.as_array().map(Vec::len));
         f.permission("worker", "write");
         f.permission("outsider", "none");
         f.defaults();
         f.expect(CLAIM, true, code, token);
+    }
+}
+
+#[test]
+fn every_comment_is_read_from_one_request_however_many_there_are() {
+    // Measured on gitea/gitea 1.24.0, 1.24.6 and 1.24.7 (2026-11-30): 61
+    // comments came back from one read, `limit`/`page` were ignored, and
+    // `X-Total-Count` was the full count. A lease on the last comment is seen.
+    let now = chrono::Utc::now();
+    let mut rows: Vec<Value> = (1..=61)
+        .map(|id| json!({"id": id, "body": format!("comment {id}")}))
+        .collect();
+    rows.push(json!({"id":62,"body":"<!-- loom:lease host=peer sweep=other -->",
+                     "updated_at":now,"user":{"login":"worker"}}));
+    let f = Fixture::new();
+    f.route("/issues/12", issue(12, "open", &[]));
+    f.comments(json!(rows), Some(62));
+    f.permission("worker", "write");
+    f.defaults();
+    f.expect(CLAIM, true, 0, "LEASE_ALREADY_HELD peer other\n");
+    let asked: Vec<_> = f
+        .stub
+        .requests()
+        .iter()
+        .map(|r| r.target().to_owned())
+        .filter(|t| t.contains("/issues/12/comments"))
+        .collect();
+    assert_eq!(asked, [format!("{REPO}/issues/12/comments")]);
+}
+
+#[test]
+fn a_comments_read_that_may_be_truncated_fails_closed() {
+    let now = chrono::Utc::now();
+    let lease = json!({"id":62,"body":"<!-- loom:lease host=peer sweep=other -->",
+                       "updated_at":now,"user":{"login":"worker"}});
+    let filler: Vec<Value> = (1..=61)
+        .map(|id| json!({"id": id, "body": format!("comment {id}")}))
+        .collect();
+    for (rows, total) in [
+        (json!([]), None),
+        (json!([lease]), None),
+        (json!(filler), Some(62)),
+    ] {
+        let f = Fixture::new();
+        f.route("/issues/12", issue(12, "open", &[]));
+        f.comments(rows, total);
+        f.permission("worker", "write");
+        f.defaults();
+        f.expect(CLAIM, true, 5, "");
     }
 }
 
@@ -414,10 +473,7 @@ fn a_lease_author_is_trusted_by_repository_permission() {
     ] {
         let f = Fixture::new();
         f.route("/issues/12", issue(12, "open", &["loom:building"]));
-        f.route(
-            "/issues/12/comments",
-            json!([{"body":marker, "updated_at":now, "user":{"login":login}}]),
-        );
+        f.comments(json!([{"body":marker, "updated_at":now, "user":{"login":login}}]), Some(1));
         f.route("/assignees", json!([{"login":"assignee"}]));
         f.permission(login, permission);
         f.defaults();
@@ -430,10 +486,10 @@ fn an_unreadable_permission_fails_closed() {
     let now = chrono::Utc::now();
     let f = Fixture::new();
     f.route("/issues/12", issue(12, "open", &["loom:building"]));
-    f.route(
-        "/issues/12/comments",
+    f.comments(
         json!([{"body":"<!-- loom:lease host=peer sweep=other -->", "updated_at":now,
                 "user":{"login":"worker"}}]),
+        Some(1),
     );
     f.route("/assignees", json!([]));
     f.stub.route(

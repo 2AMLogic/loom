@@ -170,6 +170,16 @@ pub trait Forge {
     /// removal the caller keeps the marker (today's behaviour), after it the
     /// removal is undone.
     fn rejected_precedes_claim(&mut self, head: &str) -> Option<bool>;
+    /// The PR is at `head`, the pushed SHA, as a read of the forge returned
+    /// it and the hand-back confirmed it against the expected head (#16102):
+    /// the head a Doctor step's record names as repaired. Reported once the
+    /// re-read after the write confirmed it, or — when nothing was written —
+    /// the pre-read did. Not reported for a same-SHA hand-back (#13936): no
+    /// commit was pushed, so there is no repaired head to name, nor for any
+    /// outcome that stood down. The value is the forge's spelling, never the
+    /// caller's `--expected-head-sha`, so it string-equals the `--sha` a
+    /// verdict journals.
+    fn pushed_head(&mut self, _head: &str) {}
 }
 
 /// Whether the newest trusted `changes-requested` marker for `head` among
@@ -288,6 +298,19 @@ impl Outcome {
             Self::Failed(why) => (format!("{SENTINEL} FAILED {why}"), EXIT_FAILED),
         }
     }
+
+    /// Whether the run confirmed the PR is at the pushed head on its way
+    /// here (#16102): the four outcomes reached only past that check, so the
+    /// one case a journal entry names a head. A `Failed` that passed the
+    /// re-read and then found the write did not hold is still not one: the
+    /// PR is not on review at that head by this hand-back's account.
+    #[must_use]
+    pub fn at_pushed_head(&self) -> bool {
+        matches!(
+            self,
+            Self::HandedBack | Self::HeldReview | Self::AlreadyAdvanced(_) | Self::Raced(_)
+        )
+    }
 }
 
 /// The lock-wait expiry outcome (#14165): a *named* reason — lock held, plus
@@ -356,16 +379,21 @@ pub fn run(forge: &mut impl Forge, expected_head: &str) -> Outcome {
             Err(why) => Outcome::Failed(why),
         },
         Plan::AlreadyAdvanced(on) => {
-            if pre
-                .as_ref()
-                .is_some_and(|snap| held_review::candidate(&snap.labels))
-            {
+            let Some(pre) = pre.as_ref() else {
+                return Outcome::Failed("unreachable: no pre-read".into());
+            };
+            if held_review::candidate(&pre.labels) {
                 if let Some(outcome) = forge.held_approval(expected_head) {
                     return outcome;
                 }
             }
             match release_claim(forge) {
-                Ok(()) => Outcome::AlreadyAdvanced(on),
+                Ok(()) => {
+                    // `decide` confirmed this read's head; the release's own
+                    // re-read only confirms the claim is gone (#16102).
+                    forge.pushed_head(&pre.head_sha);
+                    Outcome::AlreadyAdvanced(on)
+                }
                 Err(why) => Outcome::Failed(why),
             }
         }
@@ -462,6 +490,9 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
     // the old one.
     let mut changes_removed = false;
     let mut fresh_rejection = false;
+    // Whether the verdict being answered sits at this head because the fix
+    // needed no commit (#13936): then no repaired head is there to name.
+    let mut same_sha_verdict = false;
     if pre.has(CHANGES) {
         // No marker at the expected head: the verdict on the label is the old
         // one. A marker at the expected head is a new rejection — unless it
@@ -469,11 +500,12 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
         // commit, so the verdict being answered still sits at the head. An
         // unreadable answer to that question keeps today's behaviour and
         // treats the marker as new.
-        let (answered, same_sha_verdict) = match forge.rejected_at(expected_head) {
-            Some(false) => (true, false),
+        let answered = match forge.rejected_at(expected_head) {
+            Some(false) => true,
             Some(true) => {
                 let old = forge.rejected_precedes_claim(expected_head) == Some(true);
-                (old, old)
+                same_sha_verdict = old;
+                old
             }
             None => return unverified_rejection(forge),
         };
@@ -539,6 +571,12 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
             ));
         }
         return stand_down_head_moved(forge, &post, changes_removed, ci_failure_removed);
+    }
+    // The re-read confirmed the PR is at the pushed SHA (#16102); whether the
+    // write then held is the outcome's to say. A same-SHA hand-back pushed
+    // nothing, so it names no repaired head.
+    if !same_sha_verdict {
+        forge.pushed_head(&post.head_sha);
     }
     // A CHANGES that survives our own successful remove, or that we kept
     // because it is a new rejection, is a raced verdict, not a stuck label.

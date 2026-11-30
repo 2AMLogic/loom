@@ -3073,8 +3073,18 @@ exit code or ledger effect changes.
 **Doctor step (`doctor_step_v1`, `step=doctor`, `artifact=pr`, #12921).**
 One record per Doctor step end, no-op included, read from the journal and the
 step's `LOOM_STEP_OUTCOME role=doctor` line (no forge call). `head_sha` is the
-last journaled comment marker's head, absent when none named one; `doctor_cycles`
-has no journaled signal and is not emitted.
+head `forge doctor-handback` confirmed the PR is at after the push (#16102:
+one `Applied` line, `by=doctor-handback action=handed_back`, written when the
+hand-back ended `HandedBack`, `HeldReview`, `AlreadyAdvanced` or `Raced`, and
+carrying the 40-char `pulls/{pr}` head, so it string-equals the next
+`judge_v1` row's); else the last journaled comment marker's head, absent when
+neither named one. A same-SHA hand-back (#13936, no commit pushed) and the
+staleness guard's `--recover-held` journal no head. Never a forge read at
+drain time: a later push cannot stand in for the repaired commit. The
+hand-back line is a write on the PR, so the record's `ledger_class` reads
+`verdict` for a journaled hand-back — the same record-only effect a Judge's
+`verdict-labels` write has; nothing is applied. `doctor_cycles` has no
+journaled signal and is not emitted.
 
 | `class` | `reason` |
 |---|---|

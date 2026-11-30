@@ -18,6 +18,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16104**: feat: journal doctor-handback's confirmed head onto doctor_step_v1
+- **Issue #16102** (closed): telemetry: `forge doctor-handback` journals no head, so `doctor_step_v1.head_sha` never names the repaired head
+- **PR #16101**: docs(check-claim): state the GitHub bound and Gitea's per-leg read costs
+- **Issue #15162** (closed): Gitea claim probe: open-PR leg drops GitHub's feature/issue-N head widening, and walks every pull
+- **PR #16099**: fix: require X-Total-Count on the Gitea claim probe's comments read
+- **Issue #15160** (closed): Gitea claim probe reads issue comments as a single unpaginated page
+- **PR #16096**: test: use reacquire at two post-release lease sites in recover_tests
+- **Issue #16090** (closed): test: convert remaining two one-shot post-release Lease::acquire sites in recover_tests.rs
+- **PR #16092**: docs(guard-hooks): add LOOM_ROLE to the ambient-env strip and align Judge/Doctor briefs
+- **Issue #15506** (closed): docs(guard-hooks): finish the Known-consequence update for agent-step markers
+- **PR #16091**: docs(wait-checks): reword --settle-red doc comments to the addressable-run rule
+- **Issue #16089** (closed): Stale doc comment: Opts::settle_red still describes the pre-#15946 per-run rule
+- **Issue #16082** (closed): doctor: live-confirm Step 2's in-progress log read (failed job beside a running sibling)
 - **PR #16083**: fix(doctor): read failed job logs via gh api before the run completes
 - **Issue #16081** (closed): doctor.md step 2 reads gh run view --log-failed, which refuses while the run is still in progress
 - **PR #16087**: test: poll for the account lease in private_workspace recover_tests

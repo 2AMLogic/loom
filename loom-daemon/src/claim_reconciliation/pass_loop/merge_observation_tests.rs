@@ -14,6 +14,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
 
 use crate::merge_pr::post_merge_bookkeeping as bookkeeping;
 use crate::merge_pr::post_merge_cleanup as cleanup;
@@ -1418,6 +1419,10 @@ struct FakeHost {
     porcelain: String,
     status: String,
     teardown_fails: bool,
+    /// Each worktree's HEAD (#15959); absent = unreadable.
+    heads: HashMap<String, String>,
+    /// Each worktree's `.loom-managed` mtime (#15959); absent = unreadable.
+    mtimes: HashMap<String, SystemTime>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -1430,6 +1435,7 @@ impl FakeHost {
         for d in [ISSUE_WT, JUDGE_WT] {
             h.dirs.borrow_mut().insert(d.to_string());
             h.sentinels.insert(d.to_string());
+            h.own_checkout(d);
         }
         h.porcelain = format!(
             "worktree {WS}\nHEAD aaa\nbranch refs/heads/main\n\n\
@@ -1437,6 +1443,19 @@ impl FakeHost {
              worktree {JUDGE_WT}\nHEAD h1\nbranch refs/heads/feature/issue-42\n"
         );
         h
+    }
+    /// A worktree that is the merged PR's own: at `h1`, its sentinel dated
+    /// the day before the merge.
+    fn own_checkout(&mut self, d: &str) {
+        self.heads.insert(d.to_string(), "h1".into());
+        self.mtimes.insert(d.to_string(), at(BEFORE_MERGE));
+    }
+    /// The #15959 shape: `d` re-created after the merge as a fresh checkout
+    /// of `origin/main` — clean, not at the merged head, sentinel newer than
+    /// the merge.
+    fn fresh_after_merge(&mut self, d: &str) {
+        self.heads.insert(d.to_string(), "main-tip".into());
+        self.mtimes.insert(d.to_string(), at(AFTER_MERGE));
     }
     fn gone(&self, d: &str) -> bool {
         !self.dirs.borrow().contains(d)
@@ -1447,6 +1466,14 @@ impl FakeHost {
     fn called(&self, prefix: &str) -> bool {
         self.calls.borrow().iter().any(|c| c.starts_with(prefix))
     }
+}
+
+/// An RFC 3339 instant as the host reports file mtimes.
+fn at(rfc3339: &str) -> SystemTime {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into()
 }
 
 impl cleanup::Host for FakeHost {
@@ -1474,6 +1501,12 @@ impl cleanup::Host for FakeHost {
     }
     fn sentinel_present(&self, p: &str) -> bool {
         self.sentinels.contains(p)
+    }
+    fn worktree_head(&self, p: &str) -> Option<String> {
+        self.heads.get(p).cloned()
+    }
+    fn sentinel_mtime(&self, p: &str) -> Option<SystemTime> {
+        self.mtimes.get(p).copied()
     }
     fn canonical(&self, p: &str) -> Option<String> {
         Some(p.to_string())
@@ -1617,6 +1650,8 @@ fn script_cleanup(host: &FakeHost, facts: &cleanup::Facts) {
         preserve_env: false,
         worktree_path_override: String::new(),
         remove_ignored: false,
+        // merge-pr.sh passes the forge's merged_at when it has one (#15959).
+        merged_at: Some(MERGED_AT.into()),
     };
     match cleanup::run(&inputs, facts, host) {
         cleanup::Outcome::Done { .. } => {}
@@ -1679,6 +1714,7 @@ fn a_branch_discovered_worktree_gets_the_same_disposition() {
         let mut h = FakeHost::default();
         h.dirs.borrow_mut().insert("/ws/hatch".into());
         h.sentinels.insert("/ws/hatch".into());
+        h.own_checkout("/ws/hatch");
         h.porcelain = format!(
             "worktree {WS}\nHEAD aaa\nbranch refs/heads/main\n\n\
              worktree /ws/hatch\nHEAD h1\nbranch refs/heads/feature/issue-42\n"
@@ -1736,6 +1772,71 @@ fn an_open_issue_and_a_branch_that_advanced_preserve_the_worktree() {
     // The issue stayed open and the record still completed: preserving is
     // a disposition, not a failure.
     assert_eq!(f.state("42"), "open");
+    assert!(store.load(9).unwrap().complete());
+}
+
+#[test]
+fn a_replayed_merge_does_not_remove_a_worktree_created_after_it() {
+    // #15959, the reported shape. PR #9 was a `Part of #42` increment, so
+    // #42 stays open and the #6694 landed override authorizes removal. Its
+    // worktree was re-created AFTER the merge by the next increment's
+    // Builder: a fresh checkout of `origin/main`, clean, whose HEAD contains
+    // the merged head — which is exactly what the ladder answers "landed".
+    let f = partial_of_42_forge();
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    let mut host = FakeHost::healthy();
+    host.fresh_after_merge(ISSUE_WT);
+    let landed = ladder_saying(true);
+    let world = world_for(&host, false, &landed);
+
+    run_pass(&f, &world, &store, false, || false);
+
+    assert!(!host.called(&format!("teardown {ISSUE_WT}")), "the fresh worktree was removed");
+    assert!(!host.gone(ISSUE_WT));
+    // The Judge review worktree at the merged head is the merged PR's own,
+    // and goes as before: the pass really ran, and the gate is surgical.
+    assert!(host.called(&format!("teardown {JUDGE_WT}")));
+    assert!(host.gone(JUDGE_WT));
+    // Preserving is a finished disposition, not a retry loop: the record
+    // completes, so the replay that would have hit this worktree again next
+    // tick stops here too.
+    let rec = store.load(9).unwrap();
+    assert_eq!(rec.done.last().unwrap(), WORKTREE_CLEANUP);
+    assert!(rec.complete());
+}
+
+#[test]
+fn the_script_side_and_the_observation_agree_on_a_worktree_created_after_the_merge() {
+    // The same workspace through both callers: the shell with the forge's
+    // merged_at, and the tick with the record's.
+    let mk = || {
+        let mut host = FakeHost::healthy();
+        host.fresh_after_merge(ISSUE_WT);
+        host
+    };
+    let script_host = mk();
+    script_cleanup(
+        &script_host,
+        &cleanup::Facts {
+            close_targets: Some("42\n".into()),
+            landed: Some(ladder_saying(true)("", None, "")),
+            ..cleanup::Facts::default()
+        },
+    );
+    let f = eligible_forge();
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    let host = mk();
+    let landed = ladder_saying(true);
+    let world = world_for(&host, false, &landed);
+    run_pass(&f, &world, &store, false, || false);
+
+    for h in [&script_host, &host] {
+        assert!(!h.gone(ISSUE_WT), "a fresh worktree was removed");
+        assert!(h.gone(JUDGE_WT), "the merged PR's own review worktree survived");
+    }
+    assert_eq!(host.calls(), script_host.calls());
     assert!(store.load(9).unwrap().complete());
 }
 

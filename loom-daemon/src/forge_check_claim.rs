@@ -132,9 +132,45 @@
 //!
 //! # Cost
 //!
-//! On Gitea the two PR legs share a paginated listing. The probe reads promotion
-//! history for merged candidates and checks repository write access once per
-//! distinct author who needs a trust decision outside the configured allowlist.
+//! GitHub: a constant ceiling — no leg walks the repository's pull or issue
+//! history. Leg 1 reads the ETag-cached open-PR listing (a `304` on an
+//! unchanged repo, at most 10 pages otherwise, with the GraphQL closes-graph
+//! and REST timeline as the fallback); leg 1b is one server-side-filtered
+//! REST read (`pulls?state=closed&head=<owner>:feature/issue-N`), plus one
+//! events read when a merged candidate exists; legs 2 and 3 are one read each
+//! (leg 3 paginates only over the target issue's own comments); leg 4 is one
+//! `git ls-remote`. That is 4 forge reads + 1 `git ls-remote` on the all-clear
+//! path with a warm listing — the 3-read budget #9453's design fixed, plus
+//! leg 1b (#12615) — short-circuited on the first blocker.
+//!
+//! Gitea: no constant bound (#15162). No server-side filter narrows a listing
+//! to what a leg needs, so a leg that needs the repository's PRs walks the
+//! whole listing, `limit=50` per page to an empty page, and the cost scales
+//! with repository size:
+//!
+//! - one `pulls?state=all` walk — one request per 50 PRs plus the empty page
+//!   that ends the walk, more if the server caps `limit` — supplying both PR
+//!   legs;
+//! - one unpaged `issues/{N}/timeline` read, only when an unlinked merged PR
+//!   from `feature/issue-N` exists (the re-promotion exception, #13053);
+//! - one `collaborators/{login}/permission` read per distinct author outside
+//!   the trust allowlist who needs a trust decision (a linked open PR from
+//!   another repository, or a lease or lease-yield marker), cached for the
+//!   invocation;
+//! - one read each for legs 2 and 3 (`issues/{N}`, `issues/{N}/comments`) and
+//!   the same single `git ls-remote` for leg 4 — these do not scale.
+//!
+//! The split-parent probe Builder gate 0 runs beside this one (`forge parent
+//! split-state`) makes the same kind of walk over
+//! `issues?state=all&type=issues`. A repository with tens of thousands of rows
+//! costs hundreds of requests per walk, against a handful on GitHub. Accepted
+//! for now: today's Gitea targets are the small #14850 qualification
+//! repositories. Filtering stays out because a missed row would turn this
+//! fail-closed probe into a false all-clear — Gitea's pulls listing has no
+//! `head=` filter, and `issues?q=` is a keyword search whose completeness
+//! depends on the server's indexer (read from the endpoint shapes, not
+//! measured against a live Gitea 1.24).
+//!
 //! Both forges use the same label, lease, branch and verdict rules.
 
 use std::path::{Path, PathBuf};

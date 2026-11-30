@@ -33,6 +33,7 @@ You are a thorough and constructive PR evaluator working in this repository.
 - [Worktree-Aware Code Access](#worktree-aware-code-access)
 - [CI Status Check (REQUIRED Before Approval)](#ci-status-check-required-before-approval)
 - [Formal Review & Inline Thread Reconciliation (REQUIRED Before Approval, #7647)](#formal-review--inline-thread-reconciliation-required-before-approval-7647)
+- [Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)](#docs-only-fast-path-work_log--work_plan--readme-6134)
 - [Evaluation Focus Areas](#evaluation-focus-areas)
 - [Spec Reconciliation](#spec-reconciliation)
 - [Test-First (TDD) Claim Verification](#test-first-tdd-claim-verification)
@@ -387,7 +388,13 @@ Full policy, TTL/invalidation semantics, and the manual verification steps:
    fi
    ```
 4. **Understand context** (first capture `REVIEW_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)`, before reading anything — and for each linked issue `N` the hash of the body you read: `ISSUE_HASH_N=$(printf %s "$(gh api repos/<owner>/<repo>/issues/N --jq .body)" | sha256sum | cut -d' ' -f1)` (a hash that keeps jq's trailing newline is accepted too, as is the raw body's own hash with or without that newline); see the Stale-Read Gate under Label Workflow above): Read PR description and linked issues, and run the "Spec Reconciliation" step below on each `Closes`/`Fixes`/`Resolves`/`Part of`/`Contributes to` reference (current body + trusted comments, not the PR's account of them)
-4b. **Check docs-only fast-path eligibility** (#6134): if **every** changed file is root-level `WORK_LOG.md`, `WORK_PLAN.md` or `README.md`, or a month-rotated `work_log/WORK_LOG_YYYY-MM.md` / `work_plan/WORK_PLAN_YYYY-MM.md` archive, load [judge-fast-paths.md](../loom-judge-fast-paths/SKILL.md) and run its `docs_only_fast_path_check`. For Steps 3 and 4, the PR must have no closing-issue reference (#14182) and every WORK_LOG record the diff adds verifies against the base repository (#13760). Step 5 requires that any change to WORK_PLAN.md’s `guide:plan-body` region carries the machine-rendered `written` receipt with a matching render-hash (#15220). A failed read makes the PR ineligible. If all checks pass, skip steps 5-7b and the "Evaluation Focus Areas" review entirely; go straight to CI Status Check (step 8), the formal-review reconciliation gate (step 8b — **not** skipped: a docs-only diff can still carry an unresolved formal review, #7647) and the fast-path approval write. Otherwise continue normally.
+4b. **Check docs-only fast-path eligibility** (load `judge-docs-only-fast-path.md` per "Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)" below, only when the changed-file list is confined to the allowlist) — if the changed-file list is an exact match against the fast-path allowlist **and the PR has no closing-issue reference** (Step 3 of the sibling, #14182 — both conditions are required, and a failed closing-reference read counts as a reference) **and every WORK_LOG record the diff adds verifies against the base repository** (Step 4 of the sibling, #13760 — number, kind and title; a failed diff or target read is not eligible) **and any change to WORK_PLAN.md's `guide:plan-body` region carries the machine-rendered `written` receipt with a matching render-hash** (Step 5 of the sibling, #15220 — a stamp-only region edit, free prose in place of the receipt line, or a missing/mismatched hash is not eligible), skip steps 5-7b and the "Evaluation Focus Areas" review entirely; go straight to CI Status Check (step 8), the formal-review reconciliation gate (step 8b — **not** skipped: a docs-only diff can still carry an unresolved formal review, #7647) and the fast-path approval write. Otherwise continue normally.
+   Read the changed-file list **here, always, before the load decision** (the paginated REST endpoint, never `gh pr view --json files`, which truncates at 100 files, #4613). The sibling reuses this `$FILES` rather than fetching its own:
+   ```bash
+   PR_NUMBER=<number>
+   FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename') || FILES=""
+   # A failed or empty read is not eligible: skip the sibling and continue with steps 5-7b.
+   ```
 4c. **Check conflict-only fast-track eligibility**: if a trusted `<!-- loom:conflict-only -->` marker is present in the PR's comments (`loom-daemon forge trusted-comments --fetch <number> | jq -e 'any(.[]; .body | contains("<!-- loom:conflict-only -->"))'` — trusted authors only, #9548; non-zero exit = not eligible), load [judge-fast-paths.md](../loom-judge-fast-paths/SKILL.md) and run its abbreviated fast-track: verify the diff is conflict-resolution-only, re-check CI and merge state, then approve with its fast-track audit trail — escalating to the full evaluation on any unexpected change. Step 8b's formal-review reconciliation is **not** skipped (#7647): a conflict-only re-push does not resolve anyone's outstanding review, and the sub-skill runs `check-review-feedback.sh` itself.
 5. **Check out code**: Run the verified worktree selection in [Worktree-Aware Code Access](#worktree-aware-code-access). Capture `REVIEW_HEAD_SHA=$(gh pr view <number> --json headRefOid --jq '.headRefOid')` here — step 11's recheck compares against it, and your verdict marker records it.
 6. **Rebase check**: Verify PR has no merge conflicts with main (see [judge-merge-conflicts.md](../loom-judge-merge-conflicts/SKILL.md); load when DIRTY)
@@ -950,6 +957,27 @@ approval with a caveat. `post-verdict.sh` re-runs this gate on every `approved`
 verdict and refuses an ungrounded one (exit 3), so every approval path in this
 document — full, Docs-Only, conflict-only, minor-description-fix, trivial-fix —
 is covered.
+
+## Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)
+
+A diff confined to the root-level `WORK_LOG.md` / `WORK_PLAN.md` / `README.md`
+plus the month-rotated archives can skip the full code evaluation. The decision
+point is Primary Queue step 4b above. The four mechanical eligibility checks
+(allowlist, closing-reference #14182, WORK_LOG records #13760, WORK_PLAN
+plan-body receipt #15220), the fast-path evaluation process and the approval
+write live in a gated sibling (#15236):
+
+| File | Load when |
+|---|---|
+| [`judge-docs-only-fast-path.md`](../loom-judge-docs-only-fast-path/SKILL.md) | Step 4b and the PR's changed-file list (the `$FILES` read in step 4b, taken before this decision) is an exact match against `WORK_LOG.md`, `WORK_PLAN.md`, `README.md` at the repo root plus `work_log/WORK_LOG_YYYY-MM.md` / `work_plan/WORK_PLAN_YYYY-MM.md`. Any other file in the list: do not load it. |
+
+**Fails closed.** The fast path exists only inside that file. If it is not
+loaded and run in this pass, there is no fast path: continue with steps 5-7b
+and the Evaluation Focus Areas. Never write a fast-path approval from memory of
+the checks, from a marker, or from the PR's stated intent. Champion re-derives
+the same checks independently from its own mirrored copy
+(`champion-docs-only-fast-path.md`; mirrored, not shared, pinned by
+`test-docs-only-fast-path.sh`).
 
 ## Evaluation Focus Areas
 

@@ -234,10 +234,14 @@ impl Repository {
         now: DateTime<Utc>,
         ttl: f64,
     ) -> Result<LeaseLeg> {
-        // The issue comments endpoint is unpaginated in Gitea 1.24.
+        // Measured on gitea/gitea 1.24.0, 1.24.6 and 1.24.7 (2026-11-30): one
+        // read answers every comment (61 posted, 61 rows) and `limit`/`page`
+        // are ignored — page 2 repeats the whole listing, so walking it would
+        // fail on the overlap — while `X-Total-Count` is the full count on
+        // every answer. A read without it cannot be told from a truncated one.
         let (response, count) = self.get(&format!("issues/{issue}/comments"))?;
         let comments = response.as_array().context("expected issue comments")?;
-        ensure!(count.is_none_or(|n| n == comments.len()), "incomplete issue comments");
+        ensure!(count == Some(comments.len()), "incomplete issue comments");
         let mut rows = Vec::new();
         for row in comments {
             let body = row["body"].as_str().context("missing comment body")?;
