@@ -1,7 +1,11 @@
-//! Git utilities for capturing code changes associated with prompts.
+//! Git utilities: thin local `git` subprocess helpers and branch diff
+//! statistics.
 //!
-//! This module provides functions for tracking git state before and after
-//! agent prompts, enabling correlation of prompts with code changes.
+//! Shared runners (`git_run`, `get_current_commit`, `is_git_repo`) plus the
+//! `git diff --numstat` probes that size a worktree's own changes against its
+//! mainline — the aggregate lines-added/lines-removed pair and the per-path
+//! rows sweep-outcome telemetry records. Every probe is a local `git`
+//! invocation inside the worktree; none calls the forge.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -24,11 +28,7 @@ pub fn git_run(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 /// Capture the current HEAD commit hash
 pub fn get_current_commit(working_dir: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    let output = git_run(working_dir, &["rev-parse", "HEAD"]).ok()?;
 
     if output.status.success() {
         let commit = String::from_utf8(output.stdout).ok()?.trim().to_string();
@@ -44,159 +44,14 @@ pub fn get_current_commit(working_dir: &Path) -> Option<String> {
 
 /// Check if a directory is a git repository
 pub fn is_git_repo(working_dir: &Path) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(working_dir)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-/// Git diff statistics parsed from `git diff --stat`
-#[derive(Debug, Default)]
-pub struct GitDiffStats {
-    pub files_changed: i32,
-    pub lines_added: i32,
-    pub lines_removed: i32,
-    pub tests_added: i32,
-    pub tests_modified: i32,
-}
-
-/// Parse git diff --numstat output to extract change metrics
-///
-/// Each line of numstat output is: `additions\tdeletions\tfilename`
-fn parse_numstat_output(output: &str) -> GitDiffStats {
-    let mut stats = GitDiffStats::default();
-
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 3 {
-            // Parse additions and deletions (can be "-" for binary files)
-            let additions = parts[0].parse::<i32>().unwrap_or(0);
-            let deletions = parts[1].parse::<i32>().unwrap_or(0);
-            let filename = parts[2];
-
-            stats.files_changed += 1;
-            stats.lines_added += additions;
-            stats.lines_removed += deletions;
-
-            // Check if this is a test file
-            if is_test_file(filename) {
-                if additions > deletions {
-                    // More lines added than removed - likely new tests
-                    stats.tests_added += 1;
-                } else {
-                    // Modified existing tests
-                    stats.tests_modified += 1;
-                }
-            }
-        }
-    }
-
-    stats
-}
-
-/// Check if a filename appears to be a test file
-fn is_test_file(filename: &str) -> bool {
-    let lower = filename.to_lowercase();
-
-    // Extract just the filename without path
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
-
-    // Common test file patterns - be specific to avoid false positives like "contest.rs"
-    basename.starts_with("test_")
-        || basename.starts_with("tests_")
-        || basename.ends_with("_test.rs")
-        || basename.ends_with("_test.go")
-        || basename.ends_with("_test.py")
-        || basename.ends_with("_test.js")
-        || basename.ends_with("_test.ts")
-        || basename.ends_with(".test.ts")
-        || basename.ends_with(".test.js")
-        || basename.ends_with(".test.tsx")
-        || basename.ends_with(".test.jsx")
-        || basename.ends_with("_spec.rb")
-        || basename.ends_with("_spec.js")
-        || basename.ends_with("_spec.ts")
-        || basename.ends_with(".spec.ts")
-        || basename.ends_with(".spec.js")
-        || basename.ends_with(".spec.tsx")
-        || basename.ends_with(".spec.jsx")
-        || basename.contains("_test_")  // e.g., my_test_helper.rs
-        || lower.contains("/tests/")    // tests directory
-        || lower.contains("/test/")     // test directory
-        || lower.starts_with("tests/")  // relative tests path
-        || lower.starts_with("test/") // relative test path
-}
-
-/// Capture git changes between two commits
-///
-/// If `before_commit` is None, captures uncommitted changes (staged + unstaged).
-/// If `after_commit` is None, uses HEAD.
-pub fn capture_git_changes(
-    working_dir: &Path,
-    before_commit: Option<&str>,
-    after_commit: Option<&str>,
-) -> Option<GitDiffStats> {
-    if !is_git_repo(working_dir) {
-        return None;
-    }
-
-    let mut args = vec!["diff", "--numstat"];
-
-    match (before_commit, after_commit) {
-        (Some(before), Some(after)) => {
-            // Diff between two specific commits
-            args.push(before);
-            args.push(after);
-        }
-        (Some(before), None) => {
-            // Diff from before commit to HEAD
-            args.push(before);
-            args.push("HEAD");
-        }
-        (None, Some(after)) => {
-            // Diff from empty tree to after commit (all changes in that commit)
-            args.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904"); // empty tree hash
-            args.push(after);
-        }
-        (None, None) => {
-            // Diff of uncommitted changes (staged + unstaged)
-            args.push("HEAD");
-        }
-    }
-
-    let output = Command::new("git")
-        .args(&args)
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        Some(parse_numstat_output(&stdout))
-    } else {
-        None
-    }
-}
-
-/// Local `git diff --numstat` between two resolved refs, returning
-/// (lines_added, lines_deleted) — the two-field shape [`SweepOutcomeRecord`]
-/// wants (Issue #5357). Thin wrapper over [`capture_git_changes`]: same
-/// numstat parsing, just a narrower return type for a caller that only wants
-/// the two aggregate counts, not the full [`GitDiffStats`].
-///
-/// `None` when `working_dir` is not a git repo or the diff invocation fails.
-#[must_use]
-fn diff_stat_between(working_dir: &Path, before: &str, after: &str) -> Option<(i64, i64)> {
-    let stats = capture_git_changes(working_dir, Some(before), Some(after))?;
-    Some((i64::from(stats.lines_added), i64::from(stats.lines_removed)))
+    git_run(working_dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
 }
 
 /// Local lines-added/lines-removed for `working_dir`'s current branch against
 /// `base_ref`'s common ancestor with `HEAD` (Issue #5357), via `git
 /// merge-base` and `git diff --numstat` — never a forge API call. This is
-/// the same mechanism [`capture_git_changes`] already provides for
-/// prompt-level tracking, reused here for a whole sweep's own worktree.
+/// the same numstat probe [`diff_stat_against_mainline`] runs, for a caller
+/// that already knows which ref to diff against.
 ///
 /// `None` when `working_dir` is not a git repo, `base_ref` cannot be
 /// resolved to a common ancestor with `HEAD` (unknown ref, shallow clone,
@@ -207,11 +62,7 @@ pub fn diff_stat_since_merge_base(working_dir: &Path, base_ref: &str) -> Option<
     if !is_git_repo(working_dir) {
         return None;
     }
-    let merge_base_output = Command::new("git")
-        .args(["merge-base", "HEAD", base_ref])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    let merge_base_output = git_run(working_dir, &["merge-base", "HEAD", base_ref]).ok()?;
     if !merge_base_output.status.success() {
         return None;
     }
@@ -222,7 +73,7 @@ pub fn diff_stat_since_merge_base(working_dir: &Path, base_ref: &str) -> Option<
     if merge_base.is_empty() {
         return None;
     }
-    diff_stat_between(working_dir, &merge_base, "HEAD")
+    Some(sum_diff_rows(&diff_rows_between(working_dir, &merge_base, "HEAD")?))
 }
 
 /// Refs likely to name `repo`'s mainline, in priority order (Issue #5357):
@@ -262,7 +113,7 @@ pub fn diff_stat_against_mainline(working_dir: &Path) -> Option<(i64, i64)> {
         return None;
     }
     let merge_base = merge_base_with_mainline(working_dir)?;
-    diff_stat_between(working_dir, &merge_base, "HEAD")
+    Some(sum_diff_rows(&diff_rows_between(working_dir, &merge_base, "HEAD")?))
 }
 
 /// The merge base of `working_dir`'s `HEAD` with its mainline — the first
@@ -271,11 +122,7 @@ pub fn diff_stat_against_mainline(working_dir: &Path) -> Option<(i64, i64)> {
 /// shared history).
 fn merge_base_with_mainline(working_dir: &Path) -> Option<String> {
     for base_ref in mainline_candidates(working_dir) {
-        let merge_base_output = Command::new("git")
-            .args(["merge-base", "HEAD", &base_ref])
-            .current_dir(working_dir)
-            .output()
-            .ok()?;
+        let merge_base_output = git_run(working_dir, &["merge-base", "HEAD", &base_ref]).ok()?;
         if merge_base_output.status.success() {
             let merge_base = String::from_utf8(merge_base_output.stdout)
                 .ok()?
@@ -289,10 +136,11 @@ fn merge_base_with_mainline(working_dir: &Path) -> Option<String> {
     None
 }
 
-/// One `git diff --numstat` row for [`diff_rows_against_mainline`] — per-path
-/// add/delete counts so a caller can classify paths (Issue #9466's generated
-/// vs hand-written split). Binary rows (`-\t-\tpath`) are skipped: they carry
-/// no line counts to classify.
+/// One `git diff --numstat` row: per-path add/delete counts, the unit every
+/// numstat probe in this module parses and the shape
+/// [`diff_rows_against_mainline`] returns so a caller can classify paths
+/// (Issue #9466's generated vs hand-written split). Binary rows
+/// (`-\t-\tpath`) are skipped: they carry no line counts to classify.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GitDiffRow {
     pub added: i64,
@@ -314,54 +162,75 @@ pub fn diff_rows_against_mainline(working_dir: &Path) -> Option<Vec<GitDiffRow>>
         return None;
     }
     let merge_base = merge_base_with_mainline(working_dir)?;
-    let output = Command::new("git")
-        .args(["diff", "--numstat", &merge_base, "HEAD"])
-        .current_dir(working_dir)
-        .output()
-        .ok()?;
+    diff_rows_between(working_dir, &merge_base, "HEAD")
+}
+
+/// Parse `git diff --numstat -z` stdout into one [`GitDiffRow`] per row.
+///
+/// `-z` NUL-terminates every field and prints paths verbatim, so a rename is
+/// framed rather than spelled: a plain row is `added\tdeleted\t<path>\0` and
+/// a rename row is `added\tdeleted\t\0<old>\0<new>\0` — an empty path column
+/// followed by both unabbreviated paths. No row carries git's human-readable
+/// `old => new` or `{a => b}` text, which a path holding those characters is
+/// indistinguishable from (Issue #15810).
+///
+/// A row is skipped, never unwrapped, when it carries no usable counts:
+/// binary rows (`-` in either count column), rows with fewer than three
+/// tab-separated columns, and a rename missing one of its two path fields.
+#[must_use]
+fn parse_numstat_rows(stdout: &str) -> Vec<GitDiffRow> {
+    let mut rows = Vec::new();
+    let mut fields = stdout.split('\0');
+    while let Some(counts) = fields.next() {
+        let mut columns = counts.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        let post_image = if path.is_empty() {
+            fields.nth(1)
+        } else {
+            Some(path)
+        };
+        let (Some(path), Ok(added), Ok(deleted)) = (
+            post_image.filter(|path| !path.is_empty()),
+            added.parse::<i64>(),
+            deleted.parse::<i64>(),
+        ) else {
+            continue;
+        };
+        rows.push(GitDiffRow {
+            added,
+            deleted,
+            path: path.to_string(),
+        });
+    }
+    rows
+}
+
+/// Local `git diff --numstat -z <before> <after>` for `working_dir`, parsed
+/// through [`parse_numstat_rows`].
+///
+/// `None` when `git` cannot be run, exits non-zero (an unknown ref, or a
+/// directory that is not a git repo), or prints output that is not UTF-8.
+#[must_use]
+fn diff_rows_between(working_dir: &Path, before: &str, after: &str) -> Option<Vec<GitDiffRow>> {
+    let output = git_run(working_dir, &["diff", "--numstat", "-z", before, after]).ok()?;
     if !output.status.success() {
         return None;
     }
     let stdout = String::from_utf8(output.stdout).ok()?;
-    Some(
-        stdout
-            .lines()
-            .filter_map(|line| {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() < 3 {
-                    return None;
-                }
-                // Renames render as `added\tdeleted\told => new` (or with a
-                // `{prefix => suffix}` brace form); classify the post-image
-                // path, which is what a landing diff reports.
-                let added = parts[0].parse::<i64>().ok()?;
-                let deleted = parts[1].parse::<i64>().ok()?;
-                Some(GitDiffRow {
-                    added,
-                    deleted,
-                    path: normalize_diff_path(parts[2]),
-                })
-            })
-            .collect(),
-    )
+    Some(parse_numstat_rows(&stdout))
 }
 
-/// The post-image path of a numstat path column: plain paths pass through;
-/// `old => new` renames keep `new`; `{a => b}/rest` brace forms reassemble
-/// to `b/rest`.
+/// Sum a numstat row set into the `(lines_added, lines_removed)` pair the
+/// `diff_stat_*` probes return. An empty row set is `(0, 0)`: a real zero,
+/// the same as a diff of `HEAD` against itself.
 #[must_use]
-fn normalize_diff_path(raw: &str) -> String {
-    if let Some((head, new)) = raw.rsplit_once(" => ") {
-        if let Some(open) = head.rfind('{') {
-            if let Some(close) = head[open..].find('}') {
-                let prefix = &head[..open];
-                let suffix = &head[open + close + 1..];
-                return format!("{prefix}{new}{suffix}");
-            }
-        }
-        return new.to_string();
-    }
-    raw.to_string()
+fn sum_diff_rows(rows: &[GitDiffRow]) -> (i64, i64) {
+    rows.iter()
+        .fold((0, 0), |(added, deleted), row| (added + row.added, deleted + row.deleted))
 }
 
 #[cfg(test)]
@@ -375,7 +244,7 @@ mod tests {
     // default parallel-thread execution (2 then 3 failures on the *same*
     // commit across two consecutive full-suite runs), always passing in
     // isolation. The shared resource is not anything in this module — every
-    // `git` invocation below already pins its own `current_dir` per-`Command`
+    // `git` invocation below already pins its own working directory (`git -C`)
     // — it is the **process-global environment** (`std::env::set_var` /
     // `remove_var`), which dozens of tests elsewhere in this crate's single
     // test binary mutate concurrently (most heavily `LOOM_CONFIG_DEFAULTS_FILE`,
@@ -417,6 +286,38 @@ mod tests {
 
     #[test]
     #[parallel(loom_config_env)]
+    fn diff_rows_against_mainline_reports_the_post_image_path_of_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "--initial-branch=main"]);
+        // The production call runs a plain `git diff`, which reads the host
+        // config: pin rename detection so the row cannot turn into a
+        // delete/add pair on a host that disabled it.
+        git(dir.path(), &["config", "diff.renames", "true"]);
+        std::fs::create_dir_all(dir.path().join("src/loom_ui_alerts")).unwrap();
+        std::fs::write(dir.path().join("src/loom_ui_alerts/ledger.rs"), "pub fn ledger() {}\n")
+            .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::create_dir_all(dir.path().join("src/alerts")).unwrap();
+        git(dir.path(), &["mv", "src/loom_ui_alerts/ledger.rs", "src/alerts/ledger.rs"]);
+        git(dir.path(), &["commit", "-q", "-m", "move the ledger"]);
+        // Under `-z` git frames the pure rename as
+        // `0\t0\t\0src/loom_ui_alerts/ledger.rs\0src/alerts/ledger.rs\0`.
+        let rows =
+            diff_rows_against_mainline(dir.path()).expect("bare `main` fallback must resolve");
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 0,
+                deleted: 0,
+                path: "src/alerts/ledger.rs".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
     fn diff_stat_since_merge_base_counts_added_and_removed_lines() {
         let dir = feature_branch_repo();
         let stats = diff_stat_since_merge_base(dir.path(), "main")
@@ -438,6 +339,18 @@ mod tests {
     fn diff_stat_since_merge_base_is_none_outside_a_git_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(diff_stat_since_merge_base(dir.path(), "main"), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn probes_answer_none_and_false_for_a_nonexistent_directory() {
+        let missing = Path::new("/nonexistent/loom-git-utils");
+
+        assert!(!is_git_repo(missing));
+        assert_eq!(get_current_commit(missing), None);
+        assert_eq!(diff_stat_against_mainline(missing), None);
+        assert_eq!(diff_stat_since_merge_base(missing, "main"), None);
+        assert_eq!(diff_rows_against_mainline(missing), None);
     }
 
     #[test]
@@ -466,64 +379,179 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_numstat_output() {
-        let output = "10\t5\tsrc/main.rs\n3\t1\tsrc/lib.rs\n";
-        let stats = parse_numstat_output(output);
+    #[parallel(loom_config_env)]
+    fn diff_rows_against_mainline_reports_a_brace_path_rename_under_its_post_image() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "--initial-branch=main"]);
+        git(dir.path(), &["config", "user.email", "loom@example.com"]);
+        git(dir.path(), &["config", "user.name", "Loom Test"]);
+        // Rename detection is a git config default; pin it in the scratch
+        // repo so a host `~/.gitconfig` cannot turn the rename into a
+        // delete + add pair.
+        git(dir.path(), &["config", "diff.renames", "true"]);
+        std::fs::create_dir_all(dir.path().join("src/{e.txt")).unwrap();
+        std::fs::write(dir.path().join("src/{e.txt/g.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::create_dir_all(dir.path().join("src/f}")).unwrap();
+        git(dir.path(), &["mv", "src/{e.txt/g.txt", "src/f}/g.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "rename"]);
+        let rows =
+            diff_rows_against_mainline(dir.path()).expect("bare `main` fallback must resolve");
+        // Plain rename `src/{e.txt/g.txt` -> `src/f}/g.txt`. Without `-z` git
+        // renders it `src/{{e.txt => f}}/g.txt`, which the old `old => new`
+        // text parse turned into the non-existent `f}}/g.txt`.
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 0,
+                deleted: 0,
+                path: "src/f}/g.txt".to_string(),
+            }]
+        );
+    }
 
-        assert_eq!(stats.files_changed, 2);
-        assert_eq!(stats.lines_added, 13);
-        assert_eq!(stats.lines_removed, 6);
+    // --- parse_numstat_rows / sum_diff_rows ---
+    //
+    // Pure functions over captured numstat text: no `git` subprocess is
+    // forked, so the `loom_config_env` fencing above does not apply. Every
+    // fixture is `--numstat -z` framed (Issue #15810): one NUL-terminated
+    // record per row, one string literal per record.
+
+    #[test]
+    fn parse_numstat_rows_yields_one_row_per_path() {
+        let rows = parse_numstat_rows(concat!("10\t5\tsrc/main.rs\0", "3\t1\tsrc/lib.rs\0"));
+        assert_eq!(
+            rows,
+            vec![
+                GitDiffRow {
+                    added: 10,
+                    deleted: 5,
+                    path: "src/main.rs".to_string(),
+                },
+                GitDiffRow {
+                    added: 3,
+                    deleted: 1,
+                    path: "src/lib.rs".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]
-    fn test_parse_numstat_with_tests() {
-        let output = "10\t5\tsrc/main.rs\n20\t2\tsrc/main_test.rs\n5\t10\ttests/integration.rs\n";
-        let stats = parse_numstat_output(output);
-
-        assert_eq!(stats.files_changed, 3);
-        assert_eq!(stats.lines_added, 35);
-        assert_eq!(stats.lines_removed, 17);
-        assert_eq!(stats.tests_added, 1); // main_test.rs has more additions
-        assert_eq!(stats.tests_modified, 1); // integration.rs has more deletions
+    fn parse_numstat_rows_skips_binary_and_malformed_rows() {
+        // A binary file carries `-` in both count columns.
+        let rows = parse_numstat_rows(concat!("-\t-\timage.png\0", "10\t5\tsrc/main.rs\0"));
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 10,
+                deleted: 5,
+                path: "src/main.rs".to_string(),
+            }]
+        );
+        // Fewer than three tab-separated columns is not a numstat row, a
+        // three-column row still needs numeric counts, and a rename missing
+        // one of its two path fields is not a row either.
+        assert!(parse_numstat_rows("1\t2\0").is_empty());
+        assert!(parse_numstat_rows("x\ty\tsrc/main.rs\0").is_empty());
+        assert!(parse_numstat_rows("1\t1\t\0").is_empty());
+        assert!(parse_numstat_rows("1\t1\t\0old.rs\0").is_empty());
+        assert!(parse_numstat_rows("1\t1\t\0old.rs").is_empty());
     }
 
     #[test]
-    fn test_parse_numstat_binary_files() {
-        // Binary files show as "-" for additions/deletions
-        let output = "-\t-\timage.png\n10\t5\tsrc/main.rs\n";
-        let stats = parse_numstat_output(output);
-
-        assert_eq!(stats.files_changed, 2);
-        assert_eq!(stats.lines_added, 10);
-        assert_eq!(stats.lines_removed, 5);
+    fn parse_numstat_rows_reports_renames_under_the_post_image_path() {
+        let rows = parse_numstat_rows(concat!("1\t1\t\0old.rs\0new.rs\0", "2\t0\tsrc/main.rs\0"));
+        assert_eq!(
+            rows,
+            vec![
+                GitDiffRow {
+                    added: 1,
+                    deleted: 1,
+                    path: "new.rs".to_string(),
+                },
+                GitDiffRow {
+                    added: 2,
+                    deleted: 0,
+                    path: "src/main.rs".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]
-    fn test_is_test_file() {
-        // Test file patterns that should match
-        assert!(is_test_file("src/main_test.rs"));
-        assert!(is_test_file("tests/integration.rs"));
-        assert!(is_test_file("foo.test.ts"));
-        assert!(is_test_file("bar.spec.js"));
-        assert!(is_test_file("test_utils.py"));
-        assert!(is_test_file("src/component.test.tsx"));
-        assert!(is_test_file("lib/helper_spec.rb"));
-
-        // Non-test files that should NOT match
-        assert!(!is_test_file("src/main.rs"));
-        assert!(!is_test_file("lib.rs"));
-        assert!(!is_test_file("contest.rs")); // Contains "test" but not a test file pattern
-        assert!(!is_test_file("latest.js")); // Contains "test" but not a test file
-        assert!(!is_test_file("attestation.rs")); // Contains "test" but not a test file
+    fn parse_numstat_rows_keeps_braces_in_a_renamed_path_verbatim() {
+        // A plain rename whose paths hold `{`/`}` on component boundaries,
+        // framed exactly as `--numstat -z` emits it (git 2.43.0): the real
+        // post-image path keeps its `}`.
+        let rows = parse_numstat_rows("0\t0\t\0src/{e.txt/g.txt\0src/f}/g.txt\0");
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 0,
+                deleted: 0,
+                path: "src/f}/g.txt".to_string(),
+            }]
+        );
+        // A brace-form rename whose renamed middle itself contains a brace.
+        let rows = parse_numstat_rows("0\t0\t\0src/{{a}/x.rs\0src/b}/x.rs\0");
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 0,
+                deleted: 0,
+                path: "src/b}/x.rs".to_string(),
+            }]
+        );
     }
 
     #[test]
-    fn test_empty_numstat() {
-        let output = "";
-        let stats = parse_numstat_output(output);
+    fn parse_numstat_rows_advances_past_a_skipped_rename() {
+        // A binary rename takes the rename framing too: it is skipped for its
+        // `-` counts, and the row after it is still read as a row rather than
+        // as one of its path fields.
+        let rows = parse_numstat_rows(concat!("-\t-\t\0old.bin\0new.bin\0", "1\t0\tnext.txt\0"));
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 1,
+                deleted: 0,
+                path: "next.txt".to_string(),
+            }]
+        );
+    }
 
-        assert_eq!(stats.files_changed, 0);
-        assert_eq!(stats.lines_added, 0);
-        assert_eq!(stats.lines_removed, 0);
+    #[test]
+    fn parse_numstat_rows_splits_only_the_two_count_columns() {
+        // `-z` prints a path verbatim, so a tab inside it stays in the path.
+        let rows = parse_numstat_rows("1\t0\tweird\tname.txt\0");
+        assert_eq!(
+            rows,
+            vec![GitDiffRow {
+                added: 1,
+                deleted: 0,
+                path: "weird\tname.txt".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_numstat_rows_is_empty_for_empty_output() {
+        assert!(parse_numstat_rows("").is_empty());
+        assert!(parse_numstat_rows("\0").is_empty());
+    }
+
+    #[test]
+    fn sum_diff_rows_totals_every_rows_counts() {
+        let rows = parse_numstat_rows(concat!(
+            "10\t5\tsrc/main.rs\0",
+            "-\t-\timage.png\0",
+            "3\t1\tsrc/lib.rs\0",
+        ));
+        // The binary row is absent from `rows`, so it adds nothing.
+        assert_eq!(sum_diff_rows(&rows), (13, 6));
+        assert_eq!(sum_diff_rows(&[]), (0, 0));
     }
 }

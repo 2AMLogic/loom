@@ -208,6 +208,49 @@ fn a_spawn_failure_leaves_a_local_completion_record() {
 }
 
 #[test]
+fn failure_records_keep_their_hour_file_name_mode_and_retention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records_dir = tmp.path().to_path_buf();
+    std::fs::set_permissions(&records_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hour = Utc::now().timestamp().div_euclid(3600);
+    let file = |h: i64| records_dir.join(format!("failures-{h}.jsonl"));
+    let calls_file = records_dir.join(format!("calls-{}.jsonl", hour - RETAIN_HOURS - 2));
+    std::fs::write(file(hour - RETAIN_HOURS - 1), "x\n").unwrap();
+    std::fs::write(file(hour - RETAIN_HOURS), "kept\n").unwrap();
+    std::fs::write(&calls_file, "kept\n").unwrap();
+    let record = FailureRecord {
+        t: hour * 3600,
+        operation: "issue.list".to_string(),
+        access_intent: "read".to_string(),
+        target: "acme/widgets".to_string(),
+        outcome: Outcome::ExitNonzero,
+        exit_code: Some(7),
+        duration_ms: 7,
+        context_source: "missing".to_string(),
+        trace_id: "trace".to_string(),
+        span_id: "span".to_string(),
+    };
+
+    set_test_record_dir(Some(records_dir.clone()));
+    record_failure(&record);
+    set_test_record_dir(None);
+
+    assert_eq!(
+        read_records(&records_dir),
+        vec![record],
+        "the record round-trips through its own hour file"
+    );
+    let mode = std::fs::metadata(file(hour)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a fresh hour file is owner-only");
+    assert!(
+        !file(hour - RETAIN_HOURS - 1).exists(),
+        "a fresh hour file prunes those past the retention window"
+    );
+    assert!(file(hour - RETAIN_HOURS).exists(), "the window's edge hour is kept");
+    assert!(calls_file.exists(), "another sink's files are not pruned");
+}
+
+#[test]
 fn passthrough_runs_are_recorded_without_reading_their_output() {
     let inv = read_op().passthrough();
     let (result, spans, records) = run(inv, "exit 3");

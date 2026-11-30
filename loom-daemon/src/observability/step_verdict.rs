@@ -415,6 +415,7 @@ fn post_state(journal: Option<&Journal>, item: u32) -> Option<outcome_ledger::Po
             .any(|(n, _, e)| *n == item && !matches!(e, Event::Marker { .. })),
         closed: false,
         claim_held: false,
+        noop_marker: false,
     })
 }
 

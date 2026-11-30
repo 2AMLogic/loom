@@ -44,6 +44,19 @@
 //! routed to Curator, the step is refused `already_landed`, and the Builder
 //! is held off it fleet-wide ([`SweepRegistry::hold_landed_builder`]).
 //!
+//! # Running CI (#15972)
+//!
+//! Before a Judge step claims a PR, the forge is asked once whether CI is
+//! still running young at its current head (`ci_pending_at_spawn`). The step
+//! draw's per-tick hold reads only the first few Judge heads in item order
+//! and draws the rest unread, so on a repo with many PRs in CI nearly every
+//! drawn Judge step spent its session reporting "CI pending" (544 such steps
+//! on one host in one day, 94% of them heads that hold never read). Running
+//! CI refuses the step [`CI_PENDING_REASON`] before any claim, and the
+//! step-outcome ledger cools the pair like a `ci_pending` no-op. An
+//! unreadable read, and CI pending past the 6 h cap, spawn as before: the
+//! saving never starves a PR.
+//!
 //! # The captain (#12450)
 //!
 //! With `fleetDispatch.enabled`, the claim is asked of the fleet-dispatch
@@ -162,7 +175,9 @@ pub struct StepRefusal {
     /// facts the spawn records as a route hold. `None` for every other
     /// refusal.
     pub writer_limit: Option<Box<crate::writer_limit::WriterLimited>>,
-    seat_unavailable: bool,
+    /// The runtime reported no usable seat. The captain and the local draw
+    /// both use this signal to back off after a launch refusal.
+    pub(crate) seat_unavailable: bool,
 }
 
 impl StepRefusal {
@@ -301,6 +316,37 @@ pub(crate) fn landed_refusal(item: u32, pr: u32) -> StepRefusal {
     )
 }
 
+/// The spawn refusal of a Judge step whose head's CI is still running
+/// (#15972). Refused before any claim; the step-outcome ledger cools the
+/// pair like a `ci_pending` no-op, so a PR whose CI runs for an hour is
+/// asked once per cooldown, not once per tick.
+pub const CI_PENDING_REASON: &str = "ci_pending";
+
+/// The head of PR `item` while CI is still running young at it, asked of
+/// the forge right before a Judge step claims it (#15972): the one moment
+/// pending CI costs a model session, so one read per spawn like
+/// [`landed_at_spawn`]'s, where the draw's per-tick hold is budgeted.
+/// `target` is the registry's `(gh, root, slug)`.
+pub(crate) fn ci_pending_at_spawn(
+    target: &(PathBuf, PathBuf, String),
+    item: u32,
+) -> Option<String> {
+    let (gh_bin, root, _) = target;
+    crate::pr_planning::ci_pending_head(root, gh_bin, item)
+}
+
+/// The refusal of a Judge step on PR `item` whose `head` has CI running.
+pub(crate) fn ci_pending_refusal(item: u32, head: &str) -> StepRefusal {
+    StepRefusal::new(
+        CI_PENDING_REASON,
+        format!(
+            "CI is still running at PR #{item}'s head {} (#15972); the step is drawn once it \
+             concludes",
+            &head[..head.len().min(12)]
+        ),
+    )
+}
+
 /// Map a role tick's pre-spawn refusal to a step refusal. Pure.
 pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepRefusal {
     use crate::role_runner::{CredentialPool, PoolHold, RoleTickOutcome as O};
@@ -399,6 +445,14 @@ impl SweepRegistry {
             }
         }
         let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
+        // After the launch admission (a busy seat refuses with no forge call),
+        // before any lock, claim or session.
+        if role == StepRole::Judge {
+            let target = self.open_pr_listing_target();
+            if let Some(head) = target.as_ref().and_then(|t| ci_pending_at_spawn(t, item)) {
+                return Err(ci_pending_refusal(item, &head));
+            }
+        }
         let sweep_id = generate_sweep_id(&kind);
         let locked = if role.acts_on_pr() {
             self.acquire_pr_lock(item, &sweep_id)
@@ -647,7 +701,9 @@ impl SweepRegistry {
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {
-                    if let Err(e) = self.restore_step_claim(item, role, sweep_id) {
+                    // No session ran under this step, so nothing in the
+                    // worktree is its own; dated now, for the marker probe.
+                    if let Err(e) = self.restore_step_claim(item, role, sweep_id, Utc::now()) {
                         log::warn!("Builder spawn failure on #{item}: claim restore failed: {e:#}");
                     }
                     self.note_label_flip(item);

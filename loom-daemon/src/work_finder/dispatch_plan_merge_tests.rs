@@ -1,10 +1,8 @@
 //! Coverage for `merge_plans` (Issue #9310).
 //!
-//! The ordering cases come from the shared fixture
-//! `loom-daemon/tests/fixtures/dispatch-plan-merge.json`, which the
-//! `2AMLogic/loom-ui` port of the same rule pins too — so a change to the
-//! rule on one side fails the other side's test until it is ported. Behaviour the fixture cannot express (that the merge is
-//! order-independent, and that it is total on empty input) is tested here.
+//! The ordering cases come from
+//! `loom-daemon/tests/fixtures/dispatch-plan-merge.json`. Separate tests below
+//! cover input-order independence and the empty fleet.
 
 use super::*;
 use crate::types::{HostPlanRow, PlanShard, PlanState};

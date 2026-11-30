@@ -374,6 +374,17 @@ pub(crate) struct CodexPoolState {
 /// account and left a window in which an account observed early and one
 /// observed late could disagree about the same tick's state.
 pub(crate) fn codex_pool_state(root: &Path, now: u64, require_hook: bool) -> CodexPoolState {
+    codex_pool_state_for(root, now, require_hook, |_| true)
+}
+
+/// Restrict the pool read to profiles that can serve this launch. A role
+/// needing private-clone containment cannot recover on a shared profile.
+pub(crate) fn codex_pool_state_for(
+    root: &Path,
+    now: u64,
+    require_hook: bool,
+    include: impl Fn(&Path) -> bool,
+) -> CodexPoolState {
     let mut state = CodexPoolState {
         enabled: 0,
         spawnable: 0,
@@ -394,12 +405,15 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64, require_hook: bool) -> Cod
             return state;
         }
     };
+    let enabled = inventory
+        .iter()
+        .filter(|account| account.enabled && include(&account.credential_reference));
     let health_state = match health_snapshot(root) {
         Ok(health) => health,
         Err(e) => {
             // Count the pool first: `enabled` is what the skip reports as
             // `0/N`, and the inventory read that produced it did succeed.
-            state.enabled = inventory.iter().filter(|account| account.enabled).count();
+            state.enabled = enabled.count();
             state.read_error = Some((PoolStateFile::HealthState, format!("{e:#}")));
             return state;
         }
@@ -407,7 +421,7 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64, require_hook: bool) -> Cod
     // #10454/#10660: the session watch's published snapshot — a mutex read,
     // never a `docker` process on this per-tick path. Fail open on `None`.
     let liveness = crate::tokens_pool::session_lifecycle::liveness::published();
-    for account in inventory.iter().filter(|account| account.enabled) {
+    for account in enabled {
         state.enabled += 1;
         // Before the no-health-entry `continue` below: an account the health
         // file has never heard of is still unspawnable if its container is down.
@@ -500,7 +514,7 @@ fn codex_health_exhausted_reason(state: &CodexPoolState) -> String {
     )
 }
 
-/// The account provider `spawn-codex.sh` will select from for `admitted`'s
+/// The account provider `spawn-codex.sh` will select from for the
 /// runtime — the same manifest lookup, in the same order, as that script's
 /// `_loom_account_provider_for_runtime`: the workspace's installed manifest,
 /// else the one beside the adapter, else (missing file or key) `claude`.
@@ -514,10 +528,9 @@ fn codex_health_exhausted_reason(state: &CodexPoolState) -> String {
 /// test of it — depend on a tool that is a de-facto prerequisite of the whole
 /// `.loom/scripts/` surface anyway: a host missing `jq` cannot run a Loom
 /// spawn adapter at all, so the divergence is unreachable in practice.
-fn adapter_account_provider(root: &Path, admitted: &ResolvedRuntime) -> String {
-    let file = format!("{}.json", admitted.runtime);
-    let beside_adapter = admitted
-        .adapter
+fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
+    let file = format!("{runtime}.json");
+    let beside_adapter = adapter
         .parent()
         .and_then(Path::parent)
         .map(|dir| dir.join("runtimes").join(&file));
@@ -545,7 +558,11 @@ fn adapter_account_provider(root: &Path, admitted: &ResolvedRuntime) -> String {
 /// that [`codex_gate`] asks, rather than re-deriving a second answer that
 /// could drift from this one.
 pub(crate) fn codex_pool_is_the_wall(root: &Path, admitted: &ResolvedRuntime) -> bool {
-    if adapter_account_provider(root, admitted) != "codex" {
+    adapter_uses_codex_pool(root, &admitted.runtime, &admitted.adapter)
+}
+
+pub(crate) fn adapter_uses_codex_pool(root: &Path, runtime: &str, adapter: &Path) -> bool {
+    if adapter_account_provider(root, runtime, adapter) != "codex" {
         return false;
     }
     let pinned = CODEX_EXPLICIT_CREDENTIAL_ENV

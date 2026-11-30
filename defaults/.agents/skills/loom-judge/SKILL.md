@@ -216,18 +216,19 @@ own discipline:
 
 **Never run `gh pr checkout <N>` in the orchestrator's main worktree.** Doing so switches the orchestrator's `HEAD` to the PR branch and can leave behind untracked files from the PR when you switch back — see issue #3358 for a concrete incident. This applies to every checkout call site in this document: fallback-queue evaluation, DIRTY-PR automated-rebase attempts, trivial-fix commits, and any ad-hoc `gh pr checkout` you run while reviewing.
 
-Pick the right path before any `gh pr checkout` mutation:
+Run [Before Running `gh pr checkout`](#before-running-gh-pr-checkout) for every PR.
+Only a verified same-repository issue branch can reuse its existing builder
+worktree. For all other verified heads, use `./.loom/scripts/pr-worktree.sh <PR_NUMBER>`.
 
-- **An existing builder worktree** (`.loom/worktrees/issue-N`, left behind by an active `/loom:sweep` that already ran Builder) — reuse it directly, no checkout needed (see "Worktree-Aware Code Access" below).
-- **No builder worktree (any PR shape)** — use the supported review helper:
-  ```bash
-  ./.loom/scripts/pr-worktree.sh <PR_NUMBER>
-  cd .loom/worktrees/pr-<PR_NUMBER>
-  # pr-worktree.sh already ran `gh pr checkout` inside the worktree
-  ```
-  **Honor its result.** Exit `0`: ready, reusing `pr-<N>` if present. Non-zero: stop. On a branch collision, reuse the named builder `issue-N` holder after "Verify the Worktree Matches the PR" below; otherwise stop/report or use `git merge-tree`/`gh pr diff` read-only review. If the **primary clone** holds the branch (an attended author left it checked out), the helper itself creates `pr-<N>` **detached** at the PR head sha, says so, and exits `0`: that detached worktree is sanctioned for review (no `git archive` export). Record `reviewed at detached worktree <sha>` in the verdict, and never commit or push from it. **Never** invent a `judge-*`/`review-*` directory or another naming scheme, run raw `git worktree add`, or use bare `gh pr checkout` to bypass failure.
+**Honor the helper result.** Exit `0` means `pr-<N>` is ready. A nonzero exit
+ends selection. On a collision, keep the named holder untouched and use
+`git merge-tree` or `gh pr diff` for read-only evidence if needed. If the
+primary clone holds the PR branch, the helper creates a detached `pr-<N>` at
+the PR head. Use it for review, record its SHA in the verdict, and leave it
+unmodified. **Never** invent a `judge-*` or `review-*` directory or use
+raw `git worktree add` or bare `gh pr checkout` to continue after a refusal.
 
-`pr-worktree.sh` writes a `.loom-managed` sentinel; `merge-pr.sh` auto-cleans it on merge. Every "no worktree exists" branch in this document routes through it, mirroring `doctor.md`.
+The helper writes a `.loom-managed` sentinel for merge cleanup.
 
 ## Issues Are Suggestions — Close or Rescope With Rationale (Role Autonomy)
 
@@ -452,7 +453,7 @@ Full policy, TTL/invalidation semantics, and the manual verification steps:
 0. **Sweep stale verdicts first**: run the Stale-Verdict Sweep (see below) over the open `loom:pr` / `loom:changes-requested` PRs. Any PR it re-queues joins step 1's queue on this same pass.
 1. **Find work**: `loom-daemon pr-queue --role judge`. Walk its JSON rows in order; `mode=workflow` uses this workflow, `mode=fallback` uses Fallback Queue below. Follow `.loom/docs/pr-planning.md`; skip non-actionable rows and continue. Never change origin or a priority label.
 2. **Claim PR** (run the "Stale `loom:reviewing` Claim Check" below first): PR lease, then the label — `loom-daemon lease pr claim <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] && gh pr edit <number> --add-label "loom:reviewing"`. Any other exit: stand down, touch no worktree (see "PR Lease")
-2b. **CI pre-check (before any checkout or test, #11690)**: CI is the test gate, so read it first: `err="$(mktemp)"; first="$(loom-daemon forge wait-checks <number> --timeout 20 --settle-red 2>"$err" | head -n1)"` (`--timeout` is **seconds**, so 20 is a short slice, not minutes; a build taking tens of minutes needs one long wait such as `--timeout 1800`, never a loop of 20 s polls — and that long wait is the attended/manual foreground path only, "Never End Your Turn on a Background CI Monitor"; a daemon step (`step-judge-*` sweep id) hands back via "When CI is Pending" instead; `--settle-red`: no RED until the run finishes, #12011). `LOOM-CHECKS-TIMEOUT*` / `-HEAD-MOVED*` (pending, including checks queued behind the CI job cap) → "When CI is Pending": no review, no end-state label. `LOOM-CHECKS-RED*` → no code review; "When CI Fails". `GREEN` → continue. `NONE` → continue the review, but no test ever ran — before any approving verdict, run the repo's documented test command on the PR head ("No-Checks PRs" under "How to Check CI Status"). Pending is never red.
+2b. **CI pre-check (before any checkout or test, #11690)**: CI is the test gate, so read it first: `err="$(mktemp)"; first="$(loom-daemon forge wait-checks <number> --timeout 20 --settle-red 2>"$err" | head -n1)"` (`--timeout` is **seconds**, so 20 is a short slice, not minutes; a build taking tens of minutes needs one long wait such as `--timeout 1800`, never a loop of 20 s polls — and that long wait is the attended/manual foreground path only, "Never End Your Turn on a Background CI Monitor"; a daemon step (`step-judge-*` sweep id) hands back via "When CI is Pending" instead; `--settle-red`: no RED until the failing checks' own runs finish, #12011; a check in another run still going does not hold it, #15946). `LOOM-CHECKS-TIMEOUT*` / `-HEAD-MOVED*` (pending, including checks queued behind the CI job cap) → "When CI is Pending": no review, no end-state label. `LOOM-CHECKS-RED*` → no code review; "When CI Fails". `GREEN` → continue. `NONE` → continue the review, but no test ever ran — before any approving verdict, run the repo's documented test command on the PR head ("No-Checks PRs" under "How to Check CI Status"). Pending is never red.
 3. **Check merge state**: Check for conflicts and attempt automated rebase if DIRTY (see Automated Rebase for DIRTY PRs below)
    ```bash
    # Plain `gh` — merge state is verdict-gating and must be live (see "Cached Forge Reads")
@@ -469,7 +470,7 @@ Full policy, TTL/invalidation semantics, and the manual verification steps:
    FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename') || FILES=""
    # A failed or empty read is not eligible: skip the sibling and continue with steps 5-7b.
    ```
-5. **Check out code**: Use the existing builder worktree, else `./.loom/scripts/pr-worktree.sh <number>` — never a bare `gh pr checkout` in the main checkout (see "PR Branch Isolation" and Worktree-Aware Code Access below). Capture `REVIEW_HEAD_SHA=$(gh pr view <number> --json headRefOid --jq '.headRefOid')` here — step 11's recheck compares against it, and your verdict marker records it.
+5. **Check out code**: Run the verified worktree selection in [Worktree-Aware Code Access](#worktree-aware-code-access). Capture `REVIEW_HEAD_SHA=$(gh pr view <number> --json headRefOid --jq '.headRefOid')` here — step 11's recheck compares against it, and your verdict marker records it.
 6. **Rebase check**: Verify PR has no merge conflicts with main (see Rebase Check section below)
 7. **Targeted checks only**: read the diff and trust the green CI from step 2b. At most run scoped tests for a specific doubt (Scoped Test Execution below); never the full suite or `buildGate.command`. If the *environment* cannot run a command you need for a verdict, see "Environment Gap: Cannot Verify Here" below
 7b. **Execute test plan**: Parse PR description for "## Test Plan" section.
@@ -890,7 +891,11 @@ posts a comment naming the old and new SHAs so the transition is auditable
 rather than a silent label flip. It refuses to clear a PR carrying
 `loom:blocked` / `loom:operator` / `loom:frozen` — those are deliberate
 holds, and un-parking them is not yours (or the guard's) to do; it still
-reports `STALE` so you know not to trust the verdict.
+reports `STALE` so you know not to trust the verdict. One hold is Champion's
+own — `loom:pr` + `loom:blocked` with a standing `champion:hold-state` record
+— and there the guard retires the stale approval and re-queues the PR with
+`loom:blocked` left on (#15867): that is review work, served to you as
+described under "Label Workflow" (review it normally, leave the hold on).
 
 **Any head-SHA change invalidates the verdict** — there is deliberately no
 force-push-vs-fast-forward detector. For a statement about a tree, an appended
@@ -1012,26 +1017,53 @@ a human response or cannot advance, continue to the next candidate.
 
 ### Before Running `gh pr checkout`
 
-Always check for an existing worktree first. If none exists, route through
-`pr-worktree.sh` — never a bare `gh pr checkout` in the current directory (see
-"CRITICAL: PR Branch Isolation" above):
+Run the selection below in Bash from the primary checkout. Set `PR_NUMBER`
+to the PR number and `PR_REPO` to the checkout's origin repository
+(`OWNER/REPO`, or `HOST/OWNER/REPO` on GitHub Enterprise). Use the same
+repository for subsequent Forge reads. A failed read, invalid head ref or
+repository identity, or cross-repository flag that contradicts that identity
+stops selection before any worktree or checkout action.
+
+On a verified same-repository issue branch, reuse an existing worktree and
+verify it below. For other verified heads and when the issue checkout is
+absent, enter the dedicated PR worktree only after the helper succeeds.
 
 ```bash
-# Extract issue number from PR (via branch name or body)
-ISSUE_NUM=$(gh pr view <number> --json headRefName --jq '.headRefName' | sed 's/feature\/issue-//')
-
-# Check if builder worktree exists
-if [ -d ".loom/worktrees/issue-${ISSUE_NUM}" ]; then
-    echo "Builder worktree exists - using it directly"
-    cd ".loom/worktrees/issue-${ISSUE_NUM}"
-    # Verify it actually reflects this PR before evaluating anything in it —
-    # see "Verify the Worktree Matches the PR Before Using It" below.
-else
-    # No builder worktree — self-cleaning worktree via pr-worktree.sh, not a
-    # bare checkout in the current directory
-    # On a non-zero exit the cd is skipped: reuse the named holder or stop
-    ./.loom/scripts/pr-worktree.sh <number> && cd ".loom/worktrees/pr-<number>"
+# PR worktree selection
+unset WORKTREE_PR WORKTREE_ABS ISSUE_NUM
+[[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || exit 1
+[[ "$PR_REPO" =~ ^([[:alnum:].-]+/)?[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || exit 1
+BASE_OWNER="${PR_REPO%/*}"
+BASE_REPO="${BASE_OWNER##*/}/${PR_REPO##*/}"
+PR_HEAD=$(gh pr view "$PR_NUMBER" --repo "$PR_REPO" \
+  --json isCrossRepository,headRefName,headRepository) || exit 1
+PR_BRANCH=$(jq -ers --arg base "$BASE_REPO" '
+  select(length == 1) | .[0]
+  | select((.isCrossRepository | type) == "boolean")
+  | . as $pr
+  | .headRepository.nameWithOwner | strings
+  | select(test("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}/[a-zA-Z0-9_.][a-zA-Z0-9_.-]{0,99}\\z"))
+  | select((split("/")[1]) as $repo | $repo != "." and $repo != "..")
+  | select(((ascii_downcase) != ($base | ascii_downcase)) == $pr.isCrossRepository)
+  | $pr.headRefName | strings | select(test("[[:cntrl:]]") | not)
+' <<<"$PR_HEAD") || exit 1
+git check-ref-format "refs/heads/$PR_BRANCH" || exit 1
+source ./.loom/scripts/lib/worktree-root.sh || exit 1
+WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
+if jq -e '.isCrossRepository == false' <<<"$PR_HEAD" >/dev/null &&
+   [[ "$PR_BRANCH" =~ ^feature/issue-([0-9]+)$ ]]; then
+    ISSUE_NUM="${BASH_REMATCH[1]}"
 fi
+
+if [[ -n "${ISSUE_NUM:-}" && -d "$WORKTREE_ROOT_DIR/issue-$ISSUE_NUM" ]]; then
+    cd "$WORKTREE_ROOT_DIR/issue-$ISSUE_NUM" || exit 1
+else
+    GH_REPO="$PR_REPO" ./.loom/scripts/pr-worktree.sh "$PR_NUMBER" || exit 1
+    cd "$WORKTREE_ROOT_DIR/pr-$PR_NUMBER" || exit 1
+fi
+WORKTREE_ABS=$(pwd -P) || exit 1
+WORKTREE_PR="$PR_NUMBER"
+# End PR worktree selection
 ```
 
 ### Verify the Worktree Matches the PR Before Using It (#6257)
@@ -1108,11 +1140,13 @@ cache is stale. The local branch advances by fast-forward after verification.
 
 For a dirty worktree, the refusal is the disposition: the snapshot (when one was
 taken) preserved the WIP as a patch under
-`<worktree-root>/.snapshots/issue-<N>-<UTC-timestamp>.patch`. In the PR comment
+`<worktree-root>/.snapshots/issue-<N>-<UTC-timestamp>.patch`. Post a PR comment
+ending with `<!-- loom:judge-note -->` (#13222 — an unmarked note trips the
+Stale-Read Gate if you approve after read-only review); when a snapshot exists,
 name only the relative `.snapshots/issue-<N>-<UTC-timestamp>.patch` under the
-managed worktree root; keep the absolute path (the helper's `patchPath` output
-carries the workstation username and directory layout) and the patch contents
-local, never pasted into the PR. Then fall back to read-only
+managed worktree root, keeping the absolute path (the helper's `patchPath`
+output carries the workstation username and directory layout) and the patch
+contents local, never pasted into the PR. Then fall back to read-only
 review (`gh pr diff` / `git merge-tree`) per "PR Branch Isolation", or park the
 PR per "Environment Gap: Cannot Verify Here".
 
@@ -1229,16 +1263,15 @@ of writing if your claim is lost or another Judge's verdict already landed.
 PR_NUMBER=<number>
 MERGE_STATE=$(gh pr view $PR_NUMBER --json mergeStateStatus --jq '.mergeStateStatus')
 
-if [ "$MERGE_STATE" = "DIRTY" ]; then
-    # Checkout PR branch (worktree-aware — see "PR Branch Isolation")
-    ISSUE_NUM=$(gh pr view $PR_NUMBER --json headRefName --jq '.headRefName' | sed 's/feature\/issue-//')
-    if [ -d ".loom/worktrees/issue-${ISSUE_NUM}" ]; then
-        cd ".loom/worktrees/issue-${ISSUE_NUM}"
-    else
-        ./.loom/scripts/pr-worktree.sh $PR_NUMBER
-        cd ".loom/worktrees/pr-${PR_NUMBER}"
-    fi
+```
 
+If the merge state is `DIRTY`, run the verified selection in
+[Worktree-Aware Code Access](#worktree-aware-code-access). Only after success,
+continue in the selected worktree:
+
+```bash
+if [ "$MERGE_STATE" = "DIRTY" ]; then
+    [[ "${WORKTREE_PR:-}" == "$PR_NUMBER" && "$(pwd -P)" == "${WORKTREE_ABS:-}" ]] || exit 1
     GATE_OK=true
     # Detached HEAD: skip the update, fall back to change request (below)
     BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null) || GATE_OK=false
@@ -1471,7 +1504,7 @@ gh pr view <PR_NUMBER> --json mergeStateStatus --jq '.mergeStateStatus'
 
 ### When CI Fails
 
-**Do NOT approve.** A CI-failing verdict needs a finished run (`wait-checks --settle-red`; still running → "When CI is Pending") and must name the failing test or step from its log; an attempt-1 red in a tracked or untouched flake is recorded and re-run once instead (#12011). The procedure and the verdict template are in:
+**Do NOT approve.** A CI-failing verdict needs the failing checks' own runs finished (`wait-checks --settle-red`; still running → "When CI is Pending"; a check in another run still going does not hold a red back, #15946) and must name the failing test or step from its log; an attempt-1 red in a tracked or untouched flake is recorded and re-run once instead (#12011). The procedure and the verdict template are in:
 
 | File | Load when |
 |---|---|
@@ -1976,18 +2009,11 @@ This reduces unnecessary round-trips where a one-line fix creates a full change 
 
 ### How to Fix Trivial Issues
 
-**Step 1: Check out the PR branch (worktree-aware)**
+**Step 1: Select the PR worktree**
 
-```bash
-# Use existing worktree if available (see "PR Branch Isolation" and
-# "Worktree-Aware Code Access")
-ISSUE_NUM=$(gh pr view <number> --json headRefName --jq '.headRefName' | sed 's/feature\/issue-//')
-if [ -d ".loom/worktrees/issue-${ISSUE_NUM}" ]; then
-    cd ".loom/worktrees/issue-${ISSUE_NUM}"
-else
-    ./.loom/scripts/pr-worktree.sh <number> && cd ".loom/worktrees/pr-<number>"
-fi
-```
+Run [Worktree-Aware Code Access](#worktree-aware-code-access) and its
+verification. Continue in that worktree only after success. If it is detached,
+stop before making any fix.
 
 **Step 2: Make the fix**
 
@@ -2369,7 +2395,7 @@ Applies only when **your environment** cannot run a command you need to reach a 
 
 Declining to approve is not enough: left alone the PR stays `loom:review-requested` and waits silently for an attended session. Route it:
 
-1. **Comment** on the PR naming the missing tool or failing command and the observed error, quoted verbatim (e.g. `tests/test_sim_batch.py`: "no Python executable"; `ruff`: "Exec format error"; `post-verdict.sh` exit 5).
+1. **Comment** on the PR naming the missing tool or failing command and the observed error, quoted verbatim (e.g. `tests/test_sim_batch.py`: "no Python executable"; `ruff`: "Exec format error"; `post-verdict.sh` exit 5), ending the note with `<!-- loom:judge-note -->` (#13222).
 2. **Park** it: `loom-daemon park-record apply --pr <N> --reason "<missing tool>" --by judge` (body park record plus `loom:blocked`; `pr-queue` drops parked PRs, so it leaves the Judge queue). Use `--dry-run` first if unsure.
 3. **Release** `loom:reviewing` and the PR lease as on any stand-down (`loom-daemon lease pr release <n> --role judge --watch-pid …`).
 
@@ -2601,10 +2627,13 @@ done
 # Find PRs ready for evaluation (green badges) — cached; see "Cached Forge Reads"
 loom-daemon pr-queue --role judge
 
-# Check out the PR (worktree-aware — see "PR Branch Isolation" above; this is
-# a simplified illustration, not a bare checkout in the current directory)
-./.loom/scripts/pr-worktree.sh 42
-cd .loom/worktrees/pr-42
+```
+
+Run [Worktree-Aware Code Access](#worktree-aware-code-access) for PR 42.
+Continue below only after it verifies and enters the selected worktree.
+
+```bash
+[[ "${WORKTREE_PR:-}" == 42 && "$(pwd -P)" == "${WORKTREE_ABS:-}" ]] || exit 1
 REVIEW_HEAD_SHA=$(gh pr view 42 --json headRefOid --jq '.headRefOid')
 
 # Run checks
