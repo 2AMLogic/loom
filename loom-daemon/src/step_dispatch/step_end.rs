@@ -456,6 +456,7 @@ mod tests {
             timed_out: false,
             provider_exhausted: false,
             launch_rejection: None,
+            sandbox_unavailable: false,
             attempt: ended::AttemptEvidence::default(),
         };
         let run = run_of(&step, None, Some(released));

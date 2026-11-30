@@ -1154,14 +1154,16 @@ pub struct CodexAccountHold {
 
 /// The wire text of a reason a heartbeat may carry: the **timed,
 /// account-wide** holds only (#15091). `Healthy` is not a hold, and
-/// `ReauthRequired` is sticky and deadline-less — neither ever rides.
+/// `ReauthRequired` is sticky and deadline-less — neither ever rides (nor the sticky `SandboxHoldUnreadable`).
 fn timed_reason_wire(reason: HealthReason) -> Option<&'static str> {
     match reason {
         HealthReason::PlanExhausted => Some("plan_exhausted"),
         HealthReason::TransientFailure => Some("transient_failure"),
         HealthReason::SessionLimit => Some("session_limit"),
         HealthReason::ModelCreditsExhausted => Some("model_credits_exhausted"),
-        HealthReason::Healthy | HealthReason::ReauthRequired => None,
+        HealthReason::Healthy
+        | HealthReason::ReauthRequired
+        | HealthReason::SandboxHoldUnreadable => None,
     }
 }
 
