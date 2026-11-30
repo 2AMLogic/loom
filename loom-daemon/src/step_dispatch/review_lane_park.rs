@@ -16,7 +16,11 @@
 //! map ([`Holds`], [`observe_holds`]): a PR whose record was read replaces
 //! its entry, one read without a standing record (or whose hold just lifted)
 //! leaves, one that left `loom:operator` leaves with the next pass, and one
-//! the budget skipped keeps its entry. No read is added.
+//! the budget skipped keeps its entry. No read is added. The map is
+//! *settled* once every held PR has an entry or was read without a standing
+//! record ([`Holds::settled`]); until then — a cold map after a start, a pass
+//! the budget cut short — "no cause" means "not observed", and [`tick`]
+//! touches nothing ([`lapsed`]): no item is closed, no suppression cleared.
 //!
 //! Two held PRs share a cause exactly when their records' `ci=` tokens are
 //! equal: the token is [`backstop::HeadCi::fingerprint`] at the trip, a
@@ -116,7 +120,13 @@ pub struct Held {
 
 /// The standing holds of one repo, by PR number.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Holds(BTreeMap<u32, Held>);
+pub struct Holds {
+    holds: BTreeMap<u32, Held>,
+    /// The last pass accounted for every PR carrying `loom:operator`: each
+    /// has an entry or was read without a standing record. A map never
+    /// observed is not settled ([`Holds::settled`]).
+    settled: bool,
+}
 
 impl Holds {
     /// Fold one release pass into the map. `held` is every PR still carrying
@@ -129,41 +139,56 @@ impl Holds {
         held: &BTreeSet<u32>,
         seen: impl IntoIterator<Item = (u32, Option<Held>)>,
     ) {
-        self.0.retain(|pr, _| held.contains(pr));
+        self.holds.retain(|pr, _| held.contains(pr));
+        let mut cleared: BTreeSet<u32> = BTreeSet::new();
         for (pr, seen) in seen {
             match seen {
                 Some(mut new) => {
                     if new.failing.is_empty() {
-                        if let Some(old) = self.0.get(&pr).filter(|old| old.comment == new.comment)
+                        if let Some(old) =
+                            self.holds.get(&pr).filter(|old| old.comment == new.comment)
                         {
                             new.failing.clone_from(&old.failing);
                         }
                     }
-                    self.0.insert(pr, new);
+                    self.holds.insert(pr, new);
                 }
                 None => {
-                    self.0.remove(&pr);
+                    self.holds.remove(&pr);
+                    cleared.insert(pr);
                 }
             }
         }
+        self.settled = held
+            .iter()
+            .all(|pr| self.holds.contains_key(pr) || cleared.contains(pr));
+    }
+
+    /// Whether the map accounts for every held PR as of the last pass. A
+    /// process that just started, or a pass the read budget cut short,
+    /// leaves it unsettled: an absent cause is then "not observed", not "the
+    /// cause cleared", and nothing may be closed on it. Pure.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.settled
     }
 
     /// The PRs held on the cause.
     #[must_use]
     pub fn get(&self, pr: u32) -> Option<&Held> {
-        self.0.get(&pr)
+        self.holds.get(&pr)
     }
 
     /// How many PRs the map holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.holds.len()
     }
 
     /// Whether the map is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.holds.is_empty()
     }
 }
 
@@ -202,7 +227,7 @@ pub fn decide(holds: &Holds, k: usize, main_red: bool) -> Option<Cause> {
         return None;
     }
     let mut groups: BTreeMap<&str, Cause> = BTreeMap::new();
-    for (pr, held) in &holds.0 {
+    for (pr, held) in &holds.holds {
         if !countable(&held.ci) {
             continue;
         }
@@ -691,6 +716,14 @@ fn memories() -> &'static Mutex<Memories> {
     MEMS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Whether `want == None` is only "not observed": the map has not accounted
+/// for every held PR, so it cannot say the cause cleared. A cause that does
+/// show (`Some`) is real whatever else is unread. Pure.
+#[must_use]
+pub fn lapsed(holds: &Holds, want: Option<&Cause>) -> bool {
+    want.is_none() && !holds.settled()
+}
+
 /// Whether an action writes to the forge: a file or a close.
 fn needs_write(action: &Action) -> bool {
     match action {
@@ -770,6 +803,13 @@ pub fn tick(
         .cloned()
         .unwrap_or_default();
     let want = decide(&holds, k, main_red);
+    if lapsed(&holds, want.as_ref()) {
+        // Not observed yet (a cold map after a start, or a pass the read
+        // budget cut short): the park state, the item and the suppression
+        // memory stay as they are, and nothing is written — as on a stale
+        // listing, no absence is read as the cause clearing.
+        return None;
+    }
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     let open: Vec<(u32, String)> = open_items(rows, |r| {
         policy.trusts(&crate::comment_trust::Author::new(

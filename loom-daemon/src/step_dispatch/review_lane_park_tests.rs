@@ -28,7 +28,7 @@ fn held(ci: &str, comment: u64) -> Held {
 fn holds_of(ci: &str, prs: &[u32]) -> Holds {
     let mut holds = Holds::default();
     for &pr in prs {
-        holds.0.insert(pr, held(ci, u64::from(pr)));
+        holds.holds.insert(pr, held(ci, u64::from(pr)));
     }
     holds
 }
@@ -169,22 +169,22 @@ fn the_breaker_trips_at_k_on_one_token_only_while_main_is_red() {
     // Tokens never combine, and uncountable ones never count.
     let mut split = holds_of(CI, &[1, 2, 3]);
     for pr in [4, 5, 6] {
-        split.0.insert(pr, held(OTHER_CI, u64::from(pr)));
+        split.holds.insert(pr, held(OTHER_CI, u64::from(pr)));
     }
     assert!(decide(&split, k, true).is_none(), "differing tokens never combine");
     let mut mixed = holds_of(CI, &[1, 2, 3, 4]);
-    mixed.0.insert(5, held(backstop::CI_UNREADABLE, 5));
-    mixed.0.insert(6, held("p1:0123456789abcdef", 6));
-    mixed.0.insert(7, held(NOTHING_FAILING_TOKEN, 7));
+    mixed.holds.insert(5, held(backstop::CI_UNREADABLE, 5));
+    mixed.holds.insert(6, held("p1:0123456789abcdef", 6));
+    mixed.holds.insert(7, held(NOTHING_FAILING_TOKEN, 7));
     assert!(decide(&mixed, k, true).is_none());
 
     // Two causes past K: the one holding more PRs; a tie, the lower token.
     let mut two = holds_of(OTHER_CI, &[1, 2, 3, 4, 5]);
     for pr in [6, 7, 8, 9, 10] {
-        two.0.insert(pr, held(CI, u64::from(pr)));
+        two.holds.insert(pr, held(CI, u64::from(pr)));
     }
     assert_eq!(decide(&two, k, true).unwrap().ci, CI);
-    two.0.insert(11, held(OTHER_CI, 11));
+    two.holds.insert(11, held(OTHER_CI, 11));
     let bigger = decide(&two, k, true).unwrap();
     assert_eq!((bigger.ci.as_str(), bigger.holds()), (OTHER_CI, 6));
 }
@@ -195,11 +195,11 @@ fn the_map_keeps_what_a_partial_pass_did_not_read() {
     // PR 1 left `loom:operator`; PR 2 stands (same record); PR 3's read was
     // skipped; PR 4 is newly read standing.
     holds.observe(&BTreeSet::from([2, 3, 4]), [(2, Some(held(CI, 2))), (4, Some(held(CI, 4)))]);
-    assert_eq!(holds.0.keys().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+    assert_eq!(holds.holds.keys().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
     assert_eq!(holds.len(), 3);
     // A read with no standing record, or a lift, drops the entry.
     holds.observe(&BTreeSet::from([2, 3, 4]), [(3, None)]);
-    assert_eq!(holds.0.keys().copied().collect::<Vec<_>>(), vec![2, 4]);
+    assert_eq!(holds.holds.keys().copied().collect::<Vec<_>>(), vec![2, 4]);
 
     // The same record read again without its CI answer keeps what it learned;
     // a newer record starts clean.
@@ -559,7 +559,7 @@ fn a_failed_close_is_retried_and_posts_nothing_until_it_lands() {
 #[test]
 fn the_item_body_names_the_failing_checks_once_known() {
     let mut holds = holds_of(CI, &[1, 2, 3]);
-    holds.0.get_mut(&1).unwrap().failing = vec!["lint=failure".into(), "CI=failure".into()];
+    holds.holds.get_mut(&1).unwrap().failing = vec!["lint=failure".into(), "CI=failure".into()];
     let cause = decide(&holds, 3, true).unwrap();
     assert_eq!(cause.failing, vec!["lint=failure".to_string(), "CI=failure".to_string()]);
     let body = body_for(&cause, 3);
@@ -649,9 +649,41 @@ fn observe_holds_folds_into_the_repo_map() {
     let held_prs = BTreeSet::from([7u32]);
     observe_holds(&slug, &held_prs, [(7, Some(held(CI, 1)))]);
     let maps = held_maps().lock().unwrap();
-    assert_eq!(maps[&slug].0.keys().copied().collect::<Vec<_>>(), vec![7]);
+    assert_eq!(maps[&slug].holds.keys().copied().collect::<Vec<_>>(), vec![7]);
     drop(maps);
     observe_holds(&slug, &BTreeSet::new(), []);
     let maps = held_maps().lock().unwrap();
     assert!(maps[&slug].is_empty());
+}
+
+#[test]
+fn a_cold_or_cut_short_map_is_not_a_cleared_cause() {
+    // Never observed: not settled, so an absent cause is "not observed".
+    let cold = Holds::default();
+    assert!(!cold.settled());
+    assert!(lapsed(&cold, None));
+
+    // Six held, the budget read four: two PRs unaccounted for.
+    let all: BTreeSet<u32> = (1..=6).collect();
+    let mut holds = Holds::default();
+    holds.observe(&all, (1..=4).map(|pr| (pr, Some(held(CI, u64::from(pr))))));
+    assert!(!holds.settled());
+    assert!(decide(&holds, 5, true).is_none());
+    assert!(lapsed(&holds, None));
+
+    // The next pass reads the rest: settled, and the cause shows.
+    holds.observe(&all, (5..=6).map(|pr| (pr, Some(held(CI, u64::from(pr))))));
+    assert!(holds.settled());
+    let cause = decide(&holds, 5, true);
+    assert!(cause.is_some());
+    assert!(!lapsed(&holds, cause.as_ref()));
+
+    // A settled map with no cause is a real clear; a read without a standing
+    // record also accounts for its PR.
+    let mut calm = Holds::default();
+    calm.observe(&BTreeSet::from([1, 2]), [(1, None), (2, None)]);
+    assert!(calm.settled() && !lapsed(&calm, None));
+    let mut empty = Holds::default();
+    empty.observe(&BTreeSet::new(), []);
+    assert!(empty.settled());
 }
