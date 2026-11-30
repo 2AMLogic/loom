@@ -2206,6 +2206,56 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   read-only git commands. `worktree.sh`, `check-main-clean.sh --quarantine`,
   `resync-installed.sh`, `merge-pr.sh` and `scripts/version.sh` are unaffected:
   the hook only sees the top-level command text, not their internal git calls.
+- **Allowed, #15487** (documentation-only multi-line commands): a multi-line
+  command that is *nothing but* inert text is exempt from the scan above, so a
+  doc, fixture or verdict body that merely quotes `git commit` / `git checkout`
+  / `gh pr checkout` is no longer denied in a primary checkout during an agent
+  step. `primary_checkout_document_only()` recognises exactly three shapes, each
+  a WHOLE-COMMAND allowlist that fails closed — the first two are decided by
+  the catastrophic tier's #9870 file-write mask,
+  `mask_catastrophic_filesink_heredocs`, called in its `primary-checkout` role:
+  - **`cat > <path> <<'DELIM'` … `DELIM` file-write blocks** (also `>>` and
+    `cat <<'DELIM' > <path>`). Every line is blank or part of a closed block.
+    The opener line is, in full, one bare `cat` with exactly one `>`/`>>`
+    redirect and exactly one heredoc (`<<-` accepted). The delimiter is quoted
+    (`'DELIM'` or `"DELIM"`, letters/digits/underscore) and the block is closed
+    by a line that is exactly `DELIM`. The target is a literal path drawn from
+    `[A-Za-z0-9_./+@%,:-]` with no `dev`, `proc` or `..` component, proven inert
+    on disk: absent, or a plain regular file — a symlink, FIFO, socket, device
+    or directory never qualifies.
+  - **`./.loom/scripts/post-verdict.sh <n> approved|changes-requested <sha>
+    --body-file - <<'DELIM'`** — the Judge's verdict body read from stdin. It
+    must be the **first** block (an earlier file write could replace its
+    script); `cat` blocks may follow it. Same quoted-delimiter and closing
+    rules.
+  - **One `gh issue create` whose single-quoted `--body` value spans lines.**
+    The whole command is `gh issue create` plus option words only: a bare word
+    drawn from `[A-Za-z0-9_./:@%+=,-]`, a double-quoted word of that class plus
+    blanks, or a single-quoted word that fits on one line — so no `$`, backtick,
+    `;`, `&`, `|`, `<`, `>`, `(`, `)` or other shell metacharacter outside the
+    body, no env-assignment or `cd` prefix, and nothing before or after it (it
+    cannot be combined with the two heredoc shapes). The body is one
+    single-quoted string — no `'` inside it — and is the only part that may
+    span lines.
+
+  Anything else keeps the decision the normal scan gave it before #15487: the
+  text stays visible, and a `git commit` / `git checkout` / `git switch` /
+  `gh pr checkout` it resolves as a command in the primary checkout is denied.
+  That covers a trailing or chained real command (`EOF` followed by
+  `git checkout <x>`; `--body '…' && git commit`; `--body '…'; gh pr checkout
+  7`), an unquoted or backslash-escaped delimiter, an interpreter sink
+  (`bash <<'EOF'`, `bash -c '…'`) or any other non-`cat` sink (`tee`,
+  `sudo cat`), a command substitution or `$` variable in a target or option
+  word, and a redirect beyond the `cat` opener's single `>`/`>>`
+  (`cat > f 2> err <<'EOF'`, `EOF 2> err`, `--body '…' > out.txt`). Pinned by
+  the `#15487` block of `tests/hooks/test-guard-destructive-primary-checkout.sh`:
+  allow assertions "quoted cat heredoc contains checkout examples", "quoted
+  verdict stdin contains a commit table row" and "single-quoted multiline gh
+  issue body contains a checkout example"; deny assertions "checkout after the
+  heredoc terminator", "commit chained after the closing body quote", "PR
+  checkout after a semicolon", "quoted heredoc fed to bash executes",
+  "multiline bash -c argument executes" and "unquoted cat heredoc keeps its
+  existing decision".
 - **Not scanned**: a directory the same command creates. The hook runs before
   the command, so `mkdir -p x && cd x && git init && git commit` is judged on
   the pre-command filesystem and `x` does not exist yet. A real workspace's
