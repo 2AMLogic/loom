@@ -2,7 +2,7 @@ use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -419,6 +419,19 @@ pub(super) fn prepare_with_relay(
     }
 }
 
+/// The directory [`require_writable_temp`] probes in: private (0700), unique
+/// per call (#16056 — a path keyed on the pid alone is one path for every
+/// concurrent caller in a process, and two of them remove or recreate each
+/// other's probe), and removed when the handle is dropped.
+fn temp_probe(temp_base: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("loom-temp-probe-")
+        // `tempfile` 3.27 creates with the process default unless told
+        // otherwise, which a umask of 022 makes world-readable.
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp_base)
+}
+
 /// Probe that [`temp_base`] can hold a private directory and a file in it
 /// (#14929). A full or read-only seat temp dir previously surfaced as a
 /// misleading `workspace Git fetch failed (…128)` or dirty-clone refusal;
@@ -427,13 +440,8 @@ pub(super) fn prepare_with_relay(
 /// directory as a fallback (the resolved base stays absolute — see
 /// [`crate::forge_etag_store::host_tmp_base`]).
 fn require_writable_temp(temp_base: &Path) -> Result<()> {
-    let probe = temp_base.join(format!("loom-temp-probe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&probe);
-    let probed = std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&probe)
-        .and_then(|()| std::fs::write(probe.join("writable"), b""));
-    let _ = std::fs::remove_dir_all(&probe);
+    let probed =
+        temp_probe(temp_base).and_then(|probe| std::fs::write(probe.path().join("writable"), b""));
     match probed {
         Ok(()) => Ok(()),
         Err(error) => bail!(
@@ -1869,6 +1877,76 @@ fn private_metadata(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// #16056: under plain `cargo test` every test shares one pid, so a probe
+/// path keyed on the pid alone is ONE path for every concurrent caller of
+/// `prepare()`, and two callers remove each other's probe (`EEXIST`, or a
+/// write into a directory the other just deleted). The probe path is unique
+/// per call, so concurrent callers on one base never touch the same directory.
+#[cfg(test)]
+mod temp_probe_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_callers_on_one_temp_base_never_share_a_probe_path() {
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 200;
+        let base = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(THREADS);
+        let failures: Vec<String> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut first_failure = None;
+                        for _ in 0..ITERATIONS {
+                            // Every iteration lines the callers up, so each
+                            // one overlaps the other seven's probe.
+                            start.wait();
+                            // Keep looping past a failure: a thread that
+                            // returned early would leave the rest waiting on
+                            // the barrier forever.
+                            if let Err(error) = require_writable_temp(base.path()) {
+                                first_failure.get_or_insert_with(|| error.to_string());
+                            }
+                        }
+                        first_failure
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().expect("a probing thread panicked"))
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{THREADS} concurrent callers x {ITERATIONS} probes on one base, {} failed: {}",
+            failures.len(),
+            failures.join("\n")
+        );
+        // A successful probe leaves nothing behind in the base.
+        let residue: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(residue, Vec::<String>::new(), "no probe residue is left behind");
+    }
+
+    /// The behaviour the unique path must not change: the probe is a private
+    /// (0700) directory, and it is gone once its handle is dropped.
+    #[test]
+    fn the_probe_is_a_private_directory_removed_with_its_handle() {
+        let base = tempfile::tempdir().unwrap();
+        let probe = temp_probe(base.path()).unwrap();
+        let path = probe.path().to_path_buf();
+        assert!(path.starts_with(base.path()) && path.is_dir(), "{}", path.display());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "the probe directory is private");
+        drop(probe);
+        assert!(!path.exists(), "the probe is removed afterwards");
+    }
 }
 
 #[cfg(test)]

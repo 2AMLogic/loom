@@ -367,6 +367,37 @@ impl GhQueueApi {
                     .is_ok_and(|status| status.state == PrState::Open && status.head_oid == head)
         })
     }
+
+    /// One page of the queue for [`super::forecast`]: the `data` of
+    /// [`super::forecast::FORECAST_QUERY`] after cursor `after` (`None` for
+    /// the first page). A rate limit stays a rate limit; every other failure
+    /// is a forge error, since the query names no PR to blame.
+    pub(crate) fn forecast_page(
+        &self,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value, QueueError> {
+        let mut args = vec![
+            "-f".to_string(),
+            format!("query={}", super::forecast::FORECAST_QUERY),
+            "-f".to_string(),
+            format!("owner={}", self.owner),
+            "-f".to_string(),
+            format!("name={}", self.name),
+        ];
+        if let Some(c) = after {
+            args.push("-f".into());
+            args.push(format!("after={c}"));
+        }
+        self.run("merge_queue.forecast", AccessIntent::Read, &args, None)
+            .map_err(|text| match classify_failure(&text) {
+                FailureClass::RateLimited => QueueError::RateLimited {
+                    detail: safe_detail(&text),
+                },
+                _ => QueueError::Forge {
+                    detail: safe_detail(&text),
+                },
+            })
+    }
 }
 
 impl QueueApi for GhQueueApi {
