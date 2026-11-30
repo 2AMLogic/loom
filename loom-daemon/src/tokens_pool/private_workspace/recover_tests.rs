@@ -2941,6 +2941,28 @@ fn an_unrelated_occupant_of_the_session_name_keeps_the_ownership_refusal() {
     assert_eq!(env.engine().containers[&env.config.container]["Id"], OTHER_ID);
 }
 
+/// The backup name is the reconcile pass's evidence of an interrupted roll
+/// (#16053): exactly `<container>-previous-<64 hex>`, of this container only.
+#[test]
+fn a_backup_is_this_containers_original_under_a_64_hex_id() {
+    let container = container_name("alice");
+    assert_eq!(
+        super::backup_id(&format!("{container}-previous-{CONTAINER_ID}"), &container),
+        Some(CONTAINER_ID)
+    );
+    for name in [
+        container.clone(),
+        format!("{container}-previous-{}", CONTAINER_ID.replace('a', "g")),
+        format!("{container}-previous-{CONTAINER_ID}-copy"),
+        format!("{container}-previous-{}", &CONTAINER_ID[..63]),
+        format!("{container}-other-{CONTAINER_ID}"),
+        format!("{}-previous-{CONTAINER_ID}", container_name("bob")),
+        format!("{}-previous-{CONTAINER_ID}", container_name("alice-extra")),
+    ] {
+        assert_eq!(super::backup_id(&name, &container), None, "{name}");
+    }
+}
+
 #[test]
 #[serial]
 fn the_locked_roll_keeps_a_newer_stock_release() {

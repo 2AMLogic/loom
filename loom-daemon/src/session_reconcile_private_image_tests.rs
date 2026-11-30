@@ -52,6 +52,19 @@ fn set_image(lifecycle: &SessionLifecycle<Fake>, image: impl Into<String>) {
         .image = Some(image.into());
 }
 
+/// The name a roll leaves its stopped original under when it dies (#14112).
+fn backup_name(id: &str) -> String {
+    format!("{}-previous-{id}", container_name("alice"))
+}
+
+/// A roll's stopped original still under its backup name: what an interrupted
+/// roll leaves behind, and the pass's only evidence that there is one to settle.
+fn seed_backup(lifecycle: &SessionLifecycle<Fake>, id: &str) -> String {
+    let backup = backup_name(id);
+    lifecycle.runner().seed(&backup, false, false, None);
+    backup
+}
+
 fn running_image(lifecycle: &SessionLifecycle<Fake>) -> String {
     lifecycle.runner().containers.lock().unwrap()[&container_name("alice")]
         .image
@@ -269,6 +282,54 @@ fn an_unavailable_release_image_leaves_the_seat_running_and_backs_the_pull_off()
     }
     assert_eq!(rolled, Some(19), "fourth pull after 8 skipped passes");
     assert_eq!(running_image(&lifecycle), expected);
+}
+
+/// The steady state (#16053): every seat a roll has ever produced carries
+/// `loom.roll-replaces` for good, and nothing removes it. An unavailable
+/// release image must reach the pull backoff there too, through the same
+/// arm as the label-free seat — never the pass's failure accounting.
+#[test]
+#[serial]
+fn an_unavailable_release_image_backs_the_pull_off_on_a_roll_replacement_too() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    lifecycle
+        .runner()
+        .replaces
+        .lock()
+        .unwrap()
+        .insert(container_name("alice"), "f".repeat(64));
+    let expected = release("0.20.41");
+    let asked = Cell::new(0);
+    let missing = |_: &AccountDescriptor, _: &str, _: &dyn Fn() -> bool| {
+        asked.set(asked.get() + 1);
+        Err(ImageUnavailable(expected.clone()).into())
+    };
+    let mut state = ReconcileState::default();
+    assert_eq!(
+        roll_pass(&mut lifecycle, &env, &private(), &missing, &mut state, 0),
+        vec![Outcome::Running]
+    );
+    assert_eq!(asked.get(), 1);
+    // The doubling pull backoff (1, 2, 4 passes skipped), not the account's
+    // failure backoff.
+    let mut pulls = Vec::new();
+    for pass_no in 1..=12u64 {
+        let before = asked.get();
+        let out = roll_pass(&mut lifecycle, &env, &private(), &missing, &mut state, pass_no * 60);
+        assert_eq!(out, vec![Outcome::Running], "pass {pass_no}: no failure is counted");
+        if asked.get() > before {
+            pulls.push(pass_no);
+        }
+    }
+    assert_eq!(pulls, [2, 5, 10], "pulls at passes 2, 5 and 10: {pulls:?}");
+    assert_eq!(running_image(&lifecycle), LATEST, "the seat is still running");
+    assert!(
+        lifecycle.runner().mutations().is_empty(),
+        "nothing was torn down: {:?}",
+        lifecycle.runner().mutations()
+    );
 }
 
 #[test]
@@ -495,10 +556,11 @@ fn a_timed_out_roll_ends_the_pass_as_docker_unavailable() {
 }
 
 /// A roll that settles the interrupted roll (restores the original under the
-/// account lease) and counts how often the pass asked.
+/// account lease, so the backup is gone) and counts how often the pass asked.
 fn settling<'a>(
     fake: Fake,
     asked: &'a Cell<usize>,
+    backup: &'a str,
 ) -> impl Fn(&AccountDescriptor, &str, &dyn Fn() -> bool) -> Result<Rolled> + 'a {
     move |_: &AccountDescriptor, _: &str, _: &dyn Fn() -> bool| {
         asked.set(asked.get() + 1);
@@ -506,6 +568,8 @@ fn settling<'a>(
         let seat = containers.get_mut(&container_name("alice")).unwrap();
         seat.restarting = false;
         seat.running = true;
+        containers.remove(backup);
+        drop(containers);
         fake.replaces.lock().unwrap().clear();
         Ok(Rolled::Unchanged)
     }
@@ -518,30 +582,41 @@ fn a_restarting_roll_replacement_is_settled_before_the_pass_reads_a_crash_loop()
         let env = setup(&["alice"], &["alice"]);
         let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
         seed_stale(&lifecycle, "0.20.41", &release("0.20.41"));
-        {
-            let fake = lifecycle.runner();
-            fake.containers
-                .lock()
-                .unwrap()
-                .get_mut(&container_name("alice"))
-                .unwrap()
-                .restarting = true;
-            fake.replaces
-                .lock()
-                .unwrap()
-                .insert(container_name("alice"), "a".repeat(64));
-        }
+        let backup = seed_backup(&lifecycle, &"a".repeat(64));
+        lifecycle
+            .runner()
+            .containers
+            .lock()
+            .unwrap()
+            .get_mut(&container_name("alice"))
+            .unwrap()
+            .restarting = true;
+        lifecycle
+            .runner()
+            .replaces
+            .lock()
+            .unwrap()
+            .insert(container_name("alice"), "a".repeat(64));
         let asked = Cell::new(0);
-        let roll = settling(lifecycle.runner().clone(), &asked);
+        let roll = settling(lifecycle.runner().clone(), &asked, &backup);
         let mut state = ReconcileState::default();
         for now in 0..passes {
             roll_pass(&mut lifecycle, &env, &private(), &roll, &mut state, now * 60);
         }
         // The recovery ran on the first pass, before the restart streak could
         // reach a crash-loop verdict, and left one running owner.
-        assert_eq!(asked.get(), 1, "settled once, then the label is gone");
+        assert_eq!(asked.get(), 1, "settled once, then the backup is gone");
         let seat = lifecycle.runner().containers.lock().unwrap()[&container_name("alice")].clone();
         assert!(seat.running && !seat.restarting);
+        assert!(
+            !lifecycle
+                .runner()
+                .containers
+                .lock()
+                .unwrap()
+                .contains_key(&backup),
+            "the original is no longer behind a backup name"
+        );
     }
 }
 
@@ -552,6 +627,7 @@ fn a_replacement_on_a_newer_image_still_settles_the_interrupted_roll() {
     let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
     let newer = "ghcr.io/2amlogic/loom-worker-session:0.20.44";
     seed_stale(&lifecycle, "0.20.43", newer);
+    let backup = seed_backup(&lifecycle, &"b".repeat(64));
     lifecycle
         .runner()
         .replaces
@@ -559,7 +635,7 @@ fn a_replacement_on_a_newer_image_still_settles_the_interrupted_roll() {
         .unwrap()
         .insert(container_name("alice"), "b".repeat(64));
     let asked = Cell::new(0);
-    let roll = settling(lifecycle.runner().clone(), &asked);
+    let roll = settling(lifecycle.runner().clone(), &asked, &backup);
     let mut state = ReconcileState::default();
     assert_eq!(
         roll_pass(&mut lifecycle, &env, &private(), &roll, &mut state, 0),
@@ -575,6 +651,7 @@ fn a_failed_recovery_is_a_failed_pass_not_a_running_one() {
     let env = setup(&["alice"], &["alice"]);
     let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
     seed_stale(&lifecycle, "0.20.41", &release("0.20.41"));
+    seed_backup(&lifecycle, &"c".repeat(64));
     lifecycle
         .runner()
         .replaces
@@ -601,11 +678,13 @@ fn a_failed_recovery_is_a_failed_pass_not_a_running_one() {
 
 #[test]
 #[serial]
-fn a_running_seat_carrying_the_replaces_label_is_recreated_once_by_the_settle_roll() {
+fn a_running_seat_carrying_the_replaces_label_is_recreated_once_by_the_image_roll() {
     let env = setup(&["alice"], &["alice"]);
     let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
     seed_stale(&lifecycle, "0.20.41", LATEST);
-    // The label is permanent on a seat a roll produced, and the real roll does not clear it.
+    // The label is permanent on a seat a roll produced, and the real roll
+    // does not clear it. With no backup behind it, it is not evidence of an
+    // interrupted roll (#16053): the image decision rolls the seat, once.
     lifecycle
         .runner()
         .replaces
@@ -622,10 +701,36 @@ fn a_running_seat_carrying_the_replaces_label_is_recreated_once_by_the_settle_ro
 
 #[test]
 #[serial]
+fn the_permanent_label_alone_never_asks_for_a_roll() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", &release("0.20.41"));
+    lifecycle
+        .runner()
+        .replaces
+        .lock()
+        .unwrap()
+        .insert(container_name("alice"), "9".repeat(64));
+    let never = |_: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        bail!("the roll must not be asked for {image}")
+    };
+    let mut state = ReconcileState::default();
+    for now in 0..4u64 {
+        assert_eq!(
+            roll_pass(&mut lifecycle, &env, &private(), &never, &mut state, now * 60),
+            vec![Outcome::Running],
+            "pass {now}"
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn a_failed_replacement_from_the_settle_roll_consumes_the_pair() {
     let env = setup(&["alice"], &["alice"]);
     let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
     seed_stale(&lifecycle, "0.20.41", LATEST);
+    seed_backup(&lifecycle, &"e".repeat(64));
     lifecycle
         .runner()
         .replaces
@@ -641,8 +746,113 @@ fn a_failed_replacement_from_the_settle_roll_consumes_the_pair() {
     let out = roll_pass(&mut lifecycle, &env, &private(), &failing, &mut state, 0);
     assert!(matches!(&out[..], [Outcome::Failed { .. }]), "{out:?}");
     assert_eq!(rolls.get(), 1);
-    // Past the failure backoff the pair is already spent: not attempted again.
+    // Past the failure backoff the pair is already spent: not attempted again,
+    // though the backup a failed roll leaves behind still shows in the pass.
     let out = roll_pass(&mut lifecycle, &env, &private(), &failing, &mut state, 100_000);
     assert_eq!(rolls.get(), 1, "not churned again");
     assert_eq!(out, vec![Outcome::Running]);
+}
+
+/// An interrupted roll behind a stale seat: the settle's `roll` settles it,
+/// then pulls the release image. That pull failing is not a failure of the
+/// settle — the seat is intact — so it backs off like any other seat's
+/// (#16053).
+#[test]
+#[serial]
+fn an_unavailable_release_image_after_a_settled_roll_is_left_to_the_pull_backoff() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    let backup = seed_backup(&lifecycle, &"1".repeat(64));
+    lifecycle
+        .runner()
+        .replaces
+        .lock()
+        .unwrap()
+        .insert(container_name("alice"), "1".repeat(64));
+    let expected = release("0.20.41");
+    let asked = Cell::new(0);
+    // Answers like the real roll: the interrupted roll is settled (the backup
+    // goes), then the pull of the release image fails.
+    let settling_then_missing = {
+        let fake = lifecycle.runner().clone();
+        let asked = &asked;
+        let backup = &backup;
+        let expected = expected.clone();
+        move |_: &AccountDescriptor, _: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+            asked.set(asked.get() + 1);
+            fake.containers.lock().unwrap().remove(backup);
+            fake.replaces.lock().unwrap().clear();
+            Err(ImageUnavailable(expected.clone()).into())
+        }
+    };
+    let mut state = ReconcileState::default();
+    assert_eq!(
+        roll_pass(&mut lifecycle, &env, &private(), &settling_then_missing, &mut state, 0),
+        vec![Outcome::Running],
+        "a failed pull is never the pass's failure"
+    );
+    assert_eq!(asked.get(), 1);
+    assert!(
+        !lifecycle
+            .runner()
+            .containers
+            .lock()
+            .unwrap()
+            .contains_key(&backup),
+        "the interrupted roll was settled"
+    );
+    assert_eq!(running_image(&lifecycle), LATEST, "the seat is still running");
+    // From here on it is an ordinary stale seat: one pass skipped after the
+    // next failed pull, two after the one after that.
+    let missing = |_: &AccountDescriptor, _: &str, _: &dyn Fn() -> bool| {
+        asked.set(asked.get() + 1);
+        Err(ImageUnavailable(expected.clone()).into())
+    };
+    let mut pulls = Vec::new();
+    for pass_no in 1..=8u64 {
+        let before = asked.get();
+        let out = roll_pass(&mut lifecycle, &env, &private(), &missing, &mut state, pass_no * 60);
+        assert_eq!(out, vec![Outcome::Running], "pass {pass_no}: no failure is counted");
+        if asked.get() > before {
+            pulls.push(pass_no);
+        }
+    }
+    assert_eq!(pulls, [1, 3, 6], "pulls at passes 1, 3 and 6: {pulls:?}");
+    assert!(
+        lifecycle.runner().mutations().is_empty(),
+        "nothing was torn down: {:?}",
+        lifecycle.runner().mutations()
+    );
+}
+
+/// A backup behind a seat that is not its replacement is `recover_interrupted`'s
+/// refusal ("change nothing and refuse"), and the pass surfaces it as a failed
+/// pass. With the label as the gate such an original was skipped silently
+/// whenever the seat carried no label (#16053).
+#[test]
+#[serial]
+fn an_original_behind_a_seat_that_is_not_its_replacement_is_refused_not_ignored() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", &release("0.20.41"));
+    let backup = seed_backup(&lifecycle, &"2".repeat(64));
+    let refused = |_: &AccountDescriptor, _: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        bail!("session name belongs to a container that is not this roll's replacement")
+    };
+    let mut state = ReconcileState::default();
+    let out = roll_pass(&mut lifecycle, &env, &private(), &refused, &mut state, 0);
+    assert!(
+        matches!(
+            &out[..],
+            [Outcome::Failed { error, .. }] if error.contains("not this roll's replacement")
+        ),
+        "{out:?}"
+    );
+    let fake = lifecycle.runner();
+    assert!(
+        fake.containers.lock().unwrap().contains_key(&backup),
+        "the original is left where it was"
+    );
+    assert!(fake.mutations().is_empty(), "nothing was touched: {:?}", fake.mutations());
 }

@@ -53,7 +53,7 @@ use super::drift::DeferReason;
 use super::{recreate_container, AccountMemory, Outcome, PassInputs};
 use crate::tokens_pool::account_registry::AccountDescriptor;
 use crate::tokens_pool::private_workspace::{
-    AccountBusy, ImageUnavailable, RollAttempted, Rolled, REPLACES_LABEL,
+    backup_id, AccountBusy, ImageUnavailable, RollAttempted, Rolled,
 };
 use crate::tokens_pool::session_dispatch_lock::{self, Exclusive};
 use crate::tokens_pool::session_hold::OperatorHeld;
@@ -61,7 +61,9 @@ use crate::tokens_pool::session_lifecycle::{
     container_name, image_reference, release_session_image, ContainerRunner, SessionLifecycle,
     UndoLock, STOP_GRACE,
 };
-use crate::tokens_pool::session_state::{container_running, is_private_clone, workspace_label};
+use crate::tokens_pool::session_state::{
+    container_running, is_private_clone, workspace_label, Snapshot,
+};
 
 /// How long the `loom-daemon --version` probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -340,20 +342,34 @@ fn image_deferred(reason: DeferReason) -> Outcome {
     Outcome::PrivateImageDeferred { reason }
 }
 
-/// Finish or undo an interrupted image roll (#14112) for a seat whose current
-/// container is labelled as a roll's replacement. `roll` settles it under the
-/// account lease before anything else and then, for a seat that is not
-/// running, on an explicit image, or newer than this daemon, changes nothing.
-/// A busy account is retried next pass; every other failure is returned so the
-/// caller's failure accounting sees it instead of reading the seat as healthy.
-/// The label is permanent on a rolled seat, so the call may run a whole roll:
-/// its result is returned for the caller to account for, never dropped.
+/// Whether an interrupted image roll left its original behind `container`:
+/// the pass's snapshot lists a `<container>-previous-<64hex>` backup, the one
+/// thing such a roll leaves behind. The snapshot's name filter is the session
+/// prefix, so a backup is listed without a second docker read.
+fn interrupted_roll_backup(snapshot: &Snapshot, container: &str) -> bool {
+    match snapshot {
+        Snapshot::Available(map) => map.keys().any(|name| backup_id(name, container).is_some()),
+        Snapshot::Unavailable(_) => false,
+    }
+}
+
+/// Finish or undo an interrupted image roll (#14112) for a seat whose
+/// original a roll left stopped under a backup name. The evidence is that
+/// backup in the pass's snapshot, never the `loom.roll-replaces` label: every
+/// rolled seat carries the label for good, and on it the settle ran a whole
+/// roll on every pass for every rolled seat, past the pull backoff and the
+/// one-attempt rule (#16053). `roll` settles it under the account lease
+/// before anything else and then, for a seat that is not running, on an
+/// explicit image, or newer than this daemon, changes nothing. A busy account
+/// is retried next pass; every other failure is returned for the caller to
+/// account for instead of reading the seat as healthy.
 pub(super) fn settle_interrupted_roll(
     account: &AccountDescriptor,
-    inspect: &Value,
+    snapshot: &Snapshot,
     inputs: &PassInputs<'_>,
 ) -> anyhow::Result<Option<Rolled>> {
-    if !inspect["Config"]["Labels"][REPLACES_LABEL].is_string() {
+    let container = container_name(&account.id.name);
+    if !interrupted_roll_backup(snapshot, &container) {
         return Ok(None);
     }
     let Some(host) = inputs.host_version.as_ref() else {
@@ -379,6 +395,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
     lifecycle: &mut SessionLifecycle<R>,
     account: &AccountDescriptor,
     inspect: &Value,
+    snapshot: &Snapshot,
     inputs: &PassInputs<'_>,
     account_mem: &mut AccountMemory,
 ) -> anyhow::Result<Option<Outcome>> {
@@ -392,7 +409,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
     }
     // A private-clone seat converges by image identity, not by version probe.
     if is_private_clone(inspect) {
-        return reconcile_private_image(account, inspect, inputs, account_mem, host);
+        return reconcile_private_image(account, inspect, snapshot, inputs, account_mem, host);
     }
     let (Some(label), Some(_)) = (workspace_label(inspect), inputs.registered) else {
         return Ok(None);
@@ -578,6 +595,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
 fn reconcile_private_image(
     account: &AccountDescriptor,
     inspect: &Value,
+    snapshot: &Snapshot,
     inputs: &PassInputs<'_>,
     account_mem: &mut AccountMemory,
     host: &DaemonVersion,
@@ -591,12 +609,13 @@ fn reconcile_private_image(
         return Ok(None);
     };
     let release = release_session_image(&host.to_string());
-    // Before any image decision: a replacement a roll created may still have
-    // the original under a backup name. Settling it is not an image upgrade,
-    // so it precedes the no-downgrade and already-attempted checks, and a
-    // failure surfaces as this pass's error (failure and backoff accounting).
-    // A pair already attempted this process was settled or restored in-process;
-    // the permanent label must not re-run a failing roll on every pass.
+    // Before any image decision: an interrupted roll leaves the original
+    // under a backup name, and the snapshot shows whether it survives.
+    // Settling it is not an image upgrade, so it precedes the no-downgrade and
+    // already-attempted checks, and a failure surfaces as this pass's error
+    // (failure and backoff accounting). A pair already attempted this process
+    // was settled or restored in-process; a backup a failed roll left behind
+    // must not re-run it on every pass.
     if running != release
         && account_mem.skew.private.attempted.as_ref()
             == Some(&(running.to_owned(), release.clone()))
@@ -606,8 +625,19 @@ fn reconcile_private_image(
         );
         return Ok(None);
     }
-    let settled = match settle_interrupted_roll(account, inspect, inputs) {
+    let settled = match settle_interrupted_roll(account, snapshot, inputs) {
         Ok(settled) => settled,
+        Err(error) if error.downcast_ref::<ImageUnavailable>().is_some() => {
+            // `roll` pulls only once it has settled the interrupted roll, and
+            // before any teardown: the seat is intact. The next pass reads its
+            // image afresh and backs the pull off as the arm below does
+            // (#16053).
+            log::debug!(
+                "session_reconcile: {container}: settled its interrupted roll, then {error:#}; \
+                 the pull is left to the next pass"
+            );
+            return Ok(None);
+        }
         Err(error) => {
             // The settle can run the full roll: a failed replacement consumes
             // the pair exactly as the roll below would (one attempt per pair).
