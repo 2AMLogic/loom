@@ -294,9 +294,12 @@ pub(crate) enum ForgeAction {
         #[arg(long)]
         required_only: bool,
 
-        /// No early RED (#12011): a failing check is RED only once nothing
-        /// is still pending; until then the wait stays pending (→ TIMEOUT).
-        /// For a changes-requested verdict that must name the failing test.
+        /// No early RED (#12011): a failing check waits only while its job
+        /// log cannot be read — a non-Actions failure waits until nothing is
+        /// still pending; an Actions failure is RED at once, its completed
+        /// job's log being readable mid-run (#15946). Until then the wait
+        /// stays pending (→ TIMEOUT). For a changes-requested verdict that
+        /// must name the failing test.
         #[arg(long)]
         settle_red: bool,
 

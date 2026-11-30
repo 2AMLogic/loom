@@ -54,8 +54,10 @@
 //! on one host in one day, 94% of them heads that hold never read). Running
 //! CI refuses the step [`CI_PENDING_REASON`] before any claim, and the
 //! step-outcome ledger cools the pair like a `ci_pending` no-op. An
-//! unreadable read, and CI pending past the 6 h cap, spawn as before: the
-//! saving never starves a PR.
+//! unreadable read, CI pending past the 6 h cap, and a head that already has
+//! a completed failure a Judge can read mid-run (#15946, the `ci_gate` rule)
+//! spawn as before: the saving never starves a PR, nor delays a verdict
+//! whose evidence is final.
 //!
 //! # The captain (#12450)
 //!
