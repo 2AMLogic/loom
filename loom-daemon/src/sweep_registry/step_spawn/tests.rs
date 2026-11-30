@@ -888,7 +888,8 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
             ],
         ))
     };
-    let recorded = |reason: &str| !reaped_release_fields(Role::Judge, state(), reason).is_empty();
+    let recorded =
+        |reason: &str| !reaped_release_fields(Role::Judge, state(), reason, None).is_empty();
 
     // A typed rejection (exit 78 + the launcher's report), however long it took.
     assert_eq!(reason(exit78, None, true, false, slow), REASON_LAUNCH_REJECTED);
