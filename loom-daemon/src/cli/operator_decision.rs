@@ -6,8 +6,10 @@
 use crate::operator_decision::cli::{
     self, apply, default_repo_root, read_input, validate_cmd, ApplyRequest, Target, WorkflowWriter,
 };
+use crate::operator_decision::resolve::Unattended;
+use crate::shell_quote::shell_quote;
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum OperatorDecisionCommand {
@@ -265,8 +267,18 @@ fn run_resolve(
     };
     if !dry_run {
         if let Err(why) = resolve::require_attended() {
-            eprintln!(
-                "operator-decision: REFUSED - an operator resolution is an attended action: {why}"
+            eprint!(
+                "{}",
+                unattended_refusal(
+                    why,
+                    ResolveForm::Single {
+                        issue,
+                        option: &option,
+                        repo: repo.as_deref(),
+                    },
+                    effect.as_str(),
+                    release,
+                )
             );
             return resolve::UNATTENDED;
         }
@@ -314,8 +326,14 @@ fn run_resolve_batch(
     };
     if !dry_run {
         if let Err(why) = resolve::require_attended() {
-            eprintln!(
-                "operator-decision: REFUSED - an operator resolution is an attended action: {why}"
+            eprint!(
+                "{}",
+                unattended_refusal(
+                    why,
+                    ResolveForm::Batch { from: &from },
+                    effect.as_str(),
+                    release,
+                )
             );
             return resolve::UNATTENDED;
         }
@@ -355,4 +373,201 @@ fn run_resolve_batch(
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == expected
     };
     resolve::resolve_batch(&mut forge_for, &policy, &req, &mut confirm, out, err)
+}
+
+/// What a `--from -` slate is reprinted as: a recording run needs the
+/// terminal on stdin for its confirmation.
+const STDIN_SLATE_PLACEHOLDER: &str = "<slate-file>";
+
+/// The `resolve` invocation a no-terminal refusal reprints for the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveForm<'a> {
+    /// `resolve <ISSUE> --option <ID>`.
+    Single {
+        issue: u64,
+        option: &'a str,
+        repo: Option<&'a str>,
+    },
+    /// `resolve --from <FILE|->`.
+    Batch { from: &'a Path },
+}
+
+impl ResolveForm<'_> {
+    /// `--from -`: the slate came from stdin, which a recording run cannot
+    /// also use for its typed confirmation.
+    fn reads_stdin(self) -> bool {
+        matches!(self, Self::Batch { from } if from == Path::new("-"))
+    }
+
+    /// The command line to paste into a terminal, rebuilt from the arguments
+    /// the operator gave.
+    fn command(self, effect: &str, release: bool) -> String {
+        let mut cmd = String::from("loom-daemon operator-decision resolve");
+        match self {
+            Self::Single {
+                issue,
+                option,
+                repo,
+            } => {
+                cmd.push_str(&format!(" {issue} --option {}", shell_quote(option)));
+                if let Some(repo) = repo {
+                    cmd.push_str(&format!(" --repo {}", shell_quote(repo)));
+                }
+            }
+            Self::Batch { from } => {
+                let from = if self.reads_stdin() {
+                    shell_quote(STDIN_SLATE_PLACEHOLDER)
+                } else {
+                    shell_quote(&from.to_string_lossy())
+                };
+                cmd.push_str(&format!(" --from {from}"));
+            }
+        }
+        cmd.push_str(&format!(" --effect {effect}"));
+        if release {
+            cmd.push_str(" --release");
+        }
+        cmd
+    }
+}
+
+/// The stderr text of an unattended `resolve` refusal (#15973). A dispatched
+/// run gets the bare refusal alone — it must not be coached — while a shell
+/// with no terminal also gets the fix: the exact command to paste into a
+/// terminal, rebuilt from the arguments the operator gave.
+fn unattended_refusal(
+    why: Unattended,
+    form: ResolveForm<'_>,
+    effect: &str,
+    release: bool,
+) -> String {
+    let mut text = format!(
+        "operator-decision: REFUSED - an operator resolution is an attended action: {why}\n"
+    );
+    if let Unattended::NoTerminal = why {
+        text.push_str(
+            "operator-decision: this shell has no terminal on stdin/stderr, so the attended \
+             check cannot pass here. An agent harness's shell passthrough (for example a `!` \
+             prefix) runs commands without a terminal. Paste this exact command into a separate \
+             terminal window, in the same checkout, to record the resolution:\n",
+        );
+        text.push_str(&format!("  {}\n", form.command(effect, release)));
+        if form.reads_stdin() {
+            text.push_str(
+                "operator-decision: `--from -` reads the slate from stdin, but a recording run \
+                 needs the terminal on stdin for its typed confirmation: save the slate to a \
+                 file and pass its path in place of the placeholder.\n",
+            );
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_TERMINAL_CAUSE: &str = "operator-decision: REFUSED - an operator resolution is an \
+                                    attended action: stdin/stderr is not a terminal: an operator \
+                                    must run this interactively\n";
+
+    fn single<'a>(option: &'a str, repo: Option<&'a str>) -> ResolveForm<'a> {
+        ResolveForm::Single {
+            issue: 454,
+            option,
+            repo,
+        }
+    }
+
+    #[test]
+    fn a_no_terminal_refusal_names_the_cause_the_passthrough_and_the_command() {
+        let text = unattended_refusal(Unattended::NoTerminal, single("a", None), "proceed", false);
+        assert!(text.starts_with(NO_TERMINAL_CAUSE), "{text}");
+        assert!(text.contains("shell passthrough"), "{text}");
+        assert!(text.contains("Paste this"), "{text}");
+        assert!(
+            text.contains(
+                "\n  loom-daemon operator-decision resolve 454 --option 'a' --effect proceed\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("--release"), "{text}");
+    }
+
+    #[test]
+    fn a_no_terminal_refusal_reproduces_release_and_repo() {
+        let text = unattended_refusal(
+            Unattended::NoTerminal,
+            single("a", Some("Acme/Widgets")),
+            "reject",
+            true,
+        );
+        assert!(
+            text.contains(
+                "\n  loom-daemon operator-decision resolve 454 --option 'a' --repo 'Acme/Widgets' \
+                 --effect reject --release\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_no_terminal_batch_refusal_reproduces_the_slate_path() {
+        let text = unattended_refusal(
+            Unattended::NoTerminal,
+            ResolveForm::Batch {
+                from: Path::new("/tmp/slate r21.txt"),
+            },
+            "proceed",
+            true,
+        );
+        assert!(text.starts_with(NO_TERMINAL_CAUSE), "{text}");
+        assert!(text.contains("shell passthrough"), "{text}");
+        assert!(
+            text.contains(
+                "\n  loom-daemon operator-decision resolve --from '/tmp/slate r21.txt' --effect \
+                 proceed --release\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_stdin_slate_is_reprinted_as_a_file_placeholder() {
+        let text = unattended_refusal(
+            Unattended::NoTerminal,
+            ResolveForm::Batch {
+                from: Path::new("-"),
+            },
+            "proceed",
+            false,
+        );
+        assert!(text.contains("--from '<slate-file>' --effect proceed\n"), "{text}");
+        assert!(!text.contains("--from '-'"), "{text}");
+        assert!(text.contains("stdin"), "{text}");
+    }
+
+    #[test]
+    fn a_dispatched_refusal_is_the_bare_refusal() {
+        let text = unattended_refusal(
+            Unattended::Dispatched("LOOM_SWEEP_ID"),
+            ResolveForm::Batch {
+                from: Path::new("-"),
+            },
+            "proceed",
+            true,
+        );
+        assert_eq!(
+            text,
+            "operator-decision: REFUSED - an operator resolution is an attended action: \
+             LOOM_SWEEP_ID is set: this is a dispatched run, not an attended session\n"
+        );
+    }
+
+    #[test]
+    fn a_reprinted_command_quotes_what_the_shell_would_read_differently() {
+        let text =
+            unattended_refusal(Unattended::NoTerminal, single("it's", None), "proceed", false);
+        assert!(text.contains("--option 'it'\\''s'"), "{text}");
+    }
 }

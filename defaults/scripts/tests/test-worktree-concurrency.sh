@@ -10,6 +10,10 @@
 #     registered worktree" path.
 #   - A stale lock dir from a dead PID is recovered (not stranded).
 #   - On lock-acquisition timeout, --json emits the documented error schema.
+#   - A lock dir whose owner.json is missing, empty or unparseable is reclaimed
+#     once it is older than the lock timeout — never sooner, and never when it
+#     names a live owner — and a record that cannot be written gives the lock
+#     back (#15836).
 #
 # Also covers the issue #6014 fixes:
 #   - A late release from a stale/wedged holder (wrong acquisition token)
@@ -578,6 +582,202 @@ REPO=$(setup_repo)
         fi
     fi
     rm -rf "$FAKES"
+)
+cleanup_repo "$REPO"
+
+# --- Test 10: a lock nobody can read is reclaimed by age in the shell fallback (#15836) ---
+echo ""
+echo "Test 10: a worktree-add lock with missing/empty/corrupt owner.json is reclaimed by age (shell fallback)"
+REPO=$(setup_repo)
+(
+    cd "$REPO"
+
+    # Same extraction as Test 7, with $_WT_DAEMON_BIN unset: the fallback's
+    # own age leg is what this is about. Test 11 runs the same fixture through
+    # the daemon.
+    FUNCS_FILE=$(extract_lock_functions)
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_TIMEOUT=5
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_POLL_INTERVAL=1
+    # shellcheck disable=SC2034
+    JSON_OUTPUT=""
+    print_warning() { :; }
+    # shellcheck disable=SC1090
+    source "$FUNCS_FILE"
+    rm -f "$FUNCS_FILE"
+
+    LOCK="$(_worktree_lock_path 400)"
+
+    # (a) Aged past the timeout: reclaimed at once, whatever is wrong with the
+    #     record. 2000-01-01 via `touch -t`, which is portable where GNU's -d
+    #     is not.
+    for shape in missing empty corrupt; do
+        rm -rf "$LOCK"
+        mkdir -p "$LOCK"
+        case "$shape" in
+            empty)   : > "$LOCK/owner.json" ;;
+            corrupt) printf '{ "issue": 4' > "$LOCK/owner.json" ;;
+        esac
+        touch -t 200001010000 "$LOCK"
+        if acquire_worktree_lock 400 && grep -q "\"owner_pid\": $$" "$LOCK/owner.json" \
+            && grep -q "\"token\": \"$WORKTREE_LOCK_TOKEN\"" "$LOCK/owner.json"; then
+            pass "aged lock with $shape owner.json is reclaimed and re-recorded by the new holder"
+        else
+            fail "aged lock with $shape owner.json was not reclaimed"
+        fi
+        release_worktree_lock 400 "$WORKTREE_LOCK_TOKEN"
+        if [[ ! -d "$LOCK" ]]; then
+            pass "$shape: the reclaimed lock is released by its own token"
+        else
+            fail "$shape: the reclaimed lock survived its own release"
+        fi
+    done
+
+    # (b) A FRESH unreadable lock is a claimant mid-write, not an abandoned
+    #     one: it must not be broken early. (At the deadline it has been
+    #     unreadable for the whole wait and may be reclaimed, so the exit
+    #     status is deliberately not asserted — only how long it took.)
+    rm -rf "$LOCK"
+    mkdir -p "$LOCK"
+    : > "$LOCK/owner.json"
+    START=$(date +%s)
+    acquire_worktree_lock 401 || true
+    WAITED=$(( $(date +%s) - START ))
+    if [[ "$WAITED" -ge 3 ]]; then
+        pass "a fresh lock with an empty owner.json waited ${WAITED}s of a 5s timeout instead of being broken at once"
+    else
+        fail "a fresh lock with an empty owner.json was broken after ${WAITED}s (timeout 5s)"
+    fi
+    release_worktree_lock 401 "$WORKTREE_LOCK_TOKEN"
+    rm -rf "$LOCK"
+
+    # (c) A record that cannot be WRITTEN gives the lock back: no directory,
+    #     no token. `cat` (the write) and `mv` (the rename) each stand in for
+    #     ENOSPC through a failing stub first on PATH.
+    FAILBIN=$(mktemp -d /tmp/loom-wt-failbin.XXXXXX)
+    printf '#!/bin/sh\nexit 1\n' > "$FAILBIN/fail"
+    chmod +x "$FAILBIN/fail"
+    for tool in cat mv; do
+        rm -rf "${LOCK:?}" "${FAILBIN:?}/$tool"
+        ln -s "$FAILBIN/fail" "$FAILBIN/$tool"
+        (
+            PATH="$FAILBIN:$PATH"
+            RC=0
+            acquire_worktree_lock 402 || RC=$?
+            [[ "$RC" -ne 0 && -z "$WORKTREE_LOCK_TOKEN" && ! -e "$LOCK" ]]
+        ) && TOOL_RC=0 || TOOL_RC=$?
+        if [[ "$TOOL_RC" -eq 0 ]]; then
+            pass "a failing $tool leaves no lock directory and mints no token"
+        else
+            fail "a failing $tool left a lock behind or reported one held"
+        fi
+        rm -f "$FAILBIN/$tool"
+
+        # The lock is not wedged afterwards: the next caller takes it.
+        rm -rf "$LOCK"
+        if acquire_worktree_lock 403; then
+            release_worktree_lock 403 "$WORKTREE_LOCK_TOKEN"
+            pass "after a failing $tool the next caller acquires the lock normally"
+        else
+            fail "after a failing $tool the next caller could not acquire the lock"
+        fi
+    done
+    rm -rf "$FAILBIN"
+
+    # (d) Age alone never breaks a readable lock whose owner is alive,
+    #     however old its directory is — or every lock held for longer than
+    #     one timeout would be broken by the next caller.
+    rm -rf "$LOCK"
+    mkdir -p "$LOCK"
+    cat > "$LOCK/owner.json" <<EOF
+{
+  "issue": 404,
+  "owner_pid": $$,
+  "token": "live-holder",
+  "script": "worktree.sh",
+  "acquired_at": "1970-01-01T00:00:00Z"
+}
+EOF
+    touch -t 200001010000 "$LOCK"
+    RC=0
+    ( LOOM_WORKTREE_LOCK_TIMEOUT=1 acquire_worktree_lock 405 ) || RC=$?
+    if [[ "$RC" -ne 0 ]] && grep -q live-holder "$LOCK/owner.json"; then
+        pass "an aged lock with a live owner is refused, not broken"
+    else
+        fail "an aged lock with a live owner was broken (rc=$RC)"
+    fi
+    rm -rf "$LOCK"
+)
+cleanup_repo "$REPO"
+
+# --- Test 11: the delegated daemon lock reclaims an unreadable lock by age too (#15836) ---
+echo ""
+echo "Test 11: an aged lock with missing/empty/corrupt owner.json is reclaimed through the delegated daemon"
+REPO=$(setup_repo)
+(
+    cd "$REPO"
+
+    # Test 10's fixture with $_WT_DAEMON_BIN set to the real binary: the age
+    # leg has to hold on the canonical implementation as well, or a host with
+    # a daemon keeps the wedge the fallback just learned to clear.
+    FUNCS_FILE=$(extract_lock_functions)
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_TIMEOUT=5
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_POLL_INTERVAL=1
+    # shellcheck disable=SC2034
+    JSON_OUTPUT=""
+    print_warning() { :; }
+    # shellcheck disable=SC1090
+    source "$FUNCS_FILE"
+    rm -f "$FUNCS_FILE"
+
+    if [[ -z "${LOOM_DAEMON_SELF_BIN:-}" ]]; then
+        fail "the require-daemon-bin harness pinned no binary — this suite requires a built one"
+    else
+        _WT_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN"
+        LOCK="$(_worktree_lock_path 500)"
+
+        for shape in missing empty corrupt; do
+            rm -rf "$LOCK"
+            mkdir -p "$LOCK"
+            case "$shape" in
+                empty)   : > "$LOCK/owner.json" ;;
+                corrupt) printf '{ "issue": 5' > "$LOCK/owner.json" ;;
+            esac
+            touch -t 200001010000 "$LOCK"
+            if acquire_worktree_lock 500 && [[ "$_WT_LOCK_DELEGATED" == "true" ]] \
+                && grep -q "\"owner_pid\": $$" "$LOCK/owner.json" \
+                && grep -q "\"token\": \"$WORKTREE_LOCK_TOKEN\"" "$LOCK/owner.json"; then
+                pass "daemon: aged lock with $shape owner.json is reclaimed and re-recorded by the new holder"
+            else
+                fail "daemon: aged lock with $shape owner.json was not reclaimed"
+            fi
+            release_worktree_lock 500 "$WORKTREE_LOCK_TOKEN"
+            if [[ ! -d "$LOCK" ]]; then
+                pass "daemon: $shape: the reclaimed lock is released by its own token"
+            else
+                fail "daemon: $shape: the reclaimed lock survived its own release"
+            fi
+        done
+
+        # A fresh one is not broken early either (exit status deliberately not
+        # asserted, as in Test 10).
+        rm -rf "$LOCK"
+        mkdir -p "$LOCK"
+        : > "$LOCK/owner.json"
+        START=$(date +%s)
+        LOOM_WORKTREE_LOCK_TIMEOUT=2 acquire_worktree_lock 501 || true
+        WAITED=$(( $(date +%s) - START ))
+        if [[ "$WAITED" -ge 1 ]]; then
+            pass "daemon: a fresh lock with an empty owner.json waited ${WAITED}s of a 2s timeout instead of being broken at once"
+        else
+            fail "daemon: a fresh lock with an empty owner.json was broken after ${WAITED}s (timeout 2s)"
+        fi
+        release_worktree_lock 501 "$WORKTREE_LOCK_TOKEN"
+        rm -rf "$LOCK"
+    fi
 )
 cleanup_repo "$REPO"
 

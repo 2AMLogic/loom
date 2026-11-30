@@ -18,6 +18,7 @@
 //! | `noop`, reason `ci_pending` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] (#12042) |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
+//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
@@ -407,7 +408,7 @@ pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<S
     })
 }
 
-/// The forge post-state a classifier reads after the session exits
+/// The post-state a classifier reads after the session exits
 /// (`targeted-role-invocation.md`, "How the daemon tells them apart"). The
 /// caller computes it per role from one read of the item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -419,6 +420,11 @@ pub struct PostState {
     pub closed: bool,
     /// The step's claim (label or lease) is still held after exit.
     pub claim_held: bool,
+    /// A Builder step's own `.no-changes-needed` marker was in its worktree
+    /// at exit, so its claim release released the claim on the marker's
+    /// behalf (#15818): the session concluded a no-op the way `builder.md`
+    /// prescribes and left the label to the engine.
+    pub noop_marker: bool,
 }
 
 /// The step's outcome: the forge post-state decides, the outcome line only
@@ -436,7 +442,8 @@ pub struct PostState {
 /// - A moved or closed item is a `verdict` (reason: the line's, else `closed`
 ///   for a closed item, else [`UNCLASSIFIED`]).
 /// - An unchanged item takes the line's class, except that a `verdict` claim
-///   the forge does not show is `failed`; no line at all is `failed`
+///   the forge does not show is `failed`; no line at all is the Builder's
+///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
@@ -471,11 +478,20 @@ pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutc
         };
         return StepOutcome::new(OutcomeClass::Verdict, reason);
     }
+    // #15818: a Builder that concluded with the marker alone wrote no line
+    // (`builder.md` → "Signaling 'No Changes Needed'"). The marker stands in
+    // for the line it never wrote; a line the session did write is its own
+    // word, kept as for any other step.
     match line {
         Some(l) if l.class != OutcomeClass::Verdict => l.clone(),
+        None if post.noop_marker => StepOutcome::new(OutcomeClass::Noop, NO_CHANGES_NEEDED),
         _ => failed_unclassified,
     }
 }
+
+/// The reason of a Builder step whose `.no-changes-needed` marker its claim
+/// release found (#15818): the doc's `noop` token for the marker.
+pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
@@ -579,6 +595,10 @@ pub fn effect_of(
         OutcomeClass::Noop => Effect::Cooldown(cfg.noop_cooldown),
         OutcomeClass::Refused => match reason {
             "pool_gate" | "claimed" => Effect::Cooldown(cfg.refusal_cooldown),
+            // #15972: a Judge step refused at spawn for CI still running at
+            // its head — the `ci_pending` no-op's wait, caught before the
+            // session — takes that no-op's cooldown.
+            "ci_pending" => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
             PROVIDER_EXHAUSTED => Effect::Uncharged,
             _ => Effect::Reclassify,

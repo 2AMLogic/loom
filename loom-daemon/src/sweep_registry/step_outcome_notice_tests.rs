@@ -41,6 +41,32 @@ fn a_failed_notice_names_the_reason_and_a_verdict_gets_none() {
     assert!(outcome_notice_body(&run(OutcomeClass::Refused, "claimed", "s"), None).is_none());
 }
 
+/// #15818: the `Failed` notice asserts no marker check. Whether the step's
+/// own `.no-changes-needed` marker was in its worktree is its claim release's
+/// finding (`restore_to_ready/step_restore.rs`), and a step whose forge read
+/// failed never had one made; the body says only what the ledger recorded,
+/// as #8912 fixed for the same literal in `prless_retry.rs`.
+#[test]
+fn a_failed_notice_asserts_no_marker_check() {
+    let body = outcome_notice_body(&run(OutcomeClass::Failed, "unclassified", "s"), None)
+        .expect("a failed step gets a notice");
+    assert!(
+        !body.contains(".no-changes-needed"),
+        "must not assert a marker check this path does not perform: {body}"
+    );
+    assert!(
+        body.contains("recorded this pass as failed, not as a deliberate no-op"),
+        "{body}"
+    );
+    // The noop notice is where the marker is quoted, and still is.
+    let noop = outcome_notice_body(
+        &run(OutcomeClass::Noop, "no_changes_needed", "s"),
+        Some("already fixed on main"),
+    )
+    .unwrap();
+    assert!(noop.contains("already fixed on main"), "{noop}");
+}
+
 /// #14634: the typed preflight reason flows into the receipt verbatim — the
 /// launcher's boundary token, never free-form diagnostic text.
 #[test]
@@ -52,6 +78,17 @@ fn a_launch_rejected_notice_names_the_preflight_boundary() {
     let coarse =
         outcome_notice_body(&run(OutcomeClass::Failed, "preflight_rejected", "s"), None).unwrap();
     assert!(coarse.contains("`preflight_rejected`"), "{coarse}");
+    // A profile-selection sub-boundary reaches the receipt as its own token —
+    // never the launcher's free-form diagnostic.
+    for reason in [
+        "preflight_profile_selection_effort",
+        "preflight_profile_selection_model",
+    ] {
+        let body = outcome_notice_body(&run(OutcomeClass::Failed, reason, "s"), None).unwrap();
+        assert!(body.contains(&format!("`{reason}`")), "{body}");
+        assert!(!body.contains("reasoning effort is unsupported"), "{body}");
+        assert!(!body.contains("bare model differs"), "{body}");
+    }
 }
 
 #[test]
@@ -60,6 +97,30 @@ fn the_excerpt_is_the_first_200_chars_of_the_marker_file() {
     assert_eq!(marker_excerpt(dir.path()), None);
     std::fs::write(dir.path().join(".no-changes-needed"), "x".repeat(500)).unwrap();
     assert_eq!(marker_excerpt(dir.path()).unwrap().len(), 200);
+}
+
+/// #15881: the notice quotes the marker where `worktree.sh` made the worktree
+/// — under the configured root, not at a literal `.loom/worktrees`.
+#[test]
+#[serial_test::serial]
+fn a_noop_notice_quotes_the_marker_under_an_overridden_worktree_root() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("my-repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let mut reg = registry_with_gh(&ws);
+    let literal = ws.join(".loom/worktrees/issue-9");
+    std::fs::create_dir_all(&literal).unwrap();
+    std::fs::write(literal.join(".no-changes-needed"), "not this one").unwrap();
+    let worktree = over.join("my-repo").join("issue-9");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "already fixed on main").unwrap();
+    reg.note_builder_outcome(&run(OutcomeClass::Noop, "no_changes_needed", "s-over"));
+    let body = std::fs::read_to_string(ws.join("body")).unwrap();
+    assert!(body.contains("already fixed on main"), "{body}");
+    assert!(!body.contains("not this one"), "{body}");
 }
 
 #[test]

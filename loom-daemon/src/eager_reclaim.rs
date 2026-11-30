@@ -78,6 +78,15 @@
 //! worktree reap) backs off exponentially (2x, 4x, 8x the cooldown). The
 //! local sub-passes keep running once per cooldown window.
 //!
+//! #15968 narrows that claim: when the seat walk reached no seat — every
+//! one skipped because its in-container endpoint could not be driven — the
+//! pass did not run out of candidates, and the alert says the seat pass
+//! could not run and why, instead of pointing away from a stale session
+//! image. That cause belongs to the walk, which is host-wide, so it lives
+//! with the walk's state (`seat_reclaim::last_walk_cause`) rather than in
+//! one root's ledger: the walk the scheduled reaper starts is not always
+//! the probe root's.
+//!
 //! # Scope: the probed root only
 //!
 //! The dispatch loop probes free space once, against its primary workspace
@@ -220,10 +229,7 @@ pub fn resolve_enabled(config: &EagerReclaimConfig) -> bool {
 /// anti-thrash gate.
 #[must_use]
 pub fn resolve_min_interval_secs(config: &EagerReclaimConfig) -> u64 {
-    std::env::var(EAGER_RECLAIM_MIN_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(EAGER_RECLAIM_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_EAGER_MIN_INTERVAL_SECS)
 }
@@ -396,41 +402,62 @@ impl EagerReclaimReport {
     }
 
     /// The alert line for a pass that ran and reclaimed nothing (#11192), or
-    /// `None`. `empty_streak` is how many passes in a row came back empty,
-    /// this one included. A pass with a seat walk still in flight has no
-    /// verdict yet (#14777) — its result is deferred to the walk's
-    /// completion, so it neither alerts here nor advances the streak.
+    /// `None`. `ledger` is the root's history once this pass was recorded;
+    /// its `empty_streak` is how many passes in a row came back empty, this
+    /// one included. A pass with a seat walk still in flight has no verdict
+    /// yet (#14777) — its result is deferred to the walk's completion, so it
+    /// neither alerts here nor advances the streak. `seat_walk_cause` is why
+    /// the most recent host walk reached no seat
+    /// (`crate::tokens_pool::private_workspace::seat_reclaim::last_walk_cause`):
+    /// when there is one, the alert names it (#15968) instead of claiming
+    /// every tier ran out of candidates.
     #[must_use]
-    pub fn empty_pass_alert(&self, empty_streak: u32) -> Option<String> {
+    pub fn empty_pass_alert(
+        &self,
+        ledger: &PassLedger,
+        seat_walk_cause: Option<&str>,
+    ) -> Option<String> {
         if self.skipped.is_some() || self.seats_pending || self.reclaimed_anything() {
             return None;
         }
-        Some(format!(
+        let head = format!(
             "eager_reclaim: ALERT {} pass reclaimed nothing ({} in a row; {}; {} -> {} free vs. \
-             floor {}G). Every automatic reclaim tier ran out of candidates, so what fills this \
-             disk is not something the daemon removes on its own: see `loom-daemon clean \
-             --dry-run` and `du` on the volume (#11192)",
+             floor {}G).",
             self.repo_root.display(),
-            empty_streak,
+            ledger.empty_streak,
             TRIGGER_PHRASE,
             gb_or_unknown(self.free_gb_before),
             gb_or_unknown(self.free_gb_after),
             self.floor_gb,
-        ))
+        );
+        Some(match seat_walk_cause {
+            Some(cause) => format!(
+                "{head} The seat pass could not run ({cause}). The other reclaim tiers found \
+                 nothing to remove: see `loom-daemon clean --dry-run` and `du` on the volume \
+                 (#11192, #15968)"
+            ),
+            None => format!(
+                "{head} Every automatic reclaim tier ran out of candidates, so what fills this \
+                 disk is not something the daemon removes on its own: see `loom-daemon clean \
+                 --dry-run` and `du` on the volume (#11192)"
+            ),
+        })
     }
 }
 
 /// Log one pass. A pass that ran logs at `warn` (an operator investigating a
 /// starved dispatch queue must see that the daemon tried, and what it got); a
 /// skipped pass logs at `debug`. A pass that ran and reclaimed nothing also
-/// logs its own `ALERT` at `error` (#11192).
-pub fn log_report(report: &EagerReclaimReport, empty_streak: u32) {
+/// logs its own `ALERT` at `error` (#11192). `ledger` is the root's history
+/// once this pass was recorded; `seat_walk_cause` is
+/// `crate::tokens_pool::private_workspace::seat_reclaim::last_walk_cause`.
+pub fn log_report(report: &EagerReclaimReport, ledger: &PassLedger, seat_walk_cause: Option<&str>) {
     if report.skipped.is_some() {
         log::debug!("{}", report.log_line());
         return;
     }
     log::warn!("{}", report.log_line());
-    if let Some(alert) = report.empty_pass_alert(empty_streak) {
+    if let Some(alert) = report.empty_pass_alert(ledger, seat_walk_cause) {
         log::error!("{alert}");
     }
 }
@@ -706,12 +733,15 @@ fn record_report(repo_root: &Path, report: &EagerReclaimReport) -> PassLedger {
     *ledger
 }
 
-/// Fold one completed off-tick seat walk's verdict into the originating
-/// root's ledger (#14777), exactly once, from the walk worker's completion
-/// path: a walk that removed something resets the empty-pass streak (the
-/// pass that scheduled it was not empty after all); a walk that removed
-/// nothing delivers the increment that pass deferred. A walk that never ran
-/// (a skipped report) carries no verdict.
+/// Fold one completed off-tick seat walk's verdict into `repo_root`'s ledger
+/// (#14777), exactly once, from the walk worker's completion path: a walk
+/// that removed something resets the empty-pass streak (the pass that
+/// deferred to it was not empty after all); a walk that removed nothing
+/// delivers the increment that pass deferred. Called once per root that
+/// deferred to the walk — its origin, or any root whose eager pass found it
+/// in flight (#15980). A walk that never ran (a skipped report) carries no
+/// verdict. Why a walk could not run is not the ledger's to keep — it is
+/// host-wide, with the walk (#15968).
 pub(crate) fn record_seat_verdict(
     repo_root: &Path,
     report: &crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport,
@@ -734,6 +764,14 @@ pub(crate) fn record_seat_verdict(
         ledger.empty_streak.saturating_add(1)
     };
     ledger.seat_walk_pass_reclaimed = false;
+}
+
+/// [`ledger_for`] for the seat-walk scheduling tests, which live beside the
+/// walk they check folds (or does not fold) a verdict.
+#[cfg(test)]
+#[doc(hidden)]
+pub(crate) fn ledger_for_test(repo_root: &Path) -> PassLedger {
+    ledger_for(repo_root)
 }
 
 /// Drop cooldown state. Test-only seam (the process-global would otherwise
@@ -806,7 +844,10 @@ pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
 
     let report = run_pass(repo_root, &inputs, &passes);
     let ledger = record_report(repo_root, &report);
-    log_report(&report, ledger.empty_streak);
+    // #15968: why the seat pass could not run is the host walk's to say, and
+    // the walk may have been started by any root's scheduled-reaper tick.
+    let seat_walk_cause = crate::tokens_pool::private_workspace::seat_reclaim::last_walk_cause();
+    log_report(&report, &ledger, seat_walk_cause.as_deref());
     report
 }
 
@@ -1111,7 +1152,7 @@ mod tests {
         let completed = empty_tiered_pass(t(0), SeatScheduling::Skipped("cooldown".into()));
         assert!(!completed.seats_pending);
         let alert = completed
-            .empty_pass_alert(0)
+            .empty_pass_alert(&PassLedger::default(), None)
             .expect("an empty completed pass alerts");
         assert!(alert.contains("reclaim"), "{alert}");
         assert_eq!(record_report(root, &completed).empty_streak, 1);
@@ -1122,7 +1163,14 @@ mod tests {
         for _ in 0..2 {
             let pending = empty_tiered_pass(t(601), SeatScheduling::Pending);
             assert!(pending.seats_pending);
-            assert!(pending.empty_pass_alert(streak).is_none(), "a pending walk holds the alert");
+            let history = PassLedger {
+                empty_streak: streak,
+                ..PassLedger::default()
+            };
+            assert!(
+                pending.empty_pass_alert(&history, None).is_none(),
+                "a pending walk holds the alert"
+            );
             streak = record_report(root, &pending).empty_streak;
             assert_eq!(streak, 1, "a pending walk holds the streak");
         }
@@ -1175,6 +1223,116 @@ mod tests {
         record_report(root, &empty_tiered_pass(t(1202), SeatScheduling::Pending));
         record_seat_verdict(root, &seat_walk_verdict(0, 0));
         assert_eq!(ledger_for(root).empty_streak, 1);
+    }
+
+    /// #15968: a walk that reached no seat — every one skipped because its
+    /// in-container endpoint could not be driven — keeps its cause with the
+    /// host walk, and the next empty pass's alert names it instead of
+    /// claiming every tier ran out of candidates; the increment the pass
+    /// deferred is still delivered. A walk whose seats `ran`, or one that
+    /// skipped only benignly, leaves no cause and the alert keeps its wording.
+    #[test]
+    #[serial]
+    fn an_unreachable_seat_walk_redirects_the_next_empty_pass_alert_to_its_cause() {
+        use crate::tokens_pool::private_workspace::seat_reclaim::{
+            self as seat_walk, SeatSkip, SeatWalkResult,
+        };
+        reset_state_for_test();
+        seat_walk::reset_state_for_test();
+        let root = Path::new("/seat-origin");
+
+        let skipped = |account: &str, skip: SeatSkip| SeatWalkResult {
+            account: account.into(),
+            result: Err(skip),
+            elapsed: std::time::Duration::from_millis(12),
+        };
+        let stale = |account: &str| {
+            skipped(
+                account,
+                SeatSkip::EndpointUnusable(
+                    "private workspace endpoint protocol mismatch; update session image (session \
+                     image example/private-session:old)"
+                        .into(),
+                ),
+            )
+        };
+        let unreachable = SeatReclaimReport {
+            skipped: None,
+            seats: vec![stale("agent-1"), stale("agent-2")],
+        };
+
+        // The eager pass that scheduled the walk deferred its verdict; the
+        // walk delivers the increment and keeps its cause host-wide, and the
+        // next pass — the seat trigger now in cooldown — names the cause.
+        assert_eq!(
+            record_report(root, &empty_tiered_pass(t(0), SeatScheduling::Pending)).empty_streak,
+            0
+        );
+        seat_walk::record_walk_cause(&unreachable);
+        record_seat_verdict(root, &unreachable);
+        let cause = seat_walk::last_walk_cause();
+        assert!(
+            cause.as_deref().is_some_and(|cause| cause
+                .contains("2 of 2 seat(s) could not be reached")
+                && cause.contains("[image] agent-1, agent-2")
+                && cause.contains("example/private-session:old")
+                && cause.contains("update the session image")),
+            "{cause:?}"
+        );
+
+        let later = empty_tiered_pass(t(601), SeatScheduling::Skipped("cooldown".into()));
+        let ledger = record_report(root, &later);
+        assert_eq!(ledger.empty_streak, 2, "the deferred increment is still delivered");
+        let alert = later
+            .empty_pass_alert(&ledger, cause.as_deref())
+            .expect("an empty pass alerts");
+        assert!(alert.contains("2 in a row"), "{alert}");
+        assert!(
+            alert.contains("The seat pass could not run (2 of 2 seat(s) could not be reached"),
+            "{alert}"
+        );
+        assert!(!alert.contains("ran out of candidates"), "{alert}");
+        let logs =
+            crate::test_log_capture::capture_logs(|| log_report(&later, &ledger, cause.as_deref()));
+        assert!(
+            logs.iter()
+                .any(|(level, line)| *level == log::Level::Error && line.contains("could not run")),
+            "{logs:?}"
+        );
+
+        // The same pass after a walk that reached its seats keeps the
+        // honest "ran out of candidates".
+        let plain = later
+            .empty_pass_alert(&ledger, None)
+            .expect("still an empty pass");
+        assert!(plain.contains("ran out of candidates"), "{plain}");
+        assert!(!plain.contains("could not run"), "{plain}");
+
+        // Benign skips alone are the pass working as designed: no cause, and
+        // the deferred increment is still delivered.
+        let busy = SeatReclaimReport {
+            skipped: None,
+            seats: vec![
+                skipped("agent-1", SeatSkip::Busy),
+                skipped("agent-2", SeatSkip::NotIdle),
+            ],
+        };
+        assert!(busy.unusable_cause().is_none());
+        record_seat_verdict(root, &busy);
+        seat_walk::record_walk_cause(&busy);
+        assert!(seat_walk::last_walk_cause().is_none());
+
+        // A walk that reached its seats and found nothing to reclaim clears
+        // the cause; one that never ran carries nothing.
+        seat_walk::record_walk_cause(&unreachable);
+        assert!(seat_walk::last_walk_cause().is_some());
+        seat_walk::record_walk_cause(&seat_walk_verdict(0, 0));
+        assert!(seat_walk::last_walk_cause().is_none());
+        seat_walk::record_walk_cause(&SeatReclaimReport {
+            skipped: Some("disabled".into()),
+            seats: Vec::new(),
+        });
+        assert!(seat_walk::last_walk_cause().is_none());
     }
 
     // ===================================================================

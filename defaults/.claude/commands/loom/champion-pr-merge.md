@@ -186,6 +186,8 @@ eligible again, not this loop continuing on to the 6 criteria below.
 
 `loom:pr` + `loom:blocked` is legal only as Champion's own hold (#11861):
 never strip `loom:pr` from it. The classifier above decides whose park it is.
+Part 2 is the one exception, and it is the guard's, not yours: a **stale**
+approval on Champion's own hold is retired with the hold kept (#15867, below).
 
 ### Part 2: Stale approval — the verdict predates the current head (#5686)
 
@@ -228,6 +230,30 @@ again.
 but deliberately **not** cleared by the guard (it will not un-park a PR a human
 or the capped-PR recovery pass deliberately held). They are still not merge-
 eligible: exit 12 means do not merge, cleared or not.
+
+**One hold is Champion's own, and there the guard does clear (#15867).** A held
+PR whose branch was refreshed after the hold — `state=champion-hold`, so
+`loom:pr` + `loom:blocked` and nothing else parked, a trusted
+`champion:hold-state head=<sha>` record standing, and the approval's verdict-sha
+naming a head that is gone — used to deadlock here: STALE, clear suppressed, so
+Judge never saw the new head, this pass never reached the hold's own re-record
+at the new head (#14833), and `merge-pr.sh --release-hold` refused forever on
+the head mismatch. The guard now retires that approval exactly as on an unheld
+PR — auto-merge disarmed, `loom:pr` swapped for `loom:review-requested`, the
+old/new SHA comment posted, with a note that the hold stays — and never writes
+`loom:blocked`. `CLEARED=1` in its output tells that from a suppressed clear;
+`continue` to the next PR either way. Judge's `pr-queue` serves a
+`loom:review-requested` + `loom:blocked` PR with a standing hold marker
+(#11861) and reviews the new head with the hold on; once Judge approves, the PR
+is `loom:pr` + `loom:blocked` at the new head, the guard answers `0`, and this
+pass reaches `merge-risk` / `critical-files`, whose release paths record the
+hold at that head or release it — the step `merge-pr.sh --release-hold` was
+waiting for. In between, do not re-add `loom:pr`, strip `loom:blocked`, or read
+the swap as a foreign park: the operator's standing decision is kept, and only
+an approval no tree can answer for is retired. Every other parked shape —
+another actor's `loom:blocked`, a person's `loom:operator` / `loom:frozen`
+beside it, a held rejection (Doctor's round trip), an approval with no marker
+(#9258) — is still suppressed exactly as before.
 
 ---
 
@@ -583,6 +609,20 @@ docs_only_fast_path_plan_check() {
   while IFS= read -r l; do
     receipt_lines+=("$l")
   done < <(printf '%s\n' "$body" | grep -E '^- \*\*WORK_PLAN check\*\*: ' || true)
+  # Diagnose a missing producer only from the primary checkout's installed Guide.
+  local primary_entry guide grep_status=0
+  if [ "${#receipt_lines[@]}" -eq 0 ] &&
+     IFS= read -r -d '' primary_entry < <(git worktree list --porcelain -z 2>/dev/null) &&
+     [[ "$primary_entry" == 'worktree '* ]]; then
+    guide="${primary_entry#worktree }/.loom/roles/guide.md"
+    if [ -f "$guide" ]; then
+      grep -Fq 'WORK_PLAN check' "$guide" 2>/dev/null || grep_status=$?
+      if [ "$grep_status" -eq 1 ]; then
+        echo "NOT ELIGIBLE: installed Guide (.loom/roles/guide.md) lacks the #14204 receipt emitter — resync installed surfaces with ./.loom/scripts/resync-installed.sh; do NOT hand-type the receipt (#15220)"
+        return 0
+      fi
+    fi
+  fi
   if [ "${#receipt_lines[@]}" -ne 1 ]; then
     echo "NOT ELIGIBLE: PR body carries ${#receipt_lines[@]} 'WORK_PLAN check:' lines where exactly one is required (#15220)"
     return 0
@@ -1476,12 +1516,18 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
+# #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
+# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
+# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
+# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
 resync_waiver_eval() {
-  local out rc=0 line
+  local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>/dev/null) || rc=$?
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer"; return 0; }
+  errf=$(mktemp)
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
+  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
@@ -1498,7 +1544,10 @@ Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER
 above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
 as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
 `RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
-`$RESYNC_WAIVER_REASON` in the hold bullet.
+`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
+example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
+file the proof found outside the install set), which is what tells an operator whether the fix is
+a producer change or a file to move. Never restate it as only "waiver proof did not hold".
 
 **Vetted CI-workflow change (#12677, operator ruling 2026-10-17).** A change
 to a CI workflow is not red on blast radius *because it is a workflow* when
@@ -4000,6 +4049,35 @@ Only `epic-complete-unpromoted` changes behavior here — the common
 `blocked-not-started` / `blocked-in-progress` / `not-epic` cases keep blocking
 exactly as before, so the correct common case is not weakened.
 
+**Hold, restore vs. grant (#15942, #15950).** "All dependencies resolved" is
+necessary, never sufficient: the `ALL_RESOLVED=true` branch below runs the
+same three gates, in the same order, as `guide.md` → `check_and_unblock`.
+
+1. **Superseding block (#4634/#7267).** An issue whose Builder opened a closing
+   PR that then went `loom:changes-requested`, `loom:blocked` or
+   `loom:operator`, or `CONFLICTING`/`DIRTY`, may be parked on a prerequisite;
+   when that merges, the body dependency has resolved but `loom:blocked` is
+   *currently* correct for a different reason. Guide's `has_superseding_block`
+   runs first and leaves the hold on; Step 5 without it cleared the hold — and,
+   because such an issue carried `loom:issue` before it was built, restored it
+   — under a PR that could not land (#15950). `has_superseding_block "$blocked"`
+   is inlined verbatim from `guide.md` → "Superseding Block Check"
+   (`test-champion-pr-merge-unblock-gates.sh` pins the two copies
+   byte-identical); `true` leaves `loom:blocked` in place — no label edit, no
+   comment, gates 2–3 unrun.
+2. **Split parent (#13635).** A tracker whose children are all closed is not
+   work; `loom:issue` in its history can be an operator's accidental
+   add/remove, so approval archaeology alone would promote it to a Builder.
+   `loom-daemon forge parent split-state --parent "$blocked"`: exit `1` (not
+   split) continues; any other exit removes only `loom:blocked` (fail closed).
+3. **Restore vs. grant.** Lifting `loom:blocked` never by itself grants
+   `loom:issue`: an issue parked by the Curator *before* approval
+   (`by=curator`, no `points:N`, no Champion evaluation) would otherwise jump
+   straight into the Builder queue. `was_previously_approved "$blocked"` is
+   inlined verbatim from `guide.md` → "Approval Archaeology" (same
+   byte-identity pin): `true` restores `loom:issue`; `false` removes only
+   `loom:blocked` and the issue re-enters curation/approval.
+
 ```bash
 PR_NUMBER=$1
 CLOSED_ISSUE=$2
@@ -4017,6 +4095,67 @@ if [ -z "$BLOCKED_ISSUES" ]; then
   echo "No issues found blocked by #$CLOSED_ISSUE"
   exit 0
 fi
+
+# guide.md → "Superseding Block Check", inlined VERBATIM so Step 5 and Guide's
+# check_and_unblock cannot diverge on what "blocked for another reason" means
+# (#15950): edit both copies together; test-champion-pr-merge-unblock-gates.sh
+# fails on any drift.
+has_superseding_block() {
+  local number="$1"
+  # Any PR that would close this issue (Closes #N / closingIssuesReferences)
+  # still OPEN is a superseding, CURRENT block reason — regardless of what
+  # the body's Dependencies section says — when ANY of the following holds:
+  #   1. it carries loom:changes-requested, loom:blocked or loom:operator
+  #      (a Champion hold or a human decision is pending), or
+  #   2. mergeable == "CONFLICTING", or mergeStateStatus is "DIRTY" or
+  #      "CONFLICTING" (it cannot currently land no matter what its labels
+  #      say).
+  # An open PR with no review-state label yet (still being built) and a
+  # clean merge state is conservatively treated as NOT superseding here;
+  # `check_and_unblock` still applies its own gates afterward.
+  local pr_numbers
+  pr_numbers=$(gh issue view "$number" --json closedByPullRequestsReferences \
+    --jq '.closedByPullRequestsReferences[].number' 2>/dev/null)
+
+  for pr in $pr_numbers; do
+    local pr_json
+    pr_json=$(gh pr view "$pr" --json state,labels,mergeable,mergeStateStatus 2>/dev/null) || continue
+    # NOTE: `printf '%s\n' "$VAR" | jq`, never `echo "$VAR" | jq` — zsh's
+    # `echo` builtin reinterprets `\n`/`\t` escapes by default, which
+    # corrupts captured `gh --json` output before jq ever parses it (#5094).
+    local pr_state=$(printf '%s\n' "$pr_json" | jq -r '.state')
+    if [ "$pr_state" != "OPEN" ]; then
+      continue
+    fi
+    local pr_blocked=$(printf '%s\n' "$pr_json" | jq -r \
+      '[.labels[].name] | any(. == "loom:changes-requested" or . == "loom:blocked" or . == "loom:operator")')
+    if [ "$pr_blocked" = "true" ]; then
+      echo "true"
+      return
+    fi
+    local pr_mergeable=$(printf '%s\n' "$pr_json" | jq -r '.mergeable')
+    local pr_merge_state=$(printf '%s\n' "$pr_json" | jq -r '.mergeStateStatus')
+    if [ "$pr_mergeable" = "CONFLICTING" ] || [ "$pr_merge_state" = "DIRTY" ] || [ "$pr_merge_state" = "CONFLICTING" ]; then
+      echo "true"
+      return
+    fi
+  done
+
+  echo "false"
+}
+
+# guide.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
+# check_and_unblock cannot diverge on what "previously approved" means
+# (#15942): edit both copies together; test-champion-pr-merge-unblock-gates.sh
+# fails on any drift.
+was_previously_approved() {
+  local number="$1"
+  # True if `loom:issue` appears anywhere in the issue's label event history.
+  # Per-issue /events + --paginate (#8742: repo-wide walk = ~300 calls on a
+  # miss, ~6-day horizon); ascending; existence-only, so `head -1` suffices.
+  [ -n "$(gh api --paginate "repos/{owner}/{repo}/issues/${number}/events?per_page=100" \
+    --jq ".[] | select(.event == \"labeled\" and .label.name == \"loom:issue\") | 1" 2>/dev/null | head -1)" ] && echo true || echo false
+}
 
 for blocked in $BLOCKED_ISSUES; do
   echo "Checking if #$blocked can be unblocked..."
@@ -4113,14 +4252,60 @@ for blocked in $BLOCKED_ISSUES; do
   fi
 
   if [ "$ALL_RESOLVED" = true ]; then
-    echo "  All dependencies resolved - unblocking #$blocked"
-    gh issue edit "$blocked" --remove-label "loom:blocked" --add-label "loom:issue"
-    ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE)
-
-All dependencies are now resolved. This issue is ready for implementation.
+    # Superseding-block gate (#4634/#7267): a resolved body dependency is NOT
+    # sufficient on its own — a closing PR that is still OPEN and blocked,
+    # operator-held or unmergeable keeps the hold, with no label edit and no
+    # comment. `if / else`, not `continue`: this branch is also eval'd
+    # standalone (outside its loop) by test-champion-pr-merge-unblock-gates.sh,
+    # where a bare `continue` errors and falls through into the gates below.
+    if [ "$(has_superseding_block "$blocked")" = "true" ]; then
+      echo "  Skipped #$blocked (body dependency resolved, but a linked PR is still open and blocked — leaving loom:blocked)"
+    else
+      echo "  All dependencies resolved - unblocking #$blocked"
+      # Resolved lifts `loom:blocked`; it never by itself grants `loom:issue`.
+      # guide.md → check_and_unblock's remaining gates, in its order (#15942).
+      #
+      # Split-parent gate (#13635): a tracker whose children are all closed is
+      # not work. `loom:issue` in its history can be an operator's accidental
+      # add/remove, so approval archaeology alone would promote it to a Builder.
+      # Exit 0 = split + all closed; 1 = not split; anything else = unreadable,
+      # which fails closed (no promotion).
+      split_out=$(loom-daemon forge parent split-state --parent "$blocked" 2>/dev/null); split_rc=$?
+      if [ "$split_rc" != "1" ]; then
+        gh issue edit "$blocked" --remove-label "loom:blocked"
+        if [ "$split_rc" = "0" ]; then
+          echo "  #$blocked: split parent, children all closed - loom:blocked removed, loom:issue NOT restored"
+          ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE): dependencies resolved, and this is a split tracker whose children are all closed (${split_out#SPLIT_ALL_CLOSED }). Not restoring \`loom:issue\`: the children carry the code, so a Builder has nothing to build. It re-enters intake/curation, where Curator can close it as already covered.
 
 ---
 *Automated by Champion role*"
+        else
+          echo "  #$blocked: children unreadable - loom:blocked removed, loom:issue NOT restored (fail closed)"
+          ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Could not read this issue's children, so \`loom:issue\` was not restored (fail closed); it re-enters intake/curation.
+
+---
+*Automated by Champion role*"
+        fi
+      elif [ "$(was_previously_approved "$blocked")" = "true" ]; then
+        # Approval archaeology: only an issue that carried `loom:issue` before it
+        # was blocked may have it RESTORED. Restoring re-queues it as approved.
+        gh issue edit "$blocked" --remove-label "loom:blocked" --add-label "loom:issue"
+        ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Restored \`loom:issue\` (previously approved). Ready for implementation.
+
+---
+*Automated by Champion role*"
+      else
+        # Blocked pre-approval (e.g. Curator-blocked): NOT promoted into the
+        # Builder queue — just clear loom:blocked and let it re-enter
+        # curation/approval.
+        echo "  #$blocked: not previously approved - loom:blocked removed, no loom:issue (re-enters curation/approval)"
+        gh issue edit "$blocked" --remove-label "loom:blocked"
+        ./.loom/scripts/post-comment.sh "$blocked" --body "**Unblocked** by PR #$PR_NUMBER (resolved #$CLOSED_ISSUE). Blocked before approval, so it re-enters curation/approval (\`loom:issue\` needs human/Champion approval).
+
+---
+*Automated by Champion role*"
+      fi
+    fi
   fi
 done
 ```
