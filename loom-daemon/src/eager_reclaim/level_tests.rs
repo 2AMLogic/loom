@@ -504,7 +504,7 @@ async fn eager_pass_returns_while_the_shared_scratch_scan_is_pending() {
     let mut ledger = PassLedger::default();
     ledger.record(&report);
     assert_eq!(ledger.empty_streak, 1);
-    assert!(report.empty_pass_alert(ledger.empty_streak).is_some());
+    assert!(report.empty_pass_alert(&ledger, None).is_some());
     // A scheduled tick for the same workspace joins the running scan.
     let (duplicate, duplicate_run) = mpsc::channel();
     assert!(crate::scratch_root_reaper::schedule_with(workspace.path(), move |_| {
