@@ -18,6 +18,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16083**: fix(doctor): read failed job logs via gh api before the run completes
+- **Issue #16081** (closed): doctor.md step 2 reads gh run view --log-failed, which refuses while the run is still in progress
+- **PR #16087**: test: poll for the account lease in private_workspace recover_tests
+- **Issue #16068** (closed): private_workspace: session_recover_follows_the_job_guard_policy_and_scopes_every_clone reads the account lease busy after release (plain cargo test)
+- **PR #16086**: fix: unpack short-flag clusters in the gh argv route classifier and affinity key
+- **Issue #16076** (closed): gh argv classifiers: route.rs api_method (and affinity.rs) are still blind to a shorthand bundled behind -i
+- **PR #16085**: fix: settle a mid-run red in wait-checks and admit it at the Judge spawn gate
+- **Issue #15946** (closed): Judge: --settle-red + a >1h check re-dispatches the same determined-red PR ~8 times for zero verdicts
 - **PR #16080**: docs(merge-queue): narrow forecast's read-only claim; add pin test
 - **Issue #16070** (closed): forecast: 'every ref untouched' over-states the base fetch, which fast-forwards refs/remotes/origin/<branch>
 - **PR #16075**: fix: gate the private image roll settle on a surviving backup
