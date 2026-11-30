@@ -247,6 +247,67 @@ fn the_trip_leaves_a_human_hold_alone() {
     assert!(label_writes(dir.path()).is_empty());
 }
 
+/// The "already held" guard reads the hold set, not the one active name: a PR
+/// parked under a retired operator name (unmigrated, #11795) or frozen
+/// mid-flight (#11743) gets no evidence comment and no `loom:operator` on top
+/// of the hold it already carries. Before, the guard compared against the bare
+/// literal, so those PRs were held twice over.
+#[test]
+fn the_trip_leaves_a_pr_under_a_retired_hold_name_or_frozen_alone() {
+    for held in [
+        "loom:operator-only",
+        "loom:operator-decision",
+        "loom:operator-mechanical",
+        "loom:operator-blocked",
+        "loom:frozen",
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        pr_at(dir.path(), HEAD, &["loom:review-requested", "loom:reviewing", held]);
+        let judge = on("host-a", "run-3");
+        fs::write(dir.path().join("rows"), two_earlier_passes() + &live_row(303, &judge)).unwrap();
+        let code = ctx(dir.path(), judge).release(None, None, None);
+        assert_eq!(code, EXIT_HELD, "{held}");
+        assert!(
+            patched(dir.path()).contains("verdict=none"),
+            "{held}: this pass's record still lands"
+        );
+        assert!(
+            hold_comments(dir.path()).is_empty(),
+            "{held}: {}",
+            bodies(dir.path()).join("\n--\n")
+        );
+        assert!(label_writes(dir.path()).is_empty(), "{held}");
+    }
+}
+
+/// `Gh::remove_label` reads a 404 as "already off" — the end state the caller
+/// wanted — and any other failure as `false`. The name is percent-encoded in
+/// the path: a bare `DELETE …/labels` would strip every label.
+#[test]
+fn a_label_already_gone_reads_as_removed() {
+    let delete = "api -X DELETE repos/acme/widgets/issues/77/labels/loom%3Aoperator --silent";
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let c = ctx(dir.path(), on("host-a", "run-2"));
+    assert!(c.gh.remove_label(77, "loom:operator"), "a 2xx is off");
+    assert_eq!(label_writes(dir.path()), vec![delete.to_string()]);
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let c = ctx(dir.path(), on("host-a", "run-2"));
+    fs::write(dir.path().join("fail_label_404"), "").unwrap();
+    assert!(c.gh.remove_label(77, "loom:operator"), "a 404 is already off");
+    assert_eq!(label_writes(dir.path()), vec![delete.to_string()]);
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let c = ctx(dir.path(), on("host-a", "run-2"));
+    fs::write(dir.path().join("fail_label"), "").unwrap();
+    assert!(!c.gh.remove_label(77, "loom:operator"), "a 403 is a failure, not off");
+}
+
 /// A record the release did not manage to write trips nothing.
 #[test]
 fn a_release_whose_record_write_fails_trips_nothing() {

@@ -108,7 +108,7 @@ fn assert_untouched_with(fx: &Fixture, knobs: &Knobs, now: DateTime<Utc>) -> Che
         found
             .transitions
             .iter()
-            .all(|t| !["repaired", "rescue-ref", "lock-removed"].contains(&t.kind)),
+            .all(|t| !["repaired", "rescue-ref", "lock-removed", "rescued"].contains(&t.kind)),
         "{:?}",
         kinds(&found)
     );
@@ -604,9 +604,12 @@ fn old_rescue_refs_are_pruned_and_everything_else_is_kept() {
 
 #[test]
 fn a_hold_that_cannot_be_repaired_is_escalated_once() {
+    // A commit of the repo's own is never the self-heal's to move. (A tracked
+    // change alone is, once held: #16000 moved that case into the rescue, so
+    // it is no longer an unrepairable hold.)
     let fx = loom_fixture();
-    write(&fx.host.join("README.md"), "mine\n");
-    fx.push("src/a.rs", "fn a() {}\n");
+    fx.commit_locally("src/feature.rs");
+    fx.push("README.md", "two\n");
     git(&fx.host, &["fetch", "--quiet", "origin"]);
     let t = Utc::now();
     let mut memory = Memory::default();
@@ -632,7 +635,7 @@ fn a_hold_that_cannot_be_repaired_is_escalated_once() {
     assert_eq!(ask.level, Level::Error);
     for needle in [
         fx.host.to_str().unwrap(),
-        "dirty",
+        "diverged",
         "git -C",
         "reset --hard origin/main",
     ] {
@@ -1036,7 +1039,7 @@ fn still_held(pass: &CheckoutPass) -> Vec<&Transition> {
 }
 
 #[test]
-fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths() {
+fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths_until_it_is_rescued() {
     let fx = Fixture::new();
     fx.push("src/a.rs", "fn a() {}\n");
     write(&fx.host.join("README.md"), "edited here\n");
@@ -1057,7 +1060,12 @@ fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths() {
     assert!(line.contains(", 1 behind"), "{line}");
     assert!(line.contains("README.md"), "{line}");
     assert!(still_held(&pass_at(&fx, &knobs, &mut memory, at(90))).is_empty());
-    assert_eq!(still_held(&pass_at(&fx, &knobs, &mut memory, at(125))).len(), 1);
+    // The next interval is past `escalate_after` (120 min): the change is
+    // saved and the checkout repaired (#16000), so there is no hold to say.
+    let rescued = pass_at(&fx, &knobs, &mut memory, at(125));
+    assert!(still_held(&rescued).is_empty(), "{:?}", kinds(&rescued));
+    assert!(healed(only(&rescued).state), "{rescued:?}");
+    assert!(kinds(&rescued).contains(&"rescued"), "{:?}", kinds(&rescued));
 }
 
 #[test]
@@ -1344,4 +1352,317 @@ fn only_repair<'a>(pass: &'a CheckoutPass, kind: &str) -> &'a Transition {
     let found: Vec<_> = pass.transitions.iter().filter(|t| t.kind == kind).collect();
     assert_eq!(found.len(), 1, "one {kind}: {:?}", kinds(pass));
     found[0]
+}
+
+// ----------------------------------------------------------------------------
+// #16000: a stale lock, and a tracked change on a stranded or a dirty checkout
+// ----------------------------------------------------------------------------
+
+/// The host off `main` — on a PR-shaped branch, or detached at its old HEAD —
+/// behind an origin the clone already holds, with an empty `index.lock` that
+/// `much_later()` finds seven hours old. Returns the old HEAD.
+fn stranded_with_a_lock(fx: &Fixture, detach: bool) -> String {
+    if detach {
+        git(&fx.host, &["checkout", "--quiet", "--detach", "HEAD"]);
+    } else {
+        git(&fx.host, &["checkout", "--quiet", "-b", "pr270"]);
+    }
+    let old = fx.head();
+    fx.push("README.md", "two\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    write(&fx.host.join(".git/index.lock"), "");
+    old
+}
+
+/// `fingerprint` without `for-each-ref`: a fetch moves `origin/main`, and
+/// nothing else in it is the pass's to change.
+fn assert_still(fx: &Fixture, before: &(Snapshot, String, String, Vec<bool>)) {
+    let after = fingerprint(fx);
+    assert_eq!(after.0, before.0, "files, index and HEAD are unchanged");
+    assert_eq!(
+        (&after.2, &after.3),
+        (&before.2, &before.3),
+        "stashes and markers are unchanged"
+    );
+}
+
+/// The rescue's patch files in the git dir, by name.
+fn patches(fx: &Fixture) -> Vec<String> {
+    fs::read_dir(fx.host.join(".git"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("loom-rescue-") && n.ends_with(".patch"))
+        .collect()
+}
+
+#[test]
+fn a_stranded_checkout_with_a_stale_empty_index_lock_is_put_back() {
+    // The fleet's shape: `pr810`, clean, a three-day-old lock and no `git`.
+    for detach in [false, true] {
+        let fx = loom_fixture();
+        let old = stranded_with_a_lock(&fx, detach);
+        let tip = fx.origin_tip();
+
+        let found = heal(&fx, much_later());
+
+        assert!(healed(only(&found).state), "detach={detach}: {found:?}");
+        assert_eq!(fx.head(), tip, "detach={detach}");
+        assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main", "detach={detach}");
+        assert!(!fx.host.join(".git/index.lock").exists(), "detach={detach}");
+        let k = kinds(&found);
+        assert!(k.contains(&"lock-removed") && k.contains(&"rehomed"), "detach={detach}: {k:?}");
+        let removed = only_repair(&found, "lock-removed");
+        assert!(
+            removed.line.contains("index.lock") && removed.line.contains(fx.host.to_str().unwrap()),
+            "{}",
+            removed.line
+        );
+        assert!(rescue_refs(&fx)[0].ends_with(&old), "detach={detach}");
+    }
+}
+
+#[test]
+fn a_young_or_non_empty_index_lock_leaves_a_stranded_checkout_alone() {
+    let fx = loom_fixture();
+    stranded_with_a_lock(&fx, false);
+    let lock = fx.host.join(".git/index.lock");
+    // Young at `much_later()`: its time is 20 minutes before that pass's clock.
+    let touched = fs::File::options().write(true).open(&lock).unwrap();
+    touched
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(6 * 3600 + 40 * 60))
+        .unwrap();
+    drop(touched);
+
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert!(
+        found
+            .self_heal_left
+            .iter()
+            .any(|w| w.contains("index.lock is young or not empty")),
+        "{:?}",
+        found.self_heal_left
+    );
+
+    // Not empty, however old: the same.
+    write(&lock, "held\n");
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "held\n");
+}
+
+#[test]
+fn a_live_git_process_leaves_a_stranded_lock_alone() {
+    let fx = loom_fixture();
+    stranded_with_a_lock(&fx, false);
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(&fx.host)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert!(
+        found
+            .self_heal_left
+            .iter()
+            .any(|w| w.contains("a git process is running")),
+        "{:?}",
+        found.self_heal_left
+    );
+}
+
+#[test]
+fn a_dirty_default_branch_is_rescued_once_the_hold_has_stood() {
+    let fx = loom_fixture();
+    write(&fx.host.join("README.md"), "mine\n");
+    write(&fx.host.join("notes/new.txt"), "staged\n");
+    git(&fx.host, &["add", "notes/new.txt"]);
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+    let at = |mins: i64| t + chrono::Duration::minutes(mins);
+
+    let first = pass_at(&fx, &knobs, &mut memory, at(0));
+    assert_eq!(only(&first).state, CheckoutState::Dirty);
+
+    // One minute short of `escalate_after` (120): held, the edits where they were.
+    let soon = pass_at(&fx, &knobs, &mut memory, at(119));
+    assert_eq!(only(&soon).state, CheckoutState::Dirty);
+    assert!(!kinds(&soon).contains(&"rescued"), "{:?}", kinds(&soon));
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "mine\n");
+    assert!(stashes(&fx).is_empty(), "nothing was stashed yet");
+    assert!(rescue_refs(&fx).is_empty(), "no repair was begun");
+    assert!(patches(&fx).is_empty(), "no patch was written yet");
+
+    // At the threshold: rescued on the pass that would otherwise have asked.
+    let due = pass_at(&fx, &knobs, &mut memory, at(120));
+    assert!(healed(only(&due).state), "{due:?}");
+    assert_eq!(fx.head(), tip);
+    assert_eq!(git(&fx.host, &["status", "--porcelain"]), "");
+    let k = kinds(&due);
+    assert!(k.contains(&"repaired") && k.contains(&"cleared"), "{k:?}");
+    assert!(!k.contains(&"escalated"), "{k:?}");
+    let rescued = only_repair(&due, "rescued");
+    assert_eq!(rescued.level, Level::Warn);
+    // The line names the stash and a patch under the git dir, outside the tree.
+    let list = stashes(&fx);
+    let (_, name) = list.rsplit_once(": ").expect("one stash");
+    assert!(name.starts_with("loom-rescue-"), "{list}");
+    assert!(rescued.line.contains(&format!("stash {name}")), "{}", rescued.line);
+    let patch = fx.host.join(".git").join(format!("{name}.patch"));
+    assert!(rescued.line.contains(patch.to_str().unwrap()), "{}", rescued.line);
+    // Both copies hold every change: the modified file and the staged new one.
+    let diff = fs::read_to_string(&patch).unwrap();
+    assert!(diff.contains("+mine") && diff.contains("+staged"), "{diff}");
+    let saved = git(&fx.host, &["stash", "show", "--name-only", "stash@{0}"]);
+    assert!(saved.contains("README.md") && saved.contains("notes/new.txt"), "{saved}");
+}
+
+#[test]
+fn a_dirty_checkout_without_install_metadata_is_rescued_too() {
+    // The rescue saves what it cannot judge: no `.loom/install-metadata.json`
+    // anywhere, and no local commit to vouch for.
+    let fx = Fixture::new();
+    write(&fx.host.join("README.md"), "mine\n");
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+
+    let first = pass_at(&fx, &Knobs::default(), &mut memory, t);
+    assert_eq!(only(&first).state, CheckoutState::Dirty);
+    let due = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(120));
+
+    assert!(healed(only(&due).state), "{due:?}");
+    assert!(kinds(&due).contains(&"rescued"), "{:?}", kinds(&due));
+    assert_eq!(fx.head(), tip);
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "one\n");
+}
+
+#[test]
+fn a_stranded_checkout_with_a_tracked_change_is_rescued_once_held() {
+    let fx = loom_fixture();
+    git(&fx.host, &["checkout", "--quiet", "-b", "pr270"]);
+    let old = fx.head();
+    write(&fx.host.join("README.md"), "edited\n");
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+
+    let first = pass_at(&fx, &knobs, &mut memory, much_later());
+    assert_eq!(only(&first).state, CheckoutState::WrongBranch);
+    let soon = pass_at(&fx, &knobs, &mut memory, much_later() + chrono::Duration::minutes(119));
+    assert_eq!(only(&soon).state, CheckoutState::WrongBranch);
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "edited\n");
+    assert!(stashes(&fx).is_empty());
+
+    let due = pass_at(&fx, &knobs, &mut memory, much_later() + chrono::Duration::minutes(120));
+
+    assert!(healed(only(&due).state), "{due:?}");
+    assert_eq!(fx.head(), tip);
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main");
+    let k = kinds(&due);
+    assert!(k.contains(&"rescued") && k.contains(&"rehomed"), "{k:?}");
+    assert!(stashes(&fx).contains("loom-rescue-"));
+    let refs = rescue_refs(&fx);
+    assert!(refs.iter().any(|r| r.ends_with(&old)), "{refs:?}");
+}
+
+#[test]
+fn a_stash_that_fails_stops_the_rescue_before_the_reset_and_asks_the_operator() {
+    // Unmerged index entries and no operation marker: `stash push` cannot
+    // save that index. The patch is written first, so the change is saved
+    // anyway; the tree is as it was, and the hold is escalated as any other.
+    let fx = loom_fixture();
+    let base = git(&fx.host, &["rev-parse", "HEAD:README.md"]);
+    write(&fx.host.join("other.txt"), "theirs\n");
+    let theirs = git(&fx.host, &["hash-object", "-w", "other.txt"]);
+    fs::remove_file(fx.host.join("other.txt")).unwrap();
+    let mut info = Command::new("git");
+    info.arg("-C")
+        .arg(&fx.host)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut child = info.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for stage in [1, 2, 3] {
+        let blob = if stage == 1 { &base } else { &theirs };
+        std::io::Write::write_fmt(&mut stdin, format_args!("100644 {blob} {stage}\tREADME.md\n"))
+            .unwrap();
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(git(&fx.host, &["status", "--porcelain"]).starts_with("UU README.md"));
+
+    let behind = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+    let first = pass_at(&fx, &Knobs::default(), &mut memory, t);
+    assert_eq!(only(&first).state, CheckoutState::Dirty, "{first:?}");
+    let head = fx.head();
+
+    let due = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(120));
+
+    let k = kinds(&due);
+    assert!(k.contains(&"repair-failed") && k.contains(&"escalated"), "{k:?}");
+    assert!(!k.contains(&"rescued") && !k.contains(&"repaired"), "{k:?}");
+    assert_eq!(fx.head(), head, "nothing was reset");
+    assert_ne!(head, behind);
+    assert_eq!(git(&fx.host, &["status", "--porcelain"]), "UU README.md");
+    let failed = only_repair(&due, "repair-failed");
+    assert!(failed.line.contains("git stash failed"), "{}", failed.line);
+    // The patch was written before the stash was tried. On an unmerged entry
+    // `git diff HEAD` has no stage-0 blob to compare with, so it names the
+    // working file (not the index stages); the tree is what holds those, and
+    // it is untouched.
+    let saved = patches(&fx);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let diff = fs::read_to_string(fx.host.join(".git").join(&saved[0])).unwrap();
+    assert!(diff.contains("b/README.md") && diff.contains("+one"), "{diff}");
+
+    // The stash keeps failing on the same dirt, so a later due pass reuses the
+    // saved patch instead of writing a new full-tree copy every pass.
+    let again = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(250));
+    assert!(kinds(&again).contains(&"repair-failed"), "{:?}", kinds(&again));
+    assert_eq!(patches(&fx), saved, "a retried rescue wrote another patch");
+}
+
+#[test]
+fn a_standing_dirty_hold_names_why_the_repair_was_declined() {
+    let fx = loom_fixture();
+    write(&fx.host.join("README.md"), "mine\n");
+    fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+    let t0 = Utc::now();
+    pass_at(&fx, &knobs, &mut memory, t0);
+    let said = pass_at(&fx, &knobs, &mut memory, t0 + chrono::Duration::minutes(61));
+    let line = &still_held(&said)[0].line;
+    assert!(
+        line.contains(
+            "(self-heal: left alone: `README.md` has an uncommitted change and Loom does not \
+             manage it)"
+        ),
+        "{line}"
+    );
 }

@@ -1697,7 +1697,7 @@ fn seat_reclaim_exec_drives_the_verb_without_any_preparation() {
         forge_auth::ExecAuth::resolve_with(ws.path(), &config.repository, &|_| None, &|_| {
             Some(SECRET.into())
         });
-    let outcome = docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap();
+    let outcome = docker::seat_reclaim(&config, 86_400, 604_800, 3_600, &resolved).unwrap();
     assert_eq!(outcome.worktrees_scanned, 1);
     assert_eq!(outcome.preserved, vec!["PR still open".to_string()]);
 
@@ -1706,6 +1706,7 @@ fn seat_reclaim_exec_drives_the_verb_without_any_preparation() {
     assert!(joined.contains("private-workspace seat-reclaim"), "{args:?}");
     assert!(joined.contains("--account account"), "{args:?}");
     assert!(joined.contains("--max-age-secs 86400"), "{args:?}");
+    assert!(joined.contains("--clone-max-age-secs 604800"), "{args:?}");
     assert!(joined.contains("--grace-secs 3600"), "{args:?}");
     assert!(
         !joined.contains("prepare"),
@@ -1743,7 +1744,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
     let outcome = {
         let response = older.clone();
         let _older = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 3_600, &resolved).unwrap()
     };
     assert_eq!(outcome.worktrees_removed, 1);
     assert_eq!(outcome.scratch_removed, 1);
@@ -1796,7 +1797,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
     let outcome = {
         let response = current.clone();
         let _newer = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 3_600, &resolved).unwrap()
     };
     assert_eq!(
         outcome.removed,
@@ -1864,7 +1865,7 @@ fn removal_spans_survive_export_bounding_for_every_item() {
     .to_string();
     let outcome = {
         let _fake = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 3_600, &resolved).unwrap()
     };
     assert_eq!(outcome.removed.len(), 35);
 

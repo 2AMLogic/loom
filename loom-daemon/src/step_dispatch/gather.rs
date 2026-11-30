@@ -121,6 +121,9 @@ pub struct Gathered {
     /// The item listing failed and the rows are the last good one
     /// ([`LAST_GOOD_TTL`] old at most).
     pub stale_listing: bool,
+    /// The repo's review lane is parked on this cause (#15971): its Judge
+    /// and Doctor steps leave the pool.
+    pub parked: Option<super::review_lane_park::Cause>,
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -841,6 +844,7 @@ pub struct Listed {
     items: Vec<Item>,
     pulls_complete: bool,
     stale_listing: bool,
+    parked: Option<super::review_lane_park::Cause>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -1069,6 +1073,17 @@ pub fn list(
             "work_finder: {slug}: {holds_lifted} no-change hold(s) released for one more look"
         );
     }
+    // #15971: the repo-level breaker over those holds — once one cause holds
+    // enough of the repo's PRs, its Judge and Doctor steps are parked and one
+    // operator item names the cause.
+    let parked = super::review_lane_park::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        main_red,
+        stale_listing,
+    );
     snapshot.note_live_reads(
         landed_reads,
         marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
@@ -1124,6 +1139,7 @@ pub fn list(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     }))
 }
 
@@ -1144,6 +1160,7 @@ pub fn finish(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1164,6 +1181,7 @@ pub fn finish(
         inputs: draw,
         pulls_complete,
         stale_listing,
+        parked,
     }
 }
 

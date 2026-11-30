@@ -67,6 +67,11 @@ pub const SCRATCH_RECLAIM_ENABLE_ENV: &str = "LOOM_SCRATCH_RECLAIM";
 /// Env override for the reclaim age floor (hours).
 pub const SCRATCH_RECLAIM_MAX_AGE_HOURS_ENV: &str = "LOOM_SCRATCH_RECLAIM_MAX_AGE_HOURS";
 
+/// Env override for the idle private-clone working-tree eviction age floor
+/// (hours, #16005).
+pub const SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS";
+
 /// Env override for the cooldown between passes (seconds).
 pub const SCRATCH_RECLAIM_MIN_INTERVAL_ENV: &str = "LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS";
 
@@ -74,6 +79,11 @@ pub const SCRATCH_RECLAIM_MIN_INTERVAL_ENV: &str = "LOOM_SCRATCH_RECLAIM_MIN_INT
 /// wall-clock duration, so a live or just-finished session's `TMPDIR`
 /// contents are never in the blast radius.
 pub const DEFAULT_SCRATCH_MAX_AGE_HOURS: u64 = 24;
+
+/// Default age floor for evicting an idle private-workspace clone's working
+/// tree (#16005): 168 hours (7 days). Keeps `.git` intact so the next
+/// preparation re-materializes the working tree from local/mirrored objects.
+pub const DEFAULT_CLONE_MAX_AGE_HOURS: u64 = 7 * 24;
 
 /// Default cooldown between passes: 30 minutes. This is a pure local
 /// filesystem walk (no forge/`docker` shell-out), so the cooldown exists only
@@ -97,6 +107,9 @@ pub struct ScratchReclaimConfig {
     pub enabled: Option<bool>,
     /// `…scratchReclaim.maxAgeHours` — reclaim entries at least this old.
     pub max_age_hours: Option<u64>,
+    /// `…scratchReclaim.cloneMaxAgeHours` — evict idle private-clone working
+    /// trees unused for at least this many hours (#16005, default 168 = 7d).
+    pub clone_max_age_hours: Option<u64>,
     /// `…scratchReclaim.minIntervalSecs` — cooldown between passes (a
     /// zero/invalid value drops to `None`).
     pub min_interval_secs: Option<u64>,
@@ -117,6 +130,9 @@ pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
     ScratchReclaimConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
         max_age_hours: block.get("maxAgeHours").and_then(serde_json::Value::as_u64),
+        clone_max_age_hours: block
+            .get("cloneMaxAgeHours")
+            .and_then(serde_json::Value::as_u64),
         min_interval_secs: block
             .get("minIntervalSecs")
             .and_then(serde_json::Value::as_u64)
@@ -141,6 +157,17 @@ pub fn resolve_max_age_hours(config: &ScratchReclaimConfig) -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .or(config.max_age_hours)
         .unwrap_or(DEFAULT_SCRATCH_MAX_AGE_HOURS)
+}
+
+/// Resolve the idle private-clone working-tree eviction age floor (hours,
+/// #16005) — precedence **env > config > default(168)**.
+#[must_use]
+pub fn resolve_clone_max_age_hours(config: &ScratchReclaimConfig) -> u64 {
+    std::env::var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or(config.clone_max_age_hours)
+        .unwrap_or(DEFAULT_CLONE_MAX_AGE_HOURS)
 }
 
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
@@ -550,19 +577,38 @@ mod tests {
         let config = ScratchReclaimConfig::default();
         assert!(resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), DEFAULT_SCRATCH_MAX_AGE_HOURS);
+        assert_eq!(resolve_clone_max_age_hours(&config), DEFAULT_CLONE_MAX_AGE_HOURS);
         assert_eq!(resolve_min_interval_secs(&config), DEFAULT_SCRATCH_MIN_INTERVAL_SECS);
     }
 
     #[test]
+    #[serial]
     fn test_resolve_config_overrides_defaults() {
         let config = ScratchReclaimConfig {
             enabled: Some(false),
             max_age_hours: Some(6),
+            clone_max_age_hours: Some(72),
             min_interval_secs: Some(60),
         };
         assert!(!resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), 6);
+        assert_eq!(resolve_clone_max_age_hours(&config), 72);
         assert_eq!(resolve_min_interval_secs(&config), 60);
+
+        std::env::set_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV, "24");
+        assert_eq!(resolve_clone_max_age_hours(&config), 24);
+        std::env::remove_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV);
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+        std::fs::write(
+            tmp.path().join(".loom/config.json"),
+            r#"{"autonomous":{"worktreeReaper":{"scratchReclaim":{"cloneMaxAgeHours":48}}}}"#,
+        )
+        .unwrap();
+        let parsed = read_scratch_reclaim_config(tmp.path());
+        assert_eq!(parsed.clone_max_age_hours, Some(48));
+        assert_eq!(resolve_clone_max_age_hours(&parsed), 48);
     }
 
     // ===================================================================

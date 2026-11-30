@@ -311,7 +311,9 @@ impl EagerReclaimReport {
             || self
                 .seats
                 .as_ref()
-                .is_some_and(|r| r.worktrees_removed() > 0 || r.scratch_removed() > 0)
+                .is_some_and(
+                    crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport::reclaimed_anything,
+                )
             || self
                 .target_orphans
                 .as_ref()
@@ -749,7 +751,7 @@ pub(crate) fn record_seat_verdict(
     if report.skipped.is_some() {
         return;
     }
-    let removed = report.worktrees_removed() > 0 || report.scratch_removed() > 0;
+    let removed = report.reclaimed_anything();
     let mut map = ledger_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1109,6 +1111,14 @@ mod tests {
     /// A completed off-tick walk's report: `worktrees` removed worktrees and
     /// `scratch` removed scratch entries from one seat that ran.
     fn seat_walk_verdict(worktrees: usize, scratch: usize) -> SeatReclaimReport {
+        seat_walk_verdict_with_trees(worktrees, scratch, 0)
+    }
+
+    fn seat_walk_verdict_with_trees(
+        worktrees: usize,
+        scratch: usize,
+        trees: usize,
+    ) -> SeatReclaimReport {
         use crate::tokens_pool::private_workspace::seat_reclaim::{
             SeatReclaimOutcome, SeatWalkResult,
         };
@@ -1121,10 +1131,15 @@ mod tests {
                     worktrees_removed: worktrees,
                     worktrees_failed: 0,
                     preserved: Vec::new(),
-                    bytes: 1024 * u64::try_from(worktrees + scratch).unwrap_or(u64::MAX),
+                    bytes: 1024 * u64::try_from(worktrees + scratch + trees).unwrap_or(u64::MAX),
                     scratch_removed: scratch,
                     scratch_scanned: scratch,
                     scratch_bytes: 1024 * u64::try_from(scratch).unwrap_or(u64::MAX),
+                    trees_scanned: trees,
+                    trees_removed: trees,
+                    trees_failed: 0,
+                    tree_bytes: 1024 * u64::try_from(trees).unwrap_or(u64::MAX),
+                    trees_preserved: Vec::new(),
                     removed: Vec::new(),
                     inspection_error: None,
                 }),
@@ -1196,6 +1211,11 @@ mod tests {
             "an empty walk advances the streak by exactly one"
         );
         assert_eq!(ledger_for(other).empty_streak, 1);
+
+        // #16005: a tree-only eviction in a seat walk also counts as a real
+        // reclaim and resets the originating root's empty-pass streak.
+        record_seat_verdict(root, &seat_walk_verdict_with_trees(0, 0, 1));
+        assert_eq!(ledger_for(root).empty_streak, 0);
     }
 
     /// A pass that reclaimed elsewhere while a walk is pending resets the

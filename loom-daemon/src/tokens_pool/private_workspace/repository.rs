@@ -2,7 +2,7 @@ use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -419,6 +419,19 @@ pub(super) fn prepare_with_relay(
     }
 }
 
+/// The directory [`require_writable_temp`] probes in: private (0700), unique
+/// per call (#16056 — a path keyed on the pid alone is one path for every
+/// concurrent caller in a process, and two of them remove or recreate each
+/// other's probe), and removed when the handle is dropped.
+fn temp_probe(temp_base: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("loom-temp-probe-")
+        // `tempfile` 3.27 creates with the process default unless told
+        // otherwise, which a umask of 022 makes world-readable.
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp_base)
+}
+
 /// Probe that [`temp_base`] can hold a private directory and a file in it
 /// (#14929). A full or read-only seat temp dir previously surfaced as a
 /// misleading `workspace Git fetch failed (…128)` or dirty-clone refusal;
@@ -427,13 +440,8 @@ pub(super) fn prepare_with_relay(
 /// directory as a fallback (the resolved base stays absolute — see
 /// [`crate::forge_etag_store::host_tmp_base`]).
 fn require_writable_temp(temp_base: &Path) -> Result<()> {
-    let probe = temp_base.join(format!("loom-temp-probe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&probe);
-    let probed = std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&probe)
-        .and_then(|()| std::fs::write(probe.join("writable"), b""));
-    let _ = std::fs::remove_dir_all(&probe);
+    let probed =
+        temp_probe(temp_base).and_then(|probe| std::fs::write(probe.path().join("writable"), b""));
     match probed {
         Ok(()) => Ok(()),
         Err(error) => bail!(
@@ -557,6 +565,7 @@ fn prepare_revision(
         borrow_published(&repo, &objects, fresh_clone)?;
     }
     git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
+    restore_evicted_tree(&repo)?;
     reap_finished_worktrees(&root, &repo, &args.repository, has_finished_pr, reaped)?;
     clean_worktrees(&root, &repo, &args.account)?;
     // Unpublished commits are only stranded when no branch names them:
@@ -1068,10 +1077,95 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             outcome.discarded.push(name.clone());
         }
     }
-    outcome.branches = unpublished_branches(&repo)?;
-    outcome.detached = stranded_heads(&repo)?;
-    outcome.dirty_worktrees = dirty_worktrees(root, &repo)?;
+    let remaining = inspect_recoverable_work(root, &repo)?;
+    outcome.branches = remaining.branches;
+    outcome.detached = remaining.detached;
+    outcome.dirty_worktrees = remaining.dirty_worktrees;
     Ok(outcome)
+}
+
+/// The clone-level unpublished/dirty state `accounts session recover` reports
+/// (#14030, #14458) and `seat-reclaim` consults before evicting an idle
+/// clone's working tree (#16005).
+pub(super) struct CloneRecoverableWork {
+    pub(super) branches: Vec<UnpublishedBranch>,
+    pub(super) detached: Vec<DetachedWork>,
+    pub(super) dirty_worktrees: Vec<DirtyWorktree>,
+}
+
+pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<CloneRecoverableWork> {
+    Ok(CloneRecoverableWork {
+        branches: unpublished_branches(repo)?,
+        detached: stranded_heads(repo)?,
+        dirty_worktrees: dirty_worktrees(root, repo)?,
+    })
+}
+
+/// Marker recording that `seat-reclaim` evicted this clone's working tree
+/// while keeping `.git` (#16005). Stored as a regular file under `.git/info/`
+/// (never a symlink, preserving [`private_metadata`]).
+pub(super) const TREE_EVICTED_MARKER: &str = ".git/info/loom-tree-evicted";
+
+pub(super) fn is_tree_evicted(repo: &Path) -> bool {
+    repo.join(TREE_EVICTED_MARKER).is_file()
+}
+
+/// Re-materialize an idle clone's working tree if `seat-reclaim` evicted it
+/// (#16005). Restores tracked files from `HEAD` without touching untracked
+/// files, then clears the marker before [`clean_worktrees`] runs.
+fn restore_evicted_tree(repo: &Path) -> Result<()> {
+    if !is_tree_evicted(repo) {
+        return Ok(());
+    }
+    if git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        git(repo, &["checkout", "--force", "HEAD"])?;
+    }
+    match std::fs::remove_file(repo.join(TREE_EVICTED_MARKER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Non-`.git` direct children of `repo` (#16005).
+pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(repo)? {
+        let entry = entry?;
+        if entry.file_name() != std::ffi::OsStr::new(".git") {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Evict `repo`'s checked-out working tree while keeping `.git` intact
+/// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
+/// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than
+/// misclassified as uncommitted deletions. Never follows symlinks.
+pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<u64> {
+    let bytes: u64 = entries
+        .iter()
+        .map(|p| crate::fs_util::tree_size_bytes(p))
+        .fold(0u64, u64::saturating_add);
+    crate::fs_util::write_atomic(
+        &repo.join(TREE_EVICTED_MARKER),
+        b"1\n",
+        crate::fs_util::AtomicOpts::default(),
+    )?;
+    for entry in entries {
+        if entry.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            continue;
+        }
+        let res = match std::fs::symlink_metadata(entry) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(entry),
+            Ok(_) => std::fs::remove_file(entry),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        res?;
+    }
+    Ok(bytes)
 }
 
 fn clone_state(path: &Path) -> Result<CloneState> {
@@ -1091,7 +1185,11 @@ fn clone_state(path: &Path) -> Result<CloneState> {
 }
 
 fn is_dirty(path: &Path) -> Result<bool> {
-    Ok(!git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty())
+    let evicted = is_tree_evicted(path);
+    let status = git(path, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    Ok(status
+        .lines()
+        .any(|line| !(evicted && line.starts_with(" D "))))
 }
 
 /// The local work a move must leave exactly as it found it: every branch tip,
@@ -1490,6 +1588,7 @@ const DIRTY_PATH_LIMIT: usize = 10;
 /// keeping each changed path on a single line. Both prefixes are literal in
 /// a quoted path, so status of any tracked edit is preserved verbatim.
 pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
+    let evicted = is_tree_evicted(path);
     let status = git(
         path,
         &[
@@ -1503,6 +1602,9 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     Ok(status
         .lines()
         .filter(|line| {
+            if evicted && line.starts_with(" D ") {
+                return false;
+            }
             !line.strip_prefix("?? ").is_some_and(|path| {
                 let path = path.strip_prefix('"').unwrap_or(path);
                 path.starts_with(".loom/lease-renew/") || path.starts_with(".cache/")
@@ -1775,6 +1877,76 @@ fn private_metadata(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// #16056: under plain `cargo test` every test shares one pid, so a probe
+/// path keyed on the pid alone is ONE path for every concurrent caller of
+/// `prepare()`, and two callers remove each other's probe (`EEXIST`, or a
+/// write into a directory the other just deleted). The probe path is unique
+/// per call, so concurrent callers on one base never touch the same directory.
+#[cfg(test)]
+mod temp_probe_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_callers_on_one_temp_base_never_share_a_probe_path() {
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 200;
+        let base = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(THREADS);
+        let failures: Vec<String> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut first_failure = None;
+                        for _ in 0..ITERATIONS {
+                            // Every iteration lines the callers up, so each
+                            // one overlaps the other seven's probe.
+                            start.wait();
+                            // Keep looping past a failure: a thread that
+                            // returned early would leave the rest waiting on
+                            // the barrier forever.
+                            if let Err(error) = require_writable_temp(base.path()) {
+                                first_failure.get_or_insert_with(|| error.to_string());
+                            }
+                        }
+                        first_failure
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().expect("a probing thread panicked"))
+                .collect()
+        });
+        assert!(
+            failures.is_empty(),
+            "{THREADS} concurrent callers x {ITERATIONS} probes on one base, {} failed: {}",
+            failures.len(),
+            failures.join("\n")
+        );
+        // A successful probe leaves nothing behind in the base.
+        let residue: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(residue, Vec::<String>::new(), "no probe residue is left behind");
+    }
+
+    /// The behaviour the unique path must not change: the probe is a private
+    /// (0700) directory, and it is gone once its handle is dropped.
+    #[test]
+    fn the_probe_is_a_private_directory_removed_with_its_handle() {
+        let base = tempfile::tempdir().unwrap();
+        let probe = temp_probe(base.path()).unwrap();
+        let path = probe.path().to_path_buf();
+        assert!(path.starts_with(base.path()) && path.is_dir(), "{}", path.display());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "the probe directory is private");
+        drop(probe);
+        assert!(!path.exists(), "the probe is removed afterwards");
+    }
 }
 
 #[cfg(test)]

@@ -46,6 +46,7 @@ fn workspace(idx: usize, inputs: &[DrawInput], cooldowns: StepCooldowns) -> Step
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
         workspace_idx: idx,
         cooldowns,
     };
