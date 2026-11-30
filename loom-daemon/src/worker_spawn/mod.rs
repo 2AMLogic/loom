@@ -15,7 +15,13 @@ pub mod launch_outcome;
 // #9473: route opted-in API-key profiles through the host's LLM gateway;
 // `pub(crate)` so the daemon's dispatch surfaces can call `guard_dispatch`.
 pub(crate) mod llm_gateway;
-mod opencode_version;
+// #14370: route a launch that names a registered OpenCode seat into that
+// seat's persistent container through the session-exec transport.
+pub(crate) mod opencode_seat;
+// `pub(crate)` since #14370: the OpenCode seat's image check
+// (`tokens_pool::opencode_seat::verify_image_cli`) admits an image's CLI
+// through the same parser the launch-time probe uses, never a second one.
+pub(crate) mod opencode_version;
 mod phase_run;
 mod profile_check;
 pub(crate) mod profiles;
@@ -997,6 +1003,67 @@ fn run_preflight(
         // Reads no secret yet; an opted-in profile it cannot route refuses.
         let gateway = llm_gateway::plan(&runtime, &selection, &config)
             .map_err(|e| e.or_stage(LaunchStage::GatewayPlan))?;
+
+        // #14370: a launch that names a registered OpenCode seat (the identity
+        // pair `LOOM_ACCOUNT_PROVIDER=opencode` + `LOOM_ACCOUNT_NAME`) runs in
+        // that seat's persistent container instead. Decided here — after
+        // admission and profile selection, before the ephemeral containment
+        // and prompt expansion below, both of which must happen inside the
+        // seat, against its own directories — and handed to the seat transport
+        // (`session-exec opencode-seat`), which re-runs this dispatcher inside
+        // the container exactly as the ephemeral shape re-runs it.
+        if let opencode_seat::Route::Seat(name) = opencode_seat::route(&runtime)? {
+            if gateway.is_some() {
+                return Err(LaunchError::config(
+                    "this launch names an OpenCode seat but its model profile is routed through \
+                     the LLM gateway, which a seat does not support yet; unset LOOM_ACCOUNT_PROVIDER \
+                     to launch on the host, or drop the profile from LOOM_LLM_GATEWAY_PROFILES \
+                     (#9473)",
+                )
+                .with_stage(LaunchStage::Containment));
+            }
+            // The credential must travel in the exec's process environment: a
+            // host-side substitution proxy would never be reached from the seat.
+            if selection.credential_proxy.is_some() {
+                return Err(LaunchError::config(
+                    "this launch names an OpenCode seat but its model profile turns on credential \
+                     substitution (credentialProxy), which a seat does not support: the credential \
+                     must travel in the exec's process environment. Unset LOOM_ACCOUNT_PROVIDER to \
+                     launch on the host",
+                )
+                .with_stage(LaunchStage::Containment));
+            }
+            // The seat holds its own login in its data directory; a host
+            // snapshot would be copied over it by the in-container provisioning.
+            if std::env::var_os("LOOM_NATIVE_AUTH_FILE").is_some_and(|value| !value.is_empty()) {
+                return Err(LaunchError::config(format!(
+                    "this launch names OpenCode seat {name:?} but LOOM_NATIVE_AUTH_FILE is set: \
+                     the seat holds its own login and an external snapshot would overwrite it. \
+                     Unset it, or launch on the host"
+                ))
+                .with_stage(LaunchStage::Containment));
+            }
+            let daemon =
+                crate::daemon_bin_resolve::resolve_daemon_bin().map_err(LaunchError::config)?;
+            let mut command =
+                opencode_seat::exec_command(&daemon, root, &selection, &args.args, &|name| {
+                    nonempty_env(name).is_some()
+                });
+            let mut log = attach_log(&mut command, options.log.as_deref())
+                .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
+            writeln!(
+                log,
+                "spawn-worker: opencode seat={name} (from LOOM_ACCOUNT_PROVIDER)\n\
+                 # LOOM_SEAT seat={name} container={} containment={}",
+                crate::tokens_pool::opencode_seat::container_name(&name),
+                crate::tokens_pool::opencode_seat::CONTAINMENT,
+            )
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+            log.flush().map_err(|e| {
+                LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+            })?;
+            return exec(command);
+        }
 
         // Per-sweep ephemeral containment (issue #8403). Decided here, after
         // admission and profile selection (so a misconfigured launch still

@@ -7,6 +7,7 @@ mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+mod opencode;
 mod owner;
 pub mod posture;
 pub mod refusal;
@@ -42,6 +43,9 @@ pub enum SessionExecCommand {
     Host(HostArgs),
     /// Run the Claude adapter in the host-selected account's persistent seat.
     ClaudeSeat(claude::Args),
+    /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
+    /// seat's persistent container (issue #14370).
+    OpenCodeSeat(opencode::Args),
     /// Linux container endpoint. Stdin is the lease, never worker input.
     Worker(WorkerArgs),
     /// May Codex run with its own sandbox off in this container? Checks the
@@ -88,6 +92,7 @@ impl SessionExecCommand {
                 Ok(0)
             }
             Self::ClaudeSeat(args) => claude::run(args),
+            Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),
             #[cfg(target_os = "linux")]

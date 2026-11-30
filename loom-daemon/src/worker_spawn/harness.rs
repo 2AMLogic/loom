@@ -99,7 +99,11 @@ impl Harness {
         // Explicit env > API-key pool > nothing; resolved upstream so the
         // secret has exactly one consumer (#8401).
         credential.apply(&mut command);
+        // #14370: inside an OpenCode seat the login is the seat's own
+        // (`auth.json` in its data home), so the host advice below is wrong there.
+        let seated = super::nonempty_env(crate::tokens_pool::opencode_seat::ACTIVE_ENV).is_some();
         if guarded
+            && !seated
             && credential.source == Source::None
             && std::env::var_os("LOOM_NATIVE_AUTH_FILE").is_none_or(|value| value.is_empty())
         {
