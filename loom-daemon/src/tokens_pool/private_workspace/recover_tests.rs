@@ -2022,7 +2022,7 @@ fn rebind_refuses_busy_held_firewalled_primary_and_unregistered_before_the_volum
         e.processes.get_mut(&env.config.container).unwrap().pop();
     });
     // Busy: a job holds the lease.
-    let held = lease::Lease::acquire(&env.dir).unwrap();
+    let held = super::tests::reacquire(&env.dir);
     let error = rebind(env.workspace.path(), "alice", OLD_URL, NEW_REPO, false).unwrap_err();
     assert!(error.downcast_ref::<AccountBusy>().is_some(), "{error:#}");
     drop(held);
@@ -3575,7 +3575,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
     std::fs::write(&command, "# Fixture Judge\n").unwrap();
     let locks = config.locks_dir();
     let registry = Arc::new(Mutex::new(SweepRegistry::new(config)));
-    let held = lease::Lease::acquire(&env.dir).expect("the abandoned selection is released");
+    let held = super::tests::reacquire(&env.dir);
     let request = StepSpawnRequest::new(7, StepRole::Judge);
     let first = registry.lock().unwrap().spawn_step(&request).unwrap_err();
     let second = SweepRegistry::spawn_step_unlocked(&registry, &request).unwrap_err();
