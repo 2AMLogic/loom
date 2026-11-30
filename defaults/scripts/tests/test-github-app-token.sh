@@ -744,6 +744,211 @@ else
 fi
 unset -f curl
 
+# ============================================================================
+# forge.githubApp.{appId,privateKeyPath} come from the config
+# _github_app_load_config already resolved (#15895). They used to go back
+# through the resolver's dotted-path getter, which merges the tier chain once
+# more per key and, when jq failed inside it, left the status non-zero but
+# $_GH_APP_LAST_ERROR empty -- the CLI envelope said "error" with no message.
+# ============================================================================
+echo "Testing forge.githubApp is read from the resolved config, once (#15895)..."
+
+unset LOOM_GITHUB_APP_ID LOOM_GITHUB_APP_KEY_PATH 2>/dev/null || true
+REAL_JQ="$(command -v jq)"
+
+# cfg_repo <name> <json> -> a non-git fixture root whose legacy tier
+# (.loom/config.json) is <json>.
+cfg_repo() {
+    local root="$WORK_DIR/15895-$1"
+    mkdir -p "$root/.loom"
+    printf '%s\n' "$2" > "$root/.loom/config.json"
+    echo "$root"
+}
+
+# cfg_probe <root> [owner] -> sources the library in a child with CFG_JQ_DIR
+# (a stub jq, when set) first on PATH and REPO_ROOT=<root>, calls
+# github_app_configured in an `|| rc=$?` context (the shape of every
+# production caller) and reports on stdout, one "[<value>]" field per line:
+# rc / id / key / last_error. Pass the App env vars to override config.
+cfg_probe() {
+    local root="$1" owner="${2:-}"
+    PATH="${CFG_JQ_DIR:+$CFG_JQ_DIR:}$PATH" REPO_ROOT="$root" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID="${LOOM_GITHUB_APP_ID-}" LOOM_GITHUB_APP_KEY_PATH="${LOOM_GITHUB_APP_KEY_PATH-}" \
+      bash -c '
+        source "$1"
+        rc=0
+        github_app_configured "$2" || rc=$?
+        printf "rc=[%s]\nid=[%s]\nkey=[%s]\nlast_error=[%s]\n" \
+          "$rc" "$_GH_APP_ID" "$_GH_APP_KEY_PATH" "${_GH_APP_LAST_ERROR:-}"
+      ' _ "$LIB_DIR/github-app-token.sh" "$owner" 2>/dev/null
+}
+
+# cfg_field <rc|id|key|last_error> <probe output> -> that field's value.
+cfg_field() {
+    sed -n "s/^$1=\[\(.*\)\]$/\1/p" <<<"$2"
+}
+
+RESOLVED_REPO="$(cfg_repo resolved "{\"forge\":{\"githubApp\":{\"appId\":\"99999\",\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+
+# The read matches the resolver's dotted-path getter: a scalar is stringified
+# (a numeric appId), null reads as absent, and a missing key leaves the
+# "not configured" statuses -- 1, the fallback -- exactly as before.
+probe_out="$(cfg_probe "$RESOLVED_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 0 && "$(cfg_field id "$probe_out")" == "99999" \
+      && "$(cfg_field key "$probe_out")" == "$KEY_PATH" ]]; then
+    pass "forge.githubApp is read from the resolved config (strings)"
+else
+    fail "forge.githubApp strings should resolve from the resolved config" "$probe_out"
+fi
+
+NUMERIC_REPO="$(cfg_repo numeric "{\"forge\":{\"githubApp\":{\"appId\":99999,\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+probe_out="$(cfg_probe "$NUMERIC_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 0 && "$(cfg_field id "$probe_out")" == "99999" ]]; then
+    pass "a numeric forge.githubApp.appId is stringified, as the getter prints it"
+else
+    fail "a numeric appId should read as its string form" "$probe_out"
+fi
+
+NULL_REPO="$(cfg_repo null "{\"forge\":{\"githubApp\":{\"appId\":null,\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+probe_out="$(cfg_probe "$NULL_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && -z "$(cfg_field id "$probe_out")" \
+      && "$(cfg_field last_error "$probe_out")" == *"github app not configured"* ]]; then
+    pass "a null forge.githubApp.appId reads as absent -> not configured (status 1)"
+else
+    fail "a null appId should read as absent and report not configured" "$probe_out"
+fi
+
+SCALAR_REPO="$(cfg_repo scalar '{"forge":"not-an-object"}')"
+probe_out="$(cfg_probe "$SCALAR_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && "$(cfg_field last_error "$probe_out")" == *"github app not configured"* ]]; then
+    pass "a path through a non-object reads as absent, not as a failure"
+else
+    fail "a non-object forge should read as absent and report not configured" "$probe_out"
+fi
+
+NOKEY_REPO="$(cfg_repo nokey '{"forge":{"githubApp":{"appId":"99999"}}}')"
+probe_out="$(cfg_probe "$NOKEY_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && "$(cfg_field last_error "$probe_out")" == *"private key path not configured"* ]]; then
+    pass "an absent forge.githubApp.privateKeyPath keeps the existing not-configured error"
+else
+    fail "a missing privateKeyPath should report the existing not-configured error" "$probe_out"
+fi
+
+# One resolve serves the whole call. This stub records each of the resolver's
+# final merges; the getter used to add one per key still missing after the
+# writer lookup, for an unlisted owner too.
+COUNT_BIN="$WORK_DIR/15895-count-bin"
+mkdir -p "$COUNT_BIN"
+cat >"$COUNT_BIN/jq" <<'STUB'
+#!/usr/bin/env bash
+# Pass-through jq that records each of the resolver's final merges.
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo merge >>"$MERGE_LOG" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$COUNT_BIN/jq"
+export REAL_JQ MERGE_LOG="$WORK_DIR/15895-merge.log"
+
+count_merges() {
+    : >"$MERGE_LOG"
+    CFG_JQ_DIR="$COUNT_BIN" cfg_probe "$@" >/dev/null
+    grep -c . "$MERGE_LOG" || true
+}
+
+for count_case in "" "someone-else"; do
+    merges="$(count_merges "$RESOLVED_REPO" "$count_case")"
+    if [[ "$merges" -eq 1 ]]; then
+        pass "one config resolve per call, owner='${count_case}' (the keys add none)"
+    else
+        fail "forge.githubApp must not be re-resolved per key, owner='${count_case}'" "merges=$merges, want 1"
+    fi
+done
+merges="$(LOOM_GITHUB_APP_ID=11111 LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" count_merges "$RESOLVED_REPO")"
+if [[ "$merges" -eq 0 ]]; then
+    pass "env-supplied id/key still short-circuit the config read (no resolve)"
+else
+    fail "env-supplied id/key should resolve no config" "merges=$merges, want 0"
+fi
+
+# A jq that lets the up-front resolve complete and refuses every later call
+# (exit $REFUSE_RC): the shape of the issue's probe, where the read failed
+# with a reason nobody set. The stub runs the resolver's final merge against
+# the real jq, then refuses each later call -- except the CLI's own envelope
+# emitters, whose program starts with "{status", so an envelope can still be
+# asserted.
+REFUSE_BIN="$WORK_DIR/15895-refuse-bin"
+mkdir -p "$REFUSE_BIN"
+cat >"$REFUSE_BIN/jq" <<'STUB'
+#!/usr/bin/env bash
+if [[ -s "$REFUSE_STATE" && "${@: -1}" != '{status'* ]]; then
+  echo "stub jq: call after the resolve refused" >&2
+  exit "${REFUSE_RC:-126}"
+fi
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo resolved >"$REFUSE_STATE" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$REFUSE_BIN/jq"
+export REFUSE_STATE="$WORK_DIR/15895-refuse-state" REFUSE_RC=126
+
+# refuse_case <owner> <key the reason must name> [env app id] -> a refused
+# read must come back non-zero, never 1 (the fallback status), with a
+# non-empty $_GH_APP_LAST_ERROR naming the key and the root.
+refuse_case() {
+    local owner="$1" key="$2" env_id="${3:-}" probe_out probe_rc probe_err
+    : >"$REFUSE_STATE"
+    probe_out="$(CFG_JQ_DIR="$REFUSE_BIN" LOOM_GITHUB_APP_ID="$env_id" cfg_probe "$RESOLVED_REPO" "$owner")"
+    probe_rc="$(cfg_field rc "$probe_out")"
+    probe_err="$(cfg_field last_error "$probe_out")"
+    if [[ -n "$probe_rc" && "$probe_rc" -ne 0 && "$probe_rc" -ne 1 && -n "$probe_err" \
+          && "$probe_err" == *"forge.githubApp.$key"* && "$probe_err" == *"$RESOLVED_REPO"* ]]; then
+        pass "a jq refusing after the resolve (exit $REFUSE_RC): non-zero, not 1, reason names forge.githubApp.$key (owner='$owner', env id='${env_id:-none}')"
+    else
+        fail "a failed forge.githubApp.$key read must set a reason and never return 1 (owner='$owner', env id='${env_id:-none}')" "$probe_out"
+    fi
+}
+refuse_case "" appId
+refuse_case acme appId
+# Only the key path is read when the env supplies the id: the reason must
+# name that read, not the one that was skipped.
+refuse_case "" privateKeyPath 11111
+# jq itself never exits 1 (that takes -e) but a wrapper can. Status 1 is
+# "not configured" to every caller -- the ambient-auth fallback (#15873) --
+# so a failed read must not arrive as 1 whatever jq returned.
+REFUSE_RC=1
+refuse_case "" appId
+
+# The same failure through the CLI: the envelope must carry the reason
+# instead of the empty message the issue observed -- and for a jq that exits
+# 1 it must still say "error", never "not_configured".
+# cli_refused <label> <cli args...> -> runs the CLI under the refusing jq.
+cli_refused() {
+    local label="$1" cli_out
+    shift
+    : >"$REFUSE_STATE"
+    cli_out=$(PATH="$REFUSE_BIN:$PATH" REPO_ROOT="$RESOLVED_REPO" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID='' LOOM_GITHUB_APP_KEY_PATH='' \
+      bash "$LIB_DIR/github-app-token.sh" "$@" 2>/dev/null)
+    if [[ "$(jq -r '.status' <<<"$cli_out")" == "error" \
+          && "$(jq -r '.message' <<<"$cli_out")" == *"forge.githubApp.appId"* ]]; then
+        pass "\`$label\` envelope carries the failed read's reason (jq exit $REFUSE_RC)"
+    else
+        fail "a failed forge.githubApp read (jq exit $REFUSE_RC) must report error with its reason, never not_configured" "$cli_out"
+    fi
+}
+for REFUSE_RC in 126 1; do
+    cli_refused status status
+    cli_refused "get-token acme/repo" get-token acme/repo
+done
+
+unset REAL_JQ MERGE_LOG REFUSE_STATE REFUSE_RC
+
 # --- Summary ---
 echo ""
 echo "────────────────────────────────"
