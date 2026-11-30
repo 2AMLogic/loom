@@ -281,7 +281,7 @@ pub(crate) fn verdict_reconcile(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
-    let outcome = gate::reconcile_until_visible(
+    let (outcome, reads) = gate::reconcile_until_visible(
         kind,
         sha,
         seen_opposite,
@@ -317,7 +317,10 @@ pub(crate) fn verdict_reconcile(
             std::process::exit(1)
         }
     }
-    let (line, code) = outcome.render();
+    // A comment only a re-read listed gets ` listed-after=N` appended (#16004):
+    // a suffix, so `post-verdict.sh`'s prefix matches are unaffected, and only
+    // on stdout — stderr noise before the line would break them.
+    let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
 }

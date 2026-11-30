@@ -28,7 +28,10 @@
 //!   **succeeds** without listing the caller's own comment is neither a failed
 //!   read nor a stable one: it is the forge's read-after-write lag (#15992),
 //!   answered as [`Reconciled::OwnNotVisible`] and re-read with a bounded
-//!   backoff by [`reconcile_until_visible`] before it is reported.
+//!   backoff by [`reconcile_until_visible`] before it is reported. A lag that
+//!   clears inside that backoff would otherwise look exactly like a first-read
+//!   listing, so the number of reads it took is rendered as a ` listed-after=N`
+//!   suffix on the quiet answers ([`Reconciled::render_after_reads`], #16004).
 //!
 //! - [`stale_read`] — before every approval (#12614, #12714). A trusted human
 //!   comment on the PR or a linked issue newer than the review's start, a
@@ -299,6 +302,24 @@ impl Reconciled {
             ),
         }
     }
+
+    /// [`Self::render`] for an answer that took `reads` listing reads to reach
+    /// (#16004). `reads > 1` means the caller's own comment was posted but a
+    /// re-read that succeeded did not list it until the `reads`-th read: the
+    /// forge's read-after-write lag, clearing inside [`reconcile_until_visible`]'s
+    /// wait — a case that otherwise leaves no trace, because the answer is a
+    /// plain `STABLE`. Only the two quiet answers ([`Self::Stable`],
+    /// [`Self::Prevails`]) carry ` listed-after=N`, so the wait constants can
+    /// be tuned on evidence; every other answer is loud already and stays
+    /// byte-identical, as does a first-read listing. The exit code never changes.
+    #[must_use]
+    pub fn render_after_reads(&self, reads: u32) -> (String, i32) {
+        let (line, code) = self.render();
+        if reads > 1 && matches!(self, Self::Stable | Self::Prevails(_)) {
+            return (format!("{line} listed-after={reads}"), code);
+        }
+        (line, code)
+    }
 }
 
 /// Arbitrate verdicts at one head that both passed their gate read before
@@ -383,7 +404,10 @@ pub fn reconcile(
 /// verdict. Every other outcome returns at once: a failed read stays
 /// [`Reconciled::Unread`] after the reader's own #14002 retry, unchanged.
 /// At most [`OWN_VISIBILITY_ATTEMPTS`] reads, never more than
-/// [`OWN_VISIBILITY_MAX_ADDED_WAIT`] of added wait.
+/// [`OWN_VISIBILITY_MAX_ADDED_WAIT`] of added wait. Returns the outcome and the
+/// 1-based number of the read that produced it (#16004): 1 unless a re-read
+/// was needed, which [`Reconciled::render_after_reads`] turns into the
+/// ` listed-after=N` suffix on a quiet answer.
 pub fn reconcile_until_visible(
     verdict: VerdictKind,
     sha: &str,
@@ -392,7 +416,7 @@ pub fn reconcile_until_visible(
     own_nonce: &str,
     mut read: impl FnMut() -> Option<Vec<Value>>,
     mut sleep: impl FnMut(Duration),
-) -> Reconciled {
+) -> (Reconciled, u32) {
     let arbitrate = |comments: Option<&[Value]>| {
         reconcile(verdict, sha, seen_opposite, seen_same_max_id, own_nonce, comments)
     };
@@ -403,7 +427,7 @@ pub fn reconcile_until_visible(
         outcome = arbitrate(read().as_deref());
         reads += 1;
     }
-    outcome
+    (outcome, reads)
 }
 
 /// An issue the PR closes or references, as the gate re-read it (#12614).
