@@ -167,7 +167,14 @@ impl host::Seat for OpenCodeSeat<'_> {
             })
             .filter_map(|m| m["Source"].as_str().map(Path::new))
             .collect();
-        seat::check_mount_sources(self.data, self.workspace, others.into_iter())?;
+        seat::check_mount_sources(
+            seat::SeatHomes {
+                data: self.data,
+                config: self.config,
+            },
+            self.workspace,
+            others.into_iter(),
+        )?;
         if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
             if !dir.is_empty() && posture::mounted(state, &dir) {
                 args.env.push("GH_CONFIG_DIR".into());

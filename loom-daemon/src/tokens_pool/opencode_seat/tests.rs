@@ -568,6 +568,46 @@ fn a_runner_without_seat_support_refuses_rather_than_building_another_kind_of_co
     assert!(!is_seat(root.path(), "alice"), "a refused create must not register the seat");
 }
 
+fn homes_of(data: &Path) -> SeatHomes<'static> {
+    let config: &'static Path =
+        Box::leak(data.parent().unwrap().join(CONFIG_SUBDIR).into_boxed_path());
+    let data: &'static Path = Box::leak(data.to_path_buf().into_boxed_path());
+    SeatHomes { data, config }
+}
+
+#[test]
+fn list_on_a_host_with_no_seat_root_is_empty() {
+    let (workspace, root) = fixture();
+    let missing = root.path().join("never-created");
+    let lifecycle = OpenCodeSeatLifecycle::new(
+        workspace.path(),
+        &missing,
+        FakeRunner::default().with_cli(Ok("1.19.6\n")),
+        None,
+    );
+    assert!(lifecycle.list().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_directory_is_refused() {
+    let (workspace, seats) = fixture();
+    let other = seats.path().join("bob").join(CONFIG_SUBDIR);
+    std::fs::create_dir_all(&other).unwrap();
+    let data = data_dir(seats.path(), "alice");
+    std::fs::create_dir_all(&data).unwrap();
+    let config = config_dir(seats.path(), "alice");
+    std::os::unix::fs::symlink(&other, &config).unwrap();
+    let homes = SeatHomes {
+        data: &data,
+        config: &config,
+    };
+    let err = check_mount_sources(homes, workspace.path(), std::iter::empty()).unwrap_err();
+    assert!(err.to_string().contains("aliases"), "{err}");
+    let err = ensure_seat_dirs(seats.path(), "alice").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+}
+
 #[test]
 #[serial_test::serial]
 fn a_mount_over_a_pool_or_the_seat_state_is_refused() {
@@ -576,25 +616,26 @@ fn a_mount_over_a_pool_or_the_seat_state_is_refused() {
     std::fs::create_dir_all(&data).unwrap();
     let ws = workspace.path();
     let unrelated = tempfile::tempdir().unwrap();
-    assert!(check_mount_sources(&data, ws, [unrelated.path()].into_iter()).is_ok());
+    assert!(check_mount_sources(homes_of(&data), ws, [unrelated.path()].into_iter()).is_ok());
     // No pool anywhere: the per-repo fallback path is a phantom, and the
     // workspace itself stays mountable.
     assert!(
-        check_mount_sources(&data, ws, [ws].into_iter()).is_ok(),
+        check_mount_sources(homes_of(&data), ws, [ws].into_iter()).is_ok(),
         "a host with no token pool must still mount its workspace"
     );
     // The seat state tree itself: another seat, an ancestor, the seat's own
     // sibling — none may be mounted back in through any other mount.
-    let err = check_mount_sources(&data, ws, [seats.path()].into_iter()).unwrap_err();
+    let err = check_mount_sources(homes_of(&data), ws, [seats.path()].into_iter()).unwrap_err();
     assert!(err.to_string().contains("overlapping seat state"), "{err}");
-    let err = check_mount_sources(&data, ws, [seats.path().join("beta").as_path()].into_iter())
-        .unwrap_err();
+    let err =
+        check_mount_sources(homes_of(&data), ws, [seats.path().join("beta").as_path()].into_iter())
+            .unwrap_err();
     assert!(err.to_string().contains("overlapping seat state"), "{err}");
     // The effective Claude pool inside the mounted workspace.
     let pool = ws.join(".loom").join("tokens");
     std::fs::create_dir_all(&pool).unwrap();
     std::fs::write(pool.join("x.token"), "sk-ant-oat-FAKE").unwrap();
-    let err = check_mount_sources(&data, ws, [ws].into_iter()).unwrap_err();
+    let err = check_mount_sources(homes_of(&data), ws, [ws].into_iter()).unwrap_err();
     assert!(err.to_string().contains("credential pool"), "{err}");
     // A shared API-key pool is shielded like the Claude one.
     std::env::set_var(
@@ -602,11 +643,11 @@ fn a_mount_over_a_pool_or_the_seat_state_is_refused() {
         unrelated.path().join("api-keys"),
     );
     std::fs::create_dir_all(unrelated.path().join("api-keys")).unwrap();
-    let err = check_mount_sources(&data, ws, [unrelated.path()].into_iter()).unwrap_err();
+    let err = check_mount_sources(homes_of(&data), ws, [unrelated.path()].into_iter()).unwrap_err();
     std::env::remove_var(crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV);
     assert!(err.to_string().contains("credential pool"), "{err}");
     let inner = ws.join(".loom");
-    assert!(check_mount_sources(&data, ws, [inner.as_path()].into_iter()).is_err());
+    assert!(check_mount_sources(homes_of(&data), ws, [inner.as_path()].into_iter()).is_err());
 }
 
 #[test]

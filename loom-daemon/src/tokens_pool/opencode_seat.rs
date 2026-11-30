@@ -50,7 +50,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 
 use super::account_registry::validate_name;
@@ -270,17 +270,19 @@ pub fn opencode_seat_run_args(
 /// unmountable: an OpenCode seat's host need not run a Claude pool at all
 /// (the Claude seat's host does, so its check keeps the strict form).
 pub(crate) fn check_mount_sources<'a>(
-    data: &Path,
+    homes: SeatHomes<'_>,
     workspace: &Path,
     others: impl Iterator<Item = &'a Path>,
 ) -> Result<()> {
     use crate::workspace_registry::normalize_path;
-    let seat_root = data
+    let seat_dir = homes
+        .data
         .parent()
-        .and_then(Path::parent)
+        .context("invalid OpenCode seat data directory")?;
+    let seat_root = seat_dir
+        .parent()
         .context("invalid OpenCode seat data directory")?;
     let root = normalize_path(seat_root);
-    let registered = root.join(data.strip_prefix(seat_root)?);
     let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     // Every pool that could supply a credential is protected, not only the
     // shared ones: a populated legacy pool in a workspace outside Git resolves
@@ -292,10 +294,21 @@ pub(crate) fn check_mount_sources<'a>(
         .filter(|path| path.exists())
         .map(|path| normalize_path(&path))
         .collect();
-    if normalize_path(data) != registered || pools.iter().any(|dir| overlaps(dir, &registered)) {
-        bail!(
-            "OpenCode seat data directory aliases another directory or overlaps a credential pool"
-        );
+    // Both state directories are RW binds, so each must be the seat's own
+    // directory, not an alias (symlink) of another seat or a credential pool.
+    ensure!(
+        homes.config.parent() == Some(seat_dir) && homes.config != homes.data,
+        "OpenCode seat config directory is not beside its data directory"
+    );
+    for dir in [homes.data, homes.config] {
+        let registered = root.join(dir.strip_prefix(seat_root)?);
+        if normalize_path(dir) != registered || pools.iter().any(|pool| overlaps(pool, &registered))
+        {
+            bail!(
+                "OpenCode seat state directory {} aliases another directory or overlaps a credential pool",
+                dir.display()
+            );
+        }
     }
     for source in others {
         let source = normalize_path(source);
@@ -325,7 +338,7 @@ pub fn docker_create_seat(
 ) -> Result<()> {
     let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
     check_mount_sources(
-        homes.data,
+        homes,
         workspace,
         mounts
             .roots
@@ -529,8 +542,26 @@ impl<R: ContainerRunner> OpenCodeSeatLifecycle<R> {
     /// # Errors
     /// The seat-state root cannot be read, or Docker cannot be asked.
     pub fn list(&self) -> Result<Vec<SeatStatus>> {
-        let mut names: Vec<String> = std::fs::read_dir(&self.seat_root)
-            .with_context(|| format!("cannot read seat state root {}", self.seat_root.display()))?
+        let entries = match std::fs::read_dir(&self.seat_root) {
+            Ok(entries) => entries,
+            // A host that never started a seat has no root yet. A dangling
+            // symlink still fails closed (its `symlink_metadata` succeeds).
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        self.seat_root.symlink_metadata(),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot read seat state root {}", self.seat_root.display())
+                })
+            }
+        };
+        let mut names: Vec<String> = entries
             .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
             .collect::<std::io::Result<_>>()
             .context("cannot read seat state root")?;
@@ -586,6 +617,10 @@ fn check_workspace_match(name: &str, state: &ContainerState, requested: &Path) -
 fn ensure_seat_dirs(root: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
     let (data, config) = (data_dir(root, name), config_dir(root, name));
     for dir in [&data, &config] {
+        // `set_permissions` follows symlinks: never chmod or mount an alias.
+        if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!("seat state directory {} is a symlink; refusing to use it", dir.display());
+        }
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create seat state directory {}", dir.display()))?;
     }

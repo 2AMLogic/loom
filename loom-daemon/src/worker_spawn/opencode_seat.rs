@@ -153,8 +153,28 @@ pub(crate) fn exec_command(
     // `spawn-worker.sh` it re-runs inside the seat itself, from this same
     // workspace, so the script path must not also travel as an argument.
     command.arg("--");
-    command.args(args);
+    command.args(without_log_option(args));
     command
+}
+
+/// The worker arguments minus `--log <path>` / `--log=<path>`. The host
+/// launcher already points this transport's stdout/stderr at the log, so the
+/// in-container `spawn-worker` must write to its inherited streams: a second
+/// open of a host path inside the container would write to its private
+/// filesystem (or fail outright) and starve the host's start-time telemetry.
+fn without_log_option(args: &[OsString]) -> Vec<&OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--log") => {
+                iter.next();
+            }
+            Some(text) if text.starts_with("--log=") => {}
+            _ => out.push(arg),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -276,6 +296,30 @@ mod tests {
         ] {
             assert_eq!(error.stage, Some(LaunchStage::Containment));
         }
+    }
+
+    #[test]
+    fn the_log_option_is_not_forwarded_into_the_seat() {
+        let args: Vec<OsString> = [
+            "-p",
+            "hi",
+            "--log",
+            "/tmp/run.log",
+            "--model",
+            "m",
+            "--log=/x",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let kept: Vec<_> = without_log_option(&args);
+        assert_eq!(
+            kept,
+            ["-p", "hi", "--model", "m"]
+                .map(OsString::from)
+                .iter()
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
