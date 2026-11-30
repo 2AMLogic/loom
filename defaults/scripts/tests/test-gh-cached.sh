@@ -613,6 +613,9 @@ stall_expires_once "gh api --method POST (control)" api repos/o/r/releases --met
 # write that must get no retry — same as the separated forms above.
 stall_expires_once "gh api --field=body=x (joined form)" api repos/o/r/issues/42/comments --field=body=x
 stall_expires_once "gh api -fbody=x (shorthand-joined form)" api repos/o/r/issues/42/comments -fbody=x
+stall_expires_once "gh api -iXPOST (bundled -i, #16061)" api repos/o/r/releases -iXPOST
+stall_expires_once "gh api -ifbody=x (bundled -i, #16061)" api repos/o/r/issues/42/comments -ifbody=x
+stall_expires_once "gh api -iFbody=@- (bundled -i, #16061)" api repos/o/r/issues/42/comments -iFbody=@-
 
 # A genuine read still gets its one bounded retry.
 stall_retries_once() {  # <label> <args...>
@@ -626,6 +629,7 @@ stall_retries_once() {  # <label> <args...>
 }
 stall_retries_once "gh issue view" issue view 4242 --json labels
 stall_retries_once "gh api with no method flag" api repos/o/r/issues/42/comments
+stall_retries_once "gh api -iXGET (bundled -i, GET stays a read)" api repos/o/r/issues/42 -iXGET
 
 # Classification (#14011, #16049), asserted directly against the wrapper
 # module. ONE allow-list — is_read_invocation — decides both the retry policy
@@ -662,6 +666,12 @@ writes = [
     ["api", "repos/o/r/releases", "-Xpost"],
     ["api", "repos/o/r/releases", "--method=DELETE"],
     ["api", "repos/o/r/releases", "--method"],
+    ["api", "repos/o/r/releases", "-iXPOST"],
+    ["api", "repos/o/r/releases", "-iiXPOST"],
+    ["api", "repos/o/r/releases", "-iX", "POST"],
+    ["api", "repos/o/r/releases", "-i", "--method", "POST"],
+    ["api", "repos/o/r/issues/42/comments", "-ifbody=x"],
+    ["api", "repos/o/r/issues/42/comments", "-iFbody=@-"],
     ["api", "repos/o/r/issues/42/comments", "--input", "body.json"],
     ["api", "repos/o/r/issues/42/comments", "--input=body.json"],
     ["api", "repos/o/r/issues/42/comments", "-X", "GET", "--input", "body.json"],
@@ -684,6 +694,10 @@ reads = [
     ["api", "repos/o/r/issues/42", "--method", "get"],
     ["api", "repos/o/r/issues/42/comments?page=2", "--paginate"],
     ["api", "repos/o/r/issues/42", "-i"],
+    ["api", "repos/o/r/issues/42", "-iXGET"],
+    ["api", "repos/o/r/issues/42", "-iX", "GET"],
+    ["api", "repos/o/r/issues/42", "-i", "--method", "GET"],
+    ["api", "repos/o/r/issues/42", "-HiXPOST"],
     ["api", "repos/o/r/issues/42", "-H", "Accept: application/vnd.github+json", "--jq", ".number"],
     ["pr", "list", "--state", "open"],
     ["issue", "view", "42", "--json", "labels"],
@@ -711,7 +725,7 @@ if bad:
     print("; ".join(bad))
     sys.exit(1)
 PY
-assert_eq "0" "$?" "one read allow-list classifies fields (separated, joined and shorthand-joined), non-GET method forms, --input and unknown subcommands as non-reads on BOTH predicates; GET-shaped API reads and view/list stay reads (#14011, #16049, #16059)"
+assert_eq "0" "$?" "one read allow-list classifies fields (separated, joined, shorthand-joined and bundled behind -i), non-GET method forms (separated, joined and bundled behind -i), --input and unknown subcommands as non-reads on BOTH predicates; GET-shaped API reads (bundled behind -i or not) and view/list stay reads (#14011, #16049, #16059, #16061)"
 
 # The SAME classifier decides cacheability: a shape that is not positively a
 # read is never cached either, while the GET-shaped control still is. A stub
@@ -742,11 +756,17 @@ not_cached "gh api --method=POST" api repos/o/r/releases --method=POST
 not_cached "gh api --input body.json" api repos/o/r/issues/42/comments --input body.json
 not_cached "gh api --field=body=x (joined form)" api repos/o/r/issues/42/comments --field=body=x
 not_cached "gh api -fbody=x (shorthand-joined form)" api repos/o/r/issues/42/comments -fbody=x
+not_cached "gh api -iXPOST (bundled -i, #16061)" api repos/o/r/releases -iXPOST
+not_cached "gh api -ifbody=x (bundled -i, #16061)" api repos/o/r/issues/42/comments -ifbody=x
 not_cached "gh workflow run build.yml" workflow run build.yml
 reset_cache
 ghc_ok api repos/o/r/issues/42 --method=GET >/dev/null
 ghc_ok api repos/o/r/issues/42 --method=GET >/dev/null
 assert_eq "1" "$(call_count)" "gh api --method=GET (control): cached as before (second call is a hit)"
+reset_cache
+ghc_ok api repos/o/r/issues/42 -iXGET >/dev/null
+ghc_ok api repos/o/r/issues/42 -iXGET >/dev/null
+assert_eq "1" "$(call_count)" "gh api -iXGET (bundled -i, GET control, #16061): cached as before (second call is a hit)"
 
 # A read that stalls ONCE then succeeds: the retry returns the good output.
 FLAKY_DIR="$TMP_ROOT/flakybin"

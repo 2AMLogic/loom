@@ -59,6 +59,7 @@
 //! `LOOM_FACADE_CWD_ROUTING=0` disables derivation; `LOOM_READ_ROUTING=legacy`
 //! disables it with everything else W4 added. Both are read on every call.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
@@ -225,13 +226,21 @@ pub(crate) fn asker_dependent_path(path: &str) -> bool {
 
 /// The HTTP method a `gh api` argv sends: `-X` / `--method` when given,
 /// else `POST` when it carries a body (`-f`, `-F`, `--field`,
-/// `--raw-field`, `--input` — `gh api`'s own default), else `GET`.
+/// `--raw-field`, `--input` — `gh api`'s own default), else `GET`. A flag
+/// bundled behind the boolean `-i` (`-iXPOST`, `-ifbody=x`) counts as if it
+/// were spelled on its own (#16061).
 fn api_method(rest: &[String]) -> String {
     let mut method = None;
     let mut body = false;
     let mut i = 0;
     while i < rest.len() {
-        let a = rest[i].as_str();
+        let a = match rest[i].strip_prefix('-') {
+            Some(cluster) if cluster.len() > 1 && cluster.starts_with('i') => {
+                Cow::Owned(format!("-{}", cluster.trim_start_matches('i')))
+            }
+            _ => Cow::Borrowed(rest[i].as_str()),
+        };
+        let a = a.as_ref();
         if a == "-X" || a == "--method" {
             method = rest.get(i + 1).map(|m| m.to_ascii_uppercase());
             i += 2;

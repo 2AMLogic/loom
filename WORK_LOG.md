@@ -18,6 +18,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16066**: feat(merge-queue): add `forecast`, a read-only rehearsal of the live queue
+- **Issue #16047** (closed): Expose a read-only conflict forecast for the live merge queue
 - **PR #16064**: fix(private_workspace): make the seat temp probe path unique per call
 - **PR #16062**: fix: classify joined gh api field-flag forms (--field=k=v, -fk=v) as non-reads in gh-cached
 - **Issue #16059** (closed): gh-cached: api_is_read still misses joined field-flag forms (--field=k=v, -fk=v), so such a write is cached and retried

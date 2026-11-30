@@ -448,9 +448,12 @@ def api_is_read(args: list[str]) -> bool:
     field flag (literal `-f`/`--raw-field`, typed `-F`/`--field`, #14011) in
     every spelling gh accepts, separated (`-f k=v`), joined (`--field=k=v`) or
     shorthand-joined (`-fk=v`, `-Fk=@-`; #16059), an `--input` body, or a
-    method flag with no value. Real `gh` switches to POST when fields or
-    `--input` are present even without a method flag."""
+    method flag with no value. Either flag is still seen when bundled behind
+    the boolean `-i` (`-iXPOST`, `-ifbody=x`; #16061). Real `gh` switches to
+    POST when fields or `--input` are present even without a method flag."""
     for i, arg in enumerate(args):
+        while arg.startswith("-i") and len(arg) > 2:
+            arg = "-" + arg[2:]
         if arg in ("-X", "--method"):
             if i + 1 >= len(args) or args[i + 1].upper() != "GET":
                 return False
