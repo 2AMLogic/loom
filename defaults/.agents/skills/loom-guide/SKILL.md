@@ -852,6 +852,7 @@ check_and_unblock() {
   # Pull requests (#8925): a SEPARATE enumeration (`gh issue list` never
   # surfaces a PR) — see "Problem: Stuck Blocked Issues".
   check_and_unblock_prs
+  guide_stack_roots                # #15970: a stack whose root cannot progress -> the root gets an owner
   convert_awaiting_revision_parks  # #10936: unnamed awaiting-revision parks -> revise path
   release_due_transient_parks      # #13606: expired `--transient` parks release by `until`
 }

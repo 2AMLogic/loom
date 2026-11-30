@@ -266,6 +266,17 @@ else
     fail "the sweep must skip on exit 5: $(cat "$CALLS") $SWEEP_OUT"
 fi
 
+echo "Test 14: the shipped cycle driver reaches guide_stack_roots (judge #15994 finding 1)"
+for f in "$GUIDE_MD" "$PROMPT_DIR/../../../.agents/skills/loom-guide/SKILL.md"; do
+    [[ -f "$f" ]] || continue
+    DRIVER="$(sed -n '/^check_and_unblock() {$/,/^}$/p' "$f")"
+    if grep -qE '^[[:space:]]+guide_stack_roots([[:space:]]|$)' <<<"$DRIVER"; then
+        pass "check_and_unblock invokes guide_stack_roots ($(basename "$f"))"
+    else
+        fail "check_and_unblock never calls guide_stack_roots ($f)"
+    fi
+done
+
 echo
 echo "$TESTS_RUN tests, $TESTS_FAILED failed"
 [[ "$TESTS_FAILED" -eq 0 ]]

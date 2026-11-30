@@ -248,7 +248,6 @@ OUT=$(run_part1c 12)
 assert_contains "$OUT" "REACHED-PART-2" "the root of a healthy stack reaches Part 2"
 assert_lacks "$OUT" "SKIP #12" "the root is not skipped as stacked on itself"
 assert_contains "$OUT" "#12 IS the root of its stack" "says it is the root"
-OUT=$(run_part1c 44)
 STACK_LINE="${STACK_LINE/pr=12/pr=44}"
 OUT=$(run_part1c 44)
 assert_lacks "$OUT" "REACHED-PART-2" "a member of that same stack is still skipped"

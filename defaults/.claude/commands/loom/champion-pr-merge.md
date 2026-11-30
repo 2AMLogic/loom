@@ -297,7 +297,7 @@ case "$PR_STACK" in
     else
       echo "SKIP #$PR_NUMBER: stacked on root #$PR_STACK_ROOT (root: $PR_STACK_ROOT_STATE, lane: $PR_STACK_LANE) — merges after the root lands and the base is retargeted"
       continue   # single-PR step: outcome=skipped reason=janitor_rc3
-    fi ;;   # single-PR step: outcome=skipped reason=janitor_rc3
+    fi ;;
   unreadable) continue ;;   # the helper said why; nothing merged, retry next tick
 esac
 # no-stack, or a legacy daemon without the verb: on to Part 2.
