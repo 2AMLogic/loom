@@ -149,8 +149,10 @@ pub(crate) fn exec_command(
     for name in names {
         command.arg("--env").arg(name);
     }
+    // Only the original worker arguments: the transport names the
+    // `spawn-worker.sh` it re-runs inside the seat itself, from this same
+    // workspace, so the script path must not also travel as an argument.
     command.arg("--");
-    command.arg(workspace.join(".loom/scripts/spawn-worker.sh"));
     command.args(args);
     command
 }
@@ -320,6 +322,10 @@ mod tests {
         );
         assert!(!argv[..split].iter().any(|a| a.contains('=')), "a value reached argv");
         assert!(!argv[..split].contains(&"UNSET_KEY".to_string()));
-        assert_eq!(argv[split + 1..], ["/ws/.loom/scripts/spawn-worker.sh", "-p", "hello"]);
+        assert_eq!(
+            argv[split + 1..],
+            ["-p", "hello"],
+            "the script path is the transport's to name, never an argument"
+        );
     }
 }

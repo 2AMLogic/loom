@@ -577,6 +577,12 @@ fn a_mount_over_a_pool_or_the_seat_state_is_refused() {
     let ws = workspace.path();
     let unrelated = tempfile::tempdir().unwrap();
     assert!(check_mount_sources(&data, ws, [unrelated.path()].into_iter()).is_ok());
+    // No pool anywhere: the per-repo fallback path is a phantom, and the
+    // workspace itself stays mountable.
+    assert!(
+        check_mount_sources(&data, ws, [ws].into_iter()).is_ok(),
+        "a host with no token pool must still mount its workspace"
+    );
     // The seat state tree itself: another seat, an ancestor, the seat's own
     // sibling — none may be mounted back in through any other mount.
     let err = check_mount_sources(&data, ws, [seats.path()].into_iter()).unwrap_err();
@@ -589,6 +595,15 @@ fn a_mount_over_a_pool_or_the_seat_state_is_refused() {
     std::fs::create_dir_all(&pool).unwrap();
     std::fs::write(pool.join("x.token"), "sk-ant-oat-FAKE").unwrap();
     let err = check_mount_sources(&data, ws, [ws].into_iter()).unwrap_err();
+    assert!(err.to_string().contains("credential pool"), "{err}");
+    // A shared API-key pool is shielded like the Claude one.
+    std::env::set_var(
+        crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV,
+        unrelated.path().join("api-keys"),
+    );
+    std::fs::create_dir_all(unrelated.path().join("api-keys")).unwrap();
+    let err = check_mount_sources(&data, ws, [unrelated.path()].into_iter()).unwrap_err();
+    std::env::remove_var(crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV);
     assert!(err.to_string().contains("credential pool"), "{err}");
     let inner = ws.join(".loom");
     assert!(check_mount_sources(&data, ws, [inner.as_path()].into_iter()).is_err());

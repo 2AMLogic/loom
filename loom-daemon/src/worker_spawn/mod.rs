@@ -1024,7 +1024,11 @@ fn run_preflight(
             }
             // The credential must travel in the exec's process environment: a
             // host-side substitution proxy would never be reached from the seat.
-            if selection.credential_proxy.is_some() {
+            // Armed exactly when the uncontained path would arm one
+            // (`egress_proxy::prepare_scoped`): the toggle on, and a profile
+            // that declares a proxy. A declaration under a flag-off toggle is
+            // not an armed proxy and must not refuse the seat.
+            if egress_proxy::enabled(&config) && selection.credential_proxy.is_some() {
                 return Err(LaunchError::config(
                     "this launch names an OpenCode seat but its model profile turns on credential \
                      substitution (credentialProxy), which a seat does not support: the credential \

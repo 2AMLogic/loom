@@ -45,6 +45,11 @@ pub enum SessionExecCommand {
     ClaudeSeat(claude::Args),
     /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
     /// seat's persistent container (issue #14370).
+    ///
+    /// Named `opencode-seat` explicitly: clap's kebab-casing of the variant
+    /// would spell it `open-code-seat`, and `worker_spawn::opencode_seat`
+    /// execs this verb by name.
+    #[command(name = "opencode-seat")]
     OpenCodeSeat(opencode::Args),
     /// Linux container endpoint. Stdin is the lease, never worker input.
     Worker(WorkerArgs),

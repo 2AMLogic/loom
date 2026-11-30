@@ -263,6 +263,12 @@ pub fn opencode_seat_run_args(
 /// host's pools or another seat, even through an ancestor or a symlink. The
 /// seat's own data and config directories are the only allowed binds from
 /// the seat-state tree.
+///
+/// Only a pool directory that **exists** is shielded. `resolve_tokens_dir`
+/// falls back to the per-repo path when no pool holds a token, and that
+/// phantom — no directory, no credential — must not make every workspace
+/// unmountable: an OpenCode seat's host need not run a Claude pool at all
+/// (the Claude seat's host does, so its check keeps the strict form).
 pub(crate) fn check_mount_sources<'a>(
     data: &Path,
     workspace: &Path,
@@ -283,6 +289,7 @@ pub(crate) fn check_mount_sources<'a>(
         .into_iter()
         .chain(std::iter::once(super::paths::resolve_tokens_dir(workspace)))
         .chain(crate::api_keys_pool::paths::shared_api_keys_dir())
+        .filter(|path| path.exists())
         .map(|path| normalize_path(&path))
         .collect();
     if normalize_path(data) != registered || pools.iter().any(|dir| overlaps(dir, &registered)) {
