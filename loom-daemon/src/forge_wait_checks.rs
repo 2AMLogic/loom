@@ -228,8 +228,8 @@ impl Clock for RealClock {
 pub struct Opts {
     pub timeout: Duration,
     pub required_only: bool,
-    /// `--settle-red` (#12011): no RED while a check in a failing check's run
-    /// is still pending (#15946).
+    /// `--settle-red` (#12011): a RED waits while anything is pending only if
+    /// a failing check has no Actions run id (#15946); see [`verdict::decide_settled`].
     pub settle_red: bool,
     /// Base branch for the required-context lookup in SHA mode; `None` =
     /// the repository's default branch.
@@ -355,7 +355,8 @@ struct State {
     /// check-runs only and never asks again.
     statuses_denied: Option<String>,
     /// `--settle-red`: failures already seen on the latest poll while the
-    /// run was still going, for the stderr note on `TIMEOUT`.
+    /// decision was still `Pending` (every failing check, not only those no
+    /// Actions read can address), for the stderr note on `TIMEOUT`.
     early_red: Vec<String>,
     notes: Vec<String>,
 }
