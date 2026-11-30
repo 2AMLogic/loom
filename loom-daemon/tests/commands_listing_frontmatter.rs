@@ -113,6 +113,7 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "judge-ci-red",
     "orphan-stack-replacement",
     "probe-protocol",
+    "resync-pr-upstream-defects",
 ];
 
 fn commands_dir() -> PathBuf {

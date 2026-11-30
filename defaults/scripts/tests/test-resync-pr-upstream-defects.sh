@@ -14,13 +14,14 @@
 #
 # WHAT THIS SUITE DOES
 #
-# judge.md "Mechanical Resync PRs in a Consumer Repo" and doctor.md's matching
-# subsection each ship the SAME `resync_pr_scope()` classifier. Deliberately
-# not a prose-existence assertion: this suite
-#   1. extracts the classifier from each shipped file and RUNS it on fixture
+# resync-pr-upstream-defects.md ships the `resync_pr_scope()` classifier once;
+# judge.md and doctor.md only carry a load gate pointing at it (#16060: an
+# always-loaded section is a tax on every dispatch). Deliberately not a
+# prose-existence assertion: this suite
+#   1. extracts the classifier from the shared file and RUNS it on fixture
 #      change lists (hermetic git fixtures, no forge),
-#   2. asserts the two copies, and the two generated skill twins, are
-#      byte-identical, so the roles cannot drift apart again,
+#   2. asserts the generated skill twin matches it and that neither role
+#      carries a second copy, so the roles cannot drift apart again,
 #   3. asserts the classifier's surface table has not drifted from
 #      land-resync-commit.sh's is_resync_surface_path() -- the same parity the
 #      Rust resync_surface_parity_tests.rs already holds between the two
@@ -50,12 +51,14 @@ JUDGE_MD="$PROMPT_DIR/judge.md"
 DOCTOR_MD="$PROMPT_DIR/doctor.md"
 JUDGE_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
 DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
+SHARED_MD="$PROMPT_DIR/resync-pr-upstream-defects.md"
+SHARED_SKILL="$SKILLS_DIR/loom-resync-pr-upstream-defects/SKILL.md"
 LAND_RESYNC="$SCRIPTS_DIR/land-resync-commit.sh"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$JUDGE_MD" "$DOCTOR_MD" "$JUDGE_SKILL" "$DOCTOR_SKILL" "$LAND_RESYNC" "$RESYNC"; do
+for f in "$JUDGE_MD" "$DOCTOR_MD" "$JUDGE_SKILL" "$DOCTOR_SKILL" "$SHARED_MD" "$SHARED_SKILL" "$LAND_RESYNC" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
 
@@ -87,20 +90,19 @@ section_of() {
 # 1. Extract the shipped classifier and run it
 # =====================================================================
 echo "classifier"
-JUDGE_FN="$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')"
-DOCTOR_FN="$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')"
-if [[ -z "$JUDGE_FN" || -z "$DOCTOR_FN" ]]; then
-    echo "FATAL: could not extract resync_pr_scope() from judge.md and doctor.md" >&2
+SHARED_FN="$(fence_with "$SHARED_MD" 'resync_pr_scope() {')"
+if [[ -z "$SHARED_FN" ]]; then
+    echo "FATAL: could not extract resync_pr_scope() from resync-pr-upstream-defects.md" >&2
     exit 1
 fi
-pass "extracted the shipped resync_pr_scope() fence from judge.md and doctor.md"
-if ! bash -n <(printf '%s' "$JUDGE_FN"); then
+pass "extracted the shipped resync_pr_scope() fence from resync-pr-upstream-defects.md"
+if ! bash -n <(printf '%s' "$SHARED_FN"); then
     echo "FATAL: the shipped resync_pr_scope() block is not valid bash" >&2
     exit 1
 fi
 pass "the shipped resync_pr_scope() block parses as bash"
 # shellcheck disable=SC1090
-eval "$JUDGE_FN"
+eval "$SHARED_FN"
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-pr.XXXXXX")"
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
@@ -218,9 +220,8 @@ rm -f "$HEADROOT/.loom/resync-ignore"
 # 2. The two role copies, and the two skill twins, are the same code
 # =====================================================================
 echo "mirrors"
-assert_eq "$JUDGE_FN" "$DOCTOR_FN" "judge.md and doctor.md ship byte-identical resync_pr_scope() code"
-assert_eq "$JUDGE_FN" "$(fence_with "$JUDGE_SKILL" 'resync_pr_scope() {')" "the loom-judge skill twin carries the same classifier"
-assert_eq "$DOCTOR_FN" "$(fence_with "$DOCTOR_SKILL" 'resync_pr_scope() {')" "the loom-doctor skill twin carries the same classifier"
+assert_eq "$SHARED_FN" "$(fence_with "$SHARED_SKILL" 'resync_pr_scope() {')" "the shared skill twin carries the same classifier"
+assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')" "judge.md and doctor.md carry no copy of the classifier (one source, load-gated)"
 
 # =====================================================================
 # 3. Surface parity with land-resync-commit.sh
@@ -252,7 +253,7 @@ land_patterns() {
             print
         }' "$LAND_RESYNC" | tr '|' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
 }
-TABLE="$(table_patterns "$JUDGE_FN")" || exit 1
+TABLE="$(table_patterns "$SHARED_FN")" || exit 1
 LAND="$(land_patterns)"
 [[ -n "$LAND" ]] || { echo "FATAL: could not read is_resync_surface_path() from $LAND_RESYNC" >&2; exit 1; }
 # Two paths are resync output that land-resync-commit.sh's list does not name,
@@ -272,44 +273,47 @@ echo "prose"
 # however the paragraph is re-wrapped (code fences are compared verbatim
 # elsewhere, never flattened).
 flat() { tr '\n' ' ' <<<"$1" | tr -s ' '; }
-JSEC="$(flat "$(section_of "$JUDGE_MD" "$JUDGE_SECTION")")"
-DSEC="$(flat "$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")")"
-JSSEC="$(flat "$(section_of "$JUDGE_SKILL" "$JUDGE_SECTION")")"
-DSSEC="$(flat "$(section_of "$DOCTOR_SKILL" "$DOCTOR_SECTION")")"
-[[ -n "$JSEC" ]] || { echo "FATAL: judge.md lacks '$JUDGE_SECTION'" >&2; exit 1; }
-[[ -n "$DSEC" ]] || { echo "FATAL: doctor.md lacks '$DOCTOR_SECTION'" >&2; exit 1; }
-pass "judge.md and doctor.md each carry their section"
-assert_eq 1 "$(grep -cF "$JUDGE_SECTION" "$JUDGE_MD")" "the Judge rule appears once in judge.md"
-assert_eq 1 "$(grep -cF "$DOCTOR_SECTION" "$DOCTOR_MD")" "the Doctor rule appears once in doctor.md"
-assert_eq 1 "$(grep -cF "$JUDGE_SECTION" "$JUDGE_SKILL")" "the loom-judge skill twin carries the Judge section"
-assert_eq 1 "$(grep -cF "$DOCTOR_SECTION" "$DOCTOR_SKILL")" "the loom-doctor skill twin carries the Doctor section"
+SEC="$(flat "$(cat "$SHARED_MD")")"
+SSEC="$(flat "$(cat "$SHARED_SKILL")")"
+JGATE="$(flat "$(section_of "$JUDGE_MD" "$JUDGE_SECTION")")"
+DGATE="$(flat "$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")")"
+JSGATE="$(flat "$(section_of "$JUDGE_SKILL" "$JUDGE_SECTION")")"
+DSGATE="$(flat "$(section_of "$DOCTOR_SKILL" "$DOCTOR_SECTION")")"
+[[ -n "$JGATE" ]] || { echo "FATAL: judge.md lacks '$JUDGE_SECTION'" >&2; exit 1; }
+[[ -n "$DGATE" ]] || { echo "FATAL: doctor.md lacks '$DOCTOR_SECTION'" >&2; exit 1; }
+pass "judge.md and doctor.md each carry their load gate"
+assert_eq 1 "$(grep -cF "$JUDGE_SECTION" "$JUDGE_MD")" "the Judge gate appears once in judge.md"
+assert_eq 1 "$(grep -cF "$DOCTOR_SECTION" "$DOCTOR_MD")" "the Doctor gate appears once in doctor.md"
+for g in "$JGATE" "$DGATE" "$JSGATE" "$DSGATE"; do
+    assert_contains "$g" '`resync-pr-upstream-defects.md`' "each gate row names the shared file"
+    assert_contains "$g" 'chore: resync installed Loom surfaces' "each gate carries the title trigger"
+done
+# The gates stay small: the body lives in the shared file, not in the roles.
+assert_eq 0 "$([[ "$(wc -l <<<"$(section_of "$JUDGE_MD" "$JUDGE_SECTION")")" -le 12 ]]; echo $?)" "the Judge gate stays a few lines (load-gated, not always-loaded)"
+assert_eq 0 "$([[ "$(wc -l <<<"$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")")" -le 12 ]]; echo $?)" "the Doctor gate stays a few lines (load-gated, not always-loaded)"
+assert_eq 1 "$(grep -c '^\*\*Load when\*\*' "$SHARED_MD")" "the shared file states its load trigger once"
+assert_eq 1 "$(grep -cF '## Judge: approve' "$SHARED_MD")" "the shared file has one Judge disposition"
+assert_eq 1 "$(grep -cF '## Doctor: hand back with no push' "$SHARED_MD")" "the shared file has one Doctor disposition"
 
 for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'gh issue list -R 2AMLogic/loom --state all --search' \
               'create-issue.sh --repo 2AMLogic/loom --label loom:triage' \
-              'no linked issue: intentional' '--reviews-reconciled' '--overrules-prior'; do
-    assert_contains "$JSEC" "$needle" "judge.md: $needle"
-    assert_contains "$JSSEC" "$needle" "loom-judge skill: $needle"
+              'no linked issue: intentional' '--reviews-reconciled' '--overrules-prior' \
+              'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file'; do
+    assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
+    assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
 done
-for needle in 'RESYNC_PR_SCOPE=clean' '2AMLogic/loom' 'doctor-handback' 'disputed' \
-              'Do not route it to the operator' 'never pin the file'; do
-    assert_contains "$DSEC" "$needle" "doctor.md: $needle"
-    assert_contains "$DSSEC" "$needle" "loom-doctor skill: $needle"
-done
-# The two texts must point at each other, so a reader of either finds the other.
-assert_contains "$JSEC" 'doctor.md' "judge.md names Doctor's half of the rule"
-assert_contains "$DSEC" 'judge.md' "doctor.md names Judge's half of the rule"
-# The dry-run command the Judge is told to run carries the flags part 5 pins.
-JCMD="$(fence_with "$JUDGE_MD" 'resync-installed.sh --dry-run')"
-[[ -n "$JCMD" ]] || { echo "FATAL: judge.md does not prescribe the resync-installed.sh dry-run" >&2; exit 1; }
-assert_contains "$JCMD" 'resync-installed.sh --dry-run --output' "judge.md prescribes --dry-run --output (the only form legal from a linked worktree)"
-assert_contains "$JCMD" '--source "$REL"' "judge.md prescribes --source naming the release"
-assert_contains "$JCMD" ".[] | [.status, .filename] | @tsv" "judge.md feeds the classifier status+path from the paginated files endpoint"
-assert_contains "$JCMD" '--paginate' "judge.md fetches every page of the changed-file list"
-assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "judge.md proves the release is in upstream main history"
-assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "judge.md takes the release tree at the PR's own loom_commit"
-assert_eq "$JCMD" "$(fence_with "$DOCTOR_SKILL" 'resync-installed.sh --dry-run')" "the doctor skill twin prescribes the same dry-run"
-pass "judge.md pins the dry-run flags"
+# The dry-run command the roles are told to run carries the flags part 5 pins.
+JCMD="$(fence_with "$SHARED_MD" 'resync-installed.sh --dry-run')"
+[[ -n "$JCMD" ]] || { echo "FATAL: the shared file does not prescribe the resync-installed.sh dry-run" >&2; exit 1; }
+assert_contains "$JCMD" 'resync-installed.sh --dry-run --output' "prescribes --dry-run --output (the only form legal from a linked worktree)"
+assert_contains "$JCMD" '--source "$REL"' "prescribes --source naming the release"
+assert_contains "$JCMD" ".[] | [.status, .filename] | @tsv" "feeds the classifier status+path from the paginated files endpoint"
+assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file list"
+assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
+assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
+assert_eq "$JCMD" "$(fence_with "$SHARED_SKILL" 'resync-installed.sh --dry-run')" "the shared skill twin prescribes the same dry-run"
+pass "the shared file pins the dry-run flags"
 
 # =====================================================================
 # 5. The REAL resync-installed.sh dry-run, from a linked worktree
