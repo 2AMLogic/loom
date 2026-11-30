@@ -859,6 +859,13 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // pressure-gated deep pass, which then sees the bytes it freed.
     let _ = crate::git_tmp_reclaim::run_for(repo_root);
 
+    // #14952: agent-created per-ticket scratch roots
+    // (`loom-<ticket>-<role>.<random>`) at the top of the worktree volume,
+    // `$HOME`, `~/.cache` and `$TMPDIR`. Fail-closed gates (closed ticket,
+    // dead watch-pid, no open fds, 24h idle, clean+published worktrees),
+    // own 30-minute cooldown shared with the eager tier's call.
+    let _ = crate::scratch_root_reaper::schedule(repo_root);
+
     // #15968: the private-workspace seat walk on the reaper's own cadence.
     // The eager tier-1 trigger fires only below the free-space floor, so
     // with space free the seat volumes were never looked at, and by the

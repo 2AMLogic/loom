@@ -782,10 +782,21 @@ own_verdict_not_visible() {
   echo "$2. Do NOT re-run this command now: inside the lag its dedupe read is just as blind and would post a duplicate verdict comment. Wait ~2 min, then run only these (the labels only when the reconcile exits 0):" >&2
   printf '  loom-daemon forge verdict-reconcile %s --repo %s --verdict %s --sha %s --seen-opposite %s --seen-same-max-id %s --nonce %s &&\n  loom-daemon forge verdict-labels %s --repo %s --verdict %s%s\n' "$PR" "$REPO" "$VERDICT" "$SHA" "$SEEN_OPP" "$SEEN_SAME" "$NONCE" "$PR" "$REPO" "$VERDICT" "${VL_SHA_ARGS[*]+ --sha $SHA}" >&2
 }
+# #16004: the forge's read-after-write lag (#15992) that CLEARED inside the verb's
+# bounded re-reads — the re-read listed this caller's own verdict comment only on
+# read N ≥ 2. The verb's answer is then a plain STABLE / PREVAILS plus a
+# ` listed-after=N` suffix, so without this line the lag would leave no trace in
+# the transcript and OWN_VISIBILITY_* would stay sized from one incident.
+# $1 = the verb's answer, $2 = which reconcile gave it. Prints nothing without
+# the suffix, and never changes the outcome: the verdict proceeds as before.
+listed_after_lag() {
+  [[ "$1" =~ listed-after=([0-9]+) ]] || return 0
+  echo "post-verdict.sh: the $VERDICT verdict comment on PR #$PR was listed only on read ${BASH_REMATCH[1]} of the $2 reconcile (read-after-write lag on the forge, #16004)" >&2
+}
 SEEN_OPP=0 SEEN_SAME=0; [[ "$VG_OUT" =~ seen-opposite=([0-9]+) ]] && SEEN_OPP="${BASH_REMATCH[1]}"; [[ "$VG_OUT" =~ seen-same-max-id=([0-9]+) ]] && SEEN_SAME="${BASH_REMATCH[1]}"
 RC_RC=0; RC_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC_RC=$?
 case "$RC_RC:$RC_OUT" in
-  "0:LOOM-VERDICT-RECONCILE STABLE"*|"0:LOOM-VERDICT-RECONCILE PREVAILS"*) ;; # PREVAILS: our labels below win over a rival approval's
+  "0:LOOM-VERDICT-RECONCILE STABLE"*|"0:LOOM-VERDICT-RECONCILE PREVAILS"*) listed_after_lag "$RC_OUT" "post-write" ;; # PREVAILS: our labels below win over a rival approval's
   "12:LOOM-VERDICT-RECONCILE DUPLICATE"*) echo "post-verdict.sh: an identical $VERDICT verdict landed first on PR #$PR at $SHA; this duplicate comment was withdrawn and no labels were touched (#10581): $RC_OUT" >&2; exit 0 ;;
   "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC_OUT" ;;
   # Same UNREAD family as a failed read below, but the comment IS posted: never advise re-running this command for it (#15992).
@@ -805,7 +816,7 @@ VL_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$
 if [[ "$VERDICT" == "approved" ]]; then
   RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC2_RC=$?
   case "$RC2_RC:$RC2_OUT" in
-    "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) ;;
+    "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) listed_after_lag "$RC2_OUT" "post-label" ;;
     "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC2_OUT" ;;
     *) WITHDRAWN="loom:pr was withdrawn; the approval is NOT live"
        DEL_RC=0

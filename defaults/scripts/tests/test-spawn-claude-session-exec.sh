@@ -178,6 +178,14 @@ grep -q "requires an updated loom-daemon >= $(awk '/^[[:space:]]*#[[:space:]]*re
 variant_scripts bumped 's/^\([[:space:]]*#[[:space:]]*requires-daemon: session-exec >= \)[0-9][0-9.]*/\19.9.9/'
 SUBJECT="$scratch/bumped" SELF_BIN="$scratch/bin/old-daemon" run 78
 grep -q 'requires an updated loom-daemon >= 9.9.9 with session-exec claude-seat' log
+# ...and so does a marker reformatted with the whitespace the gate's grammar
+# accepts between its tokens — any run of spaces or tabs, not only single
+# spaces (#15995). The read is lib/locate-daemon-bin.sh's one marker parser,
+# so it cannot drift narrower than check-daemon-subcommand-versions.sh and
+# drop a marker the gate holds well-formed to the version-less wording.
+variant_scripts spaced $'s/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= [0-9][0-9.]*/\t#\t requires-daemon:\t session-exec\t>=\t9.9.9/'
+SUBJECT="$scratch/spaced" SELF_BIN="$scratch/bin/old-daemon" run 78
+grep -q 'requires an updated loom-daemon >= 9.9.9 with session-exec claude-seat' log
 # ...and an unreadable marker falls back to the version-less wording rather
 # than turning the exit-78 refusal into a `set -e` abort.
 variant_scripts unmarked '/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= /d'

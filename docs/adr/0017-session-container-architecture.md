@@ -492,6 +492,57 @@ providers, and so Claude gains a second, **opt-in** lifetime. Decision 1's
 Operating details and the telemetry format are in
 [runtime-adapters.md](../../defaults/docs/runtime-adapters.md#claude-per-seat-session-containers-issue-14371).
 
+## Addendum: OpenCode per-seat session containers (#14370)
+
+The same ruling applies to OpenCode, and this addendum records how it squares
+with Decision 1 — which chose ephemeral containment for native harnesses — and
+what changed in the reasoning.
+
+- **What Decision 1 got right, and what it did not decide.** Decision 1's
+  "do not reuse the session container" rested on one premise: an API-key
+  runtime has no refresh chain, so persistence buys nothing. That premise is
+  true for an API-key account and false for an OpenCode OAuth login, whose
+  `auth.json` is a refresh chain of exactly the Codex kind; and it is silent on
+  the operator's reason for the per-seat shape, namely identical tools and one
+  login model across providers. Both are true at once. The shape is therefore
+  a **per-account** choice, not a per-runtime one: uncontained stays the
+  default, `native-ephemeral` stays the opt-in contained default, and a seat is
+  taken only by a launch that names one.
+- **A seat is the account.** Claude and Codex seats wrap an account a pool
+  already holds; OpenCode has no OAuth-account pool, so registration *is* the
+  seat: `accounts session start <name> --provider opencode` creates
+  `loom-opencode-session-<name>` and the operator logs in once inside it. The
+  seat's `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are its own directories, mounted
+  from `<seat root>/<name>/`; two seats share no directory and no login.
+- **The CLI is verified, never installed.** Decision 1's image rule (one
+  operator-built session image) is kept by refusing anything else: the
+  operator's derived image carries the OpenCode CLI at the tested version, and
+  `start` probes the image once and refuses one whose CLI is missing or outside
+  the guarded range. Plumbing-side installs would reintroduce host-style drift.
+- **No new dispatch path** (Decision 1's rule). The launch decision stays in
+  `spawn-worker`; a launch that names a seat with the identity pair
+  `LOOM_ACCOUNT_PROVIDER=opencode` + `LOOM_ACCOUNT_NAME` execs the shared
+  `session-exec` transport, which re-runs `spawn-worker.sh` inside the seat by
+  supervised `docker exec` (Decision 2). A named seat that cannot take the
+  launch refuses it; nothing falls back to the host silently.
+- **One transport, two seat kinds.** The supervisor's seat binding is a trait
+  the Claude and OpenCode seats each implement; the launch-context allowlist and
+  the git identity are shared, so the two kinds cannot drift apart on what a
+  step may carry into its container.
+- **Cost.** As for Claude: an idle persistent container per enrolled seat and
+  lifecycle operations (recreate at an image roll is #14112), no clean
+  filesystem per sweep, no per-sweep cgroup limit payload, and no gateway,
+  credential-substitution or external-auth-snapshot support. In return: one
+  image, one login per container and cross-step state. Start-time effect is
+  measured by the shared `# LOOM_SEAT_DISPATCH` / `# LOOM_SEAT_FIRST_ACTIVITY`
+  markers, not asserted.
+- **Soak (#7767).** Seats change no default and neither use nor satisfy those
+  criteria; `containment=opencode-session` keeps their evidence separable from
+  `native-ephemeral`, `claude-session` and `claude-ephemeral`.
+
+Operating details, the parity table and the telemetry format are in
+[runtime-adapters.md](../../defaults/docs/runtime-adapters.md#opencode-per-seat-session-containers-issue-14370).
+
 ## References
 
 - Epic **#6896** — Session containers: persistent Codex auth, mandatory
