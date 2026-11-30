@@ -107,7 +107,9 @@ gh() {
                 *)   echo OPEN ;;
             esac ;;
         "issue edit") printf '%s\n' "$*" >> "$CALLS" ;;
-        api*) return 0 ;;
+        # $STUB_APPROVED = 1: the label history carries a `loom:issue` labeled
+        # event, so was_previously_approved answers true (#16111 controls).
+        api*) [ "${STUB_APPROVED:-0}" != 1 ] || echo '{"event":"labeled","label":{"name":"loom:issue"}}'; return 0 ;;
         *) echo "stub gh: unexpected call: $*" >&2; return 1 ;;
     esac
 }
@@ -428,6 +430,24 @@ RESOLVED='#8674'"
     run_8896 '{"records":[],"blockers":[],"withdrawn":[],"declared":false}' 1
     assert_lifted "--json reports no record: no hold signal"
     STUB_PARK_JSON=''
+
+    # A PREVIOUSLY APPROVED issue: the control restores loom:issue; the
+    # regression shape stays parked regardless (the gate runs before the
+    # approval read).
+    STUB_APPROVED=1
+    run_8896 "$(envelope "$J_8894" "$J_8895")"
+    if grep -q -- '--remove-label loom:blocked --add-label loom:issue' "$CALLS"; then
+        pass "control: resolved blockers, previously approved: loom:issue restored"
+    else
+        fail "control: resolved blockers, previously approved: loom:issue not restored: $(cat "$CALLS")"
+    fi
+    run_8896 "$(envelope "$J_8894" "$J_8895" "$J_ATTENDED")"
+    if grep -q -- '--add-label loom:issue' "$CALLS"; then
+        fail "#16111 regression: loom:issue restored under a newer reason-only park: $(cat "$CALLS")"
+    else
+        pass "#16111 regression: previously approved issue is not restored"
+    fi
+    STUB_APPROVED=0
 
     # The prompt itself must state the rule (the by-hand Guide path, #15528).
     # shellcheck disable=SC2016  # Match the literal command in the prompt.
