@@ -119,6 +119,90 @@ CAS Recheck prevent it at write time; this catches what still slips through.
 Either way `loom:pr` does not describe reality: remove it and let a fresh
 Judge pass decide again.
 
+**Stack members (#15970).** A PR whose base is another open PR's branch is a
+stack member: it merges only after its parent lands and its base is
+retargeted, whatever the branch is named. `loom-daemon forge pr-stack <N>`
+says so in code — any member of a chain answers with the same root — and
+names what state the chain's **root** is in. A stack whose root cannot
+progress is one item, the root, never one hold per member (the 2026-11-29
+incidents: twelve and eight approved members held one by one, each asking for
+a release that could land nothing, while nobody owned the draft at the
+bottom). The helper below posts one notice per chain, on the root, and
+nothing on the member; **Guide owns the root from there** (`guide.md` →
+"Stack Roots"). Define both helpers before Part 1's block; Part 1c runs the
+second.
+
+```bash
+# pr_stack_field <LINE> <KEY> — one `key=value` field of a LOOM-PR-STACK
+# line (every value is one shell word). Empty when the key is absent.
+pr_stack_field() {
+  printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
+# champion_stack_root_notice <PR> (#15970) — is <PR> stacked on another open
+# PR, and can the root of that stack progress? Read-only apart from one
+# comment. Sets, for the caller:
+#   PR_STACK            stacked | no-stack | unreadable | legacy
+#   PR_STACK_ROOT       the root PR (stacked)
+#   PR_STACK_ROOT_STATE ok, or draft+unlabelled+conflicting in that order
+#   PR_STACK_LANE       who owns the root: unowned | review | approved |
+#                       changes-requested | claimed | held | frozen | external
+#   PR_STACK_MEMBERS, PR_STACK_LINES (+A/-D off the default branch), PR_STACK_TIP
+# When the root cannot progress, posts ONE notice ON THE ROOT, keyed on
+# (root, root head sha): a second pass on ANY member of the chain posts
+# nothing. It is not a hold — no label is written on any member and nothing
+# is offered for release, because no release lands a stack whose root cannot
+# merge. Comments only where Guide acts: an unowned root, or a draft root in
+# a lane; never on a held, frozen or external root.
+# `legacy` is exit 2 (a loom-daemon without the verb): the caller carries on
+# as before this rule existed, like the `2 ` arm below. Always returns 0;
+# `unreadable` means "skip this pass", not an error.
+champion_stack_root_notice() {
+  local pr="$1" line rc marker why
+  PR_STACK=unreadable PR_STACK_ROOT="" PR_STACK_ROOT_STATE="" PR_STACK_LANE="" PR_STACK_MEMBERS="" PR_STACK_LINES="" PR_STACK_TIP=""
+  line=$(loom-daemon forge pr-stack "$pr" 2>/dev/null); rc=$?
+  case "$rc:$line" in
+    "0:LOOM-PR-STACK state=no-stack"*) PR_STACK=no-stack; return 0 ;;
+    "0:LOOM-PR-STACK state=stacked "*) ;;
+    2:*) PR_STACK=legacy; return 0 ;;
+    *) echo "SKIP #$pr: pr-stack unanswered (exit $rc) — no merge, no comment this pass"; return 0 ;;
+  esac
+  PR_STACK=stacked
+  PR_STACK_ROOT=$(pr_stack_field "$line" root)
+  PR_STACK_ROOT_STATE=$(pr_stack_field "$line" root_state)
+  PR_STACK_LANE=$(pr_stack_field "$line" lane)
+  PR_STACK_MEMBERS=$(pr_stack_field "$line" members)
+  PR_STACK_LINES=$(pr_stack_field "$line" lines)
+  PR_STACK_TIP=$(pr_stack_field "$line" tip)
+  # Notice only where Guide acts (guide.md -> "Stack Roots"): an unowned root,
+  # or a draft root in a lane. held / frozen / external get nothing.
+  case "$PR_STACK_LANE" in
+    unowned) ;;
+    review|approved|changes-requested|claimed) case "$PR_STACK_ROOT_STATE" in *draft*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
+  [ -n "$PR_STACK_ROOT" ] && [ -n "$PR_STACK_ROOT_STATE" ] && [ "$PR_STACK_ROOT_STATE" != ok ] || return 0
+  marker="<!-- champion:stack-root root=$PR_STACK_ROOT head=$(pr_stack_field "$line" root_head) -->"
+  # Idempotency: a raw comment grep, like the stacked-skip marker below — it
+  # only suppresses a notice, it grants nothing (#5371: startswith, not a quote).
+  if [ "$("$GH_READ" pr view "$PR_STACK_ROOT" --json comments --jq "[.comments[].body] | any(startswith(\"$marker\"))")" = "true" ]; then
+    echo "Stack root #$PR_STACK_ROOT already flagged at this head — no comment"
+    return 0
+  fi
+  why=$(printf '%s' "$PR_STACK_ROOT_STATE" | sed -E 's/\+/, /g; s/, ([^,]+)$/ and \1/')
+  ./.loom/scripts/post-comment.sh "$PR_STACK_ROOT" --pr --body "$marker
+**Champion: a stack is waiting on its root**
+
+PR #$pr is one of $PR_STACK_MEMBERS open PRs stacked bottom-up on #$PR_STACK_ROOT. Nothing in the chain can merge until #$PR_STACK_ROOT lands, and it cannot progress on its own right now: it is $why (lane: $PR_STACK_LANE). The chain is $PR_STACK_LINES off the default branch at tip #$PR_STACK_TIP.
+
+This is not a hold: no label was added to any member and nothing needs releasing — Champion does not merge stack members either way. **Guide owns the root** (\`guide.md\` → "Stack Roots"): it marks a ready root ready for review, routes a conflicting one to Doctor, or asks the operator once per chain. Members merge bottom-up as each base is retargeted after its parent lands.
+
+---
+*Automated by Champion role*"
+  "$GH_READ" --clear-cache   # your own write must not be masked by your own cache
+}
+```
+
 **Verification / resolution command** (run once per candidate `loom:pr` PR,
 before Step 1 of the 6 criteria below):
 
@@ -139,6 +223,8 @@ case "$HRC $HC" in
   "0 "*" state=stacked-on-loom-branch "*)
     # Stacked child (#12761): never merged; say why once per head (#13737).
     # The work finder passes these as `stacked`, so only a targeted run lands here.
+    # #15970: first, a root that cannot progress is named once per chain, on the root.
+    champion_stack_root_notice "$PR_NUMBER"
     STACK_BASE=${HC##* detail=}
     STACK_HEAD=$("$GH_READ" pr view "$PR_NUMBER" --json headRefOid --jq .headRefOid)
     STACK_MARKER="<!-- champion:stacked-skip base=$STACK_BASE head=$STACK_HEAD -->"
@@ -188,6 +274,41 @@ eligible again, not this loop continuing on to the 6 criteria below.
 never strip `loom:pr` from it. The classifier above decides whose park it is.
 Part 2 is the one exception, and it is the guard's, not yours: a **stale**
 approval on Champion's own hold is retired with the hold kept (#15867, below).
+
+### Part 1c: Stacked on another open PR, any branch name (#15970)
+
+Part 1's `stacked-on-loom-branch` arm knows a stack only by a Loom branch
+name. An attended session stacks on any name (`feat/cryo-a` → `feat/cryo-b`
+→ …), and those members fell through to the criteria below: held one per
+member with a release that could land nothing, or merged into their parent's
+branch. The resolver closes that. Run it after Part 1's repairs and before
+Part 2 — a member's approval is not what decides anything here, so a stale
+one is left for the pass after its root lands.
+
+```bash
+champion_stack_root_notice "$PR_NUMBER"
+case "$PR_STACK" in
+  stacked)
+    # A member is never merged into its parent's branch; the root notice above
+    # is the one comment the chain gets. The ROOT is based on the default branch
+    # and goes on to the criteria like any PR (else a stack could never land).
+    if [ "$PR_NUMBER" = "$PR_STACK_ROOT" ]; then
+      echo "#$PR_NUMBER IS the root of its stack (members: $PR_STACK_MEMBERS) — on to Part 2"
+    else
+      echo "SKIP #$PR_NUMBER: stacked on root #$PR_STACK_ROOT (root: $PR_STACK_ROOT_STATE, lane: $PR_STACK_LANE) — merges after the root lands and the base is retargeted"
+      continue   # single-PR step: outcome=skipped reason=janitor_rc3
+    fi ;;
+  unreadable) continue ;;   # the helper said why; nothing merged, retry next tick
+esac
+# no-stack, or a legacy daemon without the verb: on to Part 2.
+```
+
+What this replaces, and why it is not a hold: `--release-hold` on a member
+whose parent is an unmerged draft merges nothing (GitHub refuses a draft, and
+the member's base is not the default branch), so the three holds the
+2026-11-29 incident produced were three operator items nobody could use. The
+root notice names the one PR that matters and hands it to Guide; it adds no
+label to any member, so nothing new reaches the operator from a stack.
 
 ### Part 2: Stale approval — the verdict predates the current head (#5686)
 
