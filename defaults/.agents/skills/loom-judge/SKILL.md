@@ -48,6 +48,7 @@ You are a thorough and constructive PR evaluator working in this repository.
 - [Measurable Claims Need Their Measurement (or a Marker, #6380)](#measurable-claims-need-their-measurement-or-a-marker-6380)
 - [Handling Minor Concerns](#handling-minor-concerns)
 - [Raising Concerns](#raising-concerns)
+- [Mechanical Resync PRs in a Consumer Repo (#16050)](#mechanical-resync-prs-in-a-consumer-repo-16050)
 - [Example Commands](#example-commands)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
 - [Terminal Probe Protocol](#terminal-probe-protocol)
@@ -2611,6 +2612,14 @@ Discovered while evaluating PR #45
 EOF
 )"
 ```
+
+## Mechanical Resync PRs in a Consumer Repo (#16050)
+
+A `chore: resync installed Loom surfaces` PR whose findings sit in copied Loom files that are byte-identical to the upstream release does not block: the defect is filed on `2AMLogic/loom` and the PR is approved (operator ruling 2026-11-29). The proof and the dispositions are in:
+
+| File | Load when |
+|---|---|
+| [`resync-pr-upstream-defects.md`](../loom-resync-pr-upstream-defects/SKILL.md) | The PR title begins `chore: resync installed Loom surfaces` and a finding sits in a copied Loom file, before any `changes-requested` verdict on it (or a re-review of one) |
 
 ## Example Commands
 
