@@ -2666,9 +2666,23 @@ mod tests {
             .expect("the scheduled walk must start");
     }
 
+    /// Open the gate and wait until the walk is no longer in flight — proof
+    /// that its body ended, **not** that its verdicts were folded: the worker
+    /// clears the in-flight marker in `settle_walk` *before* folding the
+    /// verdicts it owes (#15980), so a caller about to read a ledger waits on
+    /// that ledger's value ([`settled_ledger`], #16036).
     fn finish_held_walk(held: &mut HeldWalk) {
         held.open_the_gate();
         assert!(soon(|| !walk_in_flight_for_test()), "the walk must finish after release");
+    }
+
+    /// `root`'s ledger once its empty streak reads `streak`, for the caller
+    /// to assert on: the wait is on the verdict the walk folds after it
+    /// clears the in-flight marker (#16036). On timeout the ledger is
+    /// returned as it is, for the assertion to report.
+    fn settled_ledger(root: &Path, streak: u32) -> PassLedger {
+        soon(|| ledger_of(root).empty_streak == streak);
+        ledger_of(root)
     }
 
     /// AC: an eager pass that defers to a **reaper-started** walk is settled
@@ -2698,7 +2712,7 @@ mod tests {
         assert_eq!(ledger_of(&root_a), PassLedger::default(), "held while the walk is in flight");
         finish_held_walk(&mut held);
         assert_eq!(
-            ledger_of(&root_a).empty_streak,
+            settled_ledger(&root_a, 1).empty_streak,
             1,
             "the deferred increment is delivered by the reaper-started walk"
         );
@@ -2721,7 +2735,7 @@ mod tests {
         );
         finish_held_walk(&mut held);
         assert_eq!(
-            ledger_of(&root_a).empty_streak,
+            settled_ledger(&root_a, 0).empty_streak,
             0,
             "a walk that removed something resets the deferring root's streak"
         );
@@ -2769,9 +2783,9 @@ mod tests {
             "one walk absorbed every trigger"
         );
         finish_held_walk(&mut held);
-        assert_eq!(ledger_of(&root_a).empty_streak, 1, "the origin");
+        assert_eq!(settled_ledger(&root_a, 1).empty_streak, 1, "the origin");
         assert_eq!(
-            ledger_of(&root_b).empty_streak,
+            settled_ledger(&root_b, 1).empty_streak,
             1,
             "exactly one verdict for the deferring root"
         );
