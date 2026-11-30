@@ -2342,8 +2342,8 @@ does not hold for an OpenCode OAuth login — `auth.json` written by
 `opencode auth login` is a refresh chain of exactly the Codex kind — and it
 says nothing about the operator's reason for the per-seat shape, which is a
 different property: **one image for every runtime, one login per container**,
-so a new provider becomes a login in a container rather than host setup
-(2AMLogic/2am#7380). For an account where that property is worth an idle
+so a new provider becomes a login in a container rather than host setup.
+For an account where that property is worth an idle
 persistent container and lifecycle operations, the seat is the right shape;
 for an API-key account it usually is not. The decision is therefore made per
 account — a launch names a seat with `LOOM_ACCOUNT_PROVIDER=opencode` +

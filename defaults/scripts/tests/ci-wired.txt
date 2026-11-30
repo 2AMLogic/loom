@@ -406,3 +406,6 @@ test-resolve-role-model.sh
 # spawn-worker.sh handoff, self-pin precedence, malformed/failing --version, and
 # skip-switch immunity. Hermetic: controlled daemon/CLI stubs only.
 test-spawn-agy-daemon-floor.sh
+# #14370: OpenCode seat route + supervised session-exec transport. Hermetic:
+# fake Docker and fake OpenCode CLI only; the routing/transport code is real.
+test-spawn-worker-opencode-seat.sh
