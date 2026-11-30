@@ -106,15 +106,6 @@
 //! step, not the question of whether this tree may merge, and the fail-closed
 //! [`labels`] gate runs on the same binary later in the same script.
 //!
-//! [`mergeable_recheck`] is the stale-cached-mergeable recheck decision
-//! (#6104): once REST `.mergeable` has read `false`, which
-//! `<action>:<reason>` the backoff re-reads and the local `git merge-tree`
-//! corroboration add up to — `merge`, `refuse-conflict`, or the
-//! deliberately distinct `refuse-stale` ("the forge's cache is stale and
-//! could not be corroborated", not "this branch genuinely conflicts"). The
-//! I/O loop stays in the shell so the retained suite's stubs keep driving
-//! the real code path; only the terminal classification moved.
-//!
 //! [`partial_reset`] is the post-merge partial-increment label reset
 //! (#3667, with #4569's premature-auto-close revert): given a fresh read of a
 //! `Part of #N` issue and what the pre-merge conflict guard recorded about it,
