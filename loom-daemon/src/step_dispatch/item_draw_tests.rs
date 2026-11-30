@@ -41,6 +41,7 @@ fn ctx() -> WeighContext {
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
         workspace_idx: 0,
         cooldowns: Default::default(),
     }
@@ -224,6 +225,43 @@ fn excluded_items_keep_identity_and_exclusion_per_variant() {
     let by_variant: usize = w.excluded.values().sum();
     assert_eq!(by_variant, w.excluded_items.len());
     assert_eq!(w.pool.len(), 1);
+}
+
+/// #15971: a parked review lane keeps the repo's Judge and Doctor steps out
+/// of the pool with `review_lane_parked`; a red-main fix's own review, and
+/// every other role, is untouched. A host-wide exhausted pool still reports
+/// first.
+#[test]
+fn a_parked_review_lane_excludes_judge_and_doctor_but_not_a_red_main_fix() {
+    let fresh = "2026-10-01T00:00:00Z";
+    let mut fix = step_input(4, Step::Judge, &[], fresh);
+    fix.item.lane = Lane::RedMain;
+    fix.item.pr = Some(4);
+    let mut judge = step_input(1, Step::Judge, &[], fresh);
+    judge.item.pr = Some(1);
+    let mut doctor = step_input(2, Step::Doctor, &[], fresh);
+    doctor.item.pr = Some(2);
+    let inputs = [judge, doctor, step_input(3, Step::Builder, &[], fresh), fix];
+    let mut c = ctx();
+    c.parked_roles = super::super::review_lane_park::parked_roles(true);
+    let w = weigh(&inputs, &c, &ItemWeights::default());
+    assert_eq!(w.excluded.get(&Exclusion::ReviewLaneParked), Some(&2));
+    assert_eq!(Exclusion::ReviewLaneParked.as_str(), "review_lane_parked");
+    let pooled: Vec<u32> = w.pool.iter().map(Candidate::target).collect();
+    assert_eq!(pooled, vec![3, 4]);
+    let parked: Vec<_> = w
+        .excluded_items
+        .iter()
+        .filter(|e| e.exclusion == Exclusion::ReviewLaneParked)
+        .map(|e| (e.item.issue, e.gate_until))
+        .collect();
+    assert_eq!(parked, vec![(Some(1), None), (Some(2), None)]);
+    // A host-wide exhausted judge pool reports first — for the fix's own review too.
+    c.pool_exhausted_roles
+        .insert(Step::Judge.role().to_string());
+    let w = weigh(&inputs, &c, &ItemWeights::default());
+    assert_eq!(w.excluded.get(&Exclusion::PoolExhausted), Some(&2));
+    assert_eq!(w.excluded.get(&Exclusion::ReviewLaneParked), Some(&1));
 }
 
 #[test]

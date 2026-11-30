@@ -90,6 +90,7 @@ fn workspace_cooling(
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -1842,6 +1843,7 @@ fn doctor_workspace(
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -2084,6 +2086,7 @@ esac
                     workspace_idx: 0,
                     build_backoff_engaged: false,
                     pool_exhausted_roles: BTreeSet::new(),
+                    parked_roles: BTreeSet::new(),
                     cooldowns: Default::default(),
                 },
                 &ItemWeights::default(),

@@ -148,15 +148,68 @@ pub fn command_hits(command: &str, home: Option<&str>) -> Vec<Hit> {
 /// [`command_hits`] never returns it.
 const GH_PR_MERGE: &str = "gh-pr-merge";
 
-/// Whether the command line would execute `gh pr merge`: plain, chained, in a
-/// `$( )`, `bash -c`/`eval` payload or wrapper. Text in a quoted argument or an
-/// inert heredoc body does not count.
+/// Evidence of a `gh-pr-merge` hit that records no merge: the generated-text
+/// scan ran out of [`GENERATED_TEXT_BUDGET`] before it could rule one out
+/// (#15570). It denies all the same, but as a command too tangled to analyze
+/// rather than as a merge.
+pub const ANALYSIS_BUDGET_EXHAUSTED: &str = "analysis-budget-exhausted";
+
+/// What a command line does about `gh pr merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhPrMergeCheck {
+    /// It would not execute one.
+    Clean,
+    /// It would execute one: plain, chained, in a `$( )`, `bash -c`/`eval`
+    /// payload or wrapper. Text in a quoted argument or an inert heredoc body
+    /// does not count.
+    MergeDetected,
+    /// No merge was found, but the generated-text scan ran out of budget
+    /// before it could finish, so that finding cannot be trusted.
+    BudgetExhausted,
+}
+
+/// Classify a command line for the merge-redirect guard (#15570).
 #[must_use]
-pub fn executes_gh_pr_merge(command: &str) -> bool {
+pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
     reset_generated_text_budget();
     let mut hits = Vec::new();
     analyze_str(command, None, 0, &mut hits);
-    hits.iter().any(|h| h.capability == GH_PR_MERGE)
+    classify_gh_pr_merge_hits(&hits)
+}
+
+/// Classify the analyzed hits of one command line for the merge-redirect
+/// guard.
+///
+/// A found merge outranks budget exhaustion: `merge-pr.sh` is the remedy for
+/// it, while exhaustion alone means only that the command was too tangled to
+/// analyze. Any other `gh-pr-merge` evidence denies as a merge too (#16039):
+/// the capability means a merge could not be ruled out, so an evidence this
+/// function does not know fails closed instead of falling through to
+/// [`GhPrMergeCheck::Clean`].
+#[must_use]
+fn classify_gh_pr_merge_hits(hits: &[Hit]) -> GhPrMergeCheck {
+    let found = |evidence: &str| {
+        hits.iter()
+            .any(|h| h.capability == GH_PR_MERGE && h.evidence == evidence)
+    };
+    if found(GH_PR_MERGE) {
+        GhPrMergeCheck::MergeDetected
+    } else if found(ANALYSIS_BUDGET_EXHAUSTED) {
+        GhPrMergeCheck::BudgetExhausted
+    } else if hits.iter().any(|h| h.capability == GH_PR_MERGE) {
+        GhPrMergeCheck::MergeDetected
+    } else {
+        GhPrMergeCheck::Clean
+    }
+}
+
+/// Whether the command line would execute `gh pr merge`: plain, chained, in a
+/// `$( )`, `bash -c`/`eval` payload or wrapper. Text in a quoted argument or an
+/// inert heredoc body does not count. Fails closed: a command whose analysis
+/// ran out of budget counts as a merge ([`GhPrMergeCheck::BudgetExhausted`]).
+#[must_use]
+pub fn executes_gh_pr_merge(command: &str) -> bool {
+    !matches!(check_gh_pr_merge(command), GhPrMergeCheck::Clean)
 }
 
 /// The `credential-store` hit for an Edit/Write target path, if any.
@@ -885,7 +938,8 @@ fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<H
 // its documented limits (a command assembled at run time is out of reach).
 
 /// Upper bound on generated-text scans per top-level query. Past it the answer
-/// fails closed for `gh pr merge`: a command this tangled is denied.
+/// fails closed for `gh pr merge`: a command this tangled is denied, with
+/// [`ANALYSIS_BUDGET_EXHAUSTED`] as the evidence so the denial can say so.
 const GENERATED_TEXT_BUDGET: usize = 20_000;
 
 thread_local! {
@@ -997,7 +1051,7 @@ impl Generated<'_> {
         }
         self.seen.insert(text.to_string(), depth);
         if !spend_generated_text_budget() {
-            hits.push(Hit::new(GH_PR_MERGE, GH_PR_MERGE));
+            hits.push(Hit::new(GH_PR_MERGE, ANALYSIS_BUDGET_EXHAUSTED));
             return;
         }
         merge_only(text, depth, hits);

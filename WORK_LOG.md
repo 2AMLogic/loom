@@ -18,6 +18,51 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16074**: test: serialize the LOOM_MIRROR_ROOT writer in mirror_tests on the default serial key
+- **Issue #16063** (closed): private_workspace tests race on the process-global LOOM_MIRROR_ROOT across two serial_test lock keys (plain cargo test)
+- **PR #16073**: fix: see a gh api flag bundled behind -i (-iXPOST, -ifbody=x) in gh-cached and the cwd-route method
+- **Issue #16061** (closed): gh-cached: api_is_read misses bundled shorthand forms (-iXPOST, -ifbody=x), so such a write is cached and retried
+- **PR #16071**: fix: fail closed on unknown gh-pr-merge evidence in the classifier
+- **Issue #16039** (closed): check_gh_pr_merge classifies by evidence string, so a future third GH_PR_MERGE evidence would fail OPEN
+- **PR #16066**: feat(merge-queue): add `forecast`, a read-only rehearsal of the live queue
+- **Issue #16047** (closed): Expose a read-only conflict forecast for the live merge queue
+- **PR #16064**: fix(private_workspace): make the seat temp probe path unique per call
+- **PR #16062**: fix: classify joined gh api field-flag forms (--field=k=v, -fk=v) as non-reads in gh-cached
+- **Issue #16059** (closed): gh-cached: api_is_read still misses joined field-flag forms (--field=k=v, -fk=v), so such a write is cached and retried
+- **Issue #16056** (closed): private_workspace tests race on the pid-keyed seat-temp probe under plain cargo test (EEXIST)
+- **PR #16055**: docs: retire the D9 loom-api path repair in the persistence inventory
+- **PR #16052**: fix: fail-closed gh-cached read classification; pass agy --settings as one argv element
+- **PR #16051**: test: renumber #15838 test references in worktree-concurrency header to 12-14
+- **PR #16042**: feat: park a red repo's review lane once K PRs hold for one cause
+- **PR #16037**: fix(guard): name command-analysis budget exhaustion instead of redirecting to merge-pr.sh
+- **PR #16033**: feat: add client-attested operator-decision resolve
+- **PR #16006**: fix: re-read an unlisted verdict comment; never advise a re-run
+- **PR #15998**: fix: extend primary-checkout guard to registered workspace roots
+- **PR #15489**: feat: move private session seats onto the daemon release image
+- **Issue #16049** (closed): Installed scripts: gh-cached retries some write forms after a timeout, and the agy launcher splits a --settings path that contains a space
+- **Issue #16022** (closed): test-worktree-concurrency.sh header still cites the pre-merge test numbers (Tests 10-12)
+- **Issue #15992** (closed): post-verdict: a successful-but-stale comment re-read returns RECONCILE UNREAD and the prescribed re-run posts a duplicate verdict comment (distinct from #13975)
+- **Issue #15971** (closed): Repo-level breaker: one operator item and a parked review lane when many PRs hold for the same repo cause (from #15967)
+- **Issue #15570** (closed): Budget-exhaustion denial in the merge-redirect lexer is reported as a merge detection
+- **Issue #15551** (closed): Retire the D9 path repair in the persistence inventory after loom-api removal
+- **Issue #15499** (closed): guard: primary-checkout mutation no longer protects a SIBLING workspace's primary clone on a multi-workspace host
+- **Issue #15384** (closed): operator-decision resolve: let an attended session record an operator's in-chat approval (no separate TTY)
+- **Issue #14112** (closed): Private-clone session image follows the daemon release tag; recreate idle private sessions at a daemon roll
+- **Issue #14028** (closed): Contained accounts: declare private-clone repository bindings in config; select only accounts that can provide containment
+- **PR #16046**: fix: alias last loom:operator consts, correct hold-release doc
+- **PR #16028**: fix(github-app-token): map a failed config resolve's status 1 to 2 so it never reads as not_configured
+- **PR #15987**: fix: name the marker's floor in spawn-claude.sh's claude-seat refusal
+- **PR #15843**: fix: guard and re-verify before breaking a stale worktree-add lock
+- **PR #15526**: fix: catch primary-checkout mutations inside command substitutions
+- **PR #14046**: refactor: remove the loom-api crate from the workspace
+- **Issue #16043** (closed): Two remaining `loom:operator` staleness sites after #16029: a doc parenthetical and a third literal
+- **Issue #16021** (closed): github-app-token.sh: the resolve site can still return 1, which reads as not_configured (ambient fallback)
+- **Issue #15879** (closed): spawn-claude.sh: claude-seat hard-floor refusal does not name 0.20.34 (convention requires it)
+- **Issue #15838** (closed): worktree-add lock: stale-lock recovery can delete a just-reclaimed holder's lock (read-then-remove race)
+- **Issue #15505** (closed): Primary-checkout guard: every command-substitution form bypasses it (pre-existing, unrelated to #15487)
+- **Issue #14733** (closed): Cargo.toml: two comments still say "both members" after the workspace dropped to one crate
+- **Issue #13820** (closed): Remove the loom-api crate: reads a database the daemon does not write, 3 of 5 endpoints query tables nothing creates
+
 - **PR #16044**: test: seat-reclaim deferral tests wait on the folded verdict
 - **PR #16040**: feat: evict idle private-clone working trees in seat reclaim
 - **PR #16038**: fix: record the daemon's own loom:operator hold in the label registry

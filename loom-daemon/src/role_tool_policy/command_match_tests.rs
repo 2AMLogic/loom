@@ -1110,6 +1110,102 @@ fn generated_text_scan_is_bounded_and_fails_closed() {
     assert!(!executes_gh_pr_merge("for q in a b c; do eval \"$q\"; done"));
 }
 
+/// A command with no merge anywhere that outruns the generated-text budget:
+/// more distinct eval'd loop items than the budget pays for.
+fn budget_exhausting_command(first_item: &str) -> String {
+    let items: Vec<String> = (0..20_500).map(|n| format!("w{n}")).collect();
+    format!("for q in {first_item} {}; do eval \"$q\"; done", items.join(" "))
+}
+
+fn gh_pr_merge_hits(command: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    reset_generated_text_budget();
+    analyze_str(command, None, 0, &mut hits);
+    hits.retain(|h| h.capability == GH_PR_MERGE);
+    hits
+}
+
+#[test]
+fn budget_exhaustion_is_its_own_evidence_not_a_merge() {
+    // #15570: a command the scan cannot finish is still a denial, but the hit
+    // says the budget ran out, so the guard can tell that from a found merge.
+    let cmd = budget_exhausting_command("");
+    let hits = gh_pr_merge_hits(&cmd);
+    assert!(
+        hits.iter().any(|h| h.evidence == ANALYSIS_BUDGET_EXHAUSTED),
+        "an exhausted scan must leave its own evidence"
+    );
+    assert!(
+        !hits.iter().any(|h| h.evidence == GH_PR_MERGE),
+        "no merge anywhere, so no merge evidence"
+    );
+    assert_eq!(check_gh_pr_merge(&cmd), GhPrMergeCheck::BudgetExhausted);
+    // Fail closed: an unfinished analysis is still a merge to the boolean.
+    assert!(executes_gh_pr_merge(&cmd));
+}
+
+#[test]
+fn a_found_merge_outranks_budget_exhaustion() {
+    // The merge is the first loop item, so it is scanned long before the
+    // budget runs out; the exhaustion that follows must not hide it.
+    let cmd = budget_exhausting_command("\"gh pr merge 12\"");
+    let hits = gh_pr_merge_hits(&cmd);
+    assert!(hits.iter().any(|h| h.evidence == GH_PR_MERGE));
+    assert!(hits.iter().any(|h| h.evidence == ANALYSIS_BUDGET_EXHAUSTED));
+    assert_eq!(check_gh_pr_merge(&cmd), GhPrMergeCheck::MergeDetected);
+    // The same with the merge at the top level, ahead of the exhausting loop.
+    let cmd = format!("gh pr merge 12; {}", budget_exhausting_command(""));
+    assert_eq!(check_gh_pr_merge(&cmd), GhPrMergeCheck::MergeDetected);
+}
+
+#[test]
+fn check_gh_pr_merge_separates_clean_from_the_two_denials() {
+    for cmd in [
+        "ls -la",
+        "echo 'gh pr merge 1'",
+        "for q in a b c; do eval \"$q\"; done",
+    ] {
+        assert_eq!(check_gh_pr_merge(cmd), GhPrMergeCheck::Clean, "{cmd:?}");
+    }
+    for cmd in [
+        "gh pr merge 12",
+        "echo 'gh pr merge 1' | bash",
+        "bash -c 'gh pr merge 1'",
+    ] {
+        assert_eq!(check_gh_pr_merge(cmd), GhPrMergeCheck::MergeDetected, "{cmd:?}");
+    }
+    // The budget is per query: an exhausted one does not color the next.
+    let cmd = budget_exhausting_command("");
+    assert_eq!(check_gh_pr_merge(&cmd), GhPrMergeCheck::BudgetExhausted);
+    assert_eq!(check_gh_pr_merge("ls -la"), GhPrMergeCheck::Clean);
+    assert_eq!(check_gh_pr_merge("echo 'gh pr merge 1' | bash"), GhPrMergeCheck::MergeDetected);
+}
+
+#[test]
+fn check_gh_pr_merge_fails_closed_on_an_unknown_evidence() {
+    // #16039: the capability means a merge could not be ruled out, whatever the
+    // evidence says. A third evidence added later must deny on arrival, not
+    // fall through to `Clean` (an allow) until someone remembers to classify it.
+    const UNKNOWN: &str = "some-future-evidence";
+    for evidence in [UNKNOWN, ""] {
+        let hits = vec![Hit::new(GH_PR_MERGE, evidence)];
+        let check = classify_gh_pr_merge_hits(&hits);
+        assert!(!matches!(check, GhPrMergeCheck::Clean), "evidence {evidence:?}");
+        assert_eq!(check, GhPrMergeCheck::MergeDetected, "evidence {evidence:?}");
+    }
+    // It neither hides a found merge nor denies an unrelated capability.
+    let hits = vec![
+        Hit::new(GH_PR_MERGE, UNKNOWN),
+        Hit::new(GH_PR_MERGE, GH_PR_MERGE),
+    ];
+    assert_eq!(classify_gh_pr_merge_hits(&hits), GhPrMergeCheck::MergeDetected);
+    assert_eq!(classify_gh_pr_merge_hits(&[]), GhPrMergeCheck::Clean);
+    assert_eq!(
+        classify_gh_pr_merge_hits(&[Hit::new("remote-shell", UNKNOWN)]),
+        GhPrMergeCheck::Clean
+    );
+}
+
 #[test]
 fn variables_expanding_each_other_do_not_multiply_the_scan() {
     // Twenty variables that each expand the next three: 3^16 expansion paths, but
