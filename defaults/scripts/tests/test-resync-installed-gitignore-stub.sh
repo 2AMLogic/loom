@@ -161,8 +161,11 @@ assert_not_contains "$NOTES" "stub detection needs jq" "pre-#14586 ambiguous not
 
 # Fixture sanity: the real post_init.rs must yield at least one base pattern,
 # or (b)'s exact-match block below would be vacuous.
-[[ -n "$(_gitignore_source_ephemeral_patterns)" ]]
-pass "fixture sanity: post_init.rs yields base patterns"
+if [[ -z "$(_gitignore_source_ephemeral_patterns)" ]]; then
+    fail "fixture sanity: post_init.rs yields no base patterns"
+else
+    pass "fixture sanity: post_init.rs yields base patterns"
+fi
 
 # (b) jq present + unparseable package.json: NO stand-down. The managed block
 #     carries exactly the base list (stub_state is "no"), so the check runs to

@@ -234,8 +234,11 @@ chmod +x "$MOCK_BIN/agy"
 
 # launch <tmpdir> [path-prepend] — run the INSTALLED spawn-agy.sh against the
 # stub agy with every per-launch HOME under <tmpdir>. Prints the launch's
-# combined output and exits with the launch's status. LOOM_SWEEP_NICE defaults
-# to 0 here, keeping the chain free of the `nice` re-exec as in
+# combined output and exits with the launch's status. Supplies
+# LOOM_SPAWN_WORKER_DAEMON_BIN from the pinned checkout daemon (matching the
+# spawn-worker handoff required by #15532) so this suite tests the HOME
+# lifecycle directly without needing a real API-key pool. LOOM_SWEEP_NICE
+# defaults to 0 here, keeping the chain free of the `nice` re-exec as in
 # test-spawn-generic-launch.sh; set AGY_TEST_SWEEP_NICE=1 to take that re-exec
 # the way a production launch does.
 launch() {
@@ -245,6 +248,7 @@ launch() {
     fi
     (cd "$FAKE_ROOT" && env -u LOOM_GENERIC_EXTRA_ARGS -u LOOM_GENERIC_CLI_BIN \
         -u LOOM_GENERIC_PROMPT_FLAG PATH="$path" TMPDIR="$1" \
+        LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
         LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" bash "$SPAWN_AGY" -p "hi" 2>&1)
 }
 

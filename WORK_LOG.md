@@ -16,8 +16,117 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-11-30
+
+- **PR #15773**: fix(guard): skip real-checkout upstream checks in consumer installs
+- **Issue #15758** (closed): resync-installed.sh: manifest prune and the installed-file-writes test both miss consumer-install surfaces
+
 ### 2026-11-29
 
+- **PR #16009**: fix(resync): gate the .loom/README.md sync on its defaults/ source too
+- **Issue #16001** (closed): resync-installed.sh: a retired .loom/README.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1)
+- **Issue #15750** (closed): resync-installed.sh: manifest prune (#14012) cannot reach .claude/commands/loom, .agents/skills, or the single-file copy surfaces
+- **PR #16003**: docs: replace stale 0.20.44 agy daemon floor with capability anchor
+- **PR #16002**: fix: prune stale manifest entries for the single-file resync surfaces
+- **PR #15754**: fix: merge-pr follow-up inline with no daemon; verify absent entries
+- **PR #15892**: fix: re-queue Champion-held stale approvals and surface the resync waiver reason
+- **PR #15956**: fix: hold --settle-red only for pending checks in the failing run
+- **PR #15788**: fix: refuse UNKNOWN review-gate states despite --reviews-reconciled
+- **PR #15999**: test: keep guard-secret-scan suite hermetic under an ambient LOOM_ROLE
+- **PR #15556**: fix: enforce v0.20.41 daemon floor for agy mandatory pool
+- **PR #15890**: fix(config-resolver): fail closed with a diagnostic at six bare loom_resolve_config call sites
+- **PR #15839**: fix: reclaim unreadable worktree-add locks by age
+- **PR #15480**: fix: prune stale manifest entries for commands, agents and skills
+- **PR #15991**: test: fail fixture-sanity check on empty post_init.rs patterns
+- **PR #15983**: fix: refuse a Judge step at spawn while CI runs at its head
+- **PR #15993**: fix: name the marker's floor in spawn-codex.sh's session-exec refusals
+- **PR #15990**: fix: read nested statusCode 402 as exhausted in key-pool classifier
+- **PR #15497**: fix: scope primary-checkout mutation guard to the agent's workspace
+- **PR #15739**: fix: make resync-installed.sh refresh .loom/README.md
+- **PR #14696**: fix(dispatch): admit on the containment proof the walk already took
+- **PR #15589**: fix(worktree-root): propagate config lookup failure status
+- **PR #15957**: test: pin the routing mode explicitly in the reader_failure control
+- **PR #15979**: fix: print the command to paste when operator-decision resolve refuses for no terminal
+- **PR #15766**: fix: explain missing WORK_PLAN receipts from stale Guide installs
+- **PR #15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded
+- **PR #15434**: Share the live-sweep and checkpoint checks for issue and step logs
+- **PR #15533**: fix: raise REQUIRES_DAEMON to 0.20.34 and hard-floor claude-seat
+- **PR #15974**: fix: surface an undriveable seat-reclaim walk and schedule it above the floor
+- **PR #15966**: test: scrub inherited daemon resolver env vars in version-floor suite
+- **PR #15782**: fix: report UNKNOWN when the findings file cannot be written
+- **PR #15789**: fix: treat empty/non-JSON work-plan inventory read as unreadable
+- **PR #15774**: docs: correct the installed_files writer claim in self-heal docs
+- **PR #15771**: test: add source-tree-only SKIP guard to resync gitignore-stub suite
+- **PR #15965**: fix: mark check-daemon-subcommand-versions.sh executable
+- **PR #15963**: docs: make .loom/README.md byte-identical to its defaults template
+- **PR #15779**: fix(uninstall): strip quoted and launcher-form hook entries
+- **PR #15756**: docs: installed_files is installer-written; resync-installed.sh never extends it
+- **PR #15767**: fix: commit defaults/**/*.sh executable so the resync payload ships 755
+- **PR #15770**: fix(resync): skip the single-file doc syncs when their defaults/ source is gone
+- **PR #15751**: feat: emit a checkout.fast_forward record for each pass fast-forward
+- **PR #15952**: fix: withdraw a reader on rate-limit headers only for 403/429
+- **PR #15954**: fix: gate Champion Step 5 unblock on guide.md's superseding-block check
+- **PR #15937**: fix: attribute the installation snapshot's reader-withdrawal fallback to its HTTP status
+- **PR #15947**: fix: gate Champion Step 5 unblock on split-state and prior approval
+- **PR #15948**: test: stamp the resume transcript with perl, not GNU date %N
+- **PR #15945**: docs: correct inventory T13 Readers to none and restate its RETAIN
+- **PR #15941**: docs: cite the shared JSONL sink by function in inventory T12/T13
+- **PR #15938**: fix: route the ratification lane's background forge reads as Hygiene
+- **PR #15927**: fix: emit close-of-tick telemetry on post-roll resumed role ticks
+- **PR #15936**: refactor: share forge_call_stats' hourly JSONL sink with gh telemetry
+- **Issue #15559** (closed): runtime-adapters.md agy daemon-floor paragraph names v0.20.44 as the direct-native floor, but v0.20.44 shipped without the handoff
+- **Issue #15719** (closed): resync manifest prune misses retired .claude/commands/loom/* entries (classifier narrower than the synced surface map)
+- **Issue #15714** (closed): resync: attended merge-pr.sh skips post-merge reconciliation; manifest keeps retired command files
+- **Issue #15867** (closed): Resync PRs are 40% of Champion-held PRs; holds go stale when the branch is refreshed
+- **Issue #15781** (closed): post-verdict.sh lets --reviews-reconciled carry a non-timeout UNKNOWN from check-review-feedback.sh
+- **Issue #15997** (closed): guard-secret-scan suite fails under an ambient LOOM_ROLE (dispatcher-exported, not in the documented strip list)
+- **Issue #15532** (closed): agy pilot: an installed loom-daemon older than v0.20.41 skips the manifest's mandatory pool, so an ambient GEMINI_API_KEY reaches the child
+- **Issue #15873** (closed): Carry #15793's config-resolution diagnostic to the six remaining bare loom_resolve_config call sites
+- **Issue #15836** (closed): worktree-add lock is never reclaimed once owner.json is unparseable (seen on loom-crew-1, root disk full)
+- **Issue #15475** (closed): resync: manifest prune (#14012) skips surfaces outside .loom/, so a retired file under .claude/commands/loom leaves a stale installed_files entry
+- **Issue #15988** (closed): test-resync-installed-gitignore-stub.sh: "fixture sanity: post_init.rs yields base patterns" calls pass unconditionally, so the assertion cannot fail
+- **Issue #15972** (closed): Judge: do not spend a model session to report 'CI pending' (from #15967)
+- **Issue #15986** (closed): spawn-codex.sh: session-exec hard-floor refusals do not name 0.19.316 (same gap as #15879)
+- **Issue #15984** (closed): Classify OpenCode Google billing errors with nested HTTP 402 as exhausted
+- **Issue #15483** (closed): guard: primary-checkout-mutation denies git commit in an independent disposable repository during an agent step (any standalone repository reads as a primary checkout)
+- **Issue #15718** (closed): Consumer installs keep rjwalters/loom in install-time files: resync-installed.sh never refreshes .loom/README.md or the dated guides, and nothing migrates or flags .loom/config
+- **Issue #14626** (closed): Private-clone admission contains the winning seat twice per admission
+- **Issue #15588** (closed): Make pr-worktree.sh stop when worktree root config resolution fails
+- **Issue #15955** (closed): installation failure tests: one new test's outcome depends on ambient LOOM_READ_ROUTING
+- **Issue #15973** (closed): operator-decision resolve: let an attended agent session record the operator's ruling without a separate terminal
+- **Issue #15763** (closed): Docs-only fast path: the #15220 plan-body receipt gate fails closed with no version-aware reason when the consumer's installed Guide predates the #14204 receipt emitter
+- **Issue #15617** (closed): Retire sweep_registry::reaper::output_with_timeout and route its 13 remaining callers onto proc_exec::run_bounded
+- **Issue #15421** (closed): Share the live-sweep and checkpoint checks for issue and step logs
+- **Issue #15308** (closed): main CI red since 11:10Z: install-compat (session-exec claude-seat vs requires_daemon 0.20.5) and E0308 in daemon tests
+- **Issue #15968** (closed): Seat reclaim skips every seat silently when the session image predates the verb, and only runs under disk pressure
+- **Issue #15964** (closed): test-script-helper-version-floor.sh fails 13/135 in a daemon-dispatched shell: inherited LOOM_DAEMON_SELF_BIN bypasses the suite's fake daemon
+- **Issue #15778** (closed): check-review-feedback.sh advertises an empty findings file after ENOSPC
+- **Issue #15785** (closed): guide: render_plan_body() inventory read with exit 0 + empty/non-JSON stdout is unguarded (renders None/0, no loom:inventory-unreadable note)
+- **Issue #15969** (closed): config-resolver: loom_resolve_config fails with "Argument list too long" once a tier exceeds MAX_ARG_STRLEN (jq --argjson)
+- **Issue #15752** (closed): docs: 'only the installer writes installed_files' is stale since the daemon payload resync records ownership (#10717)
+- **Issue #15761** (closed): test-resync-installed-gitignore-stub.sh reports a false FAIL in a consumer repo: source-tree-only test with no SKIP guard
+- **Issue #15961** (closed): Source-tree .sh files documented as directly invoked are committed 100644 (same class as #15757, outside the resync payload)
+- **Issue #15962** (closed): resync holds back this repo's own .loom/README.md permanently once #15718 lands
+- **Issue #15764** (closed): uninstall-loom.sh leaves quoted and launcher-form project hook entries in .claude/settings.json
+- **Issue #15745** (closed): resync: installed_files is pruned but never extended — manifest under-claims newly shipped payload files (36 → 80 unlisted across one resync)
+- **Issue #15757** (closed): resync payload: 4 newly shipped .sh files ship mode 644 while all ~800 siblings are 755
+- **Issue #15765** (closed): resync-installed.sh: a retired .claude/README.md or .github/CONFIGURATION.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1)
+- **Issue #15960** (closed): config-resolver.sh passes a whole config tier as one jq --argjson argument: "Argument list too long" breaks create-pr.sh and create-issue.sh
+- **Issue #15829** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 8)
+- **Issue #15827** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 1)
+- **Issue #15944** (closed): installation snapshot: a 5xx carrying rate-limit headers withdraws the reader as a Core rate limit
+- **Issue #15958** (closed): config-resolver.sh: defaults tier passed as one --argjson argv entry fails with E2BIG once defaults.json exceeds 128 KiB (create-pr.sh exit 126)
+- **Issue #15950** (closed): champion-pr-merge.md Step 5 still lacks guide.md's has_superseding_block gate
+- **Issue #15932** (closed): withdrawal WARN: the installation-snapshot refusal path logs http=- evidence=unattributed when both are known
+- **Issue #15953** (closed): config-resolver.sh passes a 208 KB defaults tier as one jq argument: E2BIG (exit 126) kills create-pr.sh and create-issue.sh on every host holding that tier
+- **Issue #15942** (closed): champion-pr-merge.md Step 5 adds loom:issue to pre-approval (by=curator) blocked issues, missing guide.md's was_previously_approved and #13635 split-state gates
+- **Issue #15940** (closed): test(roll_resume): make transcript_spawn_script RFC 3339 timestamp portable to macOS BSD date
+- **Issue #15949** (closed): config-resolver.sh: jq 'Argument list too long' once the private defaults tier passes 128 KB (MAX_ARG_STRLEN); create-pr.sh exits 126
+- **Issue #15943** (closed): persistence-inventory T13 Readers cell claims an Ingest reader for failures-*.jsonl that no code provides
+- **Issue #15939** (closed): persistence-inventory T12/T13 writer citations point at the wrong lines after the hourly-sink dedup
+- **Issue #15928** (closed): reader budget: ratification.* reads are the top consumer of the fleet-shared (app, owner) core bucket that stalls Judge/Doctor verdict reads
+- **Issue #15920** (closed): Telemetry: post-roll resumed role ticks (roll_resume.rs) still close no tick telemetry — the sibling gap #15910 left out of scope
+- **Issue #15930** (closed): Share the hourly owner-only JSONL append/prune sink between forge_call_stats_sink and gh_invocation::telemetry
 - **PR #15929**: feat: attribute reader withdrawals to the refusal's status and branch
 - **PR #15926**: feat: move the Doctor's base check into a branch-update apply verb
 - **Issue #15924** (closed): forge_identity: a header-less ratification.pr_get/raw refusal withdraws the reader app from 2amlogic core (~9 min each, 21 of 31 events today) on 0.20.37
