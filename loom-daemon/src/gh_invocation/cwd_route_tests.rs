@@ -571,6 +571,40 @@ fn a_glued_field_flag_is_a_body_so_not_a_get() {
 }
 
 #[test]
+fn a_shorthand_bundled_behind_include_is_still_seen() {
+    let cwd = PathBuf::from("/tmp/w4c-bundled-include");
+    let writes = [
+        (&["repos/acme/widget/issues/3/reactions", "-iXPOST"][..], "POST"),
+        (&["repos/acme/widget/issues/3/comments", "-ifbody=x"], "POST"),
+        (&["repos/acme/widget/issues/3/comments", "-iFbody=@-"], "POST"),
+        (&["repos/acme/widget/issues/3/reactions/9", "-iiXDELETE"], "DELETE"),
+        (&["repos/acme/widget/issues/3/reactions", "-iX", "POST"], "POST"),
+    ];
+    for (rest, expected) in writes {
+        let mut args = vec!["api"];
+        args.extend_from_slice(rest);
+        let d = derive_with(&read_in(&cwd, &args), &env(), &sole("acme/widget"));
+        assert_eq!(d, Derivation::Writer, "{args:?}");
+        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+        assert_eq!(api_method(&words), expected, "{args:?}");
+    }
+    for rest in [
+        &["repos/acme/widget/issues/3", "-i"][..],
+        &["repos/acme/widget/issues/3", "-iXGET"],
+        &["repos/acme/widget/issues/3", "-iX", "GET"],
+        &[
+            "repos/acme/widget/issues/3",
+            "-iH",
+            "Accept: application/json",
+        ],
+        &["repos/acme/widget/issues/3", "-HiXPOST"],
+    ] {
+        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+        assert_eq!(api_method(&words), "GET", "{rest:?}");
+    }
+}
+
+#[test]
 fn a_named_shape_derives_without_a_cwd_and_nothing_else_does() {
     let bare = |args: &[&str]| {
         GhInvocation::new(

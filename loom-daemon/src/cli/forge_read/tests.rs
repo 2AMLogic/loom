@@ -142,6 +142,7 @@ fn shared_and_queue_verbs_are_served() {
         (&["merge-queue", "enqueue", "1", "--approved-sha", "a"], true),
         (&["merge-queue", "dequeue", "1"], true),
         (&["merge-queue", "status", "1"], true),
+        (&["merge-queue", "forecast"], true),
         (&["parent", "split-state", "--parent", "1"], true),
         (&["check-claim", "1"], true),
     ] {
@@ -219,6 +220,7 @@ fn merge_queue_verbs_reach_the_forge_by_effect() {
         (vec!["mode"], true, true),
         (vec!["preflight"], true, true),
         (vec!["status", "7"], true, true),
+        (vec!["forecast"], true, true),
         // Vetted by `write_target` before the direct-mode refusal.
         (vec!["enqueue", "7", "--approved-sha", &sha], true, true),
         (vec!["dequeue", "7"], true, true),

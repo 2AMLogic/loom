@@ -603,3 +603,97 @@ fn item_draw_knobs_default_read_the_block_and_validate_by_name() {
     }
     assert!(validate_layer(&serde_json::json!({"dispatch": {"itemAgeCapDays": 0}})).is_empty());
 }
+
+/// #15967: `rework.noChangePassesPerHead` defaults to the bound's constant,
+/// reads the block with provenance, validates by name, and the hot-applied
+/// reader (`lease pr release` runs in a child with no startup capture) is
+/// soft where the startup gate is strict.
+#[test]
+#[serial]
+fn no_change_passes_default_read_the_block_and_validate_by_name() {
+    let tmp = empty_workspace();
+    assert_eq!(
+        resolve_effective(tmp.path())
+            .params
+            .rework
+            .no_change_passes_per_head,
+        3
+    );
+    assert_eq!(no_change_passes_per_head(tmp.path()), 3);
+    write_config(tmp.path(), r#"{"hyperparameters": {"rework": {"noChangePassesPerHead": 5}}}"#);
+    let resolved = resolve_effective(tmp.path());
+    assert_eq!(resolved.params.rework.no_change_passes_per_head, 5);
+    assert_eq!(resolved.sources["rework.noChangePassesPerHead"], Source::Config);
+    assert_eq!(resolved.sources["rework.buildBackoffHigh"], Source::Default);
+    assert_ne!(digest_of(&resolved.params), digest_of(&Hyperparameters::default()));
+    // Hot-applied: the reader sees the committed edit without a restart.
+    assert_eq!(no_change_passes_per_head(tmp.path()), 5);
+
+    for bad in [
+        serde_json::json!(0),
+        serde_json::json!(101),
+        serde_json::json!(-1),
+        serde_json::json!("3"),
+    ] {
+        let layer = serde_json::json!({"rework": {"noChangePassesPerHead": bad}});
+        let v = validate_layer(&layer);
+        assert_eq!(v.len(), 1, "{bad}: {v:?}");
+        assert_eq!(v[0].path, "rework.noChangePassesPerHead");
+    }
+    assert!(
+        validate_layer(&serde_json::json!({"rework": {"noChangePassesPerHead": 100}})).is_empty()
+    );
+    assert_eq!(
+        validate_layer(&serde_json::json!({"rework": {"noChangePasses": 3}}))[0].path,
+        "rework.noChangePasses",
+        "a misspelt key is an unknown key, not silently ignored"
+    );
+    // The reader falls back on what the gate would have refused.
+    write_config(tmp.path(), r#"{"hyperparameters": {"rework": {"noChangePassesPerHead": 0}}}"#);
+    assert_eq!(no_change_passes_per_head(tmp.path()), 3);
+}
+
+/// #15971: `rework.reviewLaneParkHolds` defaults to the breaker's constant
+/// (5), reads the block with provenance, validates by name over `[2, 100]`,
+/// and the hot-applied reader (the gather runs in the daemon, which has a
+/// startup capture) still re-reads, soft where the gate is strict.
+#[test]
+#[serial]
+fn review_lane_park_holds_default_read_the_block_and_validate_by_name() {
+    use crate::step_dispatch::review_lane_park::DEFAULT_K;
+    let tmp = empty_workspace();
+    assert_eq!(DEFAULT_K, 5, "the documented default");
+    assert_eq!(
+        resolve_effective(tmp.path())
+            .params
+            .rework
+            .review_lane_park_holds,
+        DEFAULT_K
+    );
+    assert_eq!(review_lane_park_holds(tmp.path()), DEFAULT_K);
+    write_config(tmp.path(), r#"{"hyperparameters": {"rework": {"reviewLaneParkHolds": 8}}}"#);
+    let resolved = resolve_effective(tmp.path());
+    assert_eq!(resolved.params.rework.review_lane_park_holds, 8);
+    assert_eq!(resolved.sources["rework.reviewLaneParkHolds"], Source::Config);
+    assert_eq!(resolved.sources["rework.noChangePassesPerHead"], Source::Default);
+    // Hot-applied: the reader sees the committed edit without a restart.
+    assert_eq!(review_lane_park_holds(tmp.path()), 8);
+
+    for bad in [
+        serde_json::json!(0),
+        serde_json::json!(1),
+        serde_json::json!(101),
+        serde_json::json!(-1),
+        serde_json::json!("5"),
+    ] {
+        let layer = serde_json::json!({"rework": {"reviewLaneParkHolds": bad}});
+        let v = validate_layer(&layer);
+        assert_eq!(v.len(), 1, "{bad}: {v:?}");
+        assert_eq!(v[0].path, "rework.reviewLaneParkHolds");
+    }
+    assert!(validate_layer(&serde_json::json!({"rework": {"reviewLaneParkHolds": 2}})).is_empty());
+    assert!(validate_layer(&serde_json::json!({"rework": {"reviewLaneParkHolds": 100}})).is_empty());
+    // The reader falls back on what the gate would have refused.
+    write_config(tmp.path(), r#"{"hyperparameters": {"rework": {"reviewLaneParkHolds": 1}}}"#);
+    assert_eq!(review_lane_park_holds(tmp.path()), DEFAULT_K);
+}

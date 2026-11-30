@@ -2,6 +2,14 @@
 # Test suite for defaults/hooks/guard-destructive-generic.sh — primary-checkout
 # mutation guard (#13589): git commit / switch / checkout <branch> in a
 # workspace's PRIMARY checkout during an agent step is denied.
+# #15483: with LOOM_WORKSPACE exported the workspace's own primary checkout is
+# the only one in scope (an independent repository is allowed); without a
+# usable value the guard fails closed and denies any primary checkout.
+#
+# #15505: the same mutation inside a live command substitution (`$(...)` or
+# backticks) is denied too — its body is a command that runs in the parent's
+# cwd — while inert text (single-quoted, backslash-escaped, quoted-delimiter
+# heredoc body) and read-only captures stay allowed.
 #
 # Usage: ./tests/hooks/test-guard-destructive-primary-checkout.sh
 
@@ -12,6 +20,13 @@ set -euo pipefail
 # Hermetic: a dispatched sweep exports these; the "operator session" cases need them unset.
 unset LOOM_SWEEP_ID LOOM_WORKTREE_PATH
 AGENT="LOOM_SWEEP_ID=step-builder-1-1"
+
+# Hermetic too (#15499): with a usable LOOM_WORKSPACE the guard also protects
+# every root the machine workspace registry lists, reading $LOOM_WORKSPACES_PATH
+# — else the operator's real ~/.loom/workspaces.json. Point it at a scratch
+# file so no case ever consults the real one; the #15499 block writes entries.
+PC_REGISTRY_DIR=$(mktemp -d 2>/dev/null)
+export LOOM_WORKSPACES_PATH="$PC_REGISTRY_DIR/workspaces.json"
 
 echo -e "${YELLOW}--- Primary-checkout mutation guard (#13589) ---${NC}"
 
@@ -94,6 +109,115 @@ if echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep 
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: deny names worktree.sh and the toggle: $PC_OUT"
 fi
+
+# --- DENY (#15505): the mutation inside a LIVE command substitution ---
+# `$( ... )` and backticks run their body as a command, in a subshell that has
+# the parent's cwd, wherever they sit. Single-quoted literals below need no
+# escaping and cannot run anything while this suite loads.
+assert_deny_env "substitution inside double quotes: echo (git commit) in primary is denied" "$AGENT" \
+    'echo "$(git commit -m z)"' "$PC_REPO"
+assert_deny_env "unquoted substitution after echo in primary is denied" "$AGENT" \
+    'echo $(git commit -m z)' "$PC_REPO"
+assert_deny_env "assignment capture x=(git commit) in primary is denied" "$AGENT" \
+    'x=$(git commit -m z)' "$PC_REPO"
+assert_deny_env "backtick substitution inside double quotes in primary is denied" "$AGENT" \
+    'echo "`git commit -m z`"' "$PC_REPO"
+assert_deny_env "backtick substitution with an inner quoted argument in primary is denied" "$AGENT" \
+    'echo "`git commit -m "a b"`"' "$PC_REPO"
+assert_deny_env "substitution at top level in primary is denied" "$AGENT" \
+    '$(git commit -m z)' "$PC_REPO"
+assert_deny_env "substitution holding git checkout <branch> in primary is denied" "$AGENT" \
+    'echo "$(git checkout other)"' "$PC_REPO"
+assert_deny_env "substitution holding gh pr checkout in primary is denied" "$AGENT" \
+    'echo "$(gh pr checkout 7)"' "$PC_REPO"
+assert_deny_env "substitution as an if-condition in primary is denied" "$AGENT" \
+    'if $(git commit -m z); then echo y; fi' "$PC_REPO"
+assert_deny_env "nested substitution in primary is denied" "$AGENT" \
+    'echo "$(echo "$(git commit -m z)")"' "$PC_REPO"
+assert_deny_env "a substitution earlier on the line survives an arithmetic expansion later on it" "$AGENT" \
+    'x=$(git checkout other); y=$(( $(printf 1) + 1 ))' "$PC_REPO"
+assert_deny_env "single quotes inside double quotes are literal, so the substitution is live" "$AGENT" \
+    "echo \"note '\$(git commit -m z)'\"" "$PC_REPO"
+assert_deny_env "substitution with git -C <primary> commit from a worktree cwd is denied" "$AGENT" \
+    "echo \"\$(git -C $PC_REPO commit -m z)\"" "$PC_WT"
+
+# The body runs in the cwd in effect WHERE it appears, and its own cd stays in
+# the subshell.
+assert_deny_env "cd <primary> then a substitution, from a worktree cwd, is denied" "$AGENT" \
+    "cd $PC_REPO && echo \"\$(git commit -m z)\"" "$PC_WT"
+assert_deny_env "cd <worktree> then a substitution that cd's to <primary> is denied" "$AGENT" \
+    "cd $PC_WT && echo \"\$(cd $PC_REPO && git commit -m z)\"" "$PC_REPO"
+assert_deny_env "cd <worktree> then a substitution with git -C <primary> is denied" "$AGENT" \
+    "cd $PC_WT && echo \"\$(git -C $PC_REPO commit -m z)\"" "$PC_REPO"
+assert_deny_env "a cd inside a body that shares its line with the mutation is kept" "$AGENT" \
+    "cd $PC_WT && echo \"\$(cd $PC_REPO && git commit -m z)\"" "$PC_WT"
+
+# Heredoc bodies: a QUOTED delimiter makes the body literal; an unquoted one
+# does not (the shell expands it, even inside single quotes in the body).
+PC_NL=$'\n'
+PC_TAB=$'\t'
+assert_deny_env "substitution in an unquoted-delimiter heredoc body is denied" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "single-quoted substitution in an unquoted-delimiter heredoc body is denied" "$AGENT" \
+    "cat <<EOF${PC_NL}x='\$(git commit -m z)'${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "a substitution after a quoted heredoc closes is live again" "$AGENT" \
+    "cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF${PC_NL}echo \"\$(git commit -m z)\"" "$PC_REPO"
+
+# --- ALLOW controls (#15505): inert text and read-only captures ---
+assert_allow_env "read-only capture x=(git rev-parse HEAD) in primary is allowed" "$AGENT" \
+    'x=$(git rev-parse HEAD)' "$PC_REPO"
+assert_allow_env "read-only capture echo (git status) in primary is allowed" "$AGENT" \
+    'echo "$(git status)"' "$PC_REPO"
+assert_allow_env "read-only capture echo (git log -1) in primary is allowed" "$AGENT" \
+    'echo "$(git log -1)"' "$PC_REPO"
+assert_allow_env "read-only backtick capture in primary is allowed" "$AGENT" \
+    'x=`git rev-parse HEAD`' "$PC_REPO"
+assert_allow_env "read-only capture holding a pipe into a non-git command is allowed" "$AGENT" \
+    'echo "$(git log --oneline | grep commit)"' "$PC_REPO"
+assert_allow_env "a left shift in an arithmetic expansion does not open a heredoc" "$AGENT" \
+    "x=\$(( 1 << shift ))${PC_NL}echo '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "single-quoted substitution text is inert" "$AGENT" \
+    "echo '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "single-quoted backtick text is inert" "$AGENT" \
+    "echo '\`git commit -m z\`'" "$PC_REPO"
+assert_allow_env "backslash-escaped substitution in double quotes is inert" "$AGENT" \
+    'echo "\$(git commit -m z)"' "$PC_REPO"
+assert_allow_env "git commit -m (date) inside a worktree is allowed" "$AGENT" \
+    "git commit -m \"\$(date)\"" "$PC_WT"
+assert_allow_env "cd <worktree> then a substitution runs in the worktree and is allowed" "$AGENT" \
+    "cd $PC_WT && echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "substitution in a quoted-delimiter heredoc body is inert" "$AGENT" \
+    "cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "substitution in a dash-form quoted-delimiter heredoc body is inert" "$AGENT" \
+    "cat <<-'EOF'${PC_NL}${PC_TAB}x=\$(git commit -m z)${PC_NL}${PC_TAB}EOF" "$PC_REPO"
+assert_allow_env "body-comment heredoc idiom with inert text, then nothing chained, is allowed" "$AGENT" \
+    "gh pr comment 7 --body \"\$(cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF${PC_NL})\"" "$PC_REPO"
+assert_allow_env "multi-line single-quoted example text is inert" "$AGENT" \
+    "printf '%s\\n' 'Example:${PC_NL}x=\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "an escaped apostrophe inside an ANSI-C string does not end it" "$AGENT" \
+    "printf '%s\\n' \$'can\\'t run \$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "a here-string operator is not a heredoc opener" "$AGENT" \
+    "cat <<<word${PC_NL}printf '%s\\n' '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "a backslash-quoted heredoc delimiter makes a quoted heredoc" "$AGENT" \
+    "cat <<\\EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "a partly quoted heredoc delimiter makes a quoted heredoc" "$AGENT" \
+    "cat <<E'OF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "a quoted heredoc delimiter containing a dash is read whole" "$AGENT" \
+    "cat <<'END-DOC'${PC_NL}x=\$(git commit -m z)${PC_NL}END-DOC" "$PC_REPO"
+assert_allow_env "a heredoc data line with a trailing blank is not the terminator" "$AGENT" \
+    "cat <<'EOF'${PC_NL}EOF ${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "two quoted heredocs on one command: example in the second body" "$AGENT" \
+    "cat <<'A' <<'B'${PC_NL}one${PC_NL}A${PC_NL}x=\$(git commit -m z)${PC_NL}B" "$PC_REPO"
+assert_deny_env "live substitution after a multi-line single-quoted argument is still denied" "$AGENT" \
+    "printf '%s\\n' 'a${PC_NL}b'${PC_NL}x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "live substitution after a closed ANSI-C string is still denied" "$AGENT" \
+    "printf '%s\\n' \$'a\\'b'; x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "unquoted heredoc after a here-string keeps its live substitution" "$AGENT" \
+    "cat <<<word <<EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "second heredoc is unquoted: its live substitution is denied" "$AGENT" \
+    "cat <<'A' <<B${PC_NL}one${PC_NL}A${PC_NL}x=\$(git commit -m z)${PC_NL}B" "$PC_REPO"
+assert_allow_env "operator session substitution (no agent env) is untouched" "" \
+    'x=$(git commit -m z)' "$PC_REPO"
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
@@ -395,9 +519,367 @@ assert_allow_env "read-only git status is allowed" "$AGENT" "git status" "$PC_RE
 assert_allow_env "read-only git log is allowed" "$AGENT" "git log --oneline" "$PC_REPO"
 assert_allow_env "git commit-tree is not git commit" "$AGENT" "git commit-tree HEAD^{tree} -m x" "$PC_REPO"
 assert_allow_env "quoted text mentioning git commit is inert" "$AGENT" "echo 'git commit -m x'" "$PC_REPO"
+
+# Documentation passed to the hook as command text, never executed (#15487).
+cat_doc="cat > $PC_WT/examples.md <<'EOF'
+git checkout nosuchref
+| gh pr checkout 7 |
+EOF"
+verdict_doc="./.loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+| git commit -m x |
+EOF"
+issue_doc="gh issue create --title t --body 'line one
+git checkout nosuchref
+'"
+assert_allow_env "quoted cat heredoc contains checkout examples" "$AGENT" "$cat_doc" "$PC_REPO"
+assert_allow_env "quoted verdict stdin contains a commit table row" "$AGENT" "$verdict_doc" "$PC_REPO"
+assert_allow_env "single-quoted multiline gh issue body contains a checkout example" "$AGENT" "$issue_doc" "$PC_REPO"
+
+assert_deny_env "checkout after the heredoc terminator" "$AGENT" \
+    "cat > $PC_WT/examples.md <<'EOF'
+literal
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "commit chained after the closing body quote" "$AGENT" \
+    "gh issue create --body 'line one
+line two' && git commit -m x" "$PC_REPO"
+assert_deny_env "PR checkout after a semicolon" "$AGENT" \
+    "gh issue create --body 'line one
+line two'; gh pr checkout 7" "$PC_REPO"
+assert_deny_env "quoted heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "multiline bash -c argument executes" "$AGENT" \
+    "bash -c '
+git checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "unquoted cat heredoc keeps its existing decision" "$AGENT" \
+    "cat > $PC_WT/examples.md <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+
 assert_allow_env "worktree.sh invocation is allowed" "$AGENT" "./.loom/scripts/worktree.sh 5" "$PC_REPO"
 assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/merge-pr.sh 5" "$PC_REPO"
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"
+
+# --- #15483: LOOM_WORKSPACE narrows the guard to the workspace's own clone ---
+# The dispatcher exports LOOM_SWEEP_ID and LOOM_WORKSPACE together. run_guard_env
+# takes one assignment, so this block exports the sweep id for its duration and
+# passes the workspace per invocation. Every case above ran with LOOM_WORKSPACE
+# unset — the fail-closed half of the rule — so the two halves together cover
+# each shape with and without the signal.
+export LOOM_SWEEP_ID=step-builder-1-1
+PC_WS="LOOM_WORKSPACE=$PC_REPO"
+PC_FIXTURE=$(make_standalone_repo)
+PC_OUTSIDE=$(mktemp -d 2>/dev/null)   # a cwd inside no repository at all
+PC_NESTED="$PC_REPO/throwaway-clone"  # a second repository INSIDE the workspace dir
+mkdir -p "$PC_NESTED"
+git -C "$PC_NESTED" init -q >/dev/null 2>&1
+
+# ALLOW: a repository other than the workspace's is out of scope
+assert_allow_env "A: git commit in an independent repository (tool-call cwd) is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_allow_env "cd <independent> && git commit from the workspace cwd is allowed" "$PC_WS" \
+    "cd $PC_FIXTURE && git commit -q -m second" "$PC_REPO"
+assert_allow_env "cd <independent> && git commit from a worktree cwd is allowed" "$PC_WS" \
+    "cd $PC_FIXTURE && git commit -q -m second" "$PC_WT"
+assert_allow_env "B: git -C <independent> commit from a cwd outside any repository is allowed" "$PC_WS" \
+    "git -C $PC_FIXTURE commit -q -m second" "$PC_OUTSIDE"
+assert_allow_env "git -C <independent> commit from the workspace cwd is allowed" "$PC_WS" \
+    "git -C $PC_FIXTURE commit -q -m second" "$PC_REPO"
+assert_allow_env "D: mkdir + init + commit of a directory that already exists is allowed" "$PC_WS" \
+    "mkdir -p $PC_FIXTURE && cd $PC_FIXTURE && git init -q -b main && git commit --allow-empty -q -m first" "$PC_OUTSIDE"
+assert_allow_env "git checkout -b in an independent repository is allowed" "$PC_WS" "git checkout -b x" "$PC_FIXTURE"
+assert_allow_env "git switch -c in an independent repository is allowed" "$PC_WS" "git switch -c x" "$PC_FIXTURE"
+assert_allow_env "a second repository nested inside the workspace directory is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_NESTED"
+
+# DENY: the workspace's own primary checkout stays protected
+assert_deny_env "F: git commit in the workspace primary is still denied" "$PC_WS" "git commit -m x" "$PC_REPO"
+assert_deny_env "git checkout -b in the workspace primary is still denied" "$PC_WS" "git checkout -b x" "$PC_REPO"
+assert_deny_env "git switch <branch> in the workspace primary is still denied" "$PC_WS" "git switch other" "$PC_REPO"
+assert_deny_env "fetch-chain checkout in the workspace primary is still denied" "$PC_WS" \
+    "git fetch origin pull/7/head:pr7 && git checkout pr7" "$PC_REPO"
+assert_deny_env "gh pr checkout in the workspace primary is still denied" "$PC_WS" "gh pr checkout 7" "$PC_REPO"
+assert_deny_env "git -C <workspace primary> commit from a worktree cwd is still denied" "$PC_WS" \
+    "git -C $PC_REPO commit -m x" "$PC_WT"
+assert_deny_env "git -C <workspace primary> commit from an independent repository is still denied" "$PC_WS" \
+    "git -C $PC_REPO commit -m x" "$PC_FIXTURE"
+assert_deny_env "cd <workspace primary> && git commit from a worktree cwd is still denied" "$PC_WS" \
+    "cd $PC_REPO && git commit -m x" "$PC_WT"
+
+# The workspace value may itself be a linked worktree (`loom-daemon spawn
+# --worktree` exports the worktree): the clone behind it stays protected.
+PC_WSWT="LOOM_WORKSPACE=$PC_WT"
+assert_deny_env "LOOM_WORKSPACE naming a linked worktree still denies a commit in its clone" "$PC_WSWT" \
+    "git commit -m x" "$PC_REPO"
+assert_deny_env "LOOM_WORKSPACE naming a linked worktree still denies git -C <clone> commit" "$PC_WSWT" \
+    "git -C $PC_REPO commit -m x" "$PC_WT"
+assert_allow_env "LOOM_WORKSPACE naming a linked worktree allows a commit in that worktree" "$PC_WSWT" \
+    "git commit -m x" "$PC_WT"
+assert_allow_env "LOOM_WORKSPACE naming a linked worktree allows an independent repository" "$PC_WSWT" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE naming a repository makes THAT repository the protected one" \
+    "LOOM_WORKSPACE=$PC_FIXTURE" "git commit -q -m second" "$PC_FIXTURE"
+
+# A separate Git directory can live inside another repository's working tree.
+PC_SEPARATE="$PC_OUTSIDE/workspace"
+PC_SEPARATE_WT="$PC_OUTSIDE/linked"
+git clone -q --separate-git-dir="$PC_FIXTURE/metadata" "$PC_REPO" "$PC_SEPARATE"
+git -C "$PC_SEPARATE" worktree add -q --detach "$PC_SEPARATE_WT"
+assert_deny_env "a workspace with a separate Git directory protects its primary checkout" \
+    "LOOM_WORKSPACE=$PC_SEPARATE" "git commit -m x" "$PC_SEPARATE"
+assert_allow_env "the independent repository containing workspace metadata is allowed" \
+    "LOOM_WORKSPACE=$PC_SEPARATE" "git commit -m x" "$PC_FIXTURE"
+assert_allow_env "a workspace with a separate Git directory allows its linked worktree" \
+    "LOOM_WORKSPACE=$PC_SEPARATE" "git commit -m x" "$PC_SEPARATE_WT"
+assert_deny_env "a linked workspace still protects its primary checkout with a separate Git directory" \
+    "LOOM_WORKSPACE=$PC_SEPARATE_WT" "git commit -m x" "$PC_SEPARATE"
+assert_deny_env "LOOM_WORKSPACE unset: a primary checkout with a separate Git directory is denied" \
+    "" "git commit -m x" "$PC_SEPARATE"
+
+# --- #15499: a root the machine workspace registry lists is protected too ---
+# On a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's" — exactly the #15483 allowance above
+# — yet a stray commit there parks it off the default branch as surely as in
+# the agent's own. The guard consults the daemon's registry only at that point
+# (LOOM_WORKSPACES_PATH, exported above to a scratch file), and identifies a
+# registered root by its Git common directory, never by its path string.
+PC_SIBLING="$PC_OUTSIDE/sibling"          # a registered sibling's primary clone
+PC_SIBLING_WT="$PC_OUTSIDE/sibling-wt"    # a linked worktree of that clone
+git clone -q "$PC_REPO" "$PC_SIBLING" >/dev/null 2>&1
+git -C "$PC_SIBLING" branch other >/dev/null 2>&1
+git -C "$PC_SIBLING" worktree add -q --detach "$PC_SIBLING_WT" >/dev/null 2>&1
+pc_registry() {   # list exactly the given roots in the scratch registry
+    jq -n --args '{version: 1, workspaces: [$ARGS.positional[] | {root: ., weight: 1}]}' "$@" \
+        > "$LOOM_WORKSPACES_PATH"
+}
+# run_guard_env takes one assignment; this takes any number ahead of the hook.
+pc_check() {   # $1 = deny|allow, $2 = description, $3 = hook output, $4 = exit code, $5 = FAIL context
+    local want="$1" desc="$2" out="$3" code="${4:-0}" ctx="${5:-}" got=none
+    if echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+        got=deny
+    elif [[ $code -eq 0 ]] && ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        got=allow
+    fi
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        [[ -n "$ctx" ]] && echo -e "       $ctx"
+        echo -e "       Expected: $want (exit $code); got: $got"
+        echo -e "       $out"
+    fi
+}
+pc_verdict() {   # $1 = deny|allow, $2 = description, $3 = command, $4 = cwd, $5... = VAR=value
+    local want="$1" desc="$2" cmd="$3" cwd="$4" out code=0
+    shift 4
+    out=$(make_input "$cmd" "$cwd" | env "$@" "$GUARD" 2>&1) || code=$?
+    pc_check "$want" "$desc" "$out" "$code" "Command: $cmd (env: $*, cwd: $cwd)"
+}
+
+# DENY: a registered sibling's primary clone, LOOM_WORKSPACE naming repo A
+pc_registry "$PC_SIBLING"
+assert_deny_env "registered sibling: git commit in its primary is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "registered sibling: git switch <branch> in its primary is denied" "$PC_WS" \
+    "git switch other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout <branch> in its primary is denied" "$PC_WS" \
+    "git checkout other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout -b in its primary is denied" "$PC_WS" \
+    "git checkout -b x" "$PC_SIBLING"
+assert_deny_env "registered sibling: gh pr checkout in its primary is denied" "$PC_WS" \
+    "gh pr checkout 7" "$PC_SIBLING"
+assert_deny_env "registered sibling: cd <sibling> && git commit from the workspace cwd is denied" "$PC_WS" \
+    "cd $PC_SIBLING && git commit -q -m second" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <sibling> commit from a worktree cwd is denied" "$PC_WS" \
+    "git -C $PC_SIBLING commit -q -m second" "$PC_WT"
+assert_deny_env "registered sibling: LOOM_WORKSPACE naming a linked worktree still denies it" \
+    "LOOM_WORKSPACE=$PC_WT" "git commit -q -m second" "$PC_SIBLING"
+
+# ALLOW: everything that was out of scope stays out of scope
+assert_allow_env "registered sibling: an unregistered independent repository is still allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_allow_env "registered sibling: the unregistered repository nested in the workspace is still allowed" \
+    "$PC_WS" "git commit -q -m second" "$PC_NESTED"
+assert_allow_env "registered sibling: a commit inside the sibling's own linked worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+assert_allow_env "registered sibling: a file restore in the sibling primary is allowed" "$PC_WS" \
+    "git checkout -- somefile" "$PC_SIBLING"
+assert_allow_env "registered sibling: a return to the default branch in the sibling primary is allowed" \
+    "$PC_WS" "git checkout $DEFAULT_BR" "$PC_SIBLING"
+assert_allow_env "registered sibling: read-only git in the sibling primary is allowed" "$PC_WS" \
+    "git status" "$PC_SIBLING"
+
+# ADDED to the workspace's own protection, not substituted for it
+assert_deny_env "registered sibling: the workspace's own primary is still denied" "$PC_WS" \
+    "git commit -m x" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <workspace primary> commit from the sibling is still denied" \
+    "$PC_WS" "git -C $PC_REPO commit -m x" "$PC_SIBLING"
+
+# LOOM_WORKSPACES_PATH is the seam (and what keeps this suite off the real
+# registry): pointed elsewhere, the sibling is a stranger again.
+pc_verdict allow "LOOM_WORKSPACES_PATH naming another file: the sibling is allowed" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$PC_REGISTRY_DIR/none.json"
+pc_verdict deny "LOOM_WORKSPACES_PATH naming the listing: the sibling is denied" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$LOOM_WORKSPACES_PATH"
+
+# With LOOM_WORKSPACES_PATH unset the registry is ~/.loom/workspaces.json —
+# the daemon's own default — and is honoured the same way.
+PC_HOME="$PC_REGISTRY_DIR/home"
+mkdir -p "$PC_HOME/.loom"
+pc_registry "$PC_SIBLING"
+cp "$LOOM_WORKSPACES_PATH" "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check deny "LOOM_WORKSPACES_PATH unset: a root under the default ~/.loom path is denied" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+: > "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check allow "LOOM_WORKSPACES_PATH unset: an empty default registry protects nothing extra" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+unset pc_out pc_code
+
+# A missing, unreadable or malformed registry means "no extra roots": the
+# stranger stays allowed exactly as on main, the workspace's own protection is
+# untouched, and nothing reaches hook-errors.log (the hook logs errors there,
+# not to stderr). Where a shape could carry the sibling's root it does, so a
+# lenient parser would turn these allows into denies.
+pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
+    local shape="$1"
+    [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
+    rm -f "$LOOM_WORKSPACES_PATH"
+    case "$shape" in
+        missing) ;;
+        unreadable) mkdir "$LOOM_WORKSPACES_PATH" ;;   # unparseable for every user, root included
+        empty) : > "$LOOM_WORKSPACES_PATH" ;;
+        truncated) printf '{"version": 1, "workspaces": [{"root": "%s"' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        not-json) printf 'not json at all' > "$LOOM_WORKSPACES_PATH" ;;
+        wrong-shape) printf '{"workspaces": "%s"}' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        bare-array) printf '[{"root": "%s"}]' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        rootless) printf '%s' '{"workspaces": [{}, {"weight": 1}, {"root": 42}, {"root": ""}, {"root": "relative"}]}' \
+            > "$LOOM_WORKSPACES_PATH" ;;
+    esac
+}
+for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
+    pc_bad_registry "$_pc_shape"
+    _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
+        "git commit -q -m second" "$PC_SIBLING"
+    assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
+        "git commit -m x" "$PC_REPO"
+    _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    TOTAL=$((TOTAL + 1))
+    if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: bad registry ($_pc_shape): no hook error"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: bad registry ($_pc_shape): no hook error"
+        echo "       hook-errors.log grew by:"; tail -n +"$((_pc_err_before + 1))" "$pc_hookerr"
+    fi
+done
+unset _pc_shape _pc_err_before _pc_err_after
+
+# Edge: an entry that no longer exists on disk is skipped; the rest still count.
+pc_registry "$PC_OUTSIDE/removed-long-ago" "$PC_SIBLING"
+assert_deny_env "stale entry: a registered sibling beside a root that no longer exists is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+pc_registry "$PC_OUTSIDE/removed-long-ago"
+assert_allow_env "stale entry: a registry of only missing roots protects nothing extra" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+
+# Edge: a symlinked root — identity is the Git directory, not the path string.
+PC_LINK="$PC_OUTSIDE/sibling-link"
+ln -s "$PC_SIBLING" "$PC_LINK"
+pc_registry "$PC_LINK"
+assert_deny_env "symlinked root: the clone behind the link is denied by its real path" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "symlinked root: and reached through the link" "$PC_WS" \
+    "git commit -q -m second" "$PC_LINK"
+
+# Edge: a registry root that is itself a linked worktree path — the clone
+# behind it is protected, the worktree itself stays allowed (as for
+# LOOM_WORKSPACE naming a linked worktree, above).
+pc_registry "$PC_SIBLING_WT"
+assert_deny_env "registered linked worktree: a commit in the clone behind it is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_allow_env "registered linked worktree: a commit inside the worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+
+# Edge: a registered root with a separate Git directory (.git is a file, so the
+# directory identity must be resolved rather than compared) — and the
+# repository merely holding that metadata stays a stranger.
+pc_registry "$PC_SEPARATE"
+assert_deny_env "registered separate Git dir: its primary checkout is denied" "$PC_WS" \
+    "git commit -m x" "$PC_SEPARATE"
+assert_allow_env "registered separate Git dir: the repository holding that metadata is allowed" "$PC_WS" \
+    "git commit -m x" "$PC_FIXTURE"
+
+# Cost: the registry is read only once a command has matched the mutation
+# prefilter AND resolved to a primary checkout outside LOOM_WORKSPACE — so the
+# workspace's own primary, a worktree, and a non-mutation command never pay for
+# it. A FIFO as the registry path blocks any reader, so a prompt verdict proves
+# no read happened (the denies above are the positive control).
+pc_registry
+PC_FIFO="$PC_REGISTRY_DIR/registry.fifo"
+mkfifo "$PC_FIFO"
+pc_no_read() {   # $1 = description, $2 = command, $3 = cwd: the hook must finish unaided
+    local desc="$1" cmd="$2" cwd="$3" rc="$PC_REGISTRY_DIR/rc" i
+    rm -f "$rc"
+    # This shell is the FIFO's only holder, so the release below can never
+    # block, and closing fd 3 is the EOF that ends a reader for good.
+    exec 3<>"$PC_FIFO"
+    ( exec 3>&-; make_input "$cmd" "$cwd" | env LOOM_WORKSPACE="$PC_REPO" LOOM_WORKSPACES_PATH="$PC_FIFO" \
+        "$GUARD" >"$PC_REGISTRY_DIR/out" 2>&1 || true; : > "$rc" ) &
+    for ((i = 0; i < 100; i++)); do [[ -f "$rc" ]] && break; sleep 0.1; done
+    TOTAL=$((TOTAL + 1))
+    if [[ -f "$rc" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        echo '{}' > "$PC_FIFO"   # release a reader that must never have opened the registry
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       The hook blocked reading the registry: $cmd (cwd: $cwd)"
+    fi
+    exec 3>&-
+    wait
+}
+pc_no_read "no registry read: the workspace's own primary (denied by LOOM_WORKSPACE alone)" \
+    "git commit -m x" "$PC_REPO"
+pc_no_read "no registry read: a commit inside a linked worktree" "git commit -m x" "$PC_WT"
+pc_no_read "no registry read: a non-mutation command in a stranger's primary" "git status" "$PC_SIBLING"
+pc_no_read "no registry read: quoted text mentioning git commit" "echo 'git commit -m x'" "$PC_SIBLING"
+
+# FAIL CLOSED: an unusable LOOM_WORKSPACE keeps the wider rule (any primary checkout)
+assert_deny_env "LOOM_WORKSPACE unset: a commit in an independent repository is still denied" "" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE unset: git -C <independent> commit is still denied" "" \
+    "git -C $PC_FIXTURE commit -q -m second" "$PC_OUTSIDE"
+assert_deny_env "LOOM_WORKSPACE empty: a commit in an independent repository is still denied" "LOOM_WORKSPACE=" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE naming a missing directory: an independent repository is still denied" \
+    "LOOM_WORKSPACE=$PC_OUTSIDE/no-such-dir" "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE relative: an independent repository is still denied" "LOOM_WORKSPACE=." \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE naming a directory outside any repository: an independent repository is still denied" \
+    "LOOM_WORKSPACE=$PC_OUTSIDE" "git commit -q -m second" "$PC_FIXTURE"
+PC_BARE="$PC_OUTSIDE/bare.git"   # a repository with no working tree at all
+git init -q --bare "$PC_BARE" >/dev/null 2>&1
+assert_deny_env "LOOM_WORKSPACE naming a bare repository: an independent repository is still denied" \
+    "LOOM_WORKSPACE=$PC_BARE" "git commit -q -m second" "$PC_FIXTURE"
+assert_deny_env "LOOM_WORKSPACE naming a bare repository: a workspace's primary checkout is still denied" \
+    "LOOM_WORKSPACE=$PC_BARE" "git commit -m x" "$PC_REPO"
+assert_allow_env "a directory the same command creates does not exist at scan time: not scanned" "" \
+    "mkdir -p $PC_OUTSIDE/fresh && cd $PC_OUTSIDE/fresh && git init -q -b main && git commit --allow-empty -q -m first" "$PC_OUTSIDE"
+
+unset LOOM_SWEEP_ID
+rm -rf "$PC_OUTSIDE" "$PC_FIXTURE" "$PC_NESTED"
 
 # --- not an agent step / toggle off ---
 assert_allow_env "operator session (no agent env) is untouched" "" "git commit -m x" "$PC_REPO"
@@ -414,6 +896,6 @@ mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"
 assert_allow_env "toggle off via config allows" "$AGENT" "git commit -m x" "$PC_CFG"
 
-rm -rf "$PC_REPO" "$PC_CFG"
+rm -rf "$PC_REPO" "$PC_CFG" "$PC_REGISTRY_DIR"
 echo ""
 print_summary

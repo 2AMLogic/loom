@@ -698,6 +698,7 @@ fn daemon_write_paths_are_scoped() {
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -857,6 +858,15 @@ fn daemon_write_paths_are_scoped() {
         ("cli/curation_complete.rs", Gated),
         ("cli/labels_undeclared.rs", Gated),
         ("cli/pr_lease.rs", Gated),
+        (
+            "cli/pr_lease/backstop.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
+                 `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
+                 `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",

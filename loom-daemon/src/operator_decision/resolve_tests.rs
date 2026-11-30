@@ -1028,3 +1028,557 @@ fn a_batch_preserves_first_nonzero_exit_code_across_review_and_record_failures()
         multi_items(&[("acme/beta", 8, "keep"), ("acme/alpha", 7, "ghost")])
     );
 }
+
+#[test]
+fn an_attended_terminal_session_passes() {
+    assert_eq!(check_attended(None, true, true), Ok(()));
+}
+
+#[test]
+fn a_dispatched_marker_is_reported_even_in_a_terminal() {
+    assert_eq!(
+        check_attended(Some("LOOM_SWEEP_ID"), true, true),
+        Err(Unattended::Dispatched("LOOM_SWEEP_ID"))
+    );
+}
+
+#[test]
+fn a_dispatched_marker_outranks_a_missing_terminal() {
+    // A sweep child has no terminal either; it must read as dispatched, so
+    // the CLI never offers it the paste-into-a-terminal hint (#15973).
+    assert_eq!(
+        check_attended(Some("LOOM_AGENT_SESSION_PID"), false, false),
+        Err(Unattended::Dispatched("LOOM_AGENT_SESSION_PID"))
+    );
+}
+
+#[test]
+fn a_missing_terminal_on_either_stream_is_reported() {
+    assert_eq!(check_attended(None, false, true), Err(Unattended::NoTerminal));
+    assert_eq!(check_attended(None, true, false), Err(Unattended::NoTerminal));
+}
+
+#[test]
+fn both_refusal_reasons_keep_their_wording() {
+    assert_eq!(
+        Unattended::Dispatched("LOOM_SWEEP_ID").to_string(),
+        "LOOM_SWEEP_ID is set: this is a dispatched run, not an attended session"
+    );
+    assert_eq!(
+        Unattended::NoTerminal.to_string(),
+        "stdin/stderr is not a terminal: an operator must run this interactively"
+    );
+}
+
+// --- #15384: `--prepare` and `--confirmation`, the attested path ---
+
+use crate::operator_decision::attest::{
+    self, Checker, NonceStore, Slate, TrustedKey, ATTESTATION_MARKER, SLATE_BEGIN, SLATE_END,
+};
+use crate::operator_decision::resolution::parse_marker;
+use ed25519_dalek::Signer;
+
+const ROUND: &[(&str, u64, &str)] = &[
+    ("acme/alpha", 812, "keep"),
+    ("acme/beta", 26, "drop"),
+    ("acme/gamma", 101, "keep"),
+];
+const ROUND_ISSUES: &[(&str, u64)] = &[("acme/alpha", 812), ("acme/beta", 26), ("acme/gamma", 101)];
+
+fn keypair(seed: u8) -> (TrustedKey, ed25519_dalek::SigningKey) {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let public =
+        format!("{}{}", attest::ED25519_PREFIX, hex::encode(sk.verifying_key().to_bytes()));
+    (TrustedKey::parse("test-client", &public).unwrap(), sk)
+}
+
+/// An attestation file over `slate`, as a trusted client writes it.
+fn attested(
+    key: &TrustedKey,
+    sk: &ed25519_dalek::SigningKey,
+    slate: &Slate,
+    response: &str,
+) -> String {
+    let document = slate.document();
+    let sig = hex::encode(
+        sk.sign(&attest::signed_message(response, &document))
+            .to_bytes(),
+    );
+    format!(
+        "{ATTESTATION_MARKER} v=1 key={} nonce={} slate={} response={response} sig={sig} -->\n{document}\n",
+        key.id,
+        slate.nonce,
+        slate.digest()
+    )
+}
+
+struct Ledger {
+    dir: tempfile::TempDir,
+    store: NonceStore,
+}
+
+fn ledger() -> Ledger {
+    let dir = tempfile::tempdir().unwrap();
+    let store = NonceStore::at(dir.path());
+    Ledger { dir, store }
+}
+
+fn multi_forge(s: &Rc<RefCell<MultiRepoState>>) -> impl FnMut(&str) -> Box<dyn ResolveForge> {
+    let s = s.clone();
+    move |repo: &str| -> Box<dyn ResolveForge> {
+        Box::new(MultiRepoFake {
+            repo: repo.to_string(),
+            state: s.clone(),
+        })
+    }
+}
+
+fn run_prepare(
+    s: &Rc<RefCell<MultiRepoState>>,
+    specs: &[(&str, u64, &str)],
+    effect: Effect,
+    release: bool,
+    store: &NonceStore,
+    now: u64,
+) -> Out {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = prepare(
+        &mut multi_forge(s),
+        &policy(),
+        &PrepareRequest {
+            items: multi_items(specs),
+            effect,
+            release,
+        },
+        store,
+        now,
+        &mut o,
+        &mut e,
+    );
+    Out {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    }
+}
+
+/// `--confirmation` as the CLI runs it: parse, then verify and record.
+fn run_attested(s: &Rc<RefCell<MultiRepoState>>, checker: &Checker, text: &str, now: u64) -> Out {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = match attest::parse_attestation(text) {
+        Ok(att) => {
+            resolve_attested(&mut multi_forge(s), &policy(), checker, &att, now, &mut o, &mut e)
+        }
+        Err(why) => {
+            let _ = writeln!(
+                e,
+                "operator-decision: REFUSED - the attestation does not parse: {why}; nothing \
+                 was recorded"
+            );
+            exit::REFUSED
+        }
+    };
+    Out {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    }
+}
+
+/// The slate `--prepare` printed between its delimiters.
+fn prepared_slate(out: &str) -> Slate {
+    let lines: Vec<&str> = out.lines().collect();
+    let begin = lines.iter().position(|l| *l == SLATE_BEGIN).unwrap();
+    let end = lines.iter().position(|l| *l == SLATE_END).unwrap();
+    Slate::parse(&lines[begin + 1..end].join("\n")).unwrap()
+}
+
+fn assert_nothing_touched(s: &Rc<RefCell<MultiRepoState>>, issues: &[(&str, u64)]) {
+    let st = s.borrow();
+    assert!(
+        st.log
+            .iter()
+            .all(|l| !l.starts_with("post:") && !l.starts_with("remove:")),
+        "{:?}",
+        st.log
+    );
+    assert!(st.comments.is_empty(), "{:?}", st.comments);
+    for (repo, issue) in issues {
+        assert!(st.is_held(repo, *issue), "{repo}#{issue} lost its hold");
+    }
+}
+
+#[test]
+fn prepare_reviews_without_recording_and_prints_a_complete_slate() {
+    for (specs, effect, release) in [
+        (ROUND, Effect::Proceed, true),
+        (&ROUND[..1], Effect::Defer, false),
+        (
+            &[("acme/alpha", 812, "keep"), ("acme/gamma", 98, "drop")],
+            Effect::Reject,
+            false,
+        ),
+    ] {
+        let issues: Vec<(&str, u64)> = specs.iter().map(|(r, n, _)| (*r, *n)).collect();
+        let s = MultiRepoState::with_issues(&issues, operator());
+        let l = ledger();
+        let o = run_prepare(&s, specs, effect, release, &l.store, 1_000);
+        assert_eq!(o.code, exit::OK, "{}", o.err);
+        assert!(
+            o.out.contains(&format!(
+                "BATCH_ITEMS={}\nBATCH_REVIEWED={}\nRELEASE={release}\n",
+                specs.len(),
+                specs.len()
+            )),
+            "{}",
+            o.out
+        );
+        assert!(!o.out.contains("RECORDED="), "a prepare records nothing: {}", o.out);
+        assert!(o.out.contains("QUESTION=") && o.out.contains("OPTION_LABEL="), "{}", o.out);
+
+        let slate = prepared_slate(&o.out);
+        assert_eq!(slate.items.len(), specs.len());
+        assert_eq!((slate.effect, slate.release), (effect, release));
+        assert_eq!(slate.nonce.len(), 64);
+        assert!(
+            o.out.ends_with(&format!(
+                "{}\nSLATE_DIGEST={}\n{SLATE_BEGIN}\n{}\n{SLATE_END}\n",
+                attest::PREPARED,
+                slate.digest(),
+                slate.document()
+            )),
+            "the slate block closes the output: {}",
+            o.out
+        );
+        for ((repo, issue, option), item) in specs.iter().zip(&slate.items) {
+            let view = s.borrow().views[&(repo.to_string(), *issue)].clone();
+            let cur = current(repo, *issue, &view.title, &view.body).unwrap();
+            let opt = cur
+                .decision
+                .options
+                .iter()
+                .find(|o| o.id == *option)
+                .unwrap();
+            assert_eq!(
+                (item.repo.as_str(), item.issue, item.option.as_str()),
+                (*repo, *issue, *option)
+            );
+            assert_eq!(
+                (item.decision.as_str(), item.option_digest.as_str(), item.scope.as_str()),
+                (
+                    cur.decision_digest.as_str(),
+                    digest_option(opt).as_str(),
+                    cur.scope_digest.as_str()
+                ),
+                "the slate binds the three digests the review showed"
+            );
+        }
+        assert_nothing_touched(&s, &issues);
+    }
+}
+
+#[test]
+fn a_prepare_with_nothing_reviewed_prints_no_slate_and_keeps_the_exit_code() {
+    let s = MultiRepoState::with_issues(&[("acme/alpha", 812)], operator());
+    let l = ledger();
+    let o = run_prepare(&s, &[("acme/alpha", 812, "ghost")], Effect::Proceed, false, &l.store, 1);
+    assert_eq!(o.code, exit::REFUSED);
+    assert!(!o.out.contains("PREPARE="), "{}", o.out);
+    assert!(o.err.contains("ghost"), "{}", o.err);
+    let o = run_prepare(&s, ROUND, Effect::Reject, true, &l.store, 1);
+    assert_eq!(o.code, exit::USAGE, "--release needs --effect proceed");
+    assert!(!o.out.contains("PREPARE="), "{}", o.out);
+    assert!(s.borrow().log.is_empty(), "{:?}", s.borrow().log);
+}
+
+#[test]
+fn a_valid_attestation_records_what_the_terminal_path_records() {
+    let (key, sk) = keypair(9);
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let l = ledger();
+    let p = run_prepare(&s, ROUND, Effect::Proceed, true, &l.store, 1_000);
+    assert_eq!(p.code, exit::OK, "{}", p.err);
+    let slate = prepared_slate(&p.out);
+    assert_nothing_touched(&s, ROUND_ISSUES);
+
+    let checker = Checker {
+        key: &key,
+        store: &l.store,
+    };
+    let o =
+        run_attested(&s, &checker, &attested(&key, &sk, &slate, attest::RESPONSE_OPERATOR), 1_001);
+    assert_eq!(o.code, exit::OK, "{}", o.err);
+    for k in [
+        "ITEM=1/3",
+        "BATCH_ITEMS=3",
+        "BATCH_REVIEWED=3",
+        "RECORDED=true",
+        "VERIFIED=true",
+        "RELEASED=true",
+        "BATCH_RECORDED=3",
+        "BATCH_FAILED=0",
+    ] {
+        assert!(o.out.contains(k), "{k} in {}", o.out);
+    }
+    assert!(!o.out.contains("DRY_RUN") && !o.out.contains("PREPARE"), "{}", o.out);
+    assert!(retry_block(&o.out).is_none(), "{}", o.out);
+    {
+        let st = s.borrow();
+        for (repo, issue) in ROUND_ISSUES {
+            assert_eq!(st.comment_count(repo, *issue), 1, "{repo}#{issue}");
+            assert!(!st.is_held(repo, *issue), "{repo}#{issue} still held");
+        }
+        assert_eq!(st.log.iter().filter(|l| l.starts_with("post:")).count(), 3);
+        assert_eq!(st.log.iter().filter(|l| l.starts_with("remove:")).count(), 3);
+    }
+
+    // The terminal path on an identical forge posts the same bytes, and the
+    // gate's own verifier reads both the same way.
+    let t = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let term = run_multi_batch(
+        &t,
+        &BatchRequest {
+            items: multi_items(ROUND),
+            effect: Effect::Proceed,
+            release: true,
+            dry_run: false,
+        },
+        &mut yes,
+    );
+    assert_eq!(term.code, exit::OK, "{}", term.err);
+    for (repo, issue) in ROUND_ISSUES {
+        let k = (repo.to_string(), *issue);
+        let a = s.borrow().comments[&k][0].clone();
+        let b = t.borrow().comments[&k][0].clone();
+        assert_eq!(a["body"], b["body"], "{repo}#{issue}");
+        let view = s.borrow().views[&k].clone();
+        let cur = current(repo, *issue, &view.title, &view.body).unwrap();
+        let r = parse_marker(a["body"].as_str().unwrap()).unwrap();
+        let label = cur
+            .decision
+            .options
+            .iter()
+            .find(|o| o.id == r.option)
+            .unwrap()
+            .label
+            .clone();
+        assert_eq!(a["body"], json!(render_comment(&r, &label)));
+        let read = |st: &MultiRepoState| {
+            verify(&Evidence {
+                current: Ok(cur.clone()),
+                candidates: candidates(&policy(), &st.comments[&k]),
+            })
+            .status
+        };
+        assert_eq!(read(&s.borrow()), read(&t.borrow()));
+        assert!(read(&s.borrow()).approves());
+    }
+}
+
+#[test]
+fn a_replayed_attestation_records_nothing_the_second_time() {
+    let (key, sk) = keypair(10);
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let l = ledger();
+    let p = run_prepare(&s, ROUND, Effect::Proceed, true, &l.store, 1_000);
+    let slate = prepared_slate(&p.out);
+    let text = attested(&key, &sk, &slate, attest::RESPONSE_OPERATOR);
+    // Another instance of the ledger: the nonce state is on disk, not in memory.
+    let again = NonceStore::at(l.dir.path());
+    let first = run_attested(
+        &s,
+        &Checker {
+            key: &key,
+            store: &again,
+        },
+        &text,
+        1_001,
+    );
+    assert_eq!(first.code, exit::OK, "{}", first.err);
+    let second = run_attested(
+        &s,
+        &Checker {
+            key: &key,
+            store: &again,
+        },
+        &text,
+        1_002,
+    );
+    assert_eq!(second.code, exit::REFUSED);
+    assert!(second.err.contains("already used"), "{}", second.err);
+    assert!(!second.out.contains("RECORDED="), "{}", second.out);
+    let st = s.borrow();
+    for (repo, issue) in ROUND_ISSUES {
+        assert_eq!(st.comment_count(repo, *issue), 1, "{repo}#{issue}: one receipt, not two");
+        assert!(!st.is_held(repo, *issue));
+    }
+    assert_eq!(st.log.iter().filter(|l| l.starts_with("remove:")).count(), 3);
+}
+
+/// Prepare, then present `text_for(slate)` at `now`: refused with `want` on
+/// stderr, and not one receipt or hold removal.
+fn refusal_case(
+    configured: &TrustedKey,
+    text_for: impl Fn(&Slate) -> String,
+    now: u64,
+    want: &str,
+) {
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let l = ledger();
+    let p = run_prepare(&s, ROUND, Effect::Proceed, true, &l.store, 1_000);
+    assert_eq!(p.code, exit::OK, "{}", p.err);
+    let slate = prepared_slate(&p.out);
+    let o = run_attested(
+        &s,
+        &Checker {
+            key: configured,
+            store: &l.store,
+        },
+        &text_for(&slate),
+        now,
+    );
+    assert_eq!(o.code, exit::REFUSED, "{want}: {}", o.err);
+    assert!(o.err.contains(want), "{want} not in: {}", o.err);
+    assert!(o.err.contains("nothing was recorded"), "{}", o.err);
+    assert!(!o.out.contains("ITEM="), "a refused attestation never reviews: {}", o.out);
+    assert_nothing_touched(&s, ROUND_ISSUES);
+}
+
+#[test]
+fn the_rejection_matrix_records_nothing_and_releases_nothing() {
+    let (key, sk) = keypair(11);
+    let (other_key, other_sk) = keypair(12);
+    let ok = |s: &Slate| attested(&key, &sk, s, attest::RESPONSE_OPERATOR);
+    let released = |s: &Slate| {
+        let mut other = s.clone();
+        other.release = false;
+        attested(&key, &sk, &other, attest::RESPONSE_OPERATOR)
+    };
+    let never_issued = |s: &Slate| {
+        let mut ghost = s.clone();
+        ghost.nonce = "00".repeat(32);
+        attested(&key, &sk, &ghost, attest::RESPONSE_OPERATOR)
+    };
+    let ttl = attest::TTL_SECS;
+
+    refusal_case(&key, |_| String::from("not an attestation"), 1_001, "does not parse");
+    refusal_case(&key, |s| ok(s).replace("option=keep", "option=drop"), 1_001, "altered");
+    refusal_case(&key, |s| format!("{} trailing", ok(s)), 1_001, "altered");
+    refusal_case(
+        &key,
+        |s| ok(s).replace("response=operator", "response=auto"),
+        1_001,
+        "auto-selection",
+    );
+    refusal_case(&key, ok, 1_000 + ttl, "expired");
+    refusal_case(&key, never_issued, 1_001, "never issued");
+    refusal_case(&key, released, 1_001, "different slate");
+    refusal_case(
+        &key,
+        |s| attested(&key, &other_sk, s, attest::RESPONSE_OPERATOR),
+        1_001,
+        "does not verify",
+    );
+    refusal_case(&other_key, ok, 1_001, "does not verify");
+    refusal_case(
+        &key,
+        |s| ok(s).replace("key=test-client", "key=impostor"),
+        1_001,
+        "names key `impostor`",
+    );
+}
+
+#[test]
+fn a_refused_attestation_leaves_its_nonce_for_a_valid_one() {
+    let (key, sk) = keypair(13);
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let l = ledger();
+    let p = run_prepare(&s, ROUND, Effect::Proceed, false, &l.store, 1_000);
+    let slate = prepared_slate(&p.out);
+    let checker = Checker {
+        key: &key,
+        store: &l.store,
+    };
+    let mut other = slate.clone();
+    other.release = true;
+    for refused in [
+        attested(&key, &sk, &other, attest::RESPONSE_OPERATOR),
+        attested(&key, &sk, &slate, "auto"),
+        attested(&key, &sk, &slate, attest::RESPONSE_OPERATOR).replace("issue=26", "issue=25"),
+        String::from("garbage"),
+    ] {
+        let o = run_attested(&s, &checker, &refused, 1_001);
+        assert_eq!(o.code, exit::REFUSED, "{refused}: {}", o.err);
+    }
+    assert_nothing_touched(&s, ROUND_ISSUES);
+    let o =
+        run_attested(&s, &checker, &attested(&key, &sk, &slate, attest::RESPONSE_OPERATOR), 1_010);
+    assert_eq!(o.code, exit::OK, "{}", o.err);
+    assert!(o.out.contains("BATCH_RECORDED=3"), "{}", o.out);
+    assert!(
+        o.out.contains("RELEASE=false") && !o.out.contains("RELEASED="),
+        "the slate's release choice is honoured: {}",
+        o.out
+    );
+    assert!(s.borrow().log.iter().all(|l| !l.starts_with("remove:")));
+}
+
+#[test]
+fn an_issue_edited_between_prepare_and_confirm_is_refused_for_that_item_only() {
+    let (key, sk) = keypair(14);
+    let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
+    let l = ledger();
+    let p = run_prepare(&s, ROUND, Effect::Proceed, true, &l.store, 1_000);
+    let slate = prepared_slate(&p.out);
+    s.borrow_mut()
+        .views
+        .get_mut(&("acme/beta".into(), 26))
+        .unwrap()
+        .body = body("w").replace("Remove it.", "Remove it and more.");
+    let o = run_attested(
+        &s,
+        &Checker {
+            key: &key,
+            store: &l.store,
+        },
+        &attested(&key, &sk, &slate, attest::RESPONSE_OPERATOR),
+        1_001,
+    );
+    assert_eq!(o.code, exit::REFUSED, "{}", o.err);
+    assert!(
+        o.err.contains("acme/beta#26") && o.err.contains("changed after the operator approved"),
+        "{}",
+        o.err
+    );
+    assert!(
+        o.out.contains("BATCH_REVIEWED=2")
+            && o.out.contains("BATCH_RECORDED=2")
+            && o.out.contains("BATCH_FAILED=1"),
+        "{}",
+        o.out
+    );
+    let st = s.borrow();
+    for (repo, issue, recorded) in [
+        ("acme/alpha", 812, true),
+        ("acme/beta", 26, false),
+        ("acme/gamma", 101, true),
+    ] {
+        assert_eq!(st.comment_count(repo, issue), usize::from(recorded), "{repo}#{issue}");
+        assert_eq!(st.is_held(repo, issue), !recorded, "{repo}#{issue}");
+    }
+    let block = retry_block(&o.out).expect("the refused item is retried");
+    assert!(
+        block.contains("resolve --prepare --from retry.txt --effect proceed --release"),
+        "{block}"
+    );
+    assert!(block.contains("fresh attestation"), "{block}");
+    assert_eq!(parse_items(&block).unwrap(), multi_items(&[("acme/beta", 26, "drop")]));
+}
+
+#[test]
+fn a_dispatched_marker_closes_the_attested_gate_too() {
+    assert_eq!(check_dispatched(None), Ok(()));
+    for v in UNATTENDED_ENV {
+        assert_eq!(check_dispatched(Some(v)), Err(Unattended::Dispatched(v)));
+    }
+}

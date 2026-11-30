@@ -25,6 +25,11 @@
 //!   refusal, a fast failure, the repeat cap, a landed item's Builder step,
 //!   or a Champion re-evaluation ladder rung that is not due. A weight-0 item
 //!   never enters the pool; it is counted by its [`Exclusion`] instead.
+//!   Also 0 for a step whose role the repo's review lane is parked for
+//!   ([`WeighContext::parked_roles`], #15971): once enough of a red repo's
+//!   PRs are held for one cause, its Judge and Doctor steps stop — except a
+//!   red-main fix's own, which rides [`Lane::RedMain`] and is what turns
+//!   `main` green again.
 //! - **`priority`**: [`ItemWeights::red_main`] for a red-main fix, else
 //!   [`ItemWeights::very_important`] / [`ItemWeights::important`] by the
 //!   item's level, else 1. One factor, not a product: a red-main fix that is
@@ -370,10 +375,14 @@ pub enum Exclusion {
     /// a peer's (#12494; design §6): deferred before the draw, so it costs
     /// no draw and no pass.
     MergeInFlight,
+    /// A Judge or Doctor step in a repo whose review lane is parked
+    /// (`step_dispatch::review_lane_park`, #15971): too many of its PRs are
+    /// held for one repo-level cause. A red-main fix's own step is exempt.
+    ReviewLaneParked,
 }
 
 impl Exclusion {
-    /// The wire name: the pass reason's, or `build_backoff`.
+    /// The wire name: the pass reason's, `build_backoff`, or the park's.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -382,6 +391,7 @@ impl Exclusion {
             Self::BuildBackoff => "build_backoff",
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
+            Self::ReviewLaneParked => "review_lane_parked",
         }
     }
 }
@@ -399,6 +409,10 @@ pub struct WeighContext {
     /// live `TokenSelectionFailureSource::RoleTick` entries
     /// (`SweepRegistry::record_role_tick_pool_exhausted`).
     pub pool_exhausted_roles: BTreeSet<String>,
+    /// The roles (`judge`, `doctor`) whose steps the repo's review lane is
+    /// parked for (`step_dispatch::review_lane_park`, #15971): empty unless
+    /// the repo is parked this tick.
+    pub parked_roles: BTreeSet<String>,
     /// The workspace's index in the tick (recorded on the cap's demotions).
     pub workspace_idx: usize,
     /// The outcome ledger's query (#11900): every `(item, step)` cooling down,
@@ -546,6 +560,10 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
         };
         if ctx.pool_exhausted_roles.contains(step.role()) {
             exclude(input, Exclusion::PoolExhausted, None);
+            continue;
+        }
+        if ctx.parked_roles.contains(step.role()) && input.item.lane != Lane::RedMain {
+            exclude(input, Exclusion::ReviewLaneParked, None);
             continue;
         }
         if step == Step::Builder && ctx.build_backoff_engaged && input.item.lane != Lane::RedMain {

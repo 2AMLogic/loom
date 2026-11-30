@@ -215,6 +215,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
             now: chrono::DateTime::UNIX_EPOCH,
             build_backoff_engaged: false,
             pool_exhausted_roles: Default::default(),
+            parked_roles: Default::default(),
             workspace_idx: 0,
             cooldowns: Default::default(),
         },

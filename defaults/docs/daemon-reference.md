@@ -2558,7 +2558,9 @@ blocker is Loom-owned:
 - **Operations and locks.** A rebase of the default branch, a merge or a
   cherry-pick is repaired only when its state is 30 minutes old and no `git`
   process has its working directory in the repo. An `index.lock` is removed
-  only when empty, 30 minutes old and no `git` process is live there.
+  only when empty, 30 minutes old and no `git` process is live there — on the
+  stranded path too (#16000: a clean checkout on `pr810` with a three-day-old
+  lock used to be refused on the lock before its age was ever read).
 - **A detached HEAD** with nothing in progress (a role session's `git checkout
   origin/main` or of a PR head, left in the main checkout) is put back on the
   default branch when it is behind `origin/<default>`, has not moved for 6
@@ -2573,10 +2575,11 @@ blocker is Loom-owned:
   since 2am#5228. A checkout that must stay detached *inside* a workspace opts
   out with `git config --local loom.checkoutFf.detached keep`.
 - **A checkout stranded off the default branch (#13588).** A HEAD on another
-  branch, or detached, whose tree is clean (no tracked change, no operation,
-  no `index.lock`, no live `git`) and that has not moved for 6 hours is put
-  back on the default branch (`checkout`, with a `refs/loom/rescue/<ts>` ref at
-  the old HEAD, kind `rehomed`); the ordinary rules then fast-forward it. It
+  branch, or detached, whose tree is clean (no operation, no live `git`; a
+  tracked change or a stale `index.lock` is handled as below) and that has not
+  moved for 6 hours is put back on the default branch
+  (`checkout`, with a `refs/loom/rescue/<ts>` ref at the old HEAD, kind
+  `rehomed`); the ordinary rules then fast-forward it. It
   qualifies only when every commit on HEAD is on `origin/<default>`, or HEAD
   is the head of a pull request the forge reports — **open or merged**
   (#14973: the checkout a reviewer leaves behind is parked on an OPEN PR's
@@ -2607,12 +2610,35 @@ blocker is Loom-owned:
   topic) every hour (`LOOM_CHECKOUT_REREPORT_AFTER_MINUTES`) so it can be
   counted, instead of once. Since #14973 that line names why this pass's
   self-heal declined the rehome (`not repaired: … (self-heal: stays off
-  \`main\`: HEAD moved recently)`), where the reason used to be `debug`-only.
+  \`main\`: HEAD moved recently)`), where the reason used to be `debug`-only;
+  since #16000 the same line names the repair path's refusal for every other
+  hold (`(self-heal: left alone: \`README.md\` has an uncommitted change and
+  Loom does not manage it)` on a `dirty` one), which used to be re-said
+  without ever naming the path.
+- **A tracked change that is not Loom's (#16000).** A modified or staged
+  tracked file is a person's or an agent's work, and holds the checkout as
+  before — but not for good. Twelve primary checkouts across four hosts sat
+  on `main` with staged or modified tracked files for up to 20 hours, each
+  running stale installed Loom files, because nothing would touch them. Once
+  the hold has stood for 120 minutes (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`,
+  the same age at which it would become an operator ask), the self-heal
+  **saves** the change instead of keeping it: `git diff HEAD --binary` to
+  `<git dir>/loom-rescue-<ts>.patch` — outside the work tree, so no checkout
+  or reset touches it — and a `loom-rescue-<ts>` stash of the same paths, one
+  `rescued` line naming both; then the checkout is repaired as a clean one
+  (`reset --hard`, or the rehome of a stranded one). Nothing is discarded: a
+  session that edits a primary checkout has already broken the contract, and
+  keeping its edits out of the way is the safe outcome. The age is read from
+  the last pass's record of the hold (per process, so a restart waits again),
+  and only in the state the change blocks — `dirty` on the default branch,
+  `wrong-branch` off it — so a hold that changed shape since the last pass
+  waits afresh. Untracked files are neither's. Before the threshold the
+  checkout is left exactly as it is.
 - **Repair, in order.** `refs/loom/rescue/<UTC ts>` at HEAD (and `<ts>-branch`
-  at the branch tip when an operation moved HEAD); the lock; `stash push` of
-  the dirty paths as `loom-rescue-<ts>` (not during an operation, whose abort
-  discards them); `<op> --abort`, or the re-attach of a detached HEAD;
-  `reset --hard origin/<default>`. A failure
+  at the branch tip when an operation moved HEAD); the lock; the patch and
+  `stash push` of the dirty paths as `loom-rescue-<ts>` (not during an
+  operation, whose abort discards them); `<op> --abort`, or the re-attach of a
+  detached HEAD; `reset --hard origin/<default>`. A failure
   stops the repair, before the reset, and the ordinary rules report the
   checkout as before.
 - **Write gates.** Nothing is written while `fleet.autoApply` is off, the host
@@ -2620,15 +2646,19 @@ blocker is Loom-owned:
 - **Rescue refs** older than 14 days are pruned
   (`LOOM_RESCUE_REF_RETAIN_DAYS`), and so are the `loom-rescue-<ts>` stash
   entries on the same window. Pruning a stash discards its working-tree diff,
-  which the rescue ref does not hold (it pins HEAD only).
+  which the rescue ref does not hold (it pins HEAD only). The patch file
+  beside them (`<git dir>/loom-rescue-<ts>.patch`) is not pruned: it is the
+  copy that outlives the stash.
 - **Escalation.** A hold in one of those four states (or `would-overwrite`)
   that stays for 120 minutes (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`) produces
   one `escalated` event and an `error` log line, naming the repo, the state and
   the command to run, until the hold clears. Memory is per process, so a
-  restart asks once more.
+  restart asks once more. A hold whose only blocker is a tracked change does
+  not get that far: the rescue above runs on the pass that would have asked.
 - **Telemetry.** Each step is an event on `fleet_sync.checkout` with kind
-  `rescue-ref`, `lock-removed`, `stash`, `abort`, `reattached`, `repaired`,
-  `rehomed`, `still-held`, `repair-failed`, `rescue-pruned` or `escalated`, and
+  `rescue-ref`, `lock-removed`, `stash`, `rescued`, `abort`, `reattached`,
+  `repaired`, `rehomed`, `still-held`, `repair-failed`, `rescue-pruned` or
+  `escalated`, and
   a log line naming the repo path. Carrying
   these to SigNoz is #11386.
 
@@ -7685,19 +7715,32 @@ no contexts falls back to the default-mode decision over every observed check,
 with a stderr note — `gh pr checks --required` errors there ("no required checks
 reported"), so a vacuous `GREEN` would be a false pass.
 
-**RED is early by default; `--settle-red` waits for the run to finish (#12011).**
+**RED is early by default; `--settle-red` waits only for a log that can be read (#12011, #15946).**
 By default a failing check is `RED` as soon as it is terminal, even while other
 checks still run — right for a caller that only *refuses* on it (the approval
 gate in `post-verdict.sh`, `merge-pr.sh`, Champion). Under `--settle-red` a
-failure is `RED` only once nothing observed is pending — the required set
-does not hold it back, so a failed required-context lookup cannot hide a
-finished red (#12022); until then the wait stays
-pending (`TIMEOUT <sha> <pending>` at the deadline, plus a stderr note
-`wait-checks: --settle-red: already failing: <names>`). The Judge uses it before
-a changes-requested CI verdict, which must name the failing test from
-`gh run view <run_id> --log-failed` — and that log is not readable until the
-whole run completes (PR #11974: a verdict on a partial run named no test, and the
-red leg was a tracked flake).
+failure is `RED` once its job's log is readable. For a failing check with an
+Actions run id that is at once, whatever is still pending in its own run or in
+another: the job has completed, and `GET …/actions/runs/<run_id>/jobs` then
+`GET …/actions/jobs/<job_id>/logs` serve its log while the run goes on
+(measured 2026-11-30: `gh run view --log-failed` refuses until the whole run
+completes, and `gh api …/jobs/<job_id>/logs` needs `--allow-escape-sequences`
+because a runner log carries ANSI codes). That is the operator ruling of
+2026-11-30 (#15946): a Judge may post a CI-failing verdict mid-run provided it
+reads that job's log through the API and names the failing test or step —
+#12011 still holds. On the gf180-parasynth PR #2053 head (two failed legs
+beside an hour-long `tools` job) the earlier per-run rule cost one empty Judge
+step per re-dispatch, eight in a row. The required set does not hold a red
+back, so a failed required-context lookup cannot hide it (#12022). A failing
+check with no Actions run id (a non-Actions check, a legacy status) keeps
+waiting on every pending check — no Actions read can name its test, so it
+fails closed — and the wait ends `TIMEOUT <sha> <pending>` at the deadline,
+with a stderr note `wait-checks: --settle-red: already failing: <names>`. A
+run where nothing has failed yet is pending as before. The Judge uses the flag
+before a changes-requested CI verdict (`judge-ci-red.md`). A flake rerun stays
+possible only once the run is `completed` — both rerun endpoints answer `403 …
+already running` mid-run — so a tracked flake on an in-progress run is
+recorded and the Judge hands back as pending.
 
 **Refusals are classified (#10633).** A `401`/`403`/`429` is classified by
 `forge_denial` from the response body, `gh`'s stderr and the rate-limit headers:
@@ -9874,10 +9917,15 @@ the "unknown != zero" contract of #4164) never triggers it.
 **Empty passes alert and back off (#11192).** A pass that removed nothing logs
 an `eager_reclaim: ALERT … pass reclaimed nothing (N in a row …)` line at
 `ERROR`: the automatic passes have run out of candidates and what fills the
-disk is not something the daemon removes on its own. While passes keep coming
-back empty, the merged-PR worktree reap backs off to 2x, 4x, then at most 8x
-`minIntervalSecs` between runs. The local sub-passes keep their once-per-window
-cadence.
+disk is not something the daemon removes on its own. One reading is ruled out
+when the evidence says so (#15968): if the most recent private-workspace seat
+walk could not reach a single seat — every one skipped for a stale session
+image or another failure, never a busy or stopped seat — the alert says the
+seat pass could not run and names the cause (see
+[`private-session-dispatch.md`](private-session-dispatch.md)). While passes
+keep coming back empty, the merged-PR worktree reap backs off to 2x, 4x, then at
+most 8x `minIntervalSecs` between runs. The local sub-passes keep their
+once-per-window cadence.
 
 **Scope.** The dispatch loop's free-space check is one machine-level probe
 against one root (`fallback_root` in the production multi-workspace loop), so
@@ -9959,6 +10007,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
       "scratchReclaim": {
         "enabled": true,
         "maxAgeHours": 24,
+        "cloneMaxAgeHours": 168,
         "minIntervalSecs": 1800
       }
     }
@@ -9970,6 +10019,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 |---------|-----------|------------|---------|
 | `LOOM_SCRATCH_RECLAIM` | `autonomous.worktreeReaper.scratchReclaim.enabled` | env > config > default | `true` (on) |
 | `LOOM_SCRATCH_RECLAIM_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.maxAgeHours` | env > config > default | `24` |
+| `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` | env > config > default | `168` (7 days) |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
 
 See `loom-daemon/src/scratch_reclaim.rs`.
@@ -10570,7 +10620,9 @@ session status` (text and `--json`) reports them.
 
 **Private-clone sessions (#14451)** take the same two keys. An operator
 `session start` resolves them once, when it creates the container, in the
-order explicit `--image` > `accounts.session.image` > stock, and records the
+order explicit `--image` > `accounts.session.image` > the daemon's release
+image (`ghcr.io/2amlogic/loom-worker-session:<daemon version>`, #14112 —
+never the mutable `:latest`), and records the
 configured image and the mounts in the seat's `workspace.json`
 (`session_image`, `extra_mounts`; absent state reads as unset). The **host
 tier** decides for a seat that serves several repositories: the keys are read
@@ -10588,7 +10640,32 @@ never the config as edited since and never the stock image, re-running the
 bundle verification: a daemon roll that leaves the derived image not yet
 rebuilt refuses with a WARN. A configuration edit applies to a seat after
 `accounts session stop` and a new `start`. `accounts session status` reports
-the image and the extra mounts of a private-clone seat.
+the image and the extra mounts of a private-clone seat, and `expected_image`
+beside `image` when the two differ.
+
+**A private seat's image follows the daemon's release (#14112).** The
+reconcile pass compares each running private-clone seat's image with the
+running daemon's release image. A seat on the stock image that is not on it —
+a `:latest` seat an older daemon created, or one on the previous release — is
+recreated from the release image once it is idle. The reconciler pulls the
+image, checks the mounts and mirror binds, then rechecks the running seat
+and any operator hold under the account lease. A surviving worker defers the
+roll until an idle pass. A failed pull backs off, and a Docker timeout retries
+when the engine backoff expires.
+
+The reconciler stops the original container and retains it by ID while it
+provisions controls and verifies the replacement against the same volume and
+profile. Only one session runs on those mounts at a time. It removes the
+original after the replacement passes its mount, setup and control checks.
+If replacement fails, it removes its candidate, restores the original name
+and controls, and restarts and verifies the original container. If Docker also
+refuses rollback, the error includes the original ID for operator recovery.
+A replacement that reached the stop is attempted once per image pair.
+
+An explicit `--image` selects the starting image. Tags and digests in the
+current or legacy stock repository follow the daemon's release even when
+selected explicitly. The reconciler keeps newer releases, images from other
+repositories, and any recorded `accounts.session.image` digest pin.
 
 The pass makes no extra Docker call for an unset config, and a malformed
 `accounts.session` block refuses an operator `start` outright (the
@@ -10620,6 +10697,7 @@ across the registered roots:
 |---|---|
 | held (operator stop) | none, and no `docker` call |
 | running | none |
+| running, private-clone, on a stock image other than the daemon's release image | recreated from the release image against its own volume and profile once idle (#14112); deferred while a job uses the seat. The pass keeps recorded overrides, images outside the stock repositories and newer releases |
 | restarting, first pass | none (Docker's `unless-stopped` policy is retrying) |
 | restarting, 2+ consecutive passes | one WARN `crash loop`; never reused or stopped |
 | stopped, host-mounted | `docker start`, via the `accounts session start` path |

@@ -22,6 +22,7 @@ impl<'a> GhHandback<'a> {
             held_gh: crate::gh_invocation::gh_bin().into(),
             watch_pid: None,
             failure: None,
+            confirmed_head: None,
         }
     }
 
@@ -170,6 +171,9 @@ impl Forge for GhHandback<'_> {
     }
     fn snapshot(&mut self) -> Option<hb::Snapshot> {
         hb::snapshot_from_pull(&self.pull_document()?)
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed_head = Some(head.to_string());
     }
 }
 

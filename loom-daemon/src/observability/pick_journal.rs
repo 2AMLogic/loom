@@ -106,8 +106,9 @@ pub enum JournalEntry {
         head_sha: Option<String>,
     },
     /// A write a daemon subcommand made with its own forge calls, which the
-    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`)
-    /// and `operator-decision apply` (`escalated`). `by` names the command.
+    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`),
+    /// `operator-decision apply` (`escalated`) and `forge doctor-handback`
+    /// (`handed_back`, #16102). `by` names the command.
     Applied {
         at: DateTime<Utc>,
         number: u32,
@@ -115,7 +116,9 @@ pub enum JournalEntry {
         action: String,
         by: String,
         /// The head the write was made against, when the caller knew it
-        /// (`forge verdict-labels --sha`, #12362).
+        /// (`forge verdict-labels --sha`, #12362), or the head `pulls/{pr}`
+        /// reported once `forge doctor-handback` confirmed the PR is at the
+        /// pushed SHA (#16102).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_sha: Option<String>,
     },
@@ -164,6 +167,13 @@ pub enum JournalEntry {
         /// `decision`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confidence_pct: Option<u8>,
+        /// The role whose pass tripped the per-head bound (#15967), on a
+        /// `no-change-hold`. Absent on every other hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// How many no-change passes tripped it (#15967). Absent elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
     },
 }
 
@@ -776,6 +786,21 @@ pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_
     }
 }
 
+/// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
+pub const DOCTOR_HANDBACK_BY: &str = "doctor-handback";
+
+/// The `action` of the hand-back write `forge doctor-handback` journals
+/// (#16102).
+pub const HANDED_BACK_ACTION: &str = "handed_back";
+
+/// Journal a Doctor hand-back on PR `pr` (#16102): `head_sha` is the head
+/// `pulls/{pr}` reported once the hand-back confirmed the PR is at the pushed
+/// SHA, so the Doctor step's record names the repaired head. A no-op outside
+/// a journaled run; makes no forge call.
+pub fn record_handback(pr: u64, head_sha: &str) {
+    record_applied_at(pr, true, HANDED_BACK_ACTION, DOCTOR_HANDBACK_BY, Some(head_sha));
+}
+
 /// Journal a successful Champion merge lease release only in the journal
 /// assigned to that merge step. An explicit `--sweep-id` can release an
 /// owned lease while the caller has inherited a different step's journal,
@@ -825,6 +850,33 @@ pub fn record_hold(
             confirmed,
             entered_at,
             confidence_pct,
+            role: None,
+            count: None,
+        });
+    }
+}
+
+/// Journal the per-head bound's hold on PR `number` (#15967): a
+/// `hold.transition` `add` of reason `no-change-hold`, naming the role whose
+/// pass tripped it and how many passes did. `confirmed` is whether the label
+/// write held. Best-effort, a no-op outside a journaled run.
+pub fn record_bound_hold(number: u64, role: &str, count: usize, confirmed: bool) {
+    use crate::judge_backstop::{HOLD_REASON_CODE, HOLD_TRIGGER};
+    if journal_path().is_none() {
+        return;
+    }
+    if let Ok(number) = u32::try_from(number) {
+        append(&JournalEntry::Hold {
+            at: Utc::now(),
+            number,
+            transition: crate::telemetry::kinds::hold_transition::transition::ADD.to_string(),
+            reason_code: HOLD_REASON_CODE.to_string(),
+            trigger: HOLD_TRIGGER.to_string(),
+            confirmed,
+            entered_at: None,
+            confidence_pct: None,
+            role: Some(role.to_string()),
+            count: u32::try_from(count).ok(),
         });
     }
 }

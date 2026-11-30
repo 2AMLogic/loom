@@ -344,11 +344,31 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
     if pending {
         eprintln!(
             "Judge CI gate: PR #{number} skipped — CI is still running at head {} (#11971); \
-             it is served once CI concludes",
+             it is served once CI concludes or a check fails (#15946)",
             &head[..head.len().min(12)]
         );
     }
     pending
+}
+
+/// The current head of PR `number` while CI is still running young at it,
+/// else `None`: the step draw's Judge spawn gate (#15972). A head that
+/// already has a completed failure a Judge can read mid-run is `None` too
+/// (#15946, the `ci_gate` rule). The gather's
+/// per-tick hold reads only the first few heads in item order and draws the
+/// rest unread, so a Judge step about to spawn asks for its own head first —
+/// one conditional `pulls/{number}` read for the head, then the per-head
+/// rule and cache ([`ci_pending_at_sha`]). Unreadable is not pending, like
+/// every read here, and neither is CI pending past the 6 h cap: stuck CI is
+/// reviewed (the `ci_gate` rule, [`ci_pending`]).
+pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> Option<String> {
+    let head = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}"))
+        .ok()?
+        .get("head")?
+        .get("sha")?
+        .as_str()
+        .map(str::to_string)?;
+    ci_pending_at_sha(root, gh, &head).then_some(head)
 }
 
 /// Whether CI is still running at head `sha` of the repository at `root`

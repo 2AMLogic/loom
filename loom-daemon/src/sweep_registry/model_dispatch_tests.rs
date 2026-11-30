@@ -837,6 +837,7 @@ fn judge_draw(root: &Path, registry: &Mutex<SweepRegistry>, pr: u32) -> Option<u
         now,
         build_backoff_engaged: false,
         pool_exhausted_roles: probe_exhausted_roles(root, registry, now).0,
+        parked_roles: Default::default(),
         workspace_idx: 0,
         cooldowns: registry.lock().unwrap().step_cooldowns(now),
     };

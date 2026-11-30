@@ -1610,7 +1610,7 @@ writes) and names the offending entry on stderr — a Guide backfill once wrote
 another repository's merged history into a consumer repo's WORK_LOG.md
 (sg13g2-vco#311), and Judge's docs-only fast path approved the file-name shape
 without reading the content. Judge re-checks the same records independently
-from the PR diff (see "Docs-Only Fast Path" in judge.md, #13760); this gate
+from the PR diff (see `judge-docs-only-fast-path.md`, #13760); this gate
 stops the bad delta one step earlier, before the PR exists. Zero new entries
 skips the gate trivially (a no-op tick stays a no-op).
 
@@ -2740,6 +2740,9 @@ render_plan_body() {
   pr_inventory=$("$GH_READ" pr list --state open --limit 200 \
     --json number,title,labels,isDraft,headRefName,isCrossRepository,body,closingIssuesReferences \
     --jq 'sort_by(.number)') || { pr_inventory="[]"; inventory_ok=""; }
+  if [ -n "$inventory_ok" ] && ! printf '%s' "$pr_inventory" | jq -e -s 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1; then
+    pr_inventory="[]"; inventory_ok=""
+  fi
   local inventory_note=""
   if [ -z "$inventory_ok" ]; then
     inventory_note="_Open-PR inventory unreadable — Ready is NOT net of open-PR admission this tick (native admission still applies at claim time)._ <!-- loom:inventory-unreadable -->"
@@ -3128,7 +3131,7 @@ verify_plan_provenance() {
         openpr_inv=$("$GH_READ" pr list --state open --limit 200 \
           --json number,title,labels,isDraft,headRefName,isCrossRepository,body,closingIssuesReferences \
           --jq 'sort_by(.number)') || return 1
-        [ -n "${openpr_inv//[[:space:]]/}" ] || {
+        [[ "$openpr_inv" =~ [^[:space:]] ]] || {
           echo "provenance: cannot verify open-PR linkage of #$num in $GUIDE_REPO" >&2; return 1; }
       fi
       ann="$(printf '%s' "$openpr_inv" | open_pr_linkage_rows | open_pr_annotation "$num")"
@@ -3148,7 +3151,7 @@ verify_plan_provenance() {
       # jq 1.6 exits 0 on zero-byte or whitespace-only input without consuming
       # a JSON value, which would leave refs empty and accept a bare title:
       # require an actual JSON value for the matching PR first (#14575).
-      [ -n "${approved_json//[[:space:]]/}" ] || {
+      [[ "$approved_json" =~ [^[:space:]] ]] || {
         echo "provenance: cannot verify closing refs of #$num in $GUIDE_REPO" >&2; return 1
       }
       refs=$(jq -er --argjson n "$num" '.[] | select(.number == $n) | .closingIssuesReferences
@@ -3254,7 +3257,7 @@ check_readme_staleness() {
   fi
 
   # Check recently merged PRs for architectural file changes
-  local arch_patterns="Cargo.toml|package.json|loom-daemon/|loom-api/|install.sh|scripts/install"
+  local arch_patterns="Cargo.toml|package.json|loom-daemon/|install.sh|scripts/install"
 
   # Get last 10 merged PRs and check their changed files
   local recent_prs=$("$GH_READ" pr list --state merged --limit 10 --json number,files \

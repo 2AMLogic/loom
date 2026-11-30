@@ -50,10 +50,12 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.19.1312 is the first release with the `resolve-role-model` subcommand
 /// (#13956; 0.19.1311 was cut before the merge and lacks it), called by the
 /// `resolve-role-model.sh` script-helper, whose hard
-/// floor is the same release. 0.20.5 is the first release after this change
-/// merges (#14371; `v0.20.4` was published from a `main` without it): the first
-/// with `session-exec claude-seat`, called by `spawn-claude.sh` for an adopted
-/// Claude seat, whose hard floor is the same.
+/// floor is the same release. 0.20.34 is the first release with
+/// `session-exec claude-seat` (#14371, #15308; 0.20.33 lacks it), called by
+/// `spawn-claude.sh` for an adopted Claude seat, whose hard floor is the same.
+/// That call is a floor, not `optional`: a daemon as old as 0.20.33 can adopt
+/// a seat (`accounts session start --provider claude`), and on such a daemon
+/// it refuses the step with exit 78 instead of degrading.
 /// No hard floor covers a verb a shipped role prompt calls directly
 /// (`defaults/.claude/commands/loom/*.md`), so those are dated here instead:
 /// 0.20.30 is the first release with `guide work-plan-splice` and
@@ -446,6 +448,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge merge-queue mode",
     "forge merge-queue preflight",
     "forge merge-queue status",
+    "forge merge-queue forecast",
     "forge merge-queue enqueue",
     "forge merge-queue dequeue",
     "forge merge-queue reconcile",
