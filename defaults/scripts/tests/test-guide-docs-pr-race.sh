@@ -4,9 +4,11 @@
 # open-docs-PR check + Step 5's uncached OPEN_DOCS_PR_RECHECK, #5573/#5615)
 # actually bound a multi-host race on the SAME debounce-eligible delta to
 # exactly one `gh pr create` (Issue #6327), does it survive GitHub
-# search-index propagation lag (Issue #7354 -- see Scenario 5 below), AND
-# does it see a docs PR sitting beyond the first page of open PRs
-# (Issue #15841 -- see Scenarios 6-8 below).
+# search-index propagation lag (Issue #7354 -- see Scenario 5 below), does
+# it see a docs PR sitting beyond the first page of open PRs
+# (Issue #15841 -- see Scenarios 6-8 below), AND is Step 5's recheck
+# self-sufficient when its shell never saw Step 1's helper definition
+# (Issue #15863 -- see Scenario 9 below).
 #
 # ## Why this suite exists
 #
@@ -119,6 +121,22 @@
 # docs-guide-lock.sh and a stub git, so "released the lock" and "never
 # pushed" are counted rather than assumed.
 #
+# ## Scenario 9 (#15863): Step 5 in a shell that never saw Step 1's helper
+#
+# guide.md runs Steps 1-5 as separate Bash invocations, so a function
+# defined in Step 1's fence is not something Step 5's shell can count on.
+# Until #15863 the ONLY definition lived in Step 1's fence, and this suite
+# could not see the gap: it eval'd that one extracted definition into its
+# own shell and ran both guard blocks there, so the helper was always
+# defined for both. guide.md now re-states the definition, byte-identically,
+# at the top of Step 5's fence, and Step 5's recheck checks `declare -F`
+# BEFORE calling the helper. This suite extracts BOTH definitions and
+# asserts they still agree byte for byte, then runs the Step 5 block in a
+# subshell with the helper unset: once with no definition at all (the
+# deferral must name the missing helper, not "a page failed", and must not
+# touch the forge), once with ONLY Step 5's own copy (the recheck must
+# proceed as normal).
+#
 # Usage:
 #   ./.loom/scripts/tests/test-guide-docs-pr-race.sh
 
@@ -161,14 +179,23 @@ fi
 # Test 1: guide.md defines the one paginating open-docs-PR read and wires
 # BOTH guard sites to it -- sanity check before we extract and execute them.
 # ---------------------------------------------------------------------------
-echo "Test 1: guide.md defines find_open_docs_pr() and wires the Step 1 check and Step 5 uncached recheck to it"
+echo "Test 1: guide.md defines find_open_docs_pr() in both guard fences and wires the Step 1 check and Step 5 uncached recheck to it"
 
-assert_grep '^find_open_docs_pr\(\) \{' "$GUIDE_MD" \
-    "find_open_docs_pr() is defined -- the one open-docs-PR read both Guide steps share (#15841)"
+# The one open-docs-PR read both Guide steps share (#15841), defined TWICE
+# on purpose (#15863): once per fence, because Steps 1-5 run as separate
+# Bash invocations and Step 5's shell cannot count on Step 1's definition.
+# Exactly two -- a missing copy leaves a step leaning on another shell
+# again, and a third is an unpinned copy nobody checks. Byte-identity of
+# the two is asserted on the extracted text below.
+FIND_DEF_COUNT="$(grep -c '^find_open_docs_pr() {' "$GUIDE_MD")"
+assert_eq "2" "$FIND_DEF_COUNT" \
+    "find_open_docs_pr() is defined exactly twice -- Step 1's fence and Step 5's (#15841, #15863)"
 assert_grep '^if ! OPEN_DOCS_PR="\$\(find_open_docs_pr "\$GH_READ"\)"; then' "$GUIDE_MD" \
     "Step 1 reads through find_open_docs_pr with \$GH_READ (may be cached) and checks its exit status"
 assert_grep '^  if ! OPEN_DOCS_PR_RECHECK="\$\(find_open_docs_pr gh\)"; then' "$GUIDE_MD" \
     "Step 5's recheck reads through find_open_docs_pr with bare gh (deliberately uncached, #5615) and checks its exit status"
+assert_grep '^  if ! declare -F find_open_docs_pr >/dev/null; then' "$GUIDE_MD" \
+    "Step 5 checks the helper is defined (declare -F) before calling it, so a missing definition is named instead of reported as a failed page (#15863)"
 assert_grep '#6327 CORRECTED UNDERSTANDING' "$GUIDE_MD" \
     "guide.md documents the #6327 corrected understanding near the Step 1 lock/recheck block"
 # #7354: neither guard line may use `--search` any more -- that routes through
@@ -192,32 +219,59 @@ fi
 # Extract the read and the two guard blocks VERBATIM so this suite can never
 # silently drift from the actual prompt text (mirrors
 # test-guide-work-log-debounce.sh's JQ_EXPR extraction style):
-#   - find_open_docs_pr(): by function name.
+#   - find_open_docs_pr(): by function name, Nth definition -- 1 is Step
+#     1's fence, 2 is Step 5's (#15863). Both are extracted so their
+#     byte-identity is asserted, not assumed.
 #   - Step 1: from the read's `if !` through the open-PR skip block that
 #     follows it (two top-level if/fi pairs: the failed-read deferral, then
 #     the #13897 mergeability-aware skip).
-#   - Step 5: from the recheck's `if !` through the push line it guards.
+#   - Step 5: from the `declare -F` guard through the push line it guards,
+#     so the missing-helper deferral (#15863) runs in order ahead of the
+#     recheck it protects.
 # ---------------------------------------------------------------------------
-FIND_SRC="$(awk '/^find_open_docs_pr\(\) \{/{flag=1} flag{print} /^\}/{if(flag){exit}}' "$GUIDE_MD")"
+extract_nth_find_def() {
+    awk -v n="$1" '
+        /^find_open_docs_pr\(\) \{/ { c++; if (c == n) flag = 1 }
+        flag { print }
+        flag && /^\}/ { exit }
+    ' "$GUIDE_MD"
+}
+FIND_SRC_STEP1="$(extract_nth_find_def 1)"
+FIND_SRC_STEP5="$(extract_nth_find_def 2)"
 STEP1_BLOCK="$(awk '/^if ! OPEN_DOCS_PR=/{flag=1} flag{print} flag && /^fi$/{c++; if (c==2) exit}' "$GUIDE_MD")"
-STEP5_BLOCK="$(awk '/^  if ! OPEN_DOCS_PR_RECHECK=/{flag=1} flag{print} flag && /^  git -C "\$DOCS_WT" push -u origin "\$branch"$/{exit}' "$GUIDE_MD")"
+STEP5_BLOCK="$(awk '/^  if ! declare -F find_open_docs_pr /{flag=1} flag{print} flag && /^  git -C "\$DOCS_WT" push -u origin "\$branch"$/{exit}' "$GUIDE_MD")"
 
-if [[ -z "$FIND_SRC" || -z "$STEP1_BLOCK" || -z "$STEP5_BLOCK" ]]; then
-    echo -e "${RED}FATAL${NC}: could not extract find_open_docs_pr() / Step 1 / Step 5 guard blocks from guide.md"
+if [[ -z "$FIND_SRC_STEP1" || -z "$FIND_SRC_STEP5" || -z "$STEP1_BLOCK" || -z "$STEP5_BLOCK" ]]; then
+    echo -e "${RED}FATAL${NC}: could not extract find_open_docs_pr() (Step 1's and Step 5's copies) or the Step 1 / Step 5 guard blocks from guide.md"
     exit 2
 fi
-if ! bash -n <<<"$FIND_SRC"; then
-    echo -e "${RED}FATAL${NC}: extracted find_open_docs_pr() does not parse"
+if ! bash -n <<<"$FIND_SRC_STEP1" || ! bash -n <<<"$FIND_SRC_STEP5"; then
+    echo -e "${RED}FATAL${NC}: an extracted find_open_docs_pr() does not parse"
     exit 2
 fi
+# #15863: "the same helper" is only a claim while the bytes agree. A
+# one-character edit to one fence that never reaches the other would make
+# Step 5's recheck a different check from the one Step 1 ran -- silently.
+assert_eq "$FIND_SRC_STEP1" "$FIND_SRC_STEP5" \
+    "(1) Step 5's find_open_docs_pr() is byte-identical to Step 1's (#15863 -- one helper, two fences, pinned)"
 # Pin the call shape of each extracted block: Step 1 may read through
 # $GH_READ, Step 5 must not (it needs a fresh, uncached read).
 assert_contains "$STEP1_BLOCK" 'find_open_docs_pr "$GH_READ"' "(1) the extracted Step 1 block reads through \$GH_READ"
 assert_contains "$STEP5_BLOCK" 'find_open_docs_pr gh)' "(1) the extracted Step 5 block reads through bare gh"
 assert_not_contains "$STEP5_BLOCK" '$GH_READ' "(1) the extracted Step 5 block never touches \$GH_READ/gh-cached"
 assert_contains "$STEP5_BLOCK" 'push -u origin' "(1) the extracted Step 5 block runs through the push it guards"
+# #15863: the guard has to run BEFORE the call, not after it -- otherwise an
+# undefined helper still reaches the forge read (exit 127) and its "a page
+# failed" deferral first. Compare the two line numbers inside the block.
+GUARD_LINE="$(grep -n '^  if ! declare -F find_open_docs_pr ' <<<"$STEP5_BLOCK" | cut -d: -f1)"
+CALL_LINE="$(grep -n 'find_open_docs_pr gh)' <<<"$STEP5_BLOCK" | cut -d: -f1)"
+if [[ -n "$GUARD_LINE" && -n "$CALL_LINE" && "$GUARD_LINE" -lt "$CALL_LINE" ]]; then
+    pass "(1) the extracted Step 5 block checks declare -F find_open_docs_pr (line $GUARD_LINE) before calling it (line $CALL_LINE) (#15863)"
+else
+    fail "(1) the extracted Step 5 block must check declare -F find_open_docs_pr before calling it (#15863)"
+fi
 
-eval "$FIND_SRC"
+eval "$FIND_SRC_STEP1"
 
 # The PRE-#15841 guard lines, hardcoded (guide.md no longer contains them) so
 # Scenario 6 can demonstrate the page-one-only miss they caused -- the same
@@ -432,6 +486,30 @@ run_step5() {
     local OPEN_DOCS_PR_RECHECK="" DOCS_WT="$RUN_DIR/docs-wt" branch="docs/guide-update-stub"
     (
         cd "$RUN_DIR" || exit 1
+        eval "$STEP5_BLOCK"
+        echo "STEP5_PUSHED"
+    ) 2>&1
+}
+
+# run_step5_fresh [<find-src>] -- the #15863 shape: the real Step 5 block
+# in a subshell that does NOT inherit this suite's find_open_docs_pr()
+# (unset first), standing in for the separate Bash invocation Step 5
+# really runs in. <find-src>, when given, is eval'd into that subshell
+# beforehand -- pass $FIND_SRC_STEP5 to model Step 5's fence having brought
+# its own copy; pass nothing to model the definition never having reached
+# this shell at all. Prints STEP5_PUSHED only when the block reached (and
+# ran) the push.
+run_step5_fresh() {
+    local helper_src="${1:-}"
+    # All three "unused" locals are consumed by the eval'd Step 5 block below.
+    # shellcheck disable=SC2034
+    local OPEN_DOCS_PR_RECHECK="" DOCS_WT="$RUN_DIR/docs-wt" branch="docs/guide-update-stub"
+    (
+        cd "$RUN_DIR" || exit 1
+        unset -f find_open_docs_pr
+        if [[ -n "$helper_src" ]]; then
+            eval "$helper_src"
+        fi
         eval "$STEP5_BLOCK"
         echo "STEP5_PUSHED"
     ) 2>&1
@@ -795,6 +873,44 @@ assert_eq "api:1 api:2" "$(page_requests)" "(8d) Step 5 never ran after Step 1's
 assert_eq "0" "$(created_count)" "(8d) no PR created"
 assert_grep "host-A: Step 1" "$EVENT_LOG" "(8d) the tick was stopped at Step 1"
 unset LOOM_TEST_FAIL_PAGE
+
+# ============================================================================
+# Scenario 9 (#15863): Step 5's recheck in a shell that never saw Step 1's
+# helper. Steps 1-5 run as separate Bash invocations (guide.md's own Step 1
+# lock note), so Step 5 cannot count on a function Step 1's fence defined.
+# Before #15863 the recheck called it anyway: the call exited 127, the "a
+# page failed" branch fired, and the deferral blamed the forge -- fail-closed
+# (nothing pushed, lock released), but pointing whoever read the log at the
+# wrong cause while document maintenance quietly never filed a PR again. This
+# harness used to hide that by eval'ing the one definition into its own shell
+# and running both blocks there.
+# ============================================================================
+echo ""
+echo "--- Scenario 9 (#15863): Step 5 without Step 1's helper -- defers, naming the helper, not a failed page ---"
+
+# 9a. The definition never reached this shell. The guard must stop the tick
+# BEFORE the forge read: no page requested, nothing pushed or created, the
+# lock released exactly once, and the message names find_open_docs_pr() --
+# never "a page failed", the recheck branch this path must not reach.
+reset_state
+OUT="$(run_step5_fresh)"
+assert_not_contains "$OUT" "STEP5_PUSHED" "(9a) Step 5 does not reach the push when find_open_docs_pr() is not defined"
+assert_contains "$OUT" "find_open_docs_pr() is not defined" "(9a) the deferral names the missing helper (#15863)"
+assert_not_contains "$OUT" "a page failed" "(9a) the deferral is NOT misreported as a failed page"
+assert_not_contains "$OUT" "Could not re-read" "(9a) the recheck's own could-not-re-read branch never fired"
+assert_eq "" "$(page_requests)" "(9a) the forge was never asked for a page -- declare -F ran before the call"
+assert_eq "0" "$(push_count)" "(9a) zero pushes"
+assert_eq "0" "$(created_count)" "(9a) zero creates"
+assert_eq "1" "$(lock_release_count)" "(9a) the lock was released exactly once"
+
+# 9b. Step 5's fence brought its own copy -- and ONLY its own: this shell
+# never saw Step 1's definition. The recheck proceeds exactly as before.
+reset_state
+OUT="$(run_step5_fresh "$FIND_SRC_STEP5")"
+assert_contains "$OUT" "STEP5_PUSHED" "(9b) with Step 5's own copy of the definition, the recheck stands on its own and reaches the push"
+assert_eq "api:1" "$(page_requests)" "(9b) the recheck read the (empty, one-page) listing through the Step 5 copy"
+assert_eq "1" "$(push_count)" "(9b) pushed exactly once"
+assert_eq "0" "$(lock_release_count)" "(9b) a passing recheck releases nothing -- the lock is handed on to the push and the create, as in Scenario 7"
 
 # ============================================================================
 echo ""

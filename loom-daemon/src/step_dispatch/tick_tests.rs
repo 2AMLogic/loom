@@ -1317,6 +1317,35 @@ fn a_captain_cooldown_refusal_is_free_and_does_not_end_the_tick() {
         .any(|r| r.disposition == Some(Qd::LeaseHeld)));
 }
 
+/// #15972: a Judge step refused at spawn for CI still running at its head is
+/// a cheap pass on its own bound, so a repo whose every PR is in CI does not
+/// end the tick at `pass_limit` with its slots empty; the wait is a capacity
+/// wait, not a dispatch error.
+#[test]
+fn a_ci_pending_refusal_is_free_and_is_a_capacity_wait() {
+    assert_eq!(disposition_of(REFUSAL_CI_PENDING), Qd::DeferredCapacity);
+    assert_eq!(refusal_skip(REFUSAL_CI_PENDING), PickSkipReason::Cap);
+    let n = MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_CI_PENDING)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1, "the running-CI draws cost no pass");
+    assert_ne!(tick.stop, TickStop::PassLimit);
+    assert_eq!(tick.passes.get(REFUSAL_CI_PENDING), Some(&(n as usize)));
+    assert_eq!(tick.report.errors, 0, "running CI is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::DeferredCapacity)
+            && r.detail.as_deref() == Some(REFUSAL_CI_PENDING)));
+}
+
 #[test]
 fn captain_not_eligible_draws_do_not_starve_builders() {
     let n = MAX_PASSES_PER_TICK + 5;
@@ -1902,6 +1931,7 @@ fn a_tick_walks_past_an_inherited_red_doctor_row_and_the_cooldown_keeps_it_out()
         moved: false,
         closed: false,
         claim_held: false,
+        noop_marker: false,
     };
     let outcome = classify(Some(&line), Some(post));
     assert_eq!(outcome.class, OutcomeClass::Noop);

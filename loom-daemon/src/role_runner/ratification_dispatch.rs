@@ -41,9 +41,23 @@
 //! launched with partial or default instructions. An unreadable repo
 //! visibility is treated as public, and is only read at all when a market
 //! session runs (it decides nothing else).
+//!
+//! # Read class (#15928)
+//!
+//! Every forge read here — `ratification.raw`, `ratification.pin_commit` and
+//! `ratification.repo_private`, all through [`read_gh`] — is a
+//! [`ReadClass::Hygiene`] read. The lane is a background reviewer, so the
+//! router sheds its reads at the headroom reserve
+//! (`forge.readPool.routing.shedPct`) before the last of a reader's budget is
+//! spent, and that budget stays for the `Gate` reads a verdict or a merge
+//! rests on. A shed is a failure like any other unread read: a shed pin or
+//! instruction fetch is [`AttemptFailure::Pin`] (no session launched, not
+//! counted against the attempt cap), a shed head content leaves its file
+//! unread, and a shed visibility is `None`, treated as public.
 
 use super::ratification_lane::{Key, Pin};
 use super::{RoleInvocationRunner, RoleTickOutcome};
+use crate::forge_identity::ReadClass;
 use std::path::Path;
 
 /// Appended to the market prompt when the target repo is public.
@@ -301,6 +315,7 @@ pub const LAUNCH_REFUSAL_CLASSES: &[&str] = &[
     "preflight-mcp-failed",
     "session-down",
     "session-mount-stale",
+    "hooks-untrusted",
 ];
 
 /// Whether a session's captured output is the launcher's own refusal: it
@@ -442,9 +457,13 @@ pub fn gh_failure_detail(out: &crate::cmd_out::CmdOutcome) -> String {
 
 /// A forge read through the reader credential path (#12555), as the PR list
 /// and file reads in the lane already are: `Ok(stdout)` or the failure detail.
+/// Routed as [`ReadClass::Hygiene`] (#15928): every caller is the background
+/// lane, so a read whose readers are at their headroom reserve is shed — no
+/// request — and comes back `Err`, which each caller already fails closed on.
 fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let out = crate::claim_reconciliation::gh_call::read(op, &gh, root)
+        .read_class(ReadClass::Hygiene)
         .args(args.iter().copied())
         .run();
     match &out {

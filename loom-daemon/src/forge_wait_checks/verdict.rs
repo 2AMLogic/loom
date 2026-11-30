@@ -31,7 +31,7 @@
 //! means terminal success — the classifier alone would read such a run as
 //! "neither failing nor pending", i.e. green.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -70,6 +70,11 @@ pub struct Rollup {
     pub seen: BTreeSet<String>,
     /// Detail rows for [`Rollup::failing`], for the stderr listing.
     pub failed_detail: Vec<Failed>,
+    /// The Actions run of each still-running row, by check name (#15946):
+    /// a `Red` under `--settle-red` waits only on pending checks that share
+    /// a run with a failing check ([`decide_settled`]). `None` is a row
+    /// whose run cannot be determined (a non-Actions check, a legacy status).
+    pub pending_runs: BTreeMap<String, BTreeSet<Option<String>>>,
 }
 
 impl Rollup {
@@ -94,6 +99,27 @@ impl Rollup {
     #[must_use]
     pub fn blocking_cancelled(&self) -> Vec<String> {
         without_authorization(&self.cancelled)
+    }
+
+    /// Whether the pending check `name` holds a `Red` on `failing` back under
+    /// `--settle-red` (#15946): it runs in the same workflow run as a failing
+    /// check, whose log `gh run view <run> --log-failed` cannot read until
+    /// that run completes. A check still running in another run says nothing
+    /// about the failing one, which is already readable. A run that cannot
+    /// be determined on either side may be the same one, so it holds.
+    #[must_use]
+    fn holds_red(&self, name: &str, failing: &[String]) -> bool {
+        let failing_runs: BTreeSet<&str> = self
+            .failed_detail
+            .iter()
+            .filter(|f| failing.contains(&f.name))
+            .map(|f| f.run_id.as_str())
+            .collect();
+        failing_runs.contains("-")
+            || self.pending_runs.get(name).is_none_or(|runs| {
+                runs.iter()
+                    .any(|run| run.as_deref().is_none_or(|r| failing_runs.contains(r)))
+            })
     }
 }
 
@@ -147,6 +173,15 @@ pub fn fold(check_runs: &Value, status: &Value) -> Result<Rollup, String> {
         .iter()
         .map(|name| detail(name, &rows))
         .collect::<Vec<_>>();
+    // The same predicate the classifier read as pending, so every name in
+    // `pending` has an entry here.
+    let mut pending_runs: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| !check_runs_rollup::is_settled(r)) {
+        pending_runs
+            .entry(name_of(row))
+            .or_default()
+            .insert(run_of(row));
+    }
     Ok(Rollup {
         total,
         failing: failing.into_iter().collect(),
@@ -154,7 +189,14 @@ pub fn fold(check_runs: &Value, status: &Value) -> Result<Rollup, String> {
         cancelled,
         seen,
         failed_detail,
+        pending_runs,
     })
+}
+
+/// The Actions run a check-run row belongs to, read from its `details_url`
+/// (`…/actions/runs/<id>/job/<job>`); `None` when it cannot be determined.
+fn run_of(row: &Value) -> Option<String> {
+    actions_run_id(row.get("details_url")?.as_str()?)
 }
 
 fn conclusion_of(row: &Value) -> Option<&str> {
@@ -327,9 +369,9 @@ pub fn decide(r: &Rollup, required: Option<&[String]>, required_only: bool) -> D
 }
 
 /// [`decide`] under `--settle-red` (#12011): a `Red` stands only once the
-/// run has finished — nothing observed is still pending. Until then it is
-/// `Pending` on what is still running (so the wait ends `TIMEOUT`, never an
-/// early `RED`). Every other decision is [`decide`]'s, unchanged.
+/// failing checks' own workflow runs have finished. Until then it is
+/// `Pending` on everything still running (so the wait ends `TIMEOUT`, never
+/// an early `RED`). Every other decision is [`decide`]'s, unchanged.
 ///
 /// Only observed pending checks hold a `Red` back (#12022): the job log is
 /// readable once they finish, whatever the required set. An unknown or
@@ -338,22 +380,29 @@ pub fn decide(r: &Rollup, required: Option<&[String]>, required_only: bool) -> D
 /// reach the Doctor. The required-set fail-closed rules stay in [`decide`],
 /// where they keep `Green` honest.
 ///
+/// And only a pending check in the **same run** as a failing check holds it
+/// (#15946, `Rollup::holds_red`). The rule used to be per head — any
+/// pending check, whatever its run — which is broader than its rationale:
+/// beside a check that runs for over an hour, a red whose own run had
+/// finished was withheld until the deadline on every pass, one empty Judge
+/// step per re-dispatch.
+///
 /// Why opt-in: an early `RED` is right for a caller that only *refuses* on it
 /// (the approval gate, `merge-pr.sh`, Champion), but wrong as the trigger for
 /// a changes-requested verdict — a Judge cannot read a job log (`gh run view
-/// --log-failed`) until the whole run completes, so it cannot name the
-/// failing test, nor tell a tracked flake from a regression (#12011).
+/// --log-failed`) until the failing check's run completes, so it cannot name
+/// the failing test, nor tell a tracked flake from a regression (#12011).
 #[must_use]
 pub fn decide_settled(r: &Rollup, required: Option<&[String]>, required_only: bool) -> Decision {
     let d = decide(r, required, required_only);
-    if !matches!(d, Decision::Red(_)) {
+    let Decision::Red(names) = &d else {
         return d;
-    }
+    };
     let pending = r.blocking_pending();
-    if pending.is_empty() {
-        d
-    } else {
+    if pending.iter().any(|p| r.holds_red(p, names)) {
         Decision::Pending(pending)
+    } else {
+        d
     }
 }
 

@@ -79,6 +79,7 @@ them but does not decide them.
 | Pi, OpenCode, Kimi Code CLI | native Rust, `loom-daemon/src/worker_spawn/harness.rs` | **2** | [`guardrail-parity-native.md`](guardrail-parity-native.md) (Pi/OpenCode only — Kimi is not covered) | none dedicated (`worker_spawn.rs`/`worker_spawn_kimi.rs` integration tests) | Setup, model profiles and live-canary evidence live in [`runtime-model-trials.md`](runtime-model-trials.md), not here. Kimi (#8561) declares every `defaults/runtimes/kimi.json` capability `"no"` — no guarded `loom_*` tool binding exists yet (#8562) — so it is admitted only for roles with no `runtimeRequirements` (Curator, Guide, Auditor); Pi/OpenCode's `worktreeIsolation`/`loomControl` are `"yes"`. |
 | Aider ([aider.chat](https://aider.chat)) | `defaults/scripts/spawn-aider.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (no CI leg is required for tier-3; the checker assertion below is a plain `test-*.sh`, not an adapter-admission gate) | **Worked example** for issues #4780 / #8671 — proves the tier-3 mechanism end-to-end, not a vetted integration. Capability manifest `defaults/runtimes/aider.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY (not `"partial"`), and now carries aider's whole launch shape in its `launch` object. |
 | Gemini CLI ([gemini-cli](https://github.com/google-gemini/gemini-cli)) | `defaults/scripts/spawn-gemini.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg) | Same instantiation shape as the Aider worked example; intended as a [`runtimes.preference`](#ordered-runtime-preference-with-fall-through-issue-8436) fall-through tap (e.g. `["claude", "gemini"]`) for roles with no `runtimeRequirements`, so an exhausted Claude pool does not strand them. Manifest `defaults/runtimes/gemini.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY — Builder, Doctor and Judge stay refused by construction. |
+| Google Antigravity CLI (`agy`) | `defaults/scripts/spawn-agy.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg); the adapter's own HOME-lifecycle suite is `test-spawn-agy.sh` | Second route of the [Gemini pilot](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) (#14945) and the one tier-3 runtime that declares a credential pool (`credentialPool: gemini`), which every launch **must** draw from. Unlike the other stubs, `spawn-agy.sh` also builds each launch a fresh isolated `HOME`; see the pilot section for the pool obligation, the `HOME` lifecycle and the unverified flag surface. |
 
 ### Tier 3: generic passthrough
 
@@ -253,6 +254,30 @@ pool check and reports `api_keys:gemini` — the same source a native tap on
 the namespace reports — so `hold_pool_slot` reserves either route against
 the one cap.
 
+**Daemon version floor (`loom-daemon >= 0.20.41`, #15532).** Mandatory
+`credentialPool` enforcement landed in `0918138e9` (`runtime_launch::pooled_tier3`),
+first released in **`v0.20.41`**; a `loom-daemon` older than `0.20.41` ignores
+the manifest's `credentialPool` and lets an ambient `GEMINI_API_KEY` reach
+`agy`. Before creating the isolated `HOME` or invoking `agy`, `spawn-agy.sh`
+checks **only** the worker executable handed off for this launch
+(`LOOM_SPAWN_WORKER_DAEMON_BIN`, set as an absolute path by `spawn-worker.sh`
+from its `LOOM_DAEMON_SELF_BIN` / `loom_locate_daemon_bin` selection, or by
+`loom-daemon spawn-worker` from its own `current_exe()` on direct native
+dispatch). A missing handoff, missing or non-executable path, non-zero
+`--version` exit, unrecognized version line, or version `< 0.20.41` refuses at
+exit **78** (`LOOM_SKIP_DAEMON_VERSION_PREFLIGHT` does not bypass this spend
+control). Every release from `v0.20.41` on enforces the pool and is supported
+through `.loom/scripts/spawn-worker.sh`, which supplies the handoff — that
+includes every release cut before the native handoff landed, whichever one a
+host runs. Invoking `loom-daemon spawn-worker` directly without that wrapper
+requires a build containing the `worker_spawn` `current_exe()` handoff from
+#15556 (`02d19dd6e`, `loom-daemon/src/worker_spawn/mod.rs`), which supplies
+its own identity. No published release contained that commit when this was
+written, so there is no numeric direct-dispatch floor to quote; `git tag
+--contains 02d19dd6e --list 'v*' --sort=version:refname` names the earliest
+release that does. A bare `.loom/scripts/spawn-agy.sh` invocation always
+refuses because it cannot establish which worker selected a pool account.
+
 - **Supported roles**: none for dispatch; the pilot is **verification-only**.
   Its one task is a one-shot read-only prompt: read a disposable workspace
   fixture and return the value in the response. The capability check does not
@@ -391,6 +416,15 @@ the one cap.
   both write denials, see "Live verification status" below.
 - An on-disk `.loom/runtimes/agy.json` overrides the manifest without
   recompiling.
+- **The per-launch `HOME` is reclaimed by the next launch, not by its own** —
+  `spawn-agy.sh` `exec`s down the adapter chain, so it cannot clean up after
+  itself. It writes its pid to `<HOME>/.loom-pid`, and before every launch it
+  removes a same-owner `loom-agy-*` directory under `TMPDIR` only when that
+  directory is older than 24 hours **and** its marker names a process
+  confirmed gone. A live launch is kept, and so is anything whose liveness is
+  unknown: no marker, or an unreadable or malformed one. A `HOME` written
+  before the marker existed is therefore never reclaimed by the sweep and
+  stays with the host's own temp-dir policy.
 - **Effort is not mapped** — `agy models` lists `-low/medium/high/xhigh`
   model variants an operator can pass through explicitly (the canary's
   listing; key-less on `1.5.18` the subcommand refuses without a sign-in).
@@ -1796,12 +1830,16 @@ appending to it would report a runtime called `"opencode tier=2"`. "How much wor
 is going to the backstop" reduces to counting markers whose `tier` is not `0`.
 
 **An uninstalled tier-3 tap is skipped, not launched (#9368).** A tier-3
-generic runtime (`gemini`, `aider`, operator-defined) has no credential pool, so
-the one thing the walk can observe about it is its CLI binary: when the name is
+generic runtime with no credential pool (`gemini`, `aider`, operator-defined)
+is observable by the walk only through its CLI binary: when the name is
 known (`LOOM_GENERIC_CLI_BIN`, else the manifest's `launch.cliBin`) and it is
 not an executable file on the daemon's `PATH`, the tap is passed over as
 `unavailable(binary: 'gemini' not found in PATH …)` and the walk continues, or
-holds if nothing below qualifies. Without a known name (no `launch.cliBin`) the
+holds if nothing below qualifies. `agy` is the exception: it is the one tier-3
+runtime that declares a pool, so [its tap](#the-pooled-tier-3-pilot-google-antigravity-agy-14945)
+composes the binary gate with the `api_keys:gemini` pool check
+(`pooled_tier3`), and an unprovisioned, unreadable, exhausted or at-cap pool
+skips it the same way. Without a known name (no `launch.cliBin`) the
 tap stays ungated and `spawn-generic.sh`'s own exit-127 check remains the
 backstop, so declare `cliBin` in any tier-3 manifest you list in a preference.
 `claude`, `codex` and the native harnesses are never `PATH`-checked.

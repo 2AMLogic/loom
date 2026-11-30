@@ -22,7 +22,6 @@
 use serde::Deserialize;
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 
 /// The oldest installed Loom (`install-metadata.json` `loom_version`) this
 /// daemon works with.
@@ -51,21 +50,24 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.19.1312 is the first release with the `resolve-role-model` subcommand
 /// (#13956; 0.19.1311 was cut before the merge and lacks it), called by the
 /// `resolve-role-model.sh` script-helper, whose hard
-/// floor is the same release. 0.20.5 is the first release after this change
-/// merges (#14371; `v0.20.4` was published from a `main` without it): the first
-/// with `session-exec claude-seat`, called by `spawn-claude.sh` for an adopted
-/// Claude seat, whose hard floor is the same.
+/// floor is the same release. 0.20.34 is the first release with
+/// `session-exec claude-seat` (#14371, #15308; 0.20.33 lacks it), called by
+/// `spawn-claude.sh` for an adopted Claude seat, whose hard floor is the same.
+/// That call is a floor, not `optional`: a daemon as old as 0.20.33 can adopt
+/// a seat (`accounts session start --provider claude`), and on such a daemon
+/// it refuses the step with exit 78 instead of degrading.
 /// No hard floor covers a verb a shipped role prompt calls directly
 /// (`defaults/.claude/commands/loom/*.md`), so those are dated here instead:
 /// 0.20.30 is the first release with `guide work-plan-splice` and
 /// `guide work-plan-receipt`, which the Guide role runs (#14204, #14259), and
 /// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
-/// merge gate fails closed on (#14915, #15639).
+/// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
+/// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.34";
+pub const REQUIRES_DAEMON: &str = "0.20.58";
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
@@ -378,11 +380,7 @@ fn default_branch_ref(repo_root: &Path) -> Option<String> {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
+    crate::git_utils::git_run(repo_root, args)
         .map_err(|e| anyhow::anyhow!("could not run git: {e}"))
 }
 
