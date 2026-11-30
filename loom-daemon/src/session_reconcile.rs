@@ -972,7 +972,8 @@ fn reconcile_one<R: ContainerRunner>(
             Some(inspect) => {
                 let outcome = drift::reconcile_running(lifecycle, account, inspect, ctx, mem)?;
                 if outcome == Outcome::Running {
-                    skew::reconcile_skew(lifecycle, account, inspect, ctx, mem)?.unwrap_or(outcome)
+                    skew::reconcile_skew(lifecycle, account, inspect, snapshot, ctx, mem)?
+                        .unwrap_or(outcome)
                 } else {
                     outcome
                 }
@@ -980,17 +981,13 @@ fn reconcile_one<R: ContainerRunner>(
             None => Outcome::Running,
         },
         Decision::Restarting => {
-            if let Some(inspect) = inspect {
-                skew::settle_interrupted_roll(account, inspect, ctx)?;
-            }
+            skew::settle_interrupted_roll(account, snapshot, ctx)?;
             mem.restarting_streak += 1;
             log::debug!("session_reconcile: {container}: restarting (Docker is retrying it)");
             Outcome::Restarting
         }
         Decision::CrashLoop => {
-            if let Some(inspect) = inspect {
-                skew::settle_interrupted_roll(account, inspect, ctx)?;
-            }
+            skew::settle_interrupted_roll(account, snapshot, ctx)?;
             mem.restarting_streak += 1;
             if mem.crash_loop_reported {
                 log::debug!(
