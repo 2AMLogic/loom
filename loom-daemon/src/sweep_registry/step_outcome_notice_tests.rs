@@ -99,6 +99,30 @@ fn the_excerpt_is_the_first_200_chars_of_the_marker_file() {
     assert_eq!(marker_excerpt(dir.path()).unwrap().len(), 200);
 }
 
+/// #15881: the notice quotes the marker where `worktree.sh` made the worktree
+/// — under the configured root, not at a literal `.loom/worktrees`.
+#[test]
+#[serial_test::serial]
+fn a_noop_notice_quotes_the_marker_under_an_overridden_worktree_root() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("my-repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let mut reg = registry_with_gh(&ws);
+    let literal = ws.join(".loom/worktrees/issue-9");
+    std::fs::create_dir_all(&literal).unwrap();
+    std::fs::write(literal.join(".no-changes-needed"), "not this one").unwrap();
+    let worktree = over.join("my-repo").join("issue-9");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "already fixed on main").unwrap();
+    reg.note_builder_outcome(&run(OutcomeClass::Noop, "no_changes_needed", "s-over"));
+    let body = std::fs::read_to_string(ws.join("body")).unwrap();
+    assert!(body.contains("already fixed on main"), "{body}");
+    assert!(!body.contains("not this one"), "{body}");
+}
+
 #[test]
 fn a_step_is_noticed_once_and_an_empty_sweep_id_never() {
     let dir = tempdir().unwrap();

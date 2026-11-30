@@ -10,7 +10,7 @@ use crate::role_runner::ratification_lane::{
     Pin, PrSource, TickOutcome,
 };
 use crate::role_runner::ratification_settled::{
-    verdict_until, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
+    verdict_until, PrAt, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
 };
 use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -49,6 +49,16 @@ fn cfg() -> Config {
     cfg_with(&json!({}))
 }
 
+/// A PR of [`REPO`] at a head and a base, as the memo is asked about it.
+fn at<'a>(pr: u64, head: &'a str, base: Option<&'a str>) -> PrAt<'a> {
+    PrAt {
+        repo: REPO,
+        pr,
+        head_sha: head,
+        base_ref: base,
+    }
+}
+
 fn file(name: &str, content: &str) -> ChangedFile {
     ChangedFile {
         filename: name.into(),
@@ -80,10 +90,11 @@ fn both_keys(head: &str) -> Vec<Comment> {
 }
 
 /// A forge that counts every read it serves. Markers the lane posts become
-/// trusted comments, as on the real forge.
+/// trusted comments, as on the real forge. Each open PR is listed at a head
+/// and a base (`None`: the listing showed no base ref, #15877).
 #[derive(Default)]
 struct Forge {
-    prs: RefCell<Vec<(u64, String)>>,
+    prs: RefCell<Vec<(u64, String, Option<String>)>>,
     files: RefCell<HashMap<u64, Result<Vec<ChangedFile>, String>>>,
     comments: RefCell<HashMap<u64, Result<Vec<Comment>, String>>>,
     file_reads: RefCell<Vec<u64>>,
@@ -91,16 +102,43 @@ struct Forge {
 }
 
 impl Forge {
-    /// Open `pr` at `head` with this change list and comment history.
+    /// Open `pr` at `head`, targeting `main`, with this change list and
+    /// comment history.
     fn open(&self, pr: u64, head: &str, files: Vec<ChangedFile>, comments: Vec<Comment>) {
-        self.prs.borrow_mut().retain(|(n, _)| *n != pr);
-        self.prs.borrow_mut().push((pr, head.to_string()));
+        self.open_at_base(pr, head, Some("main"), files, comments);
+    }
+
+    /// [`Forge::open`] at an explicit base.
+    fn open_at_base(
+        &self,
+        pr: u64,
+        head: &str,
+        base: Option<&str>,
+        files: Vec<ChangedFile>,
+        comments: Vec<Comment>,
+    ) {
+        self.prs.borrow_mut().retain(|(n, _, _)| *n != pr);
+        self.prs
+            .borrow_mut()
+            .push((pr, head.to_string(), base.map(str::to_string)));
         self.files.borrow_mut().insert(pr, Ok(files));
         self.comments.borrow_mut().insert(pr, Ok(comments));
     }
 
+    /// The PR is retargeted to `base` without a push.
+    fn retarget(&self, pr: u64, base: Option<&str>) {
+        for row in self
+            .prs
+            .borrow_mut()
+            .iter_mut()
+            .filter(|(n, _, _)| *n == pr)
+        {
+            row.2 = base.map(str::to_string);
+        }
+    }
+
     fn close(&self, pr: u64) {
-        self.prs.borrow_mut().retain(|(n, _)| *n != pr);
+        self.prs.borrow_mut().retain(|(n, _, _)| *n != pr);
     }
 
     /// The `(file-list, comment-history)` reads served since the last call.
@@ -117,10 +155,11 @@ impl PrSource for Forge {
         self.prs
             .borrow()
             .iter()
-            .map(|(number, head)| OpenPr {
+            .map(|(number, head, base)| OpenPr {
                 number: *number,
                 author: "alice".into(),
                 head_sha: head.clone(),
+                base_ref: base.clone(),
             })
             .collect()
     }
@@ -139,6 +178,11 @@ impl PrSource for Forge {
             .get(&pr)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+    // Posted markers carry `block=<nwo>#<pr>`; the source must name its repo
+    // for read-back to match them.
+    fn nwo(&self) -> Option<&str> {
+        Some(REPO)
     }
 }
 
@@ -343,6 +387,88 @@ fn a_new_head_is_read_again() {
     assert_eq!(forge.take_reads().0, Vec::<u64>::new());
 }
 
+/// #15877: a retargeted base changes `base..head` without a push, so the
+/// kept verdict must not answer for it.
+#[test]
+fn a_retargeted_base_is_read_again_at_the_same_head() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![], vec![]), "fixed head and base: reused");
+
+    // Retargeted to `dev` without a push: the PR is read again, and on this
+    // base it is a ratification request.
+    forge.retarget(1, Some("dev"));
+    forge.files.borrow_mut().insert(
+        1,
+        Ok(vec![
+            file("src/dev-only.rs", "fn main() {}"),
+            file("ratification/requests/a.md", DECLARES),
+        ]),
+    );
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]), "the same head, another base");
+    assert_eq!(pass.results.len(), 1, "selected on the base it now targets");
+    assert_eq!(bench.kept(), 1, "the `main` verdict is dropped once it is no longer listed");
+
+    // Back to `main`, still at the same head: nothing is kept for `main`
+    // any more, so it is read again rather than answered from a verdict
+    // that predates the round trip.
+    forge.retarget(1, Some("main"));
+    forge.files.borrow_mut().insert(1, Ok(code()));
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert_eq!((pass.read, pass.settled), (1, 0));
+    assert!(pass.results.is_empty());
+    bench.pass(&forge, &mut r, mins(20));
+    assert_eq!(forge.take_reads(), (vec![], vec![]), "and settled again");
+}
+
+/// #15877: a PR the listing shows without a base ref is still reviewed — its
+/// head is known — but never from memory: a fresh read every tick, nothing
+/// kept, never Complete.
+#[test]
+fn a_pr_without_a_base_is_read_fresh_every_tick_and_keeps_nothing() {
+    let forge = Forge::default();
+    // Both keys marked: with a base this PR would be Complete and unread.
+    forge.open_at_base(1, HEAD, None, request(), both_keys(HEAD));
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    for tick in 0..3 {
+        let pass = bench.pass(&forge, &mut r, mins(5 * tick));
+        assert_eq!(
+            forge.take_reads(),
+            (vec![1], vec![1]),
+            "tick {tick}: read fresh, file list and comments"
+        );
+        assert_eq!((pass.read, pass.settled, pass.unreadable), (1, 0, 0));
+        assert!(pass.results.is_empty(), "both keys marked: not selected");
+        assert_eq!(bench.kept(), 0, "tick {tick}: nothing to key a verdict on");
+    }
+    assert!(r.calls.is_empty());
+
+    // An empty base string is the same as none.
+    forge.retarget(1, Some(""));
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!((pass.read, pass.settled), (1, 0));
+    assert_eq!(bench.kept(), 0);
+
+    // Listed at a base at last: settled from the next read on.
+    forge.retarget(1, Some("main"));
+    bench.pass(&forge, &mut r, mins(20));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!(bench.kept(), 1);
+    let pass = bench.pass(&forge, &mut r, mins(25));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!(pass.settled, 1);
+}
+
 #[test]
 fn a_changed_hold_config_is_read_again() {
     let forge = Forge::default();
@@ -536,9 +662,12 @@ fn verdicts_follow_the_open_pr_listing() {
 
     // Another repo's verdicts live in the same process memory.
     lock(&bench.memory).settled.settle(
-        "o/other",
-        2,
-        HEAD,
+        &PrAt {
+            repo: "o/other",
+            pr: 2,
+            head_sha: HEAD,
+            base_ref: Some("main"),
+        },
         &ratification::Config::default(),
         &code(),
         mins(0),
@@ -557,14 +686,31 @@ fn verdicts_follow_the_open_pr_listing() {
     assert_eq!(bench.kept(), 2);
     let memory = lock(&bench.memory);
     let hold = ratification::Config::default();
-    assert_eq!(memory.settled.recall(REPO, 1, HEAD, &hold, mins(10)), Recall::Clear);
     assert_eq!(
         memory
             .settled
-            .recall(REPO, 2, &"2".repeat(40), &hold, mins(10)),
+            .recall(&at(1, HEAD, Some("main")), &hold, mins(10)),
+        Recall::Clear
+    );
+    assert_eq!(
+        memory
+            .settled
+            .recall(&at(2, &"2".repeat(40), Some("main")), &hold, mins(10)),
         Recall::Unknown
     );
-    assert_eq!(memory.settled.recall("o/other", 2, HEAD, &hold, mins(10)), Recall::Clear);
+    assert_eq!(
+        memory.settled.recall(
+            &PrAt {
+                repo: "o/other",
+                pr: 2,
+                head_sha: HEAD,
+                base_ref: Some("main")
+            },
+            &hold,
+            mins(10)
+        ),
+        Recall::Clear
+    );
 }
 
 #[test]
@@ -572,12 +718,12 @@ fn the_memo_keeps_only_a_verdict() {
     let hold = ratification::Config::default();
     let mut memo = SettledMemo::default();
     assert!(memo.is_empty());
-    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, t0()), Recall::Unknown);
+    assert_eq!(memo.recall(&at(1, HEAD, Some("main")), &hold, t0()), Recall::Unknown);
 
     // Hold: the scanned files are kept, the rest of the list is not.
-    assert!(memo.settle(REPO, 1, HEAD, &hold, &request(), t0()));
+    assert!(memo.settle(&at(1, HEAD, Some("main")), &hold, &request(), t0()));
     let kept = vec![file("ratification/requests/a.md", DECLARES)];
-    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, t0()), Recall::Hold(kept.clone()));
+    assert_eq!(memo.recall(&at(1, HEAD, Some("main")), &hold, t0()), Recall::Hold(kept.clone()));
     assert_eq!(
         ratification::scan(&kept, &hold),
         ratification::scan(&request(), &hold),
@@ -585,29 +731,88 @@ fn the_memo_keeps_only_a_verdict() {
     );
 
     // Complete is a Hold with both keys, for an hour.
-    memo.complete(REPO, 1, HEAD, t0());
-    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, mins(COMPLETE_MINUTES - 1)), Recall::Complete);
-    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, mins(COMPLETE_MINUTES)), Recall::Hold(kept));
+    memo.complete(&at(1, HEAD, Some("main")), t0());
+    assert_eq!(
+        memo.recall(&at(1, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES - 1)),
+        Recall::Complete
+    );
+    assert_eq!(
+        memo.recall(&at(1, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES)),
+        Recall::Hold(kept)
+    );
 
     // A Clear PR cannot be complete, and an unknown one keeps nothing.
-    assert!(memo.settle(REPO, 2, HEAD, &hold, &code(), t0()));
-    memo.complete(REPO, 2, HEAD, t0());
-    memo.complete(REPO, 3, HEAD, t0());
-    assert_eq!(memo.recall(REPO, 2, HEAD, &hold, t0()), Recall::Clear);
-    assert_eq!(memo.recall(REPO, 3, HEAD, &hold, t0()), Recall::Unknown);
+    assert!(memo.settle(&at(2, HEAD, Some("main")), &hold, &code(), t0()));
+    memo.complete(&at(2, HEAD, Some("main")), t0());
+    memo.complete(&at(3, HEAD, Some("main")), t0());
+    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Clear);
+    assert_eq!(memo.recall(&at(3, HEAD, Some("main")), &hold, t0()), Recall::Unknown);
     assert_eq!(memo.len(), 2);
 
     // An unreadable list is no verdict, and replaces one that was kept.
     let mut unread = file("spec/a.md", "");
     unread.head_content = None;
-    assert!(!memo.settle(REPO, 2, HEAD, &hold, &[unread], t0()));
-    assert_eq!(memo.recall(REPO, 2, HEAD, &hold, t0()), Recall::Unknown);
+    assert!(!memo.settle(&at(2, HEAD, Some("main")), &hold, &[unread], t0()));
+    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Unknown);
 
     // An expired verdict answers nothing and is pruned.
     let until = verdict_until(1, t0());
-    assert_eq!(memo.recall(REPO, 1, HEAD, &hold, until), Recall::Unknown);
+    assert_eq!(memo.recall(&at(1, HEAD, Some("main")), &hold, until), Recall::Unknown);
     memo.prune(REPO, until, None);
     assert!(memo.is_empty());
+}
+
+/// #15877: `pulls/{n}/files` is `base..head`, so the base ref is part of what
+/// a verdict answers for.
+#[test]
+fn the_memo_keys_on_the_base_ref() {
+    let hold = ratification::Config::default();
+    let mut memo = SettledMemo::default();
+    assert!(memo.settle(&at(1, HEAD, Some("main")), &hold, &code(), t0()));
+    assert_eq!(memo.recall(&at(1, HEAD, Some("main")), &hold, t0()), Recall::Clear);
+
+    // The same head at another base is another question.
+    assert_eq!(memo.recall(&at(1, HEAD, Some("dev")), &hold, t0()), Recall::Unknown);
+    assert_eq!(memo.len(), 1, "a lookup stores nothing");
+
+    // A base is a branch name: it compares exactly, unlike the head SHA.
+    assert_eq!(
+        memo.recall(&at(1, &HEAD.to_uppercase(), Some("main")), &hold, t0()),
+        Recall::Clear
+    );
+    assert_eq!(memo.recall(&at(1, HEAD, Some("Main")), &hold, t0()), Recall::Unknown);
+
+    // Each base keeps its own verdict, and the pass's prune drops the one the
+    // listing no longer shows.
+    assert!(memo.settle(&at(1, HEAD, Some("dev")), &hold, &request(), t0()));
+    assert_eq!(memo.len(), 2);
+    let current = HashSet::from([(1, HEAD.to_string(), Some("dev".to_string()))]);
+    memo.prune(REPO, t0(), Some(&current));
+    assert_eq!(memo.len(), 1);
+    assert_eq!(
+        memo.recall(&at(1, HEAD, Some("dev")), &hold, t0()),
+        Recall::Hold(vec![file("ratification/requests/a.md", DECLARES)])
+    );
+}
+
+/// #15877: with no base to key on, nothing is looked up and nothing is kept.
+#[test]
+fn a_missing_base_keeps_nothing_and_answers_nothing() {
+    let hold = ratification::Config::default();
+    let mut memo = SettledMemo::default();
+    for base in [None, Some(""), Some("   ")] {
+        assert_eq!(memo.recall(&at(1, HEAD, base), &hold, t0()), Recall::Unknown);
+        assert!(!memo.settle(&at(1, HEAD, base), &hold, &request(), t0()), "{base:?}");
+        memo.complete(&at(1, HEAD, base), t0());
+        assert!(memo.is_empty(), "{base:?}: a baseless PR settles nothing");
+    }
+
+    // It does not disturb a verdict kept under a real base, either.
+    assert!(memo.settle(&at(1, HEAD, Some("main")), &hold, &code(), t0()));
+    let mut unread = file("spec/a.md", "");
+    unread.head_content = None;
+    assert!(!memo.settle(&at(1, HEAD, None), &hold, &[unread], t0()));
+    assert_eq!(memo.recall(&at(1, HEAD, Some("main")), &hold, t0()), Recall::Clear);
 }
 
 #[test]

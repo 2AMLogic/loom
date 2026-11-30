@@ -278,6 +278,7 @@ fn a_builder_step_with_a_failed_read_writes_nothing() {
 /// It is untracked and outlives its pass, and an earlier pass's must not turn
 /// a later crash into a no-op.
 #[test]
+#[serial_test::serial]
 fn a_marker_counts_only_for_the_step_that_wrote_it() {
     use std::time::{Duration, SystemTime};
     let dir = tempfile::tempdir().unwrap();
@@ -309,6 +310,93 @@ fn a_marker_counts_only_for_the_step_that_wrote_it() {
     assert_eq!(step_noop_marker(dir.path(), 701, started), Some(worktree.clone()));
     // Another issue's worktree does not answer.
     assert_eq!(step_noop_marker(dir.path(), 702, started), None);
+}
+
+/// #15881: the probe reads the worktree where `worktree.sh` made it — under
+/// the configured root, namespaced by repo basename — so a marker there is
+/// the step's own, and one at the historical `.loom/worktrees` path is not.
+#[test]
+#[serial_test::serial]
+fn a_marker_is_found_under_an_overridden_worktree_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let started = Utc::now() - chrono::Duration::minutes(1);
+    assert_eq!(step_noop_marker(&repo, 705, started), None);
+    let literal = repo.join(".loom/worktrees/issue-705");
+    std::fs::create_dir_all(&literal).unwrap();
+    std::fs::write(literal.join(".no-changes-needed"), "not this one").unwrap();
+    assert_eq!(step_noop_marker(&repo, 705, started), None);
+    let worktree = over.join("my-repo").join("issue-705");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "Bug is already fixed on main").unwrap();
+    assert_eq!(step_noop_marker(&repo, 705, started), Some(worktree.clone()));
+}
+
+/// #15881: a relative override is no override — the resolver's fallback is
+/// the probe's, so the marker is read under the default root.
+#[test]
+#[serial_test::serial]
+fn a_relative_worktree_root_override_falls_back_to_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", "relative/path");
+    let worktree = repo.join(".loom/worktrees/issue-709");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "nothing to do").unwrap();
+    let started = Utc::now() - chrono::Duration::minutes(1);
+    assert_eq!(step_noop_marker(&repo, 709, started), Some(worktree.clone()));
+}
+
+/// #15881: a Builder step's marker is found where its worktree was made, so
+/// on an overridden root the release is the same no-op as on the default.
+#[test]
+#[serial_test::serial]
+fn a_marker_only_builder_step_is_released_as_a_noop_under_an_overridden_root() {
+    use crate::step_dispatch::outcome_ledger::PostState;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let worktree = over.join("my-repo").join("issue-708");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "Bug is already fixed on main").unwrap();
+    let (gh, log) = fake_gh(dir.path(), "open", "\"loom:building\"");
+    let mut registry = registry_with(&gh, &repo);
+    registry.set_noop_cooldown_config(NoopCooldownConfig {
+        hold_threshold: 0,
+        ..NoopCooldownConfig::default()
+    });
+    let release = registry
+        .restore_step_claim(708, StepRole::Builder, "step-builder-708-1", Utc::now())
+        .unwrap();
+    assert_eq!(release, ClaimRelease::Released);
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(
+        calls.contains("issue edit 708 --remove-label loom:building --add-label loom:issue"),
+        "{calls}"
+    );
+    assert!(registry.noop_release_covers_dispatch(708, "step-builder-708-1"));
+    assert_eq!(
+        registry.noop_cooldown[&708].reason.as_deref(),
+        Some("Bug is already fixed on main")
+    );
+    let post = crate::sweep_registry::step_spawn::ended::take_post(&repo, "step-builder-708-1");
+    assert_eq!(
+        post,
+        Some(Some(PostState {
+            moved: false,
+            closed: false,
+            claim_held: false,
+            noop_marker: true,
+        }))
+    );
 }
 
 /// #15818: a Builder step that wrote its marker and exited with the claim

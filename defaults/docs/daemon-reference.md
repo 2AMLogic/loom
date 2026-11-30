@@ -2534,10 +2534,12 @@ blocker is Loom-owned:
 - **What counts as Loom-owned.** The `installed_files` of
   `.loom/install-metadata.json` at HEAD, at the branch tip and at
   `origin/<default>`, plus the metadata file. Missing or unparseable metadata
-  on any side means nothing is repaired. Because only the installer writes
-  `installed_files`, a file a later release added is missing from it, so a
-  path also counts (#11989) when the payload embedded in the daemon ships a
-  file at that destination. A repo-local file the resync never touches
+  on any side means nothing is repaired. Because `resync-installed.sh` never
+  adds to `installed_files`, a file a later release added is missing from it
+  (the daemon's payload resync does record the payload files it writes, #10717,
+  but a workspace the script resynced, or one predating #10717, does not have
+  it), so a path also counts (#11989) when the payload embedded in the daemon
+  ships a file at that destination. A repo-local file the resync never touches
   (a repo-local role file under `.loom/roles/` or a repo-local command under
   `.claude/commands/loom/`) does not,
   and a `.agents/skills/` file also needs the generation marker. A path pinned in `.loom/resync-ignore` (also as
@@ -4475,60 +4477,20 @@ merges of `main`, two rebases — all six with byte-identical patches.
 tree-identical verb (`TREE_UNCHANGED=1|0`, exit 0; exit 1 = no answer);
 `forge verdict-equivalent` is its superset and is what the shell guard now calls.
 
-#### Attributing re-dates: commit trailers and `merge-pr redate-report` (#9746)
+#### Re-date commits: history only (#8508, #9746, #10163)
 
-On 2026-09-30, 52% of merged PRs needed at least one #8508 re-date, and each one
-cost a full PR CI cycle. `loom-daemon merge-pr redate-checks` recorded *which*
-check and *which* paths forced it in the re-date commit's body as git trailers.
-#12063 slice 1 deleted `redate-checks` (no new re-date commits are made);
-`redate-report` stays, read-only, to measure the after (#10888). The subject is
-byte-identical, so `is_redate_commit_subject` and the CI telemetry's
-`stale_main_bump` attribution still read the history:
-
-```text
-Stale-Check: Structural Checks (Role Prompt Prefix Ratchet)
-Stale-Clause: the base move and this PR both touch this check's coupled inputs
-Coupled-Base-Path: CLAUDE.md
-Coupled-PR-Path: defaults/docs/guard-hooks.md
-```
-
-`loom-daemon merge-pr redate-report [--since 24h] [--ref origin/main] [--json]`
-reads them back. It is **read-only**: it runs one local `git log` over `--ref`
-(not fetched, so run `git fetch` first) and makes no forge call and no write.
-For every commit whose subject is exactly the automated re-date subject, it
-prints counts by check × clause × base path × PR path (most frequent first),
-subtotals by check and by clause, and the number of **untrailered** re-dates
-(pre-#9746 history, or a verdict that could not be recomputed). Hand-made
-re-dates with a different subject (such as `… (#8248 guard, operator release)`)
-are counted separately and are not in the table. `--since` takes seconds or
-`<n>[smhd]`.
-
-The trailers reach `main` only because this repo merges PRs with **merge
-commits**, which keep the PR branch's re-date commits reachable (verified
-2026-09-30). A repo that squash-merges drops them, and the report then
-undercounts.
-
-#### Re-dates per PR and time to land (#10163)
-
-On 2026-10-04 chain head #9832 was re-dated three times in about 40 minutes
-while `main` kept moving under it, and 31 approved PRs waited behind it. The
-per-check table above says *why* re-dates happen. It does not say *which PR*
-keeps being re-dated or how long that PR waited, so the livelock did not show
-on the dashboard. `merge_pr::redate::chain_telemetry` adds the per-PR view.
-
-| Surface | What it shows |
-|---------|---------------|
-| `merge-pr redate-report` | A `Per PR` section in the text output and `chains` in `--json`. Each row has the PR, its re-date count, the first and last re-date times, the landing merge's time, `time_to_land_secs` (first re-date to landing), and `stuck` (not landed after at least the default re-date budget of 3). |
-| `metric.points` (OTLP) | `loom.merge.redate_prs{state=landed\|pending\|stuck}`, `loom.merge.redates_max{state=landed\|pending}` and `loom.merge.time_to_land_max` (seconds). These are trailing-24 h gauges sampled on the `host.health` cadence by `observability::ops::redate_chain`. They are never labelled by PR. Every host that manages the repo reports it, so read them with `max` across hosts. A non-zero `stuck`, or a rising `redates_max{state=pending}`, is the livelock signature. |
-
-Unlike the per-check table, these rows also read every local
-**remote-tracking** ref (`git log <ref> --remotes`). A re-date commit only
-reaches `main` when its PR merges, so a PR that is still livelocked has all of
-its re-dates on its own branch. Everything is read from local git: nothing is
-fetched and no forge call is made. A PR is therefore seen as of the clone's last
-fetch. A remote branch whose PR closed unmerged reads as not landed until it is
-pruned, and the window bounds that error. Landing lookups are capped at 64 PRs
-per pass, most re-dated first. Telemetry only observes the livelock.
+The #8508 re-date remedy was deleted by #12063 slice 1. The read-only
+measurement that stayed behind for one release to show the re-dates reaching
+zero (#10888) went with it in #15776 (#12063 slice 4): the
+`loom-daemon merge-pr redate-report` verb and the `loom.merge.redate_prs`,
+`loom.merge.redates_max` and `loom.merge.time_to_land_max` gauges no longer
+exist. Re-date commits already on `main` keep their shape — the subject
+`chore: re-date required checks for PR #N (#8248 guard, automated by #8508)` and,
+from #9746 on, `Stale-Check` / `Stale-Clause` / `Coupled-Base-Path` /
+`Coupled-PR-Path` trailers — but only the CI telemetry poller still reads them:
+a first-attempt run whose head commit carries that subject is classified
+`stale_main_bump` (`merge_pr::redate::is_redate_commit_subject`). The trailers
+have no reader.
 
 #### Anchoring an unmarked verdict (#6319)
 
@@ -7780,19 +7742,24 @@ no contexts falls back to the default-mode decision over every observed check,
 with a stderr note — `gh pr checks --required` errors there ("no required checks
 reported"), so a vacuous `GREEN` would be a false pass.
 
-**RED is early by default; `--settle-red` waits for the run to finish (#12011).**
+**RED is early by default; `--settle-red` waits for the failing run to finish (#12011).**
 By default a failing check is `RED` as soon as it is terminal, even while other
 checks still run — right for a caller that only *refuses* on it (the approval
 gate in `post-verdict.sh`, `merge-pr.sh`, Champion). Under `--settle-red` a
-failure is `RED` only once nothing observed is pending — the required set
-does not hold it back, so a failed required-context lookup cannot hide a
-finished red (#12022); until then the wait stays
-pending (`TIMEOUT <sha> <pending>` at the deadline, plus a stderr note
-`wait-checks: --settle-red: already failing: <names>`). The Judge uses it before
-a changes-requested CI verdict, which must name the failing test from
-`gh run view <run_id> --log-failed` — and that log is not readable until the
-whole run completes (PR #11974: a verdict on a partial run named no test, and the
-red leg was a tracked flake).
+failure is `RED` only once its own workflow run has finished, i.e. no observed
+check in that run is pending — the required set does not hold it back, so a
+failed required-context lookup cannot hide a finished red (#12022), and neither
+does a check still running in *another* run (#15946: measured, `gh run view
+<run_id> --log-failed` refuses only while that one run is in progress, so a red
+whose run has finished is reported while an hour-long check elsewhere is still
+going, instead of one empty Judge step per re-dispatch). A run that cannot be
+read from the row (a non-Actions check, a legacy status) holds as before. Until
+then the wait stays pending (`TIMEOUT <sha> <pending>` at the deadline, plus a
+stderr note `wait-checks: --settle-red: already failing: <names>`). The Judge
+uses it before a changes-requested CI verdict, which must name the failing test
+from `gh run view <run_id> --log-failed` — and that log is not readable until
+the whole run completes (PR #11974: a verdict on a partial run named no test,
+and the red leg was a tracked flake).
 
 **Refusals are classified (#10633).** A `401`/`403`/`429` is classified by
 `forge_denial` from the response body, `gh`'s stderr and the rate-limit headers:
@@ -9127,7 +9094,12 @@ exports a `safehouse.forge_lookup.failed` span on every occurrence
 `timed_out`/`unavailable`/`shed`), while the log stays one-shot (#13156).
 Classified sites:
 Hygiene — `worktree.issue_state`, `worktree.has_open_pr`, `clean.pr_list`,
-`clean.pr_status_rest`, `worktree.landed_pulls`, `intake.list_open`, and
+`clean.pr_status_rest`, `worktree.landed_pulls`, `intake.list_open`, the
+background ratification lane's reads (#15928: `ratification.pr_list`,
+`ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
+`ratification.pin_commit` and `ratification.repo_private`, each failing
+closed on a shed — nothing selected, settled or posted — while
+`ratification-lane status` reads the same endpoints as `Gate`), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
@@ -9135,7 +9107,10 @@ page walk's `stage_entry.events` (#11924),
 `telemetry.repo_identity`. `visibility.repo`, and
 the single-item hygiene reads on a root with a repo fact, are conditional
 reads through the shared ETag store (#10512, W6) and route as `Gate` — not
-shed, but mostly free `304`s. Nothing under `sweep_registry/`,
+shed, but mostly free `304`s. The ratification lane's three conditional
+reads (`pr_list`, `pr_files`, `pr_comments`) are conditional reads through
+that store too, routed `Hygiene` by the lane's source and `Gate` by the
+status report's. Nothing under `sweep_registry/`,
 `claim_reconciliation`, `merge_*`, verdict, quarantine or reclaim, nor
 `forge_check_claim`, `cli/lease_co_occupancy`, `role_runner/roster`,
 `worktree_reaper` or `primary_checkout_reaper`, is ever anything but `Gate`
@@ -9961,10 +9936,15 @@ the "unknown != zero" contract of #4164) never triggers it.
 **Empty passes alert and back off (#11192).** A pass that removed nothing logs
 an `eager_reclaim: ALERT … pass reclaimed nothing (N in a row …)` line at
 `ERROR`: the automatic passes have run out of candidates and what fills the
-disk is not something the daemon removes on its own. While passes keep coming
-back empty, the merged-PR worktree reap backs off to 2x, 4x, then at most 8x
-`minIntervalSecs` between runs. The local sub-passes keep their once-per-window
-cadence.
+disk is not something the daemon removes on its own. One reading is ruled out
+when the evidence says so (#15968): if the most recent private-workspace seat
+walk could not reach a single seat — every one skipped for a stale session
+image or another failure, never a busy or stopped seat — the alert says the
+seat pass could not run and names the cause (see
+[`private-session-dispatch.md`](private-session-dispatch.md)). While passes
+keep coming back empty, the merged-PR worktree reap backs off to 2x, 4x, then at
+most 8x `minIntervalSecs` between runs. The local sub-passes keep their
+once-per-window cadence.
 
 **Scope.** The dispatch loop's free-space check is one machine-level probe
 against one root (`fallback_root` in the production multi-workspace loop), so

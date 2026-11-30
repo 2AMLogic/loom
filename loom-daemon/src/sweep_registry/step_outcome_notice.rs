@@ -243,10 +243,7 @@ impl SweepRegistry {
         {
             return;
         }
-        let worktree = self
-            .config
-            .workspace_root
-            .join(".loom/worktrees")
+        let worktree = crate::worktree_root::worktree_root_readable(&self.config.workspace_root)
             .join(format!("issue-{}", run.item));
         let excerpt = marker_excerpt(&worktree);
         let issue_arg = run.item.to_string();

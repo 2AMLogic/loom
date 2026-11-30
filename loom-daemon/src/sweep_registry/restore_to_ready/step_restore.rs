@@ -136,8 +136,11 @@ pub(crate) fn plan_step_release(
     StepReleasePlan::Restore
 }
 
-/// The issue worktree under `root` when it carries the `.no-changes-needed`
+/// The issue worktree of `root` when it carries the `.no-changes-needed`
 /// marker that a Builder step which started at `started_at` wrote (#15818).
+/// The worktree is where `worktree.sh` made it: under the configured worktree
+/// root ([`crate::worktree_root::worktree_root_readable`]), which an override
+/// moves off the default base (#15881).
 ///
 /// The marker is untracked and outlives its pass — the worktree persists
 /// between draws — so a file older than the step is an earlier pass's
@@ -151,7 +154,8 @@ pub(crate) fn step_noop_marker(
     issue: u32,
     started_at: DateTime<Utc>,
 ) -> Option<PathBuf> {
-    let worktree = root.join(".loom/worktrees").join(format!("issue-{issue}"));
+    let worktree =
+        crate::worktree_root::worktree_root_readable(root).join(format!("issue-{issue}"));
     let written = std::fs::metadata(worktree.join(".no-changes-needed"))
         .and_then(|m| m.modified())
         .ok()?;

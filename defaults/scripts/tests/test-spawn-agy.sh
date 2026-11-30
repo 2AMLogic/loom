@@ -180,11 +180,20 @@ cp "$SCRIPTS_DIR/spawn-agy.sh" "$SCRIPTS_DIR/spawn-generic-launch.sh" \
 cp -R "$SCRIPTS_DIR/lib" "$FAKE_ROOT/.loom/scripts/lib"
 chmod +x "$FAKE_ROOT/.loom/scripts/spawn-agy.sh" \
     "$FAKE_ROOT/.loom/scripts/spawn-generic-launch.sh" "$FAKE_ROOT/.loom/scripts/spawn-generic.sh"
-# The shipped manifest when this suite runs from the source tree; an installed
-# copy has none beside it and relies on the daemon's compiled-in fallback.
-AGY_MANIFEST="$SCRIPTS_DIR/../../runtimes/agy.json"
+# The shipped manifest: defaults/runtimes/agy.json in the source tree, or the
+# resynced .loom/runtimes/ copy beside an installed suite (#4688). With neither,
+# the suite relies on the daemon's compiled-in fallback -- except in a source
+# tree, where the file is tracked and a miss is a path regression that must not
+# fall through to that fallback unnoticed (#15493).
+AGY_MANIFEST="$SCRIPTS_DIR/../runtimes/agy.json"
 if [[ -f "$AGY_MANIFEST" ]]; then
     cp "$AGY_MANIFEST" "$FAKE_ROOT/.loom/runtimes/agy.json"
+elif [[ -f "$SCRIPTS_DIR/../../loom-daemon/Cargo.toml" ]]; then
+    # A checkout carrying the daemon's source is the source tree -- the same
+    # test lib/require-daemon-bin.sh makes.
+    echo "FATAL: a source tree ships the agy manifest, but it is not at $AGY_MANIFEST" >&2
+    echo "  The fixture would silently fall back to the daemon's compiled-in manifest (#15493)." >&2
+    exit 1
 fi
 # Everything below drives the INSTALLED copy; the syntax/permission checks
 # above deliberately kept asserting against the tracked source file.
@@ -225,8 +234,11 @@ chmod +x "$MOCK_BIN/agy"
 
 # launch <tmpdir> [path-prepend] — run the INSTALLED spawn-agy.sh against the
 # stub agy with every per-launch HOME under <tmpdir>. Prints the launch's
-# combined output and exits with the launch's status. LOOM_SWEEP_NICE defaults
-# to 0 here, keeping the chain free of the `nice` re-exec as in
+# combined output and exits with the launch's status. Supplies
+# LOOM_SPAWN_WORKER_DAEMON_BIN from the pinned checkout daemon (matching the
+# spawn-worker handoff required by #15532) so this suite tests the HOME
+# lifecycle directly without needing a real API-key pool. LOOM_SWEEP_NICE
+# defaults to 0 here, keeping the chain free of the `nice` re-exec as in
 # test-spawn-generic-launch.sh; set AGY_TEST_SWEEP_NICE=1 to take that re-exec
 # the way a production launch does.
 launch() {
@@ -236,6 +248,7 @@ launch() {
     fi
     (cd "$FAKE_ROOT" && env -u LOOM_GENERIC_EXTRA_ARGS -u LOOM_GENERIC_CLI_BIN \
         -u LOOM_GENERIC_PROMPT_FLAG PATH="$path" TMPDIR="$1" \
+        LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
         LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" bash "$SPAWN_AGY" -p "hi" 2>&1)
 }
 
