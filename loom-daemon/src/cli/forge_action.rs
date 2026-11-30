@@ -1673,6 +1673,10 @@ mod write_target_tests {
         });
         assert_eq!(write_target(&revoke), Some(None));
         assert_eq!(write_target(&mq(Mq::Mode)), None, "mode is a read");
+        let forecast = mq(Mq::Forecast {
+            repo: Some("acme/w".into()),
+        });
+        assert_eq!(write_target(&forecast), None, "forecast only reads (#16047)");
     }
 
     /// #10256: the deferred slot still parses every verb, and a full build
@@ -1721,7 +1725,7 @@ mod write_target_tests {
                     .find_subcommand("forge")
                     .and_then(|f| f.find_subcommand("merge-queue"))
                     .expect("forge merge-queue is registered");
-                ["mode", "reconcile", "handoff", "step", "revoke"]
+                ["mode", "reconcile", "handoff", "step", "revoke", "forecast"]
                     .into_iter()
                     .filter(|verb| mq.find_subcommand(verb).is_none())
                     .collect::<Vec<_>>()
