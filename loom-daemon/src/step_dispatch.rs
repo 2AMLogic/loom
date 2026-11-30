@@ -28,6 +28,9 @@
 //!   deadline, and where the next tick resumes (#12074).
 //! - [`hold_release`]: the per-head bound's own `loom:operator` hold, lifted
 //!   on a new head or a CI state change so the PR gets one more look (#15967).
+//! - [`review_lane_park`]: the repo-level breaker over those holds — once K
+//!   PRs of a red repo are held for one cause, its Judge and Doctor steps
+//!   are parked and one operator item names the cause (#15971).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
@@ -42,6 +45,7 @@ pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;
 pub mod reeval_ladder;
+pub mod review_lane_park;
 pub mod session_ledger;
 pub mod stage_entry;
 pub mod state_rows;
