@@ -8,7 +8,8 @@
 //! making anyway ([`super::pick_journal`]): the gh front its `merged` /
 //! `promoted` acts, `loom-daemon forge comment` the markers a comment opens
 //! with (`JournalEntry::Marker`), and `park-record apply` /
-//! `operator-decision apply` their own writes (`JournalEntry::Applied`).
+//! `operator-decision apply` / `forge doctor-handback` their own writes
+//! (`JournalEntry::Applied`).
 //! The daemon drains the journal where the role tick's `pick.decision` does
 //! (`pick_decision::emit_role_tick`), for a role-runner tick and for a step's
 //! end alike; a step also has its session log, whose last `CHAMPION-STEP`
