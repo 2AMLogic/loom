@@ -592,13 +592,11 @@ else
     fail "(#15475) --dry-run did not preview the removals (out=$OUT6)"
 fi
 OUT6B="$(cd "$REPO6" && bash "$SCRIPT" 2>&1)"
-# Everything the preview named must land, and the apply must drop exactly the
-# stale set. The preview is not expected to name that whole set: an entry
-# whose file the run would remove is still on disk at prune time under
-# --dry-run (#15478).
-if [[ -z "$(comm -23 <(printf '%s\n' "$PREVIEW6") <(prune_paths "$OUT6B"))" \
+# The preview must name the full set of pruned paths (#15478), and the apply
+# must drop exactly the stale set.
+if [[ "$(printf '%s\n' "$PREVIEW6" | sort)" == "$(prune_paths "$OUT6B")" \
       && "$(prune_paths "$OUT6B")" == "$STALE_SORTED" ]]; then
-    pass "(#15475) the apply prunes everything the preview named, and exactly the stale set"
+    pass "(#15475) the preview names the full pruned set, and the apply prunes exactly the stale set"
 else
     fail "(#15475) preview='$(tr '\n' ' ' <<<"$PREVIEW6")' apply='$(prune_paths "$OUT6B" | tr '\n' ' ')'"
 fi

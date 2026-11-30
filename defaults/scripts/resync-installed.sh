@@ -2245,6 +2245,12 @@ retire_agent_skills() {
         fi
         if [[ "$DRY_RUN" -eq 1 ]]; then
             printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(retired generated skill, #12507)${NC}"
+            # #15478: record the planned removal so the manifest prune preview
+            # names this entry exactly as the apply does. Both arrays are
+            # needed: the first passes the .agents/skills/* ownership gate,
+            # the second relaxes the on-disk check.
+            RETIRED_AGENT_SKILL_PATHS+=(".agents/skills/$name/SKILL.md")
+            PLANNED_REMOVAL_PATHS+=(".agents/skills/$name/SKILL.md")
             N_REMOVED=$((N_REMOVED + 1))
             continue
         fi
