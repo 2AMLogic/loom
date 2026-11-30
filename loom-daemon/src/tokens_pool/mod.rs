@@ -89,6 +89,7 @@ pub mod monitor_ranking_json;
 pub mod monitor_stale;
 #[cfg(test)]
 pub(crate) mod opencode_db_env;
+pub mod opencode_seat;
 pub mod operator_interrupt;
 pub mod paths;
 pub mod private_workspace;
@@ -102,6 +103,7 @@ pub mod ranking_weekly;
 pub mod rng;
 pub mod rotation;
 pub mod round_summary;
+pub mod sandbox_seat_hold;
 pub mod select;
 pub mod session_dispatch_lock;
 pub mod session_drift_removal;

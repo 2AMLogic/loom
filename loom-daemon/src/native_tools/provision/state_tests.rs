@@ -293,6 +293,80 @@ fn every_guarded_runtime_pins_tmpdir_into_a_short_reclaimable_path() {
 /// spawns a child fed a `source <TMPDIR>/yosys-abc-XXXXXX/abc.script` line on
 /// stdin, which echoes progress on stdout until EOF — and deadlocked when the
 /// pinned path was 49 bytes (ABC's line-editor redraw corrupted the echo
+/// Inside an OpenCode seat (#14370) the container owns the XDG homes, so a
+/// guarded launch must not relocate them per launch — and must refuse an
+/// external auth snapshot rather than copy it over the seat's login.
+#[test]
+#[serial(native_state_reclaim_env)]
+fn an_opencode_seat_keeps_the_containers_xdg_homes_and_refuses_an_auth_snapshot() {
+    use crate::native_state_reclaim::NATIVE_PINNED_TMPDIR_BASE_ENV;
+    use crate::tokens_pool::opencode_seat::ACTIVE_ENV;
+    use std::process::Command;
+
+    assert!(!seat_active_from(|_| None));
+    assert!(!seat_active_from(|key| {
+        (key == ACTIVE_ENV).then(|| std::ffi::OsString::from("  "))
+    }));
+    assert!(seat_active_from(
+        |key| (key == ACTIVE_ENV).then(|| std::ffi::OsString::from("1"))
+    ));
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "repo");
+    std::env::set_var(NATIVE_PINNED_TMPDIR_BASE_ENV, temp.path().join("pinned-tmp"));
+    let base = temp.path().join("state");
+    let created = create(&root, Some(&base), None, None).unwrap();
+    assert!(!created.seat, "a created state is a host launch until prepare says otherwise");
+
+    let seated = State {
+        seat: true,
+        ..created.clone()
+    };
+    let mut command = Command::new("fixture-harness");
+    seated.configure(&mut command, "opencode").unwrap();
+    let names: Vec<String> = command
+        .get_envs()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    for relocated in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == relocated),
+            "{relocated} was relocated per launch inside a seat: {names:?}"
+        );
+    }
+    assert!(names.iter().any(|name| name == "TMPDIR"), "the pin still rides");
+
+    // A snapshot would be written over the seat's own login: refused.
+    let snapshot = serde_json::to_vec(&serde_json::json!({"fixture": {
+        "type": "api", "key": "fixture-only-not-a-real-key"}}))
+    .unwrap();
+    let seated = State {
+        seat: true,
+        auth: Some(snapshot),
+        ..created.clone()
+    };
+    let mut command = Command::new("fixture-harness");
+    let error = seated.configure(&mut command, "opencode").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be used inside an OpenCode seat"),
+        "{error:#}"
+    );
+
+    // Outside a seat the same launch relocates every XDG home as before.
+    let mut command = Command::new("fixture-harness");
+    created.configure(&mut command, "opencode").unwrap();
+    for relocated in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        assert!(command.get_envs().any(|(name, _)| name == relocated));
+    }
+}
+
 /// stream). The pin is now 29 bytes; this test runs that child shape — reads
 /// stdin to EOF, echoes, exits — under the real `configure()`-produced pin,
 /// with a 10 s watchdog so a regression reads as a kill-and-assert-failure,

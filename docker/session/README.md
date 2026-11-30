@@ -14,7 +14,7 @@ Full architecture context: **ADR-0017**,
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's own `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code
+The base image's own `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code
 CLI, `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid
 `1000`, `/workspace`) is unchanged — see
 [`docker/worker/README.md`](../worker/README.md) for that contract in full.
@@ -236,6 +236,27 @@ the workspace, the profile, the bundle or a credential path — see the
 daemon reference for the full denylist. Track the derived image's
 repository in `autonomous.dockerImageRetention.trackedRepos` so its old
 tags are pruned per `keepLastN`.
+
+**OpenCode seats need the CLI in the derived image (issue #14370).** This
+image installs the Codex CLI and inherits Claude Code from the base; it
+installs **no** OpenCode CLI. `loom-daemon accounts session start <name>
+--provider opencode` therefore refuses the stock image, and the plumbing never
+installs the CLI for you. A derived image serving OpenCode seats installs it at
+the version `.loom/docs/guardrail-parity-native.md` records as tested — the
+same pin `docker/native/Dockerfile` and `.github/workflows/harness-pins.yml`
+carry — under the user-owned npm prefix this image sets:
+
+```dockerfile
+FROM ghcr.io/2amlogic/loom-worker-session:<version>
+RUN npm install -g "opencode-ai@<OPENCODE_VERSION>" \
+    && npm cache clean --force && rm -rf /home/loom/.npm
+```
+
+`start` runs `opencode --version` in a throwaway container from the image and
+refuses a CLI that is missing or outside the guarded range; the container runs
+with `OPENCODE_DISABLE_AUTOUPDATE=1`. Seat mounts: `/home/loom/.loom-opencode-seat/data`
+and `/home/loom/.loom-opencode-seat/config` are the seat's own directories —
+treat them like `CODEX_HOME`, as mount points rather than baked content.
 
 ## Security posture of a host-mode session container (issue #9979)
 

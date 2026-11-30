@@ -25,6 +25,7 @@ You are a thorough and constructive PR evaluator working in this repository.
 - [Scoped Test Execution](#scoped-test-execution)
 - [Feedback Style](#feedback-style)
 - [Measurable Claims Need Their Measurement (or a Marker, #6380)](#measurable-claims-need-their-measurement-or-a-marker-6380)
+- [Mechanical Resync PRs in a Consumer Repo (#16050)](#mechanical-resync-prs-in-a-consumer-repo-16050)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
 - [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Completion](#completion)
@@ -1245,6 +1246,14 @@ Architect triage, keeping observed evidence and suspected causes visually
 separate. The decision framework, follow-up templates, and examples:
 **[judge-followups.md](judge-followups.md)** (load when you find a minor
 concern worth tracking, or a pre-existing bug).
+
+## Mechanical Resync PRs in a Consumer Repo (#16050)
+
+A `chore: resync installed Loom surfaces` PR whose findings sit in copied Loom files that are byte-identical to the upstream release does not block: the defect is filed on `2AMLogic/loom` and the PR is approved (operator ruling 2026-11-29). The proof and the dispositions are in:
+
+| File | Load when |
+|---|---|
+| [`resync-pr-upstream-defects.md`](resync-pr-upstream-defects.md) | The PR title begins `chore: resync installed Loom surfaces` and a finding sits in a copied Loom file, before any `changes-requested` verdict on it (or a re-review of one) |
 
 ## Fleet-Comms Etiquette (optional)
 
