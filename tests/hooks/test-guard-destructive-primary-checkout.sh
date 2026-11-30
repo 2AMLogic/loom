@@ -763,6 +763,240 @@ assert_deny_env "unquoted cat heredoc keeps its existing decision" "$AGENT" \
 git checkout nosuchref
 EOF" "$PC_REPO"
 
+# --- #15504: the sanctioned issue-filing and verdict-posting forms -------------
+# Same state as the #15487 block above. Every approval carries --review-started
+# and one --issue-body-sha per linked issue (judge.md, #12614), and
+# create-issue.sh is the mandated way to file (CLAUDE.md, #5047). Each new
+# allowance below is pinned by its own executable controls.
+verdict_ts=2026-01-01T00:00:00Z
+verdict_flag_doc="./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+| git commit -m x |
+EOF"
+assert_allow_env "verdict stdin with --review-started contains a commit table row" "$AGENT" "$verdict_flag_doc" "$PC_REPO"
+verdict_set_doc="./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 7=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --review-started 2026-11-30T07:03:23.880119535+00:00 --issue-body-sha 8=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 --body-file - <<'EOF'
+| git commit -m x |
+EOF"
+assert_allow_env "verdict flags are a set in any order and --issue-body-sha repeats" "$AGENT" "$verdict_set_doc" "$PC_REPO"
+assert_allow_env "verdict stdin without the leading ./ is the same script" "$AGENT" \
+    ".loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+| git commit -m x |
+EOF" "$PC_REPO"
+assert_allow_env "verdict stdin without the leading ./ accepts the flag set too" "$AGENT" \
+    ".loom/scripts/post-verdict.sh 1 changes-requested abc --review-started $verdict_ts --body-file - <<'EOF'
+| git commit -m x |
+EOF" "$PC_REPO"
+assert_deny_env "verdict: unknown flag" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --bogus x --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --acknowledged-comment is outside the admitted flag set" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --acknowledged-comment 123 --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --reviews-reconciled is outside the admitted flag set" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --reviews-reconciled 'x' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --body-file names a path, not stdin" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file notes.md <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: no --body-file at all" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: non-hex sha" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved zzzz --review-started $verdict_ts --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: non-hex --issue-body-sha" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 7=zzzz --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --issue-body-sha without N=HASH" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 0123456789abcdef --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --review-started value is not RFC 3339" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started 2026-01-01 --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: a flag before the positional arguments" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh --review-started $verdict_ts 1 approved abc --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: commit chained on the opener line" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "verdict: checkout after the heredoc terminator" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "verdict: unquoted heredoc delimiter" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: heredoc fed to python3 executes" "$AGENT" \
+    "python3 - <<'EOF'
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: multiline bash -c argument executes" "$AGENT" \
+    "bash -c './.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<EOF
+y
+EOF
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "verdict: a file write before it could replace its script" "$AGENT" \
+    "cat > .loom/scripts/post-verdict.sh <<'EOF'
+x
+EOF
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: reached through a path other than [.]/.loom/scripts/post-verdict.sh" "$AGENT" \
+    "../.loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+issue_ci_doc="./.loom/scripts/create-issue.sh --title t --label loom:triage --body 'line one
+git checkout nosuchref
+'"
+assert_allow_env "create-issue.sh --body carries a checkout example" "$AGENT" "$issue_ci_doc" "$PC_REPO"
+assert_allow_env "create-issue.sh without the leading ./ carries a checkout example" "$AGENT" \
+    ".loom/scripts/create-issue.sh --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh issue comment --body carries a checkout example" "$AGENT" \
+    "gh issue comment 1 --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh pr create --body carries a checkout example" "$AGENT" \
+    "gh pr create --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "gh pr create: commit chained after the closing body quote" "$AGENT" \
+    "gh pr create --body 'line one
+line two' && git commit -m x" "$PC_REPO"
+assert_deny_env "gh issue comment: PR checkout after a semicolon" "$AGENT" \
+    "gh issue comment 1 --body 'line one
+line two'; gh pr checkout 7" "$PC_REPO"
+assert_deny_env "create-issue.sh: checkout on the line after the closing body quote" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body 'line one'
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "create-issue.sh: multiline bash -c argument executes" "$AGENT" \
+    "bash -c './.loom/scripts/create-issue.sh --title t --body \"line one\"
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "create-issue.sh: double-quoted body can expand, so it stays visible" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body \"line one
+git checkout nosuchref\"" "$PC_REPO"
+assert_deny_env "gh pr create: unquoted body is a command line" "$AGENT" \
+    "gh pr create --title t --body line_one
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh pr create: command substitution in an option word stays visible" "$AGENT" \
+    "gh pr create --title \"\$(git checkout nosuchref)\" --body 'line one
+line two'" "$PC_REPO"
+assert_deny_env "create-issue.sh reached through a path other than [.]/.loom/scripts" "$AGENT" \
+    "../.loom/scripts/create-issue.sh --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+
+issue_stdin_doc="gh issue create --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF"
+assert_allow_env "gh issue create reads a checkout example from stdin" "$AGENT" "$issue_stdin_doc" "$PC_REPO"
+assert_allow_env "gh issue create stdin form with a double-quoted title and a label" "$AGENT" \
+    "gh issue create --title \"fix: thing\" --label loom:triage --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: commit chained on the opener line" "$AGENT" \
+    "gh issue create --title t --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: checkout after the heredoc terminator" "$AGENT" \
+    "gh issue create --title t --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh issue create: unquoted heredoc delimiter" "$AGENT" \
+    "gh issue create --title t --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+gh issue create --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: heredoc fed to python3 executes" "$AGENT" \
+    "python3 - <<'EOF'
+gh issue create --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: multiline bash -c argument executes" "$AGENT" \
+    "bash -c 'gh issue create --title t --body-file - <<EOF
+y
+EOF
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "gh issue create: --body-file names a path, not stdin" "$AGENT" \
+    "gh issue create --title t --body-file notes.md <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: command substitution in an option word stays visible" "$AGENT" \
+    "gh issue create --title \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+# The delimiter is read from the FIRST `<<` on the line, so a `<` inside an
+# option word could point that read at the word. The second shape is the
+# bypass that would otherwise open: a one-space "terminator" found only after
+# a real `git checkout`, hiding that line inside the masked block.
+assert_deny_env "gh issue create: a '<' inside a quoted word misplaces the delimiter read" "$AGENT" \
+    "gh issue create --title 'a<<' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: '<' in a quoted word plus a fake terminator after the real one" "$AGENT" \
+    "gh issue create --title 'a<<' 'x' --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref
+ 
+" "$PC_REPO"
+assert_deny_env "gh issue create: a file write before it could replace gh" "$AGENT" \
+    "cat > gh <<'EOF'
+x
+EOF
+gh issue create --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+ci_stdin_doc="./.loom/scripts/create-issue.sh --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF"
+assert_allow_env "create-issue.sh reads a checkout example from stdin" "$AGENT" "$ci_stdin_doc" "$PC_REPO"
+assert_allow_env "create-issue.sh without the leading ./, with a single-quoted title" "$AGENT" \
+    ".loom/scripts/create-issue.sh --title 'fix: thing' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: checkout after the heredoc terminator" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "create-issue.sh: unquoted heredoc delimiter" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+./.loom/scripts/create-issue.sh --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+
 assert_allow_env "worktree.sh invocation is allowed" "$AGENT" "./.loom/scripts/worktree.sh 5" "$PC_REPO"
 assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/merge-pr.sh 5" "$PC_REPO"
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"

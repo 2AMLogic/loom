@@ -1642,7 +1642,12 @@ fi
 # `LOOM-NEED close-targets|issue-state <N>|landed` and exits 3 having done
 # nothing, and is called again with the fact (`--close-targets`,
 # `--issue-state`, `--landed-result`). Every fact is demanded before the first
-# mutation, so the retry is replay-safe.
+# mutation, so the retry is replay-safe. One input it does not ask for is the
+# merge instant (`--merged-at`, #15959): the orchestrator dates a convention
+# worktree's `.loom-managed` sentinel against it, and a worktree some later
+# Builder created at the same path AFTER this merge is not this PR's, however
+# landed the branch reads. The forge's post-merge read carries it (`VERIFY_JSON`
+# below); a binary predating the flag keeps the cleanup it had.
 #
 # Fails CLOSED toward removing nothing: a verb that did not run (missing or
 # older binary, any exit but 0/3) removes no worktree and deletes no branch. The
@@ -1659,6 +1664,15 @@ _post_merge_cleanup() {
   [[ "${LOOM_PRESERVE_WORKTREE:-0}" != "1" ]] || base+=(--preserve-env)
   [[ -z "$WORKTREE_PATH_OVERRIDE" ]] || base+=(--worktree-path "$WORKTREE_PATH_OVERRIDE")
   [[ "${REMOVE_IGNORED:-false}" != "true" ]] || base+=(--remove-ignored)
+  # #15959: the merge instant arms the orchestrator's created-after-merge
+  # gate. Optional by capability probe, not by a version floor: an older
+  # binary rejects the unknown flag, and this verb fails closed (removes
+  # nothing) — so only a binary that lists the flag is given it.
+  local merged_at=""
+  merged_at="$(echo "${VERIFY_JSON:-{\}}" | jq -r '.merged_at // empty' 2>/dev/null || true)"
+  if [[ -n "$merged_at" && "$("$bin" merge-pr post-merge-cleanup --help 2>/dev/null)" == *"--merged-at"* ]]; then
+    base+=(--merged-at "$merged_at")
+  fi
   local facts=() out="" rc=0 level text need
   for _ in 1 2 3 4; do
     rc=0; out="$("$bin" "${base[@]}" ${facts[@]+"${facts[@]}"})" || rc=$?

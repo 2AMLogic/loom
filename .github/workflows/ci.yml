@@ -2254,6 +2254,12 @@ jobs:
       - name: Claude seat selection and supervised dispatch (#14371)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-session-exec.sh
+      # #14370: the OpenCode seat route and supervised dispatch — the real
+      # routing, transport and in-container dispatcher against a fake Docker and
+      # a fake OpenCode CLI, so it needs the binary this job downloads.
+      - name: OpenCode seat route and supervised dispatch (#14370)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-worker-opencode-seat.sh
       # #10413: ambient ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN must not
       # shadow the pool token spawn-claude.sh selects — drives a real
       # `loom-daemon tokens select`, so it needs the binary this job

@@ -5150,11 +5150,16 @@ primary_checkout_document_only() {
     local cmd="$1" masked word body_command newline=$'\n'
     [[ "$cmd" == *"$newline"* ]] || return 1
     if [[ "$cmd" == *"--body"* ]]; then
-        # One gh invocation with literal option words and a single-quoted body.
+        # One invocation with literal option words and a single-quoted body.
         # Only the body can span lines. Match the entire input so an executable
         # suffix or an interpreter wrapper still goes through the resolver.
+        # The command is one of the sanctioned issue/PR/comment writers
+        # (#15504): create-issue.sh is the mandated way to file (CLAUDE.md,
+        # #5047), with or without the leading `./`.
         word="[[:alnum:]_./:@%+=,-]+|'[^'${newline}]*'|\"[[:alnum:][:blank:]_./:@%+=,-]*\""
-        body_command="^[[:blank:]]*gh[[:blank:]]+issue[[:blank:]]+create"
+        body_command="^[[:blank:]]*(gh[[:blank:]]+issue[[:blank:]]+(create|comment)"
+        body_command+="|gh[[:blank:]]+pr[[:blank:]]+create"
+        body_command+="|([.]/)?[.]loom/scripts/create-issue[.]sh)"
         body_command+="([[:blank:]]+($word))*[[:blank:]]+--body[[:blank:]]+'[^']*'"
         body_command+="([[:blank:]]+($word))*[[:blank:]]*$"
         [[ "$cmd" =~ $body_command ]] && return 0
@@ -7340,8 +7345,9 @@ mask_catastrophic_filesink_heredocs() {
         printf '%s' "$1"
         return
     fi
-    # The PCM caller also knows the Judge helper reads a verdict from stdin.
-    # Keep that additional sink local to PCM and require its whole invocation.
+    # The PCM caller also knows the sanctioned stdin-fed writers read their
+    # text from stdin (#15487 verdict, #15504 issue filing). Keep those
+    # additional sinks local to PCM and require each one's whole invocation.
     printf '%s' "$1" | awk -v consumer="${2:-}" '
     BEGIN {
         SQ = sprintf("%c", 39)
@@ -7354,8 +7360,30 @@ mask_catastrophic_filesink_heredocs() {
         HD = "<<-?" WS DLM
         OPENER = "^" WS "cat[ \t]+(" RED WS HD "|" HD WS RED ")" WS "$"
         SP = "[ \t]+"
-        VERDICT = "^" WS "[.]/[.]loom/scripts/post-verdict[.]sh" SP "[0-9]+" SP \
-                  "(approved|changes-requested)" SP "[[:xdigit:]]+" SP "--body-file" SP "-" WS HD WS "$"
+        # A stdin-fed sink opener is a WHOLE line ending in `--body-file -` and
+        # one quoted heredoc, so stdin is the body and nothing else spans
+        # lines. Its option words are LITERAL -- the `--body` arm grammar of
+        # primary_checkout_document_only(): an unquoted word, a whole
+        # single-quoted word or a restricted double-quoted word, never `$`,
+        # backtick, backslash, `;`, `&`, `|`, `(`, `)` or a newline, so nothing
+        # expands, chains or groups. A quoted word may not contain `<` either:
+        # the delimiter is read from the FIRST `<<` below, so a `<` ahead of the
+        # real heredoc operator would point that read into a word and could
+        # close the block on a line the shell still executes.
+        LIT = "([A-Za-z0-9_./:@%+=,-]+|" SQ "[^" SQ "<]*" SQ "|" DQ "[A-Za-z0-9 \t_./:@%+=,-]*" DQ ")"
+        # RFC 3339 as `date -u +%Y-%m-%dT%H:%M:%SZ` and its fractional and
+        # numeric-offset spellings, the shape verdict-gate parses.
+        TS = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt][0-9][0-9]:[0-9][0-9]:[0-9][0-9]([.][0-9]+)?([Zz]|[+-][0-9][0-9]:[0-9][0-9])"
+        # A closed FLAG SET in any order, repeated as often as post-verdict.sh
+        # repeats it: exactly the two flags every approval carries (judge.md,
+        # #12614). Any other flag leaves the line unmatched.
+        FLAG = "(--review-started" SP TS "|--issue-body-sha" SP "[0-9]+=[[:xdigit:]]+)"
+        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "[0-9]+" SP \
+                  "(approved|changes-requested)" SP "[[:xdigit:]]+" SP \
+                  "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
+        ISSUE = "^" WS "(gh" SP "issue" SP "create" \
+                "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
+                "(" SP LIT ")*" SP "--body-file" SP "-" WS HD WS "$"
         buf = ""
     }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
@@ -7373,8 +7401,9 @@ mask_catastrophic_filesink_heredocs() {
                 if (!match(tgt, "^" TGT)) { printf "%s", buf; exit }
                 tgt = tolower(substr(tgt, 1, RLENGTH))
                 if (tgt ~ /(^|\/)(dev|proc|\.\.)(\/|$)/) { printf "%s", buf; exit }
-            } else if (consumer != "primary-checkout" || line !~ VERDICT || nblocks > 0) {
-                # Require the verdict first: an earlier file write could replace its script.
+            } else if (consumer != "primary-checkout" || !(line ~ VERDICT || line ~ ISSUE) || nblocks > 0) {
+                # Require the stdin-fed sink first: an earlier file write could
+                # replace its script or binary.
                 printf "%s", buf; exit
             }
             # Delimiter: the quoted word after the one `<<` on the line.

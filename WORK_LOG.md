@@ -18,6 +18,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16119**: fix: add Guide's reason-only park gate to Champion Step 5 unblocking
+- **PR #16117**: docs(docker): re-measure npm figures on 26.04 and explain CA floor
+- **PR #15978**: feat(telemetry): name the pool seat on runtime spans for every provider
+- **PR #16116**: fix: keep a newer reason-only park over resolved blockers in Guide
+- **PR #16112**: docs: update docker base-OS citations from Ubuntu 24.04 to 26.04
+- **PR #15494**: fix: make resync --dry-run name the prune for a file it would remove
+- **PR #15307**: refactor(prompts): load-gate the docs-only fast path bodies (#15236)
+- **PR #15977**: fix: preserve post-merge worktrees created after the merge being cleaned up
+- **PR #16107**: Bump ubuntu from 24.04 to 26.04 in /docker/worker
+- **PR #16109**: Bump rusqlite from 0.41.1 to 0.43.0
+- **PR #16108**: Bump the cargo-minor-patch group across 1 directory with 2 updates
+- **Issue #16115** (closed): Champion Step 5 unblock branch lacks guide.md's newer reason-only park gate (#16111)
+- **Issue #16114** (closed): docker: two deferred 24.04 residuals after the worker base moved to 26.04 (npm-rationale citations, CA floor's cross-series shape)
+- **Issue #15418** (closed): Telemetry: report the seat/account for Claude and Z.ai runs too (provider-neutral, extends #15291)
+- **Issue #16111** (closed): Issue-side unblock sweep re-releases a reason-only park while an older closed `Blocked by` record remains in the body
+- **Issue #16110** (closed): docker: base-OS references still say Ubuntu 24.04 after the worker image moved to 26.04
+- **Issue #15478** (closed): resync: --dry-run does not preview the manifest prune for a retired file the same run would remove
+- **Issue #15236** (closed): Load-gate the docs-only fast-path block out of judge.md and champion-pr-merge.md
+- **Issue #15959** (closed): merge_observation post_merge_cleanup removes a freshly created issue worktree whose branch name matches an earlier merged PR
 - **PR #16104**: feat: journal doctor-handback's confirmed head onto doctor_step_v1
 - **Issue #16102** (closed): telemetry: `forge doctor-handback` journals no head, so `doctor_step_v1.head_sha` never names the repaired head
 - **PR #16101**: docs(check-claim): state the GitHub bound and Gitea's per-leg read costs
