@@ -30,7 +30,14 @@
 #   (l2) symlinked SOURCE file -> resolved to its content (not a copied link),
 #        appears in the per-file report (updated/unchanged), destination-side
 #        symlink protection (l) is unaffected (#5222)
-#   (m) recorded loom_source gone -> clear error, exit 1
+#   (m) recorded loom_source gone -> clear error, exit 1 (the #8961 daemon
+#       fallback neutralized on that invocation only, #16008)
+#   (m2) .loom/loom-source-path -> nonexistent directory: same error, exit 1
+#   (m3) .loom/loom-source-path -> existing-but-empty tree: same error, never
+#        a false "already in sync" (#6780)
+#   (m4) the #8961 rung (m) neutralizes, pinned positively: with a capable
+#        loom-daemon resolved, a source-less repo is handed to
+#        `resync-payload --workspace <repo>` (#16008)
 #   (n) metadata re-stamp -> loom_version/loom_commit/last_resync present after apply
 #   (#6032) re-stamp also STRIPS a legacy loom_source field, on both the jq
 #       and (jq-unavailable) python3 fallback code paths; a fixture with no
@@ -688,12 +695,20 @@ else
 fi
 
 # --- (m) recorded loom_source gone -> clear error, exit 1 --------------------
+# The #8961 rung right after resolve_defaults() hands a source-less repo to
+# `loom-daemon resync-payload` whenever a capable daemon resolves. On a
+# provisioned worker one does (on $PATH), so this run exited 0 and the group
+# failed (319/321) while CI, which has no built daemon, stayed green (#16008).
+# Point the resolver at a nonexistent binary on this invocation only: the rung
+# is skipped deterministically and the script's own error is what gets
+# asserted. The rung itself is pinned by (m4) below and by
+# test-resync-installed-payload-fallback.sh.
 echo "Test group 11: recorded loom_source moved/deleted errors clearly"
 REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"                       # no dogfood defaults/ tree
 rm -f "$REPO/.loom/loom-source-path"           # no source sidecar
 printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)" || RC=$?
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m) missing source tree exits 1"
 else
@@ -712,7 +727,10 @@ REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"
 printf '%s/does-not-exist\n' "$REPO" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m): without it a provisioned host's daemon is
+# invoked here too, and only its refusal (no install metadata -> exit 1) leads
+# back to the error this group asserts.
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m2) nonexistent loom-source-path target exits 1"
 else
@@ -745,7 +763,8 @@ rm -rf "$STALE_SRC"
 mkdir -p "$STALE_SRC/defaults"   # exists, but no hooks/ or scripts/ under it
 printf '%s\n' "$STALE_SRC" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m) and (m2).
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m3) stale/empty source tree exits 1"
 else
@@ -760,6 +779,49 @@ if ! grep -qi "already in sync" <<<"$OUT"; then
     pass "(m3) stale/empty source tree never reports a false 'already in sync'"
 else
     fail "(m3) stale/empty source tree falsely reported 'already in sync'. Got: $OUT"
+fi
+
+# --- (m4) the #8961 rung (m) neutralizes, pinned positively: the SAME source-
+# less fixture with a capable `loom-daemon` resolved is handed to
+# `resync-payload --workspace <repo>` and the script exits with the daemon's
+# code (0). Deliberately a stub, never the host's daemon, so the result is the
+# same on a provisioned worker and in CI. The full hand-off contract (--dry-run
+# forwarded, exit codes carried, a refusal or an older daemon still ending in
+# (m)'s error) is test-resync-installed-payload-fallback.sh; this is its Case 1
+# co-located with (m) so the pair reads as one story (#16008). ----------------
+echo "Test group 11d: a capable loom-daemon takes the #8961 resync-payload hand-off for a source-less repo (#16008)"
+PAYLOAD_STUB_DIR="$WORKDIR/payload-stub"
+mkdir -p "$PAYLOAD_STUB_DIR"
+PAYLOAD_STUB="$PAYLOAD_STUB_DIR/loom-daemon"
+cat > "$PAYLOAD_STUB" <<'PAYLOAD_STUB_EOF'
+#!/usr/bin/env bash
+# Stand-in for a loom-daemon that has `resync-payload`: the --help probe
+# succeeds, a real invocation appends its argv to $PAYLOAD_STUB_LOG (one call
+# per line) and exits 0. Any other verb is unknown (exit 1).
+if [[ "${1:-}" == "resync-payload" ]]; then
+    [[ " $* " == *" --help "* ]] && exit 0
+    printf '%s\n' "$*" >> "$PAYLOAD_STUB_LOG"
+    exit 0
+fi
+exit 1
+PAYLOAD_STUB_EOF
+chmod +x "$PAYLOAD_STUB"
+REPO="$(make_fixture)"
+rm -rf "$REPO/defaults"                       # the (m) fixture, shape for shape
+rm -f "$REPO/.loom/loom-source-path"
+printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
+PAYLOAD_STUB_LOG="$WORKDIR/payload-stub.log"; : > "$PAYLOAD_STUB_LOG"
+RC=0; OUT="$(cd "$REPO" && PAYLOAD_STUB_LOG="$PAYLOAD_STUB_LOG" LOOM_DAEMON_BIN="$PAYLOAD_STUB" bash "$SCRIPT" 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+    pass "(m4) source-less repo + capable loom-daemon exits 0 via the resync-payload hand-off"
+else
+    fail "(m4) source-less repo + capable loom-daemon did not exit 0 (got $RC). Got: $OUT"
+fi
+# The script hands the daemon the root git reports (a physical path), not $REPO.
+if [[ "$(cat "$PAYLOAD_STUB_LOG")" == "resync-payload --workspace $(git -C "$REPO" rev-parse --show-toplevel)" ]]; then
+    pass "(m4) loom-daemon invoked exactly once, with 'resync-payload --workspace <repo>'"
+else
+    fail "(m4) unexpected resync-payload argv. Got: $(cat "$PAYLOAD_STUB_LOG")"
 fi
 
 # --- (n) metadata re-stamp ---------------------------------------------------
@@ -1048,9 +1110,13 @@ REPO="$(make_fixture)"
 # machine-level install fallback (step 4 of loom_locate_daemon_bin) -- on a
 # host with a genuine machine-level Loom install, leaving $HOME/
 # LOOM_DAEMON_BIN_DIR untouched would let that step resolve the real binary
-# and defeat this fixture (#5183).
+# and defeat this fixture (#5183). $CARGO_TARGET_DIR is neutralized for the
+# same reason (#16016): a dispatched agent exports one, and once its build
+# gate has compiled a loom-daemon there the resolver's redirect rung
+# (_loom_daemon_repo_candidates, #6208) hands this "missing binary" fixture
+# a real, fresh build.
 NO_BIN_HOME="$(mktemp -d)"
-OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN PATH="/usr/bin:/bin" HOME="$NO_BIN_HOME" \
+OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN -u CARGO_TARGET_DIR PATH="/usr/bin:/bin" HOME="$NO_BIN_HOME" \
     LOOM_DAEMON_BIN_DIR="/nonexistent" bash "$SCRIPT" 2>&1)"
 RC=$?
 rm -rf "$NO_BIN_HOME"
@@ -1273,12 +1339,16 @@ FAKE_DAEMON_EOF
 }
 
 # run_with_stale_bin <repo> <pattern>... -- resync <repo> with the only PATH
-# loom-daemon a fake emitting <pattern>...; sets $OUT and $RC.
+# loom-daemon a fake emitting <pattern>...; sets $OUT and $RC. $CARGO_TARGET_DIR
+# is unset on the invocation (#16016): the resolver's redirect rung (#6208) is
+# hoisted above PATH by the refresh's LOOM_PREFER_REPO_BUILD=1, so a dispatched
+# agent's build-gate output would otherwise outrank the fake and the "stale
+# binary" these fixtures model would never be the one that runs.
 run_with_stale_bin() {
     local repo="$1" stale home; shift
     stale="$(mktemp -d "${TMPDIR:-/tmp}/fake-path.XXXXXX")"; home="$(mktemp -d)"
     make_fake_daemon_bin "$stale/loom-daemon" "$@"
-    OUT="$(cd "$repo" && env -u LOOM_DAEMON_BIN PATH="$stale:/usr/bin:/bin" HOME="$home" \
+    OUT="$(cd "$repo" && env -u LOOM_DAEMON_BIN -u CARGO_TARGET_DIR PATH="$stale:/usr/bin:/bin" HOME="$home" \
         LOOM_DAEMON_BIN_DIR="/nonexistent" bash "$SCRIPT" 2>&1)"
     RC=$?; rm -rf "$home" "$stale"
 }
@@ -1403,6 +1473,24 @@ if grep -qxF ".loom/concierge/" "$REPO/.gitignore"; then
     pass "(#11323) without a source post_init.rs the managed block is left untouched"
 else
     fail "(#11323) the guard rewrote the block although no source pattern list was available"
+fi
+
+# #6208: the redirect rung the fixtures above deliberately switch off. With
+# nothing else resolving, a $CARGO_TARGET_DIR-redirected build IS what the
+# refresh uses -- the positive half of #16016, so neutralizing the variable in
+# the missing/stale fixtures never leaves this rung uncovered. A distinctive
+# pattern only the redirected fake emits proves it was the binary that ran.
+echo "Test group 12z: gitignore refresh uses a \$CARGO_TARGET_DIR-redirected build when nothing else resolves (#6208)"
+REPO="$(make_fixture)"
+CTD_FAKE="$(mktemp -d "${TMPDIR:-/tmp}/fake-ctd.XXXXXX")"; CTD_HOME="$(mktemp -d)"
+make_fake_daemon_bin "$CTD_FAKE/debug/loom-daemon" ".loom-in-use" ".fake-ctd-redirect-pattern/"
+OUT="$(cd "$REPO" && env -u LOOM_DAEMON_BIN PATH="/usr/bin:/bin" HOME="$CTD_HOME" \
+    LOOM_DAEMON_BIN_DIR="/nonexistent" CARGO_TARGET_DIR="$CTD_FAKE" bash "$SCRIPT" 2>&1)"
+RC=$?; rm -rf "$CTD_HOME" "$CTD_FAKE"
+if [[ $RC -eq 0 ]] && grep -qxF ".fake-ctd-redirect-pattern/" "$REPO/.gitignore"; then
+    pass "(#6208) a \$CARGO_TARGET_DIR-redirected build refreshes the managed block when nothing else resolves"
+else
+    fail "(#6208) the \$CARGO_TARGET_DIR-redirected build was not used by the gitignore refresh (rc=$RC)"
 fi
 
 # --- (#4285) targeted loom-workspace package.json version field edit --------

@@ -55,6 +55,10 @@
 //! nothing), the existing enable switch and host-wide cooldown still gate it,
 //! and the walk's verdict — reclaimed something, or empty — is folded into
 //! the originating root's eager-reclaim ledger exactly once on completion.
+//! The deferral is per-root and the settlement host-wide (#15980): the walk
+//! also settles every other root whose eager pass found it in flight, so a
+//! walk the reaper's tick started delivers those too instead of dropping
+//! them.
 //!
 //! # A pass that cannot run is visible (#15968)
 //!
@@ -91,6 +95,7 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1103,11 +1108,18 @@ struct WalkState {
     unusable_cause: Option<String>,
 }
 
-/// The in-flight walk marker. Only the id is read: a late-clearing guard
-/// (a worker that panicked long after a test reset, say) may only ever
-/// clear its own walk.
+/// The in-flight walk marker. It carries the roots whose eager passes
+/// deferred their verdict to this walk (#15980): the walk is host-wide, so
+/// every eager pass that finds it in flight is settled by it, whatever path
+/// started the walk. Only the id is compared on clear: a late-clearing guard
+/// (a worker that panicked long after a test reset, say) may only ever clear
+/// its own walk.
 struct ActiveWalk {
     id: u64,
+    /// One entry per root whose eager pass returned [`SeatScheduling::Pending`]
+    /// to this walk, so owes — and is owed — one verdict on its completion.
+    /// A set: several passes from one root during one walk settle as one.
+    deferrers: BTreeSet<PathBuf>,
 }
 
 static WALK_STATE: OnceLock<Mutex<WalkState>> = OnceLock::new();
@@ -1192,12 +1204,28 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Settle walk `id` at completion (#15980): take the roots that deferred to
+/// it and clear the in-flight marker in **one** lock acquisition, so an
+/// eager pass can never register against a walk that is already settling —
+/// it either made it into the set, or finds no walk in flight and is told
+/// so by the gates. Empty when `id` is no longer the active walk.
+fn settle_walk(id: u64) -> BTreeSet<PathBuf> {
+    let mut state = walk_state_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .active
+        .take_if(|walk| walk.id == id)
+        .map_or_default(|walk| walk.deferrers)
+}
+
 /// What the eligibility gates decided for one trigger. Pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WalkDecision {
     Start,
     /// A walk is already in flight — the trigger returns pending and queues
-    /// nothing, even past the cooldown.
+    /// no second walk, even past the cooldown; an eager trigger's verdict is
+    /// deferred to the walk in flight (#15980).
     AlreadyRunning,
     Skip(String),
 }
@@ -1293,16 +1321,31 @@ fn secs_fmt(elapsed: Duration) -> String {
 /// Which path asked for a walk (#15968). Both share the enable gate, the
 /// host-wide cooldown and the single-flight marker, and both keep why the
 /// walk could not run for the next alert ([`record_walk_cause`]); they
-/// differ only in whether the walk owes the eager-reclaim ledger a verdict.
+/// differ only in whether the walk starts out owing its originating root a
+/// verdict. Whichever started it, the walk settles every eager pass that
+/// defers to it while it is in flight (#15980).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeatWalkTrigger {
-    /// The eager pass, which deferred its own empty-pass verdict to this
-    /// walk: completion folds that verdict into the originating root's
+    /// The eager pass, which defers its own empty-pass verdict to the walk
+    /// it starts: completion folds that verdict into the originating root's
     /// ledger.
     EagerPass,
-    /// The scheduled reaper's tick, which owes no eager pass anything: the
-    /// walk moves no streak and no flag in any root's ledger.
+    /// The scheduled reaper's tick, which owes no eager pass anything when
+    /// it starts a walk: the walk moves no streak and no flag in any root's
+    /// ledger unless an eager pass defers to it meanwhile.
     ReaperTick,
+}
+
+impl SeatWalkTrigger {
+    /// The roots the walk owes a verdict to from the moment it starts
+    /// (#15980): an eager pass defers to the walk it starts, the reaper's
+    /// tick to none.
+    fn initial_deferrers(self, origin: &Path) -> BTreeSet<PathBuf> {
+        match self {
+            Self::EagerPass => BTreeSet::from([origin.to_path_buf()]),
+            Self::ReaperTick => BTreeSet::new(),
+        }
+    }
 }
 
 /// Everything one completed walk logs: the one `warn` a walk with seats it
@@ -1339,16 +1382,10 @@ fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
 /// Spawn the walk on a blocking worker and return immediately. The worker
 /// clears the in-flight marker on exit (via [`ActiveGuard`], even on panic),
 /// keeps why the walk could not run for the eager-reclaim alert
-/// ([`record_walk_cause`]), settles what the walk owes the originating
-/// root's eager-reclaim ledger exactly once, and logs the walk
-/// ([`report_walk`]).
-fn spawn_walk(
-    handle: &tokio::runtime::Handle,
-    id: u64,
-    origin: PathBuf,
-    trigger: SeatWalkTrigger,
-    body: WalkBody,
-) {
+/// ([`record_walk_cause`]), settles what the walk owes every root that
+/// deferred to it exactly once per root ([`settle_walk`]), and logs the
+/// walk ([`report_walk`]).
+fn spawn_walk(handle: &tokio::runtime::Handle, id: u64, origin: PathBuf, body: WalkBody) {
     let guard = ActiveGuard { id };
     handle.spawn_blocking(move || {
         let _guard = guard;
@@ -1356,18 +1393,19 @@ fn spawn_walk(
         let report = body(origin.clone());
         let elapsed = started.elapsed();
         record_walk_cause(&report);
-        if trigger == SeatWalkTrigger::EagerPass {
-            crate::eager_reclaim::record_seat_verdict(&origin, &report);
+        for root in settle_walk(id) {
+            crate::eager_reclaim::record_seat_verdict(&root, &report);
         }
         report_walk(&origin, &report, elapsed);
     });
 }
 
 /// Schedule one walk if the existing gates allow it, against `now`. The
-/// eligibility check, the cooldown recording and the single-flight marker are
-/// one lock acquisition; the spawn happens after the lock is released. The
-/// `body` seam exists so the single-flight tests can hold the walk on a
-/// channel.
+/// eligibility check, the cooldown recording, the single-flight marker and
+/// — for an eager trigger that finds a walk in flight — the deferral into
+/// that walk's set are one lock acquisition (#15980); the spawn happens
+/// after the lock is released. The `body` seam exists so the single-flight
+/// tests can hold the walk on a channel.
 fn schedule_with(
     workspace: &Path,
     now: DateTime<Utc>,
@@ -1397,17 +1435,27 @@ fn schedule_with(
                 log::debug!("private_workspace seat_reclaim: trigger declined: {reason}");
                 return SeatScheduling::Skipped(reason);
             }
-            WalkDecision::AlreadyRunning => return SeatScheduling::Pending,
+            WalkDecision::AlreadyRunning => {
+                if trigger == SeatWalkTrigger::EagerPass {
+                    if let Some(walk) = state.active.as_mut() {
+                        walk.deferrers.insert(workspace.to_path_buf());
+                    }
+                }
+                return SeatScheduling::Pending;
+            }
             WalkDecision::Start => {
                 state.last_run_at = Some(now);
                 state.next_id += 1;
                 let id = state.next_id;
-                state.active = Some(ActiveWalk { id });
+                state.active = Some(ActiveWalk {
+                    id,
+                    deferrers: trigger.initial_deferrers(workspace),
+                });
                 id
             }
         }
     };
-    spawn_walk(&handle, id, workspace.to_path_buf(), trigger, body);
+    spawn_walk(&handle, id, workspace.to_path_buf(), body);
     SeatScheduling::Pending
 }
 
@@ -2238,7 +2286,18 @@ mod tests {
     }
 
     impl HeldWalk {
+        /// A held walk that reports nothing removed once released.
         fn new() -> Self {
+            Self::returning(SeatReclaimReport {
+                skipped: None,
+                seats: Vec::new(),
+            })
+        }
+
+        /// A held walk that reports `report` once released (#15980: the
+        /// deferral tests need a walk that removed something as well as an
+        /// empty one).
+        fn returning(report: SeatReclaimReport) -> Self {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let (started_tx, started_rx) = std::sync::mpsc::channel::<PathBuf>();
             let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2250,10 +2309,7 @@ mod tests {
                 // Hold the walk open: the trigger that scheduled it has long
                 // since returned.
                 let _ = release.lock().unwrap().recv();
-                SeatReclaimReport {
-                    skipped: None,
-                    seats: Vec::new(),
-                }
+                report.clone()
             });
             Self {
                 release: Some(release_tx),
@@ -3271,5 +3327,185 @@ mod tests {
                 clone.display()
             );
         }
+    }
+
+    // ===================================================================
+    // The deferral is per-root, the settlement host-wide (#15980)
+    // ===================================================================
+
+    use crate::eager_reclaim::PassLedger;
+
+    /// A walk that removed one worktree from one seat.
+    fn removed_one() -> SeatReclaimReport {
+        walk(vec![SeatWalkResult {
+            account: "seat-1".into(),
+            result: Ok(SeatReclaimOutcome {
+                worktrees_scanned: 1,
+                worktrees_removed: 1,
+                bytes: 1024,
+                ..SeatReclaimOutcome::default()
+            }),
+            elapsed: std::time::Duration::from_secs(2),
+        }])
+    }
+
+    fn ledger_of(root: &Path) -> PassLedger {
+        crate::eager_reclaim::ledger_for_test(root)
+    }
+
+    /// Schedule a held walk from `root` at `now` and wait until its body has
+    /// started, so the next trigger is guaranteed to find it in flight.
+    fn start_held_walk(root: &Path, now: DateTime<Utc>, trigger: SeatWalkTrigger, held: &HeldWalk) {
+        assert_eq!(schedule_with(root, now, trigger, held.body()), SeatScheduling::Pending);
+        held.started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the scheduled walk must start");
+    }
+
+    fn finish_held_walk(held: &mut HeldWalk) {
+        held.open_the_gate();
+        assert!(soon(|| !walk_in_flight_for_test()), "the walk must finish after release");
+    }
+
+    /// AC: an eager pass that defers to a **reaper-started** walk is settled
+    /// by that walk's completion. Before #15980 a `ReaperTick` walk folded
+    /// nothing, so the increment the pass had deferred was silently dropped:
+    /// the streak neither advanced nor alerted for that pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_eager_pass_deferring_to_a_reaper_walk_is_settled_by_its_completion() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let reaper_root = tmp.path().join("reaper");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&reaper_root, t0, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "the eager pass defers to the reaper's walk in flight"
+        );
+        assert_eq!(held.invocations.load(std::sync::atomic::Ordering::SeqCst), 1, "no second walk");
+        assert_eq!(ledger_of(&root_a), PassLedger::default(), "held while the walk is in flight");
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&root_a).empty_streak,
+            1,
+            "the deferred increment is delivered by the reaper-started walk"
+        );
+        assert_eq!(
+            ledger_of(&reaper_root),
+            PassLedger::default(),
+            "the reaper's own root is owed nothing"
+        );
+
+        crate::eager_reclaim::reset_state_for_test();
+        crate::eager_reclaim::record_seat_verdict(&root_a, &walk(Vec::new()));
+        assert_eq!(ledger_of(&root_a).empty_streak, 1, "a streak the reset can be seen against");
+        let mut held = HeldWalk::returning(removed_one());
+        // Past the cooldown the previous walk recorded at schedule time.
+        let t1 = t0 + chrono::Duration::seconds(3600);
+        start_held_walk(&reaper_root, t1, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t1, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&root_a).empty_streak,
+            0,
+            "a walk that removed something resets the deferring root's streak"
+        );
+    }
+
+    /// AC: the settlement is host-wide and once per root. Root B's eager
+    /// pass, finding root A's `EagerPass` walk in flight, defers to it and is
+    /// settled with A — one verdict per root, however many passes from that
+    /// root deferred (set semantics). A `ReaperTick` trigger that finds the
+    /// walk registers nothing: no eager pass deferred through it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_walk_settles_every_root_that_deferred_to_it_exactly_once() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        let root_c = tmp.path().join("c");
+        for root in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&root_a, t0, SeatWalkTrigger::EagerPass, &held);
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "B's eager pass defers to A's walk"
+        );
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "a second pass from B defers to the same walk"
+        );
+        assert_eq!(
+            schedule_with(&root_c, t0, SeatWalkTrigger::ReaperTick, held.body()),
+            SeatScheduling::Pending,
+            "the reaper's tick finds the walk and queues nothing"
+        );
+        assert_eq!(
+            held.invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one walk absorbed every trigger"
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(ledger_of(&root_a).empty_streak, 1, "the origin");
+        assert_eq!(
+            ledger_of(&root_b).empty_streak,
+            1,
+            "exactly one verdict for the deferring root"
+        );
+        assert_eq!(
+            ledger_of(&root_c),
+            PassLedger::default(),
+            "a ReaperTick trigger defers nothing"
+        );
+    }
+
+    /// AC: a `ReaperTick` walk no eager pass deferred to still moves no
+    /// streak and no flag in any root's ledger — the #15968 guarantee,
+    /// checked against a ledger that already has a streak to lose.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reaper_walk_no_eager_pass_deferred_to_leaves_every_ledger_untouched() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let reaper_root = tmp.path().join("reaper");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let empty = walk(Vec::new());
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        let before = ledger_of(&elsewhere);
+        assert_eq!(before.empty_streak, 2);
+
+        let mut held = HeldWalk::returning(removed_one());
+        start_held_walk(&reaper_root, Utc::now(), SeatWalkTrigger::ReaperTick, &held);
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&elsewhere),
+            before,
+            "a removal by a walk nobody deferred to resets nothing"
+        );
+        assert_eq!(ledger_of(&reaper_root), PassLedger::default());
     }
 }

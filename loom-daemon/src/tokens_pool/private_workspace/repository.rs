@@ -1,3 +1,4 @@
+use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
 use std::io::Read;
@@ -25,6 +26,15 @@ pub enum WorkerCommand {
         #[arg(long)]
         issue: Option<u64>,
     },
+    /// Report this binary's launch-path capabilities as read-only JSON
+    /// (#15397): today, whether it can run the sealed-registration trust
+    /// path. A host asks the RUNNING container this before admitting
+    /// `Trust::Sealed` for it, because a private session's image does not
+    /// roll with the host daemon (#14112); an older image's binary refuses
+    /// the unknown subcommand, which the host reads as unsupported.
+    /// `bundle::Report` and `CONTROL_VERSION` stay unchanged, so older hosts
+    /// and healthy `recorded`-trust v2 containers are unaffected.
+    Capabilities,
     /// Refuse unsupported host execution from private workers.
     CheckHostJob,
     /// Validate direct adapter entry before any host Codex probe or launch.
@@ -53,6 +63,25 @@ pub enum WorkerCommand {
     Credential {
         operation: String,
     },
+}
+
+/// The capability report `private-workspace capabilities` prints (#15397).
+/// Field-shaped for forward compatibility: a host reads the fields it knows
+/// and treats anything it cannot parse — or a binary that refuses the
+/// subcommand outright — as absent, which fails closed to "unsupported".
+#[derive(Serialize)]
+struct Capabilities {
+    /// This binary runs the sealed-registration launch path (#14181): it
+    /// vets the profile's controls and the clone's project layers
+    /// in-container and passes Codex the trust waiver, so a host may admit
+    /// `Trust::Sealed` for a guarded role on this image.
+    sealed_trust: bool,
+}
+
+/// This binary's own capabilities. Nothing here probes the environment:
+/// the answer is a property of the code the container is already running.
+fn capabilities() -> Capabilities {
+    Capabilities { sealed_trust: true }
 }
 
 #[derive(clap::Args)]
@@ -167,6 +196,9 @@ impl WorkerCommand {
             Self::Snapshot { issue } => {
                 println!("{}", serde_json::to_string(&export::snapshot(issue)?)?)
             }
+            Self::Capabilities => {
+                println!("{}", serde_json::to_string(&capabilities())?)
+            }
             Self::CheckHostJob => worker_setup::check_host_job()?,
             Self::CheckAdapter { profile } => {
                 adapter::check_environment()?;
@@ -237,7 +269,21 @@ fn helper_cause(stderr: &[u8]) -> Option<&'static str> {
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let result = Command::new("git")
+    git_envs(root, args, &[], &[])
+}
+
+/// [`git`] with variables added on and removed from the child (#14935): a
+/// relay-routed read adds its `GIT_CONFIG_*` route and strips the exec's
+/// installation token, so the credential class of the Git process is the
+/// route's alone.
+fn git_envs(
+    root: &Path,
+    args: &[&str],
+    add: &[(String, String)],
+    strip: &[&str],
+) -> Result<String> {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args([
@@ -248,9 +294,14 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .context("start workspace Git operation")?;
+        .stdin(Stdio::null());
+    for (name, value) in add {
+        command.env(name, value);
+    }
+    for name in strip {
+        command.env_remove(name);
+    }
+    let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
@@ -266,6 +317,20 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
         );
     }
     String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+}
+
+/// The Git child shape a relay-routed preparation read uses (#14935): the
+/// same argv and helper contract as [`git`], over the route's environment
+/// (see `git_relay::git_read`). The canonical-origin check and every other
+/// invocation stay unwritten by the route, so they keep seeing the clone as
+/// it is recorded.
+pub(super) fn git_routed(
+    root: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    strip: &[&str],
+) -> Result<String> {
+    git_envs(root, args, env, strip)
 }
 
 /// What one `prepare` resolved, plus the finished-PR linked worktrees its
@@ -324,8 +389,31 @@ pub(super) fn prepare_with_pr_lookup(
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     temp_base: &Path,
 ) -> Result<PrepareOutcome, PrepareFailure> {
+    // #14935: the exec's relay route, adopted only when the daemon proved
+    // one. A violated contract is a refusal, never a silent direct fetch.
+    let relay = match RelayRead::from_env_for(&args.repository, &|name| std::env::var_os(name)) {
+        Ok(relay) => relay,
+        Err(error) => {
+            return Err(PrepareFailure {
+                error: anyhow::Error::msg(error),
+                reaped: Vec::new(),
+            });
+        }
+    };
+    prepare_with_relay(root, args, has_finished_pr, temp_base, relay.as_ref())
+}
+
+/// [`prepare_with_pr_lookup`] with the relay route injected (tests); the
+/// production path adopts it from the exec's environment.
+pub(super) fn prepare_with_relay(
+    root: &Path,
+    args: &PrepareArgs,
+    has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
+    temp_base: &Path,
+    relay: Option<&RelayRead>,
+) -> Result<PrepareOutcome, PrepareFailure> {
     let mut reaped = Vec::new();
-    match prepare_revision(root, args, has_finished_pr, temp_base, &mut reaped) {
+    match prepare_revision(root, args, has_finished_pr, temp_base, &mut reaped, relay) {
         Ok(revision) => Ok(PrepareOutcome { revision, reaped }),
         Err(error) => Err(PrepareFailure { error, reaped }),
     }
@@ -362,6 +450,7 @@ fn prepare_revision(
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     temp_base: &Path,
     reaped: &mut Vec<String>,
+    relay: Option<&RelayRead>,
 ) -> Result<String> {
     valid_base(&args.base)?;
     require_writable_temp(temp_base)?;
@@ -428,12 +517,22 @@ fn prepare_revision(
             // no work and is safe to discard (a ready clone is never staged).
             discard_staging(staging)?;
             let relative = staging.strip_prefix(&root)?.to_string_lossy().into_owned();
-            git(&root, &clone_args(&args.repository, &relative, args.mirror_objects.as_deref())?)?;
+            git_relay::git_read(
+                &root,
+                &clone_args(&args.repository, &relative, args.mirror_objects.as_deref())?,
+                relay,
+                &args.repository,
+            )?;
             // The ready path appears only once the clone is complete.
             std::fs::rename(staging, &repo)?;
         }
     } else if !repo.exists() {
-        git(&root, &clone_args(&args.repository, "repo", args.mirror_objects.as_deref())?)?;
+        git_relay::git_read(
+            &root,
+            &clone_args(&args.repository, "repo", args.mirror_objects.as_deref())?,
+            relay,
+            &args.repository,
+        )?;
     }
     let borrow = args.mirror_objects.clone();
     if !repo.join(".git").is_dir()
@@ -457,7 +556,7 @@ fn prepare_revision(
     if let Some(objects) = borrow {
         borrow_published(&repo, &objects, fresh_clone)?;
     }
-    git(&repo, &["fetch", "--prune", "origin"])?;
+    git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
     restore_evicted_tree(&repo)?;
     reap_finished_worktrees(&root, &repo, &args.repository, has_finished_pr, reaped)?;
     clean_worktrees(&root, &repo, &args.account)?;
@@ -1788,5 +1887,35 @@ mod helper_cause_tests {
             helper_cause(b"fatal: unable to access 'https://x:ghs_SECRET@github.com/a/b/'"),
             None
         );
+    }
+}
+
+/// #15397: the capabilities report is read-only JSON a host parses with
+/// serde, so its shape is pinned here — including that it is NOT part of
+/// `bundle::Report` (whose `deny_unknown_fields` an older host would reject).
+#[cfg(test)]
+mod capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_names_sealed_trust_and_the_control_version_is_unchanged() {
+        let report = serde_json::to_value(capabilities()).unwrap();
+        assert_eq!(report, serde_json::json!({"sealed_trust": true}));
+        // The compatibility contract of the probe: the report is a NEW
+        // endpoint, not a field on the existing control report.
+        let control: serde_json::Value = serde_json::to_value(bundle::Report {
+            protocol: bundle::CONTROL_PROTOCOL.into(),
+            control_version: bundle::CONTROL_VERSION,
+            status: bundle::Status::Ready,
+            codex_cli: "codex 0.146.0".into(),
+            identity: "a".repeat(64),
+            profile: Default::default(),
+            managed: true,
+        })
+        .unwrap();
+        assert_eq!(control["control_version"], 2);
+        assert!(control.get("sealed_trust").is_none());
+        // And the shape an older host's strict parser accepts stays intact.
+        assert!(serde_json::from_str::<bundle::Report>(&control.to_string()).is_ok());
     }
 }

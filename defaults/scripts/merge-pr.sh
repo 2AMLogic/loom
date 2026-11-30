@@ -164,10 +164,12 @@
 # cached), the script checks out the default branch there and force-deletes
 # the branch automatically. A dirty tree, a stash entry, a tip mismatch, or
 # --no-cleanup-primary all fall back to printing the manual two-step
-# instructions unchanged. On the default GitHub path --no-cleanup-primary has
-# no effect: the daemon's merge-observation pass owns primary-checkout
-# cleanup there (#14905) and cannot see the flag (see "Cleanup ownership"
-# above).
+# instructions unchanged. On the default GitHub path (no --worktree-path, no
+# --remove-ignored) --no-cleanup-primary has no effect only while a
+# loom-daemon that watches this workspace is running: there the daemon's
+# merge-observation pass owns primary-checkout cleanup (#14905) and cannot
+# see the flag (see "Cleanup ownership" above). With no such daemon the
+# script cleans up inline and the flag applies (#15714).
 #
 # Override: pass --worktree-path <dir> to opt into removing a non-Loom
 # worktree (the sentinel guard is bypassed only when this flag is supplied).
@@ -500,8 +502,8 @@ PR_HEAD_SHA=$(echo "$PR_JSON" | jq -r '.head.sha // empty')
 # extra API call is needed beyond the fetch above.
 PR_LABELS=$(echo "$PR_JSON" | jq -r '.labels[]?.name // empty' 2>/dev/null || true)
 # #9106: $PR_BRANCH is `.head.ref` — chosen by whoever opened the PR. Everything
-# downstream (the _recheck_mergeable_before_refusal fetch, branch_landed,
-# update-ref refs/loom/parent/<branch>, the local `git branch -D`) puts it in a
+# downstream (branch_landed, update-ref refs/loom/parent/<branch>, the local
+# `git branch -D`) puts it in a
 # git argv, so it is validated ONCE here and the merge is denied outright if it
 # is not a safe ref operand. The reason names the offending ref, so the refusal
 # is greppable in the run log.
