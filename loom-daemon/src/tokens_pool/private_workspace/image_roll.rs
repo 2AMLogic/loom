@@ -58,6 +58,15 @@ pub(super) fn replace(config: &Config, original: &Value, image: &str) -> Result<
     Ok(())
 }
 
+/// The immutable 64-hex container ID `name` carries when it is the stopped
+/// original an interrupted roll left under `<container>-previous-<id>`, the
+/// one thing such a roll leaves behind (#14112, #16053).
+pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
+    name.strip_prefix(container)?
+        .strip_prefix("-previous-")
+        .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Finish or undo a roll whose process died (#14112). Call under the account
 /// lease, before any validation of the seat: an interrupted roll leaves the
 /// stopped original under `<name>-previous-<id>`, which the ownership check
@@ -73,8 +82,7 @@ pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>
     let names = docker::command(&["container", "ls", "-a", "--format", "{{.Names}}"])?;
     let mut backups = names
         .lines()
-        .filter_map(|name| name.strip_prefix(&prefix))
-        .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()));
+        .filter_map(|name| backup_id(name, &config.container));
     let Some(id) = backups.next() else {
         return Ok(());
     };
