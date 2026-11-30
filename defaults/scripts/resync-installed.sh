@@ -3422,10 +3422,14 @@ restamp_metadata() {
     # #16118: the normalizers are shared with the installer through
     # lib/source-remote.sh. A tree that lost it keeps the recorded remote
     # rather than stamping an empty one into this tracked file.
+    local keep_remote=0
     if declare -F normalize_source_remote >/dev/null 2>&1; then
         remote="$(normalize_source_remote "$(git -C "$SOURCE_ROOT" remote get-url origin 2>/dev/null || true)")"
     else
-        remote="$(sed -n 's/.*"loom_source_remote"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
+        # Leave the parsed JSON field untouched in both writers below; a
+        # line-oriented sed cannot read a value on the line after its key.
+        keep_remote=1
+        remote=""
         warn "loom_source_remote left as recorded: lib/source-remote.sh is missing next to resync-installed.sh (#16118)."
     fi
     # #10717: requires_daemon (the compatibility contract, #10716) travels with
@@ -3495,8 +3499,8 @@ restamp_metadata() {
     tmp="${meta}.tmp.$$"
 
     if command -v jq >/dev/null 2>&1; then
-        if jq --arg v "$version" --arg c "$commit" --arg r "$today" --arg src "$remote" --arg q "$req" --arg n "$noop" --argjson h "$held_json" \
-              '(if $n == "1" then . else .loom_version=$v | .loom_commit=$c | .last_resync=$r | .loom_source_remote=$src end) | del(.loom_source) | if $q == "" then del(.requires_daemon) else .requires_daemon=$q end | if ($h | length) == 0 then del(.held_back) else .held_back=$h end' \
+        if jq --arg v "$version" --arg c "$commit" --arg r "$today" --arg src "$remote" --arg q "$req" --arg n "$noop" --arg k "$keep_remote" --argjson h "$held_json" \
+              '(if $n == "1" then . else .loom_version=$v | .loom_commit=$c | .last_resync=$r | (if $k == "1" then . else .loom_source_remote=$src end) end) | del(.loom_source) | if $q == "" then del(.requires_daemon) else .requires_daemon=$q end | if ($h | length) == 0 then del(.held_back) else .held_back=$h end' \
               "$meta" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
             if jq -n -e --slurpfile a "$meta" --slurpfile b "$tmp" '$a == $b' >/dev/null 2>&1; then
                 rm -f "$tmp"
@@ -3512,7 +3516,7 @@ restamp_metadata() {
 
     if command -v python3 >/dev/null 2>&1; then
         local py_rc=0
-        META="$meta" VERSION="$version" COMMIT="$commit" TODAY="$today" REMOTE="$remote" REQ="$req" NOOP="$noop" HELD="$held_lines" \
+        META="$meta" VERSION="$version" COMMIT="$commit" TODAY="$today" REMOTE="$remote" REQ="$req" NOOP="$noop" KEEP_REMOTE="$keep_remote" HELD="$held_lines" \
            python3 - "$tmp" <<'PY' 2>/dev/null || py_rc=$?
 import json, os, sys
 with open(os.environ["META"]) as f:
@@ -3522,7 +3526,8 @@ if os.environ["NOOP"] != "1":
     data["loom_version"] = os.environ["VERSION"]
     data["loom_commit"] = os.environ["COMMIT"]
     data["last_resync"] = os.environ["TODAY"]
-    data["loom_source_remote"] = os.environ["REMOTE"]
+    if os.environ["KEEP_REMOTE"] != "1":
+        data["loom_source_remote"] = os.environ["REMOTE"]
 data.pop("loom_source", None)
 data.pop("requires_daemon", None)
 if os.environ["REQ"]:

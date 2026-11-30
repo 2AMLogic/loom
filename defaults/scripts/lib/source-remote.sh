@@ -39,7 +39,9 @@
 #   `ssh://[user@]host[:port]/owner/repo[.git]` and `http(s)://` (userinfo is
 #   dropped, so a token embedded in an https remote never reaches the file).
 #   Anything else -- a local path, `file://` -- is returned unchanged, and an
-#   empty remote stays empty.
+#   empty remote stays empty. A host-only URL (no repository path, with or
+#   without a trailing slash) is returned as is, except that one carrying
+#   userinfo yields the empty "unknown remote" value.
 normalize_source_remote() {
     local url="$1" rest hostpart host path
     case "$url" in
@@ -48,8 +50,14 @@ normalize_source_remote() {
             ;;
         ssh://*|http://*|https://*)
             rest="${url#*://}"
-            [[ "$rest" == */* ]] || { printf '%s' "$url"; return 0; }
             hostpart="${rest%%/*}"
+            # Userinfo may carry a token and this value lands in a tracked
+            # file: a form we cannot rewrite is the empty "unknown remote",
+            # never the raw URL (#16118).
+            if [[ "$rest" != */* ]]; then
+                [[ "$hostpart" == *@* ]] || printf '%s' "$url"
+                return 0
+            fi
             path="${rest#*/}"
             host="${hostpart##*@}"
             # An ssh:// port is transport detail, not part of the repo identity.
@@ -75,7 +83,7 @@ normalize_source_remote() {
     path="${path%/}"
     path="${path%.git}"
     if [[ -z "$host" || -z "$path" ]]; then
-        printf '%s' "$url"
+        [[ "$hostpart" == *@* ]] || printf '%s' "$url"
         return 0
     fi
     printf 'https://%s/%s.git' "$host" "$path"

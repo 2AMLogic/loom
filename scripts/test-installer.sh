@@ -4258,6 +4258,45 @@ if command -v jq >/dev/null 2>&1; then
     fail "(#16118) resync without lib/source-remote.sh changed the recorded remote: $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
   fi
 
+  # (#16118 review 3) The field must survive when its value sits on the line
+  # after its key, and when it holds a double quote (no sed line-scraping).
+  for nolib_case in multiline quoted; do
+    nolib_target="$TEST_DIR/stamp-resync-nolib-$nolib_case"
+    create_temp_repo "$nolib_target"
+    mkdir -p "$nolib_target/.loom"
+    if [[ "$nolib_case" == multiline ]]; then nolib_val='https://github.com/Kept/loom.git'; else nolib_val='/tmp/we"ird/loom'; fi
+    jq --arg r "$nolib_val" '.loom_version = "0.0.1" | .loom_source_remote = $r' \
+      "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json.tmp"
+    if [[ "$nolib_case" == multiline ]]; then
+      jq -r '.loom_source_remote' "$nolib_target/.loom/install-metadata.json.tmp" >/dev/null
+      # jq's pretty output already puts the value on the same line; force the next-line shape.
+      sed 's/"loom_source_remote": /"loom_source_remote":\n    /' "$nolib_target/.loom/install-metadata.json.tmp" > "$nolib_target/.loom/install-metadata.json"
+    else
+      cp "$nolib_target/.loom/install-metadata.json.tmp" "$nolib_target/.loom/install-metadata.json"
+    fi
+    rm -f "$nolib_target/.loom/install-metadata.json.tmp"
+    printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+    git -C "$nolib_target" add -f .loom/install-metadata.json
+    git -C "$nolib_target" commit -qm "Install before resync"
+    (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib-$nolib_case.log" 2>&1) || true
+    if jq -e --arg v "$stamp_version" --arg r "$nolib_val" '.loom_version == $v and .loom_source_remote == $r' \
+      "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+      pass "(#16118) resync without lib keeps loom_source_remote ($nolib_case)"
+    else
+      fail "(#16118) resync without lib changed loom_source_remote ($nolib_case): $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+    fi
+  done
+
+  # (#16118 review 3) Host-root HTTPS URLs with userinfo never reach the stamp.
+  for userinfo_url in 'https://user:s3cret@example.com' 'https://user:s3cret@example.com/'; do
+    got="$(bash -c 'source "$1"; normalize_source_remote "$2"' _ "$DEFAULTS_DIR/scripts/lib/source-remote.sh" "$userinfo_url")"
+    if [[ -z "$got" ]]; then
+      pass "(#16118) normalize_source_remote drops host-root userinfo URL ($userinfo_url)"
+    else
+      fail "(#16118) normalize_source_remote leaked userinfo for $userinfo_url: $got"
+    fi
+  done
+
   for target in "$quick_target" "$full_target" "$resync_target"; do
     if jq -e --arg floor "$stamp_floor" '$floor != "" and .requires_daemon == $floor' \
       "$target/.loom/install-metadata.json" >/dev/null; then
