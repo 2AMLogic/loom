@@ -296,6 +296,42 @@ impl Journal {
             },
         )
     }
+    /// Add `attributes` to the open span `context` names, when it is still
+    /// open and is `name` (Issue #15418: a seat drawn inside the adapter
+    /// reaches the `loom.runtime.run` span the launcher opened before it).
+    ///
+    /// A span's `Started` entry is its mutable state until it completes, so
+    /// this appends that entry again with the attributes folded in — the same
+    /// record shape every reader already handles, with no new entry type an
+    /// older binary would choke on. Readers fold a span's entries in order
+    /// ([`Self::active_entries`]) and [`Self::drain`] exports only
+    /// completions, so the re-appended entry is invisible to export and the
+    /// next [`Self::finish`] of the span carries the attributes.
+    ///
+    /// A completed span is final: it is left alone and `false` is returned, as
+    /// for a span this journal does not hold open under that name.
+    pub fn annotate_active(
+        &self,
+        context: &TraceContext,
+        name: SpanName,
+        attributes: &TraceAttributes,
+    ) -> Result<bool> {
+        let mut file = self.lock()?;
+        let Some(mut span) = Self::active_entries(Self::entries(&mut file)?)
+            .into_iter()
+            .find(|span| span.record.context == *context && span.record.name == name)
+        else {
+            return Ok(false);
+        };
+        span.record.attributes.extend(
+            attributes
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        span.record = span.record.bounded();
+        Self::append(&mut file, &Entry::Started(span))?;
+        Ok(true)
+    }
     /// Every completed span still in the journal (drained or not), oldest
     /// first.
     pub fn completed(&self) -> Result<Vec<SpanRecord>> {

@@ -2479,7 +2479,7 @@ Tokens, providers and pools (Issues #8908, #8931):
 | `loom.pool.hold` span | own root trace (derived from `loom.pool.hold.pool` + hold start) | `loom.pool.hold.pool` (16-hex SHA-256 prefix of the pool directory — the pool's identity, never its path), `loom.pool.hold.post_mortem` (`true` when a real token-selection death armed it), `loom.pool.hold.accounts` | one work-finder pool dispatch hold, from arming to clearing. A hold still armed when the daemon stops emits no span |
 | `loom.egress.requests` / `.tokens` / `.latency` / `.ttft` | delta `Sum` | `{request}` / `{token}` / `s` / `s`; labels `provider`, `account` (the seat), `model`, `role`, `outcome` (`ok`/`error`), `reason` (classified code on an error), plus `kind` (`input`/`output`/`cache_read`/`cache_write`) on `.tokens` | egress-proxy observe mode (#11300), default off: one set per proxied provider request. Counts and classified codes only, never a body or credential |
 | `loom.egress.request` span | own root trace (derived from launch id, start, sequence) | `loom.egress.{seat,tap,profile,launch_id,status,latency_ms,ttft_ms,error_code,stream}`, `loom.runtime`, `loom.role`, `loom.issue`, `loom.pr_number`, `loom.sweep_id`, `loom.model`, `loom.tokens.*` | the per-request record behind the metrics above, carrying the ids too high-cardinality for a label |
-| `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled`); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No cost attributes for a model the rate card does not know (never a Sonnet fallback). Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
+| `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `llm.account` (the seat every run it covers agrees on, see [Pool seat](#pool-seat-15291-15418)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled`); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No cost attributes for a model the rate card does not know (never a Sonnet fallback). Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
 | `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session — or, for a Claude tick, the attributable transcript — recorded no tokens in the window), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — a Claude tick whose scan found no attributable transcript, #15911; Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant); `loom.usage.scope`, `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known; a run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
 
 Guard denies (Issue #11582):
@@ -2602,8 +2602,9 @@ when that launch is established — otherwise they say `unknown`:
   never borrowed.
 
 Count `unknown` separately — never as `api` nor as `subscription`. Only this
-closed vocabulary and the profile name are emitted: no key value, account
-name or token path. Sum metered spend per day with
+closed vocabulary and the profile name are emitted by these three attributes:
+no key value or token path. (The account name rides its own key,
+[`llm.account`](#pool-seat-15291-15418).) Sum metered spend per day with
 `llm.billing = api` grouped by `llm.provider.profile`.
 
 A trace can hold both scopes for one `loom.sweep_id`. **Total per `loom.sweep_id` from its
@@ -2631,6 +2632,49 @@ recorded with (it names its own `loom.pricing.verified_on`).
 `reason` is a closed enum and `provider` is a fixed literal or a pool
 namespace that must be a short `[a-z0-9_-]` token (anything else is
 `other`), so no account name, key or log text reaches a label.
+
+#### Pool seat (#15291, #15418)
+
+`loom.runtime.run`, the accepted `loom.runtime.preflight` and every
+`loom.runtime.usage` span name the pool seat the launch ran on, so runs,
+failures and usage can be counted per seat instead of per provider:
+
+| Attribute | Values | Notes |
+|---|---|---|
+| `llm.account` | a validated account name (`agent-2`, `zai-seat-7`, …) | Present whenever the launch resolved a pool seat. |
+| `loom.codex.account` | the identical value | Codex only: #15291's original key, kept as a transition alias. |
+
+The value is the seat **resolved for the child**, never a name the launcher
+merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
+(the `zai-*` profiles) all ride the one key. It is emitted only when the name
+passes the conservative account charset the egress proxy accepts; otherwise the
+key is absent, never redacted or rewritten. No key, token or path is emitted
+under either key.
+
+Where each runtime's seat is resolved:
+
+- **Codex** and an **API-key pool profile** (any profile with a
+  `credentialPool`) resolve in the launcher before the spans open, so all
+  three span types carry the seat.
+- **Claude** draws its token inside `spawn-claude.sh`, after the launcher has
+  accepted the preflight and opened the run span. The draw itself carries the
+  seat back to the open run span (`loom-daemon tokens select`, marked
+  `LOOM_TOKENS_SELECT_FOR_LAUNCH=1` by the adapter) and usage inherits it from
+  there; the preflight closed before the draw and carries none, unless the
+  caller pinned the launch to an account (`LOOM_SPAWN_NO_EXPORT`, or an
+  explicit `CLAUDE_CODE_OAUTH_TOKEN`).
+- A launch that resolved no seat — a harness on its own auth store, an LLM
+  gateway route, an unresolved runtime — carries no key on any span.
+
+A `loom.runtime.usage` span totals several launches and cannot split them, so
+it carries a seat only when every run it covers names the same one; mixed or
+none is absent, never one launch's seat. A seat swapped mid-run (the egress
+proxy's and `claude-wrapper.sh`'s rotation) is not reflected: the run span
+names the seat the launch resolved, and the rotation shows on the
+`loom.egress.request` span's `loom.egress.seat` and the
+`# LOOM_EGRESS_PROXY_ROTATION` log line. A pool-exhausted refusal draws no
+seat and carries none; a seat-refused Codex tick (`session-down`,
+`session-mount-stale`) names its seat under the Codex key only.
 
 ### `queue.snapshot`
 

@@ -9,6 +9,20 @@ use anyhow::{anyhow, Result};
 
 use super::resolve_tokens_workspace;
 use crate::shell_quote::shell_quote;
+use std::path::Path;
+
+/// Set by `spawn-claude.sh` on the one `tokens select` that draws a launch's
+/// seat (#15418), so that draw is carried back to the launch's open
+/// `loom.runtime.run` span. Only the adapter's own launch-time call sets it:
+/// a manual `tokens select`, and `claude-wrapper.sh`'s mid-run rotation
+/// reselect, draw a seat the launch did not start on and must not be recorded.
+const FOR_LAUNCH_ENV: &str = "LOOM_TOKENS_SELECT_FOR_LAUNCH";
+
+fn record_launch_seat(workspace: &Path, account: &str) {
+    if std::env::var_os(FOR_LAUNCH_ENV).is_some_and(|value| !value.is_empty()) {
+        crate::observability::llm_account::record_drawn_seat(workspace, "claude", account);
+    }
+}
 
 /// Parsed `tokens select` arguments. A struct rather than six positional
 /// parameters so the call site stays readable and a future flag cannot be
@@ -149,6 +163,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     };
     match selection {
         Ok(sel) => {
+            record_launch_seat(&ws, &sel.name);
             if export {
                 if no_key {
                     println!(

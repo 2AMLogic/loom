@@ -412,7 +412,7 @@ pub fn admission_attributes(outcome: &crate::role_runner::RoleTickOutcome) -> Tr
 /// #15291: the seat a Codex session refusal names, beside its admission reason.
 fn insert_refused_seat(attrs: &mut TraceAttributes, reason: &str) {
     if let Some(seat) = crate::role_tick_telemetry::session_refusal_account(reason) {
-        attrs.insert(super::codex_seat::KEY.into(), seat.to_owned());
+        attrs.insert(super::llm_account::CODEX_KEY.into(), seat.to_owned());
     }
 }
 
