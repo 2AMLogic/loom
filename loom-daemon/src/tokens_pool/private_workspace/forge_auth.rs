@@ -1784,6 +1784,10 @@ mod tests {
         // The managed checkout's own copy has no sidecar (its age is
         // unknown): the primary root's fresh, dated writer still wins.
         let undated_copy = owner_dir(seat.path(), "acme-14936", None);
+        // Pin both publication times: the winner must not depend on write
+        // order or filesystem mtime granularity.
+        stamp_hosts_yml(&undated_copy, t0());
+        stamp_hosts_yml(&fresh, t1());
         *seen.borrow_mut() = None;
         let auth =
             ExecAuth::resolve_with_root(seat.path(), repo, &none, &read, Some(primary.path()));
