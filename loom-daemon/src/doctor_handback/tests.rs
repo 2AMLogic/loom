@@ -48,6 +48,10 @@ struct Fake {
     marker_seen: bool,
     /// The head becomes this right after the hand-back's add.
     head_after_add: Option<&'static str>,
+    /// The head each successive read returns, before falling back to `head`.
+    head_by_read: Vec<&'static str>,
+    /// The heads [`Forge::pushed_head`] reported, in order.
+    confirmed: Vec<String>,
     reads: usize,
     reads_fail_from: Option<usize>,
     calls: Vec<String>,
@@ -88,10 +92,18 @@ impl Forge for Fake {
         if self.reads_fail_from.is_some_and(|n| self.reads >= n) {
             return None;
         }
+        let head_sha = if self.head_by_read.is_empty() {
+            self.head.clone()
+        } else {
+            self.head_by_read.remove(0).to_string()
+        };
         Some(Snapshot {
             labels: self.labels.clone(),
-            head_sha: self.head.clone(),
+            head_sha,
         })
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed.push(head.to_string());
     }
     fn add(&mut self, label: &str) -> bool {
         self.calls.push(format!("add {label}"));
@@ -1000,4 +1012,117 @@ fn the_pure_claim_time_check_answers_the_edge_cases() {
     // An unparsable timestamp fails closed.
     let bad = marker("not-a-date", "2026-11-16T10:00:00Z", PUSHED, "changes-requested");
     assert_eq!(rejection_precedes_claim(&[bad], PUSHED, claim), None);
+}
+
+// --- the pushed head (#16102): the forge-confirmed head the step's record
+// journals, reported through `Forge::pushed_head` --------------------------------
+
+/// The outcomes reached only past the head check report the head a read
+/// returned, in the forge's spelling: it string-equals the `--sha` a verdict
+/// journals, never the agent's `--expected-head-sha` casing.
+#[test]
+fn a_handed_back_pr_reports_the_re_read_head_as_the_pushed_one() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    assert_eq!(run(&mut f, &PUSHED.to_uppercase()), Outcome::HandedBack);
+    assert_eq!(f.confirmed, vec![PUSHED], "the forge's head, not the expected one's case");
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.after_add = vec!["loom:pr"];
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec!["loom:pr".into()]));
+    assert_eq!(f.confirmed, vec![PUSHED], "a race is still past the head check");
+}
+
+/// `AlreadyAdvanced` passed the head check on the pre-read; the release's
+/// re-read only confirms the claim. A head that moved in between is a later
+/// push, never the repaired one.
+#[test]
+fn an_already_advanced_pr_reports_the_pre_read_head_however_the_release_read_moves() {
+    let mut f = Fake::new(&[CLAIM, QUEUE], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::AlreadyAdvanced(vec![QUEUE.into()]));
+    assert_eq!(f.confirmed, vec![PUSHED]);
+    let mut f = Fake::new(&[CLAIM, QUEUE], PUSHED);
+    f.head_by_read = vec![PUSHED, OTHER];
+    assert_eq!(run(&mut f, PUSHED), Outcome::AlreadyAdvanced(vec![QUEUE.into()]));
+    assert_eq!(f.confirmed, vec![PUSHED], "the confirmed head, not the later read's");
+}
+
+/// Nothing is a pushed head when none was confirmed: no head check ran
+/// (`ClaimLost`), the head is not the pushed SHA (`HeadMoved`, before or
+/// during the write), or the hand-back failed.
+#[test]
+fn no_pushed_head_is_reported_when_the_head_was_not_confirmed_or_nothing_held() {
+    let mut f = Fake::new(&[CHANGES], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::ClaimLost);
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], OTHER);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HeadMoved(OTHER.into()));
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.head_after_add = Some(OTHER);
+    assert!(matches!(run(&mut f, PUSHED), Outcome::HeadMoved(_)));
+    assert!(f.confirmed.is_empty(), "the re-read found another head");
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.fail_add = true;
+    assert!(matches!(run(&mut f, PUSHED), Outcome::Failed(_)));
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.reads_fail_from = Some(1);
+    assert!(matches!(run(&mut f, PUSHED), Outcome::Failed(_)));
+    assert!(f.confirmed.is_empty());
+}
+
+/// A head the re-read confirmed on a hand-back that then did not hold: the
+/// forge is told the head (it was), and the `Failed` outcome alone keeps it
+/// out of the journal.
+#[test]
+fn a_confirmed_head_on_a_failed_hand_back_is_not_at_the_pushed_head() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.after_add = vec!["loom:pr"];
+    f.fail_remove = vec![CLAIM];
+    let out = run(&mut f, PUSHED);
+    assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+    assert_eq!(f.confirmed, vec![PUSHED], "the re-read did confirm the head");
+    assert!(!out.at_pushed_head());
+}
+
+/// #13936: a same-SHA hand-back pushed nothing, so there is no repaired head
+/// to name, even though the head check passed.
+#[test]
+fn a_same_sha_hand_back_reports_no_pushed_head() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = Some(true);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert!(f.confirmed.is_empty(), "no push, no repaired head");
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T10:00:00Z",
+        PUSHED,
+    )]);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert!(f.confirmed.is_empty());
+}
+
+/// The outcomes that journal a head, and the ones that never do.
+#[test]
+fn only_the_outcomes_past_the_head_check_are_at_the_pushed_head() {
+    for at in [
+        Outcome::HandedBack,
+        Outcome::HeldReview,
+        Outcome::AlreadyAdvanced(vec![QUEUE.into()]),
+        Outcome::Raced(vec!["loom:pr".into()]),
+    ] {
+        assert!(at.at_pushed_head(), "{at:?}");
+    }
+    let io = std::io::Error::other("read-only");
+    for not in [
+        Outcome::NoHeldReview,
+        Outcome::ClaimLost,
+        Outcome::HeadMoved(PUSHED.into()),
+        Outcome::Failed("x".into()),
+        lock_held_outcome(7, Some(std::time::Duration::from_secs(41)), std::time::Duration::ZERO),
+        lock_unavailable_outcome(7, std::path::Path::new("/x"), &io),
+    ] {
+        assert!(!not.at_pushed_head(), "{not:?}");
+    }
 }

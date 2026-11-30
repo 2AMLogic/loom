@@ -455,6 +455,10 @@ struct GhHandback<'a> {
     /// `[github_auth]`), so a `FAILED` outcome names the call instead of a
     /// generic "could not be read".
     failure: Option<String>,
+    /// The pushed head the hand-back's logic confirmed from a read (#16102):
+    /// what the Doctor route journals once the outcome says the PR is on
+    /// review at it.
+    confirmed_head: Option<String>,
 }
 
 pub(crate) mod held_review;
@@ -505,6 +509,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
                 None
             }
         }
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed_head = Some(head.to_string());
     }
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
@@ -658,6 +665,29 @@ fn arm_deadline_watchdog(deadline_secs: Option<u64>) {
     });
 }
 
+/// Telemetry only (#16102): journal the head a Doctor-route hand-back
+/// confirmed, so the step's `doctor_step_v1` record names the repaired head.
+/// Only the outcomes reached past the head check
+/// ([`crate::doctor_handback::Outcome::at_pushed_head`]) and only when the
+/// logic reported one — a same-SHA hand-back (#13936) pushed nothing.
+/// `--recover-held` is the staleness guard's call from outside any Doctor
+/// step (`verdict-staleness-guard.sh`), so its `HeldReview` journals nothing:
+/// an `Applied` line would read as that run's own write on the PR. No forge
+/// call; a no-op outside a journaled run.
+fn journal_handback(
+    pr: u64,
+    outcome: &crate::doctor_handback::Outcome,
+    confirmed_head: Option<&str>,
+    recover_held: bool,
+) {
+    if recover_held || !outcome.at_pushed_head() {
+        return;
+    }
+    if let Some(head) = confirmed_head {
+        crate::observability::pick_journal::record_handback(pr, head);
+    }
+}
+
 /// `forge doctor-handback` (#9388). Held under the per-PR verdict lock so a
 /// same-host `post-verdict.sh` cannot interleave; the re-read covers other hosts.
 /// Self-bounded (#14165): every forge call has a per-call deadline, the lock
@@ -707,12 +737,14 @@ pub(crate) fn doctor_handback(
             };
             unpublish_held_lock();
             let _ = std::fs::remove_dir(&lock);
-            match (outcome, forge.failure) {
+            let outcome = match (outcome, forge.failure) {
                 (hb::Outcome::Failed(why), Some(named)) => {
                     hb::Outcome::Failed(format!("{why}; {named}"))
                 }
                 (outcome, _) => outcome,
-            }
+            };
+            journal_handback(pr, &outcome, forge.confirmed_head.as_deref(), recover_held);
+            outcome
         }
         Err(LockError::Held(holder_age)) => hb::lock_held_outcome(pr, holder_age, wait),
         Err(LockError::Unavailable(err)) => hb::lock_unavailable_outcome(pr, &lock, &err),
@@ -953,6 +985,67 @@ mod lock_tests {
         let line = crate::doctor_handback::deadline_exceeded_line(300);
         assert!(line.starts_with(crate::doctor_handback::SENTINEL), "{line}");
         assert!(line.contains("deadline of 300s"), "{line}");
+    }
+}
+
+/// #16102: the Doctor route journals the head its hand-back confirmed, for
+/// the outcomes reached only past the head check; nothing else does.
+#[cfg(test)]
+mod handback_journal_tests {
+    use super::*;
+    use crate::doctor_handback::Outcome;
+    use crate::observability::pick_journal::{self, JournalEntry};
+
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+
+    fn journaled(f: impl FnOnce()) -> Vec<JournalEntry> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        pick_journal::set_test_journal(Some(path.clone()));
+        f();
+        pick_journal::set_test_journal(None);
+        pick_journal::parse(&std::fs::read_to_string(&path).unwrap_or_default())
+    }
+
+    #[test]
+    fn the_doctor_route_journals_the_confirmed_head_for_the_four_confirmed_outcomes() {
+        for outcome in [
+            Outcome::HandedBack,
+            Outcome::HeldReview,
+            Outcome::AlreadyAdvanced(vec!["loom:review-requested".into()]),
+            Outcome::Raced(vec!["loom:pr".into()]),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(
+                matches!(
+                    entries.as_slice(),
+                    [JournalEntry::Applied { number: 7, is_pr: true, action, by, head_sha: Some(sha), .. }]
+                        if action == "handed_back" && by == "doctor-handback" && sha == HEAD
+                ),
+                "{outcome:?}: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_else_journals_a_hand_back() {
+        for outcome in [
+            Outcome::NoHeldReview,
+            Outcome::ClaimLost,
+            Outcome::HeadMoved(HEAD.into()),
+            Outcome::Failed("lock held: another verdict on PR #7".into()),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // The staleness guard's `--recover-held` runs outside any Doctor step.
+        for outcome in [Outcome::HandedBack, Outcome::HeldReview] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), true));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // No head the logic confirmed: a same-SHA hand-back pushed nothing.
+        let entries = journaled(|| journal_handback(7, &Outcome::HandedBack, None, false));
+        assert!(entries.is_empty(), "{entries:?}");
     }
 }
 
