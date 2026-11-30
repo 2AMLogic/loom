@@ -110,7 +110,9 @@ loom_source_remote_url() {
     canonicalize_source_remote "$(normalize_source_remote "$url")" "$path"
     return 0
   fi
-  printf '%s' "$url"
+  # No normalizer: the raw origin can carry HTTPS userinfo (a token) into the
+  # tracked metadata, so record the "unknown remote" value instead.
+  return 0
 }
 
 # The install-metadata.json `requires_daemon` line for the source tree at

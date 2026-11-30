@@ -3509,17 +3509,21 @@ restamp_metadata() {
     else
         # #14222: resolve a transferred origin only when refreshing the stamp.
         # The no-op path preserves loom_source_remote and needs no forge lookup.
-        remote="$(canonicalize_source_remote "$remote")" || remote_rc=$?
-        # #16127: when the forge lookup produced no clean answer (rc 3), prefer
-        # the already-tracked loom_source_remote if it differs only in owner
-        # (same host and repo name) so a host with a stale pre-transfer origin
-        # does not revert a canonical value across hosts. Normalize the tracked
-        # value first so embedded userinfo is never re-stamped.
-        if [[ "$remote_rc" -eq 3 ]]; then
-            prev_remote="$(sed -n 's/.*"loom_source_remote"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
-            prev_remote="$(normalize_source_remote "$prev_remote")"
-            if remote_same_host_and_repo "$prev_remote" "$remote"; then
-                remote="$prev_remote"
+        # Guarded like the lookup above: a missing lib keeps the recorded remote.
+        if declare -F canonicalize_source_remote >/dev/null 2>&1; then
+            remote="$(canonicalize_source_remote "$remote")" || remote_rc=$?
+            # #16127: when the forge lookup produced no clean answer (rc 3),
+            # prefer the already-tracked loom_source_remote if it differs only
+            # in owner (same host and repo name) so a host with a stale
+            # pre-transfer origin does not revert a canonical value across
+            # hosts. Normalize the tracked value first so embedded userinfo is
+            # never re-stamped.
+            if [[ "$remote_rc" -eq 3 ]]; then
+                prev_remote="$(sed -n 's/.*"loom_source_remote"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
+                prev_remote="$(normalize_source_remote "$prev_remote")"
+                if remote_same_host_and_repo "$prev_remote" "$remote"; then
+                    remote="$prev_remote"
+                fi
             fi
         fi
     fi
