@@ -18,6 +18,47 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16012**: fix: arm the ci_wait hold on a ci_pending refuse in the captain table
+- **PR #16034**: test: isolate resync daemon-binary fixtures from CARGO_TARGET_DIR
+- **PR #16030**: docs: document the primary-checkout guard's doc-only allowed shapes
+- **PR #16035**: test: pin .ranking mtimes in the fleet_dispatch cycle record test
+- **PR #16031**: fix: hold on missed key wordings in the ratification pair detector
+- **PR #15071**: feat: relay private-seat preparation Git reads through the fleet gateway
+- **PR #16026**: fix: settle every root that deferred to an in-flight seat walk
+- **PR #15411**: Gate private-clone sealed admission on the session image's own capabilities
+- **PR #16024**: docs(merge-pr): condition --no-cleanup-primary caveat on a daemon
+- **PR #15985**: feat: hold a PR for the operator after N no-change review passes at one head
+- **PR #16020**: docs: scope merge-pr --help no-cleanup caveats to a running daemon
+- **PR #16017**: test(resync): make (m)-(m3) host-independent, pin the #8961 hand-off
+- **PR #15133**: feat: read Builder claim and split-parent evidence from Gitea
+- **PR #15501**: fix: allow quoted documentation in the primary-checkout guard
+- **PR #15577**: fix: spool --list output of the lib test binary when stdout is a pipe
+- **PR #16015**: fix: report failed forge.githubApp reads in github-app-token.sh
+- **PR #15564**: fix: merge-redirect lexer catches assembled and piped merge commands (#15525)
+- **PR #16014**: refactor: retire the orphaned merge-admission-telemetry.sh surface
+- **PR #15429**: fix: recognize explicit merge-ratification denials and deferrals
+- **PR #16010**: perf: match first non-whitespace char in Guide provenance checks
+- **PR #16013**: docs: replace stale release range in worker_spawn handoff comment
+- **Issue #15981** (closed): fleet-dispatch captain: a refuse with reason ci_pending should arm the ci_wait hold, not just drop the row
+- **Issue #16016** (closed): test-resync-installed.sh (#4280)/(#5294)/(#11323) fail on a worker once the build gate puts a loom-daemon in $CARGO_TARGET_DIR
+- **Issue #15996** (closed): Document the primary-checkout guard's documentation-only allowance in guard-hooks.md (#15487 follow-up)
+- **Issue #16023** (closed): Flaky test: the_per_account_cycle_record_fires_once_per_cycle depends on sub-second .ranking mtime
+- **Issue #15456** (closed): Ratification reviewer-pair detector misses common key wordings (`two keys`, `both ratification keys`, `the EE and market keys`)
+- **Issue #15980** (closed): An eager pass that defers to a reaper-started seat walk never gets its verdict
+- **Issue #15397** (closed): Codex private-clone steps keep drawing seats with no recorded hook trust ('sealed'); 21% of Codex runs fail in seconds
+- **Issue #16019** (closed): merge-pr.sh header still says --no-cleanup-primary has no effect on the default GitHub path
+- **Issue #15967** (closed): Bound Judge/Doctor re-dispatch on an unchanged PR: hold it for the operator, and park a repo whose CI is red
+- **Issue #15749** (closed): merge-pr --help still says --no-cleanup-* flags have no effect on GitHub's default path
+- **Issue #16008** (closed): test-resync-installed.sh (m) "missing source tree exits 1" fails on hosts with a modern loom-daemon (#8961 resync-payload fallback)
+- **Issue #14938** (closed): Gitea gap: forge check-claim and forge parent split-state are GitHub-only, blocking targeted Builder steps
+- **Issue #15487** (closed): Primary-checkout guard scans heredoc bodies as commands (#7923's inert-heredoc fix never reached it)
+- **Issue #15553** (closed): test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378
+- **Issue #15895** (closed): github-app-token.sh: the two loom_config_get fallbacks resolve again, unchecked, with no diagnostic
+- **Issue #15525** (closed): Merge redirect misses executing commands with the daemon installed; run the full workflow-guard suite in native CI
+- **Issue #15935** (closed): Remove orphaned merge-admission-telemetry.sh, its CI test suite, and stale §5c docs (~690 LOC)
+- **Issue #15377** (closed): Ratification detector holds a record that says merging does NOT ratify it (STATUS + CLAUSE ignore negation)
+- **Issue #15976** (closed): Reduce Bash whitespace scanning in Guide work-plan provenance checks
+- **Issue #16007** (closed): Stale 0.20.41–0.20.43 range in worker_spawn AGY_WORKER_DAEMON_BIN_ENV doc comment
 - **PR #15773**: fix(guard): skip real-checkout upstream checks in consumer installs
 - **Issue #15758** (closed): resync-installed.sh: manifest prune and the installed-file-writes test both miss consumer-install surfaces
 
