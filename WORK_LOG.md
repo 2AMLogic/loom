@@ -18,6 +18,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16104**: feat: journal doctor-handback's confirmed head onto doctor_step_v1
+- **Issue #16102** (closed): telemetry: `forge doctor-handback` journals no head, so `doctor_step_v1.head_sha` never names the repaired head
 - **PR #16101**: docs(check-claim): state the GitHub bound and Gitea's per-leg read costs
 - **Issue #15162** (closed): Gitea claim probe: open-PR leg drops GitHub's feature/issue-N head widening, and walks every pull
 - **PR #16099**: fix: require X-Total-Count on the Gitea claim probe's comments read
