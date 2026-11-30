@@ -289,8 +289,10 @@ for g in "$JGATE" "$DGATE" "$JSGATE" "$DSGATE"; do
     assert_contains "$g" 'chore: resync installed Loom surfaces' "each gate carries the title trigger"
 done
 # The gates stay small: the body lives in the shared file, not in the roles.
-assert_eq 0 "$([[ "$(wc -l <<<"$(section_of "$JUDGE_MD" "$JUDGE_SECTION")")" -le 12 ]]; echo $?)" "the Judge gate stays a few lines (load-gated, not always-loaded)"
-assert_eq 0 "$([[ "$(wc -l <<<"$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")")" -le 12 ]]; echo $?)" "the Doctor gate stays a few lines (load-gated, not always-loaded)"
+JUDGE_GATE_LINES=$(wc -l <<<"$(section_of "$JUDGE_MD" "$JUDGE_SECTION")")
+assert_eq yes "$( ((JUDGE_GATE_LINES <= 12)) && echo yes || echo no )" "the Judge gate stays a few lines (load-gated, not always-loaded)"
+DOCTOR_GATE_LINES=$(wc -l <<<"$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")")
+assert_eq yes "$( ((DOCTOR_GATE_LINES <= 12)) && echo yes || echo no )" "the Doctor gate stays a few lines (load-gated, not always-loaded)"
 assert_eq 1 "$(grep -c '^\*\*Load when\*\*' "$SHARED_MD")" "the shared file states its load trigger once"
 assert_eq 1 "$(grep -cF '## Judge: approve' "$SHARED_MD")" "the shared file has one Judge disposition"
 assert_eq 1 "$(grep -cF '## Doctor: hand back with no push' "$SHARED_MD")" "the shared file has one Doctor disposition"
