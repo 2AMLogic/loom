@@ -30,7 +30,14 @@
 #   (l2) symlinked SOURCE file -> resolved to its content (not a copied link),
 #        appears in the per-file report (updated/unchanged), destination-side
 #        symlink protection (l) is unaffected (#5222)
-#   (m) recorded loom_source gone -> clear error, exit 1
+#   (m) recorded loom_source gone -> clear error, exit 1 (the #8961 daemon
+#       fallback neutralized on that invocation only, #16008)
+#   (m2) .loom/loom-source-path -> nonexistent directory: same error, exit 1
+#   (m3) .loom/loom-source-path -> existing-but-empty tree: same error, never
+#        a false "already in sync" (#6780)
+#   (m4) the #8961 rung (m) neutralizes, pinned positively: with a capable
+#        loom-daemon resolved, a source-less repo is handed to
+#        `resync-payload --workspace <repo>` (#16008)
 #   (n) metadata re-stamp -> loom_version/loom_commit/last_resync present after apply
 #   (#6032) re-stamp also STRIPS a legacy loom_source field, on both the jq
 #       and (jq-unavailable) python3 fallback code paths; a fixture with no
@@ -58,7 +65,8 @@
 #       an update; a retired entry with no installed counterpart is a no-op
 #   (x2) the single-file consumer-install docs (#5264) with their defaults/
 #       source gone are not copied: listed -> a clean removal (exit 0, no
-#       "failed to copy", no PARTIAL REFRESH); unlisted -> left on disk (#15765)
+#       "failed to copy", no PARTIAL REFRESH); unlisted -> left on disk (#15765;
+#       .loom/README.md, whose source is defaults/.loom-README.md, #16001)
 # Untracked-.loom/-path remedy classification (#5983, #6613):
 #   (y) an untracked-and-unignored path under a pure-copy surface
 #       (.loom/hooks|scripts|roles|docs|runtimes|bin/) that still exists under
@@ -142,6 +150,9 @@ export GIT_COMMITTER_NAME="test" GIT_COMMITTER_EMAIL="test@example.com"
 #   defaults/.claude/commands/loom/x.md  -> .claude/commands/loom/x.md (drift)
 #   defaults/.claude/README.md           -> .claude/README.md (drift, #5264)
 #   defaults/.github/CONFIGURATION.md    -> .github/CONFIGURATION.md (drift, #5264)
+#   defaults/.loom-README.md             -> .loom/README.md (drift, #15718; note
+#                                            the source name differs from the
+#                                            destination)
 #   .loom/roles/custom-role.md           (repo-specific, no defaults/ counterpart)
 #   package.json ("version": "9.9.9")    (loom_version source for re-stamp)
 #   .loom/install-metadata.json          (re-stamp target; loom_source -> $repo)
@@ -197,6 +208,11 @@ make_fixture() {
     printf 'CLAUDE-README-OLD\n' > "$repo/.claude/README.md"
     printf 'CONFIGURATION-NEW\n' > "$repo/defaults/.github/CONFIGURATION.md"
     printf 'CONFIGURATION-OLD\n' > "$repo/.github/CONFIGURATION.md"
+
+    # `.loom/README.md` (#15718): the same shape, installed from a source whose
+    # name differs from the destination's.
+    printf 'LOOM-README-NEW\n' > "$repo/defaults/.loom-README.md"
+    printf 'LOOM-README-OLD\n' > "$repo/.loom/README.md"
 
     # Version source + metadata re-stamp target.
     printf '{\n  "version": "9.9.9"\n}\n' > "$repo/package.json"
@@ -402,7 +418,7 @@ if [[ $RC -eq 2 ]]; then
 else
     fail "(i) --dry-run did not exit 2 across widened surfaces (got $RC)"
 fi
-for surf in "roles/builder.md" "docs/troubleshooting.md" "bin/loom" "commands/loom/builder.md" ".claude/README.md" ".github/CONFIGURATION.md"; do
+for surf in "roles/builder.md" "docs/troubleshooting.md" "bin/loom" "commands/loom/builder.md" ".claude/README.md" ".github/CONFIGURATION.md" ".loom/README.md"; do
     if grep -q "$surf" <<<"$OUT"; then
         pass "(i) --dry-run reports drift for $surf"
     else
@@ -443,6 +459,11 @@ if [[ "$(cat "$REPO/.github/CONFIGURATION.md")" == "CONFIGURATION-NEW" ]]; then
 else
     fail "(i) .github/CONFIGURATION.md not resynced (#5264)"
 fi
+if [[ "$(cat "$REPO/.loom/README.md")" == "LOOM-README-NEW" ]]; then
+    pass "(i) .loom/README.md resynced from defaults/.loom-README.md (#15718)"
+else
+    fail "(i) .loom/README.md not resynced (#15718)"
+fi
 # second run is a clean no-op across the widened surfaces too
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
 RC=$?
@@ -450,6 +471,11 @@ if [[ $RC -eq 0 ]] && grep -q "Already in sync" <<<"$OUT"; then
     pass "(i) widened surfaces idempotent (second run already in sync)"
 else
     fail "(i) widened surfaces not idempotent (rc=$RC)"
+fi
+if grep -q 'unchanged \.loom/README\.md' <<<"$OUT"; then
+    pass "(i) .loom/README.md in sync on the second run (#15718)"
+else
+    fail "(i) .loom/README.md not reported unchanged on the second run (#15718)"
 fi
 
 # --- (j) local-only custom role survives -------------------------------------
@@ -478,22 +504,23 @@ else
     fail "(k) pinned roles/builder.md was overwritten despite resync-ignore"
 fi
 
-# --- (k2) .claude/README.md / .github/CONFIGURATION.md are gated on the ------
-#          destination already existing (never force-populated, #5264)
+# --- (k2) .claude/README.md / .github/CONFIGURATION.md / .loom/README.md are
+#          gated on the destination already existing (never force-populated,
+#          #5264, #15718)
 echo "Test group 9b: single-file docs are not force-created for a consumer that never had them"
 REPO="$(make_fixture)"
-# make_fixture git-tracks both files (its `git add -A && git commit`), so a bare
-# `rm -f` would NOT simulate "a consumer that never had them" — it leaves a
-# *deleted-but-tracked* path that `git status --porcelain` reports as pending
+# make_fixture git-tracks these files (its `git add -A && git commit`), so a
+# bare `rm -f` would NOT simulate "a consumer that never had them" — it leaves
+# a *deleted-but-tracked* path that `git status --porcelain` reports as pending
 # dirt (` D .claude/README.md`). resync-installed.sh's dirty-tree hint
 # (suggest_commit_if_resync_only_dirt) then lists that path in its `git add`
 # suggestion, which the "not reported at all" assertion below greps for and
 # trips on. Drop the files from the index *and* the worktree and commit the
 # removal, so the fixture is genuinely a repo that never received them.
-git -C "$REPO" rm -q -- .claude/README.md .github/CONFIGURATION.md >/dev/null 2>&1
+git -C "$REPO" rm -q -- .claude/README.md .github/CONFIGURATION.md .loom/README.md >/dev/null 2>&1
 git -C "$REPO" commit -qm "consumer install without the single-file docs" >/dev/null 2>&1
-if [[ -z "$(git -C "$REPO" status --porcelain -- .claude/README.md .github/CONFIGURATION.md)" ]]; then
-    pass "(k2) fixture precondition: both single-file docs are absent AND untracked"
+if [[ -z "$(git -C "$REPO" status --porcelain -- .claude/README.md .github/CONFIGURATION.md .loom/README.md)" ]]; then
+    pass "(k2) fixture precondition: the single-file docs are absent AND untracked"
 else
     fail "(k2) fixture precondition: single-file docs still show as pending git changes"
 fi
@@ -509,10 +536,79 @@ if [[ ! -e "$REPO/.github/CONFIGURATION.md" ]]; then
 else
     fail "(k2) .github/CONFIGURATION.md was force-created despite being absent"
 fi
-if ! grep -q "\.claude/README\.md" <<<"$OUT" && ! grep -q "\.github/CONFIGURATION\.md" <<<"$OUT"; then
+if [[ ! -e "$REPO/.loom/README.md" ]]; then
+    pass "(k2) .loom/README.md not force-created when absent (#15718)"
+else
+    fail "(k2) .loom/README.md was force-created despite being absent (#15718)"
+fi
+if ! grep -q "\.claude/README\.md" <<<"$OUT" && ! grep -q "\.github/CONFIGURATION\.md" <<<"$OUT" && ! grep -q "\.loom/README\.md" <<<"$OUT"; then
     pass "(k2) absent single-file docs are not reported at all"
 else
     fail "(k2) absent single-file docs were unexpectedly reported"
+fi
+
+# --- (k4) .loom/resync-ignore pins .loom/README.md (#15718) ------------------
+echo "Test group 9d: .loom/resync-ignore pins .loom/README.md (#15718)"
+REPO="$(make_fixture)"
+printf 'LOOM-README-PINNED\n' > "$REPO/.loom/README.md"
+printf '.loom/README.md  # a local edit to the .loom guide\n' > "$REPO/.loom/resync-ignore"
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 ]] && grep -q 'skipped   \.loom/README\.md' <<<"$OUT" && grep -qi 'pinned in \.loom/resync-ignore' <<<"$OUT"; then
+    pass "(k4) pinned .loom/README.md reported as skipped"
+else
+    fail "(k4) pinned .loom/README.md not reported skipped (rc=$RC)"
+fi
+if [[ "$(cat "$REPO/.loom/README.md")" == "LOOM-README-PINNED" ]]; then
+    pass "(k4) pinned .loom/README.md NOT overwritten"
+else
+    fail "(k4) pinned .loom/README.md was overwritten despite resync-ignore"
+fi
+
+# --- (k5) a symlinked .loom/README.md is skipped, never clobbered (#15718) ---
+echo "Test group 9e: symlinked .loom/README.md is skipped (dogfood safety, #15718)"
+REPO="$(make_fixture)"
+rm -f "$REPO/.loom/README.md"
+ln -s "../defaults/.loom-README.md" "$REPO/.loom/README.md"
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 ]] && grep -q 'skipped   \.loom/README\.md' <<<"$OUT" && grep -qi "symlink" <<<"$OUT"; then
+    pass "(k5) symlinked .loom/README.md reported as skipped"
+else
+    fail "(k5) symlinked .loom/README.md not reported skipped (rc=$RC)"
+fi
+if [[ -L "$REPO/.loom/README.md" ]]; then
+    pass "(k5) symlinked .loom/README.md left a symlink (not replaced by a copy)"
+else
+    fail "(k5) symlinked .loom/README.md was clobbered"
+fi
+
+# --- (k6) a run whose ONLY output is .loom/README.md is resync dirt, not -----
+#          foreign dirt, in the commit hint's allowlist (#15718)
+echo "Test group 9f: a run touching only .loom/README.md is classified as resync output (#15718)"
+REPO="$(make_fixture)"
+# Bring every surface in sync and commit it, then land a template fix the way
+# main does (a commit on defaults/), so the installed .loom/README.md is the
+# ONE thing the next run rewrites.
+(cd "$REPO" && bash "$SCRIPT" >/dev/null 2>&1) || true
+git -C "$REPO" add -A >/dev/null 2>&1
+git -C "$REPO" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
+printf 'LOOM-README-V2\n' > "$REPO/defaults/.loom-README.md"
+git -C "$REPO" add -A >/dev/null 2>&1
+git -C "$REPO" commit -qm "docs: fix the .loom README template" >/dev/null 2>&1
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+RC=$?
+dirty="$(git -C "$REPO" status --porcelain | tr '\n' ' ')"
+if [[ $RC -eq 0 ]] && [[ "$dirty" == *" M .loom/README.md "* ]]; then
+    pass "(k6) the run rewrote .loom/README.md, which is now pending dirt (status='$dirty')"
+else
+    fail "(k6) the run did not leave .loom/README.md as its output (rc=$RC, status='$dirty')"
+fi
+commit_line="$(grep -m1 'would be: git add ' <<<"$OUT")"
+if [[ -n "$commit_line" ]] && grep -qF -- '.loom/README.md' <<<"$commit_line"; then
+    pass "(k6) .loom/README.md is in the commit hint's allowlist (resync output, not foreign dirt)"
+else
+    fail "(k6) .loom/README.md was classified as foreign dirt, so no commit hint named it (rc=$RC)"
 fi
 
 # --- (l) symlinked install target is skipped, not clobbered ------------------
@@ -599,12 +695,20 @@ else
 fi
 
 # --- (m) recorded loom_source gone -> clear error, exit 1 --------------------
+# The #8961 rung right after resolve_defaults() hands a source-less repo to
+# `loom-daemon resync-payload` whenever a capable daemon resolves. On a
+# provisioned worker one does (on $PATH), so this run exited 0 and the group
+# failed (319/321) while CI, which has no built daemon, stayed green (#16008).
+# Point the resolver at a nonexistent binary on this invocation only: the rung
+# is skipped deterministically and the script's own error is what gets
+# asserted. The rung itself is pinned by (m4) below and by
+# test-resync-installed-payload-fallback.sh.
 echo "Test group 11: recorded loom_source moved/deleted errors clearly"
 REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"                       # no dogfood defaults/ tree
 rm -f "$REPO/.loom/loom-source-path"           # no source sidecar
 printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)" || RC=$?
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m) missing source tree exits 1"
 else
@@ -623,7 +727,10 @@ REPO="$(make_fixture)"
 rm -rf "$REPO/defaults"
 printf '%s/does-not-exist\n' "$REPO" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m): without it a provisioned host's daemon is
+# invoked here too, and only its refusal (no install metadata -> exit 1) leads
+# back to the error this group asserts.
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m2) nonexistent loom-source-path target exits 1"
 else
@@ -656,7 +763,8 @@ rm -rf "$STALE_SRC"
 mkdir -p "$STALE_SRC/defaults"   # exists, but no hooks/ or scripts/ under it
 printf '%s\n' "$STALE_SRC" > "$REPO/.loom/loom-source-path"
 rm -f "$REPO/.loom/install-metadata.json"
-RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
+# Same #8961 neutralization as (m) and (m2).
+RC=0; OUT="$(cd "$REPO" && LOOM_DAEMON_BIN=/nonexistent bash "$SCRIPT" --dry-run 2>&1)" || RC=$?
 if [[ $RC -eq 1 ]]; then
     pass "(m3) stale/empty source tree exits 1"
 else
@@ -671,6 +779,49 @@ if ! grep -qi "already in sync" <<<"$OUT"; then
     pass "(m3) stale/empty source tree never reports a false 'already in sync'"
 else
     fail "(m3) stale/empty source tree falsely reported 'already in sync'. Got: $OUT"
+fi
+
+# --- (m4) the #8961 rung (m) neutralizes, pinned positively: the SAME source-
+# less fixture with a capable `loom-daemon` resolved is handed to
+# `resync-payload --workspace <repo>` and the script exits with the daemon's
+# code (0). Deliberately a stub, never the host's daemon, so the result is the
+# same on a provisioned worker and in CI. The full hand-off contract (--dry-run
+# forwarded, exit codes carried, a refusal or an older daemon still ending in
+# (m)'s error) is test-resync-installed-payload-fallback.sh; this is its Case 1
+# co-located with (m) so the pair reads as one story (#16008). ----------------
+echo "Test group 11d: a capable loom-daemon takes the #8961 resync-payload hand-off for a source-less repo (#16008)"
+PAYLOAD_STUB_DIR="$WORKDIR/payload-stub"
+mkdir -p "$PAYLOAD_STUB_DIR"
+PAYLOAD_STUB="$PAYLOAD_STUB_DIR/loom-daemon"
+cat > "$PAYLOAD_STUB" <<'PAYLOAD_STUB_EOF'
+#!/usr/bin/env bash
+# Stand-in for a loom-daemon that has `resync-payload`: the --help probe
+# succeeds, a real invocation appends its argv to $PAYLOAD_STUB_LOG (one call
+# per line) and exits 0. Any other verb is unknown (exit 1).
+if [[ "${1:-}" == "resync-payload" ]]; then
+    [[ " $* " == *" --help "* ]] && exit 0
+    printf '%s\n' "$*" >> "$PAYLOAD_STUB_LOG"
+    exit 0
+fi
+exit 1
+PAYLOAD_STUB_EOF
+chmod +x "$PAYLOAD_STUB"
+REPO="$(make_fixture)"
+rm -rf "$REPO/defaults"                       # the (m) fixture, shape for shape
+rm -f "$REPO/.loom/loom-source-path"
+printf '{\n  "loom_source": "%s/gone"\n}\n' "$REPO" > "$REPO/.loom/install-metadata.json"
+PAYLOAD_STUB_LOG="$WORKDIR/payload-stub.log"; : > "$PAYLOAD_STUB_LOG"
+RC=0; OUT="$(cd "$REPO" && PAYLOAD_STUB_LOG="$PAYLOAD_STUB_LOG" LOOM_DAEMON_BIN="$PAYLOAD_STUB" bash "$SCRIPT" 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+    pass "(m4) source-less repo + capable loom-daemon exits 0 via the resync-payload hand-off"
+else
+    fail "(m4) source-less repo + capable loom-daemon did not exit 0 (got $RC). Got: $OUT"
+fi
+# The script hands the daemon the root git reports (a physical path), not $REPO.
+if [[ "$(cat "$PAYLOAD_STUB_LOG")" == "resync-payload --workspace $(git -C "$REPO" rev-parse --show-toplevel)" ]]; then
+    pass "(m4) loom-daemon invoked exactly once, with 'resync-payload --workspace <repo>'"
+else
+    fail "(m4) unexpected resync-payload argv. Got: $(cat "$PAYLOAD_STUB_LOG")"
 fi
 
 # --- (n) metadata re-stamp ---------------------------------------------------
@@ -2244,12 +2395,15 @@ fi
 # it printed "failed to copy" and reported PARTIAL REFRESH (exit 1) for a file
 # the retirement pass then removed anyway. The commit subject is a routine
 # install subject so the local-fix guard (#7864) does not mask the copy path.
+# .loom/README.md (#16001) is the third of the same kind, installed from
+# defaults/.loom-README.md; its block was gated on the destination only.
 make_retired_single_file_docs_repo() { # <repo> ; writes NO retired list
     rm -rf "$1"
     mkdir -p "$1/defaults/scripts" "$1/.loom/scripts" "$1/.claude" "$1/.github"
     git -C "$1" init -q
     printf 'CLAUDE-README-OLD\n' > "$1/.claude/README.md"
     printf 'CONFIGURATION-OLD\n' > "$1/.github/CONFIGURATION.md"
+    printf 'LOOM-README-OLD\n' > "$1/.loom/README.md"
     printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "loom_source": "%s",\n  "installed_files": []\n}\n' \
         "$1" > "$1/.loom/install-metadata.json"
     git -C "$1" add -A >/dev/null 2>&1
@@ -2259,7 +2413,7 @@ make_retired_single_file_docs_repo() { # <repo> ; writes NO retired list
 # listed in defaults/.loom-retired.list -> a clean removal, nothing "failed".
 RETIRED_REPO4="$WORKDIR/retired-repo-single-file-docs"
 make_retired_single_file_docs_repo "$RETIRED_REPO4"
-printf '.claude/README.md\n.github/CONFIGURATION.md\n' > "$RETIRED_REPO4/defaults/.loom-retired.list"
+printf '.claude/README.md\n.github/CONFIGURATION.md\n.loom/README.md\n' > "$RETIRED_REPO4/defaults/.loom-retired.list"
 git -C "$RETIRED_REPO4" add -A >/dev/null 2>&1
 git -C "$RETIRED_REPO4" commit -qm "chore: retire the single-file docs" >/dev/null 2>&1
 
@@ -2267,20 +2421,20 @@ git -C "$RETIRED_REPO4" commit -qm "chore: retire the single-file docs" >/dev/nu
 # whose source is gone (a plan that says both is self-contradictory).
 OUT="$(cd "$RETIRED_REPO4" && bash "$SCRIPT" --dry-run 2>&1)"
 RC=$?
-if [[ $RC -eq 2 ]] && grep -q "would remove.*\.claude/README\.md" <<<"$OUT" && grep -q "would remove.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) --dry-run previews both retired single-file docs as 'would remove' (exit 2)"
+if [[ $RC -eq 2 ]] && grep -q "would remove.*\.claude/README\.md" <<<"$OUT" && grep -q "would remove.*\.github/CONFIGURATION\.md" <<<"$OUT" && grep -q "would remove.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) --dry-run previews all three retired single-file docs as 'would remove' (exit 2)"
 else
-    fail "(#15765) --dry-run did not preview both retired single-file docs (rc=$RC)"
+    fail "(#15765, #16001) --dry-run did not preview all retired single-file docs (rc=$RC)"
 fi
-if ! grep -q "would update.*\.claude/README\.md" <<<"$OUT" && ! grep -q "would update.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) --dry-run does not plan an update of a single-file doc whose source is gone"
+if ! grep -q "would update.*\.claude/README\.md" <<<"$OUT" && ! grep -q "would update.*\.github/CONFIGURATION\.md" <<<"$OUT" && ! grep -q "would update.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) --dry-run does not plan an update of a single-file doc whose source is gone"
 else
-    fail "(#15765) --dry-run planned an update of a retired single-file doc: $(grep "would update" <<<"$OUT")"
+    fail "(#15765, #16001) --dry-run planned an update of a retired single-file doc: $(grep "would update" <<<"$OUT")"
 fi
-if [[ -f "$RETIRED_REPO4/.claude/README.md" && -f "$RETIRED_REPO4/.github/CONFIGURATION.md" ]]; then
-    pass "(#15765) --dry-run left both single-file docs on disk"
+if [[ -f "$RETIRED_REPO4/.claude/README.md" && -f "$RETIRED_REPO4/.github/CONFIGURATION.md" && -f "$RETIRED_REPO4/.loom/README.md" ]]; then
+    pass "(#15765, #16001) --dry-run left all three single-file docs on disk"
 else
-    fail "(#15765) --dry-run deleted a single-file doc (preview only)"
+    fail "(#15765, #16001) --dry-run deleted a single-file doc (preview only)"
 fi
 
 # apply: removed, exit 0, and not one "failed to copy" / PARTIAL REFRESH line.
@@ -2291,15 +2445,15 @@ if [[ $RC -eq 0 ]]; then
 else
     fail "(#15765) apply with a listed retired single-file doc did not exit 0 (got $RC)"
 fi
-if [[ ! -e "$RETIRED_REPO4/.claude/README.md" && ! -e "$RETIRED_REPO4/.github/CONFIGURATION.md" ]]; then
-    pass "(#15765) apply removed both retired single-file docs"
+if [[ ! -e "$RETIRED_REPO4/.claude/README.md" && ! -e "$RETIRED_REPO4/.github/CONFIGURATION.md" && ! -e "$RETIRED_REPO4/.loom/README.md" ]]; then
+    pass "(#15765, #16001) apply removed all three retired single-file docs"
 else
-    fail "(#15765) apply left a retired single-file doc on disk"
+    fail "(#15765, #16001) apply left a retired single-file doc on disk"
 fi
-if grep -q "removed.*\.claude/README\.md" <<<"$OUT" && grep -q "removed.*\.github/CONFIGURATION\.md" <<<"$OUT"; then
-    pass "(#15765) apply reports both single-file docs with the 'removed' verb"
+if grep -q "removed.*\.claude/README\.md" <<<"$OUT" && grep -q "removed.*\.github/CONFIGURATION\.md" <<<"$OUT" && grep -q "removed.*\.loom/README\.md" <<<"$OUT"; then
+    pass "(#15765, #16001) apply reports all three single-file docs with the 'removed' verb"
 else
-    fail "(#15765) apply did not report the single-file docs as removed (out=$OUT)"
+    fail "(#15765, #16001) apply did not report the single-file docs as removed (out=$OUT)"
 fi
 if ! grep -q "failed to copy" <<<"$OUT"; then
     pass "(#15765) no spurious 'failed to copy' for a retired single-file doc"
@@ -2335,10 +2489,11 @@ else
     fail "(#15765) the run was reported as PARTIAL REFRESH: $(grep "PARTIAL REFRESH" <<<"$OUT")"
 fi
 if [[ "$(cat "$RETIRED_REPO5/.claude/README.md" 2>/dev/null)" == "CLAUDE-README-OLD" && \
-      "$(cat "$RETIRED_REPO5/.github/CONFIGURATION.md" 2>/dev/null)" == "CONFIGURATION-OLD" ]]; then
-    pass "(#15765) an unlisted single-file doc is left on disk, untouched"
+      "$(cat "$RETIRED_REPO5/.github/CONFIGURATION.md" 2>/dev/null)" == "CONFIGURATION-OLD" && \
+      "$(cat "$RETIRED_REPO5/.loom/README.md" 2>/dev/null)" == "LOOM-README-OLD" ]]; then
+    pass "(#15765, #16001) an unlisted single-file doc is left on disk, untouched"
 else
-    fail "(#15765) an unlisted single-file doc was removed or modified"
+    fail "(#15765, #16001) an unlisted single-file doc was removed or modified"
 fi
 
 # --- (#5980) crash-detection marker -------------------------------------------

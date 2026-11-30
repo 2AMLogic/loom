@@ -18,6 +18,7 @@
 //! | `noop`, reason `ci_pending` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] (#12042) |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
+//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
 //! | any other `refused` (a state refusal) | [`Effect::Reclassify`]; a **second identical** one in a row arms a cooldown (below) |
@@ -581,6 +582,10 @@ pub fn effect_of(
         OutcomeClass::Noop => Effect::Cooldown(cfg.noop_cooldown),
         OutcomeClass::Refused => match reason {
             "pool_gate" | "claimed" => Effect::Cooldown(cfg.refusal_cooldown),
+            // #15972: a Judge step refused at spawn for CI still running at
+            // its head — the `ci_pending` no-op's wait, caught before the
+            // session — takes that no-op's cooldown.
+            "ci_pending" => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
             PROVIDER_EXHAUSTED => Effect::Uncharged,
             _ => Effect::Reclassify,

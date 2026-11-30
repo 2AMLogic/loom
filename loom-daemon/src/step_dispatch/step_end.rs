@@ -217,6 +217,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // one arms the refusal cooldown, doubling per further one up to
         // `MAX_SHORT_COOLDOWN`.
         "runtime_rejected" | "model_runtime_mismatch" | "admission_refused" => Some("admission"),
+        // #15972: a Judge step refused at spawn for CI still running at its
+        // head is the `ci_pending` no-op's wait, spent before the session:
+        // the same refusal cooldown, so the PR is asked once per cooldown.
+        crate::sweep_registry::step_spawn::CI_PENDING_REASON => Some("ci_pending"),
         _ => None,
     }
 }
@@ -528,6 +532,12 @@ mod tests {
         assert_eq!(ledger_reason("runtime_rejected"), Some("admission"));
         assert_eq!(ledger_reason("model_runtime_mismatch"), Some("admission"));
         assert_eq!(ledger_reason("admission_refused"), Some("admission"));
+        // #15972: a Judge step refused at spawn for running CI is the
+        // `ci_pending` no-op's wait, spent before the session.
+        assert_eq!(
+            ledger_reason(crate::sweep_registry::step_spawn::CI_PENDING_REASON),
+            Some("ci_pending")
+        );
     }
 
     #[test]
