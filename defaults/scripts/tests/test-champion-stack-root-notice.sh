@@ -30,7 +30,7 @@
 # SC2034: variables are read by the eval'd shipped code. SC2016: backticks in
 # the asserted literals are Markdown, not expansions. SC2043: the one-row loop
 # exists so the shipped block's `continue` is valid where it will run.
-# shellcheck disable=SC2034,SC2016,SC2043
+# shellcheck disable=SC2034,SC2016,SC2043,SC2066
 
 set -uo pipefail
 
@@ -218,7 +218,7 @@ run_part1c() {
     : >"$CALLS"
     (
         cd "$WORK" || exit 1
-        for PR_NUMBER in 44; do
+        for PR_NUMBER in "${1:-44}"; do
             eval "$BLOCK"
             echo "REACHED-PART-2"
         done
@@ -241,6 +241,32 @@ STACK_RC=0
 STACK_LINE="LOOM-PR-STACK state=no-stack pr=44"
 OUT=$(run_part1c)
 assert_contains "$OUT" "REACHED-PART-2" "a flat PR goes on to Part 2"
+
+echo "Test 12: asked about the ROOT itself, Part 1c lets it through to Part 2 (judge #15994 finding 1)"
+STACK_LINE="LOOM-PR-STACK state=stacked pr=12 root=12 root_head=1111111111111111111111111111111111111111 root_base=main root_branch=feat/a members=12 tips=1 tip=51 draft=0 fork=0 mergeable=MERGEABLE lane=approved labels=loom:pr root_state=ok lines=+1/-0 files=1 files_capped=0"
+OUT=$(run_part1c 12)
+assert_contains "$OUT" "REACHED-PART-2" "the root of a healthy stack reaches Part 2"
+assert_lacks "$OUT" "SKIP #12" "the root is not skipped as stacked on itself"
+assert_contains "$OUT" "#12 IS the root of its stack" "says it is the root"
+OUT=$(run_part1c 44)
+STACK_LINE="${STACK_LINE/pr=12/pr=44}"
+OUT=$(run_part1c 44)
+assert_lacks "$OUT" "REACHED-PART-2" "a member of that same stack is still skipped"
+
+echo "Test 13: the notice is posted only where Guide acts (judge #15994 finding 2)"
+mkline() { STACK_LINE="LOOM-PR-STACK state=stacked pr=44 root=12 root_head=1111111111111111111111111111111111111111 root_base=main root_branch=feat/x members=3 tips=1 tip=44 draft=$4 fork=0 mergeable=MERGEABLE lane=$1 labels=$2 root_state=$3 lines=+1/-0 files=1 files_capped=0"; }
+for spec in "approved loom:pr draft 1" "review loom:review-requested draft 1" "claimed loom:treating draft 1" "changes-requested loom:changes-requested draft 1"; do
+    read -r lane labels state d <<<"$spec"
+    mkline "$lane" "$labels" "$state" "$d"; : >"$WORK/comments-12.json"
+    run_notice 44
+    if [[ "$(posts)" -eq 1 ]]; then pass "draft root in lane $lane: one notice"; else fail "draft root in lane $lane must get a notice"; fi
+done
+for spec in "held loom:operator draft 1" "approved loom:pr conflicting 0" "review loom:review-requested conflicting 0"; do
+    read -r lane labels state d <<<"$spec"
+    mkline "$lane" "$labels" "$state" "$d"; : >"$WORK/comments-12.json"
+    run_notice 44
+    if [[ "$(posts)" -eq 0 ]]; then pass "$lane root ($state): no notice, Guide does not act there"; else fail "$lane root ($state) must not get a notice naming Guide as owner"; fi
+done
 
 echo
 echo "$TESTS_RUN tests, $TESTS_FAILED failed"

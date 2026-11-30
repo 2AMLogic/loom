@@ -182,10 +182,20 @@ assert_lacks "$LOG" "gh pr ready 30" "nothing to un-draft"
 assert_contains "$LOG" "gh pr edit 30 --add-label loom:review-requested" "sent to review"
 
 echo "Test 7: a held, frozen, external or in-lane root gets nothing — not even a read"
-for case in "held loom:operator conflicting" "frozen loom:frozen draft" "external external draft" "review loom:review-requested conflicting" "approved loom:pr conflicting" "claimed loom:treating draft"; do
+for case in "held loom:operator conflicting" "held loom:operator draft" "frozen loom:frozen draft" "external external draft" "review loom:review-requested conflicting" "approved loom:pr conflicting" "claimed loom:treating conflicting"; do
     read -r lane labels state <<<"$case"
     act "$(line 40 1 0 CONFLICTING "$lane" "$labels" "$state")"
     if [[ -z "$LOG" && -z "$OUT" ]]; then pass "$lane root: nothing read, nothing written"; else fail "$lane root must be left alone: $LOG"; fi
+done
+
+echo "Test 7b: a DRAFT root already in a lane is un-drafted, comment only, no label (judge #15994 finding 2)"
+ROOTN=40
+for case in "approved loom:pr" "review loom:review-requested" "claimed loom:treating" "changes-requested loom:changes-requested"; do
+    read -r lane labels <<<"$case"
+    ROOTN=$((ROOTN + 1))
+    act "$(line "$ROOTN" 1 0 MERGEABLE "$lane" "$labels" draft)"
+    assert_contains "$LOG" "gh pr ready $ROOTN" "$lane draft root: marked ready"
+    if [[ "$(posts)" -eq 1 ]] && ! grep -qE "gh pr edit|operator-decision" "$CALLS"; then pass "$lane draft root: one comment, no label write, no ask"; else fail "$lane draft root: expected comment only: $LOG"; fi
 done
 
 echo "Test 8: a fork's branch => one ranked operator decision, and no un-draft"

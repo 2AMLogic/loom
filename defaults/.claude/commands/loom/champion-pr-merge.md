@@ -152,7 +152,8 @@ pr_stack_field() {
 # (root, root head sha): a second pass on ANY member of the chain posts
 # nothing. It is not a hold — no label is written on any member and nothing
 # is offered for release, because no release lands a stack whose root cannot
-# merge. Never comments on a frozen or external root (hard exclusion).
+# merge. Comments only where Guide acts: an unowned root, or a draft root in
+# a lane; never on a held, frozen or external root.
 # `legacy` is exit 2 (a loom-daemon without the verb): the caller carries on
 # as before this rule existed, like the `2 ` arm below. Always returns 0;
 # `unreadable` means "skip this pass", not an error.
@@ -173,7 +174,13 @@ champion_stack_root_notice() {
   PR_STACK_MEMBERS=$(pr_stack_field "$line" members)
   PR_STACK_LINES=$(pr_stack_field "$line" lines)
   PR_STACK_TIP=$(pr_stack_field "$line" tip)
-  case "$PR_STACK_LANE" in frozen|external) return 0 ;; esac
+  # Notice only where Guide acts (guide.md -> "Stack Roots"): an unowned root,
+  # or a draft root in a lane. held / frozen / external get nothing.
+  case "$PR_STACK_LANE" in
+    unowned) ;;
+    review|approved|changes-requested|claimed) case "$PR_STACK_ROOT_STATE" in *draft*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
   [ -n "$PR_STACK_ROOT" ] && [ -n "$PR_STACK_ROOT_STATE" ] && [ "$PR_STACK_ROOT_STATE" != ok ] || return 0
   marker="<!-- champion:stack-root root=$PR_STACK_ROOT head=$(pr_stack_field "$line" root_head) -->"
   # Idempotency: a raw comment grep, like the stacked-skip marker below — it
@@ -280,10 +287,15 @@ one is left for the pass after its root lands.
 champion_stack_root_notice "$PR_NUMBER"
 case "$PR_STACK" in
   stacked)
-    # Never merged into its parent's branch; the root notice above is the
-    # one comment the chain gets. A healthy root (state ok) is simply skipped.
-    echo "SKIP #$PR_NUMBER: stacked on root #$PR_STACK_ROOT (root: $PR_STACK_ROOT_STATE, lane: $PR_STACK_LANE) — merges after the root lands and the base is retargeted"
-    continue ;;   # single-PR step: outcome=skipped reason=janitor_rc3
+    # A member is never merged into its parent's branch; the root notice above
+    # is the one comment the chain gets. The ROOT is based on the default branch
+    # and goes on to the criteria like any PR (else a stack could never land).
+    if [ "$PR_NUMBER" = "$PR_STACK_ROOT" ]; then
+      echo "#$PR_NUMBER IS the root of its stack (members: $PR_STACK_MEMBERS) — on to Part 2"
+    else
+      echo "SKIP #$PR_NUMBER: stacked on root #$PR_STACK_ROOT (root: $PR_STACK_ROOT_STATE, lane: $PR_STACK_LANE) — merges after the root lands and the base is retargeted"
+      continue   # single-PR step: outcome=skipped reason=janitor_rc3
+    fi ;;   # single-PR step: outcome=skipped reason=janitor_rc3
   unreadable) continue ;;   # the helper said why; nothing merged, retry next tick
 esac
 # no-stack, or a legacy daemon without the verb: on to Part 2.

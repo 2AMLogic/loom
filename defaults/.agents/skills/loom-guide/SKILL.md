@@ -892,7 +892,7 @@ per root head sha**; a second pass is a silent skip.
 | `unowned` | No label gives the root an owner — `draft` / `unlabelled` / `conflicting` are its only obstacles | **Act**, below |
 | `frozen`, `external` | Hard exclusion (`hard-exclusion-labels.sh`) | Nothing — never comment, never relabel |
 | `held` | `loom:blocked` / `loom:operator` (or a retired name): a decision is pending | Nothing — the unblock sweep or the operator owns it |
-| `review`, `approved`, `changes-requested`, `claimed` | Already in a lane | Nothing — it is moving |
+| `review`, `approved`, `changes-requested`, `claimed` | Already in a lane | Nothing — it is moving — **unless the root is a draft**: no lane owner un-drafts it, so Guide runs `gh pr ready` and comments once, and writes **no label** (the lane stays) |
 
 Acting on an `unowned` root, in order: mark a draft ready (`gh pr ready`),
 then route it — to **Doctor** (`loom:changes-requested` + `loom:merge-conflict`,
@@ -960,13 +960,28 @@ guide_stack_root() {
   members=$(pr_stack_field "$line" members); base=$(pr_stack_field "$line" root_base)
   fork=$(pr_stack_field "$line" fork)
   [ -n "$root" ] && [ -n "$head" ] && [ -n "$state" ] || { echo "stack-root line unreadable — skipping"; return 0; }
-  [ "$lane" = unowned ] && [ "$state" != ok ] || return 0
+  # Who may act: an unowned root with any obstacle; a root already in a lane
+  # only for a draft (nobody in that lane un-drafts it). Anything else is
+  # held / frozen / external, or moving — and Champion's notice uses this same gate.
+  case "$lane" in
+    unowned) [ "$state" != ok ] || return 0 ;;
+    review|approved|changes-requested|claimed) case "$state" in *draft*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
   marker="<!-- loom:guide-stack-root root=$root head=$head -->"
   stack_root_has_marker "$root" "$marker" && { echo "stack root #$root already handled at this head"; return 0; }
   [ "$fork" = 1 ] && { guide_stack_root_decide "$root" "$members" "$state" "act on a fork's branch ($base)"; return 0; }
   case "$state" in
     *draft*) gh pr ready "$root" 2>/dev/null || { guide_stack_root_decide "$root" "$members" "$state" "mark it ready (gh pr ready failed)"; return 0; } ;;
   esac
+  if [ "$lane" != unowned ]; then
+    # Un-drafted; the lane already has its owner, so no label is written.
+    ./.loom/scripts/post-comment.sh "$root" --pr --body "$marker
+**Guide: stack root marked ready** — $members open PRs are stacked on #$root, which was still a draft in its \`$lane\` lane. It is ready for review now; the lane's owner continues from here and no label was changed."
+    "$GH_READ" --clear-cache
+    echo "stack root #$root: draft -> ready (lane $lane kept)"
+    return 0
+  fi
   case "$state" in
     *conflicting*)
       route=$(loom-daemon park-record guide-conflict-route --base-ref "$base" 2>/dev/null)
