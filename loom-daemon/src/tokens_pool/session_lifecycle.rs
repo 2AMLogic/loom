@@ -803,6 +803,33 @@ pub trait ContainerRunner: session_image::BundleProbe {
         bail!("this container runner cannot create a Claude seat container")
     }
 
+    /// Create and start an OpenCode seat container (issue #14370): like
+    /// [`Self::create`], but mounting the seat's own `data` and `config`
+    /// directories at the session image's XDG paths instead of a `CODEX_HOME`
+    /// profile (see [`super::opencode_seat`]). The default refuses, so a
+    /// runner with no OpenCode-seat support fails closed rather than creating
+    /// a Codex-shaped container for an OpenCode seat.
+    fn create_opencode_seat(
+        &self,
+        _container: &str,
+        _image: &str,
+        _homes: super::opencode_seat::SeatHomes<'_>,
+        _workspace: &Path,
+        _daemon_root: &Path,
+        _extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        bail!("this container runner cannot create an OpenCode seat container")
+    }
+
+    /// The first line `opencode --version` prints in a throwaway container
+    /// from `image` (issue #14370): what lets `accounts session start
+    /// --provider opencode` refuse an image that ships no CLI, or one outside
+    /// the guarded range, before any seat is created from it. The default
+    /// refuses, since a runner that cannot probe an image cannot vouch for it.
+    fn probe_opencode_version(&self, _image: &str) -> Result<String> {
+        bail!("this container runner cannot probe an image's OpenCode CLI")
+    }
+
     /// Make sure `image` is available locally (`docker image inspect`, then
     /// `docker pull`), so a caller can fail *before* tearing a container down
     /// rather than after (#11727: the version-skew recreate must not delete a
@@ -1079,6 +1106,57 @@ impl ContainerRunner for ProcessContainerRunner {
             daemon_root,
             extra_mounts,
         )
+    }
+
+    fn create_opencode_seat(
+        &self,
+        container: &str,
+        image: &str,
+        homes: super::opencode_seat::SeatHomes<'_>,
+        workspace: &Path,
+        daemon_root: &Path,
+        extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        super::opencode_seat::docker_create_seat(
+            container,
+            image,
+            homes,
+            workspace,
+            daemon_root,
+            extra_mounts,
+        )
+    }
+
+    /// `docker run --rm --network none --entrypoint opencode <image> --version`:
+    /// the image's own CLI, on its own PATH, with no network. Unlike the
+    /// bundle probe this is not `--read-only` — the CLI extracts its embedded
+    /// native addon under `TMPDIR` on every start (#8650), so a read-only
+    /// rootfs would make a healthy CLI look broken. Nothing the extract writes
+    /// outlives the throwaway container.
+    fn probe_opencode_version(&self, image: &str) -> Result<String> {
+        let args = [
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "opencode",
+            image,
+            "--version",
+        ];
+        let (success, stdout, stderr) = super::docker_cli::run_bounded(
+            &super::docker_cli::docker_program()?,
+            &args,
+            super::docker_cli::DOCKER_RUN_TIMEOUT,
+        )?;
+        if !success {
+            bail!("docker run {image} (opencode --version) failed: {}", stderr.trim());
+        }
+        Ok(stdout)
     }
 
     fn ensure_image(&self, image: &str) -> Result<()> {

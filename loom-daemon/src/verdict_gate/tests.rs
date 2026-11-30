@@ -354,18 +354,27 @@ fn the_visibility_wait_is_bounded_by_its_named_constants() {
     );
 }
 
-/// `reconcile_until_visible` over a scripted reader: the outcome, how many
-/// reads it made, and every pause it took. A reader that runs out of script
+/// `reconcile_until_visible` over a scripted reader: the outcome, the read
+/// count it reports, and every pause it took. A reader that runs out of script
 /// fails (`None`), so an exhausted script shows up as `Unread`.
 fn visible_after(
     answers: Vec<Option<Vec<Value>>>,
     nonce: &str,
-) -> (Reconciled, usize, Vec<Duration>) {
+) -> (Reconciled, u32, Vec<Duration>) {
+    visible_after_as(VerdictKind::Approved, answers, nonce)
+}
+
+/// [`visible_after`] for a caller that posted `verdict`.
+fn visible_after_as(
+    verdict: VerdictKind,
+    answers: Vec<Option<Vec<Value>>>,
+    nonce: &str,
+) -> (Reconciled, u32, Vec<Duration>) {
     let mut answers = answers.into_iter();
     let mut calls = 0;
     let mut sleeps = Vec::new();
-    let outcome = reconcile_until_visible(
-        VerdictKind::Approved,
+    let (outcome, reads) = reconcile_until_visible(
+        verdict,
         HEAD,
         0,
         0,
@@ -376,7 +385,12 @@ fn visible_after(
         },
         |d| sleeps.push(d),
     );
-    (outcome, calls, sleeps)
+    assert_eq!(
+        usize::try_from(reads).unwrap(),
+        calls,
+        "the reported read count is the number of reads made"
+    );
+    (outcome, reads, sleeps)
 }
 
 fn own(id: u64, nonce: &str, verdict: &str) -> Value {
@@ -386,17 +400,17 @@ fn own(id: u64, nonce: &str, verdict: &str) -> Value {
 #[test]
 fn a_nonce_visible_on_the_first_read_costs_no_wait() {
     let listed = Some(vec![own(100, "mine", "approved")]);
-    let (r, calls, sleeps) = visible_after(vec![listed], "mine");
+    let (r, reads, sleeps) = visible_after(vec![listed], "mine");
     assert_eq!(r, Reconciled::Stable);
-    assert_eq!(calls, 1);
+    assert_eq!(reads, 1);
     assert!(sleeps.is_empty(), "a successful read is never retried: {sleeps:?}");
 }
 
 #[test]
 fn a_deduped_caller_is_never_made_to_wait_for_a_comment_it_never_posted() {
-    let (r, calls, sleeps) = visible_after(vec![Some(vec![])], "");
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![])], "");
     assert_eq!(r, Reconciled::Stable);
-    assert_eq!(calls, 1);
+    assert_eq!(reads, 1);
     assert!(sleeps.is_empty(), "{sleeps:?}");
 }
 
@@ -404,9 +418,9 @@ fn a_deduped_caller_is_never_made_to_wait_for_a_comment_it_never_posted() {
 fn a_nonce_visible_on_a_later_reread_returns_as_soon_as_it_is_listed() {
     let stale = Some(vec![]);
     let listed = Some(vec![own(100, "mine", "approved")]);
-    let (r, calls, sleeps) = visible_after(vec![stale.clone(), stale, listed], "mine");
+    let (r, reads, sleeps) = visible_after(vec![stale.clone(), stale, listed], "mine");
     assert_eq!(r, Reconciled::Stable);
-    assert_eq!(calls, 3);
+    assert_eq!(reads, 3);
     assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF; 2], "one pause per re-read");
 }
 
@@ -418,19 +432,19 @@ fn a_rival_that_lands_meanwhile_is_arbitrated_on_the_reread_not_waited_out() {
         own(100, "rival", "changes-requested"),
         own(101, "mine", "approved"),
     ]);
-    let (r, calls, sleeps) = visible_after(vec![Some(vec![]), both], "mine");
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![]), both], "mine");
     assert!(matches!(r, Reconciled::Superseded(_)), "{r:?}");
-    assert_eq!(calls, 2);
+    assert_eq!(reads, 2);
     assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF]);
 }
 
 #[test]
 fn a_nonce_never_listed_is_reported_after_exactly_the_budget() {
     let stale = Some(vec![]);
-    let (r, calls, sleeps) =
+    let (r, reads, sleeps) =
         visible_after(vec![stale; usize::try_from(OWN_VISIBILITY_ATTEMPTS).unwrap() + 3], "mine");
     assert_eq!(r, Reconciled::OwnNotVisible("mine".to_string()));
-    assert_eq!(calls, usize::try_from(OWN_VISIBILITY_ATTEMPTS).unwrap());
+    assert_eq!(reads, OWN_VISIBILITY_ATTEMPTS);
     assert_eq!(sleeps.len(), usize::try_from(OWN_VISIBILITY_ATTEMPTS - 1).unwrap());
     assert_eq!(sleeps.iter().sum::<Duration>(), OWN_VISIBILITY_MAX_ADDED_WAIT);
     assert_eq!(r.render().1, 1, "never live");
@@ -438,18 +452,96 @@ fn a_nonce_never_listed_is_reported_after_exactly_the_budget() {
 
 #[test]
 fn a_failed_read_is_not_re_read_by_the_visibility_wait() {
-    let (r, calls, sleeps) = visible_after(vec![None], "mine");
+    let (r, reads, sleeps) = visible_after(vec![None], "mine");
     assert_eq!(r, Reconciled::Unread, "a failed read keeps the reader's own #14002 retry");
-    assert_eq!(calls, 1);
+    assert_eq!(reads, 1);
     assert!(sleeps.is_empty(), "{sleeps:?}");
 }
 
 #[test]
 fn a_read_that_fails_after_a_stale_one_is_unread_not_re_read() {
-    let (r, calls, sleeps) = visible_after(vec![Some(vec![]), None], "mine");
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![]), None], "mine");
     assert_eq!(r, Reconciled::Unread);
-    assert_eq!(calls, 2);
+    assert_eq!(reads, 2);
     assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF]);
+}
+
+// --- #16004: a lag that cleared inside the wait is reported, not silent ------
+
+#[test]
+fn a_comment_listed_on_the_first_read_keeps_todays_answer_byte_for_byte() {
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, _) = visible_after(vec![listed], "mine");
+    assert_eq!(r.render_after_reads(reads), r.render(), "a first-read listing adds nothing");
+    assert_eq!(r.render_after_reads(reads), ("LOOM-VERDICT-RECONCILE STABLE".to_string(), 0));
+}
+
+#[test]
+fn a_comment_listed_only_on_a_later_read_answers_with_its_read_number() {
+    let stale = Some(vec![]);
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, _) = visible_after(vec![stale.clone(), stale, listed], "mine");
+    assert_eq!(reads, 3);
+    assert_eq!(
+        r.render_after_reads(reads),
+        ("LOOM-VERDICT-RECONCILE STABLE listed-after=3".to_string(), 0),
+        "the lag is the suffix; the exit code is unchanged"
+    );
+    assert!(
+        r.render_after_reads(reads)
+            .0
+            .starts_with("LOOM-VERDICT-RECONCILE STABLE"),
+        "post-verdict.sh's `STABLE`* arm still matches"
+    );
+}
+
+#[test]
+fn a_prevails_answer_carries_the_read_number_after_its_message() {
+    // Re-read 1: nothing listed yet. Re-read 2: a concurrent approval and our
+    // own changes-requested are both there: changes-requested prevails.
+    let both = Some(vec![
+        own(100, "rival", "approved"),
+        own(101, "mine", "changes-requested"),
+    ]);
+    let (r, reads, _) =
+        visible_after_as(VerdictKind::ChangesRequested, vec![Some(vec![]), both], "mine");
+    assert!(matches!(r, Reconciled::Prevails(_)), "{r:?}");
+    assert_eq!(reads, 2);
+    let (plain, code) = r.render();
+    assert_eq!(
+        r.render_after_reads(reads),
+        (format!("{plain} listed-after=2"), code),
+        "the suffix follows the message; the exit code is unchanged"
+    );
+    assert_eq!(code, 0);
+    assert!(
+        plain.starts_with("LOOM-VERDICT-RECONCILE PREVAILS "),
+        "post-verdict.sh's `PREVAILS`* arm still matches: {plain}"
+    );
+}
+
+#[test]
+fn only_the_quiet_answers_carry_the_read_number() {
+    let loud = [
+        Reconciled::Superseded("m".to_string()),
+        Reconciled::Duplicate(7),
+        Reconciled::Unread,
+        Reconciled::OwnNotVisible("mine".to_string()),
+    ];
+    for r in &loud {
+        let rendered = r.render_after_reads(OWN_VISIBILITY_ATTEMPTS);
+        assert_eq!(rendered, r.render(), "{r:?} stays byte-identical however late the read");
+        assert!(!rendered.0.contains("listed-after="), "{r:?}");
+    }
+    // A rival arbitrated on a re-read (#15992) is loud already: no suffix either.
+    let both = Some(vec![
+        own(100, "rival", "changes-requested"),
+        own(101, "mine", "approved"),
+    ]);
+    let (r, reads, _) = visible_after(vec![Some(vec![]), both], "mine");
+    assert!(matches!(r, Reconciled::Superseded(_)), "{r:?}");
+    assert_eq!(reads, 2);
+    assert_eq!(r.render_after_reads(reads), r.render());
 }
 
 // --- #12614: approvals against a stale read of the spec ---------------------
