@@ -3480,7 +3480,10 @@ restamp_metadata() {
     else
         # #14222: resolve a transferred origin only when refreshing the stamp.
         # The no-op path preserves loom_source_remote and needs no forge lookup.
-        remote="$(canonicalize_source_remote "$remote")"
+        # Guarded like the lookup above: a missing lib keeps the recorded remote.
+        if declare -F canonicalize_source_remote >/dev/null 2>&1; then
+            remote="$(canonicalize_source_remote "$remote")"
+        fi
     fi
 
     local stamped_note="${GREEN}re-stamped${NC} install-metadata.json (loom_version=$version, loom_commit=$commit, last_resync=$today)"

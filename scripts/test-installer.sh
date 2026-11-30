@@ -4082,9 +4082,9 @@ make_remote_gh_stub() {
 # remote_stamp_case <name> <origin|""> [gh-bin-dir]: what the install-time
 # stamp records for a fresh clone whose origin is <origin> (none when empty).
 # The subshell mirrors the installers' output helpers -- `warning`, no `warn`
-# -- and sends that helper to stderr as the real ones do, so the notice the
-# stale-origin branch emits never lands in the captured stamp (run_stamp_case
-# reads it separately).
+# -- including that they write to STDOUT (install.sh:65), so only the shared
+# helper's own stderr redirect keeps the stale-origin notice out of the
+# captured stamp (run_stamp_case reads it separately).
 remote_stamp_case() (
   set -euo pipefail
   local clone="$TEST_DIR/remote-origin-$1"
@@ -4096,7 +4096,7 @@ remote_stamp_case() (
     export PATH="$3:$PATH"
   fi
   unset -f warn 2>/dev/null || true
-  warning() { printf 'WARN: %s\n' "$*" >&2; }
+  warning() { echo -e "WARN: $*"; }
   # shellcheck source=/dev/null
   source "$LOOM_SOURCE_PATH_HELPER"
   loom_source_remote_url "$clone"
@@ -4160,6 +4160,20 @@ if [[ "$(grep -c 'origin remote is stale' <<<"$ERR16118")" == 1 ]] \
 else
   fail "(#16118) expected one stale-origin warning naming $MOVED_CLONE_16118; got: $ERR16118"
 fi
+# Normalization unavailable (shared lib missing): never stamp the raw origin,
+# which can carry HTTPS userinfo into the tracked metadata (#16118 review).
+NOLIB_HELPER_16118="$TEST_DIR/nolib-helper-16118/scripts/install/loom-source-path.sh"
+mkdir -p "${NOLIB_HELPER_16118%/*}"
+cp "$LOOM_SOURCE_PATH_HELPER" "$NOLIB_HELPER_16118"
+NOLIB_CLONE_16118="$TEST_DIR/remote-origin-nolib"
+create_temp_repo "$NOLIB_CLONE_16118"
+git -C "$NOLIB_CLONE_16118" remote add origin "https://fixture-user:fixture-secret@github.com/o/r.git"
+NOLIB_GOT_16118="$(bash -c 'source "$1"; loom_source_remote_url "$2"' _ "$NOLIB_HELPER_16118" "$NOLIB_CLONE_16118" 2>/dev/null || true)"
+if [[ -z "$NOLIB_GOT_16118" ]]; then
+  pass "(#16118) without the shared lib the install-time stamp is empty, not the raw origin"
+else
+  fail "(#16118) without the shared lib the install-time stamp is '$NOLIB_GOT_16118'"
+fi
 echo ""
 
 # Run the installers' actual metadata writers on fresh targets without running
@@ -4220,6 +4234,29 @@ if command -v jq >/dev/null 2>&1; then
   git -C "$resync_target" add -f .loom/install-metadata.json
   git -C "$resync_target" commit -qm "Install before resync"
   (cd "$resync_target" && bash "$DEFAULTS_DIR/scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync.log" 2>&1)
+
+  # (#16118 review) A resync whose shared lib is missing must keep the recorded
+  # remote on a real update, not blank it.
+  nolib_scripts="$TEST_DIR/resync-nolib-scripts"
+  mkdir -p "$nolib_scripts"
+  cp -R "$DEFAULTS_DIR/scripts/lib" "$nolib_scripts/lib"
+  rm -f "$nolib_scripts/lib/source-remote.sh"
+  cp "$DEFAULTS_DIR/scripts/resync-installed.sh" "$nolib_scripts/"
+  nolib_target="$TEST_DIR/stamp-resync-nolib"
+  create_temp_repo "$nolib_target"
+  mkdir -p "$nolib_target/.loom"
+  jq '.loom_version = "0.0.1" | .loom_source_remote = "https://github.com/Kept/loom.git"' \
+    "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json"
+  printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+  git -C "$nolib_target" add -f .loom/install-metadata.json
+  git -C "$nolib_target" commit -qm "Install before resync"
+  (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib.log" 2>&1) || true
+  if jq -e --arg v "$stamp_version" '.loom_version == $v and .loom_source_remote == "https://github.com/Kept/loom.git"' \
+    "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+    pass "(#16118) resync without lib/source-remote.sh updates the stamp and keeps the recorded remote"
+  else
+    fail "(#16118) resync without lib/source-remote.sh changed the recorded remote: $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+  fi
 
   for target in "$quick_target" "$full_target" "$resync_target"; do
     if jq -e --arg floor "$stamp_floor" '$floor != "" and .requires_daemon == $floor' \

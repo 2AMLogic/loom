@@ -87,9 +87,9 @@ normalize_source_remote() {
 #   a plain stderr line when neither is defined. Always stderr, never a failure.
 _loom_source_remote_warn() {
     if declare -F warn >/dev/null 2>&1; then
-        warn "$1"
+        warn "$1" >&2
     elif declare -F warning >/dev/null 2>&1; then
-        warning "$1"
+        warning "$1" >&2
     else
         printf 'WARN: %s\n' "$1" >&2
     fi
