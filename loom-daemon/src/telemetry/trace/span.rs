@@ -155,6 +155,12 @@ pub enum SpanName {
     /// with the tick's reason and selected / skipped / ran / posted counts.
     #[serde(rename = "ratification_lane.tick")]
     RatificationLaneTick,
+    /// One change to a repo's parked review lane (Issue #15971): an instant
+    /// span, its own root, naming the repo, the cause's `ci=` token, how many
+    /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
+    /// `closed_duplicate`) and the repo-level item.
+    #[serde(rename = "review_lane.park")]
+    ReviewLanePark,
 }
 
 impl SpanName {
@@ -196,6 +202,7 @@ impl SpanName {
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
             Self::RatificationLaneTick => "ratification_lane.tick",
+            Self::ReviewLanePark => "review_lane.park",
         }
     }
 }
