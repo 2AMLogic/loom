@@ -245,6 +245,18 @@ EOF
 # cleared the lock, and a different process legitimately re-acquired it)
 # is a safe no-op instead of deleting a live holder's lock out from under it.
 #
+# **Breaking a stale lock (issue #15838):** the dead-owner verdict in
+# acquire_worktree_lock is reached on one read of owner.json and used a
+# moment later to remove the lock directory — and two waiters can read the
+# same dead record. The first breaks the lock and takes it; the second,
+# acting on the record IT read, used to remove the first's live lock. So a
+# waiter acts on its verdict only while holding the break guard, a sibling
+# `<lock>.break` directory taken with the same atomic mkdir, and only after
+# re-reading the record under it: the lock goes only if it still records the
+# same pid AND token the waiter judged stale. Only a guard holder breaks a
+# lock, so it cannot be broken and re-taken between that re-read and the
+# removal.
+#
 # **Unreadable locks (issue #15836):** that record is written through a temp
 # file and renamed into place, and a write that FAILS gives the lock back
 # rather than leave a directory no release can prove it owns. Such a lock is
@@ -279,8 +291,8 @@ _worktree_lock_path() {
 }
 
 # Age of a path in whole seconds, or -1 when its mtime cannot be read — the
-# conservative answer, so a lock that cannot be aged is never reclaimed by
-# acquire_worktree_lock's age leg. Mirrors _loom_filing_lock_age_secs
+# conservative answer, so a guard or lock that cannot be aged is never
+# reclaimed (acquire_worktree_lock's age leg; the break guard). Mirrors _loom_filing_lock_age_secs
 # (lib/filing-lock.sh): GNU `stat -c` first (an illegal option on BSD/macOS,
 # so it fails cleanly there), then BSD `stat -f`. The reverse order MISFIRES
 # on GNU, where `stat -f` means --file-system.
@@ -293,6 +305,39 @@ _worktree_lock_age_secs() {
     [[ "$mtime" =~ ^[0-9]+$ ]] || { echo -1; return 0; }
     now="$(date +%s)"
     if (( now > mtime )); then echo $(( now - mtime )); else echo 0; fi
+}
+
+# The pid, and the token, that a lock's owner.json names — read from stdin.
+# A record without the field yields "" (every lock taken before #6014
+# carries no token).
+_worktree_lock_record_pid() {
+    awk -F'[ ,]+' '/owner_pid/ {gsub(/[^0-9]/,"",$3); print $3; exit}'
+}
+
+_worktree_lock_record_token() {
+    awk -F'"' '/"token"[[:space:]]*:/ {print $4; exit}'
+}
+
+# _worktree_lock_take_break_guard <guard>
+#
+# Returns 0 when the caller holds the break guard (issue #15838 — see the
+# design note above). It is held for microseconds: one re-read of owner.json
+# and the removal. One that already exists is therefore either a breaker
+# inside that hold or a breaker that was killed there, and age is the only
+# evidence between the two, so a guard older than a few seconds is removed
+# and retaken. That reclaim is itself a read-then-remove, left open on
+# purpose: two waiters that find the same abandoned guard can each remove
+# and re-create it, and both then believe they hold it — which needs a
+# breaker killed inside a microsecond hold, this many seconds, and a second
+# collision inside another one. A guard that cannot be aged (-1) is never
+# reclaimed.
+_worktree_lock_take_break_guard() {
+    local guard="$1" age
+    loom_atomic_mkdir "$guard" && return 0
+    age="$(_worktree_lock_age_secs "$guard")"
+    [[ "$age" -ge 5 ]] || return 1
+    rm -rf "$guard" 2>/dev/null || true
+    loom_atomic_mkdir "$guard"
 }
 
 # Returns 0 if lock acquired, non-zero otherwise. Sets WORKTREE_LOCK_HOLDER_PID
@@ -384,9 +429,16 @@ EOF
 
         # Lock exists. Check whether the owner is still alive; if not, clear
         # it once and retry (stale-lock recovery).
-        local owner_pid=""
+        #
+        # The record is read ONCE (#15838): the pid probed here and the token
+        # compared under the break guard below must describe the same
+        # acquisition, not two records that happened to be on disk either
+        # side of another waiter's break.
+        local owner_pid="" owner_token="" owner_record=""
         if [[ -f "$lock/owner.json" ]]; then
-            owner_pid=$(awk -F'[ ,]+' '/owner_pid/ {gsub(/[^0-9]/,"",$3); print $3; exit}' "$lock/owner.json" 2>/dev/null)
+            owner_record="$(cat "$lock/owner.json" 2>/dev/null || true)"
+            owner_pid="$(_worktree_lock_record_pid <<< "$owner_record")"
+            owner_token="$(_worktree_lock_record_token <<< "$owner_record")"
         fi
         # Only a positive integer is a pid anyone can probe. Anything else —
         # no owner.json, an empty or truncated one, a recorded 0 — leaves
@@ -397,12 +449,34 @@ EOF
         fi
 
         if [[ "$has_pid" -eq 1 ]] && [[ "$stale_retry_done" -eq 0 ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
-            if [[ "$JSON_OUTPUT" != "true" ]]; then
-                print_warning "Stale worktree lock from dead PID $owner_pid — cleaning up"
+            # That verdict describes the record read just above. Another
+            # waiter may have read the same dead record since, broken the
+            # lock and taken it (#15838), so act on it only under the break
+            # guard, and only if the lock still records that same acquisition.
+            local guard="$lock.break" now_record="" now_pid="" now_token=""
+            if _worktree_lock_take_break_guard "$guard"; then
+                now_record="$(cat "$lock/owner.json" 2>/dev/null || true)"
+                now_pid="$(_worktree_lock_record_pid <<< "$now_record")"
+                now_token="$(_worktree_lock_record_token <<< "$now_record")"
+                if [[ "$now_pid" == "$owner_pid" && "$now_token" == "$owner_token" ]]; then
+                    if [[ "$JSON_OUTPUT" != "true" ]]; then
+                        print_warning "Stale worktree lock from dead PID $owner_pid — cleaning up"
+                    fi
+                    rm -rf "$lock" 2>/dev/null || true
+                    stale_retry_done=1
+                else
+                    # The lock is somebody else's now: name them, not the
+                    # dead pid, should this be the iteration that runs out
+                    # of time.
+                    owner_pid="$now_pid"
+                fi
+                rm -rf "$guard" 2>/dev/null || true
+                if [[ "$stale_retry_done" -eq 1 ]]; then
+                    continue
+                fi
             fi
-            rm -rf "$lock" 2>/dev/null || true
-            stale_retry_done=1
-            continue
+            # Another breaker holds the guard, or the lock changed hands:
+            # wait like any other waiter.
         fi
 
         # No pid to probe (#15836): on a full disk the record above used to

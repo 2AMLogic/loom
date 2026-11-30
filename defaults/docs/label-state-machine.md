@@ -977,10 +977,12 @@ that applied it. A human can also remove `loom:blocked` by hand; the next no-op 
 a fresh streak.
 
 **Holds applied before #12024** sit on `loom:operator` with the notice above.
-The daemon no longer lifts them (it never removes `loom:operator`); move them
-with `loom-daemon labels migrate --holds` (dry run, then `--apply`), which
-swaps `loom:operator` for the park record and `loom:blocked`; a daemon then
-adopts and releases them as above. See
+The daemon no longer lifts them: it removes `loom:operator` only for its own
+per-head PR hold (#15967, [`lease-record.md`](lease-record.md) § "The
+per-head bound"), never for an issue hold or a hold another caller applied;
+move them with `loom-daemon labels migrate --holds` (dry run, then `--apply`),
+which swaps `loom:operator` for the park record and `loom:blocked`; a daemon
+then adopts and releases them as above. See
 [Migrating the holds a role applied](#migrating-the-holds-a-role-applied-11861).
 
 ## Partial-increment remainder hold (#9264)

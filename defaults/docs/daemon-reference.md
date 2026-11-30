@@ -9999,6 +9999,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
       "scratchReclaim": {
         "enabled": true,
         "maxAgeHours": 24,
+        "cloneMaxAgeHours": 168,
         "minIntervalSecs": 1800
       }
     }
@@ -10010,6 +10011,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 |---------|-----------|------------|---------|
 | `LOOM_SCRATCH_RECLAIM` | `autonomous.worktreeReaper.scratchReclaim.enabled` | env > config > default | `true` (on) |
 | `LOOM_SCRATCH_RECLAIM_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.maxAgeHours` | env > config > default | `24` |
+| `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` | env > config > default | `168` (7 days) |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
 
 See `loom-daemon/src/scratch_reclaim.rs`.
