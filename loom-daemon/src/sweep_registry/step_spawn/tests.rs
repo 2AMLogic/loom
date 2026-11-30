@@ -2202,6 +2202,52 @@ mod captain {
         cancel_all(&mut reg);
     }
 
+    /// #14506: the sandbox refusal `end_step` reads off the step's own
+    /// terminal record (#14455) reaches the captain as its own outcome — not
+    /// as the `fast_fail` the same step was told before, which charged the
+    /// item for the seat's fault on the fleet-wide streak. The step is a fast
+    /// Builder failure in every other respect: no outcome line, well inside
+    /// the fast-fail window.
+    #[test]
+    #[serial]
+    fn a_sandbox_unavailable_step_releases_its_own_outcome_to_the_captain() {
+        use crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME;
+        use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let server = granted();
+        enable(dir.path(), &server.url());
+        const ITEM: u32 = 9_454;
+        let (outcome, _) =
+            capture(|| reg.spawn_step(&StepSpawnRequest::new(ITEM, StepRole::Builder)));
+        let outcome = outcome.unwrap();
+        let sweep_id = outcome.sweep_id.to_string();
+        // The adapter's terminal record, in this dispatch's own section of
+        // the step's log: the sandbox refused every tool call.
+        let log = &outcome.log_path;
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item={ITEM} step=builder ====\n\
+                 # LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-1 \
+                 category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n"
+            ),
+        )
+        .unwrap();
+        let line = reg
+            .end_step(&sweep_id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)))
+            .expect("the synthetic outcome line");
+        assert_eq!(line.class, StepOutcomeClass::Failed);
+        assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
+        let released = server.wait_for(RELEASE_PATH, 1);
+        assert_eq!(released.len(), 1, "{:?}", server.requests());
+        assert_eq!(released[0]["assignment_id"], "a-12450");
+        assert_eq!(released[0]["outcome"], SANDBOX_UNAVAILABLE_OUTCOME);
+        cancel_all(&mut reg);
+    }
+
     /// #12493: the flag set only in the daemon workspace's host-local tier
     /// reaches a step whose registry is another repo: the step asks the
     /// captain, and carries the grant. With the host tier off, nothing asks.
@@ -2331,6 +2377,52 @@ fn a_champion_requeued_noop_line_releases_as_ci_wait_for_any_gate() {
     };
     assert_eq!(rel(&line("requeued")), "ci_wait");
     assert_eq!(rel(&line("skipped")), "noop");
+}
+
+/// #14506: a step whose seat's sandbox refused every tool call ends
+/// `failed` / `sandbox_unavailable` (#14455). The ledger charges the item
+/// nothing for it, and the captain is told the same: the line releases as its
+/// own seat-fault outcome and is never a `fast_fail`, however fast the Builder
+/// step was. Before, the same step reached the captain as `fast_fail`, so a
+/// broken seat parked whatever issues were drawn onto it.
+#[test]
+fn a_sandbox_unavailable_failure_releases_as_its_own_outcome_never_fast_fail() {
+    use crate::fleet_dispatch::table::{FAST_FAIL_OUTCOME, SANDBOX_UNAVAILABLE_OUTCOME};
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    let parsed = |class: &str, reason: &str| {
+        parse_outcome_line(&format!(
+            "LOOM_STEP_OUTCOME role=builder target=7 class={class} reason={reason}"
+        ))
+        .unwrap()
+    };
+    let line = parsed("failed", SANDBOX_UNAVAILABLE);
+    assert_eq!(release_class_of_line(&line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // The captain's release as `end_step` composes it: the line's token, then
+    // the fast-fail window — which no longer sees a `failed`.
+    let fast = Duration::from_secs(10);
+    let captain = |role: StepRole, line: &StepOutcomeLine| {
+        super::capture::fast_fail_release_class(
+            role,
+            release_class_of_line(line),
+            Some(line.reason.as_str()),
+            fast,
+            60,
+        )
+    };
+    assert_eq!(captain(StepRole::Builder, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    assert_eq!(captain(StepRole::Judge, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // A hyphenated spelling folds to the same token, like `ci-pending` (#13500).
+    let hyphenated = parsed("failed", "sandbox-unavailable");
+    assert_eq!(captain(StepRole::Builder, &hyphenated), SANDBOX_UNAVAILABLE_OUTCOME);
+    // Only that class and reason: any other fast Builder failure is still the
+    // item's, and the reason on another class is an ordinary token.
+    for reason in ["exit_1", "crash", "unclassified", "seat_dirty"] {
+        let other = parsed("failed", reason);
+        assert_eq!(release_class_of_line(&other), "failed", "{reason}");
+        assert_eq!(captain(StepRole::Builder, &other), FAST_FAIL_OUTCOME, "{reason}");
+    }
+    assert_eq!(captain(StepRole::Builder, &parsed("refused", SANDBOX_UNAVAILABLE)), "refused");
+    assert_eq!(captain(StepRole::Builder, &parsed("noop", SANDBOX_UNAVAILABLE)), "noop");
 }
 
 /// #13176: a Builder that opens a PR ends on the prompt's `## Completion`
