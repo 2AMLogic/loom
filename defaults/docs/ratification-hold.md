@@ -100,9 +100,17 @@ With a `Status:` line in the file, one paragraph that carries all three now
 holds, whatever its wording, emphasis or line wrapping:
 
 - a ratification word (`ratif…`);
-- the reviewer pair: `both … keys` or `both … reviews`, `two independent …` or
-  `two key …` reviews or keys, `independent … reviewers`. A plain `two reviews`
-  or `two code reviews` is an ordinary review request and does not count;
+- the reviewer pair. A `key` or `keys` noun names the pair by itself, so up to
+  two words may sit between it and `both` or `two`: `both keys`, `two keys`,
+  `both of the keys`, `both ratification keys`, `both signing keys`,
+  `two ratification keys`. The named pair needs no quantifier: `the EE and
+  market keys`. Other supported spellings: `both independent reviewer keys`,
+  `two key reviews`, `two independent reviews`, `independent reviewers`. A
+  plain `two reviews` or `two code reviews` is an ordinary review request and
+  does not count: before `review(s)`, only `independent`, `key` or `reviewer`
+  may sit in between. The `independent` lead-in has no plurality requirement,
+  so `an independent review` matches in the singular and a record that asks
+  for one holds: the false hold costs one operator comment;
 - the record's own PR: a merge word, or `this PR`, `that same PR`, `its own
   PR`, `this record's own PR`. A "separate" or "later" PR is a deferral, not
   this PR.
