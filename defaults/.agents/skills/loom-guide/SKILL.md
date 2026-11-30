@@ -713,6 +713,22 @@ Never fill an empty result from a checked box, `reason="..."` or other prose.
 Continue the PR evidence check, awaiting-revision conversion and due transient
 park release under their own rules below.
 
+A **newer reason-only park record is the current hold (#16111)**. Resolved
+`Blocked by` records are not the whole park when the body also carries a record
+naming no blocker (`blocker == null`, not `transient`) with a **later** `at=`:
+that later record is what the park is for now — a step only a role or a human
+can finish — and `check_and_unblock` leaves `loom:blocked` in place, with a
+kept-parked line and no comment. On 2am#8896, `reason="attended: telemetry
+store"` (14:08) was written over blockers that closed at 10:09; the sweep read
+only the closed blockers, restored `loom:issue` and dispatched a Builder about
+hourly. The comparison is newest-`at=`-wins over parsed timestamps (the
+daemon's `2026-11-30T14:08:39Z` shape), never line order. A record that is
+undated, unparseable, or `--transient` (its own release path) counts for
+nothing, so an **older** leftover `(unstated)` record — a released daemon hold,
+a superseded Curator park (#14683) — never holds: the newer `Blocked by` record
+wins and the sweep lifts when those blockers close. The PR side reads the same
+signal through `pr_has_superseding_block` (`additional-park-record-*`).
+
 Permanent block (#8742): `<!-- loom:permanent-block -->` (own line; quoted prose
 doesn't count) counts from a trusted comment, or the body **only if its author is trusted** (`--with-body`). Champion
 and `check_and_unblock_prs` check the same. Removing `loom:blocked` ⇒ audit comment.
@@ -810,6 +826,28 @@ check_and_unblock() {
     deps_fully_resolved "$deps" "$resolved_deps" || continue
 
     if [ "$all_resolved" = true ]; then
+      # Reason-only park gate (#16111): resolved `Blocked by` records are not
+      # the whole park when a record naming no blocker (`blocker == null`,
+      # not `transient`) was written AFTER them. That later record is what the
+      # park is for now, and only a role or a human lifts it (2am#8896:
+      # `attended: telemetry store`, parked 14:08 over blockers closed at
+      # 10:09, was re-released hourly). Newest `at=` wins, compared as parsed
+      # timestamps in the daemon's own `2026-11-30T14:08:39Z` shape, never
+      # line order. An undated or unparseable `at` counts for nothing, so an
+      # older leftover `(unstated)` record never holds (#14683); a
+      # `--transient` record keeps its own release path. Unreadable or
+      # non-JSON => no hold signal (the gates below still apply).
+      local reason_park
+      reason_park=$(loom-daemon park-record parse --json <<<"$body" 2>/dev/null | jq -r '
+        def ts: .at // "" | try fromdateiso8601 catch empty;
+        ([.records[]? | select(.blocker == null and .transient == null) | ts] | max) as $r
+        | ([.records[]? | select(.blocker != null) | ts] | max) as $b
+        | if $r != null and ($b == null or $r > $b) then "hold" else "clear" end') || reason_park=''
+      if [ "$reason_park" = hold ]; then
+        echo "Skipped #$number (body dependency resolved, but a newer reason-only park record remains — leaving loom:blocked): $title"
+        continue
+      fi
+
       # Superseding-block gate (#4634): a resolved body dependency is NOT
       # sufficient on its own — check whether a linked implementation PR is
       # still open with a blocking review state before trusting it.
@@ -991,6 +1029,10 @@ resolve_dep_states "$deps"
 has_superseding_block 963
 # → false (no linked PR, or linked PR is merged/closed/not blocked)
 
+# 3b. Reason-only park gate (#16111): the body's newest park record is a
+#     `Blocked by: (unstated)` one (not `transient`) written AFTER the blocker
+#     records → hold; stay blocked, no label edit, no comment.
+
 # 4. Check whether #963 was approved before it was blocked
 was_previously_approved 963
 # → true  (loom:issue appears in its label history)
@@ -1011,6 +1053,13 @@ gh issue edit 963 --remove-label "loom:blocked" --add-label "loom:issue"
 
 # Counter-example (#7267: #6925 vs PR #7246): deps CLOSED, but #7246 is OPEN
 # with loom:operator and DIRTY → true → stay blocked, same as above.
+
+# Counter-example (#16111: 2am#8896): deps #8894/#8895 CLOSED, but the body's
+# newest park record is `Blocked by: (unstated) ... at=2026-11-30T14:08:37Z
+# reason="attended: telemetry store"`, written after the two blocker records
+# (10:09) → that reason-only record is the current hold → stay blocked, no
+# label edit, no comment; only a role or a human lifts it. Reverse the two
+# times and the older `(unstated)` record is a leftover (#14683): unblock.
 
 # A PR-side worked example (#8925's own #8314 shape) is in park-record.md's
 # "The unblock sweep's PR-side functions" section, alongside the three
@@ -1041,6 +1090,10 @@ pr_state=$(gh pr view "$pr_number" --json state,mergedAt --jq '.state')
   "CONFLICTING"` or `mergeStateStatus` in (`DIRTY`, `CONFLICTING`) → Keep
   blocked**, regardless of its labels (`has_superseding_block`, #7267) — a PR
   in that state cannot currently land no matter what
+- **If the body's newest park record is a non-transient `Blocked by:
+  (unstated)` one written after the resolved blocker records → Keep blocked**
+  (#16111) — that reason-only record is the current hold; the closed blockers
+  under it are history
 - If issue was blocked for non-dependency reasons → Check comments for context
 - **PR-side (#10937)**: a standing Champion hold (`loom-daemon champion-hold
   classify` → `state=champion-hold`) is a human evidence gate: never unblock it
