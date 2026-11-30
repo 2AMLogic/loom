@@ -2226,9 +2226,9 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   command that is *nothing but* inert text is exempt from the scan above, so a
   doc, fixture or verdict body that merely quotes `git commit` / `git checkout`
   / `gh pr checkout` is no longer denied in a primary checkout during an agent
-  step. `primary_checkout_document_only()` recognises exactly three shapes, each
-  a WHOLE-COMMAND allowlist that fails closed — the first two are decided by
-  the catastrophic tier's #9870 file-write mask,
+  step. `primary_checkout_document_only()` recognises exactly the shapes
+  below, each a WHOLE-COMMAND allowlist that fails closed — the heredoc ones
+  are decided by the catastrophic tier's #9870 file-write mask,
   `mask_catastrophic_filesink_heredocs`, called in its `primary-checkout` role:
   - **`cat > <path> <<'DELIM'` … `DELIM` file-write blocks** (also `>>` and
     `cat <<'DELIM' > <path>`). Every line is blank or part of a closed block.
@@ -2239,39 +2239,67 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
     `[A-Za-z0-9_./+@%,:-]` with no `dev`, `proc` or `..` component, proven inert
     on disk: absent, or a plain regular file — a symlink, FIFO, socket, device
     or directory never qualifies.
-  - **`./.loom/scripts/post-verdict.sh <n> approved|changes-requested <sha>
-    --body-file - <<'DELIM'`** — the Judge's verdict body read from stdin. It
-    must be the **first** block (an earlier file write could replace its
-    script); `cat` blocks may follow it. Same quoted-delimiter and closing
-    rules.
-  - **One `gh issue create` whose single-quoted `--body` value spans lines.**
-    The whole command is `gh issue create` plus option words only: a bare word
-    drawn from `[A-Za-z0-9_./:@%+=,-]`, a double-quoted word of that class plus
-    blanks, or a single-quoted word that fits on one line — so no `$`, backtick,
-    `;`, `&`, `|`, `<`, `>`, `(`, `)` or other shell metacharacter outside the
-    body, no env-assignment or `cd` prefix, and nothing before or after it (it
-    cannot be combined with the two heredoc shapes). The body is one
-    single-quoted string — no `'` inside it — and is the only part that may
-    span lines.
+  - **Stdin-fed writers, `[./].loom/scripts/<script>` or a bare `gh`, whose
+    opener line is in full `<command> … --body-file - <<'DELIM'`** (#15504):
+    the body is read from stdin, never executed. Three commands qualify, and
+    each must be the **first** block (an earlier file write could replace its
+    script or binary); `cat` blocks may follow it. Same quoted-delimiter and
+    closing rules, and `--body-file -` must be the last words before the
+    heredoc.
+    - `[./].loom/scripts/post-verdict.sh <n> approved|changes-requested <sha>`
+      — the Judge's verdict body. Between `<sha>` and `--body-file -` it takes
+      the two flags every approval carries (judge.md, #12614) as a closed set,
+      in any order: `--review-started <RFC 3339>` and
+      `--issue-body-sha <n>=<hex>`, the latter repeatable. `--bogus`,
+      `--acknowledged-comment`, `--reviews-reconciled`, `--overrules-prior`, a
+      non-hex `<sha>`, a date-only timestamp or a flag placed before `<n>` all
+      leave the line unmatched.
+    - `gh issue create …` and `[./].loom/scripts/create-issue.sh …` — issue
+      filing (the latter is the mandated form, #5047). Before `--body-file -`
+      come literal option words only (the grammar of the `--body` shape below).
+    Every option word on these lines is literal and **may not contain `<`**:
+    the delimiter is read from the first `<<` on the line, so a `<` inside a
+    word would aim that read into the word — and, with a "terminator" placed
+    after the real one, mask a line the shell still executes.
+  - **One issue/PR/comment writer whose single-quoted `--body` value spans
+    lines** (#15504): `gh issue create`, `gh issue comment`, `gh pr create` or
+    `[./].loom/scripts/create-issue.sh`. The whole command is that command plus
+    option words only: a bare word drawn from `[A-Za-z0-9_./:@%+=,-]`, a
+    double-quoted word of that class plus blanks, or a single-quoted word that
+    fits on one line — so no `$`, backtick, `;`, `&`, `|`, `<`, `>`, `(`, `)`
+    or other shell metacharacter outside the body, no env-assignment or `cd`
+    prefix, and nothing before or after it (it cannot be combined with the two
+    heredoc shapes). The body is one single-quoted string — no `'` inside it —
+    and is the only part that may span lines.
 
   Anything else keeps the decision the normal scan gave it before #15487: the
   text stays visible, and a `git commit` / `git checkout` / `git switch` /
   `gh pr checkout` it resolves as a command in the primary checkout is denied.
   That covers a trailing or chained real command (`EOF` followed by
   `git checkout <x>`; `--body '…' && git commit`; `--body '…'; gh pr checkout
-  7`), an unquoted or backslash-escaped delimiter, an interpreter sink
-  (`bash <<'EOF'`, `bash -c '…'`) or any other non-`cat` sink (`tee`,
+  7`; `<<'EOF' && git commit` on the opener line), an unquoted or
+  backslash-escaped delimiter, an interpreter sink (`bash <<'EOF'`,
+  `python3 - <<'EOF'`, `bash -c '…'`) or any other non-`cat` sink (`tee`,
   `sudo cat`), a command substitution or `$` variable in a target or option
-  word, and a redirect beyond the `cat` opener's single `>`/`>>`
-  (`cat > f 2> err <<'EOF'`, `EOF 2> err`, `--body '…' > out.txt`). Pinned by
-  the `#15487` block of `tests/hooks/test-guard-destructive-primary-checkout.sh`:
-  allow assertions "quoted cat heredoc contains checkout examples", "quoted
-  verdict stdin contains a commit table row" and "single-quoted multiline gh
-  issue body contains a checkout example"; deny assertions "checkout after the
-  heredoc terminator", "commit chained after the closing body quote", "PR
-  checkout after a semicolon", "quoted heredoc fed to bash executes",
-  "multiline bash -c argument executes" and "unquoted cat heredoc keeps its
-  existing decision".
+  word, `--body-file <path>` where `-` (stdin) is required, a file-write block
+  placed before a stdin-fed writer, a path other than `[./].loom/scripts/…`,
+  and a redirect beyond the `cat` opener's single `>`/`>>` (`cat > f 2> err
+  <<'EOF'`, `EOF 2> err`, `--body '…' > out.txt`). Pinned by the `#15487` and
+  `#15504` blocks of
+  `tests/hooks/test-guard-destructive-primary-checkout.sh`: allow assertions
+  "quoted cat heredoc contains checkout examples", "quoted verdict stdin
+  contains a commit table row", "verdict flags are a set in any order and
+  --issue-body-sha repeats", "single-quoted multiline gh issue body contains a
+  checkout example", "create-issue.sh --body carries a checkout example", "gh
+  issue create reads a checkout example from stdin" and "create-issue.sh reads
+  a checkout example from stdin"; deny assertions "checkout after the heredoc
+  terminator", "commit chained after the closing body quote", "PR checkout
+  after a semicolon", "quoted heredoc fed to bash executes", "multiline bash -c
+  argument executes", "unquoted cat heredoc keeps its existing decision",
+  "verdict: unknown flag", "verdict: non-hex sha", "verdict: a file write
+  before it could replace its script", "gh issue create: '<' in a quoted word
+  plus a fake terminator after the real one" and "gh issue create: a file write
+  before it could replace gh".
 - **Not scanned**: a directory the same command creates. The hook runs before
   the command, so `mkdir -p x && cd x && git init && git commit` is judged on
   the pre-command filesystem and `x` does not exist yet. A real workspace's
