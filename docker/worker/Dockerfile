@@ -92,6 +92,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 # arm64 base uses `ports.ubuntu.com`, which has nothing to rewrite, so a set
 # APT_MIRROR there only warns.
 # USN-8944-1: reject pre-revocation CA bundles and invalidate cached apt layers.
+# The floor is a full, series-specific Debian revision string on purpose — the
+# `20260816` bundle date alone is NOT the security property. 26.10 and the
+# 27.04 dev release shipped a bare `20260816` in their Release pockets before
+# this USN, still carrying the revoked "emSign ECC Root CA - G3"; the removal
+# rides the `ubuntu0.<series>.1` revision, so a date-only floor would accept a
+# pre-revocation bundle. `0.24.04.1` is the USN's 24.04 fix revision: it sorts
+# at or below every later series' fix (`0.26.04.1`, `0.26.10.1`) yet above the
+# bare date (Launchpad publishing history, 2026-11-30). Re-derive it from the
+# new series' USN fix revision on any base change — a 22.04 base would
+# false-reject (`0.22.04` < `0.24.04`), fail-closed.
 ARG CA_CERTIFICATES_MIN_VERSION=20260816ubuntu0.24.04.1
 ARG APT_MIRROR=
 RUN printf '%s\n' \
