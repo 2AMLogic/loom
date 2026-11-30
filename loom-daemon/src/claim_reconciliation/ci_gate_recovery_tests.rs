@@ -60,6 +60,7 @@ fn checks_fixture(red: &[(&str, &str)], pending: &[&str], green: &[&str]) -> Che
             cancelled: Vec::new(),
             seen,
             failed_detail: Vec::new(),
+            pending_runs: BTreeMap::new(),
         },
         failing: failing(red),
         green: green.iter().map(|n| (*n).to_string()).collect(),

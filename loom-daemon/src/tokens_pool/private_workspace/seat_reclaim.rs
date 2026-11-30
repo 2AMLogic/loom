@@ -25,9 +25,12 @@
 //! never mutates `.identity` records, never quarantines and never takes a
 //! backup — a worktree it cannot prove finished is preserved with a reason.
 //! The host half ([`schedule_from_tick`], called from the eager-reclaim tier
-//! 1 the way [`crate::scratch_reclaim`] is) enumerates the seats, takes each
-//! account's exclusive lease, requires the container running and idle — the
-//! same admission [`super::lifecycle::run_job`] applies — and execs the verb.
+//! 1 the way [`crate::scratch_reclaim`] is, and since #15968 from the
+//! scheduled reaper's tick as well, so the pass keeps its own schedule
+//! instead of running only once the disk is already in trouble) enumerates
+//! the seats, takes each account's exclusive lease, requires the container
+//! running and idle — the same admission [`super::lifecycle::run_job`]
+//! applies — and execs the verb.
 //! It never calls `docker::prepare_target`: preparation runs
 //! `clean_worktrees`, which refuses a dirty worktree, and a dirty seat must
 //! still get its scratch reclaimed and its size reported.
@@ -43,6 +46,25 @@
 //! nothing), the existing enable switch and host-wide cooldown still gate it,
 //! and the walk's verdict — reclaimed something, or empty — is folded into
 //! the originating root's eager-reclaim ledger exactly once on completion.
+//! The deferral is per-root and the settlement host-wide (#15980): the walk
+//! also settles every other root whose eager pass found it in flight, so a
+//! walk the reaper's tick started delivers those too instead of dropping
+//! them.
+//!
+//! # A pass that cannot run is visible (#15968)
+//!
+//! The completion line names every skipped seat's **class**
+//! (`agent-1=1.4s:skip(image)`, never a bare `:skip`): eight days of a stale
+//! session image once went by as thirteen `:skip`s a pass, the reason itself
+//! at `debug`. A seat the pass should have reached and could not —
+//! [`SeatSkip::EndpointUnusable`], an image that predates the verb or
+//! answers in another protocol, or [`SeatSkip::Other`] — is one `warn` per
+//! walk, so at most one per host-wide cooldown, naming every account and
+//! the cure. A busy, stopped or active seat is the pass working as designed
+//! and stays at `debug`. A walk that reached no seat at all keeps its cause
+//! with the host walk ([`last_walk_cause`]) for the eager-reclaim alert,
+//! which used to claim every tier had run out of candidates — for any root
+//! whose pass asks, not only the one whose trigger started the walk.
 //!
 //! # Ownership vs per-job preparation (#14483)
 //!
@@ -64,6 +86,7 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -504,6 +527,84 @@ pub(super) fn github_pr_at_head(
 // The host-side pass (leased, idle-only, no preparation)
 // ============================================================================
 
+/// Why a seat contributed no outcome to a walk. The first three are the pass
+/// working as designed — a seat legitimately unavailable this pass, with
+/// nothing for an operator to fix — and stay at `debug`. The other two are a
+/// seat the pass should have reached and could not, and are the ones a person
+/// must see (#15968).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatSkip {
+    /// The account lease is held by a job; the next pass retries.
+    Busy,
+    /// The session container is not listed; nothing to reclaim this pass.
+    Stopped,
+    /// Running, but not idle: a step session is live in the volume.
+    NotIdle,
+    /// The in-container `private-workspace seat-reclaim` verb could not be
+    /// driven to a usable report: the session image predates the verb,
+    /// answers in another protocol, or the exec failed. Carries the
+    /// endpoint's own reason, naming the image the container runs.
+    EndpointUnusable(String),
+    /// Any other failure on the way to the verb — containment validation,
+    /// lease recovery, a state-dir or container-identity error.
+    Other(String),
+}
+
+impl SeatSkip {
+    /// Whether this skip is the pass working as designed, with nothing for
+    /// an operator to fix.
+    #[must_use]
+    pub fn is_benign(&self) -> bool {
+        matches!(self, Self::Busy | Self::Stopped | Self::NotIdle)
+    }
+
+    /// The class the completion line prints for a skipped seat.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Stopped => "stopped",
+            Self::NotIdle => "not-idle",
+            Self::EndpointUnusable(_) => "image",
+            Self::Other(_) => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for SeatSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "seat busy; a job holds the account lease (retry next pass)",
+            Self::Stopped => "session is stopped; nothing to reclaim this pass",
+            Self::NotIdle => "seat is not running and idle; retry next pass",
+            Self::EndpointUnusable(reason) | Self::Other(reason) => reason,
+        })
+    }
+}
+
+/// What an endpoint the host could not drive asks of an operator (#15968).
+const IMAGE_CURE: &str = " — the session image may predate the in-container `private-workspace seat-reclaim` verb or answer in another protocol: update the session image";
+
+/// The in-container verb's result as a skip class (#15968). Any failure to
+/// drive `private-workspace seat-reclaim` to a usable report is one
+/// [`SeatSkip::EndpointUnusable`]: an image that predates the verb rejects
+/// it with a non-zero exit and its error on stderr, which the host never
+/// forwards ([`super::docker::command_env`]), so "no such verb", a protocol
+/// mismatch and a failed exec all reach the host as the same failed call —
+/// and the host says so, with the endpoint's reason and the `image` the
+/// container runs. Pure.
+pub(super) fn endpoint_skip(
+    result: anyhow::Result<SeatReclaimOutcome>,
+    image: Option<&str>,
+) -> Result<SeatReclaimOutcome, SeatSkip> {
+    result.map_err(|error| {
+        SeatSkip::EndpointUnusable(match image {
+            Some(image) => format!("{error:#} (session image {image})"),
+            None => format!("{error:#}"),
+        })
+    })
+}
+
 /// One seat's contribution to a host walk (#14678): the account, the verb's
 /// outcome (or the reason this seat was skipped), and how long the attempt
 /// took — the per-seat elapsed figure the #14777 baseline records, so a live
@@ -511,7 +612,7 @@ pub(super) fn github_pr_at_head(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatWalkResult {
     pub account: String,
-    pub result: Result<SeatReclaimOutcome, String>,
+    pub result: Result<SeatReclaimOutcome, SeatSkip>,
     pub elapsed: Duration,
 }
 
@@ -522,8 +623,7 @@ pub struct SeatReclaimReport {
     /// not elapsed). `None` on a pass that ran.
     pub skipped: Option<String>,
     /// Per-seat results: the account name and either the verb's outcome or
-    /// the reason this seat was skipped/refused (busy, stopped, not idle, a
-    /// containment-validation refusal, an endpoint error), with the attempt's
+    /// the [`SeatSkip`] saying why this seat was skipped, with the attempt's
     /// elapsed time.
     pub seats: Vec<SeatWalkResult>,
 }
@@ -572,6 +672,99 @@ impl SeatReclaimReport {
             self.scratch_removed(),
             crate::fs_util::human_size(self.bytes())
         )
+    }
+
+    /// The seats skipped for a reason an operator must act on (#15968), in
+    /// walk order. Empty when every skip was benign.
+    #[must_use]
+    pub fn unusable_seats(&self) -> Vec<(&str, &SeatSkip)> {
+        self.seats
+            .iter()
+            .filter_map(|walk| match &walk.result {
+                Err(skip) if !skip.is_benign() => Some((walk.account.as_str(), skip)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether any seat was skipped because its in-container endpoint could
+    /// not be driven — the skips whose cure is a newer session image.
+    fn has_unusable_endpoint(&self) -> bool {
+        self.seats
+            .iter()
+            .any(|walk| matches!(walk.result, Err(SeatSkip::EndpointUnusable(_))))
+    }
+
+    /// The unusable seats as one line: the accounts grouped under their class
+    /// token and reason, so thirteen seats sharing one stale image read as
+    /// one entry instead of thirteen copies of the same sentence. `None`
+    /// when there is nothing an operator must act on.
+    fn unusable_line(&self) -> Option<String> {
+        let mut groups: Vec<(&'static str, String, Vec<&str>)> = Vec::new();
+        for (account, skip) in self.unusable_seats() {
+            let reason = skip.to_string();
+            match groups
+                .iter_mut()
+                .find(|(token, group_reason, _)| *token == skip.token() && *group_reason == reason)
+            {
+                Some((_, _, accounts)) => accounts.push(account),
+                None => groups.push((skip.token(), reason, vec![account])),
+            }
+        }
+        (!groups.is_empty()).then(|| {
+            groups
+                .iter()
+                .map(|(token, reason, accounts)| {
+                    format!("[{token}] {} — {reason}", accounts.join(", "))
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+
+    /// The one warning a walk with seats it could not reach logs (#15968):
+    /// every such account with its reason and the cure, on a single line. A
+    /// walk runs at most once per host-wide cooldown, so this is at most one
+    /// warning per cooldown — never one per seat per pass. `None` when every
+    /// skip was benign.
+    #[must_use]
+    pub fn unusable_warning(&self) -> Option<String> {
+        let line = self.unusable_line()?;
+        Some(format!(
+            "private_workspace seat_reclaim: the seat pass could not reach {} seat(s) (#15968){}: \
+             {line}",
+            self.unusable_seats().len(),
+            if self.has_unusable_endpoint() {
+                IMAGE_CURE
+            } else {
+                ""
+            },
+        ))
+    }
+
+    /// Why the pass could not run, for the eager-reclaim alert (#15968):
+    /// `Some` when the walk ran, **no seat ran**, and at least one seat was
+    /// skipped for a reason an operator must act on — the pass then never
+    /// reached the seats, and the alert names that instead of claiming every
+    /// tier ran out of candidates. `None` when the walk did not run, when any
+    /// seat ran (nothing to reclaim is then the honest verdict), or when
+    /// every skip was benign.
+    #[must_use]
+    pub fn unusable_cause(&self) -> Option<String> {
+        if self.skipped.is_some() || self.seats.iter().any(|walk| walk.result.is_ok()) {
+            return None;
+        }
+        let line = self.unusable_line()?;
+        Some(format!(
+            "{} of {} seat(s) could not be reached: {line}{}",
+            self.unusable_seats().len(),
+            self.seats.len(),
+            if self.has_unusable_endpoint() {
+                "; update the session image"
+            } else {
+                ""
+            },
+        ))
     }
 }
 
@@ -668,13 +861,24 @@ struct WalkState {
     /// Monotonic walk id, so a late-clearing guard can only ever clear its
     /// own walk.
     next_id: u64,
+    /// Why the most recent completed walk could not run (#15968), from
+    /// [`SeatReclaimReport::unusable_cause`]: `None` for a walk that
+    /// reached a seat, skipped only benignly, or never ran.
+    unusable_cause: Option<String>,
 }
 
-/// The in-flight walk marker. Only the id is read: a late-clearing guard
-/// (a worker that panicked long after a test reset, say) may only ever
-/// clear its own walk.
+/// The in-flight walk marker. It carries the roots whose eager passes
+/// deferred their verdict to this walk (#15980): the walk is host-wide, so
+/// every eager pass that finds it in flight is settled by it, whatever path
+/// started the walk. Only the id is compared on clear: a late-clearing guard
+/// (a worker that panicked long after a test reset, say) may only ever clear
+/// its own walk.
 struct ActiveWalk {
     id: u64,
+    /// One entry per root whose eager pass returned [`SeatScheduling::Pending`]
+    /// to this walk, so owes — and is owed — one verdict on its completion.
+    /// A set: several passes from one root during one walk settle as one.
+    deferrers: BTreeSet<PathBuf>,
 }
 
 static WALK_STATE: OnceLock<Mutex<WalkState>> = OnceLock::new();
@@ -685,6 +889,7 @@ fn walk_state_slot() -> &'static Mutex<WalkState> {
             last_run_at: None,
             active: None,
             next_id: 0,
+            unusable_cause: None,
         })
     })
 }
@@ -700,7 +905,32 @@ pub fn reset_state_for_test() {
         last_run_at: None,
         active: None,
         next_id: 0,
+        unusable_cause: None,
     };
+}
+
+/// Keep why the walk that just completed could not run (#15968), for the
+/// eager-reclaim alert to read through [`last_walk_cause`]. The walk is
+/// host-wide, so its cause is too: every root's next empty pass reads the
+/// same answer, not only the root whose trigger started the walk. A walk
+/// that reached a seat, skipped only benignly or never ran clears it.
+pub(crate) fn record_walk_cause(report: &SeatReclaimReport) {
+    walk_state_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unusable_cause = report.unusable_cause();
+}
+
+/// Why the most recent completed host walk could not run (#15968):
+/// [`SeatReclaimReport::unusable_cause`] of the last walk — `None` when it
+/// reached a seat, skipped only benignly, or never ran.
+#[must_use]
+pub fn last_walk_cause() -> Option<String> {
+    walk_state_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unusable_cause
+        .clone()
 }
 
 /// Whether a walk is in flight right now. Test-only observation seam for the
@@ -733,12 +963,28 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Settle walk `id` at completion (#15980): take the roots that deferred to
+/// it and clear the in-flight marker in **one** lock acquisition, so an
+/// eager pass can never register against a walk that is already settling —
+/// it either made it into the set, or finds no walk in flight and is told
+/// so by the gates. Empty when `id` is no longer the active walk.
+fn settle_walk(id: u64) -> BTreeSet<PathBuf> {
+    let mut state = walk_state_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .active
+        .take_if(|walk| walk.id == id)
+        .map_or_default(|walk| walk.deferrers)
+}
+
 /// What the eligibility gates decided for one trigger. Pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WalkDecision {
     Start,
     /// A walk is already in flight — the trigger returns pending and queues
-    /// nothing, even past the cooldown.
+    /// no second walk, even past the cooldown; an eager trigger's verdict is
+    /// deferred to the walk in flight (#15980).
     AlreadyRunning,
     Skip(String),
 }
@@ -800,11 +1046,10 @@ fn run_walk(workspace: &Path) -> SeatReclaimReport {
     for walk in &seats {
         match &walk.result {
             Ok(outcome) => report_seat(&walk.account, outcome, walk.elapsed),
-            Err(_) => log::debug!(
-                "private_workspace seat_reclaim: {} skipped after {:?}s: {:?}",
+            Err(skip) => log::debug!(
+                "private_workspace seat_reclaim: {} skipped after {:?}s: {skip}",
                 walk.account,
                 walk.elapsed.as_secs(),
-                walk.result
             ),
         }
     }
@@ -827,12 +1072,73 @@ fn secs_fmt(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
+/// Which path asked for a walk (#15968). Both share the enable gate, the
+/// host-wide cooldown and the single-flight marker, and both keep why the
+/// walk could not run for the next alert ([`record_walk_cause`]); they
+/// differ only in whether the walk starts out owing its originating root a
+/// verdict. Whichever started it, the walk settles every eager pass that
+/// defers to it while it is in flight (#15980).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatWalkTrigger {
+    /// The eager pass, which defers its own empty-pass verdict to the walk
+    /// it starts: completion folds that verdict into the originating root's
+    /// ledger.
+    EagerPass,
+    /// The scheduled reaper's tick, which owes no eager pass anything when
+    /// it starts a walk: the walk moves no streak and no flag in any root's
+    /// ledger unless an eager pass defers to it meanwhile.
+    ReaperTick,
+}
+
+impl SeatWalkTrigger {
+    /// The roots the walk owes a verdict to from the moment it starts
+    /// (#15980): an eager pass defers to the walk it starts, the reaper's
+    /// tick to none.
+    fn initial_deferrers(self, origin: &Path) -> BTreeSet<PathBuf> {
+        match self {
+            Self::EagerPass => BTreeSet::from([origin.to_path_buf()]),
+            Self::ReaperTick => BTreeSet::new(),
+        }
+    }
+}
+
+/// Everything one completed walk logs: the one `warn` a walk with seats it
+/// could not reach owes an operator (#15968) — per walk, so per host-wide
+/// cooldown, never per seat — then the completion line the #14777 baseline
+/// reads, with each skipped seat's class where a bare `:skip` used to hide
+/// eight days of stale-image skips.
+fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
+    if report.skipped.is_some() {
+        return;
+    }
+    if let Some(warning) = report.unusable_warning() {
+        log::warn!("{warning}");
+    }
+    let per_seat: Vec<String> = report
+        .seats
+        .iter()
+        .map(|walk| match &walk.result {
+            Ok(_) => format!("{}={}:ran", walk.account, secs_fmt(walk.elapsed)),
+            Err(skip) => {
+                format!("{}={}:skip({})", walk.account, secs_fmt(walk.elapsed), skip.token())
+            }
+        })
+        .collect();
+    log::info!(
+        "private_workspace seat_reclaim: off-tick walk from {} finished in {} — {} [{}] (#14777)",
+        origin.display(),
+        secs_fmt(elapsed),
+        report.summary(),
+        per_seat.join(", "),
+    );
+}
+
 /// Spawn the walk on a blocking worker and return immediately. The worker
 /// clears the in-flight marker on exit (via [`ActiveGuard`], even on panic),
-/// folds the walk's verdict into the originating root's eager-reclaim ledger
-/// exactly once, and logs the completion line the #14777 baseline reads:
-/// per-seat elapsed, distinguishing seats that ran from seats that were
-/// skipped.
+/// keeps why the walk could not run for the eager-reclaim alert
+/// ([`record_walk_cause`]), settles what the walk owes every root that
+/// deferred to it exactly once per root ([`settle_walk`]), and logs the
+/// walk ([`report_walk`]).
 fn spawn_walk(handle: &tokio::runtime::Handle, id: u64, origin: PathBuf, body: WalkBody) {
     let guard = ActiveGuard { id };
     handle.spawn_blocking(move || {
@@ -840,34 +1146,26 @@ fn spawn_walk(handle: &tokio::runtime::Handle, id: u64, origin: PathBuf, body: W
         let started = std::time::Instant::now();
         let report = body(origin.clone());
         let elapsed = started.elapsed();
-        crate::eager_reclaim::record_seat_verdict(&origin, &report);
-        let per_seat: Vec<String> = report
-            .seats
-            .iter()
-            .map(|walk| match &walk.result {
-                Ok(_) => format!("{}={}:ran", walk.account, secs_fmt(walk.elapsed)),
-                Err(_) => format!("{}={}:skip", walk.account, secs_fmt(walk.elapsed)),
-            })
-            .collect();
-        if report.skipped.is_none() {
-            log::info!(
-                "private_workspace seat_reclaim: off-tick walk from {} finished in {} — {} [{}] \
-                 (#14777)",
-                origin.display(),
-                secs_fmt(elapsed),
-                report.summary(),
-                per_seat.join(", "),
-            );
+        record_walk_cause(&report);
+        for root in settle_walk(id) {
+            crate::eager_reclaim::record_seat_verdict(&root, &report);
         }
+        report_walk(&origin, &report, elapsed);
     });
 }
 
 /// Schedule one walk if the existing gates allow it, against `now`. The
-/// eligibility check, the cooldown recording and the single-flight marker are
-/// one lock acquisition; the spawn happens after the lock is released. The
-/// `body` seam exists so the single-flight tests can hold the walk on a
-/// channel.
-fn schedule_with(workspace: &Path, now: DateTime<Utc>, body: WalkBody) -> SeatScheduling {
+/// eligibility check, the cooldown recording, the single-flight marker and
+/// — for an eager trigger that finds a walk in flight — the deferral into
+/// that walk's set are one lock acquisition (#15980); the spawn happens
+/// after the lock is released. The `body` seam exists so the single-flight
+/// tests can hold the walk on a channel.
+fn schedule_with(
+    workspace: &Path,
+    now: DateTime<Utc>,
+    trigger: SeatWalkTrigger,
+    body: WalkBody,
+) -> SeatScheduling {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return SeatScheduling::Skipped(
             "no async runtime in scope for the blocking walk worker (#14777)".into(),
@@ -891,12 +1189,22 @@ fn schedule_with(workspace: &Path, now: DateTime<Utc>, body: WalkBody) -> SeatSc
                 log::debug!("private_workspace seat_reclaim: trigger declined: {reason}");
                 return SeatScheduling::Skipped(reason);
             }
-            WalkDecision::AlreadyRunning => return SeatScheduling::Pending,
+            WalkDecision::AlreadyRunning => {
+                if trigger == SeatWalkTrigger::EagerPass {
+                    if let Some(walk) = state.active.as_mut() {
+                        walk.deferrers.insert(workspace.to_path_buf());
+                    }
+                }
+                return SeatScheduling::Pending;
+            }
             WalkDecision::Start => {
                 state.last_run_at = Some(now);
                 state.next_id += 1;
                 let id = state.next_id;
-                state.active = Some(ActiveWalk { id });
+                state.active = Some(ActiveWalk {
+                    id,
+                    deferrers: trigger.initial_deferrers(workspace),
+                });
                 id
             }
         }
@@ -912,7 +1220,29 @@ fn schedule_with(workspace: &Path, now: DateTime<Utc>, body: WalkBody) -> SeatSc
 /// returning without awaiting it. The worktree half's grace comes from the
 /// existing `autonomous.worktreeReaper.gracePeriodSecs`.
 pub fn schedule_from_tick(workspace: &Path) -> SeatScheduling {
-    schedule_with(workspace, Utc::now(), Arc::new(|root| run_walk(&root)))
+    schedule_with(
+        workspace,
+        Utc::now(),
+        SeatWalkTrigger::EagerPass,
+        Arc::new(|root| run_walk(&root)),
+    )
+}
+
+/// The scheduled reaper's binding (#15968). The eager trigger fires only
+/// below the free-space floor, so with space free the seat volumes were
+/// never looked at and the disk was already in trouble by the first walk.
+/// This runs the same walk on the reaper's own cadence, above the floor or
+/// below it, under the same enable gate, cooldown and single-flight guard —
+/// so still at most one walk per host per cooldown from both paths
+/// together. It needs the runtime context the reaper's `spawn_blocking`
+/// pass runs in; outside one it declines like any other skipped trigger.
+pub fn schedule_from_reaper(workspace: &Path) -> SeatScheduling {
+    schedule_with(
+        workspace,
+        Utc::now(),
+        SeatWalkTrigger::ReaperTick,
+        Arc::new(|root| run_walk(&root)),
+    )
 }
 
 /// Test-only: [`schedule_with`] with an injected clock and walk body, so
@@ -925,7 +1255,7 @@ pub(crate) fn schedule_with_for_test(
     now: DateTime<Utc>,
     body: WalkBody,
 ) -> SeatScheduling {
-    schedule_with(workspace, now, body)
+    schedule_with(workspace, now, SeatWalkTrigger::EagerPass, body)
 }
 
 /// Whether the host-wide cooldown suppresses a pass at `now`. Pure: the
@@ -1643,7 +1973,7 @@ mod tests {
                 },
                 SeatWalkResult {
                     account: "agent-2".into(),
-                    result: Err("seat busy".into()),
+                    result: Err(SeatSkip::Busy),
                     elapsed: std::time::Duration::from_millis(12),
                 },
             ],
@@ -1688,7 +2018,18 @@ mod tests {
     }
 
     impl HeldWalk {
+        /// A held walk that reports nothing removed once released.
         fn new() -> Self {
+            Self::returning(SeatReclaimReport {
+                skipped: None,
+                seats: Vec::new(),
+            })
+        }
+
+        /// A held walk that reports `report` once released (#15980: the
+        /// deferral tests need a walk that removed something as well as an
+        /// empty one).
+        fn returning(report: SeatReclaimReport) -> Self {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let (started_tx, started_rx) = std::sync::mpsc::channel::<PathBuf>();
             let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1700,10 +2041,7 @@ mod tests {
                 // Hold the walk open: the trigger that scheduled it has long
                 // since returned.
                 let _ = release.lock().unwrap().recv();
-                SeatReclaimReport {
-                    skipped: None,
-                    seats: Vec::new(),
-                }
+                report.clone()
             });
             Self {
                 release: Some(release_tx),
@@ -1744,7 +2082,10 @@ mod tests {
         // The first trigger returns immediately — this is the dispatch tick
         // advancing past a walk that is still blocked.
         let started = std::time::Instant::now();
-        assert_eq!(schedule_with(&root_a, t0, walk.body()), SeatScheduling::Pending);
+        assert_eq!(
+            schedule_with(&root_a, t0, SeatWalkTrigger::EagerPass, walk.body()),
+            SeatScheduling::Pending
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "scheduling must not await the walk"
@@ -1759,7 +2100,12 @@ mod tests {
         // A second trigger from another root, past the cooldown, while the
         // first walk is still held: pending, not a second walk.
         assert_eq!(
-            schedule_with(&root_b, t0 + chrono::Duration::seconds(3600), walk.body()),
+            schedule_with(
+                &root_b,
+                t0 + chrono::Duration::seconds(3600),
+                SeatWalkTrigger::EagerPass,
+                walk.body()
+            ),
             SeatScheduling::Pending
         );
         assert_eq!(
@@ -1781,14 +2127,24 @@ mod tests {
         // The cooldown was recorded at schedule time, so a retrigger inside
         // that window is declined without seat work…
         assert!(matches!(
-            schedule_with(&root_a, t0 + chrono::Duration::seconds(60), walk.body()),
+            schedule_with(
+                &root_a,
+                t0 + chrono::Duration::seconds(60),
+                SeatWalkTrigger::EagerPass,
+                walk.body()
+            ),
             SeatScheduling::Skipped(reason)
                 if reason.contains("cooldown"),
         ));
 
         // …while a later eligible trigger starts a new walk.
         assert_eq!(
-            schedule_with(&root_b, t0 + chrono::Duration::seconds(7200), walk.body()),
+            schedule_with(
+                &root_b,
+                t0 + chrono::Duration::seconds(7200),
+                SeatWalkTrigger::EagerPass,
+                walk.body()
+            ),
             SeatScheduling::Pending
         );
         assert!(soon(|| { walk.invocations.load(std::sync::atomic::Ordering::SeqCst) == 2 }));
@@ -1807,6 +2163,7 @@ mod tests {
         let scheduling = schedule_with(
             tmp.path(),
             Utc::now(),
+            SeatWalkTrigger::EagerPass,
             Arc::new(|_| panic!("a disabled pass must not run the walk body")),
         );
         std::env::remove_var(crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV);
@@ -1833,7 +2190,10 @@ mod tests {
             panic!("the injected worker failure");
         });
 
-        assert_eq!(schedule_with(tmp.path(), t0, Arc::clone(&body)), SeatScheduling::Pending);
+        assert_eq!(
+            schedule_with(tmp.path(), t0, SeatWalkTrigger::EagerPass, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
         assert!(
             soon(|| !walk_in_flight_for_test()),
             "a panicked walk must clear the in-flight marker"
@@ -1842,10 +2202,614 @@ mod tests {
 
         // A later eligible trigger (cooldown elapsed) starts a new walk.
         assert_eq!(
-            schedule_with(tmp.path(), t0 + chrono::Duration::seconds(3600), Arc::clone(&body)),
+            schedule_with(
+                tmp.path(),
+                t0 + chrono::Duration::seconds(3600),
+                SeatWalkTrigger::EagerPass,
+                Arc::clone(&body)
+            ),
             SeatScheduling::Pending
         );
         assert!(soon(|| invocations.load(std::sync::atomic::Ordering::SeqCst) == 2));
         assert!(soon(|| !walk_in_flight_for_test()));
+    }
+
+    // ===================================================================
+    // A pass that cannot run is visible (#15968)
+    // ===================================================================
+
+    fn skipped(account: &str, elapsed_ms: u64, skip: SeatSkip) -> SeatWalkResult {
+        SeatWalkResult {
+            account: account.into(),
+            result: Err(skip),
+            elapsed: std::time::Duration::from_millis(elapsed_ms),
+        }
+    }
+
+    fn ran(account: &str, elapsed_ms: u64) -> SeatWalkResult {
+        SeatWalkResult {
+            account: account.into(),
+            result: Ok(SeatReclaimOutcome::default()),
+            elapsed: std::time::Duration::from_millis(elapsed_ms),
+        }
+    }
+
+    fn walk(seats: Vec<SeatWalkResult>) -> SeatReclaimReport {
+        SeatReclaimReport {
+            skipped: None,
+            seats,
+        }
+    }
+
+    /// The incident's shape: thirteen idle seats, every one skipped because
+    /// the image's binary rejected the verb (`agent-1` cost 1.4s, the rest
+    /// 0.8s — the line the issue quotes).
+    fn stale_image_walk() -> SeatReclaimReport {
+        walk(
+            (1..=13)
+                .map(|i| {
+                    skipped(
+                    &format!("agent-{i}"),
+                    if i == 1 { 1400 } else { 800 },
+                    SeatSkip::EndpointUnusable(
+                        "private workspace endpoint failed; use a current session image supporting \
+                         private-workspace protocol: Docker exec failed; inspect the session with \
+                         Docker locally (session image example/private-session:0.19.1313)"
+                            .into(),
+                    ),
+                )
+                })
+                .collect(),
+        )
+    }
+
+    fn lines_at(logs: &[(log::Level, String)], level: log::Level) -> Vec<&str> {
+        logs.iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, line)| line.as_str())
+            .collect()
+    }
+
+    /// The two ways an image that predates the verb reach the host: `docker
+    /// exec` exits non-zero — the in-container binary's rejection is on
+    /// stderr, which the host never forwards — or the verb answers in
+    /// another protocol. Both come back as the one skip class whose cure is
+    /// a newer image, naming the image the container runs; each costs
+    /// exactly the one exec of the verb.
+    #[test]
+    fn an_endpoint_that_rejects_the_verb_or_answers_in_another_protocol_is_one_image_skip() {
+        use super::super::{docker, forge_auth, Config};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = Config {
+            schema_version: 1,
+            account: "alice".into(),
+            container: "loom-codex-workspace-alice".into(),
+            engine: "engine".into(),
+            docker_desktop: false,
+            repository: "https://forge.example/a/b".into(),
+            base: "main".into(),
+            repositories: Vec::new(),
+            volume: "loom-codex-workspace-alice".into(),
+            profile: PathBuf::from("/external/alice"),
+            gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
+        };
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        let image = Some("example/private-session:0.19.1313");
+
+        // The image predates the verb: clap rejects `seat-reclaim` and the
+        // exec exits non-zero with nothing on stdout.
+        let execs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&execs);
+        let _stale = docker::fake::install_timed(Box::new(move |args, _| {
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            counter.set(counter.get() + 1);
+            Ok((false, String::new()))
+        }));
+        let skip =
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        assert_eq!(execs.get(), 1, "one exec: the verb's, no probe before it");
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
+        assert_eq!(skip.token(), "image");
+        assert!(!skip.is_benign());
+        let reason = skip.to_string();
+        assert!(
+            reason.contains("private workspace endpoint failed")
+                && reason.contains("Docker exec failed")
+                && reason.ends_with("(session image example/private-session:0.19.1313)"),
+            "{reason}"
+        );
+
+        // The image knows a `private-workspace` verb, not this protocol.
+        let _old = docker::fake::install(Box::new(|args| {
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            Ok(r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string())
+        }));
+        let skip =
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
+        assert!(
+            skip.to_string()
+                .contains("protocol mismatch; update session image"),
+            "{skip}"
+        );
+
+        // An image Docker did not name leaves the reason standing on its own.
+        assert_eq!(
+            endpoint_skip(Err(anyhow::anyhow!("boom")), None)
+                .unwrap_err()
+                .to_string(),
+            "boom"
+        );
+        assert_eq!(SeatSkip::Busy.token(), "busy");
+        assert_eq!(SeatSkip::Stopped.token(), "stopped");
+        assert_eq!(SeatSkip::NotIdle.token(), "not-idle");
+        assert_eq!(SeatSkip::Other("x".into()).token(), "error");
+        assert!(SeatSkip::Busy.is_benign());
+        assert!(!SeatSkip::Other("x".into()).is_benign());
+    }
+
+    /// AC: a non-benign skip is a `warn` naming the account, the verb and
+    /// the cure — one for the whole walk, never one per seat — while the
+    /// completion line carries each seat's class where the incident's line
+    /// had a bare `:skip`.
+    #[test]
+    fn an_unreachable_walk_warns_once_and_names_each_seats_class_in_its_line() {
+        let report = stale_image_walk();
+        assert!(report.unusable_cause().is_some());
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(9));
+        });
+        let warnings = lines_at(&logs, log::Level::Warn);
+        assert_eq!(warnings.len(), 1, "one warn per walk, not per seat: {logs:?}");
+        let warning = warnings[0];
+        for needle in [
+            "private_workspace seat_reclaim: the seat pass could not reach 13 seat(s) (#15968)",
+            "`private-workspace seat-reclaim`",
+            "update the session image",
+            "[image] agent-1, agent-2, agent-3, agent-4, agent-5, agent-6, agent-7, agent-8, \
+             agent-9, agent-10, agent-11, agent-12, agent-13 — ",
+            "example/private-session:0.19.1313",
+        ] {
+            assert!(warning.contains(needle), "warning missing {needle:?}: {warning}");
+        }
+        // One stale image gives thirteen seats one reason: printed once.
+        assert_eq!(warning.matches("Docker exec failed").count(), 1, "{warning}");
+        assert!(!warning.contains('\n'), "one log record: {warning}");
+
+        let infos = lines_at(&logs, log::Level::Info);
+        assert_eq!(infos.len(), 1, "{logs:?}");
+        let line = infos[0];
+        assert!(
+            line.contains(
+                "off-tick walk from /origin finished in 9.0s — 13 seat(s): 0 \
+                           worktree(s), 0 scratch entries (0B) [agent-1=1.4s:skip(image), \
+                           agent-2=0.8s:skip(image), "
+            ),
+            "{line}"
+        );
+        assert_eq!(line.matches(":skip(image)").count(), 13, "{line}");
+        assert!(!line.contains(":skip,"), "no bare skip survives: {line}");
+        assert!(!line.contains(":skip]"), "{line}");
+        assert!(line.ends_with("(#14777)"), "{line}");
+    }
+
+    /// AC: benign skips stay quiet, and a walk that reached a seat keeps the
+    /// "nothing to reclaim" verdict. The classes are still named per seat.
+    #[test]
+    fn benign_skips_and_seats_that_ran_never_warn() {
+        let report = walk(vec![
+            skipped("agent-1", 12, SeatSkip::Busy),
+            skipped("agent-2", 0, SeatSkip::Stopped),
+            skipped("agent-3", 1400, SeatSkip::NotIdle),
+            ran("agent-4", 2100),
+        ]);
+        assert!(report.unusable_warning().is_none());
+        assert!(report.unusable_cause().is_none());
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(4));
+        });
+        assert!(lines_at(&logs, log::Level::Warn).is_empty(), "{logs:?}");
+        let line = lines_at(&logs, log::Level::Info)[0];
+        for token in [
+            "agent-1=0.0s:skip(busy)",
+            "agent-2=0.0s:skip(stopped)",
+            "agent-3=1.4s:skip(not-idle)",
+            "agent-4=2.1s:ran",
+        ] {
+            assert!(line.contains(token), "{line} is missing {token}");
+        }
+
+        // A busy seat beside an unreachable one: the warning names only the
+        // seat nobody could reach — but a seat ran, so there is no cause.
+        let mixed = walk(vec![
+            skipped("agent-1", 12, SeatSkip::Busy),
+            skipped(
+                "agent-2",
+                900,
+                SeatSkip::EndpointUnusable("protocol mismatch; update session image".into()),
+            ),
+            ran("agent-4", 2100),
+        ]);
+        let warning = mixed
+            .unusable_warning()
+            .expect("the one unreachable seat warns");
+        assert!(
+            warning.contains("could not reach 1 seat(s)") && warning.contains("[image] agent-2 — "),
+            "{warning}"
+        );
+        assert!(!warning.contains("agent-1") && !warning.contains("agent-4"), "{warning}");
+        assert!(mixed.unusable_cause().is_none(), "a seat ran: nothing to reclaim");
+
+        // Benign skips only, no seat ran: the pass retried, it did not fail.
+        let all_busy = walk(vec![skipped("agent-1", 12, SeatSkip::Busy)]);
+        assert!(all_busy.unusable_warning().is_none());
+        assert!(all_busy.unusable_cause().is_none());
+
+        // Other failures warn and redirect the alert without claiming the
+        // cure is an image.
+        let other = walk(vec![
+            skipped("agent-9", 300, SeatSkip::Other("container id unavailable".into())),
+            skipped("agent-8", 300, SeatSkip::Other("Docker unavailable: no such file".into())),
+        ]);
+        let warning = other.unusable_warning().unwrap();
+        assert!(
+            warning.contains(
+                "[error] agent-9 — container id unavailable; [error] agent-8 — \
+                              Docker unavailable: no such file"
+            ),
+            "{warning}"
+        );
+        assert!(!warning.contains("update the session image"), "{warning}");
+        let cause = other.unusable_cause().unwrap();
+        assert!(
+            cause.starts_with("2 of 2 seat(s) could not be reached: [error] agent-9"),
+            "{cause}"
+        );
+        assert!(!cause.contains("update the session image"), "{cause}");
+
+        // No seat at all is an empty host, and a walk that did not run
+        // carries nothing.
+        assert!(walk(Vec::new()).unusable_cause().is_none());
+        let not_run = SeatReclaimReport {
+            skipped: Some("disabled".into()),
+            seats: Vec::new(),
+        };
+        assert!(not_run.unusable_cause().is_none() && not_run.unusable_warning().is_none());
+        assert!(crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &not_run, std::time::Duration::from_secs(4));
+        })
+        .is_empty());
+    }
+
+    /// AC: at most one warning per host per cooldown. The warning rides the
+    /// walk and the walk rides the cooldown: every trigger inside the window
+    /// is declined without a second walk, so a host of stale seats is told
+    /// once per cooldown — not once per seat per pass — and the next window
+    /// gets exactly one more.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cooldown_window_holds_one_walk_and_so_one_warning() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let t0 = Utc::now();
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&walks);
+        let body: WalkBody = Arc::new(move |_: PathBuf| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stale_image_walk()
+        });
+        assert!(last_walk_cause().is_none(), "no walk has completed yet");
+
+        assert_eq!(
+            schedule_with(tmp.path(), t0, SeatWalkTrigger::EagerPass, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
+        assert!(soon(|| {
+            walks.load(std::sync::atomic::Ordering::SeqCst) == 1 && !walk_in_flight_for_test()
+        }));
+        assert!(
+            last_walk_cause()
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with("13 of 13 seat(s) could not be reached")),
+            "the completed walk leaves its cause for the alert: {:?}",
+            last_walk_cause()
+        );
+
+        // The rest of the window: declined, by either path, no body.
+        for (secs, trigger) in [
+            (60, SeatWalkTrigger::EagerPass),
+            (600, SeatWalkTrigger::ReaperTick),
+            (1_799, SeatWalkTrigger::EagerPass),
+        ] {
+            let scheduling = schedule_with(
+                tmp.path(),
+                t0 + chrono::Duration::seconds(secs),
+                trigger,
+                Arc::clone(&body),
+            );
+            assert!(
+                matches!(&scheduling, SeatScheduling::Skipped(reason) if reason.contains("cooldown")),
+                "{secs}s: {scheduling:?}"
+            );
+        }
+        assert_eq!(walks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The next window: exactly one more walk, hence one more warning.
+        assert_eq!(
+            schedule_with(
+                tmp.path(),
+                t0 + chrono::Duration::seconds(3_600),
+                SeatWalkTrigger::EagerPass,
+                body
+            ),
+            SeatScheduling::Pending
+        );
+        assert!(soon(|| {
+            walks.load(std::sync::atomic::Ordering::SeqCst) == 2 && !walk_in_flight_for_test()
+        }));
+    }
+
+    /// AC: the seat pass runs with free space above the floor. The reaper's
+    /// binding schedules from the blocking pass `reap_repo` runs in, under
+    /// the same enable gate and cooldown — and, owing no eager pass a
+    /// verdict, leaves the eager ledger untouched — while a walk that could
+    /// reach no seat still leaves the next alert its cause. A disabled
+    /// `scratchReclaim` runs nothing from this path either.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_reaper_tick_schedules_the_walk_above_the_floor_and_folds_no_verdict() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // `reap_repo`'s execution context: a `spawn_blocking` pass.
+        let scheduled = tokio::task::spawn_blocking({
+            let root = tmp.path().to_path_buf();
+            move || schedule_from_reaper(&root)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            scheduled,
+            SeatScheduling::Pending,
+            "the reaper's blocking pass can schedule the walk"
+        );
+        assert!(soon(|| !walk_in_flight_for_test()), "the scheduled walk completes");
+        assert_eq!(
+            crate::eager_reclaim::ledger_for_test(tmp.path()),
+            crate::eager_reclaim::PassLedger::default(),
+            "a walk no eager pass deferred to moves nothing in the eager ledger"
+        );
+        assert!(
+            matches!(schedule_from_reaper(tmp.path()), SeatScheduling::Skipped(reason) if reason.contains("cooldown")),
+            "the reaper path shares the walk cooldown"
+        );
+
+        // A reaper-scheduled walk over stale seats owes no eager pass a
+        // verdict either — yet the next empty pass's alert learns why the
+        // seat pass could not run.
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        assert_eq!(
+            schedule_with(
+                tmp.path(),
+                Utc::now(),
+                SeatWalkTrigger::ReaperTick,
+                Arc::new(|_| stale_image_walk()),
+            ),
+            SeatScheduling::Pending
+        );
+        assert!(soon(|| !walk_in_flight_for_test()), "the stale-seat walk completes");
+        assert_eq!(
+            crate::eager_reclaim::ledger_for_test(tmp.path()),
+            crate::eager_reclaim::PassLedger::default(),
+            "the reaper's walk folds no verdict"
+        );
+        assert!(
+            last_walk_cause()
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with("13 of 13 seat(s) could not be reached")),
+            "{:?}",
+            last_walk_cause()
+        );
+
+        std::env::set_var(crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV, "0");
+        reset_state_for_test();
+        let scheduling = schedule_from_reaper(tmp.path());
+        std::env::remove_var(crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV);
+        assert!(
+            matches!(&scheduling, SeatScheduling::Skipped(reason) if reason.contains("disabled")),
+            "{scheduling:?}"
+        );
+        assert!(!walk_in_flight_for_test());
+    }
+
+    // ===================================================================
+    // The deferral is per-root, the settlement host-wide (#15980)
+    // ===================================================================
+
+    use crate::eager_reclaim::PassLedger;
+
+    /// A walk that removed one worktree from one seat.
+    fn removed_one() -> SeatReclaimReport {
+        walk(vec![SeatWalkResult {
+            account: "seat-1".into(),
+            result: Ok(SeatReclaimOutcome {
+                worktrees_scanned: 1,
+                worktrees_removed: 1,
+                bytes: 1024,
+                ..SeatReclaimOutcome::default()
+            }),
+            elapsed: std::time::Duration::from_secs(2),
+        }])
+    }
+
+    fn ledger_of(root: &Path) -> PassLedger {
+        crate::eager_reclaim::ledger_for_test(root)
+    }
+
+    /// Schedule a held walk from `root` at `now` and wait until its body has
+    /// started, so the next trigger is guaranteed to find it in flight.
+    fn start_held_walk(root: &Path, now: DateTime<Utc>, trigger: SeatWalkTrigger, held: &HeldWalk) {
+        assert_eq!(schedule_with(root, now, trigger, held.body()), SeatScheduling::Pending);
+        held.started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the scheduled walk must start");
+    }
+
+    fn finish_held_walk(held: &mut HeldWalk) {
+        held.open_the_gate();
+        assert!(soon(|| !walk_in_flight_for_test()), "the walk must finish after release");
+    }
+
+    /// AC: an eager pass that defers to a **reaper-started** walk is settled
+    /// by that walk's completion. Before #15980 a `ReaperTick` walk folded
+    /// nothing, so the increment the pass had deferred was silently dropped:
+    /// the streak neither advanced nor alerted for that pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_eager_pass_deferring_to_a_reaper_walk_is_settled_by_its_completion() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let reaper_root = tmp.path().join("reaper");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&reaper_root, t0, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "the eager pass defers to the reaper's walk in flight"
+        );
+        assert_eq!(held.invocations.load(std::sync::atomic::Ordering::SeqCst), 1, "no second walk");
+        assert_eq!(ledger_of(&root_a), PassLedger::default(), "held while the walk is in flight");
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&root_a).empty_streak,
+            1,
+            "the deferred increment is delivered by the reaper-started walk"
+        );
+        assert_eq!(
+            ledger_of(&reaper_root),
+            PassLedger::default(),
+            "the reaper's own root is owed nothing"
+        );
+
+        crate::eager_reclaim::reset_state_for_test();
+        crate::eager_reclaim::record_seat_verdict(&root_a, &walk(Vec::new()));
+        assert_eq!(ledger_of(&root_a).empty_streak, 1, "a streak the reset can be seen against");
+        let mut held = HeldWalk::returning(removed_one());
+        // Past the cooldown the previous walk recorded at schedule time.
+        let t1 = t0 + chrono::Duration::seconds(3600);
+        start_held_walk(&reaper_root, t1, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t1, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&root_a).empty_streak,
+            0,
+            "a walk that removed something resets the deferring root's streak"
+        );
+    }
+
+    /// AC: the settlement is host-wide and once per root. Root B's eager
+    /// pass, finding root A's `EagerPass` walk in flight, defers to it and is
+    /// settled with A — one verdict per root, however many passes from that
+    /// root deferred (set semantics). A `ReaperTick` trigger that finds the
+    /// walk registers nothing: no eager pass deferred through it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_walk_settles_every_root_that_deferred_to_it_exactly_once() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        let root_c = tmp.path().join("c");
+        for root in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&root_a, t0, SeatWalkTrigger::EagerPass, &held);
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "B's eager pass defers to A's walk"
+        );
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "a second pass from B defers to the same walk"
+        );
+        assert_eq!(
+            schedule_with(&root_c, t0, SeatWalkTrigger::ReaperTick, held.body()),
+            SeatScheduling::Pending,
+            "the reaper's tick finds the walk and queues nothing"
+        );
+        assert_eq!(
+            held.invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one walk absorbed every trigger"
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(ledger_of(&root_a).empty_streak, 1, "the origin");
+        assert_eq!(
+            ledger_of(&root_b).empty_streak,
+            1,
+            "exactly one verdict for the deferring root"
+        );
+        assert_eq!(
+            ledger_of(&root_c),
+            PassLedger::default(),
+            "a ReaperTick trigger defers nothing"
+        );
+    }
+
+    /// AC: a `ReaperTick` walk no eager pass deferred to still moves no
+    /// streak and no flag in any root's ledger — the #15968 guarantee,
+    /// checked against a ledger that already has a streak to lose.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reaper_walk_no_eager_pass_deferred_to_leaves_every_ledger_untouched() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let reaper_root = tmp.path().join("reaper");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let empty = walk(Vec::new());
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        let before = ledger_of(&elsewhere);
+        assert_eq!(before.empty_streak, 2);
+
+        let mut held = HeldWalk::returning(removed_one());
+        start_held_walk(&reaper_root, Utc::now(), SeatWalkTrigger::ReaperTick, &held);
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&elsewhere),
+            before,
+            "a removal by a walk nobody deferred to resets nothing"
+        );
+        assert_eq!(ledger_of(&reaper_root), PassLedger::default());
     }
 }

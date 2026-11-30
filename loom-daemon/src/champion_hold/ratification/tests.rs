@@ -125,6 +125,130 @@ fn a_bare_status_line_needs_a_ratification_clause() {
     ));
 }
 
+const DR_PATH: &str = "spec/decision-records/DR-015-input-stage-screen.md";
+const DR_DENIAL: &str = "It is not ratified, and merging the PR that carries it does NOT ratify it or complete T1 item 5";
+const DR_DEFERRAL: &str =
+    "Ratification is a separate, operator-approved PR that flips this Status line";
+const MERGE_DECLARATION: &str = "Ratification happens on the operator's merge";
+
+fn dr_paragraph() -> String {
+    format!("**Status**: **proposed**. {DR_DENIAL}. {DR_DEFERRAL}.")
+}
+
+#[test]
+fn a_record_explicitly_deferring_ratification_clears() {
+    let paragraph = dr_paragraph();
+    for body in [
+        paragraph.clone(),
+        // The original status paragraph has an issue citation before the denial.
+        paragraph.replace(". It is", ". Drafted for issue #359. It is"),
+        // Markdown soft wraps in the source paragraph.
+        paragraph
+            .replace("is not", "is\n  not")
+            .replace("or complete", "or\n  complete")
+            .replace("that flips", "that\n  flips"),
+        "Status: Proposed. not ratified by merging this PR.".into(),
+        "Status: Proposed. does not ratify on merge.".into(),
+        format!("Status: Proposed. Does not ratify on merge. {DR_DEFERRAL}."),
+    ] {
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+            Verdict::Clear,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_denial_cannot_clear_an_independent_or_ambiguous_declaration() {
+    for separator in ["; ", ", but ", ". "] {
+        for (first, second) in [
+            (DR_DENIAL, MERGE_DECLARATION),
+            (MERGE_DECLARATION, DR_DENIAL),
+        ] {
+            let body = format!("Status: Proposed. {first}{separator}{second}.");
+            assert_eq!(
+                scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+                Verdict::Hold(vec![DR_PATH.into()]),
+                "{body}"
+            );
+        }
+    }
+    for body in [
+        "The operator ratifies this by approving the PR, not by commenting.",
+        "Not ratified by merging this PR unless the operator agrees.",
+        "Ratification is pending; the operator will merge.",
+    ] {
+        assert!(
+            declares_ratification(&format!("Status: Proposed. {body}"), &Config::default()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_periods_keep_conditions_attached_to_the_denial() {
+    for wording in [
+        "This PR does not ratify on merge... unless the operator approves it.".to_owned(),
+        format!("{DR_DENIAL}.1 without operator approval."),
+        "Only if the operator rejects it... this PR does not ratify on merge.".to_owned(),
+        "This PR does not ratify on merge . . . unless the operator approves it.".to_owned(),
+        "Without sign-off from Acme Inc. this PR does not ratify on merge.".to_owned(),
+        "Without sign-off from Acme Inc this PR does not ratify on merge.".to_owned(),
+        "Without sign-off from Acme p.l.c.\n  This PR does not ratify on merge.".to_owned(),
+        "Pending approval from the legal dept. This PR does not ratify on merge".to_owned(),
+    ] {
+        let body = format!("Status: Proposed. {wording}");
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+            Verdict::Hold(vec![DR_PATH.into()]),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_list_item_keeps_the_condition_introducing_the_list() {
+    for marker in ["1.", "-", "  12.", ">1.", "- 1.", "1. 2.", "1) 2."] {
+        for declaration in ["This PR does not ratify on merge", DR_DEFERRAL] {
+            let body = format!(
+                "Status: Proposed.\n\nIf the board withholds consent:\n\n{marker} {declaration}."
+            );
+            assert_eq!(
+                scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+                Verdict::Hold(vec![DR_PATH.into()]),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_phrases_still_hold_a_deferred_record() {
+    let cfg = Config {
+        phrases: vec!["sign-off is merge".into()],
+        ..Config::default()
+    };
+    for phrase in ["ratified on merge", "sign-off is merge"] {
+        let body = format!("{}\n{phrase}", dr_paragraph());
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &cfg),
+            Verdict::Hold(vec![DR_PATH.into()]),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn only_the_candidate_with_the_positive_declaration_holds() {
+    let positive = "spec/README.md";
+    let files = [
+        file(DR_PATH, "added", Some(&dr_paragraph())),
+        file(positive, "modified", Some(&format!("Status: Proposed. {MERGE_DECLARATION}."))),
+    ];
+    assert_eq!(scan(&files, &Config::default()), Verdict::Hold(vec![positive.into()]));
+}
+
 #[test]
 fn config_extends_paths_and_phrases_but_cannot_remove_built_ins() {
     let cfg = Config {
@@ -238,6 +362,75 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
         let verdict = scan(&[file("spec/decision-records/DR-0009.md", "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Clear, "{body}");
         assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{body}");
+    }
+}
+
+/// #15456: the reviewer-pair phrase matrix, each through `scan` on a candidate
+/// decision record. The sentence carries no merge, approval or operator
+/// wording, so only the reviewer-pair path can hold it.
+const PAIR_PATH: &str = "spec/decision-records/DR-0010.md";
+
+fn pair_record(phrase: &str) -> String {
+    format!("Status: Proposed\n\nRatification requires {phrase} on this PR.")
+}
+
+fn scan_pair(body: &str) -> Verdict {
+    scan(&[file(PAIR_PATH, "added", Some(body))], &Config::default())
+}
+
+#[test]
+fn the_reviewer_pair_spellings_that_hold() {
+    for phrase in [
+        // The plural controls.
+        "both keys",
+        "both independent reviewer keys",
+        "two independent reviews",
+        "two key reviews",
+        "independent reviewers",
+        // The key spellings the detector used to miss.
+        "two keys",
+        "both ratification keys",
+        "both signing keys",
+        "two ratification keys",
+        "both of the keys",
+        "the EE and market keys",
+        // The singular match, kept: the false hold costs one operator comment.
+        "an independent review",
+    ] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{phrase}");
+    }
+}
+
+#[test]
+fn an_ordinary_review_request_is_not_the_reviewer_pair() {
+    for phrase in ["two reviews", "two code reviews"] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Clear, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{phrase}");
+    }
+}
+
+/// A soft wrap inside the phrase is still the phrase; a blank paragraph
+/// between the requirement and `this PR` is not one requirement.
+#[test]
+fn a_soft_wrap_inside_the_phrase_holds_and_a_paragraph_break_clears() {
+    for body in [
+        "Status: Proposed\n\nRatification requires two\nkeys on this PR.",
+        "Status: Proposed\n\nRatification requires both\nratification keys on this PR.",
+        "Status: Proposed\n\nRatification requires both of\nthe keys on this PR.",
+        "Status: Proposed\n\nRatification requires the EE and\nmarket keys on this PR.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{body}");
+    }
+    for body in [
+        "Status: Proposed\n\nRatification requires two ratification keys.\n\nThis PR is the one.",
+        "Status: Proposed\n\nRatification requires the EE and market keys.\n\nThis PR is the one.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
     }
 }
 
