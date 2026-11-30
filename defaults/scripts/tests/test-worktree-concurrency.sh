@@ -23,6 +23,14 @@
 #     completes, not held through a slow post-worktree hook -- a second,
 #     unrelated invocation is not serialized behind the first one's hook.
 #
+# Also covers the issue #15838 fix, on the shell body (Tests 10-12; its Rust
+# twin is loom-daemon/src/worktree_cli/lock/tests.rs):
+#   - A waiter that has read a dead record cannot remove the lock another
+#     waiter broke and took in the gap before it acted on that verdict: a
+#     stale lock is removed only under a `.break` guard, after a re-read.
+#   - A guard another breaker holds is waited on, not stolen; one a killed
+#     breaker left behind is reclaimed by age.
+#
 # Pattern follows test-worktree-sentinel.sh: throw-away bare origin + clone in a
 # mktemp dir, copy worktree.sh + lib/, exercise behaviors.
 #
@@ -41,10 +49,11 @@
 # a real answer from it (#8226 reverted a hard, exec-style delegation on this
 # always-taken path; this is not that). Every assertion is unchanged from the
 # shell-only implementation — running them against a real, built binary (which
-# this suite already requires) is the equivalence evidence. Test 7 alone stays
-# on the shell body deliberately: it sources the extracted primitives with
-# $_WT_DAEMON_BIN unset, which is what exercises the ownership-token rules it is
-# about. Test 9 covers the fallback discrimination itself. They stay here rather
+# this suite already requires) is the equivalence evidence. Tests 7 and 10-12
+# alone stay on the shell body deliberately: they source the extracted
+# primitives with $_WT_DAEMON_BIN unset, which is what exercises the
+# ownership-token and break-guard rules they are about. Test 9 covers the
+# fallback discrimination itself. They stay here rather
 # than splitting into a second file — they share this suite's fixture, and a
 # split would duplicate it.
 #
@@ -139,6 +148,42 @@ cleanup_repo() {
     [[ -z "$repo" ]] && return 0
     # The parent of the repo is the mktemp dir; remove the whole thing.
     rm -rf "$(dirname "$repo")"
+}
+
+# Stage the repo-global worktree-add lock the way a crashed worktree.sh
+# leaves it: a dead pid in owner.json. The token names the acquisition, so a
+# test can tell that lock from one taken since (#15838 tests 10-12).
+stage_dead_worktree_lock() { # <lock-path> <issue>
+    mkdir -p "$1"
+    cat > "$1/owner.json" <<EOF
+{
+  "issue": $2,
+  "owner_pid": 2147483646,
+  "token": "the-dead-acquisition",
+  "script": "worktree.sh",
+  "acquired_at": "1970-01-01T00:00:00Z"
+}
+EOF
+}
+
+# Source the lock primitives of the shell body for a #15838 test, with a
+# short wait: each of them ends in a timeout or at once. Same extraction as
+# Test 7 ($_WT_DAEMON_BIN unset). Must be run from inside the fixture repo.
+source_shell_lock_functions() {
+    local funcs_file
+    funcs_file=$(extract_lock_functions)
+    # Consumed only inside the extracted functions that get `source`d from a
+    # dynamic path shellcheck cannot statically follow (SC2034).
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_TIMEOUT=1
+    # shellcheck disable=SC2034
+    LOOM_WORKTREE_LOCK_POLL_INTERVAL=0.2
+    # shellcheck disable=SC2034
+    JSON_OUTPUT=""
+    print_warning() { :; }
+    # shellcheck disable=SC1090
+    source "$funcs_file"
+    rm -f "$funcs_file"
 }
 
 # --- Test 1: three concurrent invocations on different issues complete fast ---
@@ -777,6 +822,130 @@ REPO=$(setup_repo)
         fi
         release_worktree_lock 501 "$WORKTREE_LOCK_TOKEN"
         rm -rf "$LOCK"
+    fi
+)
+cleanup_repo "$REPO"
+
+# --- Test 12: a stale verdict cannot remove the lock another waiter took in its gap (#15838) ---
+echo ""
+echo "Test 12: a waiter that read a dead record cannot remove the lock another waiter took since"
+REPO=$(setup_repo)
+(
+    cd "$REPO"
+    source_shell_lock_functions
+
+    # pid 2147483646 is not a live process on any platform Loom runs on (the
+    # dead pid worktree_cli/lock/tests.rs stages too).
+    LOCK="$(_worktree_lock_path 400)"
+    stage_dead_worktree_lock "$LOCK" 400
+
+    # Waiter B's liveness probe IS the gap. `kill -0` has answered "dead", so
+    # B has read the record and reached its verdict; before
+    # acquire_worktree_lock acts on that, waiter A does the whole of what the
+    # winner does -- through these same functions, with the stub passing A's
+    # own probe straight through.
+    #
+    # Invoked indirectly, by acquire_worktree_lock's `kill -0`, so shellcheck
+    # cannot see a caller (SC2317).
+    INJECTED=""
+    # shellcheck disable=SC2317
+    kill() {
+        local rc=0
+        command kill "$@" || rc=$?
+        if [[ "${1:-}" == "-0" && -z "$INJECTED" ]]; then
+            INJECTED=1
+            acquire_worktree_lock 401
+            TOKEN_A="$WORKTREE_LOCK_TOKEN"
+        fi
+        return "$rc"
+    }
+
+    set +e
+    acquire_worktree_lock 400
+    B_RC=$?
+    set -e
+    unset -f kill
+
+    if [[ "$INJECTED" != "1" ]]; then
+        fail "test setup invalid: waiter B never judged the staged lock stale"
+    elif [[ $B_RC -eq 0 ]]; then
+        fail "waiter B took the lock waiter A holds -- two concurrent git worktree add"
+    elif [[ -n "$TOKEN_A" ]] && [[ -f "$LOCK/owner.json" ]] && grep -q "$TOKEN_A" "$LOCK/owner.json" \
+         && [[ "$WORKTREE_LOCK_HOLDER_PID" == "$$" ]] && [[ ! -e "$LOCK.break" ]]; then
+        pass "B's stale verdict left A's lock intact: B timed out naming A, and left no guard behind"
+    else
+        fail "B's stale verdict damaged A's lock (holder='${WORKTREE_LOCK_HOLDER_PID:-}', lock=$([[ -d "$LOCK" ]] && echo present || echo gone), guard=$([[ -e "$LOCK.break" ]] && echo present || echo gone))"
+    fi
+
+    # A's own release still works, and takes the lock off the disk.
+    release_worktree_lock 401 "$TOKEN_A"
+    if [[ ! -e "$LOCK" ]]; then
+        pass "A's own release removes the lock B left alone"
+    else
+        fail "A's own release did not remove the lock"
+    fi
+)
+cleanup_repo "$REPO"
+
+# --- Test 13: a break guard another breaker holds is waited on, not stolen (#15838) ---
+echo ""
+echo "Test 13: a break guard in use by another breaker is not stolen"
+REPO=$(setup_repo)
+(
+    cd "$REPO"
+    source_shell_lock_functions
+
+    LOCK="$(_worktree_lock_path 410)"
+    stage_dead_worktree_lock "$LOCK" 410
+    # Another breaker, mid-break: it holds the guard and is about to remove
+    # the lock itself.
+    mkdir "$LOCK.break"
+
+    set +e
+    acquire_worktree_lock 411
+    RC=$?
+    set -e
+
+    if [[ $RC -ne 0 ]] && grep -q "the-dead-acquisition" "$LOCK/owner.json" && [[ -d "$LOCK.break" ]]; then
+        pass "a waiter finding the guard taken removed neither the lock nor the guard, and timed out"
+    else
+        fail "a waiter did not wait on a guard in use (rc=$RC, lock=$([[ -d "$LOCK" ]] && echo present || echo gone), guard=$([[ -d "$LOCK.break" ]] && echo present || echo gone))"
+    fi
+    rm -rf "$LOCK" "$LOCK.break"
+)
+cleanup_repo "$REPO"
+
+# --- Test 14: a break guard a killed breaker left behind is reclaimed by age (#15838) ---
+echo ""
+echo "Test 14: a break guard left behind by a killed breaker is reclaimed by age"
+REPO=$(setup_repo)
+(
+    cd "$REPO"
+    source_shell_lock_functions
+
+    LOCK="$(_worktree_lock_path 420)"
+    stage_dead_worktree_lock "$LOCK" 420
+    # A breaker was killed inside the hold: the guard it took never came off.
+    mkdir "$LOCK.break"
+    touch -t 200001010000 "$LOCK.break"
+
+    set +e
+    acquire_worktree_lock 421
+    RC=$?
+    set -e
+
+    if [[ $RC -eq 0 ]] && [[ -n "$WORKTREE_LOCK_TOKEN" ]] \
+        && grep -q "$WORKTREE_LOCK_TOKEN" "$LOCK/owner.json" && [[ ! -e "$LOCK.break" ]]; then
+        pass "an abandoned guard is reclaimed: the stale lock was broken and taken, and no guard left behind"
+    else
+        fail "stale recovery under an abandoned guard did not both take the lock and clear the guard (rc=$RC, guard=$([[ -e "$LOCK.break" ]] && echo present || echo gone))"
+    fi
+
+    release_worktree_lock 421 "$WORKTREE_LOCK_TOKEN"
+    if [[ ! -e "$LOCK" ]]; then
+        pass "the lock taken under the reclaimed guard releases normally"
+    else
+        fail "the lock taken under the reclaimed guard did not release"
     fi
 )
 cleanup_repo "$REPO"
