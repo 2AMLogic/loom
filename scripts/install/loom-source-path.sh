@@ -79,7 +79,8 @@ warn_if_ephemeral_loom_source_path() {
 # Resolved to an absolute path ONCE, at source time: the installers `cd` into
 # the target before the stamp is written, so a relative path would not survive
 # to the call. Empty when the tree has no such lib (a fixture, an older
-# checkout); the stamp then records the raw remote, as it did before #16118.
+# checkout); the stamp then records the empty "unknown remote" value, never the
+# raw origin, which can carry HTTPS userinfo.
 _LOOM_SOURCE_REMOTE_LIB_DIR="$(cd "${BASH_SOURCE[0]%/*}/../../defaults/scripts/lib" 2>/dev/null && pwd)" || _LOOM_SOURCE_REMOTE_LIB_DIR=""
 _LOOM_SOURCE_REMOTE_LIB="${_LOOM_SOURCE_REMOTE_LIB_DIR:+$_LOOM_SOURCE_REMOTE_LIB_DIR/source-remote.sh}"
 unset _LOOM_SOURCE_REMOTE_LIB_DIR
