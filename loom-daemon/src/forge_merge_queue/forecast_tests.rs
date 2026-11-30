@@ -843,6 +843,52 @@ fn the_rehearsal_touches_no_worktree_index_or_ref_and_repeats_write_nothing() {
 }
 
 #[test]
+fn fetching_a_base_the_checkout_lacks_moves_only_its_remote_tracking_ref() {
+    // `refs/remotes/origin/HEAD` is a symbolic ref to `.../main`, so for-each-ref
+    // reports the tracking ref's object under both names.
+    fn not_tracking_main(refs: &str) -> Vec<&str> {
+        refs.lines()
+            .filter(|l| {
+                !l.ends_with("refs/remotes/origin/main") && !l.ends_with("refs/remotes/origin/HEAD")
+            })
+            .collect()
+    }
+
+    let f = QueueFixture::new();
+    f.name_origin();
+    // origin's main moves on after the clone was made, so the checkout lacks
+    // the base and the rehearsal has to fetch `refs/heads/main` for it.
+    let base = f.stack.advance_main("other.txt", "x\n");
+    let s = Snapshot {
+        base: base.clone(),
+        ..f.snapshot(&[(1, 1, &f.pr(1, "A\nb\nc\n"))])
+    };
+    let (status, head, refs_before, _) = f.state();
+    assert!(!refs_before.contains(&base), "the checkout lacks the base");
+
+    let forecast = rehearse(&f.repo, &s, Some(s.clone()));
+
+    assert_eq!(outcomes(&forecast), ["clean"]);
+    let (status_after, head_after, refs_after, fetch_head) = f.state();
+    assert_eq!(status_after, status, "the worktree is untouched");
+    assert_eq!(head_after, head, "HEAD is untouched");
+    assert!(!fetch_head, "no FETCH_HEAD is written");
+    // `refs/heads/main` maps through `remote.origin.fetch`, so like any fetch
+    // it fast-forwards the remote-tracking ref; no other ref moves.
+    assert!(
+        refs_after
+            .lines()
+            .any(|l| l.starts_with(&base) && l.ends_with("refs/remotes/origin/main")),
+        "the base fetch fast-forwards refs/remotes/origin/main, got:\n{refs_after}"
+    );
+    assert_eq!(
+        not_tracking_main(&refs_after),
+        not_tracking_main(&refs_before),
+        "no ref but the tracking one moved"
+    );
+}
+
+#[test]
 fn a_head_that_cannot_be_fetched_is_unknown_not_clean() {
     let f = QueueFixture::new();
     f.name_origin();
