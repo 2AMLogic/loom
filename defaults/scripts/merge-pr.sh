@@ -164,10 +164,12 @@
 # cached), the script checks out the default branch there and force-deletes
 # the branch automatically. A dirty tree, a stash entry, a tip mismatch, or
 # --no-cleanup-primary all fall back to printing the manual two-step
-# instructions unchanged. On the default GitHub path --no-cleanup-primary has
-# no effect: the daemon's merge-observation pass owns primary-checkout
-# cleanup there (#14905) and cannot see the flag (see "Cleanup ownership"
-# above).
+# instructions unchanged. On the default GitHub path (no --worktree-path, no
+# --remove-ignored) --no-cleanup-primary has no effect only while a
+# loom-daemon that watches this workspace is running: there the daemon's
+# merge-observation pass owns primary-checkout cleanup (#14905) and cannot
+# see the flag (see "Cleanup ownership" above). With no such daemon the
+# script cleans up inline and the flag applies (#15714).
 #
 # Override: pass --worktree-path <dir> to opt into removing a non-Loom
 # worktree (the sentinel guard is bypassed only when this flag is supplied).
