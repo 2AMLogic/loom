@@ -2621,8 +2621,10 @@ fi
 # from defaults/.loom-README.md — note the source NAME differs from the
 # destination's — and already refreshed by the daemon resync, but it had no
 # entry here, so a fix to the template never reached a repo the fleet resync
-# driver refreshes with this script. Same destination gate as the two above.
-if [[ -f "$WRITE_ROOT/.loom/README.md" ]]; then
+# driver refreshes with this script. Same two-part gate as the two above: the
+# source half (#16001) keeps a retired template from failing the copy and
+# reporting PARTIAL for a file the retirement pass removes anyway.
+if [[ -f "$DEFAULTS_DIR/.loom-README.md" && -f "$WRITE_ROOT/.loom/README.md" ]]; then
     sync_one "$DEFAULTS_DIR/.loom-README.md" "$WRITE_ROOT/.loom/README.md" ".loom/README.md"
 fi
 
