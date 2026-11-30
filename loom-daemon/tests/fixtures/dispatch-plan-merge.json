@@ -1,12 +1,7 @@
 {
   "_comment": [
-    "Issue #9310: the fleet dispatch-plan merge rule, pinned once and read by both",
-    "implementations of it — loom-daemon's work_finder::dispatch_plan_merge::merge_plans",
-    "(loom-daemon/src/work_finder/dispatch_plan_merge_tests.rs) and the dashboard's port",
-    "in 2AMLogic/loom-ui web/src/workQueue.ts (web/test/workQueue.test.ts).",
-    "Neither side owns it: a change to the rule has to change this file, which fails the",
-    "other language's test until it is ported too. The rule itself is documented in",
-    "defaults/docs/dispatch-plan.md.",
+    "Issue #9310 covers the fleet dispatch-plan merge in work_finder::dispatch_plan_merge.",
+    "The ordering rules exercised here are documented in defaults/docs/dispatch-plan.md.",
     "",
     "Each case's `hosts` deserialize directly into Vec<HostPlan>: per-row plan fields are",
     "flattened beside repo/issue exactly as the daemon flattens RowPlan into a queue row.",
@@ -18,8 +13,7 @@
     "as `builder`. An expected item with no `step` means `builder`; an unknown step name is",
     "its own fold key, kept verbatim.",
     "",
-    "2AMLogic/loom-ui#4141: the last case (step as the final ordering tie-break) was added in",
-    "loom-ui's pinned copy first; the Rust order already satisfies it (FleetKey ends in `step`)."
+    "2AMLogic/loom-ui#4141: the last case pins step as the final ordering tie-break for equal state and position."
   ],
   "cases": [
     {

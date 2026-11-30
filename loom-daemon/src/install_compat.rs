@@ -22,7 +22,6 @@
 use serde::Deserialize;
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 
 /// The oldest installed Loom (`install-metadata.json` `loom_version`) this
 /// daemon works with.
@@ -51,15 +50,24 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.19.1312 is the first release with the `resolve-role-model` subcommand
 /// (#13956; 0.19.1311 was cut before the merge and lacks it), called by the
 /// `resolve-role-model.sh` script-helper, whose hard
-/// floor is the same release. 0.20.5 is the first release after this change
-/// merges (#14371; `v0.20.4` was published from a `main` without it): the first
-/// with `session-exec claude-seat`, called by `spawn-claude.sh` for an adopted
-/// Claude seat, whose hard floor is the same.
+/// floor is the same release. 0.20.34 is the first release with
+/// `session-exec claude-seat` (#14371, #15308; 0.20.33 lacks it), called by
+/// `spawn-claude.sh` for an adopted Claude seat, whose hard floor is the same.
+/// That call is a floor, not `optional`: a daemon as old as 0.20.33 can adopt
+/// a seat (`accounts session start --provider claude`), and on such a daemon
+/// it refuses the step with exit 78 instead of degrading.
+/// No hard floor covers a verb a shipped role prompt calls directly
+/// (`defaults/.claude/commands/loom/*.md`), so those are dated here instead:
+/// 0.20.30 is the first release with `guide work-plan-splice` and
+/// `guide work-plan-receipt`, which the Guide role runs (#14204, #14259), and
+/// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
+/// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
+/// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.5";
+pub const REQUIRES_DAEMON: &str = "0.20.58";
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
@@ -135,8 +143,10 @@ impl fmt::Display for Version {
 }
 
 /// The contract fields of `.loom/install-metadata.json`. Every other key in
-/// the file is ignored here. Both fields default to `None`, so metadata
-/// written before #10716 (no `requires_daemon`) still parses.
+/// the file is ignored here. Both version fields are optional and default to
+/// `None`, so metadata written before #10716 (no `requires_daemon`) still
+/// parses. `held_back` is optional as well and defaults to no paths: the
+/// resync adds it only when it withholds a file (#14434).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct InstallMeta {
     /// The release whose installed files these are: the repo's active version.
@@ -145,13 +155,22 @@ pub struct InstallMeta {
     /// The oldest daemon these installed files work with.
     #[serde(default)]
     pub requires_daemon: Option<String>,
+    /// Installed paths the last resync withheld because they looked like a
+    /// local fix (#14434). Non-empty means `loom_version` names a release
+    /// whose bytes these files do not match: the install is not current.
+    #[serde(default)]
+    pub held_back: Vec<String>,
 }
 
 impl InstallMeta {
     /// Parse the contents of an `install-metadata.json`.
     ///
     /// # Errors
-    /// The text is not a JSON object, or a contract field is not a string.
+    /// The text is not a JSON object; a version field is neither a string nor
+    /// `null`; or `held_back` is present but is not an array of strings
+    /// (`null` included). A version that is a string but not
+    /// `MAJOR.MINOR.PATCH` is not an error: it parses, and [`classify`]
+    /// treats it as not recorded.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         // Via `Value` so a top-level array is refused: serde would otherwise
         // read `[]` as a struct with every field defaulted.
@@ -203,12 +222,22 @@ impl DaemonCompat {
 pub enum Compat {
     /// Both claims are recorded and both hold.
     Compatible,
-    /// No usable claim recorded: `loom_version` or `requires_daemon` is
-    /// absent or not a version. Every install before #10716 lands here. It
-    /// keeps dispatching as today. The first resync that changes a file
-    /// writes the fields; one whose files already match the payload writes
-    /// nothing, so such an install stays `ResyncOwed` and the workspace pass
-    /// treats its empty diff as W0 (#10718).
+    /// A resync is owed, for one of two reasons:
+    ///
+    /// * No usable claim is recorded: `loom_version` or `requires_daemon` is
+    ///   absent or not a version. Every install before #10716 lands here. It
+    ///   keeps dispatching as today. The first resync that changes a file
+    ///   writes the fields; one whose files already match the payload writes
+    ///   nothing, so such an install stays `ResyncOwed` and the workspace pass
+    ///   treats its empty diff as W0 (#10718).
+    /// * `held_back` is not empty (#14434): the last resync withheld those
+    ///   paths as local fixes and still advanced `loom_version`, so the stamp
+    ///   does not describe every installed file. Only a resync that holds
+    ///   nothing back clears the field.
+    ///
+    /// [`classify`] reaches this variant only after ruling out
+    /// [`Compat::NeedsNewerDaemon`] and [`Compat::InstalledTooOld`], which win
+    /// whatever `held_back` says.
     ResyncOwed,
     /// The installed `loom_version` is below this daemon's
     /// `supports_installed`, or below the fleet floor.
@@ -228,7 +257,9 @@ pub enum Compat {
 ///    too old, whether or not `requires_daemon` was recorded. The migration
 ///    rule ("no `requires_daemon` means compatible but owed a resync") only
 ///    holds while the daemon still supports that version.
-/// 3. Any claim missing or unparseable means a resync is owed.
+/// 3. Any claim missing or unparseable means a resync is owed, and so does a
+///    non-empty `held_back` (#14434): the stamp advanced past a file the
+///    resync withheld.
 ///
 /// `Compatible` and `ResyncOwed` say nothing about the resync's direction.
 /// A present but unparseable `requires_daemon` lands in `ResyncOwed`, and a
@@ -256,7 +287,7 @@ pub fn classify(installed: &InstallMeta, daemon: &DaemonCompat) -> Compat {
             return Compat::InstalledTooOld;
         }
     }
-    if requires.is_none() || version.is_none() {
+    if requires.is_none() || version.is_none() || !installed.held_back.is_empty() {
         return Compat::ResyncOwed;
     }
     Compat::Compatible
@@ -349,11 +380,7 @@ fn default_branch_ref(repo_root: &Path) -> Option<String> {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
+    crate::git_utils::git_run(repo_root, args)
         .map_err(|e| anyhow::anyhow!("could not run git: {e}"))
 }
 
@@ -483,6 +510,19 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "install-compat",
     "hooks-home",
     "claim",
+    "worktree-lock",
+    "worktree-remove",
+    "worktree-link",
+    "worktree-cleanup",
+    "worktree-branch-conflict",
+    "worktree-submodules",
+    "worktree-closed-pr-branch",
+    "worktree-sparse",
+    "worktree-base",
+    "worktree-check",
+    "worktree-existing",
+    "worktree-branch-reuse",
+    "worktree-open-pr",
     // #14884: the session-mode gateway publisher. Daemon-free; `refresh`
     // gates on mode = session, `status`/`clean` run ungated.
     "gateway refresh",

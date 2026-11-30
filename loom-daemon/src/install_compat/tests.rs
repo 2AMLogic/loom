@@ -30,6 +30,7 @@ fn meta(loom_version: Option<&str>, requires_daemon: Option<&str>) -> InstallMet
     InstallMeta {
         loom_version: loom_version.map(str::to_string),
         requires_daemon: requires_daemon.map(str::to_string),
+        ..InstallMeta::default()
     }
 }
 
@@ -124,6 +125,43 @@ fn classify_resync_owed() {
         Compat::ResyncOwed
     );
     assert_eq!(classify(&InstallMeta::default(), &daemon()), Compat::ResyncOwed);
+}
+
+#[test]
+fn held_back_paths_make_an_otherwise_compatible_install_owe_a_resync() {
+    // #14434: the stamp advanced past a file the resync withheld.
+    let m = InstallMeta::parse(
+        r#"{"loom_version":"0.19.870","requires_daemon":"0.19.772","held_back":[".loom/scripts/x.sh"]}"#,
+    )
+    .unwrap();
+    assert_eq!(m.held_back, vec![".loom/scripts/x.sh".to_string()]);
+    assert_eq!(classify(&m, &daemon()), Compat::ResyncOwed);
+    // Absent or empty `held_back` leaves the classification alone.
+    let clean = InstallMeta::parse(
+        r#"{"loom_version":"0.19.870","requires_daemon":"0.19.772","held_back":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(classify(&clean, &daemon()), Compat::Compatible);
+}
+
+#[test]
+fn held_back_is_absent_or_an_array_of_strings_and_outranks_nothing() {
+    // What `InstallMeta::parse` documents: absent or `[]` parses, and anything
+    // that is not an array of strings is not metadata.
+    assert_eq!(InstallMeta::parse(r#"{"held_back":[]}"#).unwrap(), InstallMeta::default());
+    assert!(InstallMeta::parse(r#"{"held_back":null}"#).is_err());
+    assert!(InstallMeta::parse(r#"{"held_back":"hooks/guard.sh"}"#).is_err());
+    assert!(InstallMeta::parse(r#"{"held_back":["hooks/guard.sh",5]}"#).is_err());
+
+    // The version floor and the newer-daemon check still win over it.
+    let held = |loom_version: &str, requires_daemon: &str| {
+        InstallMeta::parse(&format!(
+            r#"{{"loom_version":"{loom_version}","requires_daemon":"{requires_daemon}","held_back":["hooks/guard.sh"]}}"#
+        ))
+        .unwrap()
+    };
+    assert_eq!(classify(&held("0.19.400", "0.19.300"), &daemon()), Compat::InstalledTooOld);
+    assert_eq!(classify(&held("0.19.900", "0.19.890"), &daemon()), Compat::NeedsNewerDaemon);
 }
 
 #[test]

@@ -362,7 +362,7 @@ Full policy, TTL/invalidation semantics, and the manual verification steps:
 0. **Sweep stale verdicts first**: run the Stale-Verdict Sweep (see below) over the open `loom:pr` / `loom:changes-requested` PRs. Any PR it re-queues joins step 1's queue on this same pass.
 1. **Find work**: `loom-daemon pr-queue --role judge`. Walk its JSON rows in order; `mode=workflow` uses this workflow, `mode=fallback` uses the Fallback Queue ([judge-fallback.md](judge-fallback.md)). Follow `.loom/docs/pr-planning.md`; skip non-actionable rows and continue. Never change origin or a priority label.
 2. **Claim PR** (run the "Stale `loom:reviewing` Claim Check" below first): PR lease, then the label — `loom-daemon lease pr claim <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] && gh pr edit <number> --add-label "loom:reviewing"`. Any other exit: stand down, touch no worktree (see "PR Lease")
-2b. **CI pre-check (before any checkout or test, #11690)**: CI is the test gate, so read it first: `err="$(mktemp)"; first="$(loom-daemon forge wait-checks <number> --timeout 20 --settle-red 2>"$err" | head -n1)"` (`--timeout` is **seconds**, so 20 is a short slice, not minutes; a build taking tens of minutes needs one long wait such as `--timeout 1800`, never a loop of 20 s polls — and that long wait is the attended/manual foreground path only, "Never End Your Turn on a Background CI Monitor"; a daemon step (`step-judge-*` sweep id) hands back via "When CI is Pending" instead; `--settle-red`: no RED until the run finishes, #12011). `LOOM-CHECKS-TIMEOUT*` / `-HEAD-MOVED*` (pending, including checks queued behind the CI job cap) → "When CI is Pending": no review, no end-state label. `LOOM-CHECKS-RED*` → no code review; "When CI Fails". `GREEN` → continue. `NONE` → continue the review, but no test ever ran — before any approving verdict, run the repo's documented test command on the PR head ("No-Checks PRs" under "How to Check CI Status"). Pending is never red.
+2b. **CI pre-check (before any checkout or test, #11690)**: CI is the test gate, so read it first: `err="$(mktemp)"; first="$(loom-daemon forge wait-checks <number> --timeout 20 --settle-red 2>"$err" | head -n1)"` (`--timeout` is **seconds**, so 20 is a short slice, not minutes; a build taking tens of minutes needs one long wait such as `--timeout 1800`, never a loop of 20 s polls — and that long wait is the attended/manual foreground path only, "Never End Your Turn on a Background CI Monitor"; a daemon step (`step-judge-*` sweep id) hands back via "When CI is Pending" instead; `--settle-red`: no RED until the failing checks' own runs finish, #12011; a check in another run still going does not hold it, #15946). `LOOM-CHECKS-TIMEOUT*` / `-HEAD-MOVED*` (pending, including checks queued behind the CI job cap) → "When CI is Pending": no review, no end-state label. `LOOM-CHECKS-RED*` → no code review; "When CI Fails". `GREEN` → continue. `NONE` → continue the review, but no test ever ran — before any approving verdict, run the repo's documented test command on the PR head ("No-Checks PRs" under "How to Check CI Status"). Pending is never red.
 3. **Check merge state**: Check for conflicts and attempt automated rebase if DIRTY (see [judge-merge-conflicts.md](judge-merge-conflicts.md)). Review `BEHIND` as-is. Do not merge or rebase `origin/main` into it. Before any merge simulation or inspection, load the same sub-skill. Never mutate the main checkout’s index, worktree or stash during a merge simulation.
    ```bash
    # Plain `gh` — merge state is verdict-gating and must be live (see "Cached Forge Reads")
@@ -604,7 +604,11 @@ posts a comment naming the old and new SHAs so the transition is auditable
 rather than a silent label flip. It refuses to clear a PR carrying
 `loom:blocked` / `loom:operator` / `loom:frozen` — those are deliberate
 holds, and un-parking them is not yours (or the guard's) to do; it still
-reports `STALE` so you know not to trust the verdict.
+reports `STALE` so you know not to trust the verdict. One hold is Champion's
+own — `loom:pr` + `loom:blocked` with a standing `champion:hold-state` record
+— and there the guard retires the stale approval and re-queues the PR with
+`loom:blocked` left on (#15867): that is review work, served to you as
+described under "Label Workflow" (review it normally, leave the hold on).
 
 **Any head-SHA change invalidates the verdict** — there is deliberately no
 force-push-vs-fast-forward detector. For a statement about a tree, an appended
@@ -859,7 +863,7 @@ gh pr view <PR_NUMBER> --json mergeStateStatus --jq '.mergeStateStatus'
 
 ### When CI Fails
 
-**Do NOT approve.** A CI-failing verdict needs a finished run (`wait-checks --settle-red`; still running → "When CI is Pending") and must name the failing test or step from its log; an attempt-1 red in a tracked or untouched flake is recorded and re-run once instead (#12011). The procedure and the verdict template are in:
+**Do NOT approve.** A CI-failing verdict needs the failing checks' own runs finished (`wait-checks --settle-red`; still running → "When CI is Pending"; a check in another run still going does not hold a red back, #15946) and must name the failing test or step from its log; an attempt-1 red in a tracked or untouched flake is recorded and re-run once instead (#12011). The procedure and the verdict template are in:
 
 | File | Load when |
 |---|---|
