@@ -3833,28 +3833,44 @@ Only `epic-complete-unpromoted` changes behavior here — the common
 `blocked-not-started` / `blocked-in-progress` / `not-epic` cases keep blocking
 exactly as before, so the correct common case is not weakened.
 
-**Hold, restore vs. grant (#15942, #15950).** "All dependencies resolved" is
-necessary, never sufficient: the `ALL_RESOLVED=true` branch below runs the
-same three gates, in the same order, as `guide.md` → `check_and_unblock`.
+**Hold, restore vs. grant (#15942, #15950, #16115).** "All dependencies
+resolved" is necessary, never sufficient: the `ALL_RESOLVED=true` branch below
+runs the same four gates, in the same order, as `guide.md` →
+`check_and_unblock`.
 
-1. **Superseding block (#4634/#7267).** An issue whose Builder opened a closing
+1. **Reason-only park (#16111).** Resolved `Blocked by` records are not the
+   whole park: when the body also carries a park record naming no blocker
+   (`blocker == null`, not `transient`) with a later `at=` than every resolved
+   blocker, that later record is what the park is for now, and only a role or
+   a human lifts it. Guide's `check_and_unblock` reads it first and keeps the
+   hold (2am#8896); Step 5 without this gate lifted `loom:blocked` — and, on a
+   previously approved issue, restored `loom:issue` — when a *later* blocker's
+   PR merged over such a park (#16115). The jq verdict over
+   `loom-daemon park-record parse --json <<<"$BLOCKED_BODY"` is inlined
+   verbatim from `guide.md` → `check_and_unblock`
+   (`test-champion-pr-merge-unblock-gates.sh` pins it byte-identical to
+   Guide's); `hold` leaves `loom:blocked` in place — a skip line, no label
+   edit, no comment, gates 2–4 unrun. An undated, unparseable or `transient`
+   record never holds, and an unreadable `--json` is no hold signal: gates
+   2–4 still apply.
+2. **Superseding block (#4634/#7267).** An issue whose Builder opened a closing
    PR that then went `loom:changes-requested`, `loom:blocked` or
    `loom:operator`, or `CONFLICTING`/`DIRTY`, may be parked on a prerequisite;
    when that merges, the body dependency has resolved but `loom:blocked` is
    *currently* correct for a different reason. Guide's `has_superseding_block`
-   runs first and leaves the hold on; Step 5 without it cleared the hold — and,
+   leaves the hold on; Step 5 without it cleared the hold — and,
    because such an issue carried `loom:issue` before it was built, restored it
    — under a PR that could not land (#15950). `has_superseding_block "$blocked"`
    is inlined verbatim from `guide.md` → "Superseding Block Check"
    (`test-champion-pr-merge-unblock-gates.sh` pins the two copies
    byte-identical); `true` leaves `loom:blocked` in place — no label edit, no
-   comment, gates 2–3 unrun.
-2. **Split parent (#13635).** A tracker whose children are all closed is not
+   comment, gates 3–4 unrun.
+3. **Split parent (#13635).** A tracker whose children are all closed is not
    work; `loom:issue` in its history can be an operator's accidental
    add/remove, so approval archaeology alone would promote it to a Builder.
    `loom-daemon forge parent split-state --parent "$blocked"`: exit `1` (not
    split) continues; any other exit removes only `loom:blocked` (fail closed).
-3. **Restore vs. grant.** Lifting `loom:blocked` never by itself grants
+4. **Restore vs. grant.** Lifting `loom:blocked` never by itself grants
    `loom:issue`: an issue parked by the Curator *before* approval
    (`by=curator`, no `points:N`, no Champion evaluation) would otherwise jump
    straight into the Builder queue. `was_previously_approved "$blocked"` is
@@ -4036,13 +4052,37 @@ for blocked in $BLOCKED_ISSUES; do
   fi
 
   if [ "$ALL_RESOLVED" = true ]; then
+    # Reason-only park gate (#16111): resolved `Blocked by` records are not
+    # the whole park when a record naming no blocker (`blocker == null`,
+    # not `transient`) was written AFTER them. That later record is what the
+    # park is for now, and only a role or a human lifts it (2am#8896:
+    # `attended: telemetry store`, parked 14:08 over blockers closed at
+    # 10:09). Newest `at=` wins, compared as parsed timestamps in the daemon's
+    # own `2026-11-30T14:08:39Z` shape, never line order. An undated or
+    # unparseable `at` counts for nothing, so an older leftover `(unstated)`
+    # record never holds (#14683); a `--transient` record keeps its own
+    # release path. Unreadable or non-JSON => no hold signal (the gates below
+    # still apply).
+    #
+    # guide.md → check_and_unblock's reason-only park gate: the jq verdict is
+    # inlined VERBATIM (#16115): edit both copies together;
+    # test-champion-pr-merge-unblock-gates.sh fails on any drift.
+    #
+    # `if / elif / else`, not `continue`: this branch is also eval'd
+    # standalone (outside its loop) by test-champion-pr-merge-unblock-gates.sh,
+    # where a bare `continue` errors and falls through into the gates below.
+    reason_park=$(loom-daemon park-record parse --json <<<"$BLOCKED_BODY" 2>/dev/null | jq -r '
+        def ts: .at // "" | try fromdateiso8601 catch empty;
+        ([.records[]? | select(.blocker == null and .transient == null) | ts] | max) as $r
+        | ([.records[]? | select(.blocker != null) | ts] | max) as $b
+        | if $r != null and ($b == null or $r > $b) then "hold" else "clear" end') || reason_park=''
+    if [ "$reason_park" = hold ]; then
+      echo "  Skipped #$blocked (body dependency resolved, but a newer reason-only park record remains — leaving loom:blocked)"
     # Superseding-block gate (#4634/#7267): a resolved body dependency is NOT
     # sufficient on its own — a closing PR that is still OPEN and blocked,
     # operator-held or unmergeable keeps the hold, with no label edit and no
-    # comment. `if / else`, not `continue`: this branch is also eval'd
-    # standalone (outside its loop) by test-champion-pr-merge-unblock-gates.sh,
-    # where a bare `continue` errors and falls through into the gates below.
-    if [ "$(has_superseding_block "$blocked")" = "true" ]; then
+    # comment.
+    elif [ "$(has_superseding_block "$blocked")" = "true" ]; then
       echo "  Skipped #$blocked (body dependency resolved, but a linked PR is still open and blocked — leaving loom:blocked)"
     else
       echo "  All dependencies resolved - unblocking #$blocked"
