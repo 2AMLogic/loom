@@ -698,6 +698,7 @@ fn daemon_write_paths_are_scoped() {
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",

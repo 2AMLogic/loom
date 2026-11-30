@@ -133,11 +133,11 @@ _agy_check_worker_floor() {
 _agy_check_worker_floor
 
 # Screen one source of CLI-bound tokens against the pinned policy and collect
-# what survives in _agy_kept (space-prefixed). `tag` is `extra-args` for an
-# override this script re-emits, or `argv` for the worker's own arguments,
-# which are forwarded verbatim and only checked. `label` names the source in
-# a refusal.
-_agy_kept=""
+# what survives in _agy_kept (one array element per token). `tag` is
+# `extra-args` for an override this script re-emits, or `argv` for the
+# worker's own arguments, which are forwarded verbatim and only checked.
+# `label` names the source in a refusal.
+_agy_kept=()
 _agy_screen() {
     local tag="$1" label="$2"
     shift 2
@@ -179,7 +179,7 @@ _agy_screen() {
                 ;;
             *)
                 if [[ "$tag" == "extra-args" ]]; then
-                    _agy_kept+=" $arg"
+                    _agy_kept+=("$arg")
                 fi
                 ;;
         esac
@@ -282,10 +282,16 @@ cp "$AGY_SETTINGS" "$AGY_HOME/.gemini/antigravity-cli/settings.json"
 chmod 600 "$AGY_HOME/.gemini/antigravity-cli/settings.json"
 
 # Guarded argv: the policy file, then containment (never agy's auto-approve
-# flag), then whatever survived screening. spawn-generic-launch.sh forwards
-# extra args ahead of the model and the prompt.
-LOOM_GENERIC_EXTRA_ARGS="--settings $AGY_SETTINGS --sandbox$_agy_kept"
-export LOOM_GENERIC_EXTRA_ARGS
+# flag), then whatever survived screening, then the worker's own arguments.
+# All of it travels as real argv elements: spawn-generic-launch.sh forwards
+# `"$@"` verbatim ahead of the model and the prompt, whereas
+# LOOM_GENERIC_EXTRA_ARGS is a space-delimited string it word-splits, so a
+# per-launch HOME under a path containing a space (TMPDIR is
+# operator-controlled) reached the CLI as a `--settings` value naming a
+# nonexistent file (#16049). That channel is emptied here, which also keeps
+# the raw, unscreened operator value from reaching it.
+export LOOM_GENERIC_EXTRA_ARGS=""
 export HOME="$AGY_HOME"
 
-exec "${_SCRIPT_DIR}/spawn-generic-launch.sh" agy "$@"
+exec "${_SCRIPT_DIR}/spawn-generic-launch.sh" agy \
+    --settings "$AGY_SETTINGS" --sandbox ${_agy_kept[@]+"${_agy_kept[@]}"} "$@"

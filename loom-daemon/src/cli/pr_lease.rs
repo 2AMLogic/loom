@@ -1868,7 +1868,8 @@ impl Ctx {
     /// the PR is held for the operator: one comment with the evidence, the
     /// `loom:operator` label, and a `hold.transition` `add` in the pick
     /// journal. Best-effort and never the exit code; a PR already carrying
-    /// the label (a human's hold) is left as it is.
+    /// the operator hold under any name, or `loom:frozen` (a human's hold,
+    /// [`crate::judge_backstop::human_hold_in`]), is left as it is.
     fn no_change_hold(
         &self,
         pr_state: Option<&(bool, String, Vec<String>)>,
@@ -1893,12 +1894,11 @@ impl Ctx {
         if !rules::reaches_hold(passes.len(), recorded.len(), limit) {
             return;
         }
-        if labels.iter().any(|l| l == rules::OPERATOR_LABEL) {
+        if let Some(held) = rules::human_hold_in(labels) {
             self.say(&format!(
                 "NO_CHANGE_HOLD: {} no-change review passes at head {head} (limit {limit}) but \
-                 the PR already carries `{}`; nothing applied (#15967)",
+                 the PR already carries `{held}`; nothing applied (#15967)",
                 passes.len() + recorded.len(),
-                rules::OPERATOR_LABEL
             ));
             return;
         }

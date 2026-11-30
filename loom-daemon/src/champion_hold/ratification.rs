@@ -173,6 +173,12 @@ pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
 /// #15430: the reviewer pair a record can require of its own PR — the lane's
 /// two keys, or the "two independent reviews" of the chip repos' rule. A plain
 /// `two reviews` or `two code reviews` is an ordinary review request.
+/// #15456: `key(s)` names the pair by itself, so up to two words may sit
+/// between it and `both` / `two` (`two keys`, `both ratification keys`,
+/// `both of the keys`), and the named pair needs no quantifier (`the EE and
+/// market keys`). `review(s)` keeps its closed adjective set. `independent
+/// review` matches in the singular too: the false hold costs one operator
+/// comment.
 const KEY_REVIEWS: &str = concat!(
     r"\b(?:",
     r"both\s+(?:(?:independent|reviewer|key)\s+)*(?:keys?|reviews?)",
@@ -180,6 +186,8 @@ const KEY_REVIEWS: &str = concat!(
     r"(?:ee\s+and\s+market\s+)?(?:keys?|reviews?|reviewers?)",
     r"|independent\s+(?:ee\s+and\s+market\s+)?",
     r"(?:reviewer\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|(?:both|two)\s+(?:\w+\s+){0,2}keys?",
+    r"|(?:the\s+)?ee\s+and\s+market\s+(?:\w+\s+){0,2}keys?",
     r")\b",
 );
 

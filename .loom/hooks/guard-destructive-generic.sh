@@ -5137,6 +5137,75 @@ primary_checkout_document_only() {
 # running cwd). Leading `(`/`{`, `sudo`, and `VAR=val` env prefixes are
 # stripped; only a segment that STARTS with `git` or `gh pr checkout` counts,
 # so quoted text mentioning `git commit` is inert.
+#
+# COMMAND SUBSTITUTIONS (#15505). `$( ... )` and backquotes run their body as a
+# command, in a subshell that has the parent's cwd, wherever they sit: bare, in
+# double quotes, in an assignment, in an `if` condition. Before #15505 none of
+# those was a record, because a segment was judged only by its FIRST word
+# (`echo`, `x=$(git`, `if`, ...), so `x=$(git commit -m z)` parked the primary
+# checkout exactly as the bare form does and was allowed. Each segment now
+# also has its LIVE substitution bodies scanned as command text of their own
+# (pcm_bodies / pcm_text), recursively:
+#
+#   - cwd. A body is scanned with the cwd in effect where it appears (after
+#     the `cd` segments before it), and a `cd` inside the body stays inside
+#     the body: `cd <worktree> && echo "$(git commit -m z)"` commits in the
+#     worktree and is allowed.
+#   - live vs inert is the even-backslash rule has_live_subst() applies:
+#     single-quoted text and a backslashed `\$(` / backquote are data. Inside
+#     DOUBLE quotes a substitution is live and a single quote is just a
+#     character.
+#   - only `git commit|switch|checkout` and `gh pr checkout` make a record, so
+#     every read-only capture (`x=$(git rev-parse HEAD)`,
+#     `echo "$(git status)"`) is unaffected and needs no rule of its own.
+#
+# HEREDOC BODIES. The hook reads a command line by line, so it must know where
+# a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
+# INSIDE one starts denying, and this repo's own comment idiom writes exactly
+# that text: `post-comment.sh N --body-file - <<'EOF'`. An opener on a line
+# (`<<DELIM`, `<<-DELIM`, `<<'DELIM'`, `<<"DELIM"`) puts the lines up to its
+# delimiter line into body mode. Body mode is only ever MORE literal than a
+# command line, never less, and gates ONLY the substitution scan:
+#   - quoted delimiter: the shell does not expand the body. Its segments are
+#     still scanned exactly as before #15505 (a bare `git commit -m z` line in
+#     it keeps denying -- a pre-existing false positive, #15487, not changed
+#     here), its substitutions are not scanned.
+#   - unquoted delimiter: the shell expands the body's substitutions before
+#     the sink reads a byte, inside single quotes in the body too, so they are
+#     scanned with quote characters as data -- the model im_hd_expand() uses.
+# `<<<` (a here-string) and a left shift in an arithmetic expansion are not
+# heredoc openers.
+#
+# KNOWN LIMITATIONS (recorded, each with its direction and measured against
+# real bash -- 1-4 come with the substitution scan, 5-6 predate it):
+#   1. FAIL-OPEN. A `case` pattern paren inside a substitution
+#      (`$(case $x in a) git commit -m z;; esac)`) is read as the closing
+#      paren of the substitution, so the arm's command is not scanned as a
+#      body.
+#   2. FAIL-OPEN. A substitution nested deeper than PCM_MAXD others is not
+#      resolved.
+#   3. FAIL-CLOSED. A left shift in the arithmetic COMMAND (`(( a << b ))`)
+#      is mistaken for an unquoted heredoc, so the lines up to one equal to
+#      `b` get the quote-blind substitution scan.
+#   4. FAIL-CLOSED on a shell that still honours it. A delimiter quoted with
+#      backquotes (`<<`EOF``, a deprecated spelling) is not recognised as a
+#      heredoc, so the body is scanned as ordinary lines. bash 5.2 ignores
+#      that quoting and expands the body anyway (measured), where the scan is
+#      right.
+#   5. Both directions, PRE-EXISTING line model -- unchanged here, and it
+#      binds substitution bodies exactly as it binds bare commands. A `cd`
+#      that is not a cd of the line -- inside a `( ... )` group, a pipeline
+#      element, the body of a heredoc with a quoted delimiter, or the first
+#      line of a substitution that spans LINES -- is taken as one, so it moves
+#      the cwd of everything scanned after it: from the primary, with a
+#      worktree named, a false allow; the other way round, a false deny. A
+#      substitution that spans lines also has its later lines scanned as lines
+#      of their own.
+#   6. Unchanged, out of scope here: a guarded command that does not START its
+#      segment (`then git commit`, `do git commit`, `time git commit`);
+#      (#14973) git/gh inside a child script or an interpreter argument
+#      (`bash -c '...'`); and a process substitution (`<(git commit -m z)`),
+#      which is a different construct from a command substitution.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -5148,11 +5217,152 @@ primary_checkout_document_only() {
 resolve_primary_mutations() {
     printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
         "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
-    BEGIN {
-        PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
-        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); curcwd = startcwd
-        simple_list = 1; next_op = ";"
+    # ---- command substitutions (#15505); see the header above ----
+    #
+    # mode of the text being scanned:
+    #   0  not expanded by the shell -- the body of a heredoc with a QUOTED
+    #      delimiter: segments only, exactly as before #15505
+    #   1  ordinary command text
+    #   2  expanded by the shell with quote characters as DATA -- the body of
+    #      a heredoc with an unquoted delimiter, or an arithmetic expansion
+    # depth counts substitution nesting and is bounded by PCM_MAXD.
+
+    # Position of the character that ENDS a substitution whose body starts at
+    # i: the ")" closing a "$(" (quotes tracked, parens nested), or the
+    # backquote closing an old-style span -- there the first unescaped
+    # backquote ends it and quote characters inside carry no meaning.
+    # 0 = unterminated in s.
+    function pcm_close(s, i, kind,    n, c, st, dep, j) {
+        n = length(s); st = ""; dep = 0
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (kind == "`") {
+                if (c == "`") return i
+                i++
+                continue
+            }
+            if (st == DQ) {
+                if (c == DQ) st = ""
+                else if (c == "`") { j = pcm_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "$" && substr(s, i + 1, 1) == "(") { j = pcm_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+                i++
+                continue
+            }
+            if (c == SQ) { st = SQ; i++; continue }
+            if (c == DQ) { st = DQ; i++; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "$" && substr(s, i + 1, 1) == "(") { j = pcm_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "(") { dep++; i++; continue }
+            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+            i++
+        }
+        return 0
     }
+
+    # Queue, for the lines that follow, the heredoc whose opener starts at the
+    # head of t (`<<` or `<<-`). The delimiter is the whole shell word: any
+    # run of bare characters and single-quoted, double-quoted and backslash parts up to an unquoted
+    # blank or metacharacter; the heredoc is QUOTED (no expansion in its body)
+    # when any part of the word was quoted. A bare word must start like an
+    # identifier (so `(( 1<<2 ))` is not taken for an opener). Several
+    # openers on one line queue in order: their bodies follow in that order.
+    function pcm_heredoc(t,    n, i, c, d, w, q, dash, j) {
+        n = length(t); i = 3; dash = 0
+        if (substr(t, i, 1) == "-") { dash = 1; i++ }
+        while (substr(t, i, 1) == " " || substr(t, i, 1) == "\t") i++
+        c = substr(t, i, 1)
+        if (!(c == SQ || c == DQ || c == "\\" || c ~ /[A-Za-z_]/)) return
+        w = ""; q = 0
+        while (i <= n) {
+            c = substr(t, i, 1)
+            if (c == SQ) {
+                j = index(substr(t, i + 1), SQ); q = 1
+                if (j == 0) { w = w substr(t, i + 1); break }
+                w = w substr(t, i + 1, j - 1); i += j + 1
+                continue
+            }
+            if (c == DQ) {
+                q = 1; i++
+                while (i <= n && (c = substr(t, i, 1)) != DQ) {
+                    if (c == "\\" && substr(t, i + 1, 1) ~ /[$`"\\]/) { i++; c = substr(t, i, 1) }
+                    w = w c; i++
+                }
+                i++
+                continue
+            }
+            if (c == "\\") { w = w substr(t, i + 1, 1); i += 2; q = 1; continue }
+            if (c ~ /[ \t;&|<>()]/) break
+            w = w c; i++
+        }
+        PCM_HDN++
+        PCM_HDW[PCM_HDN] = w
+        PCM_HDD[PCM_HDN] = dash
+        PCM_HDQ[PCM_HDN] = q
+    }
+
+    # Every LIVE substitution body of s at the top level of s, in TEXT order,
+    # with the heredoc openers of s interleaved at their positions:
+    #   B[k, "k"]  "b" for a substitution body, "h" for a heredoc opener
+    #   B[k, "o"]  its position in s
+    #   B[k, "t"]  the body (all that is left of s when it is unterminated
+    #              there: it continues past a line break)
+    # pcm_close finds each end. Entries are appended from index base (a
+    # recursive call for an arithmetic expansion must not overwrite the
+    # entries already found). Returns the number of entries.
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac) {
+        n = length(s); i = 1; ne = base
+        # Quote state carries across physical lines at the top level (a
+        # multi-line single-quoted argument); a nested scan starts clean.
+        st = (top ? PCM_ST : "")
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
+            if (mode == 1 && st == "A") {
+                # ANSI-C quoting: a backslash escapes the next character, even a quote.
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (mode == 1) {
+                if (st == "" && c == "$" && substr(s, i + 1, 1) == SQ) { st = "A"; i += 2; continue }
+                if (st == "" && c == SQ) { st = SQ; i++; continue }
+                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
+                if (st == "" && c == "<" && substr(s, i, 3) == "<<<") { i += 3; continue }
+                if (st == "" && c == "<" && substr(s, i, 2) == "<<") {
+                    ne++
+                    B[ne, "k"] = "h"; B[ne, "o"] = i
+                    i += 2
+                    continue
+                }
+            }
+            if (c == "$" && substr(s, i + 1, 2) == "((" \
+               && (ac = pcm_close(s, i + 3, ")")) > 0 && substr(s, ac + 1, 1) == ")") {
+                # An arithmetic expansion is not a command; a substitution
+                # nested in one is, and runs in the same cwd.
+                k0 = ne + 1
+                ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
+                for (j = k0; j <= ne; j++) B[j, "o"] += i + 2
+                i = ac + 2
+                continue
+            }
+            kind = ""
+            if (c == "$" && substr(s, i + 1, 1) == "(") { kind = ")"; pfrom = i + 2 }
+            else if (c == "`") { kind = "`"; pfrom = i + 1 }
+            if (kind == "") { i++; continue }
+            j = pcm_close(s, pfrom, kind)
+            ne++
+            B[ne, "k"] = "b"; B[ne, "o"] = i
+            B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
+            i = (j == 0) ? n + 1 : j + 1
+        }
+        if (top) PCM_ST = st
+        return ne
+    }
+
     # Expand simple parameters only. Substituted bytes are data and never
     # go back through quote removal or parameter expansion.
     function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value) {
@@ -5315,16 +5525,119 @@ resolve_primary_mutations() {
             if (pcm_word(unmask_ws(words[j]), "syntax") == UNKNOWN) return 0
         return 1
     }
-    {
-        $0 = qsplit($0)
-        n = split($0, segs, "\n")
+
+    # One command segment, starting in cwd: returns the cwd after it.
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg) {
+        sub(/^[ \t(){]+/, "", seg)
+        sub(/^sudo[ \t]+/, "", seg)
+        while (seg ~ /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/) sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/, "", seg)
+        if (seg == "") return cwd
+        wseg = mask_ws(seg)
+        m = split(wseg, toks, /[ \t]+/)
+        if (m == 0) return cwd
+        for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+        if (toks[1] == "cd") {
+            if (m >= 2 && toks[2] != "" && toks[2] != "-") {
+                cdarg = expand_cd_arg(toks[2], home)
+                cdclass = strip_cd_quoting(cdarg)
+                if (cdclass ~ /^\//) cwd = cdarg
+                else if (cwd != "") cwd = cwd "/" cdarg
+            }
+            return cwd
+        }
+        # `gh [global flags] pr checkout <N>` (#14973, #15003): gh fetches the
+        # PR head into the checkout and moves it there. Resolved from the
+        # segment cwd (a `cd` prefix threads through above; gh has no -C
+        # option). Emitted with a marker subcmd the caller denies outright.
+        if (toks[1] == "gh") {
+            for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+            if (!pcm_only_help("gh-global", 2, m, 0))
+                printf "%s\037gh-pr-checkout\037\n", cwd
+            return cwd
+        }
+        if (toks[1] != "git") return cwd
+        gcwd = cwd
+        k = 2
+        while (k <= m && toks[k] ~ /^-/) {
+            if (toks[k] == "-C" && k < m) {
+                carg = expand_cd_arg(toks[k+1], home)
+                if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
+                else if (gcwd != "") gcwd = gcwd "/" carg
+                k += 2
+            } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
+                k += 2
+            } else {
+                k++
+            }
+        }
+        if (k > m) return cwd
+        sub_ = toks[k]
+        if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
+        for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
+        if (pcm_only_help(sub_, k+1, m, 0)) return cwd
+        args = ""
+        for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? PCMSEP : "") argv[j]
+        printf "%s\037%s\037%s\n", gcwd, sub_, args
+        return cwd
+    }
+
+    # The literal-assignment bindings and list state (#15003) belong to one
+    # command line; a substitution body is a subshell with its own list, so
+    # its scan starts clean and gives the outer state back untouched (#15505).
+    function pcm_enter(d,    name, c) {
+        SV_simple[d] = simple_list; SV_prev[d] = previous_assignment; SV_op[d] = next_op
+        c = 0
+        for (name in binding) { SV_name[d, ++c] = name; SV_val[d, c] = binding[name]; delete binding[name] }
+        SV_n[d] = c
+        simple_list = 1; previous_assignment = 0; next_op = ";"
+    }
+    function pcm_leave(d,    name, c, j) {
+        for (name in binding) delete binding[name]
+        c = SV_n[d]
+        for (j = 1; j <= c; j++) binding[SV_name[d, j]] = SV_val[d, j]
+        simple_list = SV_simple[d]; previous_assignment = SV_prev[d]; next_op = SV_op[d]
+    }
+
+    # Scan s -- a line of command text, or a substitution body -- segment by
+    # segment; returns the cwd after the LAST segment.
+    #
+    # The LIVE substitution bodies of s are found on the RAW text, not on the
+    # segments: qsplit cuts a line at a separator inside a substitution too
+    # (`echo "$(cd X && git commit)"`), which would lose the cd of the body.
+    # Each body is scanned before the segment its opener sits in, in the cwd
+    # in effect for that segment (a subshell, so the cd of a body does not
+    # come back out), and the heredoc openers are followed in the same text
+    # order.
+    function pcm_text(s, cwd, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words) {
+        n = split(qsplit(s), segs, "\n")
+        # qsplit_op is global and a nested scan below calls qsplit again.
+        nops = qsplit_nops
+        for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
+        # Start offset of every segment in s (qsplit keeps every other byte).
+        off = 1
         for (i = 1; i <= n; i++) {
+            so[i] = off
+            if (segs[i] == "") continue
+            o = index(substr(s, off), segs[i])
+            if (o > 1) so[i] = off + o - 1
+            off = so[i] + length(segs[i])
+        }
+        ne = 0
+        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+        k = 1
+        for (i = 1; i <= n; i++) {
+            hi = (i < n) ? so[i + 1] : length(s) + 1
+            while (k <= ne && B[k, "o"] < hi) {
+                if (B[k, "k"] == "h") pcm_heredoc(substr(s, B[k, "o"]))
+                else { pcm_enter(depth + 1); pcm_text(B[k, "t"], cwd, depth + 1, 1); pcm_leave(depth + 1) }
+                k++
+            }
             seg = segs[i]
             sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
             if (seg == "") continue
             # Keep a trailing operator across physical lines, including blanks.
             before = next_op
-            next_op = (i <= qsplit_nops ? qsplit_op[i] : ";")
+            next_op = (i <= nops ? ops[i] : ";")
             inherit_bindings = previous_assignment && (before == ";" || before == "&&")
             if (!inherit_bindings) for (name in binding) delete binding[name]
             if (simple_list) {
@@ -5338,53 +5651,37 @@ resolve_primary_mutations() {
                 simple_list = pcm_plain_command(words, m)
             }
             previous_assignment = 0
-            sub(/^[ \t(){]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
-            while (seg ~ /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/) sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/, "", seg)
-            if (seg == "") continue
-            wseg = mask_ws(seg)
-            m = split(wseg, toks, /[ \t]+/)
-            if (m == 0) continue
-            for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
-            if (toks[1] == "cd") {
-                if (m >= 2 && toks[2] != "" && toks[2] != "-") {
-                    cdarg = expand_cd_arg(toks[2], home)
-                    cdclass = strip_cd_quoting(cdarg)
-                    if (cdclass ~ /^\//) curcwd = cdarg
-                    else if (curcwd != "") curcwd = curcwd "/" cdarg
-                }
-                continue
-            }
-            if (toks[1] == "gh") {
-                for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
-                if (!pcm_only_help("gh-global", 2, m, 0))
-                    printf "%s\037gh-pr-checkout\037\n", curcwd
-                continue
-            }
-            if (toks[1] != "git") continue
-            gcwd = curcwd
-            k = 2
-            while (k <= m && toks[k] ~ /^-/) {
-                if (toks[k] == "-C" && k < m) {
-                    carg = expand_cd_arg(toks[k+1], home)
-                    if (strip_cd_quoting(carg) ~ /^\//) gcwd = carg
-                    else if (gcwd != "") gcwd = gcwd "/" carg
-                    k += 2
-                } else if ((toks[k] == "-c" || toks[k] == "--git-dir" || toks[k] == "--work-tree" || toks[k] == "--namespace") && k < m) {
-                    k += 2
-                } else {
-                    k++
-                }
-            }
-            if (k > m) continue
-            sub_ = toks[k]
-            if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") continue
-            for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
-            if (pcm_only_help(sub_, k+1, m, 0)) continue
-            args = ""
-            for (j = k + 1; j <= m; j++) args = args (j > k + 1 ? PCMSEP : "") argv[j]
-            printf "%s\037%s\037%s\n", gcwd, sub_, args
+            cwd = pcm_seg(seg, cwd)
         }
+        return cwd
+    }
+
+    BEGIN {
+        PCMSEP = sprintf("%c", 30); UNKNOWN = sprintf("%c", 1)
+        simple_list = 1; next_op = ";"
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        PCM_MAXD = 8
+        curcwd = startcwd
+        PCM_HDN = 0     # heredocs queued by the openers seen so far
+        PCM_HDI = 1     # the queued heredoc whose body the next lines are
+        PCM_ST = ""     # quote state at the end of the previous line
+    }
+    {
+        if (PCM_HDI <= PCM_HDN) {
+            # A heredoc body line. Body mode gates ONLY the substitution scan:
+            # the segments are scanned as they always were.
+            hdline = $0
+            if (PCM_HDD[PCM_HDI]) sub(/^\t+/, "", hdline)
+            if (hdline == PCM_HDW[PCM_HDI]) {
+                if (++PCM_HDI > PCM_HDN) { PCM_HDN = 0; PCM_HDI = 1 }
+                curcwd = pcm_text($0, curcwd, 0, 0)
+                next
+            }
+            curcwd = pcm_text($0, curcwd, 0, (PCM_HDQ[PCM_HDI] ? 0 : 2))
+            next
+        }
+        curcwd = pcm_text($0, curcwd, 0, 1)
     }'
 }
 
@@ -12651,6 +12948,44 @@ primary_checkout_common_dir() (
     cd -P -- "$common" 2>/dev/null && pwd -P
 )
 
+# The roots the machine workspace registry lists (#15499) — the daemon's own
+# file ($LOOM_WORKSPACES_PATH, else ~/.loom/workspaces.json; see
+# loom-daemon/src/workspace_registry.rs), one absolute root per line. Only
+# `workspaces[].root` is read, which is all the daemon's loader accepts. A
+# missing, unreadable or malformed registry yields nothing, so the verdict for
+# a repository outside LOOM_WORKSPACE is then exactly what it was without a
+# registry: never an error, never a deny. jq is a hard dependency of this hook
+# (verified before its input is parsed).
+primary_checkout_registry_roots() {
+    local path="${LOOM_WORKSPACES_PATH:-${HOME:+$HOME/.loom/workspaces.json}}"
+    [[ -n "$path" ]] || return 0
+    jq -r '.workspaces[]?.root? // empty | select(type == "string" and startswith("/"))' "$path" 2>/dev/null || :
+}
+
+# Does a registered root's repository have `$1` — the physical Git common
+# directory primary_checkout_common_dir resolves — as its own common directory
+# (#15499)? A sibling Loom workspace's primary clone parks off the default
+# branch exactly as the agent's own does. The registry is read once per hook
+# run, and only once a command has already resolved to a primary checkout
+# outside LOOM_WORKSPACE, so no other path pays for it. In the standard
+# checkout layout a root's `.git` directory IS that common directory, so the
+# comparison is one stat pair with no fork; only a `.git` file (a separate Git
+# directory, or a linked worktree) or no `.git` at all resolves it with git.
+primary_checkout_registry_protected() {
+    local common="$1" root
+    if [[ -z "${_pcm_registry_loaded:-}" ]]; then
+        _pcm_registry_loaded=1
+        _pcm_registry_roots=$(primary_checkout_registry_roots)
+    fi
+    while IFS= read -r root; do
+        [[ -n "$root" && -d "$root" ]] || continue   # a root removed since it was registered
+        [[ "$root/.git" -ef "$common" ]] && return 0
+        [[ -d "$root/.git" ]] && continue   # standard layout: already compared, no fork
+        [[ "$(primary_checkout_common_dir "$root")" -ef "$common" ]] && return 0
+    done <<< "$_pcm_registry_roots"
+    return 1
+}
+
 # =============================================================================
 # PRIMARY-CHECKOUT MUTATION (#13589) — deny `git commit`, `git switch`,
 # `git checkout -b/-B/--detach`, and `git checkout <branch|sha>` when the
@@ -12669,14 +13004,20 @@ primary_checkout_common_dir() (
 # directory but have their own Git directories. With no usable LOOM_WORKSPACE
 # the guard fails closed and denies any primary checkout.
 #
+# Also protected (#15499): every root the machine workspace registry lists. On
+# a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's", and a stray commit there parks it
+# off the default branch exactly as in the agent's own.
+# primary_checkout_registry_protected() says when the registry is read.
+#
 # Allowed shapes (legitimate primary-clone callers):
 #   - checkout/switch whose target is main or master (Auditor's
 #     `git checkout -B main origin/main`, `git checkout main`)
 #   - `git checkout -- <path>` / `git checkout <path>` (file restore: a path
 #     present in the working tree, or tracked — incl. one deleted from the
 #     worktree) and -h
-#   - anything inside a linked worktree, anything in a repository other than
-#     the workspace's, and all of worktree.sh,
+#   - anything inside a linked worktree, anything in a repository that is
+#     neither the workspace's nor a registered root's, and all of worktree.sh,
 #     check-main-clean.sh, resync-installed.sh, merge-pr.sh, version.sh (their
 #     internal git calls are invisible to this hook; only the top-level command
 #     text is scanned).
@@ -12687,6 +13028,13 @@ primary_checkout_common_dir() (
 # same via gh. A target like that has no successful git meaning (a pathspec
 # matching no tracked file is an error), so denying it costs no working
 # invocation.
+# Also denied (#15505): the same mutation inside a LIVE command substitution
+# (`$(...)`, backquotes) — bare, in double quotes, in an assignment, in an
+# `if` condition — because the body is a command that runs in the parent's
+# cwd. It used to be allowed: resolve_primary_mutations() judged a segment
+# only by its first word. Single-quoted, backslash-escaped and quoted-heredoc
+# text stays inert, and read-only captures (`x=$(git rev-parse HEAD)`) are
+# unaffected. Scope and the recorded limits: that function's header.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even
@@ -12718,7 +13066,10 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
         _pcm_common=$(primary_checkout_common_dir "$_pcm_cwd") || continue
         _pcm_git_dir=$(git -C "$_pcm_cwd" rev-parse --absolute-git-dir 2>/dev/null) || continue
         [[ "$_pcm_git_dir" -ef "$_pcm_common" ]] || continue   # linked worktree
-        [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] && continue   # independent repository
+        if [[ -n "$_pcm_ws_common" && ! "$_pcm_ws_common" -ef "$_pcm_common" ]] \
+           && ! primary_checkout_registry_protected "$_pcm_common"; then
+            continue   # independent repository: neither the workspace's nor a registered root's
+        fi
 
         # #15003: args arrive PCMSEP-joined (\036, see
         # resolve_primary_mutations) so a quoted token containing spaces

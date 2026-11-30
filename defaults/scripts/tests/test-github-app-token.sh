@@ -947,7 +947,74 @@ for REFUSE_RC in 126 1; do
     cli_refused "get-token acme/repo" get-token acme/repo
 done
 
-unset REAL_JQ MERGE_LOG REFUSE_STATE REFUSE_RC
+# The resolve itself failing with status 1 (#16021). Real jq never exits 1
+# without -e, but a wrapper or shim can, and the resolve site used to hand
+# that status straight through: github_app_configured returned 1 -- "not
+# configured", the ambient-auth fallback -- for a config it could not read,
+# and the CLI envelope said "not_configured" with a resolve-failure message.
+# This stub refuses ONLY the resolver's final merge (exit $MERGE_RC); every
+# other call -- the tier reads, the key reads, the CLI's envelope emitters --
+# goes to the real jq.
+MERGE_BIN="$WORK_DIR/16021-merge-bin"
+mkdir -p "$MERGE_BIN"
+cat >"$MERGE_BIN/jq" <<'STUB'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo "stub jq: the resolver's merge refused" >&2; exit "${MERGE_RC:-1}" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$MERGE_BIN/jq"
+export MERGE_RC=1
+
+# resolve_refused_case <owner> -> github_app_configured under the
+# merge-refusing jq: non-zero, never 1 (jq's 1 comes back as 2; any other
+# status propagates unchanged), with a non-empty reason naming the failed
+# resolve and the root.
+resolve_refused_case() {
+    local owner="$1" probe_out probe_rc probe_err want_rc="$MERGE_RC"
+    [[ "$want_rc" -ne 1 ]] || want_rc=2
+    probe_out="$(CFG_JQ_DIR="$MERGE_BIN" cfg_probe "$RESOLVED_REPO" "$owner")"
+    probe_rc="$(cfg_field rc "$probe_out")"
+    probe_err="$(cfg_field last_error "$probe_out")"
+    if [[ "$probe_rc" == "$want_rc" && -n "$probe_err" \
+          && "$probe_err" == *"config resolution failed"* && "$probe_err" == *"$RESOLVED_REPO"* ]]; then
+        pass "a jq refusing the resolver's merge (exit $MERGE_RC): github_app_configured returns $want_rc, never 1, reason names the failed resolve (owner='$owner')"
+    else
+        fail "a failed config resolve (jq exit $MERGE_RC) must return $want_rc, never 1, with a reason (owner='$owner')" "$probe_out"
+    fi
+}
+for MERGE_RC in 1 126 3; do
+    resolve_refused_case ""
+    resolve_refused_case acme
+done
+
+# The same failure through the CLI: for a jq that exits 1 on the merge the
+# envelope must say "error", never "not_configured" -- the status the daemon
+# maps to GithubAppOutcome::NotConfigured, the ambient-auth path.
+# cli_merge_refused <label> <cli args...> -> runs the CLI under the
+# merge-refusing jq.
+cli_merge_refused() {
+    local label="$1" cli_out
+    shift
+    cli_out=$(PATH="$MERGE_BIN:$PATH" REPO_ROOT="$RESOLVED_REPO" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID='' LOOM_GITHUB_APP_KEY_PATH='' \
+      bash "$LIB_DIR/github-app-token.sh" "$@" 2>/dev/null)
+    if [[ "$(jq -r '.status' <<<"$cli_out")" == "error" \
+          && "$(jq -r '.message' <<<"$cli_out")" == *"config resolution failed"* ]]; then
+        pass "\`$label\` envelope says error for a failed resolve (jq exit $MERGE_RC), never not_configured"
+    else
+        fail "a failed config resolve (jq exit $MERGE_RC) must report error with its reason, never not_configured" "$cli_out"
+    fi
+}
+for MERGE_RC in 1 126; do
+    cli_merge_refused status status
+    cli_merge_refused "get-token acme/repo" get-token acme/repo
+done
+
+unset REAL_JQ MERGE_LOG REFUSE_STATE REFUSE_RC MERGE_RC
 
 # --- Summary ---
 echo ""
