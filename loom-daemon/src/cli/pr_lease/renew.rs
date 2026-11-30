@@ -98,6 +98,10 @@ pub(crate) struct RenewLoopArgs {
     /// guard ages from here. Default: the loop's own start.
     #[arg(long)]
     pub(crate) leased_at: Option<DateTime<Utc>>,
+    /// A Doctor lease's claim-time head (#15967): kept on the marker at every
+    /// renewal. Absent for every other role.
+    #[arg(long)]
+    pub(crate) head: Option<String>,
     #[arg(long)]
     pub(crate) workspace: PathBuf,
 }
@@ -287,12 +291,14 @@ fn repo_of(root: &Path) -> String {
     lease_renewer::repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), root)
 }
 
-/// Start the detached loop; returns the line to report.
+/// Start the detached loop; returns the line to report. `head` is a Doctor
+/// lease's claim-time head (#15967), kept on the marker at every renewal.
 pub(crate) fn spawn(
     ctx: &Ctx,
     comment_id: u64,
     watch_pid: u32,
     leased_at: DateTime<Utc>,
+    head: Option<&str>,
 ) -> String {
     let interval = crate::env_flag::env_positive(INTERVAL_ENV).unwrap_or(DEFAULT_INTERVAL_SECS);
     let exe = match std::env::current_exe() {
@@ -312,6 +318,7 @@ pub(crate) fn spawn(
             "--leased-at",
             &leased_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ])
+        .args(head.map(|h| format!("--head={h}")))
         .arg("--workspace")
         .arg(&ctx.gh.root)
         .stdin(Stdio::null())
@@ -466,7 +473,7 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
                     say(&format!("renewer stopping: {why}"));
                     return;
                 }
-                let body = lease_body(&me, args.pr, Some(attempt));
+                let body = lease_body(&me, args.pr, Some(attempt), args.head.as_deref());
                 match gh.patch(args.comment_id, &body) {
                     Ok(()) => {
                         last_renewed = attempt;
