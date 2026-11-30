@@ -308,9 +308,11 @@ impl LaunchStage {
 pub const LAUNCH_REJECTED_MARKER: &str = "# LOOM_LAUNCH_REJECTED ";
 
 /// Private worker-to-adapter handoff naming the `loom-daemon` executable that
-/// selected this launch (#15532). `spawn-worker.sh` sets it for historical
-/// `0.20.41`–`0.20.43` workers; direct `loom-daemon spawn-worker` sets its own
-/// `current_exe()` for `agy` and scrubs the variable from every other runtime.
+/// selected this launch (#15532). `spawn-worker.sh` sets it for any worker
+/// build that predates the `current_exe()` handoff (every release cut before
+/// it shipped, from the `0.20.41` pool floor on); direct `loom-daemon
+/// spawn-worker` sets its own `current_exe()` for `agy` and scrubs the
+/// variable from every other runtime.
 const AGY_WORKER_DAEMON_BIN_ENV: &str = "LOOM_SPAWN_WORKER_DAEMON_BIN";
 
 /// The ledger outcome reason for a rejected preflight whose boundary is

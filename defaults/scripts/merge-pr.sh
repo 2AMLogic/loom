@@ -500,8 +500,8 @@ PR_HEAD_SHA=$(echo "$PR_JSON" | jq -r '.head.sha // empty')
 # extra API call is needed beyond the fetch above.
 PR_LABELS=$(echo "$PR_JSON" | jq -r '.labels[]?.name // empty' 2>/dev/null || true)
 # #9106: $PR_BRANCH is `.head.ref` — chosen by whoever opened the PR. Everything
-# downstream (the _recheck_mergeable_before_refusal fetch, branch_landed,
-# update-ref refs/loom/parent/<branch>, the local `git branch -D`) puts it in a
+# downstream (branch_landed, update-ref refs/loom/parent/<branch>, the local
+# `git branch -D`) puts it in a
 # git argv, so it is validated ONCE here and the merge is denied outright if it
 # is not a safe ref operand. The reason names the offending ref, so the refusal
 # is greppable in the run log.

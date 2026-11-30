@@ -117,6 +117,22 @@ _GH_APP_LAST_ERROR=""
 GITHUB_APP_INSTALLATION_ID=""
 GITHUB_APP_TOKEN_EXPIRES_AT=""
 
+# The read half of config-resolver.sh's dotted-path getter, run on a config
+# that is already resolved: the same `try getpath` (a path through a
+# non-object reads as absent), the same null-or-absent -> empty, and `-r`, so
+# every scalar comes out exactly as the getter prints it (#15895).
+# shellcheck disable=SC2016  # jq expands $path / $dotted, never bash
+_GH_APP_CFG_READ_FILTER='
+  ($dotted | split(".")) as $path
+  | try getpath($path) catch null
+  | if . == null then empty else . end'
+
+# _github_app_cfg_read <appId|privateKeyPath> -> stdin: a resolved effective
+# config; stdout: forge.githubApp.<key>, read the way the getter would read it.
+_github_app_cfg_read() {
+  jq -r --arg dotted "forge.githubApp.$1" "$_GH_APP_CFG_READ_FILTER"
+}
+
 # _github_app_load_config [owner] -> resolves _GH_APP_ID / _GH_APP_KEY_PATH
 # from env (highest precedence) or config (forge.githubApp.appId /
 # forge.githubApp.privateKeyPath), matching the #4061 GiteaConfig precedence
@@ -136,10 +152,12 @@ GITHUB_APP_TOKEN_EXPIRES_AT=""
 #
 # A failed config resolve (jq itself) returns the resolver's status -- never
 # 1 -- with `_GH_APP_LAST_ERROR` naming it (#15873). Before, the resolve was
-# piped straight into jq, so a failure left `writer` empty and the two
-# `loom_config_get` fallbacks empty too: `github_app_configured` then reported
-# "not configured", which every caller takes as "fall back to ambient (a
-# personal) auth" -- the one remaining instance of the #15793 consequence.
+# piped straight into jq, so a failure left `writer` empty and both keys empty
+# too: `github_app_configured` then reported "not configured", which every
+# caller takes as "fall back to ambient (a personal) auth" -- the #15793
+# consequence. The two keys are read from the resolved `$cfg` the same way
+# (#15895): a failed read sets the reason and returns non-zero -- never 1 --
+# before `github_app_configured` can read the empty values as "not configured".
 _GH_APP_OWNER=""
 _github_app_load_config() {
   _GH_APP_OWNER="${1:-}"
@@ -181,11 +199,26 @@ _github_app_load_config() {
         return 0
       fi
     fi
+    # One resolve serves the whole function: the getter would merge the tier
+    # chain again for each key, and when jq failed inside it the status came
+    # back non-zero with no reason set -- the CLI envelope said "error" with
+    # an empty message (#15895).
+    local read_key="" read_rc=0
     if [[ -z "$_GH_APP_ID" ]]; then
-      _GH_APP_ID="$(loom_config_get "$root" "forge.githubApp.appId" "")"
+      read_key="appId"
+      _GH_APP_ID="$(printf '%s\n' "$cfg" | _github_app_cfg_read "$read_key")" || read_rc=$?
     fi
-    if [[ -z "$_GH_APP_KEY_PATH" ]]; then
-      _GH_APP_KEY_PATH="$(loom_config_get "$root" "forge.githubApp.privateKeyPath" "")"
+    if [[ "$read_rc" -eq 0 && -z "$_GH_APP_KEY_PATH" ]]; then
+      read_key="privateKeyPath"
+      _GH_APP_KEY_PATH="$(printf '%s\n' "$cfg" | _github_app_cfg_read "$read_key")" || read_rc=$?
+    fi
+    if [[ "$read_rc" -ne 0 ]]; then
+      _GH_APP_LAST_ERROR="reading forge.githubApp.${read_key} from the resolved config failed (rc=$read_rc) for $root; check jq"
+      # 1 is "not configured" to every caller -- the ambient-auth fallback
+      # (#15873) -- and a failed read must never arrive as that, whatever jq
+      # exited with.
+      [[ "$read_rc" -ne 1 ]] || read_rc=2
+      return "$read_rc"
     fi
   fi
 }

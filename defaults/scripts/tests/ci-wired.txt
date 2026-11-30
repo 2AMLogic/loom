@@ -193,7 +193,6 @@ test-loom-status.sh
 test-mcp-config.sh
 test-mcp-pnpm-selfrepair.sh
 test-memory-budget.sh
-test-merge-admission-telemetry.sh
 test-merge-pr-app-permission-fallback.sh
 test-merge-pr-expected-head.sh
 test-merge-pr-pr-state.sh
