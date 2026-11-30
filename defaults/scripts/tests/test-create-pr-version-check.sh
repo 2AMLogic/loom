@@ -231,8 +231,8 @@ make_fixture_repo() {
   printf '{"version": "%s"}\n' "$version" > "$dir/package.json"
   printf '{"version": "%s"}\n' "$version" > "$dir/mcp-loom/package.json"
   # Mirror the real workspace (#7780): the version lives once in the root
-  # manifest's [workspace.package] and both members inherit it. A fixture with
-  # two hardcoded crate versions and no workspace root no longer resembles the
+  # manifest's [workspace.package] and the member inherits it. A fixture with
+  # a hardcoded crate version and no workspace root no longer resembles the
   # tree version.sh operates on.
   printf '[workspace]\nmembers = ["loom-daemon"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\n' "$version" > "$dir/Cargo.toml"
   printf '[package]\nname = "loom-daemon"\nversion.workspace = true\n' > "$dir/loom-daemon/Cargo.toml"

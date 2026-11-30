@@ -25,7 +25,7 @@
 #   "is there anything unreleased" check; it needs a --reason.
 #
 # "Unreleased" = a change since the last bump under any RELEASE_PATHS entry:
-# defaults/ (what an install copies) and the two workspace crates that compile
+# defaults/ (what an install copies) and the workspace crate that compiles
 # into the release assets, the loom-daemon-* binaries (#13452: a Rust-only
 # stretch of daemon fixes used to be unreleasable on every path, force
 # included, so a loom_min_version floor could not ship them). Cargo.toml and
