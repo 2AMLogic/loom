@@ -171,7 +171,9 @@ pub(super) fn heal(env: &Env<'_>, root: &Path, branch: &str, held: Held, net: &m
                 root,
                 "repair-failed",
                 Level::Warn,
-                format!("stopped, checkout left as is: {e}"),
+                format!(
+                    "stopped: {e} (no commit was moved; a tracked change may already be saved)"
+                ),
             );
         }
     }
@@ -264,7 +266,7 @@ fn rehome(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, held: Held, net: 
             root,
             "repair-failed",
             Level::Warn,
-            format!("stopped, checkout left as is: {e}"),
+            format!("stopped: {e} (no commit was moved; a tracked change may already be saved)"),
         );
     }
 }
@@ -332,6 +334,20 @@ fn remove_lock(lock: &Path, age_min: u64, root: &Path, net: &mut Net) -> Result<
     Ok(())
 }
 
+/// An existing `loom-rescue-*.patch` in `gd` holding exactly `bytes`.
+fn same_rescue_patch(gd: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(gd)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("loom-rescue-") && n.ends_with(".patch"))
+                && std::fs::read(p).is_ok_and(|have| have == bytes)
+        })
+}
+
 /// Save every tracked change in `dirty` before a checkout moves (#16000), the
 /// way the hand repair did: `git diff HEAD --binary` to a file in the git
 /// dir — outside the work tree, so no checkout or reset touches it — then
@@ -359,8 +375,17 @@ fn rescue_dirty(
     if !diff.status.success() {
         return Err(format!("git diff HEAD failed: {}", git::stderr(&diff)));
     }
-    std::fs::write(&patch, &diff.stdout)
-        .map_err(|e| format!("could not write {}: {e}", patch.display()))?;
+    // A stash that keeps failing re-runs this every pass on the same dirt, so
+    // a patch already holding these exact bytes is reused, not written again:
+    // nothing prunes the patches, and one per pass would grow without bound.
+    let patch = match same_rescue_patch(gd, &diff.stdout) {
+        Some(found) => found,
+        None => {
+            std::fs::write(&patch, &diff.stdout)
+                .map_err(|e| format!("could not write {}: {e}", patch.display()))?;
+            patch
+        }
+    };
     let name = format!("{STASH_PREFIX}{ts}");
     let mut args = vec!["stash", "push", "--quiet", "-m", name.as_str(), "--"];
     args.extend(dirty.iter().map(String::as_str));

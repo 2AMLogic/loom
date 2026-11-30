@@ -1638,6 +1638,12 @@ fn a_stash_that_fails_stops_the_rescue_before_the_reset_and_asks_the_operator() 
     assert_eq!(saved.len(), 1, "{saved:?}");
     let diff = fs::read_to_string(fx.host.join(".git").join(&saved[0])).unwrap();
     assert!(diff.contains("b/README.md") && diff.contains("+one"), "{diff}");
+
+    // The stash keeps failing on the same dirt, so a later due pass reuses the
+    // saved patch instead of writing a new full-tree copy every pass.
+    let again = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(250));
+    assert!(kinds(&again).contains(&"repair-failed"), "{:?}", kinds(&again));
+    assert_eq!(patches(&fx), saved, "a retried rescue wrote another patch");
 }
 
 #[test]
