@@ -16,6 +16,8 @@ struct Fixture {
     fail_remove: bool,
     race: Option<Value>,
     writes: Vec<String>,
+    /// The heads [`Forge::pushed_head`] reported, in order.
+    confirmed: Vec<String>,
 }
 
 impl Fixture {
@@ -42,6 +44,7 @@ impl Fixture {
             fail_remove: false,
             race: None,
             writes: Vec::new(),
+            confirmed: Vec::new(),
         }
     }
 }
@@ -93,6 +96,10 @@ impl Forge for Fixture {
             labels: self.labels.clone(),
             head_sha: self.head.clone(),
         })
+    }
+
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed.push(head.to_string());
     }
 }
 
@@ -217,4 +224,33 @@ fn a_new_verdict_during_the_write_prevents_removing_approval() {
     assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
     assert!(!forge.writes.iter().any(|op| op == "-loom:pr"));
     assert!(forge.labels.iter().any(|label| label == BLOCKED));
+}
+
+/// #16102: a requeued held repair reports the head its final read confirmed,
+/// from a Doctor pass and from the recovery that finishes an interrupted one;
+/// an interrupted pass reports none, however far it got.
+#[test]
+fn a_requeued_held_repair_reports_the_confirmed_head_and_an_interrupted_one_none() {
+    for kind in [
+        HoldKind::Ratification,
+        HoldKind::MergeRisk,
+        HoldKind::CriticalFile,
+    ] {
+        let mut forge = Fixture::new(kind);
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued, "{kind:?}");
+        assert_eq!(forge.confirmed, [B], "{kind:?}");
+    }
+    let mut forge = Fixture::new(HoldKind::CriticalFile);
+    forge.fail_remove = true;
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+    assert!(forge.confirmed.is_empty(), "interrupted after the queue add: no head reported");
+    forge.owner = false;
+    forge.fail_remove = false;
+    forge.labels.retain(|label| label != CLAIM);
+    assert_eq!(route(&mut forge, Mode::Recover, B), Outcome::Requeued);
+    assert_eq!(forge.confirmed, [B]);
+    let mut idle = Fixture::new(HoldKind::CriticalFile);
+    idle.idle = false;
+    assert_eq!(route(&mut idle, Mode::Doctor, B), Outcome::Interrupted);
+    assert!(idle.confirmed.is_empty());
 }
