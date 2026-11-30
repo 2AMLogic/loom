@@ -286,6 +286,73 @@ fn start_resumes_a_stopped_but_present_container() {
     assert!(status.running);
 }
 
+/// #14500: an operator `accounts session start` is a state change the seat's
+/// sandbox hold (`sandbox_seat_hold`, #14455) cannot outlive. A session the
+/// operator just (re)started may well run commands, so the seat is drawable
+/// again at once instead of idling until the hold aged out — on each start
+/// path an operator takes: a fresh `create`, and the idempotent reuse of a
+/// session that is already running.
+#[test]
+#[serial]
+fn start_releases_the_seats_sandbox_hold() {
+    use super::super::health::inventory_health_snapshot;
+    use super::super::sandbox_seat_hold::hold_seat;
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let inventory = inventory(workspace.path());
+    let id = crate::tokens_pool::AccountId {
+        provider: AccountProvider::Codex,
+        name: "alice".into(),
+    };
+    let now = crate::script_helpers::now_epoch_secs();
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    for reuse in [false, true] {
+        assert!(hold_seat(workspace.path(), &id, 600, now).unwrap());
+        assert!(!inventory_health_snapshot(workspace.path(), &inventory, now)
+            .unwrap()
+            .is_empty());
+        if reuse {
+            lifecycle.runner.seed_running(&container_name("alice"));
+        }
+        assert!(lifecycle.start("alice").unwrap().running);
+        assert!(
+            inventory_health_snapshot(workspace.path(), &inventory, now)
+                .unwrap()
+                .is_empty(),
+            "an operator start must release the seat's sandbox hold"
+        );
+    }
+}
+
+/// The session reconciler's start is not an operator's decision (#10453): a
+/// container it brings back on its own says nothing about the seat's sandbox,
+/// so the hold stays and ages out as designed (#14500).
+#[test]
+#[serial]
+fn the_reconcilers_start_leaves_the_seats_sandbox_hold_alone() {
+    use super::super::health::inventory_health_snapshot;
+    use super::super::sandbox_seat_hold::hold_seat;
+    let (workspace, root, _env) = setup();
+    import_account(workspace.path(), root.path(), "alice");
+    let inventory = inventory(workspace.path());
+    let id = crate::tokens_pool::AccountId {
+        provider: AccountProvider::Codex,
+        name: "alice".into(),
+    };
+    let now = crate::script_helpers::now_epoch_secs();
+    assert!(hold_seat(workspace.path(), &id, 600, now).unwrap());
+    let lifecycle = SessionLifecycle::new(workspace.path(), FakeRunner::default(), None);
+    assert!(
+        lifecycle
+            .start_unless_held("alice", None, &|| false, UndoLock::Take(None))
+            .unwrap()
+            .running
+    );
+    assert!(!inventory_health_snapshot(workspace.path(), &inventory, now)
+        .unwrap()
+        .is_empty());
+}
+
 #[test]
 #[serial]
 fn stop_refuses_when_an_exec_is_in_flight_unless_forced() {

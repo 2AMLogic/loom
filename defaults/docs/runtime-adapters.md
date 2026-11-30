@@ -709,8 +709,12 @@ detector reads Codex's own exec framing only. Agent prose that quotes the
 error never matches, so a tick that ran even one command stays `SUCCESS`.
 The daemon then fails the role tick, arms a host-wide sandbox hold so the
 `rolePreference` walk falls through to the next tap
-(`LOOM_RUNTIME_SANDBOX_HOLD_SECS`, default 1800; `0` disables), and leaves
-account health untouched.
+(`LOOM_RUNTIME_SANDBOX_HOLD_SECS`, default 1800; `0` disables), holds the
+seat the tick ran on for the same window (a `SANDBOX_UNAVAILABLE` sweep
+holds its seat the same way, #14455), and leaves account health untouched.
+The seat hold ends when the window passes, when a later dispatch on that
+seat runs a command, or when an operator restarts the seat's session
+(`accounts session start`, #14500).
 Callers such as `claude-wrapper.sh` source this file rather than duplicating the
 patterns, so the category set must stay stable across runtimes.
 
