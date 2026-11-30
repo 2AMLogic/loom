@@ -677,6 +677,7 @@ fn retired_targets_map_like_the_script_and_stay_inside_the_export() {
         retired_target(".github/CONFIGURATION.md").as_deref(),
         Some(".github/CONFIGURATION.md")
     );
+    assert_eq!(retired_target(".loom/README.md").as_deref(), Some(".loom/README.md"));
     for bad in ["other/x", "scripts/../x", "../x", "scripts//x", ""] {
         assert_eq!(retired_target(bad), None, "{bad}");
     }
@@ -720,7 +721,10 @@ fn hook_wiring_surface_wires_idempotently_and_skips_non_json() {
     stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
     assert!(shipped.contains(".claude/settings.json"), "{shipped:?}");
     let first = read(&settings);
-    assert!(first.contains("${CLAUDE_PROJECT_DIR}/.loom/hooks/gh-front-env.sh"));
+    // #15741: the launcher form resolves the root at run time (`$W`), never
+    // embedding `${CLAUDE_PROJECT_DIR}/` as text.
+    assert!(first.contains("G=$W/.loom/hooks/gh-front-env.sh"), "{first}");
+    assert!(!first.contains("${CLAUDE_PROJECT_DIR}/"), "bare form must not be emitted");
     assert!(!first.contains("skill-router.sh"), "absent script must not be wired");
 
     let (mut shipped, mut skipped) = (BTreeSet::new(), Vec::new());

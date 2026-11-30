@@ -2,13 +2,14 @@
 //! **is** the act that ratifies a spec or decision record.
 //!
 //! A chip repo's target spec or decision record can say "ratified on merge" /
-//! "ratified only on human merge approval". Merging such a PR decides
-//! something that belongs to the operator, and every mechanical merge
-//! criterion can pass on it (2AMLogic/sky130-dsp-fft#6 would have merged in
-//! the 2026-10-20 shadow run). This module is the mechanical detector plus the
-//! hold's state machine; `champion-ratification-hold.md` is the tick that
-//! applies [`decide`]'s answer, `defaults/docs/ratification-hold.md` the
-//! rationale.
+//! "ratified only on human merge approval", or, with a status line, require the
+//! two reviewer keys and the flip to `Ratified` of its own PR before that PR
+//! merges (#15430). Merging such a PR decides something that belongs to the
+//! operator, and every mechanical merge criterion can pass on it
+//! (2AMLogic/sky130-dsp-fft#6 would have merged in the 2026-10-20 shadow run).
+//! This module is the mechanical detector plus the hold's state machine;
+//! `champion-ratification-hold.md` is the tick that applies [`decide`]'s
+//! answer, `defaults/docs/ratification-hold.md` the rationale.
 //!
 //! # What makes it a *hard* hold
 //!
@@ -24,6 +25,8 @@
 //!   reused): a hand-removed `loom:blocked` is re-asserted by the next tick.
 //!
 //! The marker strings are a wire format: they live in comments on open PRs.
+
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -62,6 +65,23 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified)\b";
 /// "ratif…" within one clause of a merge / approval / operator.
 const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
+
+/// Complete denials and deferrals in proposed decision records. Both anchors
+/// matter: a qualifier or a second declaration makes the passage ambiguous.
+static EXPLICIT_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:",
+        r"(?:it\s+is\s+)?not\s+ratified\s+by\s+merging\s+this\s+pr",
+        r"|(?:this\s+pr\s+)?does\s+not\s+ratify\s+on\s+merge",
+        r"|(?:it\s+is\s+not\s+ratified,\s+and\s+)?",
+        r"merging\s+(?:this\s+pr|the\s+pr\s+that\s+carries\s+it)\s+does\s+not\s+ratify\s+it",
+        r"(?:\s+or\s+complete\s+t[0-9]+\s+item\s+[0-9]+)?",
+        r"|ratification\s+is\s+a\s+separate(?:,\s+operator-approved)?\s+pr",
+        r"(?:\s+that\s+flips\s+this\s+status\s+line)?",
+        r")\z",
+    ))
+    .expect("static deferral regex")
+});
 
 /// The repo's additions to the detector (`champion.ratificationPaths`,
 /// `champion.ratificationPhrases`). Additive only.
@@ -123,6 +143,16 @@ fn compile(pat: &str) -> Regex {
         .expect("an escaped literal is always a valid regex")
 }
 
+/// The text immediately before a period can end in a Markdown list marker.
+/// Allow indentation, block quotes and enclosing list markers on the same line.
+fn ends_in_list_ordinal(passage: &str) -> bool {
+    let line = passage.rsplit(['\r', '\n']).next().unwrap_or(passage);
+    line.ends_with(|c: char| c.is_ascii_digit())
+        && line.bytes().all(|b| {
+            b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'>' | b'-' | b'+' | b'.' | b')')
+        })
+}
+
 /// Whether the file (or the name it was renamed from) is a spec/decision path.
 #[must_use]
 pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
@@ -140,10 +170,45 @@ pub fn is_candidate(f: &ChangedFile, cfg: &Config) -> bool {
         })
 }
 
-/// Whether `content` declares that merging ratifies it. Markdown emphasis and
-/// code ticks are dropped first (`ratified **on merge**`); a phrase inside a
-/// fence or quote still counts: a false hold costs one operator comment, a
-/// false pass ratifies a spec.
+/// #15430: the reviewer pair a record can require of its own PR — the lane's
+/// two keys, or the "two independent reviews" of the chip repos' rule. A plain
+/// `two reviews` or `two code reviews` is an ordinary review request.
+const KEY_REVIEWS: &str = concat!(
+    r"\b(?:",
+    r"both\s+(?:(?:independent|reviewer|key)\s+)*(?:keys?|reviews?)",
+    r"|two\s+(?:(?:independent|key|reviewer)\s+)+",
+    r"(?:ee\s+and\s+market\s+)?(?:keys?|reviews?|reviewers?)",
+    r"|independent\s+(?:ee\s+and\s+market\s+)?",
+    r"(?:reviewer\s+)?(?:keys?|reviews?|reviewers?)",
+    r")\b",
+);
+
+/// #15430: the record's own PR — its merge, or the PR named as such. A
+/// "separate" or "later" PR is a deferral, not this PR.
+const OWN_PR: &str = concat!(
+    r"\b(?:merges?|merging|merged)\b",
+    r"|\bthis\s+PR\b",
+    r"|\b(?:that|the|its|their|this)\s+(?:same\s+|own\s+|record's\s+own\s+)PR\b",
+);
+
+/// Whether one paragraph of `text` (emphasis already stripped) requires the
+/// reviewer pair of the record's own PR: a ratification word, [`KEY_REVIEWS`]
+/// and [`OWN_PR`] together. Paragraphs, not lines: the policy reads the same
+/// however it is soft-wrapped.
+fn requires_key_reviews(text: &str) -> bool {
+    let ratif = compile(r"ratif\w*");
+    let pair = compile(KEY_REVIEWS);
+    let own_pr = compile(OWN_PR);
+    compile(r"\n\s*\n")
+        .split(text)
+        .any(|p| ratif.is_match(p) && pair.is_match(p) && own_pr.is_match(p))
+}
+
+/// Whether `content` declares that merging ratifies it, or that the record
+/// requires the reviewer pair of its own PR before it merges. Markdown
+/// emphasis and code ticks are dropped first (`ratified **on merge**`); a
+/// phrase inside a fence or quote still counts: a false hold costs one
+/// operator comment, a false pass ratifies a spec.
 #[must_use]
 pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let text: String = content
@@ -157,7 +222,52 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     if phrases.map(compile).any(|re| re.is_match(&text)) {
         return true;
     }
-    compile(STATUS).is_match(&text) && compile(CLAUSE).is_match(&text)
+    let status = compile(STATUS);
+    if !status.is_match(&text) {
+        return false;
+    }
+    // #15430: a record that requires the reviewer pair of its own PR.
+    if requires_key_reviews(&text) {
+        return true;
+    }
+    let clause = compile(CLAUSE);
+    let holds = |previous: &str, passage: &str| {
+        if !clause.is_match(passage) {
+            return false;
+        }
+        if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
+            return true;
+        }
+        // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
+        // An ordered list marker ("1. This PR ...") can likewise separate a
+        // denial from the condition introducing the list.
+        let previous = previous.trim();
+        (previous.ends_with(char::is_alphabetic) || ends_in_list_ordinal(previous))
+            && !status
+                .find_iter(previous)
+                .any(|m| m.end() == previous.len())
+            && !EXPLICIT_DEFERRAL.is_match(previous)
+    };
+    let mut previous = "";
+    let mut start = 0;
+    for (dot, _) in text.match_indices('.') {
+        let before = &text[start..dot];
+        let after = &text[dot + 1..];
+        // Keep ellipses (including spaced ones) and dots inside tokens such
+        // as item 5.1 in the passage, so a condition on either side survives.
+        if before.trim_end().ends_with('.')
+            || after.trim_start().starts_with('.')
+            || !(after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        if holds(previous, before) {
+            return true;
+        }
+        previous = before;
+        start = dot + 1;
+    }
+    holds(previous, &text[start..])
 }
 
 /// Scan a PR's change list. Only files the PR adds, modifies or renames count:

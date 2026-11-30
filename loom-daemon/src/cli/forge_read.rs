@@ -20,8 +20,8 @@ use anyhow::Result;
 use clap::Args;
 
 use super::forge_action::{handle_forge_command, ForgeAction};
-use super::forge_merge_queue_cmd::MergeQueueAction;
 use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeModeError, ResolvedMergeMode};
+use crate::forge_merge_queue::MergeQueueCmd;
 
 /// Exit status for a `forge` verb `loom-tools` does not serve (BSD
 /// `EX_USAGE`). Not `1`: `check-claim`, `check-open-pr` and friends use `1` as
@@ -79,6 +79,26 @@ impl ForgeReadCli {
                 // no forge call (`pick_journal::record_ci_refusal`).
                 | ForgeAction::JournalCiRefusal { .. }
         )
+    }
+
+    /// The exit status a MODE refusal takes for a verb whose exit codes are
+    /// data. `check-claim`, `check-open-pr` and `check-branch` answer `0`
+    /// (blocked / exists), `1` (VERIFIED clear) and `EX_PROBE_FAILED` (5, no
+    /// verdict — fail closed). A mode the gate cannot resolve is the last of
+    /// those, not the second: left to `run()`'s generic error exit it would
+    /// wear `1`, and `worktree.sh`'s fresh-branch probe reads `1` as "clear
+    /// to claim" and creates the worktree. So for exactly these verbs the
+    /// refusal exits with the verb's own no-verdict code; every other verb
+    /// keeps the plain command error. An allow-list: a verb not named here
+    /// has no data codes to collide with.
+    #[must_use]
+    pub fn no_verdict_exit(&self) -> Option<i32> {
+        match &self.action {
+            ForgeAction::CheckClaim { .. } => Some(crate::forge_check_claim::EX_PROBE_FAILED),
+            ForgeAction::CheckOpenPr { .. } => Some(crate::forge_check_open_pr::EX_PROBE_FAILED),
+            ForgeAction::CheckBranch { .. } => Some(crate::forge_check_branch::EX_PROBE_FAILED),
+            _ => None,
+        }
     }
 
     /// The verb as typed, for the refusal message.
@@ -182,17 +202,17 @@ impl ForgeAction {
             // the in-handler `may_write_from` (reconcile's queue branch,
             // group-check; `step` runs reconcile first) run on this path too.
             Self::MergeQueue { action } => match action.0 {
-                MergeQueueAction::Mode
-                | MergeQueueAction::Preflight { .. }
-                | MergeQueueAction::Status { .. }
-                | MergeQueueAction::Enqueue { .. }
-                | MergeQueueAction::Dequeue { .. }
-                | MergeQueueAction::Reconcile { .. }
-                | MergeQueueAction::Handoff { .. }
-                | MergeQueueAction::Step { .. }
-                | MergeQueueAction::Revoke { .. }
-                | MergeQueueAction::GroupCheck { .. }
-                | MergeQueueAction::AuthorizeCheck { .. } => true,
+                MergeQueueCmd::Mode
+                | MergeQueueCmd::Preflight { .. }
+                | MergeQueueCmd::Status { .. }
+                | MergeQueueCmd::Enqueue { .. }
+                | MergeQueueCmd::Dequeue { .. }
+                | MergeQueueCmd::Reconcile { .. }
+                | MergeQueueCmd::Handoff { .. }
+                | MergeQueueCmd::Step { .. }
+                | MergeQueueCmd::Revoke { .. }
+                | MergeQueueCmd::GroupCheck { .. }
+                | MergeQueueCmd::AuthorizeCheck { .. } => true,
             },
         }
     }

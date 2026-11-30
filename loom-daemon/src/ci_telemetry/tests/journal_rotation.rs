@@ -205,6 +205,89 @@ fn rotation_policy_resolves_config_and_defaults() {
     }
 }
 
+/// The env tier of `threshold_bytes` through an injected map (#15889): the
+/// value is trimmed, and a zero, unparseable or empty value falls through to
+/// config, then to the default.
+#[test]
+fn rotation_policy_env_threshold_is_trimmed_and_zero_or_garbage_falls_through() {
+    let config = CiTelemetryConfig {
+        journal_rotate_bytes: Some(8192),
+        ..CiTelemetryConfig::default()
+    };
+    assert_eq!(
+        RotationPolicy::resolve_with_env(
+            &config,
+            &fixed_env(&[(rotation::ROTATE_BYTES_ENV, " 4096 ")]),
+        ),
+        RotationPolicy {
+            threshold_bytes: 4096,
+            keep: rotation::DEFAULT_ROTATE_KEEP,
+        }
+    );
+    for bad in ["0", "abc", ""] {
+        let env = fixed_env(&[(rotation::ROTATE_BYTES_ENV, bad)]);
+        assert_eq!(
+            RotationPolicy::resolve_with_env(&config, &env).threshold_bytes,
+            8192,
+            "env {bad:?} must fall through to config"
+        );
+        assert_eq!(
+            RotationPolicy::resolve_with_env(&CiTelemetryConfig::default(), &env).threshold_bytes,
+            rotation::DEFAULT_ROTATE_BYTES,
+            "env {bad:?} must fall through to the default"
+        );
+    }
+}
+
+/// The env tier of `keep` through an injected map (#15889). `0` is a
+/// deliberate carve-out (#15808, #15817): it parses, so it wins over config
+/// instead of falling through. Garbage falls through to config, then the
+/// default, and any value is capped at `MAX_ROTATIONS`.
+#[test]
+fn rotation_policy_env_keep_accepts_zero_falls_through_on_garbage_and_caps() {
+    let config = CiTelemetryConfig {
+        journal_rotate_keep: Some(5),
+        ..CiTelemetryConfig::default()
+    };
+    assert_eq!(
+        RotationPolicy::resolve_with_env(&config, &fixed_env(&[(rotation::ROTATE_KEEP_ENV, "0")])),
+        RotationPolicy {
+            threshold_bytes: rotation::DEFAULT_ROTATE_BYTES,
+            keep: 0,
+        }
+    );
+    assert_eq!(
+        RotationPolicy::resolve_with_env(
+            &config,
+            &fixed_env(&[(rotation::ROTATE_KEEP_ENV, " 3 ")])
+        )
+        .keep,
+        3
+    );
+    for bad in ["abc", ""] {
+        let env = fixed_env(&[(rotation::ROTATE_KEEP_ENV, bad)]);
+        assert_eq!(
+            RotationPolicy::resolve_with_env(&config, &env).keep,
+            5,
+            "env {bad:?} must fall through to config"
+        );
+        assert_eq!(
+            RotationPolicy::resolve_with_env(&CiTelemetryConfig::default(), &env).keep,
+            rotation::DEFAULT_ROTATE_KEEP,
+            "env {bad:?} must fall through to the default"
+        );
+    }
+    let over_max = (rotation::MAX_ROTATIONS + 7).to_string();
+    assert_eq!(
+        RotationPolicy::resolve_with_env(
+            &config,
+            &fixed_env(&[(rotation::ROTATE_KEEP_ENV, over_max.as_str())]),
+        )
+        .keep,
+        rotation::MAX_ROTATIONS
+    );
+}
+
 #[test]
 fn no_rotation_below_the_threshold() {
     let dir = TempDir::new().unwrap();

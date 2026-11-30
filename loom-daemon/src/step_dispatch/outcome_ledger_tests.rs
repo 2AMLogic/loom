@@ -221,6 +221,14 @@ fn each_class_maps_to_one_effect() {
             SLOW,
             Effect::Cooldown(cfg.refusal_cooldown),
         ),
+        // #15972: a Judge step refused at spawn for CI still running at its
+        // head takes the `ci_pending` no-op's cooldown.
+        (
+            StepRole::Judge,
+            out(OutcomeClass::Refused, "ci_pending"),
+            SLOW,
+            Effect::Cooldown(cfg.refusal_cooldown),
+        ),
         (StepRole::Judge, out(OutcomeClass::Refused, "claim_lost"), SLOW, Effect::Redraw),
         (
             StepRole::Builder,
@@ -391,13 +399,14 @@ fn noop_cools_the_item_step_for_the_noop_window() {
 }
 
 /// A `pool_gate` or `claimed` refusal is in the draw's query the moment it
-/// is recorded, so the very next tick does not redraw the step; a state
-/// refusal arms nothing.
+/// is recorded, so the very next tick does not redraw the step; so is a
+/// Judge step's `ci_pending` spawn refusal (#15972); a state refusal arms
+/// nothing.
 #[test]
 fn a_pool_or_claim_refusal_cools_before_the_next_tick_and_a_state_refusal_does_not() {
     let mut l = OutcomeLedger::default();
     let now = t0();
-    for (item, reason) in [(1, "pool_gate"), (2, "claimed")] {
+    for (item, reason) in [(1, "pool_gate"), (2, "claimed"), (4, "ci_pending")] {
         let rec = l.record(item, StepRole::Curator, &out(OutcomeClass::Refused, reason), SLOW, now);
         assert_eq!(rec.effect, Effect::Cooldown(DEFAULT_REFUSAL_COOLDOWN));
         let next_tick = now + chrono::Duration::seconds(30);
@@ -704,6 +713,8 @@ fn refusals_and_ci_waits_are_not_runs() {
         (OutcomeClass::Refused, "claimed"),
         (OutcomeClass::Refused, "open_pr"),
         (OutcomeClass::Noop, "ci_pending"),
+        // #15972: the same wait, caught at the spawn.
+        (OutcomeClass::Refused, "ci_pending"),
     ]
     .into_iter()
     .enumerate()

@@ -11,7 +11,9 @@
 //! - `acquire` → exit 0 with `TOKEN=<token>`, or exit 1 with `HOLDER_PID=<pid>`
 //!   when the deadline passes (the VALUE is empty when the holder's metadata
 //!   was unreadable; the marker line itself is always printed — see below).
-//!   Exit 2 when the locks directory cannot be created.
+//!   Exit 2 when the locks directory cannot be created, or when the lock was
+//!   taken but its owner record could not be written — it is released again
+//!   first (#15836), and `worktree.sh` falls through to its own lock body.
 //!
 //! Both answers carry a mandatory stdout marker, and that is load-bearing
 //! rather than cosmetic: `worktree.sh` delegates its always-taken create-path
@@ -40,7 +42,7 @@ use anyhow::Result;
 use crate::worktree_cli::{issue_lock, lock};
 
 #[derive(clap::Subcommand)]
-pub(crate) enum WorktreeLockCommand {
+pub enum WorktreeLockCommand {
     /// Take the repo-global worktree-add lock.
     Acquire {
         /// Recorded as owner metadata. The lock is repo-global, not per-issue.

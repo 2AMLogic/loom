@@ -438,7 +438,11 @@ fn test_no_thrash_when_nothing_is_reclaimable() {
     // Every pass that came back empty raised its own alert.
     for (i, (_, report)) in sim.ran.iter().enumerate() {
         let streak = u32::try_from(i + 1).unwrap();
-        let alert = report.empty_pass_alert(streak).unwrap();
+        let history = PassLedger {
+            empty_streak: streak,
+            ..PassLedger::default()
+        };
+        let alert = report.empty_pass_alert(&history, None).unwrap();
         assert!(alert.starts_with("eager_reclaim: ALERT"), "{alert}");
         assert!(alert.contains(&format!("{streak} in a row")));
     }
@@ -458,7 +462,9 @@ fn test_backoff_resets_once_a_pass_reclaims_something() {
     let (mut report, _) = run_tiered(&[Some(15), Some(25)]);
     report.worktrees_removed = 1;
     assert!(report.reclaimed_anything());
-    assert!(report.empty_pass_alert(1).is_none());
+    assert!(report
+        .empty_pass_alert(&PassLedger::default(), None)
+        .is_none());
     ledger.record(&report);
     assert_eq!(ledger.empty_streak, 0);
     assert!(worktree_reap_due(&ledger, t(1), COOLDOWN));
@@ -513,7 +519,9 @@ async fn eager_pass_returns_while_the_shared_scratch_scan_is_pending() {
 fn test_a_skipped_pass_neither_alerts_nor_moves_the_ledger() {
     let (mut report, _) = run_tiered(&[Some(15)]);
     report.skipped = Some("cooldown".to_string());
-    assert!(report.empty_pass_alert(1).is_none());
+    assert!(report
+        .empty_pass_alert(&PassLedger::default(), None)
+        .is_none());
     let mut ledger = PassLedger::default();
     ledger.record(&report);
     assert_eq!(ledger, PassLedger::default());

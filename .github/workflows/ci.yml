@@ -2032,6 +2032,13 @@ jobs:
       - name: merge-pr partial-increment labels (#3667, #8191)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-merge-pr-partial-increment.sh
+      # #15714: the post-merge follow-up merge-pr.sh runs when no daemon
+      # observes the merge IS `loom-daemon merge-pr post-merge-bookkeeping`, fed by
+      # the `merge-pr-refs` / `merge-pr partial-conflict` guard, so this
+      # suite's require-daemon-bin harness needs the binary this job downloads.
+      - name: merge-pr post-merge follow-up without a daemon (#15714)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-merge-pr-no-daemon-reconcile.sh
       # Moved out of shell-suite-tests by #8191's classify-response slice: the
       # head-SHA-mismatch classifier (#5579) this suite is ABOUT, and the
       # precedence keeping it out of the "Base branch was modified" retry arm,
@@ -2252,6 +2259,14 @@ jobs:
       - name: tier-3 manifest launch shape (#8671)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-generic-launch.sh
+      # #15109: spawn-agy.sh gives each launch an isolated HOME and reclaims
+      # abandoned ones at the next launch. The chain it execs into resolves the
+      # launch shape via `loom-daemon runtime-launch-env`, so this suite needs
+      # the binary this job downloads. It pins it via
+      # loom_test_require_daemon_bin and FAILS rather than skips without one.
+      - name: agy adapter per-launch HOME lifecycle (#15109)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-agy.sh
       - name: Syntax-check the Codex adapter and its test
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: |
@@ -2632,7 +2647,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR (buildcache writer)
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
