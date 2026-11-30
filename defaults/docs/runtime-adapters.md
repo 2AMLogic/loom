@@ -749,6 +749,7 @@ Codex profile's `.sandbox-seat-hold.json` onto a *cloned* view of that record
   (`sandbox_seat_hold::observe_terminal`, keyed on
   `codex_sandbox_noop::ran_a_command`). Credential success alone releases
   nothing.
+
 Callers such as `claude-wrapper.sh` source this file rather than duplicating the
 patterns, so the category set must stay stable across runtimes.
 
@@ -1682,12 +1683,13 @@ summary:
 - `<n>/<enabled> held(sandbox-unavailable: its last step ran no tool call;
   re-tested when the hold ages out; #14455)` — a seat a sweep step held.
 
-The marker's `skipped=` field cuts each reason at 160 characters
-(`SUMMARY_DETAIL_MAX`), so grep it for `held(sandbox-unavailable`,
-`not-admitted(sessionSeat` or `unreadable sandbox hold`; when every tap was
-skipped the whole wording also reaches the role log's
-`SKIPPED BEFORE SPAWN (#6201)` block and the daemon log's
-`runtime_rejected role=<role>: codex -> unavailable(…)` line. A live
+The marker's `skipped=` field carries these reasons whole: a Codex pool skip is
+an `unavailable(…)` reason, which `SUMMARY_DETAIL_MAX` (160 characters) does not
+cut — only the `not-admitted(…)` skips are capped. Grep the marker for
+`held(sandbox-unavailable`, `not-admitted(sessionSeat` or
+`unreadable sandbox hold`; when every tap was skipped the same wording also
+reaches the role log's `SKIPPED BEFORE SPAWN (#6201)` block and the daemon
+log's `runtime_rejected role=<role>: codex -> unavailable(…)` line. A live
 **host-wide** hold instead skips the tap as
 `unavailable(codex_accounts: codex runtime sandbox unavailable — its last tick
 ran no tool call (<shape>); held for Ns more, then re-tested (#10003))`. In
@@ -1899,9 +1901,10 @@ appending to it would report a runtime called `"opencode tier=2"`. "How much wor
 is going to the backstop" reduces to counting markers whose `tier` is not `0`.
 A Codex tap skipped because every seat is held or blocked reads
 `codex:unavailable(codex_accounts: 0/<enabled> spawnable (…))` here; the `…`
-is the per-seat wording under **Codex seat skips (#14455)** above, cut at 160
-characters — when every tap is skipped, the role log and the daemon log's
-`runtime_rejected role=<role>:` line carry it whole.
+is the per-seat wording under **Codex seat skips (#14455)** above, carried
+whole (an `unavailable(…)` reason is not cut at `SUMMARY_DETAIL_MAX`) — when
+every tap is skipped, the role log and the daemon log's
+`runtime_rejected role=<role>:` line carry it too.
 
 **An uninstalled tier-3 tap is skipped, not launched (#9368).** A tier-3
 generic runtime with no credential pool (`gemini`, `aider`, operator-defined)
