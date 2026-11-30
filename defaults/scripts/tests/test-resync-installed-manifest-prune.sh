@@ -29,6 +29,11 @@
 # shared classifier also decides which tracked deletions the commit advice
 # stages, and a retired command's deletion must still be staged.
 #
+# Groups 8-9 (#15719) extend it once more to the four SINGLE-FILE copy
+# surfaces -- the #5264 pair .claude/README.md and .github/CONFIGURATION.md,
+# the .loom/README.md template (#15718) and the .loom/pricing.json rate card
+# (#8177) -- whose per-file source mapping no tree walk covers.
+#
 # Usage:
 #   ./.loom/scripts/tests/test-resync-installed-manifest-prune.sh
 
@@ -252,6 +257,113 @@ prune_paths() {
 # would_prune_paths <resync output>  -- the --dry-run counterpart
 would_prune_paths() {
     sed -n 's/^  .*would prune[^ ]* manifest entry \([^ ]*\).*/\1/p' <<<"$1" | sort
+}
+
+# --- the single-file copy surfaces (#15719) -----------------------------------
+#
+# resync also copies four SINGLE-FILE surfaces that neither the pure-copy
+# classifier nor the #15475 arms reach: the #5264 pair .claude/README.md and
+# .github/CONFIGURATION.md, the .loom/README.md template (#15718, whose
+# source NAME differs) and the .loom/pricing.json rate card (#8177, whose
+# source is defaults/pricing.json, not under .loom/). All four are installer
+# manifest entries (scripts/install/manifest.sh) and the first three retire
+# through defaults/.loom-retired.list, so a retirement there removed the file
+# and kept its entry exactly as the commands once did. Each maps to its own
+# source file, so the prune's mapping has to name every one. One entry per
+# surface, so the two fixtures split the quadrants between them:
+#
+#   retirements (what the prune drops)   on disk   upstream
+#     .claude/README.md                  tracked   retired, listed  -> removed + PRUNE
+#     .github/CONFIGURATION.md           tracked   retired, listed  -> removed + PRUNE
+#     .loom/README.md                    absent    gone             -> PRUNE
+#     .loom/pricing.json                 absent    gone             -> PRUNE
+#
+#   controls (everything kept)
+#     .claude/README.md                  absent    still shipped     -> NOT restored (*), keep
+#     .github/CONFIGURATION.md           tracked   retired, pinned   -> keep
+#     .loom/README.md                    tracked   still shipped     -> keep
+#     .loom/pricing.json                 absent    still shipped     -> restored (**), keep
+#
+#   (*) The #5264 pair is destination-gated: a consumer that never received
+#       the file is not force-populated. Absent + shipped is a copy gap the
+#       prune must not turn into a retirement (condition 3).
+#   (**) The rate card is unconditional (#8177): absent + shipped is restored
+#       by the sync, so its entry is kept by condition 2.
+SINGLE_FILE_ENTRIES=(
+    ".claude/README.md"
+    ".github/CONFIGURATION.md"
+    ".loom/README.md"
+    ".loom/pricing.json"
+)
+# What one apply run must drop on the retirement fixture: the four single
+# files plus make_fixture()'s own stale hook.
+SINGLE_STALE_SORTED="$(printf '%s\n' "${SINGLE_FILE_ENTRIES[@]}" ".loom/hooks/retired.sh" | sort)"
+# ...and what it must leave: make_fixture()'s four survivors.
+SINGLE_SURVIVORS_SORTED="$(printf '%s\n' \
+    ".loom/docs/pinned-doc.md" \
+    ".loom/docs/restored-doc.md" \
+    ".loom/hooks/keeper.sh" \
+    ".github/workflows/x.yml" | sort)"
+# Already absent before the run, so under --dry-run the prune is the only
+# pending change for them and the preview has to name each one.
+SINGLE_PENDING_PRUNES=(
+    ".loom/README.md"
+    ".loom/pricing.json"
+)
+
+# add_single_file_entries <consumer>  -- list the four surfaces in the manifest
+add_single_file_entries() {
+    jq --argjson extra "$(printf '%s\n' "${SINGLE_FILE_ENTRIES[@]}" | jq -R . | jq -s .)" \
+        '.installed_files += $extra' "$1/$META_REL" > "$1/$META_REL.single"
+    mv "$1/$META_REL.single" "$1/$META_REL"
+}
+
+# add_single_file_retired <consumer>
+#   The retirement fixture: upstream has dropped all four. The #5264 pair is
+#   still installed (tracked, so each deletion is the run's own output) and
+#   listed in .loom-retired.list; the other two are already gone. The rate
+#   card is deliberately UNlisted -- the prune reconciles against the live
+#   source tree, not the list.
+add_single_file_retired() {
+    local consumer="$1" src
+    src="$(cat "$consumer/.loom/loom-source-path")"
+    printf '%s\n' .claude/README.md .github/CONFIGURATION.md .loom/README.md \
+        > "$src/defaults/.loom-retired.list"
+    git -C "$src" add -A >/dev/null 2>&1
+    git -C "$src" commit -qm "retire single-file surfaces" >/dev/null 2>&1
+
+    mkdir -p "$consumer/.claude" "$consumer/.github"
+    printf 'README\n' > "$consumer/.claude/README.md"
+    printf 'CONFIGURATION\n' > "$consumer/.github/CONFIGURATION.md"
+    add_single_file_entries "$consumer"
+    git -C "$consumer" add -A >/dev/null 2>&1
+    git -C "$consumer" commit -q --amend -m "chore: install Loom v0.19.100" >/dev/null 2>&1
+}
+
+# add_single_file_kept <consumer>
+#   The control fixture: the README, the template and the rate card still
+#   ship upstream; only .github/CONFIGURATION.md has retired. The consumer is
+#   missing both files a gate would leave missing, and has pinned the one
+#   that retires. The installed template is byte-identical to its source so
+#   the #7864 local-fix guard has nothing to say about it.
+add_single_file_kept() {
+    local consumer="$1" src
+    src="$(cat "$consumer/.loom/loom-source-path")"
+    mkdir -p "$src/defaults/.claude"
+    printf 'SHIPPED README\n' > "$src/defaults/.claude/README.md"
+    printf 'SHIPPED TEMPLATE\n' > "$src/defaults/.loom-README.md"
+    printf '{"models": {}}\n' > "$src/defaults/pricing.json"
+    printf '%s\n' .github/CONFIGURATION.md > "$src/defaults/.loom-retired.list"
+    git -C "$src" add -A >/dev/null 2>&1
+    git -C "$src" commit -qm "ship single-file surfaces" >/dev/null 2>&1
+
+    mkdir -p "$consumer/.claude" "$consumer/.github" "$consumer/.loom"
+    printf 'LOCAL FORK\n' > "$consumer/.github/CONFIGURATION.md"
+    cp "$src/defaults/.loom-README.md" "$consumer/.loom/README.md"
+    printf '%s\n' .github/CONFIGURATION.md >> "$consumer/.loom/resync-ignore"
+    add_single_file_entries "$consumer"
+    git -C "$consumer" add -A >/dev/null 2>&1
+    git -C "$consumer" commit -q --amend -m "chore: install Loom v0.19.100" >/dev/null 2>&1
 }
 
 # --- (1) the prune itself -----------------------------------------------------
@@ -532,6 +644,154 @@ if [[ -n "$RECIPES7" ]] \
     pass "(#15475) the staging recipe names the tracked command deletion"
 else
     fail "(#15475) the staging recipe dropped the command deletion (recipe='$RECIPES7' out=$OUT7)"
+fi
+
+# --- (8) the single-file surfaces: preview, apply, second apply ---------------
+echo ""
+echo "Test group 8: a retired single-file surface (README, CONFIGURATION, template, rate card) is pruned; --dry-run previews it; a second apply is a no-op (#15719)"
+REPO8="$(make_fixture single-reconcile)"
+add_single_file_retired "$REPO8"
+BEFORE8="$(cat "$REPO8/$META_REL")"
+OUT8="$(cd "$REPO8" && bash "$SCRIPT" --dry-run 2>&1)"
+RC8=$?
+if [[ $RC8 -eq 2 ]]; then
+    pass "(#15719) a pending single-file reconcile is drift: --dry-run exits 2"
+else
+    fail "(#15719) --dry-run exited $RC8, expected 2 (out=$OUT8)"
+fi
+if [[ "$(cat "$REPO8/$META_REL")" == "$BEFORE8" && -z "$(git -C "$REPO8" status --porcelain)" ]]; then
+    pass "(#15719) --dry-run leaves the manifest and the whole tree byte-identical"
+else
+    fail "(#15719) --dry-run modified the tree: $(git -C "$REPO8" status --porcelain | tr '\n' ' ')"
+fi
+# The template and the rate card are already absent: the prune is the ONLY
+# change pending for them, so the preview has to announce each one. Before
+# the fix neither surface was eligible at all, so the preview was silent.
+PREVIEW8="$(would_prune_paths "$OUT8")"
+pending8=0
+for entry in "${SINGLE_PENDING_PRUNES[@]}"; do
+    grep -qxF -- "$entry" <<<"$PREVIEW8" && pending8=$((pending8 + 1))
+done
+if [[ "$pending8" -eq "${#SINGLE_PENDING_PRUNES[@]}" ]]; then
+    pass "(#15719) --dry-run previews the prune of every already-absent single-file entry"
+else
+    fail "(#15719) --dry-run would prune: $(tr '\n' ' ' <<<"$PREVIEW8") (out=$OUT8)"
+fi
+# The #5264 pair is still on disk at preview time (#15478, as in group 6):
+# the preview names the removal, not the prune it will make possible.
+if grep -q "would remove.*\.claude/README\.md" <<<"$OUT8" \
+   && grep -q "would remove.*\.github/CONFIGURATION\.md" <<<"$OUT8"; then
+    pass "(#15719) --dry-run previews the removal of both retired #5264 files"
+else
+    fail "(#15719) --dry-run did not preview the #5264 removals (out=$OUT8)"
+fi
+OUT8B="$(cd "$REPO8" && bash "$SCRIPT" 2>&1)"
+RC8B=$?
+if [[ $RC8B -eq 0 ]]; then
+    pass "(#15719) the apply exits 0"
+else
+    fail "(#15719) the apply exited $RC8B (out=$OUT8B)"
+fi
+if grep -q "removed.*\.claude/README\.md.*retired from defaults/" <<<"$OUT8B" \
+   && grep -q "removed.*\.github/CONFIGURATION\.md.*retired from defaults/" <<<"$OUT8B"; then
+    pass "(#15719) the retired #5264 pair still on disk is removed and reported"
+else
+    fail "(#15719) the retired #5264 pair was not removed (out=$OUT8B)"
+fi
+if [[ "$(prune_paths "$OUT8B")" == "$SINGLE_STALE_SORTED" ]]; then
+    pass "(#15719) the apply prunes exactly the four single-file entries and the stale hook"
+else
+    fail "(#15719) pruned entries are: $(prune_paths "$OUT8B" | tr '\n' ' ')"
+fi
+if [[ -z "$(comm -23 <(printf '%s\n' "$PREVIEW8") <(prune_paths "$OUT8B"))" ]]; then
+    pass "(#15719) the apply prunes everything the preview named"
+else
+    fail "(#15719) preview='$(tr '\n' ' ' <<<"$PREVIEW8")' apply='$(prune_paths "$OUT8B" | tr '\n' ' ')'"
+fi
+if [[ "$(listed_entries "$REPO8")" == "$SINGLE_SURVIVORS_SORTED" ]]; then
+    pass "(#15719) installed_files is exactly the survivor list"
+else
+    fail "(#15719) installed_files differs: $(diff <(printf '%s\n' "$SINGLE_SURVIVORS_SORTED") <(listed_entries "$REPO8") | tr '\n' ' ')"
+fi
+if [[ ! -e "$REPO8/.claude/README.md" && ! -e "$REPO8/.github/CONFIGURATION.md" ]]; then
+    pass "(#15719) both retired #5264 files are gone from disk"
+else
+    fail "(#15719) a retired #5264 file survived the removal pass"
+fi
+BEFORE8C="$(cat "$REPO8/$META_REL")"
+OUT8C="$(cd "$REPO8" && bash "$SCRIPT" 2>&1)"
+if [[ "$(cat "$REPO8/$META_REL")" == "$BEFORE8C" && -z "$(prune_paths "$OUT8C")" ]] \
+   && ! grep -q "retired from defaults/, #5981" <<<"$OUT8C"; then
+    pass "(#15719) a second apply leaves the manifest byte-identical and removes nothing"
+else
+    fail "(#15719) a second apply was not a no-op (out=$OUT8C)"
+fi
+
+# --- (9) the single-file surfaces: every kept quadrant ------------------------
+#
+# Each of the three prune conditions gets one single-file entry that must
+# stop it: a still-shipped source (condition 3, both gates), a file still on
+# disk because the consumer pinned it (condition 2), and a file the sync
+# restores before the prune runs (condition 2, after the restore).
+echo ""
+echo "Test group 9: a still-shipped, pinned, or restored single-file entry is never pruned (#15719)"
+REPO9="$(make_fixture single-kept)"
+add_single_file_kept "$REPO9"
+OUT9="$(cd "$REPO9" && bash "$SCRIPT" 2>&1)"
+RC9=$?
+if [[ $RC9 -eq 0 ]]; then
+    pass "(#15719) the resync run exits 0"
+else
+    fail "(#15719) the resync run exited $RC9 (out=$OUT9)"
+fi
+# make_fixture()'s own stale hook is pruned here as in group 1; what must
+# NOT happen is any single-file entry joining it, or any file removal.
+single_pruned9="$(comm -12 <(printf '%s\n' "${SINGLE_FILE_ENTRIES[@]}" | sort) <(prune_paths "$OUT9"))"
+if [[ -z "$single_pruned9" ]] && ! grep -q "removed.*retired from defaults/" <<<"$OUT9"; then
+    pass "(#15719) no single-file entry is pruned and no single-file surface is removed on the control fixture"
+else
+    fail "(#15719) the control fixture lost: $(tr '\n' ' ' <<<"$single_pruned9") (out=$OUT9)"
+fi
+kept9=0
+for entry in "${SINGLE_FILE_ENTRIES[@]}"; do
+    has_entry "$REPO9" "$entry" && kept9=$((kept9 + 1))
+done
+if [[ "$kept9" -eq "${#SINGLE_FILE_ENTRIES[@]}" ]]; then
+    pass "(#15719) all four single-file entries are still listed"
+else
+    fail "(#15719) only $kept9 of ${#SINGLE_FILE_ENTRIES[@]} single-file entries survived: $(listed_entries "$REPO9" | tr '\n' ' ')"
+fi
+# Destination gate: a consumer that never got the file is not force-populated,
+# and a copy gap is not a retirement.
+if [[ ! -e "$REPO9/.claude/README.md" ]]; then
+    pass "(#15719) a still-shipped README missing locally is left missing (destination-gated), and kept"
+else
+    fail "(#15719) the destination-gated README was force-populated"
+fi
+# The pin is honoured by the retirement pass, so the file survives and so
+# does its entry.
+if [[ "$(cat "$REPO9/.github/CONFIGURATION.md" 2>/dev/null)" == "LOCAL FORK" ]] \
+   && grep -q "skipped.*\.github/CONFIGURATION\.md.*pinned" <<<"$OUT9"; then
+    pass "(#15719) a pinned retired CONFIGURATION.md is left in place, and kept"
+else
+    fail "(#15719) the pinned retired CONFIGURATION.md was removed (out=$OUT9)"
+fi
+# Unconditional rate card: the sync restores it before the prune runs.
+if [[ "$(cat "$REPO9/.loom/pricing.json" 2>/dev/null)" == '{"models": {}}' ]] \
+   && grep -q "created.*\.loom/pricing\.json" <<<"$OUT9"; then
+    pass "(#15719) a still-shipped rate card missing locally is restored, not pruned"
+else
+    fail "(#15719) the still-shipped rate card was not restored (out=$OUT9)"
+fi
+if [[ "$(cat "$REPO9/.loom/README.md" 2>/dev/null)" == "SHIPPED TEMPLATE" ]]; then
+    pass "(#15719) the still-shipped .loom/README.md template is left in place"
+else
+    fail "(#15719) the .loom/README.md template was lost (out=$OUT9)"
+fi
+if has_entry "$REPO9" ".github/workflows/x.yml"; then
+    pass "(#15719) an install-once entry is still untouched next to the single-file surfaces"
+else
+    fail "(#15719) an install-once entry was pruned"
 fi
 
 # --- summary -----------------------------------------------------------------

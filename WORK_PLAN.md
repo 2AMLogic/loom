@@ -7,41 +7,28 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-29T09:18:16Z (snapshot; compare against live labels)_
+_Generated: 2026-11-29T23:36:13Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills *(held: champion merge-risk hold)*
-- **#14046**: refactor: remove the loom-api crate from the workspace *(held: champion critical-file hold)*
 - **#14384**: fix: require native ownership before handing a fresh worktree to a Builder *(held: champion merge-risk hold)*
 - **#14498**: fix: pass over unprovisioned and sandbox-held Codex seats before a draw *(held: champion merge-risk hold)*
-- **#14696**: fix(dispatch): admit on the containment proof the walk already took *(held: champion merge-risk hold)*
 - **#15066**: feat: reap agent per-ticket scratch roots on the worktree volume *(held: champion merge-risk hold)*
 - **#15071**: feat: relay private-seat preparation Git reads through the fleet gateway *(held: champion merge-risk hold)*
 - **#15101**: fix: refuse writer seat jobs before lease when no writer is published *(held: champion merge-risk hold)*
-- **#15133**: feat: read Builder claim and split-parent evidence from Gitea *(held: champion merge-risk hold)*
 - **#15224**: fix: scan rm targets behind function-definition and group openers in rm-scope guard *(held: Local worktree pr-15224 holding feature/issue-15221 is dirty at b680d5547 behind PR head ccbf98811; preserved untouched per dirty-worktree refusal policy)*
 - **#15307**: refactor(prompts): load-gate the docs-only fast path bodies (#15236) *(held: champion merge-risk hold)*
 - **#15411**: Gate private-clone sealed admission on the session image's own capabilities *(held: champion merge-risk hold)*
-- **#15429**: fix: recognize explicit merge-ratification denials and deferrals *(held: champion merge-risk hold)*
-- **#15434**: Share the live-sweep and checkpoint checks for issue and step logs *(held: champion merge-risk hold)*
-- **#15480**: fix: prune stale manifest entries for commands, agents and skills *(held: champion merge-risk hold)*
 - **#15489**: feat: move private session seats onto the daemon release image *(held: champion merge-risk hold)*
-- **#15494**: fix: make resync --dry-run name the prune for a file it would remove *(held: champion merge-risk hold)*
-- **#15497**: fix: scope primary-checkout mutation guard to the agent's workspace *(held: champion merge-risk hold)*
-- **#15501**: fix: allow quoted documentation in the primary-checkout guard *(held: champion merge-risk hold)*
 - **#15526**: fix: catch primary-checkout mutations inside command substitutions *(held: champion merge-risk hold)*
-- **#15533**: fix: raise REQUIRES_DAEMON to 0.20.34 and hard-floor claude-seat *(held: champion merge-risk hold)*
-- **#15556**: fix: enforce v0.20.41 daemon floor for agy mandatory pool *(held: champion merge-risk hold)*
 - **#15564**: fix: merge-redirect lexer catches assembled and piped merge commands (#15525) *(held: champion merge-risk hold)*
 - **#15577**: fix: spool --list output of the lib test binary when stdout is a pipe *(held: champion merge-risk hold)*
-- **#15589**: fix(worktree-root): propagate config lookup failure status *(held: champion merge-risk hold)*
-- **#15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded *(held: champion merge-risk hold)*
-- **#15839**: fix: reclaim unreadable worktree-add locks by age *(held: champion merge-risk hold)*
-- **#15843**: fix: guard and re-verify before breaking a stale worktree-add lock *(held: champion merge-risk hold)*
-- **#15890**: fix(config-resolver): fail closed with a diagnostic at six bare loom_resolve_config call sites *(held: champion merge-risk hold)*
-- **#15892**: fix: re-queue Champion-held stale approvals and surface the resync waiver reason *(held: champion merge-risk hold)*
+- **#15977**: fix: preserve post-merge worktrees created after the merge being cleaned up *(held: champion merge-risk hold)*
+- **#15978**: feat(telemetry): name the pool seat on runtime spans for every provider *(held: champion merge-risk hold)*
+- **#15987**: fix: name the marker's floor in spawn-claude.sh's claude-seat refusal *(held: champion merge-risk hold)*
+- **#15998**: fix: extend primary-checkout guard to registered workspace roots *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -58,24 +45,27 @@ _None._
 - **#12993**: Shadow evaluation of the new Champion (2026-10-20): 1/95 holds cleared — ranked remaining causes + fixtures *(held)*
 - **#14112**: Private-clone session image follows the daemon release tag; recreate idle private sessions at a daemon roll
 - **#14566**: Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row *(held)*
-- **#15308**: main CI red since 11:10Z: install-compat (session-exec claude-seat vs requires_daemon 0.20.5) and E0308 in daemon tests
 - **#15553**: test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378
+- **#15967**: Bound Judge/Doctor re-dispatch on an unchanged PR: hold it for the operator, and park a repo whose CI is red
+- **#15970**: Stacked draft PR chains strand a repo: no role owns the root and nothing surfaces it
+- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them
+- **#16005**: Codex seat volumes: evict idle clones' working trees (the largest part of a seat has no reclaim path)
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#15749**: merge-pr --help still says --no-cleanup-* flags have no effect on GitHub's default path
+- **#15895**: github-app-token.sh: the two loom_config_get fallbacks resolve again, unchecked, with no diagnostic
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#13820**: Remove the loom-api crate: reads a database the daemon does not write, 3 of 5 endpoints query tables nothing creates — open PR #14046 (held)
+- **#13820**: Remove the loom-api crate: reads a database the daemon does not write, 3 of 5 endpoints query tables nothing creates — open PR #14046 (approved)
 - **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (held)
 - **#14455**: Codex Curator steps are dispatched to stopped, unprovisioned seats and end SANDBOX_UNAVAILABLE every time — open PR #14498 (held)
 - **#14560**: Work-finder completion gaps leave the Fleet queue stale — open PR #14612 (held)
-- **#14626**: Private-clone admission contains the winning seat twice per admission — open PR #14696 (held)
 
 ## In Progress
 
@@ -90,46 +80,36 @@ Issues currently being built (`loom:building`).
 - **#15033**: Remove 7 superseded pub functions (and GraphqlReading) in loom-daemon kept alive only by self-tests
 - **#15221**: rm-scope guard: an rm on an unresolved variable is admitted when it is the only statement in a function body (the same rm at top level is denied)
 - **#15236**: Load-gate the docs-only fast-path block out of judge.md and champion-pr-merge.md
-- **#15308**: main CI red since 11:10Z: install-compat (session-exec claude-seat vs requires_daemon 0.20.5) and E0308 in daemon tests
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
 - **#15377**: Ratification detector holds a record that says merging does NOT ratify it (STATUS + CLAUSE ignore negation)
+- **#15384**: operator-decision resolve: let an attended session record an operator's in-chat approval (no separate TTY)
 - **#15397**: Codex private-clone steps keep drawing seats with no recorded hook trust ('sealed'); 21% of Codex runs fail in seconds
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied
-- **#15421**: Share the live-sweep and checkpoint checks for issue and step logs
-- **#15475**: resync: manifest prune (#14012) skips surfaces outside .loom/, so a retired file under .claude/commands/loom leaves a stale installed_files entry
+- **#15418**: Telemetry: report the seat/account for Claude and Z.ai runs too (provider-neutral, extends #15291)
 - **#15478**: resync: --dry-run does not preview the manifest prune for a retired file the same run would remove
-- **#15483**: guard: primary-checkout-mutation denies git commit in an independent disposable repository during an agent step (any standalone repository reads as a primary checkout)
 - **#15487**: Primary-checkout guard scans heredoc bodies as commands (#7923's inert-heredoc fix never reached it)
+- **#15499**: guard: primary-checkout mutation no longer protects a SIBLING workspace's primary clone on a multi-workspace host
 - **#15505**: Primary-checkout guard: every command-substitution form bypasses it (pre-existing, unrelated to #15487)
 - **#15525**: Merge redirect misses executing commands with the daemon installed; run the full workflow-guard suite in native CI
-- **#15532**: agy pilot: an installed loom-daemon older than v0.20.41 skips the manifest's mandatory pool, so an ambient GEMINI_API_KEY reaches the child
 - **#15553**: test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378
 - **#15583**: Consolidate duplicate gh argv and gh api parsers in gh_invocation onto route::split_with and api_request
-- **#15588**: Make pr-worktree.sh stop when worktree root config resolution fails
-- **#15617**: Retire sweep_registry::reaper::output_with_timeout and route its 13 remaining callers onto proc_exec::run_bounded
 - **#15652**: Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
-- **#15714**: resync: attended merge-pr.sh skips post-merge reconciliation; manifest keeps retired command files
-- **#15718**: Consumer installs keep rjwalters/loom in install-time files: resync-installed.sh never refreshes .loom/README.md or the dated guides, and nothing migrates or flags .loom/config
-- **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store
-- **#15745**: resync: installed_files is pruned but never extended — manifest under-claims newly shipped payload files (36 → 80 unlisted across one resync)
-- **#15752**: docs: 'only the installer writes installed_files' is stale since the daemon payload resync records ownership (#10717)
-- **#15757**: resync payload: 4 newly shipped .sh files ship mode 644 while all ~800 siblings are 755
 - **#15758**: resync-installed.sh: manifest prune and the installed-file-writes test both miss consumer-install surfaces
-- **#15761**: test-resync-installed-gitignore-stub.sh reports a false FAIL in a consumer repo: source-tree-only test with no SKIP guard
-- **#15763**: Docs-only fast path: the #15220 plan-body receipt gate fails closed with no version-aware reason when the consumer's installed Guide predates the #14204 receipt emitter
-- **#15764**: uninstall-loom.sh leaves quoted and launcher-form project hook entries in .claude/settings.json
-- **#15765**: resync-installed.sh: a retired .claude/README.md or .github/CONFIGURATION.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1)
-- **#15778**: check-review-feedback.sh advertises an empty findings file after ENOSPC
-- **#15781**: post-verdict.sh lets --reviews-reconciled carry a non-timeout UNKNOWN from check-review-feedback.sh
-- **#15785**: guide: render_plan_body() inventory read with exit 0 + empty/non-JSON stdout is unguarded (renders None/0, no loom:inventory-unreadable note)
-- **#15836**: worktree-add lock is never reclaimed once owner.json is unparseable (seen on loom-crew-1, root disk full)
 - **#15838**: worktree-add lock: stale-lock recovery can delete a just-reclaimed holder's lock (read-then-remove race)
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR
-- **#15867**: Resync PRs are 40% of Champion-held PRs; holds go stale when the branch is refreshed
-- **#15873**: Carry #15793's config-resolution diagnostic to the six remaining bare loom_resolve_config call sites
-- **#15913**: Doctor steps never run the base-ancestry guard from the update blocks: 0 of 3 transcripts read executed it; each hand-rolled fetch + merge
-- **#15920**: Telemetry: post-roll resumed role ticks (roll_resume.rs) still close no tick telemetry — the sibling gap #15910 left out of scope
-- **#15924**: forge_identity: a header-less ratification.pr_get/raw refusal withdraws the reader app from 2amlogic core (~9 min each, 21 of 31 events today) on 0.20.37
+- **#15879**: spawn-claude.sh: claude-seat hard-floor refusal does not name 0.20.34 (convention requires it)
+- **#15935**: Remove orphaned merge-admission-telemetry.sh, its CI test suite, and stale §5c docs (~690 LOC)
+- **#15959**: merge_observation post_merge_cleanup removes a freshly created issue worktree whose branch name matches an earlier merged PR
+- **#15967**: Bound Judge/Doctor re-dispatch on an unchanged PR: hold it for the operator, and park a repo whose CI is red
+- **#15970**: Stacked draft PR chains strand a repo: no role owns the root and nothing surfaces it
+- **#15976**: Reduce Bash whitespace scanning in Guide work-plan provenance checks
+- **#15981**: fleet-dispatch captain: a refuse with reason ci_pending should arm the ci_wait hold, not just drop the row
+- **#15992**: post-verdict: a successful-but-stale comment re-read returns RECONCILE UNREAD and the prescribed re-run posts a duplicate verdict comment (distinct from #13975)
+- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them
+- **#16001**: resync-installed.sh: a retired .loom/README.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1)
+- **#16005**: Codex seat volumes: evict idle clones' working trees (the largest part of a seat has no reclaim path)
+- **#16007**: Stale 0.20.41–0.20.43 range in worker_spawn AGY_WORKER_DAEMON_BIN_ENV doc comment
+- **#16008**: test-resync-installed.sh (m) "missing source tree exits 1" fails on hosts with a modern loom-daemon (#8961 resync-payload fallback)
 
 ## PRs Awaiting Review
 
@@ -139,41 +119,37 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
+- **#15985**: feat: hold a PR for the operator after N no-change review passes at one head
+- **#16006**: fix: re-read an unlisted verdict comment; never advise a re-run
+- **#16009**: fix(resync): gate the .loom/README.md sync on its defaults/ source too
+- **#16010**: perf: match first non-whitespace char in Guide provenance checks
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957 *(held: champion merge-risk hold)*
-- **#14046**: refactor: remove the loom-api crate from the workspace — closes #13820 *(held: champion critical-file hold)*
+- **#14046**: refactor: remove the loom-api crate from the workspace — closes #13820
 - **#14384**: fix: require native ownership before handing a fresh worktree to a Builder — closes #14376 *(held: champion merge-risk hold)*
 - **#14498**: fix: pass over unprovisioned and sandbox-held Codex seats before a draw — closes #14455 *(held: champion merge-risk hold)*
-- **#14696**: fix(dispatch): admit on the containment proof the walk already took — closes #14626 *(held: champion merge-risk hold)*
 - **#15066**: feat: reap agent per-ticket scratch roots on the worktree volume — closes #14952 *(held: champion merge-risk hold)*
 - **#15071**: feat: relay private-seat preparation Git reads through the fleet gateway — closes #14935 *(held: champion merge-risk hold)*
 - **#15101**: fix: refuse writer seat jobs before lease when no writer is published — closes #14936 *(held: champion merge-risk hold)*
-- **#15133**: feat: read Builder claim and split-parent evidence from Gitea — closes #14938 *(held: champion merge-risk hold)*
+- **#15133**: feat: read Builder claim and split-parent evidence from Gitea — closes #14938
 - **#15224**: fix: scan rm targets behind function-definition and group openers in rm-scope guard — closes #15221 *(held: Local worktree pr-15224 holding feature/issue-15221 is dirty at b680d5547 behind PR head ccbf98811; preserved untouched per dirty-worktree refusal policy)*
 - **#15307**: refactor(prompts): load-gate the docs-only fast path bodies (#15236) — closes #15236 *(held: champion merge-risk hold)*
 - **#15411**: Gate private-clone sealed admission on the session image's own capabilities — closes #15397 *(held: champion merge-risk hold)*
-- **#15429**: fix: recognize explicit merge-ratification denials and deferrals — closes #15377 *(held: champion merge-risk hold)*
-- **#15434**: Share the live-sweep and checkpoint checks for issue and step logs — closes #15421 *(held: champion merge-risk hold)*
-- **#15480**: fix: prune stale manifest entries for commands, agents and skills — closes #15475 *(held: champion merge-risk hold)*
+- **#15429**: fix: recognize explicit merge-ratification denials and deferrals — closes #15377
 - **#15489**: feat: move private session seats onto the daemon release image — closes #14112 *(held: champion merge-risk hold)*
-- **#15494**: fix: make resync --dry-run name the prune for a file it would remove — closes #15478 *(held: champion merge-risk hold)*
-- **#15497**: fix: scope primary-checkout mutation guard to the agent's workspace — closes #15483 *(held: champion merge-risk hold)*
-- **#15501**: fix: allow quoted documentation in the primary-checkout guard — closes #15487 *(held: champion merge-risk hold)*
+- **#15494**: fix: make resync --dry-run name the prune for a file it would remove — closes #15478
+- **#15501**: fix: allow quoted documentation in the primary-checkout guard — closes #15487
 - **#15526**: fix: catch primary-checkout mutations inside command substitutions — closes #15505 *(held: champion merge-risk hold)*
-- **#15533**: fix: raise REQUIRES_DAEMON to 0.20.34 and hard-floor claude-seat — closes #15308 *(held: champion merge-risk hold)*
-- **#15556**: fix: enforce v0.20.41 daemon floor for agy mandatory pool — closes #15532 *(held: champion merge-risk hold)*
 - **#15564**: fix: merge-redirect lexer catches assembled and piped merge commands (#15525) — closes #15525 *(held: champion merge-risk hold)*
 - **#15577**: fix: spool --list output of the lib test binary when stdout is a pipe — closes #15553 *(held: champion merge-risk hold)*
-- **#15589**: fix(worktree-root): propagate config lookup failure status — closes #15588 *(held: champion merge-risk hold)*
-- **#15619**: refactor: route remaining output_with_timeout callers onto proc_exec::run_bounded — closes #15617 *(held: champion merge-risk hold)*
-- **#15839**: fix: reclaim unreadable worktree-add locks by age — closes #15836 *(held: champion merge-risk hold)*
-- **#15843**: fix: guard and re-verify before breaking a stale worktree-add lock — closes #15838 *(held: champion merge-risk hold)*
-- **#15890**: fix(config-resolver): fail closed with a diagnostic at six bare loom_resolve_config call sites — closes #15873 *(held: champion merge-risk hold)*
-- **#15892**: fix: re-queue Champion-held stale approvals and surface the resync waiver reason — closes #15867 *(held: champion merge-risk hold)*
+- **#15977**: fix: preserve post-merge worktrees created after the merge being cleaned up — closes #15959 *(held: champion merge-risk hold)*
+- **#15978**: feat(telemetry): name the pool seat on runtime spans for every provider — closes #15418 *(held: champion merge-risk hold)*
+- **#15987**: fix: name the marker's floor in spawn-claude.sh's claude-seat refusal — closes #15879 *(held: champion merge-risk hold)*
+- **#15998**: fix: extend primary-checkout guard to registered workspace roots — closes #15499 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -238,7 +214,6 @@ Issues carrying `loom:curated`.
 - **#14560**: Work-finder completion gaps leave the Fleet queue stale *(curated)*
 - **#14566**: Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row *(curated)* *(held)*
 - **#14583**: Keep quiet dispatch disposition rows inside the five-minute Fleet freshness target *(curated)* *(held)*
-- **#14626**: Private-clone admission contains the winning seat twice per admission *(curated)*
 - **#14665**: Live verification: post-fix Codex usage-missing breakdown and the 17 unaccounted runs (#14664) *(curated)* *(held)*
 - **#14685**: Live-verify Docker retention per-evaluation summaries on a containerd-store worker (#14679 follow-up) *(curated)* *(held)*
 - **#14741**: pricing: gpt-6.2-astra is not on the pricing card; every Codex step is costed at the Sonnet fallback *(curated)* *(held)*
@@ -263,52 +238,46 @@ Issues carrying `loom:curated`.
 - **#15162**: Gitea claim probe: open-PR leg drops GitHub's feature/issue-N head widening, and walks every pull *(curated)* *(held)*
 - **#15221**: rm-scope guard: an rm on an unresolved variable is admitted when it is the only statement in a function body (the same rm at top level is denied) *(curated)*
 - **#15236**: Load-gate the docs-only fast-path block out of judge.md and champion-pr-merge.md *(curated)*
-- **#15308**: main CI red since 11:10Z: install-compat (session-exec claude-seat vs requires_daemon 0.20.5) and E0308 in daemon tests *(curated)*
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered) *(curated)*
 - **#15377**: Ratification detector holds a record that says merging does NOT ratify it (STATUS + CLAUSE ignore negation) *(curated)*
+- **#15384**: operator-decision resolve: let an attended session record an operator's in-chat approval (no separate TTY) *(curated)*
 - **#15397**: Codex private-clone steps keep drawing seats with no recorded hook trust ('sealed'); 21% of Codex runs fail in seconds *(curated)*
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied *(curated)*
 - **#15418**: Telemetry: report the seat/account for Claude and Z.ai runs too (provider-neutral, extends #15291) *(curated)*
 - **#15474**: agy adapter: default the self-update kill switch and pin an explicit permission mode (live findings #15059) *(curated)* *(held)*
-- **#15475**: resync: manifest prune (#14012) skips surfaces outside .loom/, so a retired file under .claude/commands/loom leaves a stale installed_files entry *(curated)*
 - **#15478**: resync: --dry-run does not preview the manifest prune for a retired file the same run would remove *(curated)*
-- **#15483**: guard: primary-checkout-mutation denies git commit in an independent disposable repository during an agent step (any standalone repository reads as a primary checkout) *(curated)*
 - **#15487**: Primary-checkout guard scans heredoc bodies as commands (#7923's inert-heredoc fix never reached it) *(curated)*
+- **#15499**: guard: primary-checkout mutation no longer protects a SIBLING workspace's primary clone on a multi-workspace host *(curated)*
 - **#15504**: Primary-checkout guard: inert-documentation allowlist misses the sanctioned issue-filing and verdict-posting forms (follow-up to #15487) *(curated)* *(held)*
 - **#15505**: Primary-checkout guard: every command-substitution form bypasses it (pre-existing, unrelated to #15487) *(curated)*
-- **#15506**: docs(guard-hooks): finish the Known-consequence update for agent-step markers *(curated)* *(held)*
+- **#15506**: docs(guard-hooks): finish the Known-consequence update for agent-step markers *(curated)*
 - **#15525**: Merge redirect misses executing commands with the daemon installed; run the full workflow-guard suite in native CI *(curated)*
-- **#15532**: agy pilot: an installed loom-daemon older than v0.20.41 skips the manifest's mandatory pool, so an ambient GEMINI_API_KEY reaches the child *(curated)*
 - **#15553**: test flake: nextest discovery stalls inside the Run tests step (lib binary --list) on Rust Unit Tests (5/5) — sixth occurrence, first after #15378 *(curated)*
-- **#15588**: Make pr-worktree.sh stop when worktree root config resolution fails *(curated)*
 - **#15692**: Triage remaining hand-rolled Command::new("git") sites in test code after the test_git_helpers consolidation *(curated)* *(held)*
 - **#15713**: resync: prune_stale_manifest_entries() cannot prune retired .claude/commands/loom/* entries (#14012 gap) *(curated)* *(held)*
-- **#15714**: resync: attended merge-pr.sh skips post-merge reconciliation; manifest keeps retired command files *(curated)*
-- **#15718**: Consumer installs keep rjwalters/loom in install-time files: resync-installed.sh never refreshes .loom/README.md or the dated guides, and nothing migrates or flags .loom/config *(curated)*
-- **#15719**: resync manifest prune misses retired .claude/commands/loom/* entries (classifier narrower than the synced surface map) *(curated)* *(held)*
-- **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)*
-- **#15745**: resync: installed_files is pruned but never extended — manifest under-claims newly shipped payload files (36 → 80 unlisted across one resync) *(curated)*
-- **#15750**: resync-installed.sh: manifest prune (#14012) cannot reach .claude/commands/loom, .agents/skills, or the single-file copy surfaces *(curated)* *(held)*
-- **#15752**: docs: 'only the installer writes installed_files' is stale since the daemon payload resync records ownership (#10717) *(curated)*
-- **#15757**: resync payload: 4 newly shipped .sh files ship mode 644 while all ~800 siblings are 755 *(curated)*
+- **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)* *(held)*
+- **#15749**: merge-pr --help still says --no-cleanup-* flags have no effect on GitHub's default path *(curated)*
 - **#15758**: resync-installed.sh: manifest prune and the installed-file-writes test both miss consumer-install surfaces *(curated)*
-- **#15761**: test-resync-installed-gitignore-stub.sh reports a false FAIL in a consumer repo: source-tree-only test with no SKIP guard *(curated)*
-- **#15763**: Docs-only fast path: the #15220 plan-body receipt gate fails closed with no version-aware reason when the consumer's installed Guide predates the #14204 receipt emitter *(curated)*
-- **#15764**: uninstall-loom.sh leaves quoted and launcher-form project hook entries in .claude/settings.json *(curated)*
-- **#15765**: resync-installed.sh: a retired .claude/README.md or .github/CONFIGURATION.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1) *(curated)*
-- **#15778**: check-review-feedback.sh advertises an empty findings file after ENOSPC *(curated)*
-- **#15781**: post-verdict.sh lets --reviews-reconciled carry a non-timeout UNKNOWN from check-review-feedback.sh *(curated)*
-- **#15785**: guide: render_plan_body() inventory read with exit 0 + empty/non-JSON stdout is unguarded (renders None/0, no loom:inventory-unreadable note) *(curated)*
 - **#15828**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)* *(held)*
-- **#15836**: worktree-add lock is never reclaimed once owner.json is unparseable (seen on loom-crew-1, root disk full) *(curated)*
 - **#15838**: worktree-add lock: stale-lock recovery can delete a just-reclaimed holder's lock (read-then-remove race) *(curated)*
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR *(curated)*
-- **#15867**: Resync PRs are 40% of Champion-held PRs; holds go stale when the branch is refreshed *(curated)*
-- **#15873**: Carry #15793's config-resolution diagnostic to the six remaining bare loom_resolve_config call sites *(curated)*
+- **#15879**: spawn-claude.sh: claude-seat hard-floor refusal does not name 0.20.34 (convention requires it) *(curated)*
 - **#15884**: Live-verify Doctor's ancestry-based base check end to end on a real PR (#15878 follow-up) *(curated)* *(held)*
-- **#15913**: Doctor steps never run the base-ancestry guard from the update blocks: 0 of 3 transcripts read executed it; each hand-rolled fetch + merge *(curated)*
-- **#15920**: Telemetry: post-roll resumed role ticks (roll_resume.rs) still close no tick telemetry — the sibling gap #15910 left out of scope *(curated)*
-- **#15924**: forge_identity: a header-less ratification.pr_get/raw refusal withdraws the reader app from 2amlogic core (~9 min each, 21 of 31 events today) on 0.20.37 *(curated)*
+- **#15895**: github-app-token.sh: the two loom_config_get fallbacks resolve again, unchecked, with no diagnostic *(curated)*
+- **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span) *(curated)* *(held)*
+- **#15946**: Judge: --settle-red + a >1h check re-dispatches the same determined-red PR ~8 times for zero verdicts *(curated)* *(held)*
+- **#15959**: merge_observation post_merge_cleanup removes a freshly created issue worktree whose branch name matches an earlier merged PR *(curated)*
+- **#15967**: Bound Judge/Doctor re-dispatch on an unchanged PR: hold it for the operator, and park a repo whose CI is red *(curated)*
+- **#15970**: Stacked draft PR chains strand a repo: no role owns the root and nothing surfaces it *(curated)*
+- **#15976**: Reduce Bash whitespace scanning in Guide work-plan provenance checks *(curated)*
+- **#15980**: An eager pass that defers to a reaper-started seat walk never gets its verdict *(curated)*
+- **#15981**: fleet-dispatch captain: a refuse with reason ci_pending should arm the ci_wait hold, not just drop the row *(curated)*
+- **#15992**: post-verdict: a successful-but-stale comment re-read returns RECONCILE UNREAD and the prescribed re-run posts a duplicate verdict comment (distinct from #13975) *(curated)*
+- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(curated)*
+- **#16001**: resync-installed.sh: a retired .loom/README.md still on disk fails the run with a spurious "failed to copy" (PARTIAL REFRESH, exit 1) *(curated)*
+- **#16005**: Codex seat volumes: evict idle clones' working trees (the largest part of a seat has no reclaim path) *(curated)*
+- **#16007**: Stale 0.20.41–0.20.43 range in worker_spawn AGY_WORKER_DAEMON_BIN_ENV doc comment *(curated)*
+- **#16008**: test-resync-installed.sh (m) "missing source tree exits 1" fails on hosts with a modern loom-daemon (#8961 resync-payload fallback) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -334,15 +303,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 30 |
+| Operator merge-risk holds | 17 |
 | Very important | 0 |
-| Important | 7 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 49 |
+| Important | 10 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 39 |
 | Held, no other bucket | 84 |
-| PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 30 |
-| Curated | 130 |
+| PRs awaiting review | 8 |
+| Approved PRs awaiting merge | 22 |
+| Curated | 123 |
 | Architect / Hermit proposals | 7 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
