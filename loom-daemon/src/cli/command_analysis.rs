@@ -17,19 +17,26 @@
 //! ```
 //!
 //! Exit 0 = the command would execute `gh pr merge`; exit 1 = it would not.
-//! Any other exit (no binary, a daemon predating the verb) is "unanswered" and
-//! the caller must fail closed.
+//! Stdout is empty, except that exit 0 carries `analysis-budget-exhausted`
+//! (#15570) when the generated-text scan ran out of budget before it could
+//! rule out a merge: still fail closed, but for a command too large or too
+//! deeply nested to analyze, not for a merge. Any other exit (no binary, a
+//! daemon predating the verb) is "unanswered" and the caller must fail closed.
 
 use anyhow::Result;
 
-use crate::role_tool_policy::command_match::executes_gh_pr_merge;
+use crate::role_tool_policy::command_match::{
+    check_gh_pr_merge, GhPrMergeCheck, ANALYSIS_BUDGET_EXHAUSTED,
+};
 
 /// Exit code for "this command does not execute the queried program".
 pub(crate) const EX_NO: i32 = 1;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum CommandAnalysisCommand {
-    /// Exit 0 when the command line would execute `gh pr merge`, 1 when not.
+    /// Exit 0 when the command line would execute `gh pr merge` (or when its
+    /// analysis ran out of budget, which then prints
+    /// `analysis-budget-exhausted`), 1 when not.
     GhPrMerge(GhPrMergeArgs),
 }
 
@@ -43,13 +50,14 @@ pub(crate) struct GhPrMergeArgs {
 impl CommandAnalysisCommand {
     pub(crate) fn run(self) -> Result<()> {
         let code = match self {
-            Self::GhPrMerge(args) => {
-                if executes_gh_pr_merge(&args.command) {
+            Self::GhPrMerge(args) => match check_gh_pr_merge(&args.command) {
+                GhPrMergeCheck::Clean => EX_NO,
+                GhPrMergeCheck::MergeDetected => 0,
+                GhPrMergeCheck::BudgetExhausted => {
+                    println!("{ANALYSIS_BUDGET_EXHAUSTED}");
                     0
-                } else {
-                    EX_NO
                 }
-            }
+            },
         };
         std::process::exit(code);
     }
