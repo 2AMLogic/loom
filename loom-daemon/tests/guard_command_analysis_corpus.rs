@@ -131,17 +131,29 @@ impl Fixture {
     /// Run the real hook on `command` with `bin` as the daemon; returns the
     /// decision and the whole hook stdout.
     fn run(&self, command: &str, bin: &str) -> (String, String) {
+        self.run_with(command, bin, None)
+    }
+
+    /// [`Self::run`], additionally writing the guard decision log to `log`
+    /// when given.
+    fn run_with(&self, command: &str, bin: &str, log: Option<&Path>) -> (String, String) {
         let input =
             json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo()});
-        let mut child = Command::new("bash")
-            .arg(Path::new(HOOK))
+        let mut hook = Command::new("bash");
+        hook.arg(Path::new(HOOK))
             .current_dir(self.repo())
             .env("LOOM_DAEMON_SELF_BIN", bin)
             .env("HOME", self.root.path())
-            .env("LOOM_GUARD_DECISION_LOG", "0")
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env_remove("LOOM_ROLE")
-            .env_remove("LOOM_WORKTREE_PATH")
+            .env_remove("LOOM_WORKTREE_PATH");
+        match log {
+            Some(path) => hook
+                .env("LOOM_GUARD_DECISION_LOG", "1")
+                .env("LOOM_GUARD_DECISION_LOG_FILE", path),
+            None => hook.env("LOOM_GUARD_DECISION_LOG", "0"),
+        };
+        let mut child = hook
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -171,6 +183,20 @@ impl Fixture {
     fn merge_denied(&self, command: &str, bin: &str) -> bool {
         let (decision, text) = self.run(command, bin);
         decision == "deny" && text.contains("merge-pr.sh")
+    }
+
+    /// The rule tag of the decision the hook logged for `command` (empty when
+    /// it logged none).
+    fn decision_tag(&self, command: &str, bin: &str) -> String {
+        let log = self.root.path().join("guard-decisions.log");
+        let _ = self.run_with(command, bin, Some(&log));
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.trim()
+            .lines()
+            .next_back()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .and_then(|v| v["pattern"].as_str().map(str::to_string))
+            .unwrap_or_default()
     }
 }
 
@@ -207,5 +233,42 @@ fn unanswered_daemon_fails_closed() {
             !fx.merge_denied("ls -la", bin),
             "no usable answer from {bin}: an unrelated command must pass"
         );
+    }
+}
+
+/// A command with no merge anywhere that outruns the lexer's per-query scan
+/// budget (#15525): more distinct eval'd loop items than the budget pays for,
+/// `first_item` in front of them. Kept well under Linux's 128 KiB per-argument
+/// limit, since the hook hands it to the daemon as one `--command` value (past
+/// that the exec itself fails and the hook takes the shell fallback instead).
+fn budget_exhausting_command(first_item: &str) -> String {
+    let items: Vec<String> = (0..20_500).map(|n| format!("{n:x}")).collect();
+    let cmd = format!("for q in {first_item} {}; do eval \"$q\"; done", items.join(" "));
+    assert!(cmd.len() < 120_000, "fixture outgrew the argv headroom: {} bytes", cmd.len());
+    cmd
+}
+
+#[test]
+fn budget_exhaustion_is_denied_with_its_own_reason() {
+    // #15570: an analysis the lexer cannot finish is still a denial, but
+    // nothing in the command is a merge, so merge-pr.sh is no remedy for it.
+    let fx = Fixture::new();
+    let cmd = budget_exhausting_command("");
+    let (decision, text) = fx.run(&cmd, BIN);
+    assert_eq!(decision, "deny", "fail closed on an unfinished analysis: {text}");
+    assert!(text.contains("budget"), "the reason must name the budget: {text}");
+    assert!(!text.contains("merge-pr.sh"), "no merge here, so no redirect: {text}");
+    assert_eq!(fx.decision_tag(&cmd, BIN), TAG, "same rule, its own reason");
+}
+
+#[test]
+fn a_found_merge_keeps_the_redirect_over_budget_exhaustion() {
+    // A real merge found before the budget runs out: merge-pr.sh IS the remedy.
+    let fx = Fixture::new();
+    for cmd in [
+        format!("gh pr merge 12; {}", budget_exhausting_command("")),
+        budget_exhausting_command("\"gh pr merge 12\""),
+    ] {
+        assert!(fx.merge_denied(&cmd, BIN), "a real merge must stay a merge redirect");
     }
 }

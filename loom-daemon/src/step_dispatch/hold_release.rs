@@ -25,7 +25,7 @@
 //! The daemon line: each hold is logged once, the first tick its record is
 //! read ([`note_trip`]), with the repo, PR, count and role.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::gather::{backstop_comments_cached, backstop_comments_read};
+use super::review_lane_park::{self, Held};
 use crate::cli::pr_lease::{write_target, Gh};
 use crate::forge_listing::RestIssue;
 use crate::judge_backstop::{self as backstop, HeadCi, Hold, HoldRelease};
@@ -180,7 +181,9 @@ fn lift(
 /// The release pass over one repo's rows ([`crate::step_dispatch::gather::list`]):
 /// every open PR carrying `loom:operator`, its head from `heads`. Returns
 /// how many holds lifted and how many fresh forge reads that took (for the
-/// snapshot's live-read count).
+/// snapshot's live-read count). What the pass saw of each standing hold it
+/// also folds into the repo-level breaker's map
+/// ([`review_lane_park::observe_holds`], #15971) — no read is added.
 pub fn release_holds(
     slug: &str,
     root: &Path,
@@ -193,11 +196,23 @@ pub fn release_holds(
         .iter()
         .filter(|r| r.is_pull_request && r.labels.iter().any(|l| l == backstop::OPERATOR_LABEL))
         .collect();
+    let held_numbers: BTreeSet<u32> = held.iter().map(|r| r.number).collect();
     if held.is_empty() {
+        review_lane_park::observe_holds(slug, &held_numbers, []);
         return (0, 0);
     }
     let mut reads = 0usize;
     let mut lifted = 0usize;
+    let mut seen: Vec<(u32, Option<Held>)> = Vec::new();
+    let entry = |hold: &Hold, comment: u64, began: DateTime<Utc>, failing: Vec<String>| Held {
+        ci: hold.ci.clone(),
+        comment,
+        began,
+        head: hold.head.clone(),
+        count: hold.count,
+        role: hold.role,
+        failing,
+    };
     let gh = Gh {
         bin: gh_bin.to_path_buf(),
         root: root.to_path_buf(),
@@ -223,6 +238,8 @@ pub fn release_holds(
             };
         let Some(comments) = comments else { continue };
         let Some((comment, hold, began)) = standing(&comments) else {
+            // Someone else's `loom:operator`, or a record already released.
+            seen.push((row.number, None));
             continue;
         };
         note_trip(slug, row.number, comment, &hold);
@@ -234,6 +251,9 @@ pub fn release_holds(
                 Some(ci) => ci,
                 None => {
                     if reads >= MAX_HOLD_RELEASE_READS {
+                        // Out of budget: the hold stands this tick and its
+                        // release waits; the breaker counts it all the same.
+                        seen.push((row.number, Some(entry(&hold, comment, began, Vec::new()))));
                         continue;
                     }
                     reads += 1;
@@ -246,12 +266,21 @@ pub fn release_holds(
         let Some(why) =
             backstop::hold_release(&hold, head, ci.as_ref().map(|c| c.fingerprint.as_str()))
         else {
+            let failing = ci
+                .as_ref()
+                .filter(|c| c.fingerprint == hold.ci)
+                .map_or_else(Vec::new, |c| c.failing.clone());
+            seen.push((row.number, Some(entry(&hold, comment, began, failing))));
             continue;
         };
+        // Due for release: not a hold the breaker counts, whether or not the
+        // label comes off this tick.
+        seen.push((row.number, None));
         if lift(&gh, slug, row.number, &comments, (comment, hold, began), why) {
             lifted += 1;
         }
     }
+    review_lane_park::observe_holds(slug, &held_numbers, seen);
     (lifted, reads)
 }
 

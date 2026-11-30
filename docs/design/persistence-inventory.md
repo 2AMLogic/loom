@@ -206,7 +206,7 @@ prove a claim *dead on this host* (`worktree_ops/orphan_recovery.rs:15-18`).
 | T13 | `gh` invocation failures | `<host tmp>/loom-gh-invocations/failures-<hour>.jsonl` (`gh_invocation/telemetry.rs` `record_dir`, `forge_call_stats_sink.rs` `hour_file`; prefix `"failures-"`) | `forge_call_stats_sink.rs` `append_hourly` (called by `record_failure`) | **None** (write-only; traced on `main` at `39fc3853c`, 2026-11-29). T12's `forge_call_stats_ingest.rs` `drain` opens only the `calls-<hour>.jsonl` paths built by `forge_call_stats_sink.rs` `sink_file`, in its own directory, so it never reads this sink. The one code reader, `gh_invocation/telemetry.rs` `read_records` ("tests and future views"), is called only from `telemetry_tests.rs`. No ingest pass exists. | Per-host | Row | Pruned after 24 h (`RETAIN_HOURS`, `gh_invocation/telemetry.rs:134`) | **RETAIN**, on design rather than a reader: a single-writer, owner-only host-tmp evidence sink (pruned after 24 h) that exists so failures which never reach a gateway leave evidence on the host (`gh_invocation/telemetry.rs` module docs), as with T12. By §2's letter a write-only store is a DELETE candidate; adding an ingest pass or retiring the sink is a design call this inventory does not make. |
 | T14 | Pick journal | `<host tmp>/loom-pick-journal/<role>-<n>.jsonl` (`observability/pick_journal.rs:103`) | `observability/pick_journal.rs:237` | Ingest | Per-tick diagnostics | Row | Tmp | **RETAIN** |
 | T15 | Trace joins | `<ws>/.loom/logs/trace-joins/` (`observability/runtime_usage/join.rs:40`) | Same modules | Exporter | Derived join artifacts | Row | Locked segments | **RETAIN** (derived, bounded) |
-| T16 | Activity database | `~/.loom/activity.db` (`daemon_service.rs:259`, `limit_calibration.rs:343`), SQLite with 23 `CREATE TABLE IF NOT EXISTS` tables (19 from `activity/schema.rs:17` onward, 4 in `activity/tuning.rs`) | IPC handlers, transcript ingest, weekly-point sampler, tuning | `loom-daemon stats`, usage report, limit calibration. **`loom-api` reads `<workspace>/.loom/activity.db` instead** (`loom-api/src/main.rs:59`, `:194`) | Analytics store | `CREATE TABLE IF NOT EXISTS` plus ad-hoc `PRAGMA table_info` migrations (`activity/schema.rs:613-643`) | SQLite | **RETAIN** (analytics, not a journal). **FIX**: `loom-api` path divergence. E6 deleted. |
+| T16 | Activity database | `~/.loom/activity.db` (`daemon_service.rs:259`, `limit_calibration.rs:343`), SQLite with 23 `CREATE TABLE IF NOT EXISTS` tables (19 from `activity/schema.rs:17` onward, 4 in `activity/tuning.rs`) | IPC handlers, transcript ingest, weekly-point sampler, tuning | `loom-daemon stats`, usage report, limit calibration. **`loom-api` read `<workspace>/.loom/activity.db` instead** (`loom-api/src/main.rs:59`, `:194`) until the crate was removed (#14046) | Analytics store | `CREATE TABLE IF NOT EXISTS` plus ad-hoc `PRAGMA table_info` migrations (`activity/schema.rs:613-643`) | SQLite | **RETAIN** (analytics, not a journal). The `loom-api` path divergence (D9) retired with the crate (#14046). E6 deleted. |
 | T17 | Release signature evidence | `<repo>/.loom/logs/signature-evidence.jsonl` (`release_fetch/evidence.rs:67`, `:430-438`) | `release_fetch/evidence.rs:445` | Release adoption | Security audit | Schema-versioned records | Append without fsync. Rotates to one `.1` file past a size cap (`release_fetch/evidence.rs:449-453`). | **RETAIN** (audit; separate trust domain) |
 
 ## 5. Inventory: configuration and configuration-snapshot concern
@@ -269,7 +269,7 @@ data. They are **RETAIN**.
 | D6 | **PR-less tally** reconstructed from T1 plus two sidecars | `sweep_registry/prless_retry/durable.rs:1-40` | An execution decision reads a telemetry journal |
 | D7 | **Dispatch lineage** read back from T1 on every dispatch | `sweep_registry/start_facts.rs:1-5`, `:33` | Telemetry is on the dispatch path, with a whole-file read |
 | D8 | **Failed-roll target** in H1 `roll_attempt` and H4 | `auto_update/pause_resume/attempt.rs:16-35` | Intentional (the rollback path reads H4). Kept, and documented in Q7. |
-| D9 | **Activity DB location**: daemon `~/.loom/activity.db` vs. `loom-api` `<workspace>/.loom/activity.db` | `daemon_service.rs:259` vs. `loom-api/src/main.rs:59` | `loom-api` reads a different (likely empty) database. **FIX**. |
+| D9 | **Activity DB location**: daemon `~/.loom/activity.db` vs. `loom-api` `<workspace>/.loom/activity.db` | `daemon_service.rs:259` vs. `loom-api/src/main.rs:59` | At `febfc4335`, `loom-api` read a different (likely empty) database. **Retired** rather than repaired: the operator ruled `remove` on #13820 (2026-11-17), and PR #14046 (`1be2118c6`, 2026-11-30) deleted the crate, so no second path remains to fix. |
 
 ## 9. Target design: one journal per concern
 
@@ -538,7 +538,7 @@ dead-store cleanup, so that each Phase 4 group can be approved on its own.
 | | 3c | Outcome readers → J1/J2: summary, overhead, `start_facts` lineage, PR-less floor | same |
 | | 3d | Export from J2 cursors. T10/T11 kept in shadow. | `persistence.telemetry.read` |
 | | 3e | Status and config readers → J3 (C6, C7) | `persistence.config.read` |
-| | 3f | **FIX** independent of the gate: `loom-api` activity.db path (D9) and atomic `owner.json` writes (E2) | Ordinary change |
+| | 3f | **FIX** independent of the gate: atomic `owner.json` writes (E2). The `loom-api` activity.db path item (D9) is retired: #13820 ruled `remove` and #14046 (`1be2118c6`) deleted the crate | Ordinary change |
 | **4 (retire; explicit operator approval of each diff)** — 4-5 issues | 4a | Zero-writer or zero-reader formats: E6 (+ IPC `ClaimIssue`), E11, E12, E13 reader, E14 reader | No (format deletion) |
 | | 4b | Execution legacy: E1, E3 files, E8, E9 sidecars, E10; E5 depending on Q5 | No |
 | | 4c | Telemetry legacy: T1-T6 per-kind files, T10, T11 | No |
@@ -594,5 +594,6 @@ sources (D1).
 - Forge authority for issues, PRs, labels, leases and park records (#5057,
   ADR-0025), and every forge-side store.
 - Credential stores, caches, locks, install artifacts and audit logs (§7).
-- The `activity.db` analytics schema, apart from deleting E6 and fixing D9.
+- The `activity.db` analytics schema, apart from deleting E6. The other
+  exception, fixing D9, was retired with the `loom-api` crate (#14046).
 - Any code, schema migration or reader change in this phase.

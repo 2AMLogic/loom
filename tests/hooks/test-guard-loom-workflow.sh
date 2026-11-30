@@ -113,6 +113,29 @@ assert_deny_reason_matches() {
     fi
 }
 
+# Assert the guard denies a command AND the reason does NOT match an ERE.
+assert_deny_reason_excludes() {
+    local description="$1"
+    local cmd="$2"
+    local pattern="$3"
+    local cwd="${4:-$REPO_ROOT}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       ! echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with reason NOT matching /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+
 # Assert the guard allows a command (exit 0, no decision)
 assert_allow() {
     local description="$1"
@@ -1528,6 +1551,34 @@ assert_deny "Still block echo narration with a genuinely unescaped \$(...) (live
 GH_7495_ECHO_MIXED_BACKTICK_CMD='echo "Safe: \`echo hi\`. Unsafe: `'"$PHRASE_CMD"' 123`"'
 assert_deny "Still block echo narration mixing an escaped and a genuinely unescaped backtick (#7495)" \
     "$GH_7495_ECHO_MIXED_BACKTICK_CMD"
+
+# --- Budget exhaustion is its own denial (issue #15570) ---------------------
+# A command with no merge anywhere can still outrun the lexer's per-query scan
+# budget (#15525): more distinct eval'd loop items than the budget pays for.
+# It stays denied (fail closed), but the reason must say the command was too
+# large or too tangled to analyze -- nothing here is a merge, so merge-pr.sh is
+# no remedy. Only the native lexer has a budget; the shell-masked fallback
+# finds no merge phrase and allows. One builtin printf keeps the fixture cheap.
+BUDGET_ITEMS=" $(printf '%x ' {0..20499})"
+BUDGET_CMD="for q in$BUDGET_ITEMS; do eval \"\$q\"; done"
+if [[ "$MERGE_MODE" == native ]]; then
+    assert_deny_reason_matches "Deny a budget-exhausted command with no merge, for the budget (#15570)" \
+        "$BUDGET_CMD" "command-analysis budget"
+    assert_deny_reason_excludes "Budget-exhausted denial names no merge-pr.sh alternative (#15570)" \
+        "$BUDGET_CMD" "merge-pr\.sh"
+else
+    assert_allow "Allow a budget-exhausted command with no merge phrase when only the fallback answers (#15570)" \
+        "$BUDGET_CMD"
+fi
+
+# A merge the lexer finds before the budget runs out keeps the redirect, since
+# merge-pr.sh IS the remedy for it. Both engines deny.
+assert_merge_denied_by_redirect "A real merge ahead of a budget-exhausting loop keeps the merge-pr.sh redirect (#15570)" \
+    "gh pr merge 12;$BUDGET_CMD"
+if [[ "$MERGE_MODE" == native ]]; then
+    assert_merge_denied_by_redirect "A merge as the first item of a budget-exhausting loop keeps the merge-pr.sh redirect (#15570)" \
+        "for q in \"$PHRASE_CMD 12\"$BUDGET_ITEMS; do eval \"\$q\"; done"
+fi
 
 echo ""
 

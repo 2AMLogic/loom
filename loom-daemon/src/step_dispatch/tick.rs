@@ -614,6 +614,8 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::QueueMembershipUnknown,
             ) => &mut report.skipped_noop_cooldown,
             E::Pass(PassReason::HardExclusion) => &mut report.skipped_declined,
+            // #15971: a parked review lane is an operator hold, like `Pass(Operator)`.
+            E::ReviewLaneParked => &mut report.skipped_labeled,
             E::Pass(
                 PassReason::Frozen
                 | PassReason::Operator

@@ -23,7 +23,7 @@
 #     completes, not held through a slow post-worktree hook -- a second,
 #     unrelated invocation is not serialized behind the first one's hook.
 #
-# Also covers the issue #15838 fix, on the shell body (Tests 10-12; its Rust
+# Also covers the issue #15838 fix, on the shell body (Tests 12-14; its Rust
 # twin is loom-daemon/src/worktree_cli/lock/tests.rs):
 #   - A waiter that has read a dead record cannot remove the lock another
 #     waiter broke and took in the gap before it acted on that verdict: a
@@ -49,7 +49,7 @@
 # a real answer from it (#8226 reverted a hard, exec-style delegation on this
 # always-taken path; this is not that). Every assertion is unchanged from the
 # shell-only implementation — running them against a real, built binary (which
-# this suite already requires) is the equivalence evidence. Tests 7 and 10-12
+# this suite already requires) is the equivalence evidence. Tests 7 and 12-14
 # alone stay on the shell body deliberately: they source the extracted
 # primitives with $_WT_DAEMON_BIN unset, which is what exercises the
 # ownership-token and break-guard rules they are about. Test 9 covers the
@@ -152,7 +152,7 @@ cleanup_repo() {
 
 # Stage the repo-global worktree-add lock the way a crashed worktree.sh
 # leaves it: a dead pid in owner.json. The token names the acquisition, so a
-# test can tell that lock from one taken since (#15838 tests 10-12).
+# test can tell that lock from one taken since (#15838 tests 12-14).
 stage_dead_worktree_lock() { # <lock-path> <issue>
     mkdir -p "$1"
     cat > "$1/owner.json" <<EOF

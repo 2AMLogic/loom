@@ -687,6 +687,9 @@ impl StepDriver {
                 now,
                 build_backoff_engaged: input.build_backoff.get(idx).copied().unwrap_or(false),
                 pool_exhausted_roles,
+                // #15971: a parked review lane keeps the repo's Judge and
+                // Doctor steps out of the pool.
+                parked_roles: super::review_lane_park::parked_roles(gathered.parked.is_some()),
                 workspace_idx: idx,
                 cooldowns,
             };
