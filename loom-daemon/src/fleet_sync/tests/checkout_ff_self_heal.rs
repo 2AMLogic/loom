@@ -1586,6 +1586,61 @@ fn a_stranded_checkout_with_a_tracked_change_is_rescued_once_held() {
 }
 
 #[test]
+fn a_stash_that_fails_stops_the_rescue_before_the_reset_and_asks_the_operator() {
+    // Unmerged index entries and no operation marker: `stash push` cannot
+    // save that index. The patch is written first, so the change is saved
+    // anyway; the tree is as it was, and the hold is escalated as any other.
+    let fx = loom_fixture();
+    let base = git(&fx.host, &["rev-parse", "HEAD:README.md"]);
+    write(&fx.host.join("other.txt"), "theirs\n");
+    let theirs = git(&fx.host, &["hash-object", "-w", "other.txt"]);
+    fs::remove_file(fx.host.join("other.txt")).unwrap();
+    let mut info = Command::new("git");
+    info.arg("-C")
+        .arg(&fx.host)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut child = info.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for stage in [1, 2, 3] {
+        let blob = if stage == 1 { &base } else { &theirs };
+        std::io::Write::write_fmt(&mut stdin, format_args!("100644 {blob} {stage}\tREADME.md\n"))
+            .unwrap();
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(git(&fx.host, &["status", "--porcelain"]).starts_with("UU README.md"));
+
+    let behind = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+    let first = pass_at(&fx, &Knobs::default(), &mut memory, t);
+    assert_eq!(only(&first).state, CheckoutState::Dirty, "{first:?}");
+    let head = fx.head();
+
+    let due = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(120));
+
+    let k = kinds(&due);
+    assert!(k.contains(&"repair-failed") && k.contains(&"escalated"), "{k:?}");
+    assert!(!k.contains(&"rescued") && !k.contains(&"repaired"), "{k:?}");
+    assert_eq!(fx.head(), head, "nothing was reset");
+    assert_ne!(head, behind);
+    assert_eq!(git(&fx.host, &["status", "--porcelain"]), "UU README.md");
+    let failed = only_repair(&due, "repair-failed");
+    assert!(failed.line.contains("git stash failed"), "{}", failed.line);
+    // The patch was written before the stash was tried. On an unmerged entry
+    // `git diff HEAD` has no stage-0 blob to compare with, so it names the
+    // working file (not the index stages); the tree is what holds those, and
+    // it is untouched.
+    let saved = patches(&fx);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let diff = fs::read_to_string(fx.host.join(".git").join(&saved[0])).unwrap();
+    assert!(diff.contains("b/README.md") && diff.contains("+one"), "{diff}");
+}
+
+#[test]
 fn a_standing_dirty_hold_names_why_the_repair_was_declined() {
     let fx = loom_fixture();
     write(&fx.host.join("README.md"), "mine\n");

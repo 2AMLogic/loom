@@ -337,8 +337,9 @@ fn remove_lock(lock: &Path, age_min: u64, root: &Path, net: &mut Net) -> Result<
 /// dir — outside the work tree, so no checkout or reset touches it — then
 /// `stash push` of those paths as `loom-rescue-<ts>`, on the same 14-day
 /// window as the rescue refs. Two copies on purpose: pruning a stash discards
-/// its diff, and the patch is what is left. A stash that fails names the
-/// patch and leaves the tree as it was. Untracked files are neither's.
+/// its diff, and the patch is what is left. The patch is written first, so a
+/// stash that fails stops the repair before the reset with nothing lost,
+/// whatever state the tree is then in. Untracked files are neither's.
 fn rescue_dirty(
     root: &Path,
     gd: &Path,
