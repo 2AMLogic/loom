@@ -18,6 +18,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16099**: fix: require X-Total-Count on the Gitea claim probe's comments read
+- **Issue #15160** (closed): Gitea claim probe reads issue comments as a single unpaginated page
+- **PR #16096**: test: use reacquire at two post-release lease sites in recover_tests
+- **Issue #16090** (closed): test: convert remaining two one-shot post-release Lease::acquire sites in recover_tests.rs
 - **PR #16092**: docs(guard-hooks): add LOOM_ROLE to the ambient-env strip and align Judge/Doctor briefs
 - **Issue #15506** (closed): docs(guard-hooks): finish the Known-consequence update for agent-step markers
 - **PR #16091**: docs(wait-checks): reword --settle-red doc comments to the addressable-run rule
