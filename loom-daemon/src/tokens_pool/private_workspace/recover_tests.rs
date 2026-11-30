@@ -1281,7 +1281,7 @@ fn a_wedged_start_surfaces_the_typed_timeout_and_releases_the_lease() {
     // The reconcile pass keys on this type to end the pass as Docker-unavailable.
     assert!(error.downcast_ref::<docker_cli::DockerTimedOut>().is_some(), "{error:#}");
     // The flock went with the failed recovery; the account is not wedged.
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 #[test]
@@ -1448,7 +1448,7 @@ fn session_recover_follows_the_job_guard_policy_and_scopes_every_clone() {
         Some("LOOM_PRIVATE_REPOSITORY=https://forge.example/a/c")
     );
     // The lease went with the finished call; the account is not wedged.
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 /// #14433: `recover --publish` for a GitHub clone with no write credential
@@ -2104,7 +2104,7 @@ fn rebind_keeps_the_registration_when_the_worker_refuses_a_wrong_repository() {
     assert!(message(&error).contains("wrong repository"), "{error:#}");
     assert_eq!(registered(&env), [OLD_URL]);
     assert_eq!(destructive(&env), Vec::<String>::new());
-    drop(lease::Lease::acquire(&env.dir).unwrap());
+    drop(super::tests::reacquire(&env.dir));
 }
 
 // ---- #14451: accounts.session.image / extraMounts on a private-clone seat ----
@@ -4116,7 +4116,7 @@ fn an_explicit_profile_pin_keeps_binding_while_its_seat_is_busy() {
         "{passed}"
     );
     // The pinned draw never touched the idle seat.
-    drop(lease::Lease::acquire(&bob.dir).unwrap());
+    drop(super::tests::reacquire(&bob.dir));
     drop(held);
     drop(super::tests::reacquire(&env.dir));
 }
@@ -4735,7 +4735,7 @@ fn a_named_manual_exec_refuses_on_its_own_busy_seat_never_another() {
     assert!(env.engine().calls.iter().flatten().all(|arg| {
         arg != &bob_config.container && arg != &bob_config.volume && arg != OTHER_ID
     }));
-    drop(lease::Lease::acquire(&bob.dir).unwrap());
+    drop(super::tests::reacquire(&bob.dir));
     assert!(lease::read(&bob.dir).unwrap().is_none());
     assert!(!bob.dir.join("last-job.json").exists());
     assert!(!bob.dir.join(lease::ADMISSION).exists());

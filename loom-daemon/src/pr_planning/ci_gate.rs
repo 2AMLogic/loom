@@ -13,10 +13,30 @@
 //! reviewed. An unreadable read counts as not pending: the skip is a
 //! best-effort saving, never a reason to starve a PR.
 //!
+//! A completed failure lifts the hold too (#15946, operator ruling
+//! 2026-11-30). A head whose failing job has already completed carries a
+//! verdict's whole evidence while its siblings (an hour-long `tools`, say)
+//! are still running: `forge wait-checks --settle-red` settles `RED` on it,
+//! and the Judge reads that job's log through
+//! `GET …/actions/jobs/<job_id>/logs`, which serves a completed job mid-run.
+//! Holding such a head only produced one empty draw per cooldown
+//! (gf180-parasynth PR #2053: eight in a row). The lift is `--settle-red`'s
+//! own rule ([`crate::forge_wait_checks::verdict::decide_settled`]) over the
+//! check-run pages — at least one failure about the commit, and every one
+//! with an Actions run id its job log can be read through — so the gate
+//! admits exactly the heads that snapshot settles RED, and a failure no
+//! Actions read can address holds the PR as before. One known asymmetry: a
+//! failing legacy status beside an addressable failure is held by
+//! `wait-checks` and not seen here (the pages, not the combined status, are
+//! read); it costs a step that hands back, per cooldown, until the pending
+//! check ends. A run where nothing has failed yet is not covered: that is
+//! #15967's case.
+//!
 //! Cost stays bounded: the listing reads only rows that are otherwise about
 //! to be served ([`CI_SCREENED_ROWS`]), the reads are conditional (an
-//! unchanged page is a free `304`), and a long-lived process (the daemon's
-//! spawn gate) keeps each head's answer for [`CACHE_TTL`].
+//! unchanged page is a free `304`), no page is read twice (the pending rule
+//! and the failure scan share one memo), and a long-lived process (the
+//! daemon's spawn gate) keeps each head's answer for [`CACHE_TTL`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +46,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+use crate::forge_wait_checks::verdict::{actions_run_id, genuinely_failing, name_of};
 use crate::judge_backstop as backstop;
 
 /// How many CI-clear rows `pr-queue --role judge` screens before serving the
@@ -42,14 +64,82 @@ pub(super) const CACHE_TTL: Duration = Duration::from_secs(60);
 /// Whether `sha` (a PR head) has CI pending young enough to hold it from
 /// Judge, read through `get(kind, path)` with `path` relative to `repos/{o}/{r}/`:
 /// every check-run page up to [`backstop::MAX_CHECK_RUN_PAGES`], then the
-/// legacy commit statuses. Stops at the first read that is pending, so the
-/// usual cost is one call; an unreadable read counts as not pending.
+/// legacy commit statuses — pending unless a failure `--settle-red` would
+/// report mid-run is among the check runs (#15946). Stops at the first read
+/// that is pending, so the usual cost is one call; an unreadable read counts
+/// as not pending. Each path is read at most once.
 pub fn ci_pending(
     sha: &str,
     now: DateTime<Utc>,
     mut get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
 ) -> bool {
-    backstop::ci_state(sha, now, &mut get) == backstop::CiState::Young
+    let mut read: HashMap<String, Option<Value>> = HashMap::new();
+    let mut once = |kind: backstop::CiRead, path: &str| {
+        read.entry(path.to_string())
+            .or_insert_with(|| get(kind, path))
+            .clone()
+    };
+    if backstop::ci_state(sha, now, &mut once) != backstop::CiState::Young {
+        return false;
+    }
+    !settles_red_mid_run(sha, &mut once)
+}
+
+/// Whether a `forge wait-checks --settle-red` snapshot of `sha` would settle
+/// `RED` while CI is still young (#15946), over every check-run page through
+/// `get` as in [`ci_pending`]: `--settle-red`'s own rule — at least one
+/// failure about the commit, and every one addressable ([`addressable`]) —
+/// so the gate admits exactly the heads that snapshot settles. The pages the
+/// pending rule already read are memo hits.
+fn settles_red_mid_run(
+    sha: &str,
+    get: &mut impl FnMut(backstop::CiRead, &str) -> Option<Value>,
+) -> bool {
+    let base = format!("commits/{sha}/check-runs?per_page={}", backstop::CI_PAGE);
+    let mut listed = 0;
+    let mut any = false;
+    for page in 1..=backstop::MAX_CHECK_RUN_PAGES {
+        let path = if page == 1 {
+            base.clone()
+        } else {
+            format!("{base}&page={page}")
+        };
+        let Some(v) = get(backstop::CiRead::CheckRuns, &path) else {
+            break;
+        };
+        for row in v
+            .get("check_runs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(addressable) = addressable(row) {
+                if !addressable {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        listed += backstop::check_runs_listed(&v);
+        if !backstop::more_check_runs(&v, listed) {
+            break;
+        }
+    }
+    any
+}
+
+/// A failure verdict about the commit (`wait-checks`'s own test, the
+/// authorization context left out as there): `Some(true)` when its
+/// `details_url` names an Actions run, so `GET …/actions/jobs/<job_id>/logs`
+/// can name its test mid-run; `Some(false)` when it does not, which holds
+/// the red as before; `None` for a row that is not failing.
+fn addressable(row: &Value) -> Option<bool> {
+    (name_of(row) != REQUIRED_CHECK_CONTEXT && genuinely_failing(row)).then(|| {
+        row.get("details_url")
+            .and_then(Value::as_str)
+            .and_then(actions_run_id)
+            .is_some()
+    })
 }
 
 type Cache = Mutex<HashMap<(PathBuf, String), (bool, Instant)>>;
