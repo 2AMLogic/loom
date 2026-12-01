@@ -810,6 +810,11 @@ macro_rules! metric_name_table {
             /// the Codex CLI does not report it (#15292).
             CodexSessionResetCredits = "loom.codex_session.reset_credits",
 
+            /// When the account's earliest `available` limit reset expires (Unix
+            /// seconds). Absent when no credit is available, the Codex CLI reports
+            /// no expiry for one, or no live reading was possible (#16308).
+            CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
+
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
             AgentScopePeakMemoryBytes = "loom.agent_scope.peak_memory_bytes",
@@ -1071,7 +1076,8 @@ impl MetricName {
             }
             Self::CodexSessionHoldAge
             | Self::CodexSessionQuotaResetsAt
-            | Self::CodexSessionQuotaObservedAt => "s",
+            | Self::CodexSessionQuotaObservedAt
+            | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
@@ -1246,6 +1252,10 @@ impl MetricName {
             }
             Self::CodexSessionResetCredits => {
                 "Unused rate-limit resets a Codex session account holds."
+            }
+            Self::CodexSessionResetCreditExpiresAt => {
+                "When a Codex session account's earliest available rate-limit reset expires \
+                 (Unix seconds)."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."
