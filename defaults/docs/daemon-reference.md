@@ -2323,8 +2323,15 @@ merge-gate files land without a Judge**, provided the tag is a published,
 non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
 other outcome keeps the `loom:review-requested` lane: a differing byte, a
 rename or removal, an unmapped file or one outside the install set, or a path
-pinned in `.loom/resync-ignore` at the PR head (or an unreadable pin file). The
-Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
+pinned in `.loom/resync-ignore` at the PR head (or an unreadable pin file).
+Two files have no `defaults/` counterpart to compare and are proved on their
+content instead: `.claude/settings.json` must be exactly the installer's hook
+wiring of the base (#16142), and a dated guide — `.loom/CLAUDE.md` or
+`.loom/AGENTS.md`, which the resync re-renders — must be exactly the tag's
+`defaults/.loom/<name>` template rendered with the install date the base file
+records, the resync's own re-rendering (#16368); a guide the PR adds has no
+date to keep and holds. The Repo Skills kind still refuses gate paths.
+Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
 waive against a published release tag, and a gate file that differs from the

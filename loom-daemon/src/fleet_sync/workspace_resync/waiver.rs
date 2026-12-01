@@ -7,10 +7,14 @@
 //! merge-gate paths, if any, are byte-copies of a published release's tag
 //! (#13982), the metadata at the head naming the same version, the tag
 //! existing, a complete file list, and every kept-set file byte-identical
-//! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
-//! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142). Every read that
-//! fails, and every surprise, is `NotEligible`: the proof fails closed.
+//! (blob SHA) to its `defaults/` counterpart at the tag — save two kinds
+//! that have no counterpart to compare: the repo-owned
+//! `.claude/settings.json`, proved to be exactly the installer's hook wiring
+//! (#16142), and the dated guides `.loom/CLAUDE.md` / `.loom/AGENTS.md`,
+//! proved to be exactly the tag's template rendered with the install date the
+//! base file records (#16368), which is what the daemon resync writes. Every
+//! read that fails, and every surprise, is `NotEligible`: the proof fails
+//! closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
 //! `loom-daemon forge resync-waiver`, so the daemon and Champion hold one
@@ -108,6 +112,13 @@ const SETTINGS: &str = ".claude/settings.json";
 /// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
 /// entry it launches is vouched for.
 const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
+
+/// The template of a dated guide under `defaults/`: the same path as the
+/// installed file, which is where the resync stages it from
+/// (`surfaces::dated_guides` names the guides).
+fn guide_template(installed: &str) -> String {
+    format!("defaults/{installed}")
+}
 
 /// Bash-style glob where `*` matches any run of characters (`/` included)
 /// and everything else is literal.
@@ -313,6 +324,9 @@ pub trait Source {
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there.
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
+    /// a file there. `Err` on any other failure.
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
     /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
     /// file there. `Err` on any other failure.
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
@@ -470,6 +484,65 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
         Ok(())
     } else {
         Err(format!("{SETTINGS} is not the installer's hook wiring"))
+    }
+}
+
+/// The dated-guide carve-out (#16368). `.loom/CLAUDE.md` and `.loom/AGENTS.md`
+/// are each rendered from one committed template, with the install date the
+/// installed file records, so no blob compare can vouch for them. The daemon
+/// resync re-renders them that way on every pass (`surfaces::stage_guide`);
+/// here the head must be exactly that output — `surfaces::rerender_guide`,
+/// the function the resync itself calls — for the tag's template over the
+/// base file. The date is the base's and the template is the tag's, so a hand
+/// edit, a changed date, a template the tag does not carry, or a guide the
+/// PR adds (no base to keep the date of) does not match. The render is
+/// `resync-installed.sh`'s own too (a parity test holds the two equal). An
+/// unreadable template, base or head is `Err` as well: the caller holds the
+/// PR.
+fn guide_render(
+    src: &dyn Source,
+    installed: &str,
+    head: &str,
+    base: &str,
+    tag: &str,
+) -> Result<(), String> {
+    use crate::init::payload::surfaces::{rerender_guide, GuideHold};
+    if base.is_empty() {
+        return Err(format!("{installed} unreadable at base"));
+    }
+    let template = guide_template(installed);
+    let Some(base_text) = src
+        .repo_text(installed, base)
+        .map_err(|e| format!("{installed} unreadable at base: {e}"))?
+    else {
+        return Err(format!(
+            "{installed} is absent at base: a guide the PR adds has no install date to keep"
+        ));
+    };
+    let Some(head_text) = src
+        .repo_text(installed, head)
+        .map_err(|e| format!("{installed} unreadable at head: {e}"))?
+    else {
+        return Err(format!("{installed} unreadable at head"));
+    };
+    let Some(tmpl) = src
+        .upstream_text(Kind::Loom, &template, tag)
+        .map_err(|e| format!("{template} unreadable at {tag}: {e}"))?
+    else {
+        return Err(format!("{template} is not a file at {tag}"));
+    };
+    let expected = rerender_guide(&tmpl, &base_text).map_err(|hold| match hold {
+        GuideHold::InstallerOnly(needed) => {
+            format!("{template} at {tag} needs {needed:?}, which only the installer can fill")
+        }
+        GuideHold::NoInstallDate => format!("{installed} at base records no install date"),
+    })?;
+    if expected == head_text {
+        Ok(())
+    } else {
+        Err(format!(
+            "{installed} is not {tag}:{template} rendered with the base's install date"
+        ))
     }
 }
 
@@ -649,6 +722,17 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             record.push((f.filename.clone(), f.sha.clone()));
             continue;
         }
+        // A dated guide is proved on its render the same way; the record pins
+        // the head blob that proof read.
+        if kind == Kind::Loom
+            && crate::init::payload::surfaces::dated_guides().any(|g| g == f.filename)
+        {
+            if let Err(why) = guide_render(src, &f.filename, &pr.head_sha, &pr.base_sha, &tag) {
+                return no(why);
+            }
+            record.push((f.filename.clone(), f.sha.clone()));
+            continue;
+        }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
@@ -743,7 +827,27 @@ pub trait Landing {
     fn merge(&self, number: u32, head: &str) -> Result<(), String>;
 }
 
-/// The waiver record posted as the merge comment.
+/// Every `path` in `paths`, quoted and joined as prose: `` `a` ``, `` `a` and
+/// `b` ``, `` `a`, `b` and `c` ``.
+fn quoted_list(paths: &[&str]) -> String {
+    match paths {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [a, b] => format!("`{a}` and `{b}`"),
+        [head @ .., last] => {
+            let joined = head
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{joined} and `{last}`")
+        }
+    }
+}
+
+/// The record posted as the merge comment. Its "byte-identical" claim covers
+/// only the paths compared by blob; each carve-out is named apart, with how it
+/// was proved instead.
 #[must_use]
 pub fn record_comment(
     tag: &str,
@@ -751,23 +855,39 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
 ) -> String {
-    let (scope, wiring) = if record.iter().any(|(p, _)| p == SETTINGS) {
-        (
-            format!("except `{SETTINGS}` "),
-            format!(
-                "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
-                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-                 and comparing the head with it as JSON, not by blob compare. "
-            ),
-        )
+    let settings = record.iter().any(|(p, _)| p == SETTINGS);
+    let guides: Vec<&str> = crate::init::payload::surfaces::dated_guides()
+        .filter(|g| record.iter().any(|(p, _)| p == g))
+        .collect();
+    let mut apart: Vec<&str> = Vec::new();
+    let mut notes = String::new();
+    if settings {
+        apart.push(SETTINGS);
+        notes.push_str(&format!(
+            "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
+             installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
+             and comparing the head with it as JSON, not by blob compare. "
+        ));
+    }
+    if !guides.is_empty() {
+        apart.extend(guides.iter().copied());
+        notes.push_str(&format!(
+            "{}: no `defaults/` counterpart is a byte copy, because each is exactly the tag's \
+             template rendered with the install date the base file records, as the daemon \
+             resync re-renders it, not by blob compare. ",
+            quoted_list(&guides)
+        ));
+    }
+    let scope = if apart.is_empty() {
+        String::new()
     } else {
-        (String::new(), String::new())
+        format!("except {} ", quoted_list(&apart))
     };
     format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
          (gate_paths_included={gate_paths_included}, files={}).\n\n\
          Every changed file {scope}is byte-identical to its `defaults/` counterpart at the tag \
-         (blob SHA), and checks are green on this head. {wiring}The daemon merges this resync PR \
+         (blob SHA), and checks are green on this head. {notes}The daemon merges this resync PR \
          itself through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of \
          a tag.\n\n\
          ```\n{}```\n",
@@ -909,6 +1029,73 @@ mod glob_tests {
             .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
             .collect::<BTreeSet<_>>();
         assert_eq!(mapped, copied);
+    }
+
+    /// `create_loom_agents_md_if_missing` in `resync-installed.sh` renders a
+    /// guide with `sed`; the carve-out's render (`guide_render`, through
+    /// `surfaces::rerender_guide`) must apply the same substitutions in the
+    /// same order, or the proof would refuse the script's own output. The
+    /// expressions are read from the script, not restated here (#16368).
+    #[test]
+    fn guide_render_mirrors_resync_installed_sed() {
+        use crate::init::payload::surfaces::rerender_guide;
+        let script = include_str!("../../../../defaults/scripts/resync-installed.sh");
+        let body = script
+            .split("create_loom_agents_md_if_missing() {")
+            .nth(1)
+            .expect("create_loom_agents_md_if_missing in resync-installed.sh")
+            .split("\n}\n")
+            .next()
+            .expect("function body");
+        let date = "2026-02-03";
+        // The quoted expression of each `-e`, in order.
+        let exprs: Vec<String> = body
+            .lines()
+            .filter_map(|l| {
+                let rest = l.split_once("-e ")?.1.trim_start();
+                let quote = rest.chars().next()?;
+                if quote != '"' && quote != '\'' {
+                    return None;
+                }
+                let end = rest[1..].find(quote)? + 1;
+                Some(rest[1..end].to_string())
+            })
+            .filter(|e| e.starts_with("s|"))
+            .map(|e| e.replace("${install_date}", date))
+            .collect();
+        assert_eq!(exprs.len(), 3, "{exprs:?}");
+        // Each is `s|from|to|g` with a literal dot at most; apply it as one.
+        let sed = |text: &str, e: &str| -> String {
+            let parts: Vec<&str> = e.splitn(4, '|').collect();
+            assert_eq!((parts[0], parts[3]), ("s", "g"), "{e}");
+            text.replace(&parts[1].replace("\\.", "."), parts[2])
+        };
+        let probe = "# Guide\n\n**Installation Date**: {{INSTALL_DATE}}\n\n\
+                     See [docs](.loom/docs/x.md), [cfg](.github/CONFIGURATION.md) and \
+                     [.loom/CLAUDE.md](.loom/CLAUDE.md).\n\nLast updated: {{INSTALL_DATE}}\n";
+        // The date is the one the installed guide records, as both read it.
+        let existing = "# Guide\n\n**Installation Date**: 2026-02-03\n\nold\n";
+        let by_script = exprs.iter().fold(probe.to_string(), |t, e| sed(&t, e));
+        assert_eq!(rerender_guide(probe, existing).expect("rendered"), by_script);
+        // The shipped templates, both link shapes among them, render the same.
+        for template in [
+            include_str!("../../../../defaults/.loom/AGENTS.md"),
+            include_str!("../../../../defaults/.loom/CLAUDE.md"),
+        ] {
+            let by_script = exprs.iter().fold(template.to_string(), |t, e| sed(&t, e));
+            assert_eq!(rerender_guide(template, existing).expect("rendered"), by_script);
+        }
+        // The guides the carve-out names are exactly the resync's dated ones.
+        assert_eq!(
+            crate::init::payload::surfaces::dated_guides().collect::<Vec<_>>(),
+            vec![".loom/CLAUDE.md", ".loom/AGENTS.md"]
+        );
+        for installed in crate::init::payload::surfaces::dated_guides() {
+            // Their template is the same path under defaults/, as staged.
+            assert_eq!(guide_template(installed), format!("defaults/{installed}"));
+            // And no blob compare maps them: the carve-out is the only way.
+            assert_eq!(strict_upstream_path(installed), None, "{installed}");
+        }
     }
 }
 

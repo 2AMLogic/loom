@@ -717,6 +717,27 @@ fn recorded_install_date_reads_the_rendered_line() {
     assert_eq!(recorded_install_date("no line\n"), None);
 }
 
+/// `rerender_guide` is the one rendering of a dated guide: the resync writes
+/// it and the waiver proof expects it (#16368), so its three outcomes are
+/// pinned here.
+#[test]
+fn rerender_guide_keeps_the_recorded_date_or_names_why_it_cannot() {
+    let existing = rendered_guide("claude", 1, "2025-06-06");
+    assert_eq!(
+        rerender_guide(&guide_template("claude", 2), &existing),
+        Ok(rendered_guide("claude", 2, "2025-06-06"))
+    );
+    assert_eq!(
+        rerender_guide("Version {{LOOM_VERSION}}\n", &existing),
+        Err(GuideHold::InstallerOnly(vec!["{{LOOM_VERSION}}".to_string()]))
+    );
+    assert_eq!(
+        rerender_guide(&guide_template("claude", 2), "no date line\n"),
+        Err(GuideHold::NoInstallDate)
+    );
+    assert_eq!(dated_guides().collect::<Vec<_>>(), vec![".loom/CLAUDE.md", ".loom/AGENTS.md"]);
+}
+
 /// A guide is re-rendered only because its template's one placeholder is
 /// the install date, read back from the installed file. A second placeholder
 /// would make every resync of every repo stop refreshing that guide; fail
