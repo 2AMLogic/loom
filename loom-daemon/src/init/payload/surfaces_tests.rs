@@ -583,6 +583,34 @@ fn guides_installed_with_a_date_line_converge_to_the_template() {
     assert_eq!(diff_paths(&p, &ws), empty());
 }
 
+/// The edge the issue names: a repo that pins a guide in
+/// `.loom/resync-ignore` keeps it, date line and all. The pin is read before
+/// any guide is staged, so a pinned guide is never in the diff, never
+/// written, and never reported as skipped.
+#[test]
+fn a_pinned_guide_is_left_alone_date_line_and_all() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    let dated = "# claude guide rev 1\n\n**Installation Date**: 2025-05-05\n\n\
+                 See [docs](.loom/docs/x.md).\n\nLast updated: 2025-05-05\n";
+    write(&ws.join(".loom/CLAUDE.md"), dated);
+    write(&ws.join(".loom/AGENTS.md"), dated);
+    write(&ws.join(".loom/resync-ignore"), ".loom/CLAUDE.md\n");
+    write(&defaults.join(".loom/CLAUDE.md"), &guide_template("claude", 2));
+    write(&defaults.join(".loom/AGENTS.md"), &guide_template("agents", 2));
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && removed.is_empty(), "{added:?} {removed:?}");
+    assert_eq!(changed, strings(&[".loom/AGENTS.md"]), "the pinned guide is not in the diff");
+    assert_eq!(skipped_paths(&p, &ws), vec![]);
+    resync_workspace_with(&p, &ws).unwrap();
+    assert_eq!(read(&ws.join(".loom/CLAUDE.md")), dated, "pinned: byte for byte as it was");
+    assert_eq!(read(&ws.join(".loom/AGENTS.md")), guide_template("agents", 2));
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
 #[test]
 fn guides_change_only_with_the_template() {
     let tmp = TempDir::new().unwrap();
