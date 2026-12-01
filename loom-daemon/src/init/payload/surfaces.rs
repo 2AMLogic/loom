@@ -646,28 +646,66 @@ fn stage_guide(
             return Ok(false);
         }
     };
-    let blocked = unreproducible_placeholders(&template);
+    let rendered = match rerender_guide(&template, &existing) {
+        Ok(rendered) => rendered,
+        Err(GuideHold::InstallerOnly(blocked)) => {
+            log::warn!(
+                "resync: {} needs {blocked:?}, which only the installer can fill; left as is",
+                template_path.display()
+            );
+            return Ok(false);
+        }
+        Err(GuideHold::NoInstallDate) => {
+            skipped.push(Skipped {
+                path: rel.to_string(),
+                why: SkipReason::NoInstallDate,
+            });
+            return Ok(false);
+        }
+    };
+    fs::write(dst, rendered).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(true)
+}
+
+/// Why a guide cannot be re-rendered exactly from a template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuideHold {
+    /// The template needs a placeholder only the installer can fill.
+    InstallerOnly(Vec<String>),
+    /// The installed guide records no install date to keep.
+    NoInstallDate,
+}
+
+/// The guide `existing` records, re-rendered from `template` with the install
+/// date it already carries: the one rendering of a dated guide. The daemon
+/// resync writes it ([`stage_guide`]) and the resync waiver proof expects it
+/// of a resync PR (#16368), so the two cannot drift. `Err` when it cannot be
+/// done exactly: a template that needs a value only the installer has, or a
+/// guide with no recorded date.
+pub(crate) fn rerender_guide(template: &str, existing: &str) -> Result<String, GuideHold> {
+    let blocked = unreproducible_placeholders(template);
     if !blocked.is_empty() {
-        log::warn!(
-            "resync: {} needs {blocked:?}, which only the installer can fill; left as is",
-            template_path.display()
-        );
-        return Ok(false);
+        return Err(GuideHold::InstallerOnly(blocked));
     }
-    let Some(date) = recorded_install_date(&existing) else {
-        skipped.push(Skipped {
-            path: rel.to_string(),
-            why: SkipReason::NoInstallDate,
-        });
-        return Ok(false);
+    let Some(date) = recorded_install_date(existing) else {
+        return Err(GuideHold::NoInstallDate);
     };
     let metadata = LoomMetadata {
         install_date: date.to_string(),
         ..LoomMetadata::default()
     };
-    let rendered = render_dotloom_guide(&template, None, None, &metadata);
-    fs::write(dst, rendered).map_err(|e| format!("write {}: {e}", dst.display()))?;
-    Ok(true)
+    Ok(render_dotloom_guide(template, None, None, &metadata))
+}
+
+/// The dated guides of [`EXTRA_SURFACES`] ([`Rule::DatedGuide`]), in table
+/// order. Each is rendered from the template of the same path under
+/// `defaults/`, which is where the resync stages it from; the resync waiver
+/// proof names them from here too (#16368).
+pub(crate) fn dated_guides() -> impl Iterator<Item = &'static str> {
+    EXTRA_SURFACES
+        .iter()
+        .filter(|s| s.rule == Rule::DatedGuide)
+        .map(|s| s.path)
 }
 
 /// The list of paths a release retired, inside the payload.

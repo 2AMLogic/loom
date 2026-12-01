@@ -1425,9 +1425,13 @@ It is eligible only when **all** hold, each read live in this pass:
   `defaults/` counterpart — through the surface map in `resync-installed.sh` (`.loom/hooks`,
   `.loom/scripts`, `.loom/docs`, `.loom/runtimes`, `.loom/bin`, `.claude/commands/loom`,
   `.claude/agents`) plus the proof's own mappings for `.loom/roles` (→ `defaults/roles`) and
-  `.agents/skills` (→ `defaults/.agents/skills`, #13665); any other kept-set path, such as
-  `.claude/settings.json`, `.githooks/*` or `.loom/config.json`, has none and holds — and its
-  head blob SHA equals that counterpart's blob SHA at the tag;
+  `.agents/skills` (→ `defaults/.agents/skills`, #13665) — and its head blob SHA equals that
+  counterpart's blob SHA at the tag. Two files with no counterpart are proved on their content
+  instead, under the Loom proof only: `.claude/settings.json` must be exactly the installer's
+  hook wiring of the base (#16142), and a dated guide (`.loom/CLAUDE.md`, `.loom/AGENTS.md`,
+  which only the daemon's strict proof reads, as they are not kept-set) must be exactly the
+  tag's `defaults/.loom/<name>` template rendered with the install date the base file records
+  (#16368). Any other kept-set path, such as `.githooks/*` or `.loom/config.json`, holds;
 - the PR head did not move while it was read.
 
 A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
