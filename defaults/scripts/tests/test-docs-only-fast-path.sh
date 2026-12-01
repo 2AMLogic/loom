@@ -315,7 +315,7 @@ assert_doc_contains "$JUDGE_MD" \
 echo
 echo "--- Load gate (#15236): role prompts keep the decision point, the siblings hold the bodies ---"
 # A column-0 definition, not any mention: #16205's absent-sibling rule (pinned
-# at the end of this suite) names `docs_only_fast_path_plan_check() {` as the
+# at the end of this suite) names `docs_only_fast_path_check() {` as the
 # needle to grep for in a pre-#15236 consumer's installed copy, so a
 # fixed-string lack here would reject the very rule that pin requires. Every
 # extraction helper in this suite anchors on `^fn() {`, so that is the shape
@@ -1283,7 +1283,7 @@ CHAMPION_ABSENT_BLOCK="$(absent_sibling_block "$CHAMPION_PROMPT_MD")"
 
 for prompt in "$JUDGE_PROMPT_MD" "$CHAMPION_PROMPT_MD"; do
     name="$(basename "$prompt")"
-    assert_doc_contains "$prompt" 'docs_only_fast_path_plan_check() {' \
+    assert_doc_contains "$prompt" 'docs_only_fast_path_check() {' \
         "$name absent-sibling rule names the pre-#15236 probe needle"
     assert_doc_contains "$prompt" "$ABSENT_SIBLING_REASON" \
         "$name absent-sibling rule reports the version skew by name"
