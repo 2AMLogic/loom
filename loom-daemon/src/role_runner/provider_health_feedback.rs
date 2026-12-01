@@ -17,10 +17,14 @@
 //! `TOKEN_EXHAUSTED`.
 //!
 //! The account, terminal record and any evidence for releasing a shared
-//! sandbox hold come from the same bounded tick section. The sweep path
-//! uses the same account and terminal-record parsers.
+//! sandbox hold come from the same bounded tick section, read with the same
+//! parsers the sweep path uses; the validate-then-write core is that path's
+//! own — `sweep_registry::apply_codex_terminal_feedback` (#15824).
 
 use super::*;
+// Consumed by the sibling test module only (#15824 moved the validate-then-
+// write core, the production user, into `sweep_registry`).
+#[cfg(test)]
 use crate::tokens_pool::{self, AccountId, AccountProvider};
 
 /// After a role tick exits, feed its own retained log back into the health
@@ -85,69 +89,18 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     let Some(result) = sweep_registry::parse_terminal_result_in(region) else {
         return;
     };
-    if result.provider != AccountProvider::Codex
-        || result.account != expected_account
-        || exit_code.is_some_and(|code| code != result.exit_code)
-    {
-        log::warn!(
-            "role_runner: ignored mismatched Codex terminal feedback for role={}",
-            admission.role
-        );
-        return;
-    }
-    // #14121: a v3 terminal record names the pinned model the adapter dropped
-    // before exec (spawn-codex.sh's ChatGPT-plan guard). Surface it here so a
-    // configured-but-ignored model is visible in the daemon log without
-    // reading the adapter's own WARN lines.
-    if let Some(requested) = &result.requested_model {
-        log::warn!(
-            "role_runner: spawn-codex dropped the pinned model '{requested}' before exec (issue #14121); the step ran on the profile's default model"
-        );
-    }
-    // #14141: a v4 record names the effort and service tier the adapter
-    // actually applied; log them so a configured-but-ignored speed setting is
-    // visible next to the account-health outcome. Informational only.
-    if result.effort.is_some() || result.tier.is_some() {
-        log::info!(
-            "role_runner: spawn-codex applied effort={} tier={} for role={}",
-            result.effort.as_deref().unwrap_or("none"),
-            result.tier.as_deref().unwrap_or("none"),
-            admission.role
-        );
-    }
-    let id = AccountId {
-        provider: result.provider,
-        name: result.account,
-    };
-    // #8539: the provider's own reset horizon, when its refusal named one —
-    // the same gate the sweep path applies, from the one function that owns it.
-    let reset_at = tokens_pool::codex_reset::exhaustion_reset_horizon_in(region, result.category);
-    tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
-    // #9013 item 4: captured *before* the persist call — see
-    // `pool_marks::record_codex` for why the sticky `ReauthRequired` hold
-    // makes this ordering matter.
-    let already_reauth_required = tokens_pool::account_health(workspace_root, &id)
-        .ok()
-        .flatten()
-        .is_some_and(|health| health.reason == tokens_pool::HealthReason::ReauthRequired);
-    match tokens_pool::record_terminal_for_model_with_reset(
+    sweep_registry::apply_codex_terminal_feedback(
         workspace_root,
-        &id,
-        result.category,
-        result.model.as_deref(),
-        reset_at,
-        "spawn-codex:v1",
-    ) {
-        // #8931: the reason-classified mark, emitted only once persisted.
-        Ok(()) => crate::observability::ops::pool_marks::record_codex(
-            result.category,
-            already_reauth_required,
-        ),
-        Err(error) => log::warn!(
-            "role_runner: failed to persist Codex terminal feedback for role={}: {error}",
-            admission.role
-        ),
-    }
+        &result,
+        region,
+        &expected_account,
+        exit_code,
+        "role_runner",
+        &format!("role={}", admission.role),
+        // #14455 scoped the role-tick seat hold to its own follow-up: a
+        // tick whose sandbox ran nothing records health but holds no seat.
+        |_| {},
+    );
 }
 
 /// The native-runtime half (#8424 item 1): ingest this tick's own region of

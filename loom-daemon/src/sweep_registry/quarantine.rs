@@ -2542,6 +2542,10 @@ exit 0
 /// because it is this module's extracted half, not a new peer subsystem.
 #[path = "provider_health_feedback.rs"]
 mod provider_health_feedback;
+// The shared Codex validate-then-write core, reachable as
+// `sweep_registry::apply_codex_terminal_feedback` for the role-tick seam
+// (#15824) — the same one-level re-export `crash_signals`' parsers get.
+pub(crate) use provider_health_feedback::apply_codex_terminal_feedback;
 
 #[cfg(test)]
 #[path = "quarantine_empty_pool_tests.rs"]
