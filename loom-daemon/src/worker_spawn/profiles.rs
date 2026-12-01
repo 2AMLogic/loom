@@ -1648,6 +1648,63 @@ mod tests {
         });
     }
 
+    /// #16149: the billing class of the fleet's glm-5.4 launch. The
+    /// `modelProfileOverrides` model change keeps the bundled `billing:
+    /// subscription`, so a glm-5.4 run classifies `subscription` exactly like
+    /// the glm-5.3 run it replaced — the swap is NOT where the issue's `api`
+    /// and `unknown` rows come from. The three paths that do say `api` or
+    /// `unknown` for a z.ai profile (#10749's classification) are pinned
+    /// beside it: an LLM-gateway route (#9473 — always `api`/`api-key`,
+    /// because the daemon cannot see which key the gateway holds), a
+    /// `runtimes.modelProfiles` wholesale copy that drops `billing` (the
+    /// documented credentialed-is-metered default → `api`), and such a copy
+    /// with no `credentialEnv` either (`unknown` — never guessed). The fourth
+    /// source, a usage span whose launches disagree or are unstamped, is
+    /// `LlmBilling::agreed` → `unknown` (pinned in `llm_billing_tests.rs`).
+    #[test]
+    fn a_glm_5_4_override_launch_bills_subscription_except_on_the_two_api_paths() {
+        with_no_profile_env(|| {
+            let options = Options {
+                profile: Some("zai-full".into()),
+                ..Options::default()
+            };
+            let overridden = overrides(serde_json::json!({"zai-full": {"model": "glm-5.4"}}));
+            let selection = select("opencode", &options, &overridden).unwrap();
+            assert_eq!(selection.model, "glm-5.4");
+            for source in ["pool", "env", "none"] {
+                let billing = super::super::native_llm_billing(&selection, &overridden, source);
+                assert_eq!(billing.billing, "subscription", "{source}");
+                assert_eq!(billing.profile.as_deref(), Some("zai-full"), "{source}");
+            }
+            let gateway = super::super::native_llm_billing(&selection, &overridden, "gateway");
+            assert_eq!(gateway.billing, "api");
+            assert_eq!(gateway.credential_kind.as_deref(), Some("api-key"));
+
+            let copied = serde_json::json!({"runtimes": {"modelProfiles": {"zai-full": {
+                "model": "glm-5.4",
+                "providers": {"opencode": "zai-coding-plan"},
+                "credentialEnv": "ZAI_API_KEY"
+            }}}});
+            let selection = select("opencode", &options, &copied).unwrap();
+            let billing = super::super::native_llm_billing(&selection, &copied, "pool");
+            assert_eq!(billing.billing, "api");
+            assert_eq!(billing.credential_kind.as_deref(), Some("api-key"));
+            assert_eq!(billing.profile.as_deref(), Some("zai-full"));
+
+            // The same copy minus the credential: nothing establishes how it
+            // is billed, so it says `unknown` rather than guessing a class.
+            let credentialless = serde_json::json!({"runtimes": {"modelProfiles": {"zai-full": {
+                "model": "glm-5.4",
+                "providers": {"opencode": "zai-coding-plan"}
+            }}}});
+            let selection = select("opencode", &options, &credentialless).unwrap();
+            let billing = super::super::native_llm_billing(&selection, &credentialless, "pool");
+            assert_eq!(billing.billing, "unknown");
+            assert_eq!(billing.credential_kind, None);
+            assert_eq!(billing.profile.as_deref(), Some("zai-full"));
+        });
+    }
+
     #[test]
     fn an_override_never_lifts_the_bundled_excluded_roles() {
         with_no_profile_env(|| {

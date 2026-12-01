@@ -8,7 +8,7 @@ use crate::comment_trust::TrustPolicy;
 use crate::forge_identity::FleetLogins;
 use crate::operator_decision::render::compose_body;
 use crate::operator_decision::resolution::{
-    candidates, current, digest_option, render_comment, Effect, Evidence, Resolution,
+    candidates, current, digest_option, render_comment, Effect, Evidence, Resolution, Via,
 };
 use crate::operator_decision::{Decision as Ranked, DecisionOption};
 use serde_json::{json, Value};
@@ -63,6 +63,7 @@ fn resolution_for(body: &str, option: &str, effect: Effect) -> Resolution {
         option: option.into(),
         option_digest: digest_option(o),
         effect,
+        via: None,
     }
 }
 
@@ -115,6 +116,28 @@ fn a_verified_operator_approval_proceeds_and_leaves_the_record_intact() {
         let rec = d.record.unwrap();
         assert!(rec.deliberate && rec.reversal && rec.verdict == record::Verdict::OperatorDecision);
     }
+}
+
+/// #16032: a receipt recorded from an attended session opens the gate like a
+/// typed one — `via=` changes who confirmed, not what was confirmed — and a
+/// malformed `via=` is a malformed operator record.
+#[test]
+fn a_session_receipt_verifies_and_a_malformed_via_blocks() {
+    let b = issue_body();
+    let mut r = resolution_for(&b, "keep", Effect::Proceed);
+    r.via = Some(Via::AttendedSession {
+        round: "20261126-r21".into(),
+        question: "r21-od1".into(),
+    });
+    let c = render_comment(&r, "Option keep");
+    let d = gate(&b, &["loom:hermit"], &[rest("rjwalters", "User", "OWNER", &c)]);
+    assert_eq!(d.exit_code, exit::PROCEED, "{:?}", d.resolution);
+    assert_eq!(d.outcome, Outcome::Proceed);
+
+    let bad = c.replace("question=r21-od1", "question=");
+    let d = gate(&b, &["loom:hermit"], &[rest("rjwalters", "User", "OWNER", &bad)]);
+    assert_eq!(d.exit_code, exit::ROUTE_OPERATOR);
+    assert_eq!(d.resolution.unwrap().status.token(), "malformed");
 }
 
 #[test]

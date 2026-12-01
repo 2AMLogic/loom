@@ -423,6 +423,87 @@ assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the p
 assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
     "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
 
+# --- #16138: pcm_blank() + segment trim stay linear on single-line substitution bodies ---
+PC_BLANK_AWK=$(sed -n '/^    function pcm_blank(/,/^    }$/p' "$GUARD")
+assert_pcm_blank() {
+    local desc="$1" input="$2" from="$3" to="$4" expected="$5" got
+    got=$(awk -v s="$input" -v f="$from" -v e="$to" "$PC_BLANK_AWK"'
+        BEGIN { printf "%s", pcm_blank(s, f + 0, e + 0) }
+    ')
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$expected" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc (expected '$expected', got '$got')"
+    fi
+}
+assert_pcm_blank "pcm_blank: empty range (to < from) returns input unchanged" "abcdef" 4 2 "abcdef"
+assert_pcm_blank "pcm_blank: range of length 1 blanks that byte" "abcdef" 3 3 "ab def"
+assert_pcm_blank "pcm_blank: range at start of string" "abcdef" 1 3 "   def"
+assert_pcm_blank "pcm_blank: range at end of string" "abcdef" 4 6 "abc   "
+assert_pcm_blank "pcm_blank: whole string of non-power-of-two length" "abcdefg" 1 7 "       "
+
+_pc_40k=$(printf '%*s' 40960 '' | tr ' ' a)
+_pc_blank_40k=$(awk -v body="$_pc_40k" "$PC_BLANK_AWK"'
+    BEGIN {
+        s = "pre<" body ">suf"
+        r = pcm_blank(s, 5, 4 + length(body))
+        nonsp = r; gsub(/ /, "", nonsp)
+        printf "%d:%s", length(r), nonsp
+    }
+')
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_blank_40k" == "40968:pre<>suf" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: pcm_blank: 40 KB interior range preserves length and bounds"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: pcm_blank: 40 KB interior range (got '$_pc_blank_40k')"
+fi
+
+assert_deny_env "empty substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_REPO"
+assert_allow_env "empty substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_WT"
+assert_deny_env "1-byte substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$(:)"; git commit -m z' "$PC_REPO"
+assert_deny_env "blank-padded and empty segments around substitution still deny primary commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_REPO"
+assert_allow_env "blank-padded and empty segments around substitution still allow worktree commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_WT"
+assert_deny_env "40 KB single-line substitution body before primary commit is denied (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_REPO"
+assert_allow_env "40 KB single-line substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_WT"
+
+# Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
+# pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
+# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
+# regression without flaking under CI load.
+_pc_100k=$(printf '%*s' 102400 '' | tr ' ' a)
+_pc_100k_out="$PC_REGISTRY_DIR/pcm-100k.out"
+rm -f "$_pc_100k_out"
+make_input "echo \"\$(${_pc_100k})\"; git commit -m z" "$PC_REPO" > "$PC_REGISTRY_DIR/pcm-100k.in"
+env LOOM_SWEEP_ID=step-builder-1-1 "$GUARD" < "$PC_REGISTRY_DIR/pcm-100k.in" > "$_pc_100k_out" 2>&1 &
+_pc_100k_pid=$!
+_pc_100k_timed_out=1
+for ((_pc_i = 0; _pc_i < 100; _pc_i++)); do
+    if ! kill -0 "$_pc_100k_pid" 2>/dev/null; then
+        _pc_100k_timed_out=0
+        break
+    fi
+    sleep 0.1
+done
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_100k_timed_out" -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$_pc_100k_out" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+else
+    pkill -P "$_pc_100k_pid" 2>/dev/null || true
+    kill "$_pc_100k_pid" 2>/dev/null || true
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+fi
+wait "$_pc_100k_pid" 2>/dev/null || true
+rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
+unset _pc_40k _pc_blank_40k _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
 assert_allow_env "git checkout \"<quoted pathspec>\" is allowed" "$AGENT" 'git checkout "*.md"' "$PC_REPO"
@@ -994,6 +1075,178 @@ EOF" "$PC_REPO"
 assert_deny_env "create-issue.sh: heredoc fed to bash executes" "$AGENT" \
     "bash <<'EOF'
 ./.loom/scripts/create-issue.sh --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+# --- #16098: the judge.md approval spelling, with double-quoted variables ------
+# Same state as the #15504 block above. judge.md writes every approval as
+# `post-verdict.sh <number> approved "$VERDICT_SHA" --review-started
+# "$REVIEW_STARTED" --issue-body-sha "<N>=$ISSUE_HASH_N"`, because a Judge
+# captures those values at review start, and #15504 admitted literals only --
+# so the prescribed spelling was still denied in a primary checkout during an
+# agent step. Inside double quotes a BARE name performs no substitution, no
+# word splitting and no globbing, so it is admitted in the four value
+# positions of the verdict opener and nowhere else; the deny rows below pin
+# every neighbouring spelling that could execute back to deny.
+vq='./.loom/scripts/post-verdict.sh'
+vq_body="git checkout nosuchref
+EOF"
+assert_allow_env "verdict variable: --review-started takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --review-started takes a braced double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: the judge.md approval spelling in every value position" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: braced variables, a variable PR number and a variable issue number" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\${REVIEW_STARTED}\" --issue-body-sha \"\$N=\${ISSUE_HASH_N}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$ISSUE_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha mixes a variable number with a literal hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$N=0123456789abcdef\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a variable sha on its own" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: variable flag values in either order, --issue-body-sha repeating" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$ISSUE_HASH_7\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"8=\$ISSUE_HASH_8\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: literal and variable values side by side" "$AGENT" \
+    "$vq 1 approved abc --review-started $verdict_ts --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: changes-requested with variable values" "$AGENT" \
+    "$vq 1 changes-requested \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: without the leading ./" "$AGENT" \
+    ".loom/scripts/post-verdict.sh \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a name may begin with an underscore and carry digits" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$_REVIEW_STARTED_1\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a cat file-write block may follow the variable-valued opener" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body
+cat > $PC_WT/examples.md <<'EOF'
+git commit -m x
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backtick substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-\$(git checkout nosuchref)}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an array subscript carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED[\$(git checkout nosuchref)]}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backticks adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after a braced variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: arithmetic expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$((1+1))\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the positional sha" "$AGENT" \
+    "$vq 1 approved \"\$(git checkout nosuchref)\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the PR number" "$AGENT" \
+    "$vq \"\$(git checkout nosuchref)\" approved abc --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution inside --issue-body-sha" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \$REVIEW_STARTED --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in the positional sha" "$AGENT" \
+    "$vq 1 approved \$VERDICT_SHA --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+# The masker requires the verdict opener to be the first non-blank line, so no
+# assignment in the same command can establish an admitted variable -- with or
+# without a live substitution on that earlier line.
+assert_deny_env "verdict variable: an assignment on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=$verdict_ts
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment carrying command substitution on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=\$(git checkout nosuchref)
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment prefix on the opener line" "$AGENT" \
+    "REVIEW_STARTED=x $vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-variable double-quoted timestamp" "$AGENT" \
+    "$vq 1 approved abc --review-started \"not-a-ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a double-quoted RFC 3339 timestamp is not a variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"$verdict_ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-hex --issue-body-sha composite" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=zzzz\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an --issue-body-sha composite with an empty hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an indirect expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${!REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a length expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${#REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier without command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-x}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a variable in a flag name" "$AGENT" \
+    "$vq 1 approved abc \"\$FLAG\" x --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a blank inside the quotes" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED \" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: two quoted variables glued together" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\"\"\$X\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: '<' after the variable name" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED<<\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: --body-file takes a variable, not stdin" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file \"\$BODY\" <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: commit chained on the opener line" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: checkout after the heredoc terminator" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted heredoc delimiter" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+# The allowance is scoped to the verdict opener: the issue-filing and file-write
+# openers take literal words only, as before.
+assert_deny_env "gh issue create: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "gh issue create --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "cat: a double-quoted variable target stays outside the allowance" "$AGENT" \
+    "cat > \"\$NOTES\" <<'EOF'
 git checkout nosuchref
 EOF" "$PC_REPO"
 

@@ -569,6 +569,26 @@ fn the_resolved_mode_is_announced_on_each_change() {
 // worker's fleet sidecar.
 // -----------------------------------------------------------------
 
+/// How long a heartbeat answer's asynchronous apply gets to land. The
+/// apply runs on a blocking-pool thread and fsyncs twice, which a loaded
+/// runner can hold past any round-trip-sized budget (#16263); the poll
+/// below still returns the instant the file appears.
+const APPLY_LANDING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll `probe` every 20 ms until it yields, for at most `timeout`.
+fn wait_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A captain that publishes one snapshot row on every heartbeat answer.
 fn probing() -> TestServer {
     TestServer::start(|path, _| match path {
@@ -611,24 +631,17 @@ fn a_snapshot_on_the_heartbeat_answer_becomes_the_fleet_sidecar() {
     on_reaper_tick(root.path(), &[]);
     server.wait_for(proto::HEARTBEAT_PATH, 1);
 
-    // The answer is applied asynchronously; the sidecar
-    // appears within one heartbeat round-trip.
     let sidecar = root
         .path()
         .join(".loom")
         .join("tokens")
         .join(".fleet_probe.json");
-    let mut seen = None;
-    for _ in 0..50 {
-        if let Some(snapshot) = crate::tokens_pool::fleet_probe::read_sidecar(
+    let snapshot = wait_until(APPLY_LANDING_TIMEOUT, || {
+        crate::tokens_pool::fleet_probe::read_sidecar(
             root.path().join(".loom").join("tokens").as_path(),
-        ) {
-            seen = Some(snapshot);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let snapshot = seen.unwrap_or_else(|| {
+        )
+    })
+    .unwrap_or_else(|| {
         panic!("the fleet sidecar never landed at {}", sidecar.display());
     });
     assert_eq!(
@@ -719,15 +732,8 @@ fn a_hold_on_the_heartbeat_answer_lands_in_account_health() {
     on_reaper_tick(root.path(), &[]);
     server.wait_for(proto::HEARTBEAT_PATH, 1);
 
-    let mut seen = None;
-    for _ in 0..50 {
-        if let Some(entry) = held_record(root.path(), "agent-9") {
-            seen = Some(entry);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let entry = seen.expect("the fleet hold never landed in account-health.json");
+    let entry = wait_until(APPLY_LANDING_TIMEOUT, || held_record(root.path(), "agent-9"))
+        .expect("the fleet hold never landed in account-health.json");
     assert_eq!(entry.reason, crate::tokens_pool::health::HealthReason::PlanExhausted);
     assert!(entry
         .cooldown_until
@@ -853,13 +859,8 @@ fn holds_fan_out_over_registered_roots_not_the_host_root() {
     assert_eq!(beats[0]["codex_holds"][0]["name"], "agent-3");
 
     let wait_for_hold = |root: &Path| {
-        for _ in 0..100 {
-            if held_record(root, "agent-9").is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("fleet hold did not reach {}", root.display());
+        wait_until(APPLY_LANDING_TIMEOUT, || held_record(root, "agent-9"))
+            .unwrap_or_else(|| panic!("fleet hold did not reach {}", root.display()));
     };
     wait_for_hold(ws_a.path());
     assert!(held_record(ws_b.path(), "agent-9").is_none());
