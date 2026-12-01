@@ -16,9 +16,11 @@
 //! looked spawnable no matter how many times it had already died on
 //! `TOKEN_EXHAUSTED`.
 //!
-//! The account, terminal record and any evidence for releasing a shared
-//! sandbox hold come from the same bounded tick section. The sweep path
-//! uses the same account and terminal-record parsers.
+//! The account, terminal record and the sandbox hold's evidence — the
+//! refusal that arms a seat, the command that releases it — come from the
+//! same bounded tick section. The sweep path uses the same account and
+//! terminal-record parsers, and arms and releases the seat hold at its own
+//! seam the same way (`sweep_registry::provider_health_feedback`).
 
 use super::*;
 use crate::tokens_pool::{self, AccountId, AccountProvider};
@@ -122,6 +124,34 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     // #8539: the provider's own reset horizon, when its refusal named one —
     // the same gate the sweep path applies, from the one function that owns it.
     let reset_at = tokens_pool::codex_reset::exhaustion_reset_horizon_in(region, result.category);
+    // #14455/#14500: a sandbox that ran nothing holds THIS seat, as a sweep's
+    // does — not the account's credentials. The host-wide hold `sandbox_noop`
+    // arms only routes the preference walk, which a Codex-pinned role never
+    // reaches, so without the seat hold its next tick could draw the same
+    // broken seat again. The next draw passes the seat over (in-process walk
+    // and the `tokens select` child alike, through the shared profile) until
+    // the hold ages out, a tick on it succeeds, or an operator restarts its
+    // session. `id` is the account the guards above verified, so a stale or
+    // mismatched record can never hold a seat this tick did not use.
+    if result.category == tokens_pool::TerminalClassification::SandboxUnavailable {
+        let secs = crate::runtime_preference::sandbox_hold::hold_secs();
+        let now = crate::script_helpers::now_epoch_secs();
+        match tokens_pool::sandbox_seat_hold::hold_seat(workspace_root, &id, secs, now) {
+            Ok(true) => log::warn!(
+                "role_runner: role={} ran no tool call on Codex seat {}: sandbox unavailable, \
+                 seat held {secs}s (#14455)",
+                admission.role,
+                id.name
+            ),
+            Ok(false) => {}
+            Err(error) => log::warn!(
+                "role_runner: failed to hold Codex seat {} after role={}'s sandbox refused every \
+                 command: {error} (#14455)",
+                id.name,
+                admission.role
+            ),
+        }
+    }
     tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
     // #9013 item 4: captured *before* the persist call — see
     // `pool_marks::record_codex` for why the sticky `ReauthRequired` hold

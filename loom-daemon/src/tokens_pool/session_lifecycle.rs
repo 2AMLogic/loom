@@ -1568,6 +1568,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
     /// and held — then records the workspace/image it ended up with
     /// ([`session_hold`], issue #10453). Failing to write that record only
     /// warns: the container is up and unheld, which is what was asked for.
+    ///
+    /// A successful start also releases the seat's sandbox hold
+    /// ([`super::sandbox_seat_hold`], #14500), and only a successful one: the
+    /// hold outlives a start that fails, since a container that did not come
+    /// up changed nothing. Only this operator path releases it — the
+    /// reconciler's [`Self::start_unless_held`] brings a container back on
+    /// its own, which is no statement about the sandbox.
     pub fn start_with_workspace(
         &self,
         name: &str,
@@ -1589,6 +1596,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
                 "session {name:?} is running, but its workspace/image could not be recorded \
                  ({e:#}); if it is recreated after a daemon restart, the reconciler will \
                  guess the workspace"
+            );
+        }
+        if let Err(e) = super::sandbox_seat_hold::clear(&self.workspace, &account.id) {
+            log::warn!(
+                "session {name:?} is running, but its sandbox seat hold could not be released \
+                 ({e:#}); the seat stays passed over until the hold ages out or a dispatch on \
+                 it runs a command"
             );
         }
         Ok(status)
