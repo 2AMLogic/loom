@@ -39,6 +39,11 @@
 //!   which an unauthenticated home also produces, so that is checked first.
 //!
 //! Nothing secret is read or emitted: no token, no email, no raw reply body.
+//!
+//! The probe is not the only program run this way: the reset-credit consume
+//! (#16348, [`super::codex_reset_credit`]) goes through the same framing
+//! (`framed`) and the same ownership rule (`run_program`), so a
+//! session-managed profile is never consumed host-directly either.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -84,15 +89,33 @@ pub fn background_probe_script() -> String {
 }
 
 fn script(rate_limit_params: &str) -> String {
+    framed(&[
+        r#"{"jsonrpc":"2.0","id":2,"method":"account/read","params":{}}"#,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{rate_limit_params}}}"#
+        ),
+    ])
+}
+
+/// One whole app-server program: `initialize`, `initialized`, then each of
+/// `requests` — already-serialized JSON-RPC lines, `id` 2 onward — in order,
+/// with stdin held open for [`STDIN_HOLD_SECS`]. The framing every program
+/// the daemon runs shares: the probe ([`probe_script`]) and the reset-credit
+/// consume (#16348). Each line is a single-quoted shell word, so a request
+/// must never carry a `'`.
+pub(crate) fn framed(requests: &[&str]) -> String {
+    let mut lines = vec![
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"clientInfo":{{"name":"loom-daemon-probe","version":"{}"}}}}}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#.to_string(),
+    ];
+    lines.extend(requests.iter().map(ToString::to_string));
+    let quoted: Vec<String> = lines.iter().map(|line| format!("'{line}'")).collect();
     format!(
-        "(printf '%s\\n' \
-         '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"clientInfo\":{{\"name\":\"loom-daemon-probe\",\"version\":\"{version}\"}}}}}}' \
-         '{{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{{}}}}' \
-         '{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/read\",\"params\":{{}}}}' \
-         '{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":{rate}}}'; \
-         sleep {hold}) | codex -s read-only -a never app-server 2>/dev/null",
-        version = env!("CARGO_PKG_VERSION"),
-        rate = rate_limit_params,
+        "(printf '%s\\n' {}; sleep {hold}) | codex -s read-only -a never app-server 2>/dev/null",
+        quoted.join(" "),
         hold = STDIN_HOLD_SECS,
     )
 }
@@ -178,25 +201,39 @@ pub(super) fn session_error(err: &anyhow::Error, operation: &str) -> ProbeOutcom
     ProbeOutcome::SessionProbeError(format!("{operation}: {kind}"))
 }
 
-/// How a probe program is run. Split out so tests can prove the ownership
-/// rule (a session-managed profile never reaches [`ProbeTransport::host`]).
+/// How an app-server program is run. Split out so tests can prove the
+/// ownership rule (a session-managed profile never reaches
+/// [`ProbeTransport::host_program`]).
 pub trait ProbeTransport {
     /// Check executable availability once before inspecting session profiles.
     fn check_runtime(&self) -> Result<()> {
         Ok(())
     }
 
-    /// Run the probe host-directly with `CODEX_HOME=profile`.
-    fn host(&self, profile: &Path) -> Result<ExecOutput>;
-    /// Run the probe inside `container`. `Ok(None)` = no probe was possible
-    /// (the container is missing or stopped). Spawn errors remain typed.
-    fn container(&self, container: &str) -> Result<Option<ExecOutput>>;
+    /// Run the probe ([`probe_script`]) host-directly with `CODEX_HOME=profile`.
+    fn host(&self, profile: &Path) -> Result<ExecOutput> {
+        self.host_program(profile, &probe_script())
+    }
+    /// Run the probe ([`probe_script`]) inside `container`. `Ok(None)` = no
+    /// probe was possible (the container is missing or stopped). Spawn errors
+    /// remain typed.
+    fn container(&self, container: &str) -> Result<Option<ExecOutput>> {
+        self.container_program(container, &probe_script())
+    }
     /// [`Self::container`] for the daemon's background sampling (#15292),
     /// which reads the reset-credit count and the earliest expiry of an
     /// `available` credit from the same reply (#16308).
     fn container_background(&self, container: &str) -> Result<Option<ExecOutput>> {
         self.container(container)
     }
+
+    /// Run one whole app-server `program` — [`probe_script`], or a sibling
+    /// such as the reset-credit consume (#16348) — host-directly with
+    /// `CODEX_HOME=profile`.
+    fn host_program(&self, profile: &Path, program: &str) -> Result<ExecOutput>;
+    /// [`Self::host_program`] inside `container`. `Ok(None)` = nothing ran
+    /// (the container is missing or stopped). Spawn errors remain typed.
+    fn container_program(&self, container: &str, program: &str) -> Result<Option<ExecOutput>>;
 }
 
 /// The real transport: `sh -c` on the host, `docker exec` via the session
@@ -210,20 +247,18 @@ impl ProbeTransport for ProcessProbeTransport {
         ProcessContainerRunner::run_capture(&["--version"]).map(|_| ())
     }
 
-    fn host(&self, profile: &Path) -> Result<ExecOutput> {
+    fn container_background(&self, container: &str) -> Result<Option<ExecOutput>> {
+        self.container_program(container, &background_probe_script())
+    }
+
+    fn host_program(&self, profile: &Path, program: &str) -> Result<ExecOutput> {
         let mut command = Command::new("sh");
-        command
-            .args(["-c", &probe_script()])
-            .env("CODEX_HOME", profile);
+        command.args(["-c", program]).env("CODEX_HOME", profile);
         run_bounded(command)
     }
 
-    fn container(&self, container: &str) -> Result<Option<ExecOutput>> {
-        exec_in_container(container, &probe_script())
-    }
-
-    fn container_background(&self, container: &str) -> Result<Option<ExecOutput>> {
-        exec_in_container(container, &background_probe_script())
+    fn container_program(&self, container: &str, program: &str) -> Result<Option<ExecOutput>> {
+        exec_in_container(container, program)
     }
 }
 
@@ -242,6 +277,34 @@ fn exec_in_container(container: &str, script: &str) -> Result<Option<ExecOutput>
     Ok(Some(out))
 }
 
+/// Run one app-server `program` for `name`'s profile under ADR-0017's
+/// ownership rule: inside the session container for a session-managed
+/// profile, host-directly otherwise. `Err` carries why nothing could be read:
+/// the container is missing or stopped, the runtime could not start, or
+/// inspect/exec itself failed — that last one being the case a program that
+/// *acts* (the consume, #16348) cannot take as "nothing was sent". The raw
+/// output comes back with its `unavailable` and `timed_out` flags for the
+/// caller to interpret: a program that overran its bound means something
+/// different to a read than to a spend.
+pub(crate) fn run_program<T: ProbeTransport + ?Sized>(
+    transport: &T,
+    name: &str,
+    profile: &Path,
+    program: &str,
+) -> Result<ExecOutput, ProbeOutcome> {
+    if session_lifecycle::is_session_managed(profile) {
+        match transport.container_program(&session_lifecycle::container_name(name), program) {
+            Ok(Some(out)) => Ok(out),
+            Ok(None) => Err(ProbeOutcome::SessionUnavailable),
+            Err(err) => Err(session_error(&err, "inspect/exec")),
+        }
+    } else {
+        transport
+            .host_program(profile, program)
+            .map_err(|_| ProbeOutcome::Failed("host_probe_error"))
+    }
+}
+
 /// Probe one account, honoring ADR-0017's ownership rule, and keep the whole
 /// reading: the quota outcome beside the login verdict, the reset-credit
 /// count and the earliest expiry of an `available` credit, which
@@ -252,17 +315,9 @@ pub fn probe_account_reading<T: ProbeTransport + ?Sized>(
     profile: &Path,
     now: DateTime<Utc>,
 ) -> SeatReading {
-    let run = if session_lifecycle::is_session_managed(profile) {
-        match transport.container(&session_lifecycle::container_name(name)) {
-            Ok(Some(out)) => out,
-            Ok(None) => return SeatReading::from_outcome(ProbeOutcome::SessionUnavailable),
-            Err(err) => return SeatReading::from_outcome(session_error(&err, "inspect/exec")),
-        }
-    } else {
-        match transport.host(profile) {
-            Ok(out) => out,
-            Err(_) => return SeatReading::from_outcome(ProbeOutcome::Failed("host_probe_error")),
-        }
+    let run = match run_program(transport, name, profile, &probe_script()) {
+        Ok(run) => run,
+        Err(outcome) => return SeatReading::from_outcome(outcome),
     };
     if run.unavailable {
         return SeatReading::from_outcome(ProbeOutcome::Failed("codex_cli_unavailable"));

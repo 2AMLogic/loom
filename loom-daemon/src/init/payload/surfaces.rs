@@ -225,12 +225,13 @@ pub(super) fn records_ownership(path: &str) -> bool {
 }
 
 /// May the manifest prune drop `path` from `installed_files` once its file
-/// is gone and the payload no longer ships it (#16309)? The surfaces a resync
-/// records ownership of, less two it never prunes an already-absent entry of,
-/// as in `resync-installed.sh`'s prune: a marker-gated skill, whose proof of
-/// being Loom's (the marker) went with the file, and a guide, which the shell
-/// prune leaves to a reinstall.
-pub(super) fn manifest_prune_eligible(path: &str) -> bool {
+/// is gone and the resync stages nothing for it (#16309)? The surfaces a
+/// resync records ownership of, less two it never prunes an already-absent
+/// entry of, as in `resync-installed.sh`'s prune: a marker-gated skill, whose
+/// proof of being Loom's (the marker) went with the file, and a guide, which
+/// the shell prune leaves to a reinstall. `pub(crate)` for the
+/// prune-eligibility parity test, like [`EXTRA_SURFACES`].
+pub(crate) fn manifest_prune_eligible(path: &str) -> bool {
     records_ownership(path)
         && !EXTRA_SURFACES.iter().any(|s| {
             matches!(s.rule, Rule::MarkerGatedSkills | Rule::Guide) && within(path, s.path)
