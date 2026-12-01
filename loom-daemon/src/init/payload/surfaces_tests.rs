@@ -2,7 +2,7 @@
 //! workspaces only: a small synthetic `defaults/` per case, plus guards that
 //! read the real templates and retired list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -318,6 +318,105 @@ fn retired_sweep_removes_unrecorded_files_and_respects_pins_and_symlinks() {
     assert_eq!(read(&elsewhere), "outside\n");
     assert!(ws.join(".loom/scripts/stray.sh").exists());
     assert!(tmp.path().join("escape.sh").exists());
+}
+
+/// Every `installed_files` entry names a file in the workspace. The list is
+/// deletion evidence (#14012), so an entry with nothing behind it is the
+/// phantom #16132 reports.
+fn assert_every_recorded_file_exists(ws: &Path) {
+    let missing: Vec<String> = installed_files(ws)
+        .into_iter()
+        .filter(|p| !ws.join(p).is_file())
+        .collect();
+    assert!(missing.is_empty(), "installed_files names nothing on disk: {missing:?}");
+}
+
+/// #16132, measured at `origin/main` before any code change. The reported
+/// shape is an `installed_files` entry with no file behind it, for a path on
+/// `.loom-retired.list`. A retired entry can only reach `installed_files`
+/// through `diff.added`, so the payload must ship it, and `apply` writes every
+/// path it records. So the file is installed like any other the payload ships
+/// (`sweep_retired` leaves a shipped path alone: a list that still names an
+/// un-retired file must not delete it on every resync) and the entry has its
+/// file. The daemon's extension produces no phantom.
+#[test]
+fn a_retired_entry_the_payload_also_ships_is_written_and_recorded_together() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(&defaults.join("scripts/leftover.sh"), "#!/bin/sh\nleftover\n");
+    write(
+        &defaults.join(RETIRED_LIST),
+        &format!("scripts/leftover.sh\n{}", read(&defaults.join(RETIRED_LIST))),
+    );
+    assert!(!ws.join(".loom/scripts/leftover.sh").exists());
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert_eq!(added, strings(&[".loom/scripts/leftover.sh"]));
+    assert!(changed.is_empty() && removed.is_empty(), "{changed:?} {removed:?}");
+
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    assert_eq!(read(&ws.join(".loom/scripts/leftover.sh")), "#!/bin/sh\nleftover\n");
+    assert_eq!(installed_files(&ws), strings(&[".loom/scripts/leftover.sh"]));
+    assert_every_recorded_file_exists(&ws);
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// The shape the consumer repos were actually in (#16132): an earlier release
+/// shipped a file and recorded it, a later one lists it as retired and no
+/// longer ships it. The daemon's resync removes the file AND drops the entry,
+/// so prune and extend agree on the path. (The stale entries the issue saw
+/// were left by `resync-installed.sh` runs before #14012, which deleted the
+/// file and kept the entry.)
+#[test]
+fn a_recorded_retired_file_is_removed_and_its_entry_dropped() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(&ws.join(".loom/scripts/old.sh"), "retired, recorded by an earlier release\n");
+    write(
+        &ws.join(META),
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": [\".loom/scripts/a.sh\", \
+         \".loom/scripts/old.sh\"]\n}\n",
+    );
+    assert_every_recorded_file_exists(&ws);
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && changed.is_empty(), "{added:?} {changed:?}");
+    assert_eq!(removed, strings(&[".loom/scripts/old.sh"]));
+
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    assert!(!ws.join(".loom/scripts/old.sh").exists());
+    assert_eq!(installed_files(&ws), strings(&[".loom/scripts/a.sh"]));
+    assert_every_recorded_file_exists(&ws);
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// No release ships a path its own retired list names, so the `shipped` guard
+/// in `sweep_retired` is never what keeps a retired file out of a consumer:
+/// the file is simply not in the payload. If this fails, the payload would
+/// install a retired path and record it (the first case above).
+#[test]
+fn the_real_payload_ships_no_retired_path() {
+    let embedded = Payload::embedded().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(
+        &ws.join(META),
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": []\n}\n",
+    );
+    let diff = materialize_with(&embedded, &ws).unwrap();
+    let list = read(&embedded.defaults().join(RETIRED_LIST));
+    let retired: BTreeSet<String> = retired_entries(&list).filter_map(retired_target).collect();
+    assert!(!retired.is_empty());
+    let shipped_retired: Vec<&String> =
+        diff.added.iter().filter(|p| retired.contains(*p)).collect();
+    assert!(shipped_retired.is_empty(), "{shipped_retired:?}");
 }
 
 #[test]
