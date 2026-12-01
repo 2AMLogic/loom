@@ -961,7 +961,11 @@ fn slot_by_duration_keeps_the_position_of_a_window_with_no_stated_length() {
 struct HostReplies(std::collections::HashMap<String, String>);
 
 impl crate::tokens_pool::codex_probe::ProbeTransport for HostReplies {
-    fn host(&self, profile: &Path) -> Result<crate::tokens_pool::session_lifecycle::ExecOutput> {
+    fn host_program(
+        &self,
+        profile: &Path,
+        _: &str,
+    ) -> Result<crate::tokens_pool::session_lifecycle::ExecOutput> {
         let name = profile.file_name().and_then(|n| n.to_str()).unwrap();
         Ok(crate::tokens_pool::session_lifecycle::ExecOutput {
             success: true,
@@ -972,8 +976,9 @@ impl crate::tokens_pool::codex_probe::ProbeTransport for HostReplies {
         })
     }
 
-    fn container(
+    fn container_program(
         &self,
+        _: &str,
         _: &str,
     ) -> Result<Option<crate::tokens_pool::session_lifecycle::ExecOutput>> {
         panic!("a host-managed profile is probed on the host")
