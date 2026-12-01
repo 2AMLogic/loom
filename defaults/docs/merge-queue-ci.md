@@ -510,7 +510,7 @@ Every step is a read except step 6, which is an operator action. Do not set
    must include the `merge-group-ci` and `forge merge-queue` subcommands. `merge-group-ci` has shipped since
    v0.19.695, `forge merge-queue preflight` since v0.19.761, `group-check`
    since v0.19.879, and the `statusCommand` route since v0.19.1185. Running the
-   v0.19.1311 that `merge-group-check.yml` pins as `LOOM_VERSION` keeps the
+   v0.20.65 that `merge-group-check.yml` pins as `LOOM_VERSION` keeps the
    host and the workflow on one version.
 4. **Broker / App enrollment (external, must be verified, not assumed).** The
    writer identity that posts `loom/merge-authorization` needs `statuses: write`
