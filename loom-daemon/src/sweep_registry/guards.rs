@@ -108,10 +108,7 @@ pub(crate) struct OpenPrMemoEntry {
 /// Whether the verified-open-PR memo (Issue #6788) is enabled, per
 /// [`OPEN_PR_MEMO_ENABLE_ENV`]. Defaults **on**.
 fn open_pr_memo_enabled() -> bool {
-    match std::env::var(OPEN_PR_MEMO_ENABLE_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(OPEN_PR_MEMO_ENABLE_ENV)
 }
 
 /// Marker prefix a lease record's forge comment body starts with (Issue

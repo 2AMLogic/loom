@@ -391,10 +391,7 @@ pub fn resolve_reconcile_interval_for(root: &Path) -> Duration {
 /// Resolve whether the startup reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// Resolve the no-record staleness threshold (hours) from
@@ -1299,20 +1296,14 @@ pub const VERDICT_MARKER_PREFIX: &str = "<!-- loom:verdict-sha sha=";
 /// Is the stale-verdict backstop enabled? See [`VERDICT_STALENESS_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_staleness_enabled() -> bool {
-    match std::env::var(VERDICT_STALENESS_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_STALENESS_ENABLED_ENV)
 }
 
 /// Is the unmarked-verdict anchoring remediation enabled? See
 /// [`VERDICT_ANCHOR_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_anchoring_enabled() -> bool {
-    match std::env::var(VERDICT_ANCHOR_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_ANCHOR_ENABLED_ENV)
 }
 
 /// Which terminal review verdict a [`VerdictPr`] carries.
