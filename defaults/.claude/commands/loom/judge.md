@@ -1806,7 +1806,7 @@ met but the sibling is not found where that table points (this repo's
 installed tree — never a host-level command directory), the fail-closed rule
 above still holds, and the report must name the gap. Probe this repo's
 installed copy of this prompt for the pre-#15236 inlined definition,
-`docs_only_fast_path_plan_check() {`:
+`docs_only_fast_path_check() {`:
 
 - **Present** — the installed surfaces predate #15236: the checks are still
   inlined here; only the sibling's location is new. Report "installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run `./.loom/scripts/resync-installed.sh`"
