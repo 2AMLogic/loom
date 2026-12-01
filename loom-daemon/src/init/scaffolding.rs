@@ -14,7 +14,7 @@ use super::file_ops::{
 };
 use super::git::extract_repo_info;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
-use super::InitReport;
+use super::{first_symlink_under, is_symlink, record_linked, InitReport};
 
 /// Name of the skip-list file under `defaults/` that lists Loom-internal
 /// paths the installer must not ship to consumer repositories.
@@ -1231,8 +1231,10 @@ pub fn setup_repository_scaffolding(
         }
 
         // If there was an existing settings.json, merge Loom's defaults into it
-        // instead of using the overwritten copy
-        if let Some(existing) = existing_settings {
+        // instead of using the overwritten copy. A symlinked `.claude` (#16390)
+        // was skipped by the copy above and recorded as linked, so the merge —
+        // which would write through the link — is skipped with it.
+        if let Some(existing) = existing_settings.filter(|_| !is_symlink(&claude_dst)) {
             let settings_path = claude_dst.join("settings.json");
             let loom_defaults = read_existing_settings(&settings_path);
             if let Some(loom) = loom_defaults {
@@ -1388,6 +1390,15 @@ pub(super) fn install_agent_skills_where(
         return link_dogfood_agent_skills(defaults_path, workspace_path, report);
     }
 
+    // Linked install mode (#16390): a symlinked `.agents` or `.agents/skills`
+    // is the shared host install's, never ours to generate into.
+    for linked_root in [".agents", ".agents/skills"] {
+        if is_symlink(&workspace_path.join(linked_root)) {
+            record_linked(report, linked_root);
+            return Ok(());
+        }
+    }
+
     let skills = match crate::agent_skills::generate_all(defaults_path) {
         Ok(skills) => skills,
         // A defaults/ tree with no roles/ directory (or malformed role
@@ -1404,6 +1415,19 @@ pub(super) fn install_agent_skills_where(
         let dst = workspace_path.join(".agents").join("skills").join(rel);
         let report_name = format!(".agents/skills/{}", rel.display());
         if !usable(&dst, &report_name) {
+            continue;
+        }
+        // Linked install mode (#16390): one skill's own directory (or its
+        // SKILL.md) may be a symlink while the root is real. Skip it and name
+        // the linked component rather than writing through it.
+        if let Some(link) = first_symlink_under(workspace_path, &dst) {
+            record_linked(
+                report,
+                link.strip_prefix(workspace_path)
+                    .unwrap_or(&link)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             continue;
         }
 
