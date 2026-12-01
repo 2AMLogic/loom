@@ -208,6 +208,7 @@ pub(crate) fn validate_seat_name(reference: &str) -> Result<&str> {
 /// `~/.config/gh`, the Docker socket, host network/PID namespaces and any
 /// added capability.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // one positional arg per seat mount class + the memory cap (#16274)
 pub fn opencode_seat_run_args(
     container: &str,
     image: &str,
@@ -216,6 +217,7 @@ pub fn opencode_seat_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let runtime_args = [
         "-v".into(),
@@ -242,6 +244,7 @@ pub fn opencode_seat_run_args(
         roots,
         credentials,
         extra_mounts,
+        memory,
     )
 }
 
@@ -291,7 +294,7 @@ pub fn docker_create_seat(
         daemon_root,
         extra_mounts,
         |sources| check_mount_sources(homes, workspace, sources.iter().copied()),
-        |roots, credentials| {
+        |roots, credentials, memory| {
             opencode_seat_run_args(
                 container,
                 image,
@@ -300,6 +303,7 @@ pub fn docker_create_seat(
                 roots,
                 credentials,
                 extra_mounts,
+                memory,
             )
         },
     )
