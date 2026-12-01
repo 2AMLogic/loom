@@ -938,8 +938,8 @@ jobs:
                   updated=$((updated + 1))
                 else
                   jq -n --arg t "$title" --arg run "$RUN_URL" --arg job "$job_url" \
-                        --arg ex "$body_excerpt" --arg label "$TRACKING_LABEL" --arg how "$how" \
-                    '{title: $t, labels: [$label], body: ("The nightly `ci-daily.yml` job \($how).\n\n- Run: \($run)\n- Job: \($job)\n\n<details><summary>First failing lines</summary>\n\n```\n\($ex)\n```\n\n</details>\n\nThis issue is opened, updated and closed by `.github/workflows/ci-daily.yml`. It closes itself on the next daily run in which this job is green. **Keep the title unchanged**: the workflow finds this issue by its exact title (whatever labels it carries), so a renamed issue is orphaned and a duplicate opens the next night.")}' \
+                        --arg ex "$body_excerpt" --arg lbl "$TRACKING_LABEL" --arg how "$how" \
+                    '{title: $t, labels: [$lbl], body: ("The nightly `ci-daily.yml` job \($how).\n\n- Run: \($run)\n- Job: \($job)\n\n<details><summary>First failing lines</summary>\n\n```\n\($ex)\n```\n\n</details>\n\nThis issue is opened, updated and closed by `.github/workflows/ci-daily.yml`. It closes itself on the next daily run in which this job is green. **Keep the title unchanged**: the workflow finds this issue by its exact title (whatever labels it carries), so a renamed issue is orphaned and a duplicate opens the next night.")}' \
                     > /tmp/payload.json
                   # REST, not `gh issue create`: that is GraphQL-backed, and
                   # this path also has no business going through
