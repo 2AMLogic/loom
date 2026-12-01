@@ -170,6 +170,9 @@ for needle in 'gh pr view "$N" --json title --jq .title' \
               'RS_STALE=$(printf' \
               'would prune manifest entry \([^[:space:]]*\)' \
               'without --dry-run, into a fresh --output directory' \
+              'this gate removed its scratch before this line' \
+              're-extract release $RS_COMMIT first' \
+              'gh api repos/2AMLogic/loom/tarball/$RS_COMMIT | tar -xz -C a fresh directory' \
               '[ "$RS_RC" = 0 ] ||'; do
     assert_contains "$GATE" "$needle" "the gate pins: $needle"
 done
@@ -421,6 +424,15 @@ assert_contains "$(err race)" "resync drift gate rc=2" "the abort says rc=2"
 assert_contains "$(err race)" ".loom/install-metadata.json lists installed_files entries with no file in the tree" "and says what drifted: the manifest, not an installed file"
 assert_contains "$(err race)" ".loom/docs/retired.md" "and names the entry itself"
 assert_contains "$(err race)" "without --dry-run, into a fresh --output directory" "and the remedy: the resync's own prune, applied to the merged tree"
+# #16291: the gate removed its scratch before that abort (section 5 below
+# proves it), so the dry-run command's --source names a deleted directory and
+# a literal re-run fails (#16171). The remedy must say so and name the
+# re-extraction of the pinned release, with the sha expanded -- a re-run of
+# this block is NOT that re-extraction: it removes the scratch again before
+# aborting the same way.
+assert_contains "$(err race)" "this gate removed its scratch before this line" "and says why the dry-run command above is not runnable as written"
+assert_contains "$(err race)" "re-extract release $SHA first" "and the remedy re-extracts the pinned release first: the sha, expanded, not a --source the gate deleted"
+assert_contains "$(err race)" "gh api repos/2AMLogic/loom/tarball/$SHA | tar -xz -C a fresh directory" "with the same extraction the gate itself used, so it is copy-pasteable"
 assert_not_contains "$(err race)" "restore each from" "not the union's remedy: the doc is retired, there is nothing to restore"
 # Both at once -- a conflict resolved as a union AND the merge that brought the
 # entry back: the abort names the entry and still carries the union remedy.

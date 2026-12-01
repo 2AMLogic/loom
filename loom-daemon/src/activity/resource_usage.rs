@@ -453,6 +453,14 @@ impl ModelPricing {
         // expresses the same exactness through alias-selected `#` rows (see
         // defaults/pricing.json notes) because the deployed parser cannot
         // change; keep the two lists in step.
+        //
+        // `glm-5.4` (the fleet's `modelProfileOverrides` model for zai-full,
+        // #15252) is deliberately NOT here: as of 2026-12-01 the vendor
+        // publishes no per-token list price for it (Coding Plan only; the
+        // Model API is pending a security assessment), so there is no USD
+        // rate to carry and inventing one is the one thing this card must
+        // never do. Its plan-CREDIT weights are published and live in
+        // [`plan_credits`] (#16149).
         if ["glm-5.3", "zai/glm-5.3", "zai-coding-plan/glm-5.3"].contains(&m) {
             return Some(Self::glm_gemini(0.001_4, 0.004_4, 0.000_26));
         }
@@ -620,6 +628,102 @@ impl ModelPricing {
             cache_write_tokens.map_or(0.0, |t| (t as f64 / 1000.0) * self.cache_write_cost_per_1k);
 
         input_cost + output_cost + cache_read_cost + cache_write_cost
+    }
+}
+
+/// The date the compiled **plan-credit** weights were last read off the
+/// vendor page (Issue #16149). A separate date from the USD card's, because
+/// it is a separate vendor page checked on its own schedule.
+pub const PLAN_CREDITS_VERIFIED_ON: &str = "2026-12-01";
+
+/// The divisor in the vendor's credit formula: a model's multipliers are
+/// published per token, and the credit count is their token-weighted sum
+/// divided by this.
+const PLAN_CREDITS_PER_TOKEN_DIVISOR: f64 = 10_000.0;
+
+/// Z.ai Coding Plan credit weights for one model (Issue #16149).
+///
+/// The coding plan bills in **plan credits**, not dollars: the vendor
+/// publishes one multiplier per token class per model, and a launch burns
+///
+/// ```text
+/// (input × input + cached_input × cached_input + output × output) / 10_000
+/// ```
+///
+/// credits. The weights differ by model — the GLM-5.3 → GLM-5.4 switch was
+/// made for exactly that difference — so one USD-per-token row cannot stand
+/// in for them, and a credit count is never presented as dollars.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanCredits {
+    /// Uncached input multiplier.
+    pub input: f64,
+    /// Cached input multiplier.
+    pub cached_input: f64,
+    /// Output multiplier.
+    pub output: f64,
+}
+
+impl PlanCredits {
+    /// Plan credits for the vendor's three token classes, at the published
+    /// (peak-hour) rate. The vendor charges 50% of this off-peak; a usage
+    /// span cannot place its tokens in time, so the estimate is the upper
+    /// bound.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn estimate(&self, input: i64, cached_input: i64, output: i64) -> f64 {
+        (input as f64 * self.input
+            + cached_input as f64 * self.cached_input
+            + output as f64 * self.output)
+            / PLAN_CREDITS_PER_TOKEN_DIVISOR
+    }
+}
+
+/// Look up `model` in the compiled **plan-credit** table (Issue #16149).
+///
+/// GLM-5.4 has no published USD list price (read 2026-12-01: the Model API
+/// is "made available upon completion of the security assessment"), so it is
+/// deliberately absent from `ModelPricing::lookup` and from
+/// `defaults/pricing.json` — a rate card never carries an invented number —
+/// while its credit weights ARE published, so they live here. The table is
+/// exact-match for the same reason the GLM USD rows are: a `glm-5.4-flash`
+/// near-miss must not inherit the flagship's weights.
+///
+/// Verified against <https://docs.z.ai/devpack/overview> ("Credit
+/// Calculation") on **2026-12-01**. Published multipliers (input / cached
+/// input / output):
+///
+/// | Model | Input | Cached input | Output |
+/// |---|---|---|---|
+/// | `glm-5.4` | 4.6 | 1.1 | 16 |
+/// | `glm-5.3` | 6.9 | 1.7 | 24 |
+/// | `glm-5.3-flash` | 2.3 | 0.56 | 8 |
+///
+/// The GLM-5.3-Flash row is the standard rate; its limited-time 50% offer
+/// (1.15 / 0.28 / 4, 2026-11-24 to 2026-12-24) is not modelled.
+#[must_use]
+pub fn plan_credits(model: &str) -> Option<PlanCredits> {
+    let lowered = model.to_lowercase();
+    let bare = lowered
+        .strip_prefix("zai-coding-plan/")
+        .or_else(|| lowered.strip_prefix("zai/"))
+        .unwrap_or(&lowered);
+    match bare {
+        "glm-5.4" => Some(PlanCredits {
+            input: 4.6,
+            cached_input: 1.1,
+            output: 16.0,
+        }),
+        "glm-5.3" => Some(PlanCredits {
+            input: 6.9,
+            cached_input: 1.7,
+            output: 24.0,
+        }),
+        "glm-5.3-flash" => Some(PlanCredits {
+            input: 2.3,
+            cached_input: 0.56,
+            output: 8.0,
+        }),
+        _ => None,
     }
 }
 
@@ -1076,6 +1180,85 @@ mod tests {
                  Anthropic unknown-model default. Add its row (rates verified \
                  against https://docs.z.ai/guides/overview/pricing and \
                  https://aistudio.google.com/docs/pricing)."
+            );
+        }
+    }
+
+    // ---- #16149: Z.ai plan credits ---------------------------------------
+
+    /// The fleet's `modelProfileOverrides` model for zai-full (#15252), bare
+    /// and provider-qualified.
+    const GLM_5_4_IDS: &[&str] = &["glm-5.4", "zai/glm-5.4", "zai-coding-plan/glm-5.4"];
+
+    /// The published credit weights, read 2026-12-01 off
+    /// docs.z.ai/devpack/overview: (id, input, cached input, output).
+    #[test]
+    fn plan_credits_carry_the_published_weights_for_every_glm_model_in_use() {
+        let expected: &[(&str, f64, f64, f64)] = &[
+            ("glm-5.4", 4.6, 1.1, 16.0),
+            ("zai/glm-5.4", 4.6, 1.1, 16.0),
+            ("zai-coding-plan/glm-5.4", 4.6, 1.1, 16.0),
+            ("glm-5.3", 6.9, 1.7, 24.0),
+            ("zai-coding-plan/glm-5.3", 6.9, 1.7, 24.0),
+            ("glm-5.3-flash", 2.3, 0.56, 8.0),
+            ("zai/glm-5.3-flash", 2.3, 0.56, 8.0),
+        ];
+        for (id, input, cached_input, output) in expected {
+            let weights = plan_credits(id).unwrap_or_else(|| panic!("{id} has no credit weights"));
+            assert_eq!(weights.input, *input, "{id}");
+            assert_eq!(weights.cached_input, *cached_input, "{id}");
+            assert_eq!(weights.output, *output, "{id}");
+        }
+        // An uppercase spelling resolves like the USD card's.
+        assert!(plan_credits("GLM-5.4").is_some());
+    }
+
+    /// The GLM-5.3 → GLM-5.4 switch was made for the credit difference, so
+    /// the two rows must not collapse into one: 10,000 uncached input plus
+    /// 1,000 cached input plus 2,000 output tokens is
+    /// (10,000×4.6 + 1,000×1.1 + 2,000×16) / 10,000 = 7.91 credits on GLM-5.4
+    /// and (10,000×6.9 + 1,000×1.7 + 2,000×24) / 10,000 = 11.87 on GLM-5.3.
+    #[test]
+    fn the_credit_formula_is_the_vendors_token_weighted_sum() {
+        let glm54 = plan_credits("glm-5.4").unwrap();
+        assert!((glm54.estimate(10_000, 1_000, 2_000) - 7.91).abs() < 1e-9);
+        let glm53 = plan_credits("glm-5.3").unwrap();
+        assert!((glm53.estimate(10_000, 1_000, 2_000) - 11.87).abs() < 1e-9);
+        assert_eq!(glm54.estimate(0, 0, 0), 0.0);
+    }
+
+    /// Exact-match, like the GLM USD rows: a near-miss inherits neither the
+    /// flagship's weights nor a guessed share of them.
+    #[test]
+    fn plan_credit_weights_stay_exact_match() {
+        for id in [
+            "glm-5.4-flash",
+            "zai/glm-5.4-flash",
+            "glm-5.3-flashx",
+            "zai-coding-plan/glm-5.3-flashx",
+            "openai/glm-5.4",
+            "claude-opus-5",
+        ] {
+            assert!(plan_credits(id).is_none(), "{id} must have no credit weights");
+        }
+    }
+
+    /// glm-5.4 has credit weights but NO published list price, so it must stay
+    /// off the USD card on both tiers rather than be priced at a neighbour's
+    /// rate — the FlashX-priced-as-Flash defect (#14842) in a new costume.
+    #[test]
+    fn glm_5_4_is_priced_in_credits_but_never_in_dollars() {
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        for id in GLM_5_4_IDS {
+            assert!(plan_credits(id).is_some(), "{id}");
+            assert!(
+                ModelPricing::lookup(id).is_none(),
+                "{id} has no published USD rate; remove the compiled row or cite the vendor page"
+            );
+            assert!(
+                card.lookup(id).is_none(),
+                "{id} has no published USD rate; remove the defaults/pricing.json row or cite the \
+                 vendor page"
             );
         }
     }
