@@ -335,6 +335,157 @@ impl EndedScope {
     }
 }
 
+/// A scope's memory facts at its end, for the failure classifiers (#16273):
+/// the peak, the applied limit and the `memory.events` counters, from
+/// whichever source last saw them. All three are monotonic within one scope,
+/// so two readings combine field by field by maximum ([`ScopeMemory::max`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeMemory {
+    pub peak_bytes: u64,
+    /// The scope's `memory.max`; `None` = no limit.
+    pub limit_bytes: Option<u64>,
+    pub events: MemoryEvents,
+}
+
+impl ScopeMemory {
+    /// Whether the scope ran into its memory ceiling: the kernel OOM-killed a
+    /// process in it, or — no kill counted at the last read — it had a limit
+    /// and its usage touched it (`memory.events` `max`). A SIGKILL-shaped
+    /// death (a signal 9, the reaper's or the wrapper's 137) with this behind
+    /// it is a `memory-ceiling` death
+    /// (`observability::lifecycle::MEMORY_CEILING_CLASS`), never a bare
+    /// `killed-by-signal` or `exit-137`. Without either — a plain SIGKILL —
+    /// it is not.
+    #[must_use]
+    pub fn hit_ceiling(&self) -> bool {
+        self.events.oom_kill > 0 || (self.limit_bytes.is_some() && self.events.max > 0)
+    }
+
+    /// The larger of `self` and `other`, field by field.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            peak_bytes: self.peak_bytes.max(other.peak_bytes),
+            limit_bytes: self.limit_bytes.or(other.limit_bytes),
+            events: MemoryEvents {
+                max: self.events.max.max(other.events.max),
+                oom_kill: self.events.oom_kill.max(other.events.oom_kill),
+            },
+        }
+    }
+
+    /// The ceiling and the peak as the park comment names them:
+    /// `MemoryMax=<limit>, peak=<peak>` (`MemoryMax=none` without a limit).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let limit = self
+            .limit_bytes
+            .map_or_else(|| "none".to_string(), |l| l.to_string());
+        format!("MemoryMax={limit}, peak={}", self.peak_bytes)
+    }
+}
+
+impl From<ScopeSample> for ScopeMemory {
+    fn from(sample: ScopeSample) -> Self {
+        Self {
+            peak_bytes: sample.peak,
+            limit_bytes: sample.limit,
+            events: sample.events,
+        }
+    }
+}
+
+impl From<&InFlight> for ScopeMemory {
+    fn from(f: &InFlight) -> Self {
+        Self {
+            peak_bytes: f.peak_bytes,
+            limit_bytes: f.limit_bytes,
+            events: MemoryEvents {
+                max: f.events_max,
+                oom_kill: f.oom_kills,
+            },
+        }
+    }
+}
+
+impl From<&EndedScope> for ScopeMemory {
+    fn from(e: &EndedScope) -> Self {
+        Self {
+            peak_bytes: e.peak_bytes,
+            limit_bytes: e.limit_bytes,
+            events: e.events,
+        }
+    }
+}
+
+/// At most this many ended scopes' memory facts are remembered for
+/// [`scope_memory_at_end`] before the table is reset.
+const MAX_REMEMBERED_ENDED: usize = 4 * 256;
+
+/// The scopes the tick has already folded, by unit name: a step's end often
+/// runs after that fold ([`record_tick`]), when the scope's cgroup and its
+/// `inflight` entry are both gone, and this is the last place its facts live.
+fn ended_memory() -> &'static std::sync::Mutex<BTreeMap<String, ScopeMemory>> {
+    static ENDED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, ScopeMemory>>> =
+        std::sync::OnceLock::new();
+    ENDED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Remember `e`'s memory facts for the failure classifiers ([`emit_ended`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remember_ended(e: &EndedScope) {
+    let mut ended = ended_memory()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ended.len() >= MAX_REMEMBERED_ENDED {
+        ended.clear();
+    }
+    ended.insert(e.scope.clone(), ScopeMemory::from(e));
+}
+
+/// A scope's memory facts at its end (#16273), for the failure classifiers.
+/// The cgroup itself while it still exists (a step's end often runs before
+/// systemd collects the empty scope) — else the last sample a tick took:
+/// the ended record the tick folded ([`record_tick`]), else the persisted
+/// `inflight` entry ([`store_path`]); every source found is combined by
+/// maximum. `None` when nothing saw the scope: a run outside a scope, or a
+/// non-Linux host. Local reads only.
+#[must_use]
+pub fn scope_memory_at_end(unit: &str) -> Option<ScopeMemory> {
+    if unit.is_empty() || unit.contains('/') || unit.contains("..") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let direct = agents_slice_dir()
+        .and_then(|slice| read_scope_sample(&slice, unit))
+        .map(ScopeMemory::from);
+    #[cfg(not(target_os = "linux"))]
+    let direct: Option<ScopeMemory> = None;
+    let remembered = ended_memory()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(unit)
+        .copied();
+    let persisted = store_path()
+        .and_then(|path| load(&path).inflight.remove(unit))
+        .map(|f| ScopeMemory::from(&f));
+    combine_memory(direct, remembered, persisted)
+}
+
+/// [`scope_memory_at_end`]'s pure core: the readings every source found, by
+/// maximum; `None` when no source saw the scope.
+fn combine_memory(
+    direct: Option<ScopeMemory>,
+    remembered: Option<ScopeMemory>,
+    persisted: Option<ScopeMemory>,
+) -> Option<ScopeMemory> {
+    direct
+        .into_iter()
+        .chain(remembered)
+        .chain(persisted)
+        .reduce(ScopeMemory::max)
+}
+
 /// A live agent scope handed to [`observe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveScope {
@@ -700,6 +851,8 @@ pub fn discover_scopes(
 /// [`record_tick`]'s Linux branch calls it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn emit_ended(e: &EndedScope, roots: &[PathBuf]) {
+    // #16273: the step's end reads these back when it classifies the death.
+    remember_ended(e);
     let who = e.issue.map_or_else(
         || format!("role agent {}", e.role.as_deref().unwrap_or("unknown")),
         |n| format!("issue #{n}"),
@@ -1374,5 +1527,71 @@ mod tests {
         assert!(ended.is_empty(), "not an ended scope");
         assert!(!store.inflight.contains_key("a.scope"));
         assert_eq!(*store.repos["r"].last().unwrap(), 5 * GIB, "peak folded");
+    }
+
+    fn memory(peak: u64, limit: Option<u64>, max: u64, oom: u64) -> ScopeMemory {
+        ScopeMemory {
+            peak_bytes: peak,
+            limit_bytes: limit,
+            events: MemoryEvents { max, oom_kill: oom },
+        }
+    }
+
+    /// #16273: an OOM-killed process in the scope is the ceiling; so is a
+    /// SIGKILL behind a limit the scope touched; a plain SIGKILL with no
+    /// limit event is not, and a kill by the global OOM killer in an
+    /// uncapped scope still is (it killed the agent all the same).
+    #[test]
+    fn hit_ceiling_reads_the_oom_kill_or_a_touched_limit() {
+        assert!(memory(8 * GIB, Some(8 * GIB), 12, 1).hit_ceiling());
+        assert!(memory(8 * GIB, Some(8 * GIB), 1, 0).hit_ceiling());
+        assert!(memory(13 * GIB, None, 0, 1).hit_ceiling());
+        assert!(!memory(3 * GIB, Some(8 * GIB), 0, 0).hit_ceiling());
+        assert!(!memory(13 * GIB, None, 0, 0).hit_ceiling());
+        assert!(!ScopeMemory::default().hit_ceiling());
+    }
+
+    #[test]
+    fn scope_memory_combines_by_maximum_and_names_ceiling_and_peak() {
+        let a = memory(4 * GIB, None, 2, 0);
+        let b = memory(3 * GIB, Some(8 * GIB), 0, 1);
+        let both = a.max(b);
+        assert_eq!(
+            both,
+            memory(4 * GIB, Some(8 * GIB), 2, 1),
+            "peak and counters by maximum, a limit from whichever read one"
+        );
+        assert_eq!(both.describe(), "MemoryMax=8589934592, peak=4294967296");
+        assert_eq!(a.describe(), "MemoryMax=none, peak=4294967296");
+        assert_eq!(combine_memory(None, None, None), None);
+        assert_eq!(combine_memory(Some(a), None, None), Some(a));
+        assert_eq!(combine_memory(None, Some(a), Some(b)), Some(both));
+        assert_eq!(combine_memory(Some(both), Some(a), Some(b)), Some(both));
+    }
+
+    /// A step's end that runs after the tick folded its scope still reads the
+    /// fold's facts; nothing is read for a unit that is not a unit name.
+    #[test]
+    fn an_ended_scope_is_remembered_for_the_classifiers() {
+        let unit = "loom-agent-step-builder-16273-remembered.scope";
+        remember_ended(&EndedScope {
+            scope: unit.into(),
+            repo: "loom".into(),
+            issue: Some(16273),
+            role: None,
+            peak_bytes: 8 * GIB,
+            limit_bytes: Some(8 * GIB),
+            events: MemoryEvents {
+                max: 3,
+                oom_kill: 1,
+            },
+        });
+        let got = scope_memory_at_end(unit).expect("the fold's facts");
+        assert_eq!(got.peak_bytes, 8 * GIB);
+        assert_eq!(got.limit_bytes, Some(8 * GIB));
+        assert!(got.hit_ceiling());
+        assert_eq!(scope_memory_at_end(""), None);
+        assert_eq!(scope_memory_at_end("../x"), None);
+        assert_eq!(scope_memory_at_end("a/b.scope"), None);
     }
 }
