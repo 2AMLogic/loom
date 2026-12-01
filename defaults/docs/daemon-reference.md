@@ -14312,7 +14312,7 @@ seams):
 
 | Variable | Purpose |
 |----------|---------|
-| `LOOM_DAEMON_UPDATE_FETCH` | Exactly `1`/`true`/`yes` ⇒ force (`--fetch`); exactly `0`/`false`/`no` ⇒ off (`--no-fetch`); unset, or any other spelling (`off`, `FALSE`, ` 0 `), ⇒ auto. Whole-value and case-sensitive (the shell's `=~` tests, ported), and `--fetch` / `--no-fetch` on the command line win over the environment. **`0`, `false` and `no` — exactly those — are the spellings that behave identically in every lane that reads this variable; use `0` for a kill switch.** The daemon's auto-update tick and `loom-daemon release-resolve` accept a wider set: see the note below (#16334) |
+| `LOOM_DAEMON_UPDATE_FETCH` | Exactly `1`/`true`/`yes` ⇒ force (`--fetch`); exactly `0`/`false`/`no` ⇒ off (`--no-fetch`); unset, or any other spelling (`off`, `FALSE`, ` 0 `), ⇒ auto. Whole-value and case-sensitive (the shell's `=~` tests, ported), and `--fetch` / `--no-fetch` on the command line win over the environment. **`0`, `false` and `no` — exactly those — are the spellings that behave identically in every lane that reads this variable; use `0` for a kill switch.** The daemon's auto-update tick and `loom-daemon release-resolve` accept a wider set: see the note below (#16334). `--resolve-json` reads it through the same one parser as a real run (#16290) |
 | `LOOM_DAEMON_UPDATE_GH_REPO` | Override the `owner/repo` slug used for release resolution. Highest priority in the daemon's resolution order (see [Which repo's releases are queried](#artifact-first-auto-update-ticks-7609)); this script itself otherwise parses its own `origin` remote |
 | `LOOM_DAEMON_UPDATE_TARGET` | Override the detected release target triple |
 | `LOOM_DAEMON_UPDATE_COSIGN_PUBKEY` | Path to the cosign public key used to verify a **key-signed** Linux `.sig` (one published without a `.pem`) |
@@ -14333,19 +14333,21 @@ deliberate and unit-pinned, so the spelling is lane-sensitive:
 | Lane | Reader | `0`, `false`, `no` | `off`, `OFF`, `FALSE`, `No`, ` 0 `, ` Off ` |
 |---|---|---|---|
 | `loom-daemon daemon-update` | `util::falsy` — whole-value, case-sensitive | fetch off (`--no-fetch`) | **`auto` — the run still fetches** |
-| daemon auto-update tick (`auto_update::native_probe`) | `env_flag::env_default_on` | artifact path off → source path | artifact path off → source path |
+| daemon auto-update tick (`auto_update::native_probe`) | `env_flag::env_default_on` | artifact path off; then a **fleet host** (one with a floor store) skips the tick (#10885: never rebuilds from source), any other host takes the source fallback — which runs `daemon-update` (next row's `util::falsy` reader) | same: artifact path off, then the same skip / source fallback |
 | `loom-daemon release-resolve` | `env_flag::env_default_on` | `ok:false`, `artifact-fetch is disabled on this host …` | same |
 
-An operator who sets `LOOM_DAEMON_UPDATE_FETCH=off` fleet-wide as a kill switch
-therefore gets one on the tick (the main consumer) but **not** on a manual
-`daemon-update`, which still fetches an artifact. Use `LOOM_DAEMON_UPDATE_FETCH=0`
+`off` is therefore **not an effective artifact-fetch kill switch in any lane**.
+The tick's own probe honours it, but on a non-fleet host the tick's source
+fallback is itself a `loom-daemon daemon-update` run (`loom-daemon-update.sh
+--no-restart`, environment inherited), and there `off` stays in `auto` and still
+fetches and provisions an artifact; on a fleet host the tick merely skips. A manual
+`daemon-update` fetches too. Use `LOOM_DAEMON_UPDATE_FETCH=0` (or `false` / `no`)
 when the intent is "off everywhere"; `--no-fetch` is per-invocation and reaches
 only `daemon-update` and `release-resolve`, never the tick.
 
-Until #16290 lands, one place mixes the two readers: `daemon-update --resolve-json`
-reports the fetch as disabled when **either** says so, so under `off` its JSON
-reports `artifact-fetch is disabled` while a real `daemon-update` run on the same
-host fetches.
+Historically (before #16290) `daemon-update --resolve-json` mixed the two readers
+and reported the fetch as disabled when either said so; it now uses the same
+parser as a real run.
 
 #### Signature evidence record (`LOOM_SIGNATURE_EVIDENCE`, #10474)
 
@@ -14715,7 +14717,10 @@ anything about whether a newer signed binary exists.
   trimmed, ASCII case-insensitive — #16223). A value in that set turns the
   artifact path off here and the tick takes the source path, under `off`, `OFF`
   or ` 0 ` too — spellings at which `loom-daemon daemon-update` (whole-value,
-  case-sensitive `0`/`false`/`no`) stays in `auto` and still fetches. `0` is the
+  case-sensitive `0`/`false`/`no`) stays in `auto` and still fetches. That is a
+  leak, not a contrast: on a non-fleet host the tick's source fallback is itself a
+  `daemon-update` run with the environment inherited, so under `off` it re-enters
+  `auto` and fetches (a fleet host skips instead, #10885). `0` is the
   spelling that behaves identically in every lane; the per-lane table is under
   [Artifact-based self-update](#artifact-based-self-update-epic-4990-phase-3-5020).
 - **Same-version convergence is attempted once, not every tick.** Provisioning
