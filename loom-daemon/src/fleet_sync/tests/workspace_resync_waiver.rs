@@ -500,6 +500,36 @@ fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_cop
 }
 
 #[test]
+fn the_record_comment_names_every_diff_proved_path_in_its_carve_out() {
+    let rec = |p: &str| (p.to_string(), "x1".to_string());
+    let all = vec![
+        rec(GITIGNORE),
+        rec(LABELS),
+        rec(SETTINGS),
+        rec(".loom/hooks/g.sh"),
+    ];
+    let p = record_comment("v1.2.3", HEAD, &all, false);
+    let p = prose(&p);
+    assert!(
+        p.starts_with(
+            "Every changed file except `.claude/settings.json`, `.github/labels.yml` and \
+             `.gitignore` is byte-identical"
+        ),
+        "{p}"
+    );
+    for how in [
+        "hook wiring",
+        "managed markers",
+        "Loom's own ignore patterns",
+    ] {
+        assert!(p.contains(how), "{how}: {p}");
+    }
+    let two = record_comment("v1.2.3", HEAD, &[rec(LABELS), rec(GITIGNORE)], false);
+    assert!(prose(&two)
+        .starts_with("Every changed file except `.github/labels.yml` and `.gitignore` is"));
+}
+
+#[test]
 fn settings_json_with_any_repo_owned_hunk_holds() {
     // A hook of the repo's own rides along.
     let mut f = settings_pr();
@@ -750,7 +780,18 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
     let out = land(&f, &fx, 1);
     assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
-    assert!(fx.comments.borrow()[0].contains(".github/labels.yml: l1"));
+    let comment = fx.comments.borrow()[0].clone();
+    assert!(comment.contains(".github/labels.yml: l1"));
+    // #16202 class: the comment must not call the diff-proved path a blob copy.
+    assert!(
+        prose(&comment)
+            .starts_with("Every changed file except `.github/labels.yml` is byte-identical"),
+        "{comment}"
+    );
+    assert!(
+        prose(&comment).contains("`.github/labels.yml` is co-owned with the repo"),
+        "{comment}"
+    );
 }
 
 #[test]
@@ -889,7 +930,13 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
     let out = land(&f, &fx, 1);
     assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
-    assert!(fx.comments.borrow()[0].contains(".gitignore: g1"));
+    let comment = fx.comments.borrow()[0].clone();
+    assert!(comment.contains(".gitignore: g1"));
+    assert!(
+        prose(&comment).starts_with("Every changed file except `.gitignore` is byte-identical"),
+        "{comment}"
+    );
+    assert!(prose(&comment).contains("`.gitignore` is co-owned with the repo"), "{comment}");
 }
 
 #[test]

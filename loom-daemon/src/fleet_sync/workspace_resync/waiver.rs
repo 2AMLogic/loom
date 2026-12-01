@@ -667,7 +667,9 @@ pub fn evaluate_strict(src: &dyn Source, number: u32) -> Verdict {
 /// The proof the daemon merges on alone (no Judge, no Champion): with `strict`
 /// set every changed file must be an added/modified byte-copy of its upstream
 /// counterpart at the tag, not only the kept-set files. A file with no upstream
-/// mapping fails it.
+/// mapping fails it, except the paths proved on their diff instead of a blob
+/// compare: [`SETTINGS`], [`LABELS`] and [`GITIGNORE`] (and the install
+/// metadata, which is skipped).
 fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let pr = match src.pr(number) {
         Ok(p) => p,
@@ -892,18 +894,45 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
 ) -> String {
-    let (scope, wiring) = if record.iter().any(|(p, _)| p == SETTINGS) {
+    // The paths proved on their diff, not by blob compare (#16202, #16325):
+    // each present one is carved out of the byte-identical claim and named
+    // with how it was proved.
+    let proofs: Vec<(&str, String)> = [
         (
-            format!("except `{SETTINGS}` "),
+            SETTINGS,
             format!(
                 "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
                  installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
                  and comparing the head with it as JSON, not by blob compare. "
             ),
-        )
-    } else {
-        (String::new(), String::new())
+        ),
+        (
+            LABELS,
+            format!(
+                "`{LABELS}` is co-owned with the repo: it was proved by recomputing the \
+                 resync's rewrite of the base (only the block between the managed markers \
+                 replaced, with the tag's block) and comparing the head with it, not by blob \
+                 compare. "
+            ),
+        ),
+        (
+            GITIGNORE,
+            format!(
+                "`{GITIGNORE}` is co-owned with the repo: it was proved by checking the head is \
+                 the base with only Loom's own ignore patterns added, not by blob compare. "
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter(|(path, _)| record.iter().any(|(p, _)| p == path))
+    .collect();
+    let names: Vec<String> = proofs.iter().map(|(path, _)| format!("`{path}`")).collect();
+    let scope = match names.as_slice() {
+        [] => String::new(),
+        [one] => format!("except {one} "),
+        [init @ .., last] => format!("except {} and {last} ", init.join(", ")),
     };
+    let wiring: String = proofs.iter().map(|(_, how)| how.as_str()).collect();
     format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
          (gate_paths_included={gate_paths_included}, files={}).\n\n\
