@@ -76,6 +76,7 @@ pub(crate) mod codex_home_env;
 pub mod codex_hooks;
 pub mod codex_probe;
 pub mod codex_reset;
+pub mod codex_reset_credit;
 pub mod docker_cli;
 pub mod failure_counts;
 pub mod fleet_probe;
