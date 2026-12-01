@@ -201,8 +201,47 @@ pub fn native_launch_dbs(base: &Path) -> Vec<PathBuf> {
     native_launch_dbs_bounded(base, MAX_NATIVE_LAUNCH_ENTRIES)
 }
 
+/// Every guarded per-launch `data/opencode/log/opencode.log` under `base` —
+/// the same bounded enumeration [`native_launch_dbs`] inspects, mapped to the
+/// log beside each store (Issue #16377). A launch whose run never created a
+/// store is still here when it wrote a log.
+#[must_use]
+pub fn native_launch_logs(base: &Path) -> Vec<PathBuf> {
+    launch_dirs(base, MAX_NATIVE_LAUNCH_ENTRIES)
+        .into_iter()
+        .map(|launch| {
+            launch
+                .join("data")
+                .join("opencode")
+                .join("log")
+                .join("opencode.log")
+        })
+        .filter(|log| log.is_file())
+        .collect()
+}
+
 /// [`native_launch_dbs`] with the inspection bound injectable (tests).
 fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launch_dirs(base, max_entries)
+        .into_iter()
+        .filter_map(|launch| {
+            let db = launch.join("data").join("opencode").join("opencode.db");
+            last_written(&db).map(|written| (written, db))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .take(MAX_NATIVE_LAUNCH_DBS)
+        .map(|(_, db)| db)
+        .collect()
+}
+
+/// Per-launch directories under `base`, at most `max_entries`, ranked by their
+/// own mtime (newest first) when more than that exist — so a live launch is
+/// never lost to arbitrary directory order. An unreadable base or workspace
+/// contributes nothing.
+fn launch_dirs(base: &Path, max_entries: usize) -> Vec<PathBuf> {
     let Ok(workspaces) = std::fs::read_dir(base) else {
         return Vec::new();
     };
@@ -218,35 +257,21 @@ fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
             launches.push(launch.path());
         }
     }
-    if launches.len() > max_entries {
-        // A backlog: rank by the launch directory's own mtime so the live
-        // launch is not lost to arbitrary directory order.
-        let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
-            .into_iter()
-            .map(|dir| {
-                let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
-                (modified, dir)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        launches = ranked
-            .into_iter()
-            .take(max_entries)
-            .map(|(_, dir)| dir)
-            .collect();
+    if launches.len() <= max_entries {
+        return launches;
     }
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launches
+    let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
         .into_iter()
-        .filter_map(|launch| {
-            let db = launch.join("data").join("opencode").join("opencode.db");
-            last_written(&db).map(|written| (written, db))
+        .map(|dir| {
+            let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            (modified, dir)
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    candidates
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
         .into_iter()
-        .take(MAX_NATIVE_LAUNCH_DBS)
-        .map(|(_, db)| db)
+        .take(max_entries)
+        .map(|(_, dir)| dir)
         .collect()
 }
 

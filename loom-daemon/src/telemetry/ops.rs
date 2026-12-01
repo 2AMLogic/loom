@@ -94,6 +94,9 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #12957: `loom.dispatch.running_by_points`' `points` class
     // (`1|2|3|5|8|13|unsized`, a closed set of seven).
     "points",
+    // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
+    // (`1|5|20|60|+inf`, a closed set of five).
+    "le",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -758,6 +761,21 @@ macro_rules! metric_name_table {
             /// ratio.
             DaemonIpcStatusBuilds = "loom.daemon.ipc.status_builds",
 
+            // ---- OpenCode start path (Issue #16377) -------------------------------
+            /// OpenCode bootstraps that reached `init` since the previous point with
+            /// `bootstrapping`→`init` at most `le` seconds (`1`, `5`, `20`, `60`,
+            /// `+inf` — a closed set), read from `opencode.log`. Cumulative: a
+            /// bootstrap counts in every bucket it fits, so `+inf` is the total
+            /// and each lower bucket the part of it that was that fast.
+            NativeOpencodeBootstrapBucket = "loom.native.opencode_bootstrap_bucket",
+
+            /// Summed `bootstrapping`→`init` seconds since the previous point; with
+            /// the `+inf` bucket count that gives the mean.
+            NativeOpencodeBootstrapSeconds = "loom.native.opencode_bootstrap_seconds",
+
+            /// Slowest `bootstrapping`→`init` of the interval, seconds.
+            NativeOpencodeBootstrapSecondsMax = "loom.native.opencode_bootstrap_seconds_max",
+
             // ---- Codex session containers (Issue #10455) ---------------------------
             /// Per session-managed Codex account, one point per `state` ∈ `running`,
             /// `stopped`, `restarting`, `missing`, `stale_mounts`: 1 for the container's current
@@ -991,6 +1009,8 @@ impl MetricName {
             | Self::DaemonIpcLatency
             | Self::DaemonIpcRequests
             | Self::DaemonIpcStatusBuilds
+            | Self::NativeOpencodeBootstrapBucket
+            | Self::NativeOpencodeBootstrapSeconds
             | Self::ForgeMirrorReads
             | Self::ForgeMirrorChanges
             | Self::DiscoveryRecheck
@@ -1068,6 +1088,8 @@ impl MetricName {
             Self::DaemonIpcLatencyMax | Self::DaemonIpcLatency => "s",
             Self::DaemonIpcRequests => "{request}",
             Self::DaemonIpcStatusBuilds => "{build}",
+            Self::NativeOpencodeBootstrapBucket => "{bootstrap}",
+            Self::NativeOpencodeBootstrapSeconds | Self::NativeOpencodeBootstrapSecondsMax => "s",
             Self::CodexSessionState => "1",
             Self::CodexSessionRecord => "1",
             Self::CodexSessionMountDrift => "{path}",
@@ -1215,6 +1237,13 @@ impl MetricName {
             Self::DaemonIpcLatency => "Summed IPC request latency, by request kind.",
             Self::DaemonIpcRequests => "IPC requests answered, by request kind.",
             Self::DaemonIpcStatusBuilds => "DaemonStatus builds finished, by outcome.",
+            Self::NativeOpencodeBootstrapBucket => {
+                "OpenCode bootstraps that reached init, by upper bound in seconds (cumulative)."
+            }
+            Self::NativeOpencodeBootstrapSeconds => "Summed OpenCode bootstrapping-to-init seconds.",
+            Self::NativeOpencodeBootstrapSecondsMax => {
+                "Slowest OpenCode bootstrapping-to-init of the interval."
+            }
             Self::CodexSessionState => {
                 "Codex session container state per account: 1 for the current state \
                  (running, stopped, restarting, missing, stale_mounts), 0 for the others."
