@@ -815,6 +815,12 @@ macro_rules! metric_name_table {
             /// no expiry for one, or no live reading was possible (#16308).
             CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
 
+            /// `accounts reset-credit consume` attempts per account, by `outcome`
+            /// (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`,
+            /// `unknown`, `unsupported`, `refused`, or the probe detail for an attempt
+            /// that sent nothing): one point per invocation (#16348).
+            CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
+
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
             AgentScopePeakMemoryBytes = "loom.agent_scope.peak_memory_bytes",
@@ -1004,7 +1010,8 @@ impl MetricName {
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
             | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems => MetricKind::DeltaCounter,
+            | Self::CiTelemetryCycleItems
+            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1079,6 +1086,7 @@ impl MetricName {
             | Self::CodexSessionQuotaObservedAt
             | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
+            Self::CodexSessionResetCreditConsumes => "{attempt}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1256,6 +1264,10 @@ impl MetricName {
             Self::CodexSessionResetCreditExpiresAt => {
                 "When a Codex session account's earliest available rate-limit reset expires \
                  (Unix seconds)."
+            }
+            Self::CodexSessionResetCreditConsumes => {
+                "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
+                 one per invocation, by account and outcome."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."
