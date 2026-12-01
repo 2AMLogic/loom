@@ -5,12 +5,17 @@
 use super::*;
 
 const ANCHOR: &str = "2026-10-06T03:00:00.123Z";
+const LATER: &str = "2026-10-06T03:05:00.123Z";
 const CLI_START: &str = "# LOOM_CLI_START runtime=codex";
 
-/// One tick's region of a role log: its header line (carrying the anchor),
+/// One tick's region of a role log: its header line (carrying `anchor`),
 /// then `body`.
+fn tick_at(anchor: &str, body: &str) -> String {
+    format!("\n==== loom-daemon role_runner: {anchor} role=judge model=default ====\n{body}\n")
+}
+
 fn tick(body: &str) -> String {
-    format!("\n==== loom-daemon role_runner: {ANCHOR} role=judge model=default ====\n{body}\n")
+    tick_at(ANCHOR, body)
 }
 
 fn terminal(category: &str, code: i32) -> String {
@@ -118,6 +123,55 @@ fn an_earlier_ticks_markers_do_not_classify_this_one() {
     let failure = exited(exit_with(2), &log, ANCHOR);
     assert_eq!(failure.class(), "exit-2");
     assert_eq!(failure.message(), "role child exited with code 2");
+}
+
+/// #15491: the terminal record is read from this tick's own section, which
+/// ends at the next tick's header. A tick with no record of its own never
+/// borrows the next tick's.
+#[cfg(unix)]
+#[test]
+fn a_tick_without_a_record_does_not_read_the_next_ticks() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\nboom")),
+        tick_at(LATER, &terminal("TOKEN_EXPIRED", 1))
+    );
+    let failure = exited(exit_with(2), &log, ANCHOR);
+    assert_eq!(failure.class(), "exit-2");
+    assert_eq!(failure.message(), "role child exited with code 2");
+}
+
+/// #15491: a tick whose own record differs from the next tick's keeps its
+/// own, rather than being left with none (two records fail closed) or read
+/// as the next tick's.
+#[cfg(unix)]
+#[test]
+fn a_tick_keeps_its_own_record_beside_a_different_later_one() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\n{}", terminal("FATAL", 3))),
+        tick_at(LATER, &terminal("TOKEN_EXPIRED", 1))
+    );
+    let failure = exited(exit_with(3), &log, ANCHOR);
+    assert_eq!(failure.class(), "runtime-fatal");
+    assert_eq!(
+        failure.message(),
+        "role child exited with code 3; runtime adapter reported FATAL"
+    );
+}
+
+/// #15491: the sentinel and crash-signature reads are bounded the same way,
+/// so the next tick's pre-flight sentinel never relabels this tick.
+#[cfg(unix)]
+#[test]
+fn the_next_ticks_sentinels_do_not_classify_this_one() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\nboom")),
+        tick_at(LATER, "# AUTH_PREFLIGHT_FAILED")
+    );
+    let failure = exited(exit_with(2), &log, ANCHOR);
+    assert_eq!(failure.class(), "exit-2");
 }
 
 /// Nothing the child wrote reaches the class or the message.

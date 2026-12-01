@@ -384,9 +384,8 @@ fn a_refusal_horizon_survives_into_the_row_and_out_of_selection() {
     );
     let log = format!("sweep_id=current\n# LOOM_ACCOUNT name=work\n{refusal}\n");
 
-    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon(
+    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in(
         &log,
-        "sweep_id=current",
         TerminalClassification::TokenExhausted,
     )
     .expect("the captured refusal wording names a horizon");

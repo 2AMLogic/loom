@@ -432,6 +432,36 @@ refuses because it cannot establish which worker selected a pool account.
   (`Gemini 4 Neon (Medium)` in the CLI log), so a bare `gemini-4-neon` selects
   the medium effort on that build. The canary's `1.5.14` resolved it with an
   effort that stays unknown.
+- **Usage records (#16152)** — an `agy` run is a native usage source of its
+  own (`usage_source::UsageSource::AgyLaunchStream`, read by
+  `loom-daemon/src/agy_usage.rs`), never read through Claude's transcripts.
+  The reader opens only a Loom launch log (`.loom/logs/sweep-issue-<N>.log`,
+  `role-<role>.log` or `step-<role>-<item>.log`), never the per-launch `HOME`.
+  **No counter is decoded yet.** The recorded pooled run (#15474, build
+  `1.5.18-6386224290725888`) shows a `result` event carrying a per-launch
+  total (12,349 / 15,473 / 12,541 / 12,407 across its four launches) but did
+  not record that event's field names, and the reader does not guess them.
+  Until a capture records the shape, a close returns no row and the run gets
+  `loom.runtime.usage_missing` with `loom.usage.missing_reason` =
+  `store_unreadable` (log missing, refused or unreadable) or
+  `no_attributable_usage` (log read, no counter decoded) — never silence,
+  never a `0`.
+  - **Capture status (2026-12-01): not performed.** The building host has no
+    `agy` binary. The capture is #16152's live step: one pooled launch with
+    `--output-format stream-json`, which the adapter does **not** pass by
+    default (#15474's run carried it as an extra argument, e.g.
+    `LOOM_GENERIC_EXTRA_ARGS="--output-format stream-json"`), the launch log
+    committed as a fixture, and the decode written against it.
+  - **Effort variant**: a row's model is the id the CLI resolved — its own log
+    line `model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"`,
+    which `spawn-generic.sh`'s combined `2>&1` replay puts in the launch log —
+    else the `init` event's `model` (the requested alias). The variant is
+    carried as the CLI wrote it, never stripped.
+  - **Pricing gap for the live step**: the rate card aliases `gemini-4-neon`
+    exactly, so a resolved `gemini-4-neon-medium` is unpriced (and warned
+    about) until the effort ids are aliased onto that row. Whether effort
+    variants share the `gemini-4-neon` rate is a vendor-page check, not made
+    here.
 - **Live verification status** (#15059, 2026-11-26; #15474, 2026-11-27): the
   key-less half (version, the `--settings` argument, the updater control) is
   verified on `1.5.18` without a model call. The pooled half is verified on
@@ -643,7 +673,7 @@ set:
 | `MODEL_REFUSAL` | safety classifier refused the turn | drop one ladder rung, no Doctor cycle consumed |
 | `RECOVERABLE` | rate limit / 5xx / network | retry with backoff |
 | `FATAL` | non-recoverable **configuration** fault — retrying the identical invocation cannot succeed | fail fast; do not retry, do not rotate |
-| `SANDBOX_UNAVAILABLE` | exit 0, but the runtime's own sandbox refused every tool call so nothing ran (Codex only; written by the adapter, not this file — see below) | role tick fails; the preference walk passes the runtime over for a short host-wide hold; the persisted `account-health.json` entry is untouched, but a **sweep step** ending here also holds its own Codex seat in the effective health snapshot (`transient_backoff`, provenance `sandbox-unavailable:v1`, #14455) — see below |
+| `SANDBOX_UNAVAILABLE` | exit 0, but the runtime's own sandbox refused every tool call so nothing ran (Codex only; written by the adapter, not this file — see below) | role tick fails; the preference walk passes the runtime over for a short host-wide hold; the persisted `account-health.json` entry is untouched, but a **sweep step** (#14455) or a **role-runner tick** (#14500) ending here also holds its own Codex seat in the effective health snapshot (`transient_backoff`, provenance `sandbox-unavailable:v1`) — see below |
 | `SESSION_DOWN` | exit 78: the account's Codex session container was not running, so dispatch was refused (adapter-produced, #10455) | role tick fails with `loom.admission.reason="session-down"`; account health untouched |
 | `SESSION_MOUNT_STALE` | exit 78: the session container is running but does not mount the tick's working directory, so `session-exec host` refused before exec. Daemon-produced like `SESSION_DOWN`: `session-exec host` announces it with `# LOOM_SESSION_REFUSAL v=1 category=SESSION_MOUNT_STALE` and the terminal-record parser relabels the adapter's generic record; the adapter has no arm for it (#10364) | role tick fails with `loom.admission.reason="session-mount-stale"`; account health untouched; the container must be recreated |
 
@@ -739,16 +769,18 @@ Codex profile's `.sandbox-seat-hold.json` onto a *cloned* view of that record
   `.sandbox-seat-hold.json` that cannot be read or parsed surfaces as reason
   `SandboxHoldUnreadable`: `sandbox_hold_unreadable` in the `tokens check` row
   (status `blocked`) and in the selector rejection detail.
-- A **role-runner tick** that ends `SANDBOX_UNAVAILABLE` arms **only** the
-  host-wide runtime hold above and writes no per-seat hold (per-seat arming
-  from role ticks is #14500).
+- A **role-runner tick** that ends `SANDBOX_UNAVAILABLE` arms the host-wide
+  runtime hold above **and** holds the seat the tick ran on for the same
+  `LOOM_RUNTIME_SANDBOX_HOLD_SECS` window (#14500); it leaves account health
+  untouched.
 - **Release**, on both paths: the hold ages out at its deadline, or clears as
   soon as a later dispatch on the same profile — a sweep step **or** a
   role-runner tick — records a `SUCCESS` terminal whose output shows at least
   one exec result that ran a command
   (`sandbox_seat_hold::observe_terminal`, keyed on
-  `codex_sandbox_noop::ran_a_command`). Credential success alone releases
-  nothing.
+  `codex_sandbox_noop::ran_a_command`), or an operator restarts the seat's
+  session (`accounts session start`, #14500). Credential success alone
+  releases nothing.
 
 Callers such as `claude-wrapper.sh` source this file rather than duplicating the
 patterns, so the category set must stay stable across runtimes.
@@ -1430,7 +1462,9 @@ and `# CLAUDE_CLI_START` records remain supported.
 
 `spawn-codex.sh` and `spawn-generic.sh` emit one more line to stderr right
 before exiting: a strict, exact-arity terminal-feedback record consumed by
-`sweep_registry::crash_signals::parse_terminal_result_after` (never by the
+`sweep_registry::crash_signals::parse_terminal_result_in` over the dispatch's
+own bounded log region — `dispatch_terminal_result` for a sweep,
+`role_runner::model_resolution::role_log_section` for a role tick (never by the
 Claude runtime — `tokens_pool::health` is Codex/generic-only, see that
 module's header comment).
 

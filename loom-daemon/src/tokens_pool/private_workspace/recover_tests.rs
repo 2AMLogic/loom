@@ -2196,6 +2196,36 @@ fn recorded(env: &Env) -> Config {
     load(&env.dir).unwrap()
 }
 
+/// #14500: an operator start releases the seat's sandbox hold
+/// (`sandbox_seat_hold`, #14455), exactly as the host-mounted start does.
+/// The unattended converge that brings a seat up on its own is no statement
+/// about the sandbox, and leaves the hold to age out.
+#[test]
+#[serial]
+fn an_operator_start_releases_the_seats_sandbox_hold_and_an_unattended_one_leaves_it() {
+    use crate::tokens_pool::health::inventory_health_snapshot;
+    use crate::tokens_pool::sandbox_seat_hold::hold_seat;
+    let env = setup();
+    env.seed_volume();
+    configure(&env, Some(DERIVED), &[]);
+    env.with(|e| e.probe_output = Some(intact_probe()));
+    let inventory = account_inventory(env.workspace.path(), AccountProvider::Codex).unwrap();
+    let now = crate::script_helpers::now_epoch_secs();
+    let held = || {
+        !inventory_health_snapshot(env.workspace.path(), &inventory, now)
+            .unwrap()
+            .is_empty()
+    };
+    assert!(hold_seat(env.workspace.path(), &env.account.id, 600, now).unwrap());
+    assert!(held());
+    assert!(operator_start(&env, None).unwrap().running);
+    assert!(!held(), "an operator start must release the seat's sandbox hold");
+
+    assert!(hold_seat(env.workspace.path(), &env.account.id, 600, now).unwrap());
+    assert_eq!(converge_one(&env, NEW_REPO, "main").unwrap(), Converged::Registered);
+    assert!(held(), "an unattended start says nothing about the sandbox");
+}
+
 #[test]
 #[serial]
 fn private_status_reports_the_profile_hold_with_running_precedence() {

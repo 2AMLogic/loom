@@ -11,7 +11,8 @@
 //!
 //! which reaches the tick's log through the adapter's ordinary stderr
 //! pass-through. The daemon's terminal-record parser
-//! (`sweep_registry::parse_terminal_result_after`) then calls [`category_of`], which
+//! (`sweep_registry::parse_terminal_result_in`, over the dispatch's own log
+//! region) then calls [`category_of`], which
 //! replaces the record's category with the announced one. The adapter script
 //! needs no line per category, so it does not grow with them
 //! (#10455; `SESSION_DOWN` was first, #10364's mount-drift refusal is next).

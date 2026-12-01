@@ -741,6 +741,28 @@ fn exhausted_releases_never_climb_the_ladder_nor_clear_other_holds() {
     assert_eq!(c.streak, 1, "exhaustion is not progress: it cleared nothing");
 }
 
+/// #14506: a step whose seat's sandbox refused every tool call releases
+/// `sandbox_unavailable` (#14455) — the seat's fault, like an exhausted seat.
+/// The row ends, nothing is held, and the next draw may take the item at once.
+#[test]
+fn a_sandbox_unavailable_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+    assert!(t.release_outcome(at(150), A, &id, SANDBOX_UNAVAILABLE_OUTCOME));
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(t.cooldown(at(150), "acme/w", 9, "builder").is_none(), "no hold armed");
+    let next = t.claim(at(151), B, "acme/w", 9, "builder");
+    assert_eq!(
+        lineage_of(&next),
+        Some(Lineage {
+            attempt: 1,
+            prev_assignment_id: id,
+            prev_end: PrevEnd::Released,
+        }),
+        "#12875: the lineage reads the ordinary release"
+    );
+}
+
 #[test]
 fn a_release_the_table_does_not_know_arms_nothing() {
     let mut t = three_hosts(at(100));
@@ -1413,6 +1435,93 @@ fn ci_wait_and_host_lost_leave_the_streak_alone() {
     // And a provider seat that ran out (#13966): not the item's fault.
     assert!(!run_release(&mut t, 15_000, C, 5, PROVIDER_EXHAUSTED_OUTCOME).park);
     assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+}
+
+/// #14506: a seat whose sandbox refused every tool call is not the item's
+/// failure, so its release (`sandbox_unavailable`, #14455) leaves an existing
+/// fast-fail streak exactly as it was — never counted, never reset — and the
+/// next failure that *is* the item's is still the third. The ledger already
+/// charges such a step nothing; before this the captain counted it a
+/// `fast_fail`, and a broken seat parked whatever issues were drawn onto it.
+#[test]
+fn a_sandbox_unavailable_release_leaves_the_streak_for_the_next_real_fast_fail() {
+    let mut t = three_hosts(at(100));
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let key = ("acme/w".to_string(), 5);
+    // The third draw lands on a seat whose sandbox refuses: nothing counted.
+    assert!(!run_release(&mut t, 9_300, C, 5, SANDBOX_UNAVAILABLE_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 2, "the streak is the two attributable failures");
+    // However many seats refuse in a row: still nothing counted, never a park.
+    for (now, host) in [(9_400, A), (9_500, B), (9_600, C)] {
+        assert!(!run_release(&mut t, now, host, 5, SANDBOX_UNAVAILABLE_OUTCOME).park);
+        assert_eq!(t.fast_fails[&key].count, 2, "at {now}");
+    }
+    // The next item-attributable fast failure is the third: ordered, once,
+    // and the order refuses the item like any park.
+    assert!(run_release(&mut t, 20_000, A, 5, FAST_FAIL_OUTCOME).park);
+    assert_eq!(t.fast_fails[&key].count, 3);
+    assert!(order_refuses(&mut t, 20_001), "the park order stands");
+}
+
+/// #14506: a sandbox refusal never climbs the no-progress ladder, and it is
+/// not progress either — a hold another outcome armed on the item stands
+/// untouched, rung for rung.
+#[test]
+fn sandbox_releases_never_climb_the_ladder_nor_clear_other_holds() {
+    let mut t = three_hosts(at(100));
+    for host in [A, B, C, A] {
+        assert!(!run_release(&mut t, 100, host, 7, SANDBOX_UNAVAILABLE_OUTCOME).park);
+        assert!(
+            t.cooldown(at(100), "acme/w", 7, "builder").is_none(),
+            "no hold after any number of sandbox refusals"
+        );
+    }
+    // A noop hold on the item's Builder step, then a sandbox refusal of a
+    // Judge step on the same item: the noop hold survives exactly as it was.
+    let id = granted_id(&t.claim(at(101), A, "acme/w", 7, "builder"));
+    assert!(t.release_outcome(at(101), A, &id, "noop"));
+    let before = t.cooldown(at(102), "acme/w", 7, "builder").unwrap();
+    assert_eq!(before.streak, 1);
+    let id = granted_id(&t.claim(at(102), B, "acme/w", 7, "judge"));
+    assert!(t.release_outcome(at(102), B, &id, SANDBOX_UNAVAILABLE_OUTCOME));
+    assert_eq!(t.cooldown(at(102), "acme/w", 7, "builder"), Some(before));
+    assert!(
+        t.cooldown(at(102), "acme/w", 7, "judge").is_none(),
+        "the Judge step is held by nothing"
+    );
+}
+
+/// #14506, a mixed-version fleet: a captain older than the
+/// `sandbox_unavailable` outcome reads it as an unknown token — a plain
+/// non-progress release, which ends the fast-fail streak and climbs the
+/// ladder. That is the degradation `provider_exhausted` already accepted
+/// (#13966), and it is no worse than the `fast_fail` a current worker used to
+/// send for the same step: that climbed the ladder too, and counted the
+/// seat's fault toward the park besides. An older worker is unaffected: it
+/// still sends `fast_fail`, which this captain counts as before.
+#[test]
+fn an_unknown_outcome_is_a_plain_no_progress_release_to_an_older_captain() {
+    let mut t = three_hosts(at(100));
+    run_release(&mut t, 100, A, 5, FAST_FAIL_OUTCOME);
+    run_release(&mut t, 2_000, B, 5, FAST_FAIL_OUTCOME);
+    let older_captain_reads = "some_outcome_this_captain_predates";
+    assert_eq!(
+        run_release(&mut t, 9_300, C, 5, older_captain_reads),
+        Released {
+            known: true,
+            park: false
+        }
+    );
+    assert!(
+        !t.fast_fails.contains_key(&("acme/w".to_string(), 5)),
+        "an unknown token ends the streak"
+    );
+    let c = t
+        .cooldown(at(9_300), "acme/w", 5, "builder")
+        .expect("an unknown token climbs the ladder like a plain failed");
+    assert_eq!(c.streak, 3);
+    assert_eq!(c.set_by_outcome, older_captain_reads);
 }
 
 #[test]

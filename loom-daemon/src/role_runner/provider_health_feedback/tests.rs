@@ -595,6 +595,86 @@ category=SANDBOX_UNAVAILABLE exit_code=0 model=none'\n\
     );
 }
 
+/// #14500: a role tick's sandbox no-op also holds the seat it ran on — the
+/// role-tick analogue of the sweep path's per-seat hold (#14455) — so the
+/// next draw passes over that seat alone and the pool's other seats stay
+/// drawable, instead of every Codex seat idling for the window.
+#[test]
+#[serial]
+fn codex_role_tick_sandbox_no_op_holds_only_its_own_seat() {
+    use crate::runtime_preference::sandbox_hold;
+    use crate::tokens_pool::account_registry::select_codex_account_where;
+    struct ClearHold;
+    impl Drop for ClearHold {
+        fn drop(&mut self) {
+            sandbox_hold::clear("codex");
+        }
+    }
+    let _clear = ClearHold;
+    sandbox_hold::clear("codex");
+    let _window = crate::env_test_support::EnvGuard::set(sandbox_hold::HOLD_SECS_ENV, "600");
+    let workspace = tempfile::tempdir().unwrap();
+    let profiles = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::new(profiles.path());
+    codex_judge_workspace(workspace.path(), profiles.path());
+    crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace(
+        workspace.path(),
+        &profiles.path().join("bob"),
+    );
+    write_executable(
+        &workspace.path().join(".loom/scripts/spawn-worker.sh"),
+        "#!/bin/sh\n\
+         echo '# LOOM_ACCOUNT name=alice'\n\
+         echo 'exec'\n\
+         echo ' exited 1 in 0ms:'\n\
+         echo 'bwrap: No permissions to create a new namespace'\n\
+         echo '# LOOM_RUNTIME_NOOP runtime=codex reason=sandbox-unavailable \
+shape=exec-denied execs=1 denied=1 succeeded=0'\n\
+         echo '# LOOM_TERMINAL_RESULT v=2 provider=codex account=alice \
+category=SANDBOX_UNAVAILABLE exit_code=0 model=none'\n\
+         exit 0\n",
+    );
+
+    let ws = crate::write_scope_test_support::WritableRoot::register(workspace.path());
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("alice")).is_ok(),
+        "the seat is drawable before the no-op tick holds it"
+    );
+    let outcome = judge_runner(workspace.path())
+        .with_gh_bin(ws.gh.clone())
+        .invoke("judge", "/loom:judge");
+    assert!(matches!(outcome, RoleTickOutcome::Failure(_)), "{outcome:?}");
+
+    let now = epoch_now();
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("alice")).is_err(),
+        "the seat the no-op ran on is held"
+    );
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("bob")).is_ok(),
+        "every other seat stays drawable"
+    );
+    let inventory =
+        tokens_pool::account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let health =
+        tokens_pool::health::inventory_health_snapshot(workspace.path(), &inventory, now).unwrap();
+    assert_eq!(health.len(), 1, "{health:?}");
+    let held = &health[&codex_id("alice")];
+    assert_eq!(held.signal_provenance, tokens_pool::sandbox_seat_hold::PROVENANCE);
+    assert!(
+        held.cooldown_until
+            .is_some_and(|until| until > now && until <= now + 600),
+        "the hold ends at its start + the sandbox hold window: {held:?}"
+    );
+    assert!(
+        tokens_pool::account_health(workspace.path(), &codex_id("alice"))
+            .unwrap()
+            .is_none_or(|h| h.cooldown_until.is_none()),
+        "the seat hold is a separate write, never an account hold: SANDBOX_UNAVAILABLE is not the \
+         credential's fault"
+    );
+}
+
 /// #10455: a codex tick refused because the account's session container was
 /// not running ends as `category=SESSION_DOWN` (exit 78 kept). It must get a
 /// distinct failure reason and `loom.admission.reason` — not bare
