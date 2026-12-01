@@ -172,6 +172,7 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     let joined = args.join("\n");
     assert!(joined.contains("/seats/alice/home:/home/loom/.claude"), "{joined}");
@@ -181,6 +182,12 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
     assert!(joined.contains("loom.workspace=/ws"), "{joined}");
     assert!(joined.contains("--cap-drop\nALL"), "{joined}");
     assert!(joined.contains("no-new-privileges"), "{joined}");
+    // Issue #16274: the seat is memory-capped, swap denied, like every
+    // session container.
+    assert!(
+        joined.contains("no-new-privileges\n--memory\n2048m\n--memory-swap\n2048m"),
+        "{joined}"
+    );
     // The token and its pool never reach the container at create time.
     for forbidden in [
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -391,6 +398,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo"), PathBuf::from("/ws/other")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     assert_eq!(
         without_extra,
@@ -405,6 +413,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",
@@ -445,6 +457,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &extra,
+        Some("2048m"),
     );
     let expected_extra_label =
         format!("loom.extra-mounts={}", session_image::extra_mounts_label_json(&extra));
@@ -461,6 +474,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",

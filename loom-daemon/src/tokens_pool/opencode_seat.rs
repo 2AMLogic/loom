@@ -57,8 +57,8 @@ use super::account_registry::validate_name;
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
     hardened_session_run_args, is_session_managed, mark_session_managed,
-    resolve_host_session_mounts, ContainerRunner, ContainerState, ProcessContainerRunner,
-    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    resolve_host_session_mounts, session_memory_limit, ContainerRunner, ContainerState,
+    ProcessContainerRunner, SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
 };
 
 /// Container-name prefix of an OpenCode seat: `loom-opencode-session-<name>`,
@@ -221,7 +221,10 @@ pub(crate) fn validate_seat_name(reference: &str) -> Result<&str> {
 /// Deliberately absent: every token and API-key pool, the operator's
 /// `~/.config/gh`, the Docker socket, host network/PID namespaces and any
 /// added capability.
+///
+/// `memory` is the cap [`session_memory_limit`] resolved for the caller.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn opencode_seat_run_args(
     container: &str,
     image: &str,
@@ -230,6 +233,7 @@ pub fn opencode_seat_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let runtime_args = [
         "-v".into(),
@@ -256,6 +260,7 @@ pub fn opencode_seat_run_args(
         roots,
         credentials,
         extra_mounts,
+        memory,
     )
 }
 
@@ -347,6 +352,7 @@ pub fn docker_create_seat(
             .map(PathBuf::as_path)
             .chain(extra_mounts.iter().map(|mount| mount.host.as_path())),
     )?;
+    let memory = session_memory_limit(workspace);
     let args = opencode_seat_run_args(
         container,
         image,
@@ -355,6 +361,7 @@ pub fn docker_create_seat(
         &mounts.roots,
         &mounts.credentials,
         extra_mounts,
+        memory.as_deref(),
     );
     ProcessContainerRunner::run_create(image, &args)
 }

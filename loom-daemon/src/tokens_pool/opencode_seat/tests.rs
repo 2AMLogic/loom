@@ -221,6 +221,7 @@ fn run_args_mount_the_seat_homes_set_xdg_and_never_a_credential() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     let joined = args.join("\n");
     assert!(
@@ -242,6 +243,12 @@ fn run_args_mount_the_seat_homes_set_xdg_and_never_a_credential() {
     assert!(joined.contains("loom.workspace=/ws"), "{joined}");
     assert!(joined.contains("--cap-drop\nALL"), "{joined}");
     assert!(joined.contains("no-new-privileges"), "{joined}");
+    // Issue #16274: the seat is memory-capped, swap denied, like every
+    // session container.
+    assert!(
+        joined.contains("no-new-privileges\n--memory\n2048m\n--memory-swap\n2048m"),
+        "{joined}"
+    );
     assert!(joined.contains("--restart\nunless-stopped"), "{joined}");
     // No pool, no token, no API key and no socket ever reaches the container
     // at create time: the seat starts empty and is logged into inside.
@@ -278,6 +285,7 @@ fn run_args_keep_the_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         std::slice::from_ref(&extra),
+        Some("2048m"),
     );
     assert_eq!(
         args,
@@ -292,6 +300,10 @@ fn run_args_keep_the_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/data:/home/loom/.loom-opencode-seat/data",
             "-v",
