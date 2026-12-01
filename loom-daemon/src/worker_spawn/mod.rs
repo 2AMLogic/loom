@@ -779,18 +779,11 @@ fn workspace(scripts: Option<&Path>) -> Result<PathBuf, LaunchError> {
     if let Some(root) = std::env::var_os("LOOM_WORKSPACE").filter(|v| !v.is_empty()) {
         return Ok(root.into());
     }
-    let mut git = Command::new("git");
-    git.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Ok(crate::proc_exec::Completion::Exited(output)) =
-        crate::proc_exec::run_bounded(git, std::time::Duration::from_secs(5))
+    if let Some(parent) =
+        crate::git_utils::git_common_dir_bounded(Path::new("."), std::time::Duration::from_secs(5))
+            .and_then(|common| common.parent().map(Path::to_path_buf))
     {
-        if output.status.success() {
-            if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                if let Some(parent) = Path::new(text.trim()).parent() {
-                    return Ok(parent.into());
-                }
-            }
-        }
+        return Ok(parent);
     }
     scripts
         .and_then(Path::parent)

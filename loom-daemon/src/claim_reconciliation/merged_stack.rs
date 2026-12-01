@@ -134,10 +134,7 @@ pub const MAX_CASCADE_DEPTH: usize = stack_reconcile::MAX_CASCADE_DEPTH;
 /// Is this pass enabled? See [`MERGED_STACK_ENABLED_ENV`].
 #[must_use]
 pub fn merged_stack_enabled() -> bool {
-    match std::env::var(MERGED_STACK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGED_STACK_ENABLED_ENV)
 }
 
 /// The recorded identity of one merged parent, from whichever discovery

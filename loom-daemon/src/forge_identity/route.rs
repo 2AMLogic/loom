@@ -373,11 +373,11 @@ impl RoutingConfig {
     /// the split, [`SPLIT_ENV`]`=0` the split.
     #[must_use]
     pub fn with_env(mut self, spill_env: Option<&str>, split_env: Option<&str>) -> Self {
-        if spill_env.is_some_and(env_off) {
+        if spill_env.is_some_and(crate::env_flag::parse_falsy) {
             self.spill = false;
             self.split_repos.clear();
         }
-        if split_env.is_some_and(env_off) {
+        if split_env.is_some_and(crate::env_flag::parse_falsy) {
             self.split_repos.clear();
         }
         self
@@ -390,11 +390,6 @@ impl RoutingConfig {
             .iter()
             .any(|r| r.eq_ignore_ascii_case(owner_repo))
     }
-}
-
-/// `0`, `false`, `off` or `no` (any case).
-fn env_off(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
 }
 
 fn is_owner_repo(s: &str) -> bool {
