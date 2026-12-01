@@ -84,6 +84,10 @@ assert_lacks "$HELPER_BODY" 'auto-merge-ok' "the helper never offers an override
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# macOS: mktemp -d answers under /var, a symlink to /private/var, and the
+# hermetic pin below resolves the stub with readlink -f. Canonicalise once so it
+# compares like with like (#16172); on Linux this is a no-op.
+WORK=$(cd "$WORK" && pwd -P)
 mkdir -p "$WORK/.loom/scripts"
 cat >"$WORK/.loom/scripts/post-comment.sh" <<'EOF'
 #!/usr/bin/env bash

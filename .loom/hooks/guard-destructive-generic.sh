@@ -5293,7 +5293,12 @@ primary_checkout_document_only() {
 # Decode words once while their quotes are available. Consecutive literal
 # assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
+    # The builtin list is newline-separated, so it travels in the environment,
+    # not as a -v assignment: BSD awk (macOS) runs -v values through its string
+    # lexer and rejects a literal newline ("awk: newline in string", exit 2),
+    # which left this resolver with no input and the primary unguarded (#16172).
+    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
+        awk -v startcwd="$2" -v home="$HOME" \
         "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
@@ -5960,6 +5965,7 @@ resolve_primary_mutations() {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         PCM_MAXD = 8
+        shell_words = ENVIRON["PCM_SHELL_WORDS"] # newline-separated, so not a -v value (#16172)
         TCTX = startcwd     # the context of the command text itself
         PCM_LCTX = startcwd # the context at the start of the current list
         PCM_HDN = 0     # heredocs queued by the openers seen so far

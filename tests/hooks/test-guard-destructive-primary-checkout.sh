@@ -1316,6 +1316,57 @@ assert_deny_env "LOOM_WORKSPACE naming a bare repository: a workspace's primary 
 assert_allow_env "a directory the same command creates does not exist at scan time: not scanned" "" \
     "mkdir -p $PC_OUTSIDE/fresh && cd $PC_OUTSIDE/fresh && git init -q -b main && git commit --allow-empty -q -m first" "$PC_OUTSIDE"
 
+# --- #16172: BSD awk (macOS) rejects a newline in a -v value -------------------
+# The resolver's shell-word list is newline-separated. Handed to awk as a -v
+# assignment it killed the one-true-awk before it read a line ("awk: newline in
+# string", exit 2), so every deny above came back as a silent allow on the
+# macOS CI leg while the ubuntu legs (gawk) stayed green. Shadow `awk` on the
+# hook's PATH with that one BSD rule -- every other invocation reaches the real
+# awk -- so the shape fails here too. The last two prove the list still arrives
+# intact rather than merely not crashing: `git` is not a shell word (a fresh
+# binding after it is allowed), `unset` is one (a binding it invalidated stays
+# unknown), and with an EMPTY list neither command would be plain.
+PC_AWK_DIR="$PC_REGISTRY_DIR/bsd-awk"
+mkdir -p "$PC_AWK_DIR"
+cat >"$PC_AWK_DIR/awk" <<'EOF'
+#!/usr/bin/env bash
+# The one rule this suite borrows from BSD awk: a -v VALUE is lexed as a string
+# literal, so a newline in it is fatal before any input is read.
+prev=""
+for a in "$@"; do
+    case "$prev" in -v) v="$a" ;; *) case "$a" in -v?*) v="${a#-v}" ;; *) v="" ;; esac ;; esac
+    [[ "$v" == *$'\n'* ]] && { printf 'awk: newline in string %s... at source line 1\n' "${v#*=}" >&2; exit 2; }
+    prev="$a"
+done
+PATH=${PATH#*:} exec awk "$@"
+EOF
+chmod +x "$PC_AWK_DIR/awk"
+pc_bsd_awk() {   # $1 = allow|deny, $2 = description, $3 = command, [$4 = cwd]
+    local want="$1" desc="$2" cmd="$3" cwd="${4:-$PC_REPO}" out rc=0 got
+    TOTAL=$((TOTAL + 1))
+    out=$(make_input "$cmd" "$cwd" | env LOOM_SWEEP_ID=step-builder-1-1 "PATH=$PC_AWK_DIR:$PATH" "$GUARD" 2>&1) || rc=$?
+    if [[ "$out" == *"awk: newline in string"* ]]; then got="a BSD awk error: ${out%%$'\n'*}"
+    elif echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then got=deny
+    elif [[ "$rc" -eq 0 ]] && ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then got=allow
+    else got="another verdict (exit $rc): ${out%%$'\n'*}"
+    fi
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Command: $cmd (env: LOOM_SWEEP_ID=step-builder-1-1, awk shadowed with the BSD -v rule, cwd: $cwd)"
+        echo -e "       Expected: $want"
+        echo -e "       Got: $got"
+    fi
+}
+pc_bsd_awk deny "BSD awk -v rule: git commit in primary is denied" "git commit -m x"
+pc_bsd_awk deny "BSD awk -v rule: git checkout -b in primary is denied" "git checkout -b x"
+pc_bsd_awk deny "BSD awk -v rule: a substitution holding git commit in primary is denied" 'echo "$(git commit -m z)"'
+pc_bsd_awk deny "BSD awk -v rule: git -C <primary> commit from a worktree cwd is denied" "git -C $PC_REPO commit -m x" "$PC_WT"
+pc_bsd_awk allow "BSD awk -v rule: a commit inside the linked worktree is still allowed" "git commit -m x" "$PC_WT"
+pc_bsd_awk allow "BSD awk -v rule: the shell-word list still arrives (git is not a shell word)" 'BR=main; git checkout "$BR"'
+pc_bsd_awk deny "BSD awk -v rule: unset is in the shell-word list (the binding stays unknown)" 'BR=main; unset BR; git checkout "$BR"'
+
 unset LOOM_SWEEP_ID
 rm -rf "$PC_OUTSIDE" "$PC_FIXTURE" "$PC_NESTED"
 

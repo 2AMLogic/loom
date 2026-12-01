@@ -394,6 +394,29 @@ exit 3
 STUB
 chmod +x "$STUB_DIR/git"
 
+# BSD `paste` (macOS) has no implicit-stdin mode: with no file operand it prints
+# its usage line and exits 1, where GNU `paste` reads stdin -- which made every
+# page_requests() read below come back empty on the macOS CI leg while the
+# assertions around it still passed (#16172). Shadow `paste` on PATH with that
+# rule so the operand-less shape fails here too (#13155 did the same for its
+# tick); an explicit `-` or a file operand still works on both.
+cat > "$STUB_DIR/paste" <<'STUB'
+#!/usr/bin/env bash
+ops=0; skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    -d) skip=1 ;;
+    -) ops=$((ops + 1)) ;;   # a bare `-` is the stdin operand
+    -*) ;;
+    *) ops=$((ops + 1)) ;;
+  esac
+done
+[ "$ops" -gt 0 ] || { echo "usage: paste [-s] [-d delimiters] file ..." >&2; exit 1; }
+PATH=${PATH#*:} exec paste "$@"
+STUB
+chmod +x "$STUB_DIR/paste"
+
 # The guard blocks call ./.loom/scripts/docs-guide-lock.sh relative to cwd,
 # so the run directory carries a stub that records releases.
 cat > "$RUN_DIR/.loom/scripts/docs-guide-lock.sh" <<'STUB'
@@ -419,7 +442,8 @@ reset_state() {
     unset LOOM_TEST_SEARCH_STORE LOOM_TEST_FAIL_PAGE
 }
 
-page_requests() { paste -sd' ' < "$PAGE_LOG"; }
+# The log is the OPERAND, never a stdin redirect: see the paste stub above.
+page_requests() { paste -sd' ' "$PAGE_LOG"; }
 push_count() { wc -l < "$PUSH_LOG" | tr -d '[:space:]'; }
 lock_release_count() { wc -l < "$LOCK_LOG" | tr -d '[:space:]'; }
 
