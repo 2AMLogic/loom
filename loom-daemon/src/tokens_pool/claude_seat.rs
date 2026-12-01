@@ -37,11 +37,12 @@ use serde::Serialize;
 use super::account_registry::{
     account_inventory, account_matches_reference, AccountDescriptor, AccountProvider,
 };
+use super::seat::{self};
+pub use super::seat::{is_seat, seat_dir, CONTAINMENT_LABEL, RUNTIME_LABEL};
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
-    hardened_session_run_args, is_session_managed, mark_session_managed,
-    resolve_host_session_mounts, ContainerRunner, ContainerState, ProcessContainerRunner,
-    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    hardened_session_run_args, mark_session_managed, resolve_host_session_mounts, ContainerRunner,
+    ContainerState, ProcessContainerRunner, SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
 };
 
 /// Container-name prefix of a Claude seat: `loom-claude-session-<name>`,
@@ -56,15 +57,11 @@ pub const CONTAINER_CLAUDE_HOME: &str = "/home/loom/.claude";
 /// An empty value disables seats.
 pub const SEAT_ROOT_ENV: &str = "LOOM_CLAUDE_SEAT_ROOT";
 
-/// Container label naming the runtime a session container serves.
-pub const RUNTIME_LABEL: &str = "loom.session-runtime";
 /// The [`RUNTIME_LABEL`] value of a Claude seat.
 pub const RUNTIME: &str = "claude";
 
-/// Container label and `containment=` telemetry value of a Claude seat, distinct
-/// from the per-sweep `claude-ephemeral` shape `spawn-claude.sh` writes.
-pub const CONTAINMENT_LABEL: &str = "loom.containment";
-/// The [`CONTAINMENT_LABEL`] value of a Claude seat.
+/// The [`CONTAINMENT_LABEL`] value of a Claude seat, distinct from the
+/// per-sweep `claude-ephemeral` shape `spawn-claude.sh` writes.
 pub const CONTAINMENT: &str = "claude-session";
 
 /// Subdirectory of a seat's directory that is mounted as its Claude home. The
@@ -82,14 +79,7 @@ const HOME_SUBDIR: &str = "home";
 /// explicitly.
 #[must_use]
 pub fn seat_root() -> Option<PathBuf> {
-    match std::env::var(SEAT_ROOT_ENV) {
-        Ok(value) if value.trim().is_empty() => None,
-        Ok(value) => Some(PathBuf::from(value.trim())),
-        #[cfg(test)]
-        Err(_) => None,
-        #[cfg(not(test))]
-        Err(_) => dirs::home_dir().map(|home| home.join(".loom").join("claude-seats")),
-    }
+    seat::seat_root_from_env(SEAT_ROOT_ENV, "claude-seats")
 }
 
 /// The container name of `name`'s seat. `name` must already be a validated
@@ -99,23 +89,11 @@ pub fn container_name(name: &str) -> String {
     format!("{CONTAINER_PREFIX}{name}")
 }
 
-/// A seat's own directory (holds the adoption marker and [`home_dir`]).
-#[must_use]
-pub fn seat_dir(root: &Path, name: &str) -> PathBuf {
-    root.join(name)
-}
-
 /// The directory mounted at [`CONTAINER_CLAUDE_HOME`]: the seat's whole
 /// Claude state, disjoint from every other seat's.
 #[must_use]
 pub fn home_dir(root: &Path, name: &str) -> PathBuf {
     seat_dir(root, name).join(HOME_SUBDIR)
-}
-
-/// `true` iff `name` has been registered as a seat (adopted by `start`).
-#[must_use]
-pub fn is_seat(root: &Path, name: &str) -> bool {
-    is_session_managed(&seat_dir(root, name))
 }
 
 /// The `docker run` argv of a seat container. Pure, so the "no token on the
@@ -439,17 +417,7 @@ fn check_workspace_match(name: &str, state: &ContainerState, requested: &Path) -
 
 /// Create the seat's directory tree (owner-only) and return the mounted home.
 fn ensure_seat_dirs(root: &Path, name: &str) -> Result<PathBuf> {
-    let home = home_dir(root, name);
-    std::fs::create_dir_all(&home)
-        .with_context(|| format!("failed to create seat state directory {}", home.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [seat_dir(root, name), home.clone()] {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("failed to restrict {}", dir.display()))?;
-        }
-    }
+    let [home] = seat::ensure_seat_subdirs(root, name, [HOME_SUBDIR])?;
     Ok(home)
 }
 

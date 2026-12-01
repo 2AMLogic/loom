@@ -364,6 +364,27 @@ fn a_runner_without_seat_support_refuses_rather_than_building_a_codex_container(
     assert!(!is_seat(root.path(), "alice"), "a failed create must not register the seat");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_home_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (workspace, seats) = fixture(&["alice", "bob"]);
+    // Another seat's home, world-readable, aliased as alice's own.
+    let other = home_dir(seats.path(), "bob");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(seat_dir(seats.path(), "alice")).unwrap();
+    std::os::unix::fs::symlink(&other, home_dir(seats.path(), "alice")).unwrap();
+    let lifecycle = lifecycle(workspace.path(), seats.path(), None);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    assert!(!is_seat(seats.path(), "alice"));
+    // `set_permissions` follows symlinks: the aliased directory keeps its mode.
+    let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_mount_over_the_effective_legacy_pool_is_refused() {

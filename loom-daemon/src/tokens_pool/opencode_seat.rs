@@ -54,11 +54,12 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 
 use super::account_registry::validate_name;
+use super::seat::{self};
+pub use super::seat::{is_seat, seat_dir, CONTAINMENT_LABEL, RUNTIME_LABEL};
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
-    hardened_session_run_args, is_session_managed, mark_session_managed,
-    resolve_host_session_mounts, ContainerRunner, ContainerState, ProcessContainerRunner,
-    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    hardened_session_run_args, mark_session_managed, resolve_host_session_mounts, ContainerRunner,
+    ContainerState, ProcessContainerRunner, SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
 };
 
 /// Container-name prefix of an OpenCode seat: `loom-opencode-session-<name>`,
@@ -83,17 +84,11 @@ pub const SEAT_ROOT_ENV: &str = "LOOM_OPENCODE_SEAT_ROOT";
 /// of relocating them per launch (`native_tools::provision::state`).
 pub const ACTIVE_ENV: &str = "LOOM_OPENCODE_SEAT_ACTIVE";
 
-/// Container label naming the runtime a session container serves (the same
-/// label key every seat writes).
-pub const RUNTIME_LABEL: &str = "loom.session-runtime";
 /// The [`RUNTIME_LABEL`] value of an OpenCode seat.
 pub const RUNTIME: &str = "opencode";
 
-/// Container label and `containment=` telemetry value of an OpenCode seat,
-/// distinct from the per-sweep `native-ephemeral` shape and from
-/// `claude-session`/`claude-ephemeral`.
-pub const CONTAINMENT_LABEL: &str = "loom.containment";
-/// The [`CONTAINMENT_LABEL`] value of an OpenCode seat.
+/// The [`CONTAINMENT_LABEL`] value of an OpenCode seat, distinct from the
+/// per-sweep `native-ephemeral` shape and from `claude-session`/`claude-ephemeral`.
 pub const CONTAINMENT: &str = "opencode-session";
 
 /// Variables a seat owns at the container level (its XDG homes, the
@@ -148,14 +143,7 @@ const CONFIG_SUBDIR: &str = "config";
 /// explicitly.
 #[must_use]
 pub fn seat_root() -> Option<PathBuf> {
-    match std::env::var(SEAT_ROOT_ENV) {
-        Ok(value) if value.trim().is_empty() => None,
-        Ok(value) => Some(PathBuf::from(value.trim())),
-        #[cfg(test)]
-        Err(_) => None,
-        #[cfg(not(test))]
-        Err(_) => dirs::home_dir().map(|home| home.join(".loom").join("opencode-seats")),
-    }
+    seat::seat_root_from_env(SEAT_ROOT_ENV, "opencode-seats")
 }
 
 /// The container name of `name`'s seat. `name` must already be a validated
@@ -163,13 +151,6 @@ pub fn seat_root() -> Option<PathBuf> {
 #[must_use]
 pub fn container_name(name: &str) -> String {
     format!("{CONTAINER_PREFIX}{name}")
-}
-
-/// A seat's own directory (holds the adoption marker, [`data_dir`] and
-/// [`config_dir`]).
-#[must_use]
-pub fn seat_dir(root: &Path, name: &str) -> PathBuf {
-    root.join(name)
 }
 
 /// The directory mounted at [`CONTAINER_DATA_HOME`]: the seat's OpenCode
@@ -192,12 +173,6 @@ pub fn config_dir(root: &Path, name: &str) -> PathBuf {
 pub struct SeatHomes<'a> {
     pub data: &'a Path,
     pub config: &'a Path,
-}
-
-/// `true` iff `name` has been registered as a seat (adopted by `start`).
-#[must_use]
-pub fn is_seat(root: &Path, name: &str) -> bool {
-    is_session_managed(&seat_dir(root, name))
 }
 
 /// Resolve `reference` to a validated seat name. An OpenCode seat has no
@@ -615,23 +590,7 @@ fn check_workspace_match(name: &str, state: &ContainerState, requested: &Path) -
 /// Create the seat's directory tree (owner-only) and return the mounted
 /// `(data, config)` directories.
 fn ensure_seat_dirs(root: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
-    let (data, config) = (data_dir(root, name), config_dir(root, name));
-    for dir in [&data, &config] {
-        // `set_permissions` follows symlinks: never chmod or mount an alias.
-        if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            bail!("seat state directory {} is a symlink; refusing to use it", dir.display());
-        }
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create seat state directory {}", dir.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [seat_dir(root, name), data.clone(), config.clone()] {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("failed to restrict {}", dir.display()))?;
-        }
-    }
+    let [data, config] = seat::ensure_seat_subdirs(root, name, [DATA_SUBDIR, CONFIG_SUBDIR])?;
     Ok((data, config))
 }
 
