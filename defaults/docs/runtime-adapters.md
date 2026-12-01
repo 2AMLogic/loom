@@ -785,7 +785,7 @@ set:
 | `MODEL_REFUSAL` | safety classifier refused the turn | drop one ladder rung, no Doctor cycle consumed |
 | `RECOVERABLE` | rate limit / 5xx / network | retry with backoff |
 | `FATAL` | non-recoverable **configuration** fault — retrying the identical invocation cannot succeed | fail fast; do not retry, do not rotate |
-| `SANDBOX_UNAVAILABLE` | exit 0, but the runtime's own sandbox refused every tool call so nothing ran (Codex only; written by the adapter, not this file — see below) | role tick fails; the preference walk passes the runtime over for a short host-wide hold; account health untouched |
+| `SANDBOX_UNAVAILABLE` | exit 0, but the runtime's own sandbox refused every tool call so nothing ran (Codex only; written by the adapter, not this file — see below) | role tick fails; the preference walk passes the runtime over for a short host-wide hold; the persisted `account-health.json` entry is untouched, but a **sweep step** (#14455) or a **role-runner tick** (#14500) ending here also holds its own Codex seat in the effective health snapshot (`transient_backoff`, provenance `sandbox-unavailable:v1`) — see below |
 | `SESSION_DOWN` | exit 78: the account's Codex session container was not running, so dispatch was refused (adapter-produced, #10455) | role tick fails with `loom.admission.reason="session-down"`; account health untouched |
 | `SESSION_MOUNT_STALE` | exit 78: the session container is running but does not mount the tick's working directory, so `session-exec host` refused before exec. Daemon-produced like `SESSION_DOWN`: `session-exec host` announces it with `# LOOM_SESSION_REFUSAL v=1 category=SESSION_MOUNT_STALE` and the terminal-record parser relabels the adapter's generic record; the adapter has no arm for it (#10364) | role tick fails with `loom.admission.reason="session-mount-stale"`; account health untouched; the container must be recreated |
 
@@ -849,14 +849,51 @@ denied=… succeeded=0` and records the terminal category as
 `SANDBOX_UNAVAILABLE`. The exit code still passes through unchanged. The
 detector reads Codex's own exec framing only. Agent prose that quotes the
 error never matches, so a tick that ran even one command stays `SUCCESS`.
-The daemon then fails the role tick, arms a host-wide sandbox hold so the
+The daemon then fails the role tick and arms a host-wide sandbox hold so the
 `rolePreference` walk falls through to the next tap
-(`LOOM_RUNTIME_SANDBOX_HOLD_SECS`, default 1800; `0` disables), holds the
-seat the tick ran on for the same window (a `SANDBOX_UNAVAILABLE` sweep
-holds its seat the same way, #14455), and leaves account health untouched.
-The seat hold ends when the window passes, when a later dispatch on that
-seat runs a command, or when an operator restarts the seat's session
-(`accounts session start`, #14500).
+(`LOOM_RUNTIME_SANDBOX_HOLD_SECS`, default 1800; `0` disables).
+
+**Which health a `SANDBOX_UNAVAILABLE` touches depends on the path (#14455).**
+Two records are easy to confuse here. The **persisted credential record**
+(`.loom/account-health.json`) is untouched by this category on every path.
+The **effective health snapshot** that every selector, capacity report and
+`tokens check` row reads is not: `health::inventory_health_snapshot` — and
+with it `select_healthy_for_class_at`, `provider_capacity_at`,
+`role_runner/runtime_preflight::codex_pool_state_for`,
+`tokens_pool/codex_check.rs` and `observability/collector.rs` — overlays each
+Codex profile's `.sandbox-seat-hold.json` onto a *cloned* view of that record
+(`tokens_pool/sandbox_seat_hold::apply_to_snapshot`), never into
+`state.accounts` itself.
+
+- A **sweep step** that ends `SANDBOX_UNAVAILABLE` holds **its own seat**:
+  `sweep_registry/provider_health_feedback.rs` calls
+  `sandbox_seat_hold::hold_seat`, which writes `.sandbox-seat-hold.json` into
+  the selected Codex profile directory with a deadline of
+  `LOOM_RUNTIME_SANDBOX_HOLD_SECS` (default 1800; `0` writes no hold). Every
+  read then shows that seat with `cooldown_until = <deadline>`, reason
+  `TransientFailure` and `signal_provenance = "sandbox-unavailable:v1"`:
+  `tokens check` prints it as `rate_limited` / `transient_backoff`, the
+  selector passes it over (`cooldown_until=<deadline>` in the rejection
+  detail), and a seat that already carries `reauth_required` keeps that
+  sticky reason while still inheriting the deadline. Because the file lives
+  in the profile, the hold is shared by **every workspace using that
+  profile**; the sweep step does not arm the host-wide hold. A
+  `.sandbox-seat-hold.json` that cannot be read or parsed surfaces as reason
+  `SandboxHoldUnreadable`: `sandbox_hold_unreadable` in the `tokens check` row
+  (status `blocked`) and in the selector rejection detail.
+- A **role-runner tick** that ends `SANDBOX_UNAVAILABLE` arms the host-wide
+  runtime hold above **and** holds the seat the tick ran on for the same
+  `LOOM_RUNTIME_SANDBOX_HOLD_SECS` window (#14500); the persisted
+  `account-health.json` entry is untouched.
+- **Release**, on both paths: the hold ages out at its deadline, or clears as
+  soon as a later dispatch on the same profile — a sweep step **or** a
+  role-runner tick — records a `SUCCESS` terminal whose output shows at least
+  one exec result that ran a command
+  (`sandbox_seat_hold::observe_terminal`, keyed on
+  `codex_sandbox_noop::ran_a_command`), or an operator restarts the seat's
+  session (`accounts session start`, #14500). Credential success alone
+  releases nothing.
+
 Callers such as `claude-wrapper.sh` source this file rather than duplicating the
 patterns, so the category set must stay stable across runtimes.
 
@@ -1774,6 +1811,39 @@ entry is recorded as skipped with reason `not-admitted(worktreeIsolation)`, whic
 is materially different from "Codex had no credential" and should be read that
 way.
 
+**Codex seat skips (#14455).** Another `not-admitted(...)` an operator meets is
+not about the role at all: when the host's Codex sandbox cannot run a command,
+every bare-metal seat (not session-managed, not a private clone) is passed over
+before any draw, whatever the role. A Codex tap whose whole pool is held or
+blocked this way is skipped as `unavailable(codex_accounts: 0/<enabled>
+spawnable (…))`, and the `…` names each seat by cause — the text
+`role_runner/runtime_preflight.rs` (`codex_health_exhausted_reason`) writes,
+`; `-joined onto its `every enabled account is cooling down or needs re-auth…`
+summary:
+
+- `<n>/<enabled> not-admitted(sessionSeat: the host Codex sandbox cannot run a
+  command for bare-metal seats; #14455)` — the host sandbox probe saw
+  bubblewrap refuse a namespace;
+- `unreadable sandbox hold on <names>` — a `.sandbox-seat-hold.json` that
+  could not be read or parsed;
+- `<n>/<enabled> held(sandbox-unavailable: its last step ran no tool call;
+  re-tested when the hold ages out; #14455)` — a seat a sweep step or a role-runner
+  tick held.
+
+The marker's `skipped=` field carries these reasons whole: a Codex pool skip is
+an `unavailable(…)` reason, which `SUMMARY_DETAIL_MAX` (160 characters) does not
+cut — only the `not-admitted(…)` skips are capped. Grep the marker for
+`held(sandbox-unavailable`, `not-admitted(sessionSeat` or
+`unreadable sandbox hold`; when every tap was skipped the same wording also
+reaches the role log's `SKIPPED BEFORE SPAWN (#6201)` block and the daemon
+log's `runtime_rejected role=<role>: codex -> unavailable(…)` line. A live
+**host-wide** hold instead skips the tap as
+`unavailable(codex_accounts: codex runtime sandbox unavailable — its last tick
+ran no tool call (<shape>); held for Ns more, then re-tested (#10003))`. In
+`tokens check` the same seats read `transient_backoff` (status `rate_limited`)
+and `sandbox_hold_unreadable` (status `blocked`); [error
+classification](#3-error-classification) says which path writes which hold.
+
 **Model-profile resolution and the unknown-profile failure (#11638).** A launch
 resolves its profile name from, in order: an explicit request (`--profile`, or a
 preference tap's `modelProfile`), `LOOM_MODEL_PROFILE`, `runtimes.defaultModelProfile`,
@@ -1976,6 +2046,12 @@ This is a **sibling** of `# LOOM_RUNTIME_RESOLVED`, not extra fields on it: the
 crash-signal reader takes the entire rest of that line as the runtime name, so
 appending to it would report a runtime called `"opencode tier=2"`. "How much work
 is going to the backstop" reduces to counting markers whose `tier` is not `0`.
+A Codex tap skipped because every seat is held or blocked reads
+`codex:unavailable(codex_accounts: 0/<enabled> spawnable (…))` here; the `…`
+is the per-seat wording under **Codex seat skips (#14455)** above, carried
+whole (an `unavailable(…)` reason is not cut at `SUMMARY_DETAIL_MAX`) — when
+every tap is skipped, the role log and the daemon log's
+`runtime_rejected role=<role>:` line carry it too.
 
 **An uninstalled tier-3 tap is skipped, not launched (#9368).** A tier-3
 generic runtime with no credential pool (`gemini`, `aider`, operator-defined)

@@ -391,9 +391,10 @@ fn a_pull_read_carries_status_and_head() {
 
 /// A breaker that is cooling right now.
 fn tripped_breaker() -> std::sync::Arc<crate::rate_limit_breaker::SharedRateLimitBreaker> {
+    use crate::rate_limit_breaker::evidence::ResetEvidence;
     use crate::rate_limit_breaker::{RateLimitBreakerConfig, SharedRateLimitBreaker};
     let b = std::sync::Arc::new(SharedRateLimitBreaker::new(RateLimitBreakerConfig::default()));
-    b.observe_failure("API rate limit exceeded", "test", None, chrono::Utc::now());
+    b.trip("test", &ResetEvidence::Fallback { reason: "test" }, chrono::Utc::now());
     assert!(b.is_suppressed(chrono::Utc::now()));
     b
 }

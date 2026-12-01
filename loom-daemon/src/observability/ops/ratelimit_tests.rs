@@ -9,6 +9,7 @@ use chrono::DateTime;
 
 use super::*;
 use crate::observability::ops::capture::capture;
+use crate::rate_limit_breaker::evidence::ResetEvidence;
 use crate::rate_limit_breaker::report::{
     report_failure, BreakerHandle, BudgetProbe, FailureContext, ProbeMode,
 };
@@ -357,7 +358,8 @@ fn each_suppressed_skip_site_counts_once_per_pass_by_job() {
         let _ = drain_skip_points();
         // Closed breaker: a pass runs, nothing is counted.
         assert!(!b.skip_if_suppressed("work_finder", t(0)));
-        b.observe_failure(RL, "work_finder", None, t(0)).unwrap();
+        b.trip("work_finder", &ResetEvidence::Fallback { reason: "test" }, t(0))
+            .unwrap();
         for job in [
             "work_finder",
             "claim_reconciliation",
