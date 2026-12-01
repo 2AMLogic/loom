@@ -31,11 +31,31 @@
 #        a .loom/resync-ignore pin         -> exit 0 (the pin is the repo's)
 #        a non-resync title                -> skipped: no release is fetched
 #        every "cannot run" shape          -> non-zero (fail closed)
+#        the #16188 race                   -> non-zero, naming the entries
 #   3. extracts judge.md's resync-title guard the same way (the first step of
 #      the simple-conflict recipe, mirrored in its skill twin) and RUNS it:
 #        either resync title               -> non-zero, routed to Doctor
 #        a non-resync title                -> exit 0 (the Simple path goes on)
 #        an unreadable title               -> non-zero (fail closed)
+#
+# THE SECOND FAILURE MODE (#16188), AND WHY THE GATE READS THE DRY-RUN BACK
+#
+# Consumers carry `.loom/install-metadata.json merge=ours` (#4528). A W2
+# resync branch built from a main that still over-claimed retired files keeps
+# those installed_files entries; a shell resync then lands on main and prunes
+# them (#14012); the base is merged into the branch and merge=ours keeps the
+# branch's manifest verbatim -- the entries are back with no file behind them
+# (11 on each of two consumers, measured in #16188). Every installed file is
+# still the release's, so the drift is in the manifest alone. The dry-run
+# already previews exactly that prune ("would prune manifest entry <p>") and
+# exits 2 for it, so the gate needs no second, looser detector -- one that
+# flagged ANY entry with no file would also flag what the prune keeps on
+# purpose (install-once files, an already-absent generated skill: 2 such
+# entries on sg13g2-ldo main @ ab897b72, 2026-12-01). It reads the prune's own
+# lines back to name the entries and say the remedy. An explicit "any entry
+# absent" check is therefore NOT what this suite pins; what it pins is that
+# the abort names the entries the dry-run's prune preview named, and that
+# applying that prune satisfies the gate.
 #
 # Usage: ./.loom/scripts/tests/test-resync-conflict-union-gate.sh
 
@@ -132,9 +152,14 @@ for needle in 'gh pr view "$N" --json title --jq .title' \
               'jq -r .loom_commit .loom/install-metadata.json' \
               'set -o pipefail' 'repos/2AMLogic/loom/tarball/$RS_COMMIT' \
               'resync-installed.sh --dry-run --output "$(mktemp -d)/staging" --source "$RS_REL"' \
+              'RS_OUT=$(./.loom/scripts/resync-installed.sh --dry-run --output' \
+              'RS_STALE=$(printf' \
+              'would prune manifest entry \([^[:space:]]*\)' \
+              'without --dry-run, into a fresh --output directory' \
               '[ "$RS_RC" = 0 ] ||'; do
     assert_contains "$GATE" "$needle" "the gate pins: $needle"
 done
+assert_contains "$GATE" "printf '%s\\n' \"\$RS_OUT\"" "the gate prints the dry-run's lines back: its stdout is captured, so that is the operator's only copy"
 assert_not_contains "$GATE" ' --force' "the gate never applies a resync (--force would write)"
 
 echo "the generated skill twin"
@@ -324,6 +349,83 @@ for t in 'chore(loom): Install Loom v0.20.59 orchestration framework' 'Bump Repo
     assert_eq 0 "$(gate "title-$N")" "not a Loom resync title: $t"
     assert_eq "" "$(grep -F 'tarball/' "$STUB_GH_LOG")" "  and no release was fetched"
 done
+
+echo "the #16188 race: the base's prune undone by a merge under merge=ours"
+# The shape the issue measured on two consumers, built as real commits in the
+# consumer repo: main (the base) over-claims a doc an older resync deleted; the
+# W2 resync branch is cut from that main and -- building its manifest itself,
+# never pruning -- carries the entry on; a shell resync then lands on main and
+# prunes it (#14012); the base is merged into the branch, and
+# `.loom/install-metadata.json merge=ours` (#4528) keeps the branch's manifest
+# verbatim. The entry is back with no file behind it, while every installed
+# file is still the release's.
+git -C "$CONS" checkout -q main
+mkdir -p "$CONS/.loom/docs"
+git -C "$CONS" config merge.ours.driver true
+printf '.loom/install-metadata.json merge=ours\n' > "$CONS/.gitattributes"
+printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": [".loom/hooks/guard.sh", ".loom/scripts/resync-installed.sh", ".loom/docs/retired.md"]\n}\n' \
+    > "$CONS/.loom/install-metadata.json"
+git -C "$CONS" add -A >/dev/null 2>&1
+git -C "$CONS" commit -qm "chore: install Loom v0.0.0 (manifest over-claims a doc an older resync deleted)" >/dev/null 2>&1
+git -C "$CONS" checkout -q -b chore/loom-resync-v0.20.59
+cp "$REL/defaults/hooks/guard.sh" "$CONS/.loom/hooks/guard.sh"
+cp "$REL/defaults/scripts/tool.sh" "$CONS/.loom/scripts/tool.sh"
+cp "$REL/defaults/docs/d.md" "$CONS/.loom/docs/d.md"
+printf -- '---\nname: loom\n---\nLoom was installed here on 2026-11-30.\n' > "$CONS/.loom/CLAUDE.md"
+printf '{"loom_version": "0.20.59", "loom_commit": "%s", "install_date": "2026-11-30", "installed_files": [".loom/hooks/guard.sh", ".loom/scripts/resync-installed.sh", ".loom/scripts/tool.sh", ".loom/docs/d.md", ".loom/docs/retired.md"]}\n' "$SHA" \
+    > "$CONS/.loom/install-metadata.json"
+git -C "$CONS" add -A >/dev/null 2>&1
+git -C "$CONS" commit -qm "chore(loom): resync installed Loom to v0.20.59" >/dev/null 2>&1
+RS_BRANCH_MANIFEST="$(git -C "$CONS" show HEAD:.loom/install-metadata.json)"
+git -C "$CONS" checkout -q main
+printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": [".loom/hooks/guard.sh", ".loom/scripts/resync-installed.sh"]\n}\n' \
+    > "$CONS/.loom/install-metadata.json"
+git -C "$CONS" commit -qam "chore: resync installed Loom surfaces (the base's #14012 prune)" >/dev/null 2>&1
+RS_MAIN_MANIFEST="$(git -C "$CONS" show HEAD:.loom/install-metadata.json)"
+git -C "$CONS" checkout -q chore/loom-resync-v0.20.59
+git -C "$CONS" merge -q --no-edit -m "Merge origin/main into chore/loom-resync-v0.20.59" main >/dev/null 2>&1
+RS_MERGED_MANIFEST="$(git -C "$CONS" show HEAD:.loom/install-metadata.json)"
+assert_eq 2 "$(git -C "$CONS" show -s --format=%P HEAD | wc -w)" "the base merged into the resync branch: merge=ours resolved the manifest, no conflict"
+assert_eq "$RS_BRANCH_MANIFEST" "$RS_MERGED_MANIFEST" "and the merged manifest is the resync branch's, byte for byte"
+assert_contains "$RS_MERGED_MANIFEST" ".loom/docs/retired.md" "so the entry the base pruned is back"
+assert_not_contains "$RS_MAIN_MANIFEST" ".loom/docs/retired.md" "while the base's own manifest dropped it"
+assert_eq no "$( [[ -e "$CONS/.loom/docs/retired.md" ]] && echo yes || echo no )" "with no file behind it"
+git -C "$PR" checkout -q --detach "$(git -C "$CONS" rev-parse chore/loom-resync-v0.20.59)"
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+assert_eq 1 "$(gate race)" "a resync PR head whose manifest lists an entry with no file in the tree -> the gate aborts"
+assert_contains "$(out race)" "would prune manifest entry .loom/docs/retired.md" "the dry-run's own prune preview names the entry"
+assert_contains "$(err race)" "resync drift gate rc=2" "the abort says rc=2"
+assert_contains "$(err race)" ".loom/install-metadata.json lists installed_files entries with no file in the tree" "and says what drifted: the manifest, not an installed file"
+assert_contains "$(err race)" ".loom/docs/retired.md" "and names the entry itself"
+assert_contains "$(err race)" "without --dry-run, into a fresh --output directory" "and the remedy: the resync's own prune, applied to the merged tree"
+assert_not_contains "$(err race)" "restore each from" "not the union's remedy: the doc is retired, there is nothing to restore"
+# Both at once -- a conflict resolved as a union AND the merge that brought the
+# entry back: the abort names the entry and still carries the union remedy.
+cp "$UNION" "$PR/.loom/docs/d.md"
+git -C "$PR" commit -qa -m "Merge origin/main into chore/loom-resync-v0.20.59 (Doctor: resolve conflicts)" >/dev/null 2>&1
+assert_eq 1 "$(gate race-and-union)" "a union on top of the race -> the gate aborts"
+assert_contains "$(out race-and-union)" "would update docs/d.md" "the dry-run names the union"
+assert_contains "$(err race-and-union)" ".loom/docs/retired.md" "and the abort still names the entry"
+assert_contains "$(err race-and-union)" "not release $SHA" "alongside the union remedy"
+cp "$REL/defaults/docs/d.md" "$PR/.loom/docs/d.md"
+git -C "$PR" commit -qa -m "docs faithful to the release again" >/dev/null 2>&1
+export STUB_TITLE='feat: add a widget'
+assert_eq 0 "$(gate race-nonresync)" "the same head under a non-resync title -> exit 0"
+assert_eq "" "$(grep -F 'tarball/' "$STUB_GH_LOG")" "no release was fetched: the gate was skipped, not passed"
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+# The remedy, done as prescribed: the resync without --dry-run into a fresh
+# --output directory (the only form legal from a linked worktree, #4563)
+# stages the merged tree's resync, and its prune drops the entry. Applied to
+# the PR head and amended, the gate reads the manifest as faithful.
+RS_STAGE="$WORKDIR/race-staging"
+( cd "$PR" && export PATH="$STUB_BIN:$PATH" && ./.loom/scripts/resync-installed.sh --output "$RS_STAGE" --source "$REL" ) >"$WORKDIR/race-apply.out" 2>&1
+[[ -f "$RS_STAGE/.loom/install-metadata.json" ]] || { echo "FATAL: the prescribed remedy staged no manifest:"; cat "$WORKDIR/race-apply.out"; exit 1; }
+assert_not_contains "$(cat "$RS_STAGE/.loom/install-metadata.json")" ".loom/docs/retired.md" "the staged resync's manifest pruned the entry"
+cp "$RS_STAGE/.loom/install-metadata.json" "$PR/.loom/install-metadata.json"
+git -C "$PR" worktree remove --force "$RS_STAGE" >/dev/null 2>&1
+git -C "$PR" commit -qa --amend --no-edit >/dev/null 2>&1
+assert_eq 0 "$(gate race-pruned)" "the entry dropped -> exit 0"
+assert_contains "$(out race-pruned)" "already in sync" "the dry-run agrees: the manifest is what a resync of this tree produces"
 
 echo "fail closed: the check cannot run"
 # A faithful tree again, so every abort below is about the injected fault.
