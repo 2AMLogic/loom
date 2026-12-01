@@ -385,7 +385,7 @@ fn is_ancestor_of(git_bin: &Path, root: &Path, sha: &str, base_ref: &str) -> Opt
         .arg(sha)
         .arg(base_ref)
         .current_dir(root);
-    let out = cmd.output().ok()?;
+    let out = crate::proc_exec::output(&mut cmd).ok()?;
     match out.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -901,6 +901,29 @@ esac"#,
         assert_eq!(
             is_ancestor_of(&missing, dir.path(), "aef1c2d", "refs/remotes/origin/main"),
             None
+        );
+    }
+
+    #[test]
+    fn is_ancestor_of_waits_out_a_fixture_still_open_for_writing() {
+        let dir = tempdir().unwrap();
+        let git = write_exec(dir.path(), "git-busy-ancestor.sh", "exit 1");
+        let writer = std::fs::OpenOptions::new().write(true).open(&git).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(writer);
+        });
+        crate::exec_test_support::reset_refused_execs();
+
+        let answer = is_ancestor_of(&git, dir.path(), "aef1c2d", "refs/remotes/origin/main");
+        releaser.join().unwrap();
+
+        // A refused exec must not read as git's own definite "not an ancestor"
+        // before the wait ends; after it, the real exit 1 is `Some(false)`.
+        assert_eq!(answer, Some(false));
+        assert!(
+            crate::exec_test_support::take_refused_execs() >= 1,
+            "the exec was never refused, so no wait was exercised"
         );
     }
 
