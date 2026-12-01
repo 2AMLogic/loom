@@ -1595,9 +1595,12 @@ region, or an `account=unknown`/malformed identity. `category` is one of the
   credit exhaustion was still a whole-account outage. A value that is only a
   suffix (`@high`, empty base) stays unrecognized, on the fail-safe side.
 
-Consumer: `sweep_registry::quarantine::apply_provider_health_feedback`, the
-only production caller, feeds the parsed `(provider, account, category,
-model)` into `tokens_pool::record_terminal_for_model_with_reset` — a
+Consumers: the sweep path
+(`sweep_registry::quarantine::apply_provider_health_feedback`) and the
+role-tick path
+(`role_runner::provider_health_feedback::apply_role_tick_provider_health_feedback`,
+#8443) each feed the parsed `(provider, account, category, model)` into
+`tokens_pool::record_terminal_for_model_with_reset` — a
 `MODEL_CREDITS_EXHAUSTED` category with a recognized `model` writes a
 **class-scoped** `class_cooldowns` entry (`.loom/account-health.json`)
 rather than the account-wide `plan_exhausted` cooldown every other category
