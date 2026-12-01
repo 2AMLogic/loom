@@ -425,6 +425,8 @@ OUT_P="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-p" --source
 assert_eq 2 "$RC_P" "no copied file differs, but a prunable manifest entry -> exit 2 (the prune counts in N_REMOVED, #16286)"
 assert_contains "$OUT_P" "would prune manifest entry .loom/scripts/gone.sh" "and the report names the pruned entry"
 assert_eq "" "$(grep -E '^  (would update|would remove|blocked)' <<<"$OUT_P")" "and no would update / would remove / blocked line names a file"
+assert_contains "$OUT_P" "0 file(s) would be updated, 1 would be removed" "and the summary counters are U=0, R=1 (= the one prune line), the recipe's prune-only test"
+assert_contains "$OUT_P" "0 blocked" "and B=0"
 pass "prune-only exit 2 is told from drift by its lines, not its rc"
 recipe_tail prune
 assert_eq "rc=2" "$(tail -n1 "$WORKDIR/recipe-prune.out")" "the recipe prints the same rc=2 for prune-only as for drift: the exit code alone cannot separate them"
@@ -437,6 +439,18 @@ OUT_M="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-m" --source
 assert_eq 2 "$RC_M" "mixed prune + drift -> exit 2"
 assert_contains "$OUT_M" "would prune manifest entry .loom/scripts/gone.sh" "mixed: the prune is still listed"
 assert_contains "$OUT_M" "would update scripts/tool.sh" "mixed: and so is the differing file, which keeps it blocking"
+
+# would create only (#16292 review): a release file the PR head does not install is
+# counted in N_UPDATED, so the dry-run exits 2 with U>0 -- blocking, not prune-only.
+git -C "$PR" checkout -q HEAD~1 -- .loom/scripts/tool.sh 2>/dev/null
+printf 'tool\n' > "$PR/.loom/scripts/tool.sh"
+printf 'new\n' > "$REL5/defaults/scripts/newfile.sh"
+git -C "$PR" commit -qam "chore: resync installed Loom surfaces" >/dev/null 2>&1
+OUT_N="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-n" --source "$REL5" 2>&1)"; RC_N=$?
+assert_eq 2 "$RC_N" "a missing release file -> exit 2"
+assert_contains "$OUT_N" "would create" "it is listed as would create"
+assert_not_contains "$OUT_N" "0 file(s) would be updated" "and U>0, so the counter test reads it as blocking"
+rm -f "$REL5/defaults/scripts/newfile.sh"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"
