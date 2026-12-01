@@ -2312,7 +2312,11 @@ The daemon merges its own `chore(loom): resync installed Loom to vX` PR, with no
 Judge or Champion, when a **strict** proof holds and checks are green on the
 same head: every changed file is an added/modified byte-copy (blob SHA) of its
 `defaults/` counterpart at tag `vX` (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
-`.agents/skills/<f>` to `defaults/.agents/skills/<f>`). Operator ruling r7-q33
+`.agents/skills/<f>` to `defaults/.agents/skills/<f>`), the single-file surfaces
+`resync-installed.sh` copies one `sync_one` each included (#16131): each has an
+exact-match entry, and the two whose source is named differently map as
+`.loom/README.md` to `defaults/.loom-README.md` and `.loom/pricing.json` to
+`defaults/pricing.json`. Operator ruling r7-q33
 makes the release tag the review point for gate content, so **byte-identical
 merge-gate files land without a Judge**, provided the tag is a published,
 non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
@@ -7484,18 +7488,27 @@ string match — no normalization rescues a near-miss).
 Two independent enforcement points, mirroring the AC1–AC3 split the issue
 asked for:
 
-1. **`work_finder`'s autonomous tick** (`loom_daemon::host_affinity`,
-   `WorkItem::host_constraint`) checks every ready-issue candidate against
-   `WorkDispatcher::current_host_id()` (which defaults to
-   `sweep_registry::host_identity()`) *before* any other skip/park logic —
-   before the in-flight/capacity gates, and without ever calling `dispatch()`.
-   A non-matching host logs one INFO line —
-   `work_finder: skipping issue #N — requires host X, this is Y` — increments
-   its own `host-constraint-skip` counter on the per-tick summary line, and
-   leaves behind **no** claim flip, no comment, and no cooldown/backoff
-   record: the candidate simply was not actionable on this host at all, so it
-   is never even attempted. A matching host dispatches exactly as it would an
-   unconstrained issue.
+1. **The step engine's weighing** (`step_dispatch::item_draw::weigh`, the
+   work finder's only item dispatch path since #11909) reads each item's
+   labels and body off the listing the gather already holds
+   (`step_dispatch::gather::draw_inputs`; no extra forge read) and weighs an
+   item whose constraint does not name this host —
+   `sweep_registry::host_identity()`, the `WeighContext` field `host_id` — at
+   weight 0 (`Exclusion::HostConstraint`) *before every other gate and
+   before the draw*. No draw means the claim is never reached. A non-matching
+   host counts the skip once as `host-constraint-skip` on the per-tick
+   summary line, lists it as `host_constraint` on the tick record's
+   `pick.decision` and its repo depth, logs one INFO line per item —
+   `work_finder: <repo>: skipping #N — requires host X, this is Y` — and
+   leaves behind **no** claim flip, no lease record, no comment, and no
+   cooldown/backoff record: the item simply is not actionable on this host at
+   all, so it is never even attempted. An item the classifier already passes
+   (parked, frozen, …) keeps its pass reason — no draw could have claimed it
+   either way — and a fleet captain's offer cannot take a pinned item past
+   the gate, since offers are taken from the pool. A matching host draws
+   exactly as it would an unconstrained issue. (#16248 moved the check here
+   from the `work_finder` tick's step 0b, which #11909 took off the dispatch
+   path; until then a pinned issue was drawn by any host in the fleet.)
 2. **`loom-daemon dispatch <issue>`** (the explicit-operator path) fetches the
    issue's current labels/body via one `gh issue view` call and refuses with a
    clear message — naming both the required host(s) and the actual one — when
@@ -7509,7 +7522,7 @@ asked for:
 
 The Builder-side "landed on the wrong host, no changes made" bail-out this
 feature exists to make rare is unchanged and stays the backstop for a
-mislabelled issue — this is a `work_finder`/`dispatch`-level *filter*, not a
+mislabelled issue — this is a step-engine/`dispatch`-level *filter*, not a
 replacement for the sweep's own toolchain check.
 
 ### GitHub rate-limit circuit breaker (#4429)
