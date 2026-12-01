@@ -33,6 +33,12 @@
 //! neither, nothing is exported and the child is handed the caller's own
 //! context rather than one naming a span that will never exist.
 //!
+//! Through the ops sink a clean successful read is exported 1 in
+//! [`READ_SAMPLE_EVERY`] (#16167): the kind was 80% of the resident spans on
+//! a fleet host, and its count is already kept per caller and outcome by the
+//! per-host ledger. Failures, writes, and a span GitHub billed as anything
+//! but `ok` / `not_modified` always are.
+//!
 //! # The local completion record
 //!
 //! Failures that never reach a gateway (spawn failure, timeout, a non-zero
@@ -479,6 +485,80 @@ fn next_invocation_key() -> String {
     format!("{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
+/// One successful read span in this many is exported through the ops sink
+/// (#16167). Everything else — a failure, a write, a span GitHub billed as
+/// anything but a clean answer — always is ([`exported`]).
+///
+/// Measured on loom-crew-2, 2026-12-01: ~37k facade calls an hour, 85% of
+/// them successful reads, and 80% of the resident spans in a queue snapshot.
+/// At 10 the kind falls below `pick.decision`'s ~900 chunks a work-finder
+/// tick; the per-host ledger (`forge_call_stats`) and the `loom.forge.calls`
+/// series still count every call, so a sampled-out read stays countable —
+/// only its span, not its cost, is left out.
+pub const READ_SAMPLE_EVERY: u64 = 10;
+
+/// The period in effect: [`READ_SAMPLE_EVERY`], or the one the current test
+/// thread set. Test builds default to `1` (every read exported) so a test's
+/// result never depends on the hash of a `Utc::now()` start instant.
+fn read_sample_every() -> u64 {
+    #[cfg(not(test))]
+    {
+        READ_SAMPLE_EVERY
+    }
+    #[cfg(test)]
+    {
+        TEST_READ_SAMPLE_EVERY.with(|n| n.borrow().filter(|n| *n > 0).unwrap_or(1))
+    }
+}
+
+/// Whether a successful read's span, keyed by its own span ID, is in the
+/// 1-in-`N` sample. The ID is a SHA-256 truncation derived from the
+/// invocation's own facts, so the decision is uniform and the same
+/// invocation always decides the same way — a replay agrees. An ID that does
+/// not parse (impossible for a validated [`SpanId`]) exports rather than
+/// drops.
+fn read_sampled(span_id: &SpanId) -> bool {
+    u64::from_str_radix(span_id.as_str(), 16)
+        .unwrap_or(0)
+        .is_multiple_of(read_sample_every())
+}
+
+/// Whether a finished span is exported through the ops sink (#16167).
+///
+/// Always a failure (the error spans a trace is queried for), a write, and a
+/// span whose billing is anything but `ok` / `not_modified` — which covers
+/// the rate-limit outcomes `rate_limited` and `secondary_limited`, billable
+/// to an `ok` process outcome when the status evidence and the exit code
+/// disagree. Only a clean successful read is sampled ([`read_sampled`]).
+/// Just the ops-sink export: the local failure record, the journal delivery
+/// and the per-host ledger are not sampled.
+fn exported(
+    inv: &GhInvocation,
+    outcome: Outcome,
+    billing: &super::billing::Billing,
+    span_id: &SpanId,
+) -> bool {
+    let clean_read = !outcome.is_failure()
+        && inv.intent == super::AccessIntent::Read
+        && matches!(
+            billing.class,
+            super::billing::BillingClass::Ok | super::billing::BillingClass::NotModified
+        );
+    !clean_read || read_sampled(span_id)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_READ_SAMPLE_EVERY: std::cell::RefCell<Option<u64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Set THIS test thread's read-sample period (`None` = every read exported).
+#[cfg(test)]
+pub(crate) fn set_test_read_sample_every(every: Option<u64>) {
+    TEST_READ_SAMPLE_EVERY.with(|n| *n.borrow_mut() = every);
+}
+
 /// One invocation's span, opened before spawn and finished after.
 #[derive(Debug, Clone)]
 pub struct InvocationSpan {
@@ -537,7 +617,10 @@ impl InvocationSpan {
     }
 
     /// The context to hand the child as its `traceparent`: this span's own
-    /// when it will be exported, else the caller's parent (or none).
+    /// when it will be exported, else the caller's parent (or none). A read
+    /// the sample leaves out still hands out its own context — membership is
+    /// known only at [`Self::finish`] — so such a child names a parent the
+    /// exporter never received, as under any tail sampling.
     #[must_use]
     pub fn child_context<'a>(&'a self, parent: &'a ParentContext) -> Option<&'a TraceContext> {
         if self.delivery == Delivery::None {
@@ -629,7 +712,9 @@ impl InvocationSpan {
     }
 
     /// Emit the span (with `billing`'s HTTP truth and identity, #10343) and,
-    /// for a failed outcome, the local completion record.
+    /// for a failed outcome, the local completion record. Through the ops
+    /// sink a clean successful read is exported 1 in [`READ_SAMPLE_EVERY`]
+    /// (#16167); the journal delivery never samples.
     pub fn finish(
         self,
         inv: &GhInvocation,
@@ -645,7 +730,18 @@ impl InvocationSpan {
             record_failure(&FailureRecord::from_span(&span, inv, outcome, exit_code));
         }
         match &self.delivery {
-            Delivery::OpsSink => crate::observability::ops::emit_span(span),
+            Delivery::OpsSink => {
+                if exported(inv, outcome, billing, &self.context.span_id) {
+                    crate::observability::ops::emit_span(span);
+                } else {
+                    log::debug!(
+                        "gh_invocation: {} read {} not exported (1 in {} successful reads)",
+                        inv.operation.as_str(),
+                        self.invocation,
+                        read_sample_every()
+                    );
+                }
+            }
             Delivery::Journal(file) => {
                 if let Err(e) = Journal::for_context(file).append_completed(span) {
                     log::debug!("gh_invocation: span not journalled: {e}");
