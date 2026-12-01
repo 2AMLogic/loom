@@ -138,10 +138,7 @@ pub const MAX_CASCADE_DEPTH: usize = stack_reconcile::MAX_CASCADE_DEPTH;
 /// Is this pass enabled? See [`ORPHAN_STACK_ENABLED_ENV`].
 #[must_use]
 pub fn orphan_stack_enabled() -> bool {
-    match std::env::var(ORPHAN_STACK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(ORPHAN_STACK_ENABLED_ENV)
 }
 
 /// The newest closed PR whose head is the child's base branch.

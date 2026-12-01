@@ -1,14 +1,17 @@
 //! Git utilities: thin local `git` subprocess helpers and branch diff
 //! statistics.
 //!
-//! Shared runners (`git_run`, `get_current_commit`, `is_git_repo`) plus the
-//! `git diff --numstat` probes that size a worktree's own changes against its
-//! mainline — the aggregate lines-added/lines-removed pair and the per-path
-//! rows sweep-outcome telemetry records. Every probe is a local `git`
+//! Shared runners (`git_run`, `get_current_commit`, `is_git_repo`), the
+//! `--git-common-dir` resolvers (`git_common_dir`, `git_common_dir_bounded`)
+//! plus the `git diff --numstat` probes that size a worktree's own changes
+//! against its mainline — the aggregate lines-added/lines-removed pair and the
+//! per-path rows sweep-outcome telemetry records. Every probe is a local `git`
 //! invocation inside the worktree; none calls the forge.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// Run `git -C <dir> <args>` and return the raw [`Output`].
 ///
@@ -45,6 +48,68 @@ pub fn get_current_commit(working_dir: &Path) -> Option<String> {
 /// Check if a directory is a git repository
 pub fn is_git_repo(working_dir: &Path) -> bool {
     git_run(working_dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
+}
+
+/// The common git directory of the repository at `dir`, as an absolute path:
+/// `<repo>/.git` for a main checkout, and the main checkout's `.git` for any
+/// linked worktree of it.
+///
+/// Asked with `--path-format=absolute` on purpose. Plain `--git-common-dir`
+/// answers relative to the cwd (`.git` at a repo root, `../../.git` from a
+/// subdirectory), which every caller used to re-anchor by hand — and a
+/// `cwd.join(answer)` from a subdirectory yields an un-normalized
+/// `<repo>/a/b/../..`. Git does the anchoring here instead, so every caller
+/// gets the same normalized `<repo>/.git`.
+///
+/// `None` when `git` cannot be run, exits non-zero (`dir` is not inside a
+/// repository), or answers nothing. Unbounded — callers with an explicit hang
+/// ceiling use [`git_common_dir_bounded`].
+#[must_use]
+pub fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let output = git_run(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    parse_common_dir_output(&output)
+}
+
+/// [`git_common_dir`], bounded by `timeout`: `None` also when `git` outlives
+/// it, so a caller with an explicit hang ceiling keeps that exact budget.
+#[must_use]
+pub fn git_common_dir_bounded(dir: &Path, timeout: Duration) -> Option<PathBuf> {
+    let outcome = crate::cmd_out::run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        dir,
+        timeout,
+    );
+    parse_common_dir_output(outcome.ok_output()?)
+}
+
+/// Decode one `--git-common-dir` answer: `None` unless `git` exited zero and
+/// printed a path. Only the trailing `\r`/`\n` terminator is stripped; the
+/// path bytes are kept raw on Unix, so a non-UTF-8 path survives intact
+/// instead of being lossily rewritten.
+fn parse_common_dir_output(output: &Output) -> Option<PathBuf> {
+    if !output.status.success() {
+        return None;
+    }
+    let mut end = output.stdout.len();
+    while end > 0 && matches!(output.stdout[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    Some(path_from_raw_bytes(output.stdout[..end].to_vec()))
+}
+
+#[cfg(unix)]
+fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).to_string())
 }
 
 /// Local lines-added/lines-removed for `working_dir`'s current branch against
@@ -351,6 +416,99 @@ mod tests {
         assert_eq!(diff_stat_against_mainline(missing), None);
         assert_eq!(diff_stat_since_merge_base(missing, "main"), None);
         assert_eq!(diff_rows_against_mainline(missing), None);
+    }
+
+    // --- git_common_dir / git_common_dir_bounded (#16124) ---
+
+    /// A repo with one commit, so a linked worktree has something to check out.
+    fn committed_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "--initial-branch=main"]);
+        git(dir.path(), &["config", "user.email", "loom@example.com"]);
+        git(dir.path(), &["config", "user.name", "Loom Test"]);
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        dir
+    }
+
+    /// `--path-format=absolute` answers the realpath, so expectations compare
+    /// against the canonical tempdir (macOS answers `/private/var`, not
+    /// `/var`).
+    fn real(dir: &Path) -> PathBuf {
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn git_common_dir_at_a_primary_checkout_root_is_its_absolute_git_dir() {
+        let dir = committed_repo();
+        let expected = real(dir.path()).join(".git");
+        assert!(expected.is_dir());
+        assert_eq!(git_common_dir(dir.path()), Some(expected.clone()));
+        assert_eq!(git_common_dir_bounded(dir.path(), Duration::from_secs(5)), Some(expected));
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn git_common_dir_from_a_nested_subdirectory_is_normalized() {
+        let dir = committed_repo();
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(git(&nested, &["rev-parse", "--git-common-dir"]), "../../.git");
+        let common = git_common_dir(&nested).expect("a subdirectory of a checkout resolves");
+        assert_eq!(common, real(dir.path()).join(".git"));
+        assert!(
+            !common
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "no `..` segment: {common:?}"
+        );
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn git_common_dir_of_a_linked_worktree_is_the_main_checkout_git_dir() {
+        let dir = committed_repo();
+        let wt = tempfile::tempdir().unwrap();
+        git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt.path().to_str().unwrap(),
+                "-b",
+                "linked",
+            ],
+        );
+        // The worktree's own `--git-dir` lives under `<main>/.git/worktrees/`;
+        // the common dir must still be the main checkout's `.git`.
+        assert_eq!(git_common_dir(wt.path()), Some(real(dir.path()).join(".git")));
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn git_common_dir_is_none_outside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        // Hand-rolled on purpose: it must see the ambient env the production
+        // helper inherits.
+        let answered = Command::new("git")
+            .current_dir(dir.path())
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .expect("git runs");
+        if answered.status.success() {
+            return; // temp dir lives inside a repo on this host; nothing to test
+        }
+        assert_eq!(git_common_dir(dir.path()), None);
+        assert_eq!(git_common_dir_bounded(dir.path(), Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn git_common_dir_is_none_for_a_nonexistent_directory() {
+        let missing = Path::new("/nonexistent/loom-git-utils");
+        assert_eq!(git_common_dir(missing), None);
+        assert_eq!(git_common_dir_bounded(missing, Duration::from_secs(5)), None);
     }
 
     #[test]

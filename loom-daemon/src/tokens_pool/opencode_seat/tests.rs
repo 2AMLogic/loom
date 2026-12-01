@@ -1,4 +1,6 @@
+use super::super::session_lifecycle::ContainerState;
 use super::*;
+use anyhow::bail;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -606,6 +608,26 @@ fn a_symlinked_config_directory_is_refused() {
     assert!(err.to_string().contains("aliases"), "{err}");
     let err = ensure_seat_dirs(seats.path(), "alice").unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_workspace, seats) = fixture();
+    // A world-readable directory aliased as alice's own seat directory, one
+    // level above the state directories the mount check would refuse.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(other.path(), seat_dir(seats.path(), "alice")).unwrap();
+    let err = ensure_seat_dirs(seats.path(), "alice").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    let mode = std::fs::metadata(other.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
 }
 
 #[test]
