@@ -1289,12 +1289,21 @@ mod tests {
     fn render_omits_teardown_guidance_when_not_teardown_eligible() {
         let report = DrainReport {
             host: "worker-1".to_string(),
-            phases: Vec::new(),
-            safe_to_power_off: true,
-            caveat: None,
+            phases: vec![PhaseReport {
+                phase: DrainPhase::WaitRemoteExit.name(),
+                outcome: PhaseOutcome::Failed {
+                    reason: "still draining".to_string(),
+                },
+            }],
+            safe_to_power_off: false,
+            caveat: Some("wait-remote-exit: still draining".to_string()),
             teardown_command: None,
         };
         let rendered = report.render_human();
+        assert!(
+            rendered.contains("DRAIN NOT VERIFIED SAFE"),
+            "render must get past the empty-phases early return: {rendered}"
+        );
         assert!(!rendered.contains("Teardown"), "rendered: {rendered}");
         assert!(!rendered.contains("terminate"), "rendered: {rendered}");
     }
