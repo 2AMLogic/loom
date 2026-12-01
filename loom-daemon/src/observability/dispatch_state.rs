@@ -19,12 +19,15 @@
 //!
 //! # What is emitted
 //!
-//! One `eta.dispatch_state` log per classified item (pooled and weight-0, no
-//! row cap) when:
+//! One `eta.dispatch_state` log per classified item (pooled and weight-0) when:
 //! - it is first seen, or any of (`in_pool`, `exclusion`, `gate_until`,
 //!   re-evaluation rung) changed since its last emission (`changed`), or
 //! - the reconciliation window elapsed (`refresh`), so every item is
 //!   re-stated periodically and a reader never depends on a single log.
+//!
+//! No row is dropped, but a tick enqueues at most [`MAX_EMISSIONS_PER_TICK`]
+//! of them (#13538): the rest stay due and the following ticks emit them, so
+//! one tick over a large classified set never fills the shared export queue.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,6 +46,14 @@ pub const REFRESH_SECS_ENV: &str = "LOOM_DISPATCH_STATE_REFRESH_SECS";
 /// Default reconciliation cadence: ten minutes (matching
 /// `dispatch_eligibility`).
 pub const DEFAULT_REFRESH_SECS: i64 = 600;
+
+/// The most rows one tick enqueues (#13538). The export queue is shared by
+/// every producer and holds 2,000 records; a refresh used to re-state a whole
+/// classified set in one tick (`eta.dispatch_state=1937` of 2,000 resident at
+/// one overflow), evicting whatever else was queued. At the 60 s tick this
+/// spreads a 2,000-item set over eight ticks — inside the ten-minute refresh
+/// window — and leaves the queue's other producers most of its capacity.
+pub const MAX_EMISSIONS_PER_TICK: usize = 250;
 
 /// Whether an OTLP sink is registered: the step driver builds no rows without
 /// one.
@@ -122,6 +133,14 @@ struct Tracked {
     claimed_since: Option<DateTime<Utc>>,
 }
 
+/// A row that wants an emission this tick, before the per-tick cap decides
+/// which get one: `tracked` is what to record once it is emitted.
+struct Due {
+    index: usize,
+    transition: StateTransition,
+    tracked: Tracked,
+}
+
 /// Per-`(slug, number)` last-emitted signature and emission time. A pure
 /// [`Self::diff`] driven by a process-global instance only at the
 /// [`observe`] seam.
@@ -135,6 +154,12 @@ impl StateTracker {
     /// of every row to emit and why: a new or changed signature as `changed`,
     /// an unchanged one past `refresh` as `refresh`.
     ///
+    /// At most [`MAX_EMISSIONS_PER_TICK`] rows are returned, `changed` rows
+    /// first and each group in row order. A row left out stays due — a
+    /// changed or first-seen row keeps its previous state (or none), an
+    /// overdue one its last emission time — so a later tick emits it: spread
+    /// across ticks, never dropped.
+    ///
     /// `observed` are the slugs this tick classified whole: a tracked key in
     /// one that has no row now is forgotten (the item left the open set); a
     /// key in any other repo is kept untouched, so a held or unlisted
@@ -147,7 +172,7 @@ impl StateTracker {
         refresh: Duration,
     ) -> Vec<(usize, StateTransition)> {
         let mut next: HashMap<(String, u32), Tracked> = HashMap::new();
-        let mut out = Vec::new();
+        let mut due: Vec<Due> = Vec::new();
         for (i, r) in rows.iter().enumerate() {
             let key = (r.slug.clone(), r.row.number);
             let signature = Signature::of(&r.row);
@@ -167,17 +192,35 @@ impl StateTracker {
                 }
                 _ => (Some(StateTransition::Changed), now),
             };
-            if let Some(t) = transition {
-                out.push((i, t));
+            let tracked = Tracked {
+                signature,
+                emitted_at,
+                claimed_since,
+            };
+            match transition {
+                Some(transition) => due.push(Due {
+                    index: i,
+                    transition,
+                    tracked,
+                }),
+                None => {
+                    next.insert(key, tracked);
+                }
             }
-            next.insert(
-                key,
-                Tracked {
-                    signature,
-                    emitted_at,
-                    claimed_since,
-                },
-            );
+        }
+        // `changed` before `refresh`; a stable sort keeps each in row order.
+        due.sort_by_key(|due| due.transition != StateTransition::Changed);
+        let mut out = Vec::new();
+        for (rank, due) in due.into_iter().enumerate() {
+            let key = (rows[due.index].slug.clone(), rows[due.index].row.number);
+            if rank < MAX_EMISSIONS_PER_TICK {
+                out.push((due.index, due.transition));
+                next.insert(key, due.tracked);
+            } else if let Some(prev) = self.last.get(&key) {
+                // Left out: keep its previous state, so it is just as due
+                // next tick.
+                next.insert(key, prev.clone());
+            }
         }
         for (key, tracked) in &self.last {
             if !observed.contains(&key.0) {
@@ -302,7 +345,20 @@ pub fn observe(mut rows: Vec<StateRow>, observed: &BTreeSet<usize>, roots: &[Pat
         .get_or_init(|| Mutex::new(StateTracker::default()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let emissions = tracker.diff(&resolved, &slugs, now, refresh);
+    emit_tick(sink, &mut tracker, &resolved, &slugs, now, refresh);
+}
+
+/// One tick's emission: fold `resolved` through `tracker` and offer every
+/// row it returns to `sink` — at most [`MAX_EMISSIONS_PER_TICK`] records.
+fn emit_tick(
+    sink: &super::ops::OpsSink,
+    tracker: &mut StateTracker,
+    resolved: &[ResolvedRow],
+    slugs: &HashSet<String>,
+    now: DateTime<Utc>,
+    refresh: Duration,
+) {
+    let emissions = tracker.diff(resolved, slugs, now, refresh);
     for (i, transition) in emissions {
         let r = &resolved[i];
         let claimed_since = tracker.claimed_since(&r.slug, r.row.number);

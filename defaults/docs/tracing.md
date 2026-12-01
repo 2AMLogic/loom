@@ -368,8 +368,11 @@ record before accepting new work. Queue failures
 retain the cursor and context. After every child and root completion is durably
 queued, the daemon retires that execution's context and journal.
 
-The queue remains bounded: its existing drop-oldest policy and drop counter still
-apply under sustained overload. A crash between queue persistence and cursor
+The queue remains bounded: its drop-oldest policy and drop counter still
+apply under sustained overload, but a full queue gives up the oldest record
+that is not a role outcome/usage span first — `loom.role_attempt`,
+`loom.runtime.run`, `loom.runtime.usage` and `loom.dispatch.step` go only when
+nothing else is queued (#13538). A crash between queue persistence and cursor
 persistence can replay a span with the same IDs. Backends may retain duplicate
 rows; count distinct execution/trace identities when comparing accepted issues.
 

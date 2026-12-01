@@ -2806,7 +2806,9 @@ dispatcher already computed each row's `QueueDisposition`; this only records it.
 A fact is emitted for a row whose coarse state is `ready` or `blocked`, when its
 **eligibility class flips** (`transition: changed`, including first sight) or the
 refresh window elapses (`transition: refresh`, default 10 min,
-`LOOM_DISPATCH_ELIGIBILITY_REFRESH_SECS`). A `running` (dispatched / in-flight)
+`LOOM_DISPATCH_ELIGIBILITY_REFRESH_SECS`). One sample enqueues at most 250 facts
+(`MAX_EMISSIONS_PER_SAMPLE`, #13538): a fact left out stays due and a later
+sample emits it, changed rows first. A `running` (dispatched / in-flight)
 row gets no fact — it has left `ready_wait` — but it still counts toward the
 work-ahead of the rows behind it, because it occupies the pool. Envelopes carry
 `schema_version: 12`. The body is the record's JSON; `loom.repo`, `loom.issue`
@@ -2864,7 +2866,11 @@ discovery snapshot carries). It makes **no forge call** (`loom.forge.calls` is
 unchanged): repo identity resolves only through the synchronous
 `cached_repo_ref`, and a workspace not yet cached is skipped until it is.
 
-There is **no row cap** (#12920 removes the sibling kinds' 256-row caps). A row
+No row is dropped for volume (#12920 removed the sibling kinds' 256-row caps),
+but a tick enqueues at most 250 rows (`MAX_EMISSIONS_PER_TICK`, #13538): one
+tick used to re-state a whole classified set at once and overflow the shared
+export queue. A row left out stays due and a later tick emits it, changed rows
+first. A row
 is emitted when the item is first seen, or when any of (`in_pool`, `exclusion`,
 `gate_until`, `reeval_rung`) changes since its last emission
 (`transition: changed`), and every item is re-stated by a periodic full
