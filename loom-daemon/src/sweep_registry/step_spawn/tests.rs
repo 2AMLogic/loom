@@ -1620,7 +1620,7 @@ if [[ "$1 $2" == 'issue edit' ]]; then
 fi
 if [[ "$1 $2" == 'issue view' ]]; then
   [[ -f '{root}/unreadable' ]] && exit 1
-  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",labels:map({{name:.}})}}' "$labels"
+  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",body:"",labels:map({{name:.}})}}' "$labels"
   exit 0
 fi
 if [[ "$1" == api && "$*" == *closed_at* ]]; then
