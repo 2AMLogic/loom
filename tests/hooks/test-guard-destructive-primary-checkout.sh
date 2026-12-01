@@ -504,6 +504,45 @@ wait "$_pc_100k_pid" 2>/dev/null || true
 rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
 unset _pc_40k _pc_blank_40k _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
 
+# Source-shape pin for the quadratic behind that row (#16267). The one-true-awk
+# makes every substr() walk the string -- u8_char2byte from its start, then
+# u8_strlen over all of it (upstream d322b2b 2022-05-31, 56dbbc2 2023-10-28) --
+# so a substr-per-character walk over a 100 KB body is O(n^2) there: 1 s on
+# gawk and > 60 s on one-true-awk 20251225 / 20260426 / 20261106, in every
+# locale (0.04 s per 40 KB on 20200816, Apple awk's lineage, which predates the
+# change -- hence the green macOS leg). gawk cannot see that by timing (its
+# substr is O(1)), so what CI on gawk CAN see is the shape: each hot walker
+# below indexes an array from split(s, C, "") and holds no per-character
+# substr(x, i, 1). Comment lines are skipped so prose may name the idiom.
+# pcm_only_help is deliberately not listed: its short-flag loop walks a flag
+# bundle, not a command body, and still uses substr(arg, j, 1).
+_pcm_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
+for _pc_fn in qsplit has_live_subst mask_ws mask_gt pcm_close pcm_bodies pcm_heredoc pcm_parens pcm_word pcm_trim; do
+    _pc_body=$(awk -v f="function $_pc_fn(" '
+        index($0, f) && !/^#/ { p = 1; indent = ($0 ~ /^ /) ? 4 : 0 }
+        p { print }
+        p && ((indent == 0 && /^}/) || (indent == 4 && /^    }/)) { exit }
+    ' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: awk walker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: awk walker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+# The three positional-argument maskers walk `rest` inline in an END block, so
+# they are checked by shell function rather than by awk function.
+for _pc_fn in mask_ask_positional_args mask_catastrophic_positional_args mask_stash_scan_positional_args; do
+    _pc_body=$(awk -v f="$_pc_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: masker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: masker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+unset _pc_fn _pc_body _pcm_walk_pat
+
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
 assert_allow_env "git checkout \"<quoted pathspec>\" is allowed" "$AGENT" 'git checkout "*.md"' "$PC_REPO"
