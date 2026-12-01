@@ -19,6 +19,57 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-01
 
+- **Issue #16258** (closed): [ci-daily] Flake Detection (Rust)
+- **Issue #16257** (closed): [ci-daily] Supply Chain
+- **PR #16251**: feat(agy): write a worker policy that routes writes through the guarded MCP server
+- **PR #16247**: fix(usage_source): pass SessionEvidence to the four agy native_close_usage test calls
+- **PR #16239**: fix(observability): forward llm.billing and llm.provider.profile through the collector's span allowlist
+- **Issue #16228** (closed): main: loom-daemon lib tests fail to compile - four native_close_usage calls in usage_source.rs tests pass 6 args after #16175 added evidence: SessionEvidence (E0061)
+- **PR #16215**: feat: add failure_class and queue_unobserved to pick.decision records
+- **PR #16214**: refactor(ratelimit): drop the superseded observe_failure trip path
+- **PR #16213**: perf: export clean successful invoke-github read spans 1-in-10
+- **PR #16212**: fix: keep daemon restore writers from re-arming loom:issue on a tracker
+- **PR #16211**: fix: end three role-log readers at the next tick's header
+- **PR #16210**: feat: add --attended-session to operator-decision resolve
+- **PR #16207**: fix(judge): never hand-resolve a conflict on a resync PR, route it to Doctor
+- **PR #16204**: Bump cross-spawn from 7.0.6 to 7.1.2 in /mcp-loom
+- **PR #16201**: fix: treat stale .loom/.*-*-started markers as Loom-owned state
+- **Issue #16199** (closed): Remove SharedRateLimitBreaker::observe_failure, the superseded pre-#8997 rate-limit trip path kept alive only by self-tests
+- **Issue #16195** (closed): observability: the collector's span keep_keys drops llm.billing and llm.provider.profile, so a usage split by billing class cannot be grouped
+- **PR #16190**: test: pin resync installed_files against retired-path phantoms
+- **PR #16187**: fix(fleet-sync): open a resync PR for a retained branch only when it contains the current base
+- **PR #16186**: fix: reap a sandbox-unavailable step's PR lease with its own reason, not exited
+- **PR #16185**: perf: make substitution blanking and trim linear in checkout guard
+- **PR #16184**: fix(resync): preserve tracked loom_source_remote on no-answer lookup
+- **PR #16183**: docs(agy): record the 1.5.18 write-capable policy verdict
+- **Issue #16179** (closed): Say why a Champion role tick ended in failure, in its pick.decision record
+- **PR #16178**: fix: post long ratification-lane reviews in parts instead of truncating
+- **PR #16177**: refactor: one Codex terminal-feedback core for sweeps and role ticks
+- **PR #16176**: fix: derive the Guide work plan's review list from the open-PR inventory, not a labelled query
+- **PR #16175**: feat: name the launched model on role_attempt and dispatch_step spans
+- **PR #16174**: fix: print provider-neutral teardown guidance in fleet drain
+- **Issue #16170** (closed): Judge's conflict-resolution push paths lack the resync drift gate (#16126)
+- **PR #16168**: fix(observability): evict bulk records before role spans; cap eta rows
+- **Issue #16167** (closed): observability: pick.decision chunk count scales with the draw pool per role tick and invoke github is one span per forge call — bound the sustained OTLP queue load
+- **Issue #16163** (closed): A sandbox-unavailable Judge step still writes a no-verdict record, holding the PR for the seat's fault
+- **Issue #16162** (closed): Suppress or attribute loom:issue label writes onto tracker-marker issues (split from #16137)
+- **Issue #16161** (closed): fleet drain prints a 'repo:remote --down <ssh-host>' teardown command that no longer exists (/repo:remote removed in Repo Skills 0.27.0)
+- **Issue #16158** (closed): agy: worker-role permission policy and worktreeIsolation/loomControl admission for Builder, Doctor, Judge
+- **Issue #16157** (closed): agy: live-verify path-scoped writes, MCP enforcement and sandbox on the pinned build (verdict for the write-capable worker)
+- **Issue #16154** (closed): resync-installed.sh records retired files in install-metadata.json installed_files
+- **Issue #16150** (closed): Resync lane re-proposes a closed, conflicting head unchanged: branch is reused, never recut from the default branch
+- **Issue #16147** (closed): render_plan_body: PRs Awaiting Review is search-backed, so a PR missing from GitHub's search index silently vanishes from the plan and its count
+- **Issue #16143** (closed): bug(ratification-lane): bound_verdict drops the review past MAX_VERDICT_CHARS (4000) — a long key review posts partial, with no split, no refusal and no stored copy
+- **Issue #16140** (closed): Stale .loom/.judge-N-started marker is not gitignored and makes check-main-clean exit 3 for every role on the host
+- **Issue #16139** (closed): Resync opens a PR on a stale version branch after a non-fast-forward push
+- **Issue #16138** (closed): Guard: pcm_blank() is quadratic in a single-line substitution body (20KB+ adds seconds to the PreToolUse Bash hook)
+- **Issue #16132** (closed): resync: the #15745 installed_files extension writes manifest entries for paths on .loom-retired.list (8 phantom entries in one v0.20.59 resync)
+- **Issue #16129** (closed): Three more role-log readers run past the next tick's header (failure detail, hook_denied, toolless_launch)
+- **Issue #16127** (closed): canonicalize_source_remote fails open to the clone's stale origin, re-introducing cross-host loom_source_remote churn
+- **PR #16125**: docs: describe the per-seat sandbox hold a sweep step's SANDBOX_UNAVAILABLE writes
+- **Issue #16032** (closed): operator-decision resolve: a trusted client that shows a prepared slate and signs the attestation (#15384 slice 2)
+- **Issue #15824** (closed): Consolidate duplicated Codex provider-health feedback between sweep_registry and role_runner
+- **Issue #15490** (closed): Docs: SANDBOX_UNAVAILABLE no longer leaves effective Codex account health untouched for sweep steps
 - **Issue #16126** (closed): Resync-PR conflict resolution can union both sides of an installed file, leaving it diverged from the pinned release
 - **PR #16136**: feat(doctor): gate resync-PR pushes on drift from the pinned release
 - **Issue #14500** (closed): Codex seat hold: release on state change; role-runner ticks arm per-seat hold
