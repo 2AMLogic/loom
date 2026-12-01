@@ -247,6 +247,24 @@ pub(crate) enum ForgeAction {
         max_points: u32,
     },
 
+    /// `forge pr-stack <PR> [--repo OWNER/REPO]` / `forge pr-stack --roots`
+    /// (#15970) — the read-only resolver for a stack of open PRs (each
+    /// member targeting the previous one's branch). Given ANY member, names
+    /// the root, the members and tips behind it, the lines the heaviest tip
+    /// is off the default branch, and the root's state (`draft`, `unlabelled`,
+    /// `conflicting`, and which lane owns it); `--roots` lists every stack
+    /// whose root cannot progress, one line per stack.
+    ///
+    /// Prints one `LOOM-PR-STACK state=stacked …` line per stack, or
+    /// `LOOM-PR-STACK state=no-stack pr=<N>` for a flat PR, and exits `0` for
+    /// both. Exits `5` with nothing on stdout when it could not answer (a
+    /// forge read failed, the PR is not open, a cycle, a stack over 50
+    /// members) — never a `no-stack` — and `3` on Gitea. A caller keys on
+    /// the stdout line and must not merge on a non-zero exit. See
+    /// `crate::forge_pr_stack`.
+    #[command(name = "pr-stack")]
+    PrStack(crate::forge_pr_stack::Args),
+
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
     /// (#13274) — journal a Judge approval refused by the exact-head CI gate
     /// so the step's `pass.verdict` carries it. Best-effort: always exits 0,
@@ -294,9 +312,12 @@ pub(crate) enum ForgeAction {
         #[arg(long)]
         required_only: bool,
 
-        /// No early RED (#12011): a failing check is RED only once nothing
-        /// is still pending; until then the wait stays pending (→ TIMEOUT).
-        /// For a changes-requested verdict that must name the failing test.
+        /// No early RED (#12011): a failing check waits only while its job
+        /// log cannot be read — a non-Actions failure waits until nothing is
+        /// still pending; an Actions failure is RED at once, its completed
+        /// job's log being readable mid-run (#15946). Until then the wait
+        /// stays pending (→ TIMEOUT). For a changes-requested verdict that
+        /// must name the failing test.
         #[arg(long)]
         settle_red: bool,
 
@@ -346,13 +367,13 @@ pub(crate) enum ForgeAction {
     /// lease (`LOOM_LEASE_TTL_MINUTES`), remote `feature/issue-N` branch.
     ///
     /// Exits `0` BLOCKED with the reason token on stdout (`OPEN_PR #X` /
-    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRIAGE` / `BUILDING` /
-    /// `LEASE_ALREADY_HELD <host> <sweep-id>` /
+    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRACKER` / `TRIAGE` /
+    /// `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` /
     /// `BRANCH_EXISTS feature/issue-N`), `1` verified safe to claim, `5`
     /// when the probe cannot establish a verdict. GitHub and Gitea use the
     /// same verdicts. `--force-claim` overrides the label/lease/branch legs only —
-    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN` or
-    /// `OPERATOR`.
+    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN`,
+    /// `OPERATOR` or `TRACKER`.
     #[command(name = "check-claim")]
     CheckClaim {
         /// Issue number you are about to claim.
@@ -392,10 +413,11 @@ pub(crate) enum ForgeAction {
     ///
     /// `--branch NAME` probes NAME instead of `feature/issue-N` (#10027).
     /// `--closed-pr-head` adds one forge read on an existing branch and exits
-    /// `6` (closed PR number on stdout) when its tip is the head of a PR
-    /// closed without merging, no open PR heads it, and the issue has no open
-    /// linked PR — a preserved closed head, not a competing PR. Without it,
-    /// zero forge-API calls.
+    /// `6` (the PR's number on stdout) when its tip is a dead PR's preserved
+    /// head — a PR closed without merging (#10027), or a PR merged whose head
+    /// is an ancestor of the default branch (#16198) — no open PR heads it,
+    /// and the issue has no open linked PR. Not a competing PR. Without the
+    /// flag, zero forge-API calls.
     #[command(name = "check-branch")]
     CheckBranch {
         /// Issue number whose `feature/issue-N` branch you are about to push.
@@ -405,7 +427,8 @@ pub(crate) enum ForgeAction {
         #[arg(long, value_name = "BRANCH")]
         branch: Option<String>,
         /// Exit 6 instead of 0 when the existing branch is a closed-unmerged
-        /// PR's preserved head and the issue has no open linked PR.
+        /// PR's preserved head, or a merged PR's head that is on the default
+        /// branch (#16198), and the issue has no open linked PR.
         #[arg(long)]
         closed_pr_head: bool,
     },
@@ -592,10 +615,10 @@ pub(crate) enum ForgeAction {
     /// is `<file>`'s diff in PR `<pr>` nothing but a version-string change?
     /// Champion's `critical-files` criterion's version-only carve-out (#6147).
     ///
-    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the six
+    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the five
     /// version-bearing files (`package.json`, `mcp-loom/package.json`,
     /// `mcp-loom/package-lock.json`, `loom-daemon/Cargo.toml`,
-    /// `loom-api/Cargo.toml`, `Cargo.lock`), the paginated
+    /// `Cargo.lock`), the paginated
     /// `pulls/<pr>/files` read succeeded, the file carries a non-empty
     /// `patch`, and every changed line is the version line. Every other
     /// outcome — a forge error, unparseable JSON, the file absent, no
@@ -1031,7 +1054,9 @@ pub(crate) enum ForgeAction {
     /// re-reads: if more opposite-verdict same-head markers exist than its gate
     /// saw (`seen-opposite=N` on the gate line), a rival landed concurrently.
     /// Changes-requested wins. Prints `LOOM-VERDICT-RECONCILE
-    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; exits 0, 0, 11 (an approval
+    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; a `STABLE` / `PREVAILS`
+    /// whose own comment a re-read listed only on read N carries ` listed-after=N`
+    /// (#16004). Exits 0, 0, 11 (an approval
     /// that lost: post a superseding marker, flip the labels), 12 (an identical
     /// concurrent verdict with a lower comment id exists: this caller's own
     /// comment was withdrawn, apply no labels) or 1.
@@ -1230,6 +1255,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
+        ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),
         ForgeAction::IsFleet { login } => return super::forge_identity_cmd::is_fleet(&login),
         ForgeAction::Identities { json } => return super::forge_identity_cmd::identities(json),
         ForgeAction::Calls(args) => return super::forge_calls_cmd::handle(args),
@@ -1688,6 +1714,10 @@ mod write_target_tests {
         });
         assert_eq!(write_target(&revoke), Some(None));
         assert_eq!(write_target(&mq(Mq::Mode)), None, "mode is a read");
+        let forecast = mq(Mq::Forecast {
+            repo: Some("acme/w".into()),
+        });
+        assert_eq!(write_target(&forecast), None, "forecast only reads (#16047)");
     }
 
     /// #10256: the deferred slot still parses every verb, and a full build
@@ -1736,7 +1766,7 @@ mod write_target_tests {
                     .find_subcommand("forge")
                     .and_then(|f| f.find_subcommand("merge-queue"))
                     .expect("forge merge-queue is registered");
-                ["mode", "reconcile", "handoff", "step", "revoke"]
+                ["mode", "reconcile", "handoff", "step", "revoke", "forecast"]
                     .into_iter()
                     .filter(|verb| mq.find_subcommand(verb).is_none())
                     .collect::<Vec<_>>()

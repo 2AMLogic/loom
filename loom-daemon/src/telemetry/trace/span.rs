@@ -155,6 +155,12 @@ pub enum SpanName {
     /// with the tick's reason and selected / skipped / ran / posted counts.
     #[serde(rename = "ratification_lane.tick")]
     RatificationLaneTick,
+    /// One change to a repo's parked review lane (Issue #15971): an instant
+    /// span, its own root, naming the repo, the cause's `ci=` token, how many
+    /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
+    /// `closed_duplicate`) and the repo-level item.
+    #[serde(rename = "review_lane.park")]
+    ReviewLanePark,
 }
 
 impl SpanName {
@@ -196,6 +202,7 @@ impl SpanName {
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
             Self::RatificationLaneTick => "ratification_lane.tick",
+            Self::ReviewLanePark => "review_lane.park",
         }
     }
 }
@@ -272,6 +279,10 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.result"
                     | "loom.failure_class"
                     | "loom.exit_code"
+                    // #16273: the scope's peak and limit on a `memory-ceiling`
+                    // close, the `scope.memory` record's own keys.
+                    | "loom.scope.peak_bytes"
+                    | "loom.scope.limit_bytes"
                     | STATUS_MESSAGE
                     // Issue #10642: the cause on a `no-phase-signal` sweep.
                     | "loom.no_phase.exit"

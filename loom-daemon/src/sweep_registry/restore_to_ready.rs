@@ -36,6 +36,12 @@
 //! Issue #11852 adds the last one: an issue with a verified open linked PR
 //! keeps `loom:building` while that PR is open — the release writes no label
 //! at all. See [`open_pr_veto`].
+//!
+//! Issue #16162 adds a tracker to the set: a body carrying the
+//! `<!-- loom:tracker -->` marker is never work, so the release removes the
+//! stale claim and does not re-arm `loom:issue` (the same shape as a veto
+//! label), logging which writer skipped it. The body is the one the signals
+//! read already carried; an unreadable body fails open to the re-add.
 
 use super::*;
 
@@ -178,6 +184,13 @@ impl SweepRegistry {
                  not carry `loom:issue` when it was claimed — removing the stale \
                  `loom:building` claim only, NOT adding a queue label it never had (#10955)"
             );
+        } else if crate::step_dispatch::gather::tracker_restore_veto(
+            "sweep_registry: restore_label_to_ready",
+            &self.config.workspace_root,
+            issue,
+            signals.body.as_deref(),
+        ) {
+            // A tracker (#16162): the guard logged the site, issue and repo.
         } else {
             args.extend(["--add-label".to_string(), "loom:issue".to_string()]);
         }
@@ -192,20 +205,22 @@ impl SweepRegistry {
     /// probes it replaced always ran, and a skipped read would let a release
     /// re-add `loom:issue` beside a veto label for the whole breaker window.
     /// One REST call, counted as `restore.issue_signals`. Fail-open: a failed
-    /// read yields no labels and no state.
+    /// read yields no labels and no state. Its projection also carries the
+    /// body ([`RELEASE_SIGNALS_JQ`]), for the tracker guard a release writer
+    /// asks ahead of re-adding `loom:issue` (#16162).
     pub(crate) fn release_issue_signals(
         &self,
         issue: u32,
     ) -> outcome_journal::complexity_signal::IssueSignals {
         use outcome_journal::complexity_signal::{
-            parse_issue_signals, IssueSignals, ISSUE_SIGNALS_JQ,
+            parse_issue_signals, IssueSignals, RELEASE_SIGNALS_JQ,
         };
         if self.config.skip_label_flip {
             return IssueSignals::default();
         }
         let path = format!("repos/{{owner}}/{{repo}}/issues/{issue}");
         match self
-            .gh_read("restore.issue_signals", ["api", path.as_str(), "--jq", ISSUE_SIGNALS_JQ])
+            .gh_read("restore.issue_signals", ["api", path.as_str(), "--jq", RELEASE_SIGNALS_JQ])
         {
             Ok(Some(o)) if o.status.success() => {
                 parse_issue_signals(&String::from_utf8_lossy(&o.stdout))
@@ -277,6 +292,27 @@ mod tests {
     /// [`fake_gh`] whose issue-signals read also reports `labels` (a JSON
     /// list body, e.g. `"loom:needs-capability"` quoted).
     fn fake_gh_labels(dir: &Path, state: &str, labels: &str) -> (PathBuf, PathBuf) {
+        fake_gh_body(dir, state, labels, Some(""))
+    }
+
+    /// [`fake_gh_labels`] whose issue-signals read reports `body` too, the
+    /// release projection (#16162); `None` makes that read not answer.
+    fn fake_gh_body(
+        dir: &Path,
+        state: &str,
+        labels: &str,
+        body: Option<&str>,
+    ) -> (PathBuf, PathBuf) {
+        let signals_arm = match body {
+            // The body as a JSON string literal, so a multi-line body survives.
+            Some(body) => {
+                let body = serde_json::to_string(body).unwrap().replace('\'', r"'\''");
+                format!(
+                    r#"printf '{{"body":%s,"state":"{state}","closed_at":null,"labels":[{labels}]}}' '{body}'"#
+                )
+            }
+            None => "exit 1".to_string(),
+        };
         let fake_gh = dir.join("fake-gh.sh");
         let gh_log = dir.join("gh-calls.log");
         let script = format!(
@@ -290,7 +326,7 @@ if [ "$1" = "api" ]; then
   case "$*" in
     *".pull_request != null"*) echo "false" ;;
     # #9441's combined issue-signals projection (body/state/closed_at/labels).
-    *".state"*) printf '{{"body":"","state":"{state}","closed_at":null,"labels":[{labels}]}}' ;;
+    *".state"*) {signals_arm} ;;
     *) echo "" ;;
   esac
   exit 0
@@ -380,6 +416,95 @@ exit 0
         assert!(
             calls.contains("issue edit 4206 --remove-label loom:building --add-label loom:issue"),
             "the normal crash-recovery restore is unchanged: {calls}"
+        );
+    }
+
+    /// #16162: a tracker — the body's standalone `<!-- loom:tracker -->`
+    /// marker — is never work, so a claim release removes the stale claim and
+    /// does NOT re-arm `loom:issue`; the line names this writer.
+    #[test]
+    #[serial_test::serial]
+    fn a_tracker_does_not_gain_the_queue_label_on_claim_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_gh, gh_log) = fake_gh_body(
+            dir.path(),
+            "open",
+            r#""loom:building""#,
+            Some("hub\n<!-- loom:tracker -->\n- [ ] #1"),
+        );
+        let registry = registry_with(&fake_gh, dir.path());
+
+        let mut released = None;
+        let lines = crate::test_log_capture::capture_logs(|| {
+            released = Some(registry.restore_label_to_ready_checked(16162).unwrap());
+        });
+
+        assert_eq!(released, Some(ClaimRelease::Released));
+        let calls = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(calls.contains("issue edit 16162 --remove-label loom:building"), "{calls}");
+        assert!(!calls.contains("--add-label loom:issue"), "a tracker is never work: {calls}");
+        assert!(
+            lines.iter().any(|(level, line)| *level == log::Level::Info
+                && line.contains("sweep_registry: restore_label_to_ready:")
+                && line.contains("NOT re-adding `loom:issue`")
+                && line.contains("#16162")
+                && line.contains(&dir.path().display().to_string())),
+            "the line names the site, issue and repo: {lines:?}"
+        );
+    }
+
+    /// #16162: only the standalone marker counts — a fenced or an inline
+    /// mention is not a tracker, and the restore re-adds `loom:issue` as before.
+    #[test]
+    #[serial_test::serial]
+    fn a_fenced_or_inline_tracker_marker_still_gets_the_queue_label_back() {
+        for body in [
+            "```\n<!-- loom:tracker -->\n```",
+            "see <!-- loom:tracker --> inline",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (fake_gh, gh_log) =
+                fake_gh_body(dir.path(), "open", r#""loom:building""#, Some(body));
+            let registry = registry_with(&fake_gh, dir.path());
+
+            let lines = crate::test_log_capture::capture_logs(|| {
+                let _ = registry.restore_label_to_ready_checked(16163).unwrap();
+            });
+
+            let calls = std::fs::read_to_string(&gh_log).unwrap();
+            assert!(
+                calls.contains(
+                    "issue edit 16163 --remove-label loom:building --add-label loom:issue"
+                ),
+                "{body:?}: {calls}"
+            );
+            assert!(!lines.iter().any(|(_, line)| line.contains("#16162")), "{body:?}: {lines:?}");
+        }
+    }
+
+    /// #16162 fail-open: a release whose issue read cannot answer has no body
+    /// to check, so it re-adds `loom:issue` as before — and says so.
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_body_fails_open_to_the_queue_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_gh, gh_log) = fake_gh_body(dir.path(), "open", "", None);
+        let registry = registry_with(&fake_gh, dir.path());
+
+        let lines = crate::test_log_capture::capture_logs(|| {
+            let _ = registry.restore_label_to_ready_checked(16164).unwrap();
+        });
+
+        let calls = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(
+            calls.contains("issue edit 16164 --remove-label loom:building --add-label loom:issue"),
+            "{calls}"
+        );
+        assert!(
+            lines.iter().any(|(level, line)| *level == log::Level::Warn
+                && line.contains("sweep_registry: restore_label_to_ready:")
+                && line.contains("fail-open, #16162")),
+            "{lines:?}"
         );
     }
 

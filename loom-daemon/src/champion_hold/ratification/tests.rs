@@ -365,6 +365,75 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
     }
 }
 
+/// #15456: the reviewer-pair phrase matrix, each through `scan` on a candidate
+/// decision record. The sentence carries no merge, approval or operator
+/// wording, so only the reviewer-pair path can hold it.
+const PAIR_PATH: &str = "spec/decision-records/DR-0010.md";
+
+fn pair_record(phrase: &str) -> String {
+    format!("Status: Proposed\n\nRatification requires {phrase} on this PR.")
+}
+
+fn scan_pair(body: &str) -> Verdict {
+    scan(&[file(PAIR_PATH, "added", Some(body))], &Config::default())
+}
+
+#[test]
+fn the_reviewer_pair_spellings_that_hold() {
+    for phrase in [
+        // The plural controls.
+        "both keys",
+        "both independent reviewer keys",
+        "two independent reviews",
+        "two key reviews",
+        "independent reviewers",
+        // The key spellings the detector used to miss.
+        "two keys",
+        "both ratification keys",
+        "both signing keys",
+        "two ratification keys",
+        "both of the keys",
+        "the EE and market keys",
+        // The singular match, kept: the false hold costs one operator comment.
+        "an independent review",
+    ] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{phrase}");
+    }
+}
+
+#[test]
+fn an_ordinary_review_request_is_not_the_reviewer_pair() {
+    for phrase in ["two reviews", "two code reviews"] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Clear, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{phrase}");
+    }
+}
+
+/// A soft wrap inside the phrase is still the phrase; a blank paragraph
+/// between the requirement and `this PR` is not one requirement.
+#[test]
+fn a_soft_wrap_inside_the_phrase_holds_and_a_paragraph_break_clears() {
+    for body in [
+        "Status: Proposed\n\nRatification requires two\nkeys on this PR.",
+        "Status: Proposed\n\nRatification requires both\nratification keys on this PR.",
+        "Status: Proposed\n\nRatification requires both of\nthe keys on this PR.",
+        "Status: Proposed\n\nRatification requires the EE and\nmarket keys on this PR.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{body}");
+    }
+    for body in [
+        "Status: Proposed\n\nRatification requires two ratification keys.\n\nThis PR is the one.",
+        "Status: Proposed\n\nRatification requires the EE and market keys.\n\nThis PR is the one.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
+    }
+}
+
 fn hold_note(head: &str) -> Comment {
     Comment::new(
         "fleet[bot]",

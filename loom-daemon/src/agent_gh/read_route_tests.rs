@@ -28,6 +28,7 @@ fn classified_reads() {
         "api /repos/acme/repo/issues/1/comments --paginate --jq .[].id",
         "api -H Accept:application/json repos/{owner}/{repo}/branches",
         "api user",
+        "api repos/acme/repo -i",
     ] {
         assert!(is_read(&argv(a)), "{a}");
     }
@@ -49,6 +50,10 @@ fn everything_else_stays_direct() {
         "api --method=GET repos/acme/repo",
         "api repos/acme/repo/labels -f name=x",
         "api repos/acme/repo/labels -Fname=x",
+        "api repos/acme/repo -iXPOST",
+        "api repos/acme/repo -iX POST",
+        "api repos/acme/repo/issues/3/comments -ifbody=x",
+        "api repos/acme/repo/issues/3/comments -iFbody=@-",
         "api repos/acme/repo/labels --input body.json",
         "api graphql -f query={viewer{login}}",
         "api graphql",

@@ -118,8 +118,23 @@ pub const RELEASED_DOCTOR_PREFIX: &str = "<!-- loom:pr-lease-released role=docto
 /// overrides it (`hyperparams::no_change_passes_per_head`).
 pub const DEFAULT_NO_CHANGE_PASSES: usize = 3;
 
-/// The label the per-head bound applies: a human must act or decide.
-pub const OPERATOR_LABEL: &str = "loom:operator";
+/// The label the per-head bound applies: a human must act or decide. The
+/// work-finder's hold, not a second literal: one name for the registry, the
+/// park and this bound.
+pub const OPERATOR_LABEL: &str = crate::work_finder::OPERATOR_HOLD_LABEL;
+
+/// The hold `labels` already carry that the per-head bound must not add to:
+/// the operator hold under any of its names (#11795, a human's) or
+/// `loom:frozen` (#11743). The trip leaves such a PR as it is — record and
+/// all — rather than parking it under a second hold.
+#[must_use]
+pub fn human_hold_in<S: AsRef<str>>(labels: &[S]) -> Option<&str> {
+    use crate::work_finder::{FROZEN_LABEL, OPERATOR_HOLD_NAMES};
+    labels
+        .iter()
+        .map(S::as_ref)
+        .find(|l| OPERATOR_HOLD_NAMES.contains(l) || *l == FROZEN_LABEL)
+}
 
 /// Which PR-phase role's pass a record counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,9 +386,7 @@ const CLAIM_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Whether the backstop is on, given [`DISABLE_ENV`]'s value.
 #[must_use]
 pub fn enabled_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    !value.is_some_and(crate::env_flag::parse_falsy)
 }
 
 /// Whether the backstop is on in this process.

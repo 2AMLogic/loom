@@ -88,10 +88,61 @@ mod start;
 mod stop;
 pub use start::UndoLock;
 
-/// Default image this lifecycle launches session containers from
-/// (`docker/session/README.md`). Overridable per-invocation (`--image`) for
-/// tests and for an operator pinning a specific published tag.
+/// The repository `.github/workflows/release.yml` publishes the session image
+/// to, at one tag per release (`docker/session/README.md` § "Versioning and
+/// publishing").
+pub const SESSION_IMAGE_REPOSITORY: &str = "ghcr.io/2amlogic/loom-worker-session";
+
+/// The same image under its pre-transfer path (#14419): a session created
+/// before the repository moved still runs it, so it follows the release too.
+pub const LEGACY_SESSION_IMAGE_REPOSITORY: &str = "ghcr.io/rjwalters/loom-worker-session";
+
+/// Default image a host-mode `accounts session start` launches session
+/// containers from (`docker/session/README.md`). Overridable per-invocation
+/// (`--image`) for tests and for an operator pinning a specific published tag.
+/// Mutable: a container keeps whichever build `:latest` named when it was
+/// created, so the reconciler moves it onto the release tag at a daemon roll
+/// (#11727). A private-clone session starts from [`release_session_image`]
+/// instead (#14112).
 pub const DEFAULT_SESSION_IMAGE: &str = "ghcr.io/2amlogic/loom-worker-session:latest";
+
+/// The release tag of the **running** daemon: its crate version, which is the
+/// tag the session image of this exact release is published under
+/// (`scripts/version.sh` keeps every version-bearing file in sync).
+pub const DAEMON_RELEASE_TAG: &str = env!("CARGO_PKG_VERSION");
+
+/// The stock session image of the release `version` names: the session image
+/// repository at that tag. What a daemon of `version` creates a container
+/// from, and what a stock seat is expected to run — never `:latest`, which
+/// moves without the daemon (#14112).
+#[must_use]
+pub fn release_session_image(version: &str) -> String {
+    format!("{SESSION_IMAGE_REPOSITORY}:{version}")
+}
+
+/// An image reference without its digest (`repo:tag` for `repo:tag@sha256:…`,
+/// which `docker inspect` records for an image pulled by tag, #13479): the
+/// reference used when comparing against an expected release tag.
+#[must_use]
+pub fn image_reference(image: &str) -> &str {
+    image.split('@').next().unwrap_or(image)
+}
+
+/// Whether `image` names the stock session image — this release's repository
+/// or the legacy one — at any tag or digest. In the absence of a recorded
+/// override these images follow the daemon's release ([`release_session_image`]).
+#[must_use]
+pub fn is_release_image(image: &str) -> bool {
+    let name = image_reference(image);
+    [SESSION_IMAGE_REPOSITORY, LEGACY_SESSION_IMAGE_REPOSITORY]
+        .iter()
+        .any(|repo| {
+            name == *repo
+                || name
+                    .strip_prefix(repo)
+                    .is_some_and(|rest| rest.starts_with(':'))
+        })
+}
 
 /// The session image's fixed `CODEX_HOME` mount point
 /// (`docker/session/README.md` § "`CODEX_HOME` mount contract").
@@ -436,9 +487,29 @@ pub(super) struct SessionRuntimeSpec<'a> {
     pub(super) labels: &'a [(&'a str, &'a str)],
 }
 
+/// The `docker run --memory` value every session container is created with
+/// (issue #16274): the worker-containment rule —
+/// [`crate::worker_spawn::containment::resolve_memory`], explicit env →
+/// config → a computed host share — read against `workspace`'s effective
+/// config, so `runtimes.containment.memory` and `LOOM_SWEEP_CONTAINER_MEMORY`
+/// size a session exactly as they size a contained sweep worker. Never
+/// `None` in practice; there is no session-specific sizing rule.
+#[must_use]
+pub(crate) fn session_memory_limit(workspace: &Path) -> Option<String> {
+    crate::worker_spawn::containment::resolve_memory(
+        &crate::config_resolver::resolve_effective_config(workspace),
+    )
+}
+
 /// Shared `docker run` argv builder enforcing the `container-boundary-v1`
 /// posture across Codex and Claude host-mode session containers.
+///
+/// `memory` is the [`session_memory_limit`] the caller resolved: emitted as
+/// `--memory` and, with the same value, `--memory-swap`, which denies the
+/// container swap so the cap is its real ceiling (#16274). `None` leaves the
+/// container unbounded and emits neither flag.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hardened_session_run_args(
     container: &str,
     image: &str,
@@ -447,6 +518,7 @@ pub(super) fn hardened_session_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -460,6 +532,14 @@ pub(super) fn hardened_session_run_args(
         "--security-opt".into(),
         "no-new-privileges".into(),
     ];
+    if let Some(memory) = memory {
+        args.extend([
+            "--memory".into(),
+            memory.into(),
+            "--memory-swap".into(),
+            memory.into(),
+        ]);
+    }
     args.extend_from_slice(runtime.args);
     for root in roots {
         let root = root.display().to_string();
@@ -543,7 +623,10 @@ pub(super) fn hardened_session_run_args(
 /// readable by the model. No Docker socket, no host network or PID
 /// namespace, no added capability and no seccomp/AppArmor override is ever
 /// passed.
+///
+/// `memory` is the cap [`session_memory_limit`] resolved for the caller.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn host_session_run_args(
     container: &str,
     image: &str,
@@ -552,6 +635,7 @@ pub fn host_session_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let mut runtime_args = vec![
         "-v".into(),
@@ -576,6 +660,7 @@ pub fn host_session_run_args(
         roots,
         credentials,
         extra_mounts,
+        memory,
     )
 }
 
@@ -750,6 +835,33 @@ pub trait ContainerRunner: session_image::BundleProbe {
         _extra_mounts: &[ExtraMount],
     ) -> Result<()> {
         bail!("this container runner cannot create a Claude seat container")
+    }
+
+    /// Create and start an OpenCode seat container (issue #14370): like
+    /// [`Self::create`], but mounting the seat's own `data` and `config`
+    /// directories at the session image's XDG paths instead of a `CODEX_HOME`
+    /// profile (see [`super::opencode_seat`]). The default refuses, so a
+    /// runner with no OpenCode-seat support fails closed rather than creating
+    /// a Codex-shaped container for an OpenCode seat.
+    fn create_opencode_seat(
+        &self,
+        _container: &str,
+        _image: &str,
+        _homes: super::opencode_seat::SeatHomes<'_>,
+        _workspace: &Path,
+        _daemon_root: &Path,
+        _extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        bail!("this container runner cannot create an OpenCode seat container")
+    }
+
+    /// The first line `opencode --version` prints in a throwaway container
+    /// from `image` (issue #14370): what lets `accounts session start
+    /// --provider opencode` refuse an image that ships no CLI, or one outside
+    /// the guarded range, before any seat is created from it. The default
+    /// refuses, since a runner that cannot probe an image cannot vouch for it.
+    fn probe_opencode_version(&self, _image: &str) -> Result<String> {
+        bail!("this container runner cannot probe an image's OpenCode CLI")
     }
 
     /// Make sure `image` is available locally (`docker image inspect`, then
@@ -999,6 +1111,7 @@ impl ContainerRunner for ProcessContainerRunner {
         extra_mounts: &[ExtraMount],
     ) -> Result<()> {
         let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
+        let memory = session_memory_limit(workspace);
         let args = host_session_run_args(
             container,
             image,
@@ -1007,6 +1120,7 @@ impl ContainerRunner for ProcessContainerRunner {
             &mounts.roots,
             &mounts.credentials,
             extra_mounts,
+            memory.as_deref(),
         );
         Self::run_create(image, &args)
     }
@@ -1028,6 +1142,57 @@ impl ContainerRunner for ProcessContainerRunner {
             daemon_root,
             extra_mounts,
         )
+    }
+
+    fn create_opencode_seat(
+        &self,
+        container: &str,
+        image: &str,
+        homes: super::opencode_seat::SeatHomes<'_>,
+        workspace: &Path,
+        daemon_root: &Path,
+        extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        super::opencode_seat::docker_create_seat(
+            container,
+            image,
+            homes,
+            workspace,
+            daemon_root,
+            extra_mounts,
+        )
+    }
+
+    /// `docker run --rm --network none --entrypoint opencode <image> --version`:
+    /// the image's own CLI, on its own PATH, with no network. Unlike the
+    /// bundle probe this is not `--read-only` — the CLI extracts its embedded
+    /// native addon under `TMPDIR` on every start (#8650), so a read-only
+    /// rootfs would make a healthy CLI look broken. Nothing the extract writes
+    /// outlives the throwaway container.
+    fn probe_opencode_version(&self, image: &str) -> Result<String> {
+        let args = [
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "opencode",
+            image,
+            "--version",
+        ];
+        let (success, stdout, stderr) = super::docker_cli::run_bounded(
+            &super::docker_cli::docker_program()?,
+            &args,
+            super::docker_cli::DOCKER_RUN_TIMEOUT,
+        )?;
+        if !success {
+            bail!("docker run {image} (opencode --version) failed: {}", stderr.trim());
+        }
+        Ok(stdout)
     }
 
     fn ensure_image(&self, image: &str) -> Result<()> {
@@ -1439,6 +1604,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
     /// and held — then records the workspace/image it ended up with
     /// ([`session_hold`], issue #10453). Failing to write that record only
     /// warns: the container is up and unheld, which is what was asked for.
+    ///
+    /// A successful start also releases the seat's sandbox hold
+    /// ([`super::sandbox_seat_hold`], #14500), and only a successful one: the
+    /// hold outlives a start that fails, since a container that did not come
+    /// up changed nothing. Only this operator path releases it — the
+    /// reconciler's [`Self::start_unless_held`] brings a container back on
+    /// its own, which is no statement about the sandbox.
     pub fn start_with_workspace(
         &self,
         name: &str,
@@ -1460,6 +1632,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
                 "session {name:?} is running, but its workspace/image could not be recorded \
                  ({e:#}); if it is recreated after a daemon restart, the reconciler will \
                  guess the workspace"
+            );
+        }
+        if let Err(e) = super::sandbox_seat_hold::clear(&self.workspace, &account.id) {
+            log::warn!(
+                "session {name:?} is running, but its sandbox seat hold could not be released \
+                 ({e:#}); the seat stays passed over until the hold ages out or a dispatch on \
+                 it runs a command"
             );
         }
         Ok(status)

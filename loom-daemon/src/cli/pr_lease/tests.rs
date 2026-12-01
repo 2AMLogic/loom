@@ -532,8 +532,9 @@ const AUTHOR: &str =
 /// `<dir>/fail_reads` (`<lo> <hi>`) fails the comment reads numbered `lo..=hi`
 /// (from 0, the pre-check) as a throttled forge would, and `<dir>/fail_patch`
 /// fails every PATCH after recording it. `<dir>/labels` logs every label
-/// write (the per-head bound's `loom:operator`, #15967) and `<dir>/bodies`
-/// the full body of every POST.
+/// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
+/// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/bodies` holds the full body of every POST.
 /// Every call runs under a lock, so claimants on several threads see one
 /// consistent comment list, as they would on the forge.
 fn fake_gh(dir: &Path) -> PathBuf {
@@ -548,6 +549,7 @@ case " $* " in
   *"/issues/"*"/labels"*)
     echo "$*" >> "$D/labels"
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     exit 0 ;;
   *" POST "*)
     [ -f "$D/fail_post_ratelimit" ] && {{
@@ -1488,6 +1490,40 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
         ..on("host-b", "run-3")
     };
     assert_eq!(ctx(dir.path(), doctor).claim(), EXIT_HELD);
+}
+
+/// #16163: a Judge whose seat's sandbox refused every tool call exited 0
+/// having reviewed nothing. Its lease is reaped as `sandbox_unavailable`,
+/// which writes no no-verdict record, so a peer host's Judge claims the same
+/// head at once — where the timed-out pass above (the control) holds every
+/// host off for an hour. The lease itself is released either way.
+#[test]
+fn a_sandbox_unavailable_judge_is_reaped_without_a_record_and_a_peer_claims_at_once() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let dead = on("host-a", "run-1");
+    let lease_file = dir.path().join("run-1.leases");
+    let mut claimant = ctx(dir.path(), dead.clone());
+    claimant.lease_file = Some(lease_file.clone());
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    assert_eq!(
+        crate::pr_lease_reap::parse_file(&fs::read_to_string(&lease_file).unwrap()),
+        vec![claimant.held()]
+    );
+    assert_eq!(
+        ctx(dir.path(), dead.clone()).reap(crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    assert!(
+        patch.contains(&format!("body={}", dead.released_marker())),
+        "the lease is released, its marker carrying no record: {patch}"
+    );
+    assert!(patch.contains("was reaped."), "{patch}");
+    assert!(!patch.contains("verdict=none"), "a sandbox refusal is no pass: {patch}");
+    // No record, no hold: a second host's Judge claims the same head at once.
+    assert_eq!(ctx(dir.path(), on("host-b", "run-2")).claim(), EXIT_HELD);
 }
 
 #[test]

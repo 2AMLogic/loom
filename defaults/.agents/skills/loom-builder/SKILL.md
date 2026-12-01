@@ -244,7 +244,7 @@ Check for an argument passed via the slash command:
 
 If a number is provided (e.g., `/builder 42`):
 1. Treat that number as the target **issue** to work on; **skip** "Finding Work"
-2. **Guard before any write** (#11863): `loom-daemon forge check-claim <number>`. Exit `1`: claim (the guard itself passes your invoker's own claim when `LOOM_SWEEP_CLAIM_OWNED` names the number, and says so; never refuse on exit `1`). Exit `0` prints a token: `TARGET_IS_PR` (an issue role, #9929), `CLOSED`, `FROZEN`, `OPERATOR`, `OPEN_PR`, `MERGED_PR` (#12615) or `TRIAGE` (#12713) → refuse, writing nothing, and end with `LOOM_STEP_OUTCOME role=builder target=<n> class=refused reason=<token lowercased, e.g. merged_pr|triage>` so the step-outcome ledger can back off a repeated refusal. `BUILDING` / `LEASE_ALREADY_HELD` / `BRANCH_EXISTS` → refuse unless your invoker holds this claim (`LOOM_SWEEP_CLAIM_OWNED` names the number, or your brief says `This /loom:sweep pre-flighted #<number>`) or the operator told you to resume or force it: that overrides these three, never the seven above. Any other exit: stop. A hard-excluded label (Label Workflow) refuses too. **Split-parent refusal (#13635)**, before claiming: `loom-daemon forge parent split-state --parent <number>`; exit `0` (`SPLIT_ALL_CLOSED`: children exist and all are closed) → refuse, claim nothing, end with `class=refused reason=split_parent_children_closed`. Exit `1` proceeds (a parent whose body carries `<!-- loom:split-rescoped -->` alone on a line, written by the reviser when a post-split revision added work the children do not cover, #15242, reports `NOT_SPLIT` and is buildable); another exit is unanswered, not an all-clear
+2. **Guard before any write** (#11863): `loom-daemon forge check-claim <number>`. Exit `1`: claim (the guard itself passes your invoker's own claim when `LOOM_SWEEP_CLAIM_OWNED` names the number, and says so; never refuse on exit `1`). Exit `0` prints a token: `TARGET_IS_PR` (an issue role, #9929), `CLOSED`, `FROZEN`, `OPERATOR`, `TRACKER` (the body carries `<!-- loom:tracker -->` alone on a line — a living tracker, #10886), `OPEN_PR`, `MERGED_PR` (#12615) or `TRIAGE` (#12713) → refuse, writing nothing, and end with `LOOM_STEP_OUTCOME role=builder target=<n> class=refused reason=<token lowercased, e.g. merged_pr|triage>` so the step-outcome ledger can back off a repeated refusal. `BUILDING` / `LEASE_ALREADY_HELD` / `BRANCH_EXISTS` → refuse unless your invoker holds this claim (`LOOM_SWEEP_CLAIM_OWNED` names the number, or your brief says `This /loom:sweep pre-flighted #<number>`) or the operator told you to resume or force it: that overrides these three, never the eight above. Any other exit: stop. A hard-excluded label (Label Workflow) refuses too. **Split-parent refusal (#13635)**, before claiming: `loom-daemon forge parent split-state --parent <number>`; exit `0` (`SPLIT_ALL_CLOSED`: children exist and all are closed) → refuse, claim nothing, end with `class=refused reason=split_parent_children_closed`. Exit `1` proceeds (a parent whose body carries `<!-- loom:split-rescoped -->` alone on a line, written by the reviser when a post-split revision added work the children do not cover, #15242, reports `NOT_SPLIT` and is buildable); another exit is unanswered, not an all-clear
 3. Claim the issue: `gh issue edit <number> --remove-label "loom:issue" --add-label "loom:building"` (`worktree.sh` leases it)
 4. Proceed directly to implementation
 5. End with the outcome line from `.loom/docs/targeted-role-invocation.md`: `LOOM_STEP_OUTCOME role=builder target=<n> class=<verdict|noop|refused|failed> reason=<token>`
@@ -337,6 +337,7 @@ workflow) that require maintainer approval before being worked on.
 - **NEVER work on a hard-excluded issue** — not even when it also carries
   `loom:issue`.
 - **Skip any item labelled `loom:frozen`**: don't read it as work, comment on it, or relabel it. Only a human removes it.
+- **Skip any item whose body carries `<!-- loom:tracker -->` alone on a line** (#10886): a living tracker or governance hub, never a Builder deliverable, whatever labels it has picked up (`loom:issue` included). Don't claim it, comment on it or relabel it: `forge check-claim` refuses it with `TRACKER`, and the finding-work queries below filter it out. Semantics (`label-state-machine.md` § "Tracker marker"): the marker alone on a line, outside a code fence — a quoted, inline or fenced mention does not count.
 - **The list is not hardcoded here.** Read it from the one shared source,
   `./.loom/scripts/hard-exclusion-labels.sh` (Issue #7528) — the same list
   `loom-daemon`'s work finder filters candidates on, so the daemon and this
@@ -356,7 +357,7 @@ workflow) that require maintainer approval before being worked on.
 
 - **Find work**: Use the three-tier priority order in "Finding Work: Priority System" below (urgent → curated → approved-only); FIFO (oldest-first) is only the tiebreak **within** a tier.
 - **Check dependencies**: all task-list items checked before claiming
-- **Guard, then claim**: `loom-daemon forge check-claim <number>` must not exit 0 (exit 0 = blocked — open PR, claim label, fresh lease, or remote branch; take another issue), then `gh issue edit <number> --remove-label "loom:issue" --add-label "loom:building"`, for a lane without worktrees, lease it: `loom-daemon lease ensure <number> --require-ownership --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (watch the process doing the work, never a subagent's inherited `$PPID`, which is the parent session and keeps the lease alive after you exit). `worktree.sh` (below) acquires ownership itself after checking for peers; a standalone attended Builder must not pre-publish a generic lease. A sweep-delegated Builder uses the issue/run pair from its successful preflight as specified in `sweep-wave-lifecycle.md`. A lane NOT using it MUST call strict `lease ensure` directly and proceed only on exit 0 with exact stdout `OWNED` — a leaseless claim is invisible to other lanes and reclaimable (#9453). When you finish or abandon the issue, `loom-daemon lease release <number>` hands the lease back (#12103)
+- **Guard, then claim**: `loom-daemon forge check-claim <number>` must not exit 0 (exit 0 = blocked — open PR, tracker marker, hold label, claim label, fresh lease, or remote branch; take another issue; your own `$LOOM_SWEEP_ID` lease is not a blocker), then `gh issue edit <number> --remove-label "loom:issue" --add-label "loom:building"`, for a lane without worktrees, lease it: `loom-daemon lease ensure <number> --require-ownership --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (watch the process doing the work, never a subagent's inherited `$PPID`, which is the parent session and keeps the lease alive after you exit). `worktree.sh` (below) acquires ownership itself after checking for peers; a standalone attended Builder must not pre-publish a generic lease. A sweep-delegated Builder uses the issue/run pair from its successful preflight as specified in `sweep-wave-lifecycle.md`. A lane NOT using it MUST call strict `lease ensure` directly and proceed only on exit 0 with exact stdout `OWNED` — a leaseless claim is invisible to other lanes and reclaimable (#9453). When you finish or abandon the issue, `loom-daemon lease release <number>` hands the lease back (#12103)
 - **Do the work**: Implement, test, commit, create PR
 - **Mark PR for review**: `./.loom/scripts/create-pr.sh --label "loom:review-requested"` (copies the priority label, #10518) — never a bare `gh pr create` (#6074); body template: builder-pr.md § "Creating the PR"
 - **Complete**: Issue auto-closes when PR merges, or mark `loom:blocked` if stuck
@@ -365,7 +366,7 @@ workflow) that require maintainer approval before being worked on.
 
 **User commands override the label-based state machine.** When the user names an issue ("work on issue 592 as builder", "implement issue 342", "fix bug 234"):
 
-1. **Gate first**: the guard above. The instruction approves the stage (e.g. `loom:curated`) and overrides only its three claim tokens, never the seven refusals
+1. **Gate first**: the guard above. The instruction approves the stage (e.g. `loom:curated`) and overrides only its three claim tokens, never the eight refusals
 2. **Claim**: add `loom:building` and comment "Starting work on this issue per user request"
 3. **Work and finish normally**: `./.loom/scripts/worktree.sh 592 --require-ownership`, implement, then a PR with `loom:review-requested` (builder-pr.md § "Creating the PR")
 
@@ -750,16 +751,16 @@ If no downstream cap is documented, ask in the PR description rather than assumi
 **Before drawing any conclusion from a failing test suite** (especially one where the failures don't match what the issue/PR under investigation would plausibly cause), check your own environment first:
 
 ```bash
-env | grep -E '^LOOM_(FORCE_SCOPE|GUARD_DECISION_LOG|SWEEP_ID|WORKTREE_PATH|WORKSPACE)='
+env | grep -E '^LOOM_(FORCE_SCOPE|GUARD_DECISION_LOG|SWEEP_ID|WORKTREE_PATH|WORKSPACE|ROLE)='
 ```
 
 If any is set and the suite exercises guard-hook / force-push / reset-hard behavior, re-run the suite with them all stripped before trusting the result:
 
 ```bash
-env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE <test-suite-command>
+env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE -u LOOM_ROLE <test-suite-command>
 ```
 
-The last three are read by the primary-checkout mutation guard, not as behaviour overrides: `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step, `LOOM_WORKSPACE` names the workspace (#15483). With a marker ambient the guard denies `git commit` in a primary checkout — which is what a guard suite's fixture repository typically is — so a suite's `git commit -m <prose>` allow-assertions there are denied instead (#15496).
+The last four are read by the shipped guards, not as behaviour overrides. `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step and `LOOM_WORKSPACE` names the workspace (#15483): with a marker ambient the primary-checkout mutation guard denies `git commit` in a primary checkout — which is what a guard suite's fixture repository typically is — so a suite's `git commit -m <prose>` allow-assertions there are denied instead (#15496). `LOOM_ROLE` names the acting role, which the guards read too — under a Write/Edit-free role such as `judge` the write-confinement check allows a `cp` into the main checkout's `dist/` scratch directory (#6021), flipping a suite that asserts that write is denied.
 
 Full background: `.loom/docs/guard-hooks.md` → "Known consequence".
 
@@ -931,15 +932,26 @@ Workers use a three-level priority system to determine which issues to work on:
 Every tier filters on the resolved skip set (hard exclusions plus this repo's
 `autonomous.workFinder.extraSkipLabels`, #7528/#8255), so a priority label
 cannot lift a skip-labeled issue into a higher tier (#8911). Never swap in a
-bare `--label` query. Each `--jq` is DOUBLE-quoted so `$EXCL` expands.
+bare `--label` query. Each `--jq` is DOUBLE-quoted so `$EXCL` and `$NOT_TRACKER`
+expand.
+
+Every tier also filters on the tracker marker (#10886): `$NOT_TRACKER` is the
+same rule `forge check-claim` refuses on — `<!-- loom:tracker -->` alone on a
+line, outside a code fence; a quoted, inline or fenced mention does not count —
+so a tracker that has picked up `loom:issue` is never offered as a candidate
+and costs no probe (`label-state-machine.md` § "Tracker marker"). The listing
+already carries `body`, so `body` joins the `--json` fields and no extra read
+is needed. Keep the three blocks identical in both respects
+(`defaults/scripts/tests/test-builder-tracker-marker-skip.sh` asserts it).
 
 **Step 1: Check for priority issues first**
 
 ```bash
 EXCL="$(./.loom/scripts/skip-labels.sh --jq-not)"
+NOT_TRACKER='((.body // "") | gsub("```[\\s\\S]*?```"; "") | split("\n") | any(.[]; gsub("^\\s+|\\s+$"; "") == "<!-- loom:tracker -->") | not)'
 for L in loom:very-important loom:important; do
 gh issue list --label="loom:issue" --label="$L" --state=open --limit=500 \
-  --json number,title,labels --jq ".[] | select($EXCL) | \"#\(.number): \(.title)\""; done
+  --json number,title,labels,body --jq ".[] | select(($EXCL) and $NOT_TRACKER) | \"#\(.number): \(.title)\""; done
 ```
 
 If any exist, **claim one immediately**.
@@ -948,8 +960,9 @@ If any exist, **claim one immediately**.
 
 ```bash
 EXCL="$(./.loom/scripts/skip-labels.sh --jq-not)"
+NOT_TRACKER='((.body // "") | gsub("```[\\s\\S]*?```"; "") | split("\n") | any(.[]; gsub("^\\s+|\\s+$"; "") == "<!-- loom:tracker -->") | not)'
 gh issue list --label="loom:issue" --label="loom:curated" --state=open --limit=500 \
-  --json number,title,labels --jq ".[] | select($EXCL) | \"#\(.number): \(.title)\""
+  --json number,title,labels,body --jq ".[] | select(($EXCL) and $NOT_TRACKER) | \"#\(.number): \(.title)\""
 ```
 
 **Why prefer these**: human approved + Curator context.
@@ -958,8 +971,9 @@ gh issue list --label="loom:issue" --label="loom:curated" --state=open --limit=5
 
 ```bash
 EXCL="$(./.loom/scripts/skip-labels.sh --jq-not)"
-gh issue list --label="loom:issue" --state=open --limit=500 --json number,title,labels \
-  --jq ".[] | select((any(.labels[].name; . == \"loom:curated\") | not) and $EXCL) |
+NOT_TRACKER='((.body // "") | gsub("```[\\s\\S]*?```"; "") | split("\n") | any(.[]; gsub("^\\s+|\\s+$"; "") == "<!-- loom:tracker -->") | not)'
+gh issue list --label="loom:issue" --state=open --limit=500 --json number,title,labels,body \
+  --jq ".[] | select((any(.labels[].name; . == \"loom:curated\") | not) and ($EXCL) and $NOT_TRACKER) |
   \"#\(.number): \(.title)\""
 ```
 
@@ -971,7 +985,7 @@ gh issue list --label="loom:issue" --state=open --limit=500 --json number,title,
 loom-daemon forge check-claim <number>   # exit 0 PRINTS the blocker token
 ```
 
-**Exit 0 means blocked** — stdout names why (`OPEN_PR #X` / `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` / `BRANCH_EXISTS feature/issue-N`); take the next issue. Exit 1 is the only all-clear answer; any other code is unanswered — **not** an all-clear. Same signals a dispatched sweep honors (#4123/#4085/#6286 + branch) — a hand-claim cannot race past a fleet guard (#8551/#9453). `--force-claim` overrides label/lease/branch legs only, never `OPEN_PR`.
+**Exit 0 means blocked** — stdout names why (`OPEN_PR #X` / `TRACKER` / `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` / `BRANCH_EXISTS feature/issue-N`); take the next issue. Exit 1 is the only all-clear answer; any other code is unanswered — **not** an all-clear. Same signals a dispatched sweep honors (#4123/#4085/#6286 + branch) — a hand-claim cannot race past a fleet guard (#8551/#9453). `--force-claim` overrides label/lease/branch legs only, never `OPEN_PR` or `TRACKER`.
 
 ### Priority Guidelines
 

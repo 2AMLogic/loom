@@ -1342,6 +1342,10 @@ N_SKIPPED=0
 # (#14012, prune_stale_manifest_entries()) -- both count as changes for
 # restamp_metadata()'s #11680 no-op logic.
 N_REMOVED=0
+# #15478: destinations a retirement pass reported `would remove` in this run,
+# in install-metadata.json's spelling (relative to $WRITE_ROOT). Written only
+# under --dry-run; read by _removal_planned_this_run().
+PLANNED_REMOVAL_PATHS=()
 # #15519: the repo-relative paths remove_retired_files() actually deleted
 # this run. A tracked file the run retires has no defaults/ counterpart, so
 # collect_resync_dirt() cannot tell its deletion from a stray it must never
@@ -2241,6 +2245,12 @@ retire_agent_skills() {
         fi
         if [[ "$DRY_RUN" -eq 1 ]]; then
             printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(retired generated skill, #12507)${NC}"
+            # #15478: record the planned removal so the manifest prune preview
+            # names this entry exactly as the apply does. Both arrays are
+            # needed: the first passes the .agents/skills/* ownership gate,
+            # the second relaxes the on-disk check.
+            RETIRED_AGENT_SKILL_PATHS+=(".agents/skills/$name/SKILL.md")
+            PLANNED_REMOVAL_PATHS+=(".agents/skills/$name/SKILL.md")
             N_REMOVED=$((N_REMOVED + 1))
             continue
         fi
@@ -2303,6 +2313,12 @@ retired_target_path() {
 # deliberately kept a fork of a retired file is never touched, and a
 # dogfood-style symlinked install target is never unlinked out from under
 # its source of truth.
+#
+# Under --dry-run each approved destination is also recorded in
+# PLANNED_REMOVAL_PATHS (#15478): the removal pass only reports, so this is
+# the only way prune_stale_manifest_entries() can preview the entry the
+# removal will leave stale. A pinned or symlinked destination is not
+# recorded, because it is not removed.
 remove_retired_files() {
     local list="$DEFAULTS_DIR/.loom-retired.list"
     [[ -f "$list" ]] || return 0
@@ -2331,6 +2347,7 @@ remove_retired_files() {
 
         if [[ "$DRY_RUN" -eq 1 ]]; then
             printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(retired from defaults/, #5981)${NC}"
+            PLANNED_REMOVAL_PATHS+=("${dst#"$WRITE_ROOT/"}")
             N_REMOVED=$((N_REMOVED + 1))
             continue
         fi
@@ -2998,6 +3015,23 @@ _loom_pure_copy_surface_source_path() {
     esac
 }
 
+# _removal_planned_this_run <repo-relative path>
+#   Returns 0 only under --dry-run, and only for a path a retirement pass
+#   reported `would remove` in the current run. This is criterion 2's
+#   --dry-run relaxation in prune_stale_manifest_entries() below: the preview
+#   removes nothing, so the file is still on disk at classify time, while the
+#   apply for the same retirement does remove it and prune the entry. An
+#   apply never passes this test -- it keeps strictly to the filesystem, so a
+#   removal that failed keeps its entry.
+_removal_planned_this_run() {
+    [[ "$DRY_RUN" -eq 1 ]] || return 1
+    local planned
+    for planned in ${PLANNED_REMOVAL_PATHS[@]+"${PLANNED_REMOVAL_PATHS[@]}"}; do
+        [[ "$planned" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 # ---------- prune-only eligibility: surfaces the shared classifier omits (#15475, #15719) ----------
 #
 # The walk also copies surfaces the shared classifier above deliberately does
@@ -3092,7 +3126,11 @@ _manifest_prune_source_path() {
 #      never touched here;
 #   2. it is absent on disk under $WRITE_ROOT -- a pinned fork, or a locally
 #      deleted file this same run just restored from defaults/, still exists
-#      and is never pruned; and
+#      and is never pruned. Under --dry-run a destination a retirement pass
+#      reported `would remove` this run counts as absent (#15478): the
+#      preview removes nothing, yet has to name the prune the apply performs
+#      for that same retirement. An apply keeps strictly to the filesystem,
+#      so a removal that failed keeps its entry; and
 #   3. its _manifest_prune_source_path() counterpart is also absent
 #      under $DEFAULTS_DIR -- i.e. genuinely retired upstream. A locally
 #      deleted file that is STILL shipped is a copy gap, not a retirement,
@@ -3132,7 +3170,9 @@ if isinstance(arr, list):
     while IFS= read -r p; do
         [[ -z "$p" ]] && continue
         src="$(_manifest_prune_source_path "$p" 2>/dev/null)" || continue
-        [[ -e "$WRITE_ROOT/$p" || -L "$WRITE_ROOT/$p" ]] && continue
+        if [[ -e "$WRITE_ROOT/$p" || -L "$WRITE_ROOT/$p" ]]; then
+            _removal_planned_this_run "$p" || continue
+        fi
         [[ -n "$src" && ! -e "$src" && ! -L "$src" ]] || continue
         prunable+=("$p")
     done <<<"$entries"
@@ -3384,11 +3424,14 @@ normalize_source_remote() {
 #   loom_source_remote. Git never rewrites the remote, so only the forge knows
 #   the current name: the REST `repos/<o>/<r>` endpoint follows the transfer
 #   redirect and reports the canonical `full_name` (#14222).
-#   Only `https://github.com/<o>/<r>.git` is looked up. Everything else -- other
-#   hosts, local paths, `gh` missing, offline, a timeout, an odd answer -- is
-#   returned unchanged and silently: this is fail-open, it never fails the
-#   resync. When the canonical name differs (case-insensitively) the rebuilt
-#   URL is printed and ONE warning goes to stderr.
+#   Only `https://github.com/<o>/<r>.git` is looked up. Inputs never looked up
+#   (other hosts, local paths, non-slug paths) are returned unchanged with
+#   status 0. When a github.com lookup gets no clean answer (`gh` missing,
+#   non-zero exit, timeout, malformed `full_name`), the input URL is printed
+#   silently with status 3 so callers can avoid overwriting an already-tracked
+#   canonical owner while staying fail-open (#16127). When the canonical name
+#   differs (case-insensitively) the rebuilt URL is printed, ONE warning goes
+#   to stderr, and status is 0.
 canonicalize_source_remote() {
     local url="$1" slug owner repo canonical canonical_lc slug_lc
     if [[ "$url" != https://github.com/*/*.git ]]; then
@@ -3397,9 +3440,13 @@ canonicalize_source_remote() {
     fi
     slug="${url#https://github.com/}"
     slug="${slug%.git}"
-    if [[ ! "$slug" =~ ^[^/]+/[^/]+$ ]] || ! command -v gh >/dev/null 2>&1; then
+    if [[ ! "$slug" =~ ^[^/]+/[^/]+$ ]]; then
         printf '%s' "$url"
         return 0
+    fi
+    if ! command -v gh >/dev/null 2>&1; then
+        printf '%s' "$url"
+        return 3
     fi
     owner="${slug%%/*}"
     repo="${slug#*/}"
@@ -3411,18 +3458,51 @@ canonicalize_source_remote() {
                 bounded_run 10 gh api "repos/$owner/$repo" --jq .full_name
         } 2>/dev/null </dev/null
     )" || canonical=""
+    if [[ ! "$canonical" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+        printf '%s' "$url"
+        return 3
+    fi
     # Lower-case via tr, not ${var,,}: the script must also run under stock
     # macOS /bin/bash 3.2 (#7749), which has no case-modifier expansion and
     # aborts the helper (writing an empty loom_source_remote) on one.
     canonical_lc="$(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]')"
     slug_lc="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$canonical" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] \
-        && [[ "$canonical_lc" != "$slug_lc" ]]; then
+    if [[ "$canonical_lc" != "$slug_lc" ]]; then
         warn "The Loom source clone's origin remote is stale: it names $slug but GitHub now reports $canonical. Stamping the canonical URL into loom_source_remote; update the clone with: git -C \"$SOURCE_ROOT\" remote set-url origin https://github.com/$canonical.git"
         printf 'https://github.com/%s.git' "$canonical"
         return 0
     fi
     printf '%s' "$url"
+    return 0
+}
+
+# remote_same_host_and_repo <normalized-a> <normalized-b>
+#   Returns 0 when both URLs are `https://<host>/<owner>/<repo>.git` with the
+#   same host and repo name (compared case-insensitively), differing at most in
+#   owner/casing. Used when canonicalize_source_remote() gets no clean forge
+#   answer (#16127) so a stale clone origin does not overwrite a tracked
+#   canonical owner while a real repoint to another host or repo still stamps.
+remote_same_host_and_repo() {
+    local a="$1" b="$2"
+    local a_rest b_rest a_host b_host a_slug b_slug a_repo b_repo a_key b_key
+    [[ "$a" == https://*/*/*.git && "$b" == https://*/*/*.git ]] || return 1
+    a_rest="${a#https://}"
+    b_rest="${b#https://}"
+    a_host="${a_rest%%/*}"
+    b_host="${b_rest%%/*}"
+    [[ -n "$a_host" && -n "$b_host" ]] || return 1
+    a_slug="${a_rest#*/}"
+    a_slug="${a_slug%.git}"
+    b_slug="${b_rest#*/}"
+    b_slug="${b_slug%.git}"
+    [[ "$a_slug" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] || return 1
+    [[ "$b_slug" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] || return 1
+    a_repo="${a_slug#*/}"
+    b_repo="${b_slug#*/}"
+    # Lower-case via tr for stock macOS /bin/bash 3.2 compatibility (#7749).
+    a_key="$(printf '%s/%s' "$a_host" "$a_repo" | tr '[:upper:]' '[:lower:]')"
+    b_key="$(printf '%s/%s' "$b_host" "$b_repo" | tr '[:upper:]' '[:lower:]')"
+    [[ "$a_key" == "$b_key" ]]
 }
 
 restamp_metadata() {
@@ -3513,7 +3593,7 @@ restamp_metadata() {
         fi
     fi
     local held_lines="${held_nl:-}"
-    local prev_version prev_commit noop=0
+    local prev_version prev_commit prev_remote remote_rc=0 noop=0
     prev_version="$(sed -n 's/.*"loom_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
     prev_commit="$(sed -n 's/.*"loom_commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
     if [[ "$N_UPDATED" -eq 0 && "$N_REMOVED" -eq 0 \
@@ -3523,7 +3603,19 @@ restamp_metadata() {
     else
         # #14222: resolve a transferred origin only when refreshing the stamp.
         # The no-op path preserves loom_source_remote and needs no forge lookup.
-        remote="$(canonicalize_source_remote "$remote")"
+        remote="$(canonicalize_source_remote "$remote")" || remote_rc=$?
+        # #16127: when the forge lookup produced no clean answer (rc 3), prefer
+        # the already-tracked loom_source_remote if it differs only in owner
+        # (same host and repo name) so a host with a stale pre-transfer origin
+        # does not revert a canonical value across hosts. Normalize the tracked
+        # value first so embedded userinfo is never re-stamped.
+        if [[ "$remote_rc" -eq 3 ]]; then
+            prev_remote="$(sed -n 's/.*"loom_source_remote"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
+            prev_remote="$(normalize_source_remote "$prev_remote")"
+            if remote_same_host_and_repo "$prev_remote" "$remote"; then
+                remote="$prev_remote"
+            fi
+        fi
     fi
 
     local stamped_note="${GREEN}re-stamped${NC} install-metadata.json (loom_version=$version, loom_commit=$commit, last_resync=$today)"

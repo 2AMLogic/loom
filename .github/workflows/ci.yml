@@ -131,7 +131,6 @@ jobs:
       PR_PATH_FILTERS: |
         backend:
           - 'loom-daemon/**'
-          - 'loom-api/**'
           # `defaults/` is Rust-tested surface, not inert config: code and
           # tests `include_str!` or read it from disk across many subtrees.
           # The observability artifacts' SQL is executed verbatim against a
@@ -452,9 +451,12 @@ jobs:
         with:
           node-version: "24"
       # --- MCP Server Build ---
+      # `npm ci` for the same lockfile reason as the quickstart steps below
+      # (#16224): `npm install` would silently rewrite a stale lockfile
+      # instead of failing on it.
       - name: Build unified MCP server
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
-        run: cd mcp-loom && npm install && npm run build
+        run: cd mcp-loom && npm ci && npm run build
       - name: Run MCP server test suite
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
         run: cd mcp-loom && npm test
@@ -503,9 +505,9 @@ jobs:
       - run: cargo fmt --all -- --check
       # --all-targets (#11967) so test code, benches and examples are linted
       # too; it covers every target `cargo check --workspace --all-targets`
-      # did (the workspace is exactly these two crates), so that step is gone.
+      # did (the workspace is exactly this crate), so that step is gone.
       # Keep the allow-list in exact sync with .cargo/config.toml (#3837).
-      - run: cargo clippy --package loom-daemon --package loom-api --all-targets -- -D warnings -A clippy::cast_precision_loss -A clippy::cast_possible_truncation -A clippy::cast_sign_loss -A clippy::too_many_lines -A clippy::panic -A clippy::unwrap_used -A clippy::nonminimal_bool -A clippy::redundant_closure -A clippy::redundant_closure_for_method_calls -A clippy::format_push_string -A clippy::uninlined_format_args
+      - run: cargo clippy --package loom-daemon --all-targets -- -D warnings -A clippy::cast_precision_loss -A clippy::cast_possible_truncation -A clippy::cast_sign_loss -A clippy::too_many_lines -A clippy::panic -A clippy::unwrap_used -A clippy::nonminimal_bool -A clippy::redundant_closure -A clippy::redundant_closure_for_method_calls -A clippy::format_push_string -A clippy::uninlined_format_args
       # Folded in from the former Rust Doctests job (#9065): nextest does not
       # run doctests, so libtest still owns them (#4385). `!cancelled()` so a
       # clippy failure above does not hide a doctest failure.
@@ -2255,6 +2257,12 @@ jobs:
       - name: Claude seat selection and supervised dispatch (#14371)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-session-exec.sh
+      # #14370: the OpenCode seat route and supervised dispatch — the real
+      # routing, transport and in-container dispatcher against a fake Docker and
+      # a fake OpenCode CLI, so it needs the binary this job downloads.
+      - name: OpenCode seat route and supervised dispatch (#14370)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-worker-opencode-seat.sh
       # #10413: ambient ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN must not
       # shadow the pool token spawn-claude.sh selects — drives a real
       # `loom-daemon tokens select`, so it needs the binary this job

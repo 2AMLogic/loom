@@ -54,8 +54,10 @@
 //! on one host in one day, 94% of them heads that hold never read). Running
 //! CI refuses the step [`CI_PENDING_REASON`] before any claim, and the
 //! step-outcome ledger cools the pair like a `ci_pending` no-op. An
-//! unreadable read, and CI pending past the 6 h cap, spawn as before: the
-//! saving never starves a PR.
+//! unreadable read, CI pending past the 6 h cap, and a head that already has
+//! a completed failure a Judge can read mid-run (#15946, the `ci_gate` rule)
+//! spawn as before: the saving never starves a PR, nor delays a verdict
+//! whose evidence is final.
 //!
 //! # The captain (#12450)
 //!
@@ -272,6 +274,11 @@ pub(crate) struct StepLaunch {
     /// The selection-time fallback that changed configured → launched
     /// (#13873), when one fired.
     pub(crate) model_fallback: Option<crate::sweep_registry::model_fallback::ModelFallbackDecision>,
+    /// #16148: the model the admitted **native** profile launches with — the
+    /// model of a `StepLaunch` whose [`Self::model`] is `None` because the
+    /// harness resolves its own. Read on the launcher's own profile lookup,
+    /// so `loom.step.model_launched` names it before the child opens a span.
+    pub(crate) profile_model: Option<String>,
     /// A private-clone containment selection (#8787), when admission needed
     /// one; the launch uses exactly it.
     pub(crate) selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
@@ -849,7 +856,9 @@ impl SweepRegistry {
             None,
             Some(dispatch_step::StepModels {
                 selected: selected.as_deref(),
-                launched: launch.model.as_deref(),
+                // #16148: the --model the dispatch handed over, else the one
+                // the native profile launches with.
+                launched: launch.model.as_deref().or(launch.profile_model.as_deref()),
                 configured: launch.model_configured.as_deref(),
                 fallback: launch.model_fallback.as_ref().map(|f| {
                     dispatch_step::StepModelFallback {
@@ -1016,6 +1025,7 @@ impl SweepRegistry {
                 effort,
                 model_configured,
                 model_fallback,
+                profile_model: None,
                 selection: None,
             });
         }
@@ -1172,6 +1182,22 @@ impl SweepRegistry {
             )
             .0,
         );
+        // #16148: a native launch's model is its profile's, which the harness
+        // adds as its own --model; resolved here on the launcher's lookup so the
+        // step span can name it before any child span exists.
+        let profile_model = crate::worker_spawn::is_native(&admitted.runtime)
+            .then(|| {
+                crate::worker_spawn::profiles::launch_model(
+                    &admitted.runtime,
+                    admitted
+                        .preference
+                        .as_ref()
+                        .and_then(|p| p.model_profile.as_deref()),
+                    model.as_deref(),
+                    &crate::config_resolver::resolve_effective_config(root),
+                )
+            })
+            .flatten();
         Ok(StepLaunch {
             admission: crate::runtime_preference::DispatchAdmission {
                 admitted: Some(admitted),
@@ -1181,6 +1207,7 @@ impl SweepRegistry {
             effort,
             model_configured,
             model_fallback,
+            profile_model,
             selection,
         })
     }

@@ -73,9 +73,10 @@
 //! healthy one: login (`loom.codex_session.login`), the hold's reason class
 //! and age (`hold_age`), hook trust (`hook_trust`) and the newest rate-limit
 //! snapshot (`quota_used`, `quota_resets_at`, `quota_observed_at`,
-//! `reset_credits`). Login, live limits and the reset-credit count come from
-//! one bounded in-container `codex app-server` round trip per running seat
-//! ([`codex_probe::probe_seat`], never host-direct); the rest are local files
+//! `reset_credits`, `reset_credit_expires_at`). Login, live limits, the
+//! reset-credit count and the expiry of the earliest `available` credit come
+//! from one bounded in-container `codex app-server` round trip per running
+//! seat ([`codex_probe::probe_seat`], never host-direct); the rest are local files
 //! and work while docker is down. **An unreadable source emits nothing** for
 //! its field, never a false value, and every value is a number or a member of
 //! a closed set: no token, path, account payload or free-form text is kept.
@@ -370,6 +371,9 @@ pub struct SeatSignals {
     pub quota: Option<Quota>,
     /// Unused limit resets (`availableCount`).
     pub reset_credits: Option<u64>,
+    /// Unix seconds at which the earliest `available` reset credit expires
+    /// (#16308); `None` when none is available or the CLI reports no expiry.
+    pub reset_credit_expires_at: Option<i64>,
 }
 
 /// The local sources a pass reads, injectable so the pass is testable without
@@ -497,6 +501,7 @@ pub fn seat_signals(
                 hook_trust: combine_trust(&verdicts),
                 quota: quota_from(live, local.as_ref(), now),
                 reset_credits: reading.and_then(|r| r.reset_credits),
+                reset_credit_expires_at: reading.and_then(|r| r.reset_credit_expires_at),
             }
         })
         .collect()
@@ -550,6 +555,12 @@ pub fn signal_points(signals: &[SeatSignals]) -> Vec<MetricPoint> {
         if let Some(count) = seat.reset_credits {
             points
                 .push(labelled(MetricPoint::int(MetricName::CodexSessionResetCredits, int(count))));
+        }
+        if let Some(expires_at) = seat.reset_credit_expires_at {
+            points.push(labelled(MetricPoint::int(
+                MetricName::CodexSessionResetCreditExpiresAt,
+                expires_at,
+            )));
         }
     }
     points
@@ -712,6 +723,7 @@ impl Drop for InFlight {
 /// One watch pass (blocking): snapshot, then fold it under the tracker lock,
 /// WARN, and keep the observations.
 fn watch_pass(root: &Path) {
+    crate::tokens_pool::session_lifecycle::liveness::host_sandbox::refresh_if_used();
     let seats = session_seats::seats(root);
     publish_seats(seats.clone());
     let accounts: Vec<(String, String)> = seats
@@ -1236,6 +1248,7 @@ mod tests {
         // Nothing needing a container is invented.
         assert_eq!(find(&pts, MetricName::CodexSessionLogin, None), None);
         assert_eq!(find(&pts, MetricName::CodexSessionResetCredits, None), None);
+        assert_eq!(find(&pts, MetricName::CodexSessionResetCreditExpiresAt, None), None);
         assert_eq!(
             find(&pts, MetricName::CodexSessionHookTrust, Some(("state", "recorded"))),
             Some(MetricValue::Int(1))
@@ -1337,6 +1350,8 @@ mod tests {
             find(&pts, MetricName::CodexSessionResetCredits, None),
             Some(MetricValue::Int(2))
         );
+        // A detail row that is not `available` yields no expiry.
+        assert_eq!(find(&pts, MetricName::CodexSessionResetCreditExpiresAt, None), None);
         // Live beats the local snapshot (0.17), and a measured zero is kept.
         assert_eq!(
             find(&pts, MetricName::CodexSessionQuotaUsed, Some(("kind", "7d"))),
@@ -1354,6 +1369,63 @@ mod tests {
             find(&pts, MetricName::CodexSessionQuotaObservedAt, None),
             Some(MetricValue::Int(NOW_SECS))
         );
+    }
+
+    #[test]
+    fn an_available_reset_credit_supplies_its_earliest_expiry_beside_the_count() {
+        let credits = |credits: &str| {
+            reading(
+                r#"{"account":{}}"#,
+                &format!(r#"{{"rateLimits":{{}},"rateLimitResetCredits":{credits}}}"#),
+            )
+        };
+        let live = credits(&format!(
+            r#"{{"availableCount":2,"credits":[{{"id":"c-secret-1","status":"available","expiresAt":{},"title":"Full reset","description":"private text"}},{{"id":"c-secret-2","status":"available","expiresAt":{}}}]}}"#,
+            NOW_SECS + 90_000,
+            NOW_SECS + 5_000
+        ));
+        let fixture = Fixture {
+            held: false,
+            hold: None,
+            ..Fixture::held_seat()
+        };
+        let readings = HashMap::from([("a".to_string(), live)]);
+        let pts = signal_points(&fixture.signals(&one_seat(&["/p/a"]), &readings));
+        assert_eq!(
+            find(&pts, MetricName::CodexSessionResetCredits, None),
+            Some(MetricValue::Int(2))
+        );
+        assert_eq!(
+            find(&pts, MetricName::CodexSessionResetCreditExpiresAt, None),
+            Some(MetricValue::Int(NOW_SECS + 5_000))
+        );
+        // The credit's own details never reach a label.
+        for p in &pts {
+            assert!(p
+                .labels
+                .values()
+                .all(|v| !v.contains("secret") && !v.contains("Full reset")));
+        }
+    }
+
+    #[test]
+    fn a_seat_with_no_available_credit_reports_zero_credits_and_no_expiry() {
+        let live = reading(
+            r#"{"account":{}}"#,
+            r#"{"rateLimits":{},"rateLimitResetCredits":{"availableCount":0,"credits":[]}}"#,
+        );
+        let fixture = Fixture {
+            held: false,
+            hold: None,
+            ..Fixture::held_seat()
+        };
+        let readings = HashMap::from([("a".to_string(), live)]);
+        let pts = signal_points(&fixture.signals(&one_seat(&["/p/a"]), &readings));
+        assert_eq!(
+            find(&pts, MetricName::CodexSessionResetCredits, None),
+            Some(MetricValue::Int(0))
+        );
+        assert_eq!(find(&pts, MetricName::CodexSessionResetCreditExpiresAt, None), None);
     }
 
     #[test]

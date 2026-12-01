@@ -21,11 +21,14 @@
 //! ([`crate::worktree_reaper::reap_worktrees_only`],
 //! [`crate::deep_clean::run_for`], [`crate::docker_image_clean::run_for`]),
 //! plus the one genuinely-new pass this issue introduces
-//! ([`crate::scratch_reclaim::run_for`]), and the aborted-fetch `.git/objects`
-//! temp-file pass ([`crate::git_tmp_reclaim::run_for`], #10995, 10m cooldown,
-//! also called by the reaper). Every sub-pass still honors its own
+//! ([`crate::scratch_reclaim::run_for`]), the per-ticket scratch-root pass
+//! ([`crate::scratch_root_reaper::schedule`], #14952), and the aborted-fetch
+//! `.git/objects` temp-file pass ([`crate::git_tmp_reclaim::run_for`],
+//! #10995, 10m cooldown, also called by the reaper). Every sub-pass still
+//! honors its own
 //! existing cooldown ([`crate::deep_clean`]'s 6h,
-//! [`crate::docker_image_clean`]'s 30m, [`crate::scratch_reclaim`]'s 30m) —
+//! [`crate::docker_image_clean`]'s 30m, [`crate::scratch_reclaim`]'s 30m)
+//! —
 //! calling them eagerly only makes an *already-due* pass run promptly instead
 //! of waiting for the reaper's next tick; it never bypasses or shortens a
 //! cooldown, because the cooldown state each sub-pass consults is theirs, and
@@ -62,8 +65,9 @@
 //! sub-passes' own gates):
 //!
 //! 1. **Loom debris nobody is using**: merged-PR worktrees, aborted-fetch
-//!    `.git` temp files, agent scratch, seat-volume scratch and merged-PR
-//!    worktrees (#14678), orphaned cargo target dirs.
+//!    `.git` temp files, agent scratch, per-ticket scratch roots (#14952),
+//!    seat-volume scratch and merged-PR worktrees (#14678), orphaned cargo
+//!    target dirs.
 //! 2. **Idle build caches of kept worktrees**, across every registered root
 //!    (#11071). Costs a rebuild if the worktree is resumed.
 //! 3. **The primary checkout's own build cache** (deep clean) and **docker
@@ -271,6 +275,10 @@ pub struct EagerReclaimReport {
     pub docker: Option<DockerRetentionReport>,
     /// The `/tmp`-shaped scratch sub-pass's own report (#7512 item 3).
     pub scratch: Option<ScratchReclaimReport>,
+
+    /// A per-ticket scratch scan was queued or already in flight. Its worker
+    /// publishes the outcome separately.
+    pub scratch_roots_pending: bool,
     /// The private-workspace seat-volume sub-pass's own report (#14678):
     /// step scratch and merged-PR worktrees inside seat volumes the other
     /// sub-passes cannot reach. Since #14777 the walk runs off the dispatch
@@ -311,7 +319,9 @@ impl EagerReclaimReport {
             || self
                 .seats
                 .as_ref()
-                .is_some_and(|r| r.worktrees_removed() > 0 || r.scratch_removed() > 0)
+                .is_some_and(
+                    crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport::reclaimed_anything,
+                )
             || self
                 .target_orphans
                 .as_ref()
@@ -360,6 +370,11 @@ impl EagerReclaimReport {
             .scratch
             .as_ref()
             .map_or_else(|| "n/a".to_string(), ScratchReclaimReport::removed_human);
+        let scratch_roots = if self.scratch_roots_pending {
+            "pending"
+        } else {
+            "not scheduled"
+        };
         let seats = self.seats.as_ref().map_or_else(
             || "n/a".to_string(),
             crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport::summary,
@@ -389,7 +404,8 @@ impl EagerReclaimReport {
         format!(
             "eager_reclaim: {} {} ({} free) — ran an out-of-cycle pass (tier {} of 3) now \
              instead of waiting up to 15m for worktree_reaper's own scheduled pass: worktrees \
-             {worktrees}, git-tmp {git_tmp}, scratch {scratch}, seat volumes {seats}, \
+             {worktrees}, git-tmp {git_tmp}, scratch {scratch}, scratch-roots {scratch_roots}, \
+             seat volumes {seats}, \
              cargo-target orphans {target_orphans}, idle worktree targets {idle}, deep-clean \
              {deep}, docker {docker} — now {} free vs. floor {}G (#7512, #11192)",
             self.repo_root.display(),
@@ -484,6 +500,11 @@ pub struct SubPasses<'a> {
     pub docker: &'a dyn Fn(&Path) -> DockerRetentionReport,
     /// [`crate::scratch_reclaim::run_for`].
     pub scratch: &'a dyn Fn(&Path) -> ScratchReclaimReport,
+
+    /// Per-ticket scratch roots (`loom-<ticket>-<role>.<random>`) on the
+    /// worktree volume / `$HOME` / `$TMPDIR` (#14952):
+    /// [`crate::scratch_root_reaper::schedule`].
+    pub scratch_roots: &'a dyn Fn(&Path) -> bool,
     /// [`crate::tokens_pool::private_workspace::seat_reclaim::schedule_from_tick`]
     /// (#14678; off the dispatch tick since #14777): decides eligibility
     /// against the existing enable/cooldown gates and schedules the
@@ -619,6 +640,7 @@ pub fn run_pass(
         deep_clean: None,
         docker: None,
         scratch: None,
+        scratch_roots_pending: false,
         seats: None,
         seats_pending: false,
         target_orphans: None,
@@ -662,6 +684,7 @@ pub fn run_pass(
     // then re-probes free space after it — as in `reap_repo`.
     report.git_tmp = Some((passes.git_tmp)(repo_root));
     report.scratch = Some((passes.scratch)(repo_root));
+    report.scratch_roots_pending = (passes.scratch_roots)(repo_root);
     // #14777: the seat walk runs off the dispatch tick. Scheduling never
     // blocks the pass; a walk in flight defers this pass's empty-pass
     // verdict to the walk's completion (folded into the originating root's
@@ -733,13 +756,15 @@ fn record_report(repo_root: &Path, report: &EagerReclaimReport) -> PassLedger {
     *ledger
 }
 
-/// Fold one completed off-tick seat walk's verdict into the originating
-/// root's ledger (#14777), exactly once, from the walk worker's completion
-/// path: a walk that removed something resets the empty-pass streak (the
-/// pass that scheduled it was not empty after all); a walk that removed
-/// nothing delivers the increment that pass deferred. A walk that never ran
-/// (a skipped report) carries no verdict. Why a walk could not run is not
-/// the ledger's to keep — it is host-wide, with the walk (#15968).
+/// Fold one completed off-tick seat walk's verdict into `repo_root`'s ledger
+/// (#14777), exactly once, from the walk worker's completion path: a walk
+/// that removed something resets the empty-pass streak (the pass that
+/// deferred to it was not empty after all); a walk that removed nothing
+/// delivers the increment that pass deferred. Called once per root that
+/// deferred to the walk — its origin, or any root whose eager pass found it
+/// in flight (#15980). A walk that never ran (a skipped report) carries no
+/// verdict. Why a walk could not run is not the ledger's to keep — it is
+/// host-wide, with the walk (#15968).
 pub(crate) fn record_seat_verdict(
     repo_root: &Path,
     report: &crate::tokens_pool::private_workspace::seat_reclaim::SeatReclaimReport,
@@ -747,7 +772,7 @@ pub(crate) fn record_seat_verdict(
     if report.skipped.is_some() {
         return;
     }
-    let removed = report.worktrees_removed() > 0 || report.scratch_removed() > 0;
+    let removed = report.reclaimed_anything();
     let mut map = ledger_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -813,6 +838,7 @@ pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
     let deep_clean = |root: &Path| crate::deep_clean::run_for(root, floor_gb);
     let docker = crate::docker_image_clean::run_for;
     let scratch = crate::scratch_reclaim::run_for;
+    let scratch_roots = crate::scratch_root_reaper::schedule;
     let seats = crate::tokens_pool::private_workspace::seat_reclaim::schedule_from_tick;
     let target_orphans = crate::target_orphan_reclaim::run_for;
     let free_gb = crate::disk_headroom::worktree_root_free_gb;
@@ -833,6 +859,7 @@ pub fn run_for(repo_root: &Path) -> EagerReclaimReport {
         deep_clean: &deep_clean,
         docker: &docker,
         scratch: &scratch,
+        scratch_roots: &scratch_roots,
         seats: &seats,
         target_orphans: &target_orphans,
         free_gb: &free_gb,
@@ -966,6 +993,10 @@ mod tests {
             counters.order.borrow_mut().push("scratch");
             stub_scratch_report(root, now)
         };
+        let scratch_roots = |_: &Path| {
+            counters.order.borrow_mut().push("scratch_roots");
+            true
+        };
         let target_orphans = |root: &Path| {
             counters.order.borrow_mut().push("target_orphans");
             stub_target_orphan_report(root)
@@ -990,6 +1021,7 @@ mod tests {
             deep_clean: &deep,
             docker: &docker,
             scratch: &scratch,
+            scratch_roots: &scratch_roots,
             seats: &seats,
             target_orphans: &target_orphans,
             free_gb: &free_gb,
@@ -1021,6 +1053,7 @@ mod tests {
                 "worktrees",
                 "git_tmp",
                 "scratch",
+                "scratch_roots",
                 "seats",
                 "target_orphans",
                 "idle_targets",
@@ -1034,6 +1067,7 @@ mod tests {
         assert!(report.deep_clean.is_some());
         assert!(report.docker.is_some());
         assert!(report.scratch.is_some());
+        assert!(report.scratch_roots_pending);
         assert!(report.seats.is_some());
         assert!(report.target_orphans.is_some());
         assert_eq!(report.free_gb_before, Some(3));
@@ -1058,7 +1092,7 @@ mod tests {
         inputs.ledger.last_run = Some(t(0));
         let report = run_with_counters(&inputs, &counters);
         assert!(report.skipped.is_none());
-        assert_eq!(counters.total(), 8);
+        assert_eq!(counters.total(), 9);
     }
 
     #[test]
@@ -1085,6 +1119,7 @@ mod tests {
         let deep = |root: &Path| stub_deep_report(root, now);
         let docker = |_: &Path| stub_docker_report(now);
         let scratch = |root: &Path| stub_scratch_report(root, now);
+        let scratch_roots = |_: &Path| false;
         let seats = move |_: &Path| scheduling.clone();
         let target_orphans = |root: &Path| stub_target_orphan_report(root);
         let free_gb = |_: &Path| Some(1u64);
@@ -1095,6 +1130,7 @@ mod tests {
             deep_clean: &deep,
             docker: &docker,
             scratch: &scratch,
+            scratch_roots: &scratch_roots,
             seats: &seats,
             target_orphans: &target_orphans,
             free_gb: &free_gb,
@@ -1107,6 +1143,14 @@ mod tests {
     /// A completed off-tick walk's report: `worktrees` removed worktrees and
     /// `scratch` removed scratch entries from one seat that ran.
     fn seat_walk_verdict(worktrees: usize, scratch: usize) -> SeatReclaimReport {
+        seat_walk_verdict_with_trees(worktrees, scratch, 0)
+    }
+
+    fn seat_walk_verdict_with_trees(
+        worktrees: usize,
+        scratch: usize,
+        trees: usize,
+    ) -> SeatReclaimReport {
         use crate::tokens_pool::private_workspace::seat_reclaim::{
             SeatReclaimOutcome, SeatWalkResult,
         };
@@ -1119,10 +1163,20 @@ mod tests {
                     worktrees_removed: worktrees,
                     worktrees_failed: 0,
                     preserved: Vec::new(),
-                    bytes: 1024 * u64::try_from(worktrees + scratch).unwrap_or(u64::MAX),
+                    bytes: 1024 * u64::try_from(worktrees + scratch + trees).unwrap_or(u64::MAX),
                     scratch_removed: scratch,
                     scratch_scanned: scratch,
                     scratch_bytes: 1024 * u64::try_from(scratch).unwrap_or(u64::MAX),
+                    trees_scanned: trees,
+                    trees_removed: trees,
+                    trees_failed: 0,
+                    tree_bytes: 1024 * u64::try_from(trees).unwrap_or(u64::MAX),
+                    trees_preserved: Vec::new(),
+                    clones_scanned: 0,
+                    clones_removed: 0,
+                    clones_failed: 0,
+                    clone_bytes: 0,
+                    clones_preserved: Vec::new(),
                     removed: Vec::new(),
                     inspection_error: None,
                 }),
@@ -1194,6 +1248,11 @@ mod tests {
             "an empty walk advances the streak by exactly one"
         );
         assert_eq!(ledger_for(other).empty_streak, 1);
+
+        // #16005: a tree-only eviction in a seat walk also counts as a real
+        // reclaim and resets the originating root's empty-pass streak.
+        record_seat_verdict(root, &seat_walk_verdict_with_trees(0, 0, 1));
+        assert_eq!(ledger_for(root).empty_streak, 0);
     }
 
     /// A pass that reclaimed elsewhere while a walk is pending resets the
@@ -1377,11 +1436,13 @@ mod tests {
         let free_gb = |_: &Path| Some(1u64);
         let git_tmp = |root: &Path| stub_git_tmp_report(root, now);
         let idle_targets = |_: &Path| Some(ReclaimReport::default());
+        let scratch_roots_stub = |_: &Path| false;
         let passes = SubPasses {
             reap_worktrees: &reap,
             deep_clean: &deep,
             docker: &docker,
             scratch: &scratch,
+            scratch_roots: &scratch_roots_stub,
             seats: &seats,
             target_orphans: &target_orphans,
             free_gb: &free_gb,
@@ -1515,6 +1576,7 @@ mod tests {
             "deep-clean",
             "docker",
             "scratch",
+            "scratch-roots",
             "git-tmp",
             "cargo-target orphans",
             "idle worktree targets 1 dir(s) (23.0G)",

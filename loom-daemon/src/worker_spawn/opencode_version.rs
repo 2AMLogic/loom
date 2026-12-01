@@ -7,6 +7,7 @@
 use super::{LaunchError, LaunchStage};
 use crate::proc_exec::{Completion, ExecError};
 use std::{
+    fmt,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -89,14 +90,37 @@ fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, L
         Ok(Completion::Exited(output)) => output,
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let reported = reported(&stdout);
     if !output.status.success() {
         return Err(LaunchError::config(format!(
             "`opencode --version` exited unsuccessfully; {SUPPORTED}"
         ))
         .with_stage(LaunchStage::CliQualification));
     }
-    let Some(number) = parse_major(&stdout) else {
+    admit_reported(&stdout, guarded)
+}
+
+impl fmt::Display for Major {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::V1 => "1.x",
+            Self::V2 => "2.x",
+        };
+        write!(f, "{s}")
+    }
+}
+
+/// Admit a launch for a version string a probe already collected. The one
+/// parser for `opencode --version` output, shared by the launch-time probe
+/// ([`detect`]) and by the seat-start image check
+/// (`tokens_pool::opencode_seat::verify_image_cli`, #14370), so the two can
+/// never disagree about which versions are guarded.
+///
+/// # Errors
+/// The output carries no readable version, names an unsupported major, or —
+/// for a guarded launch — a major with no live canary receipt.
+pub fn admit_reported(stdout: &str, guarded: bool) -> Result<Major, LaunchError> {
+    let reported = reported(stdout);
+    let Some(number) = parse_major(stdout) else {
         return Err(LaunchError::config(format!(
             "cannot read an OpenCode version from `opencode --version` output {reported:?}; {SUPPORTED}"
         ))

@@ -698,6 +698,22 @@ Never fill an empty result from a checked box, `reason="..."` or other prose.
 Continue the PR evidence check, awaiting-revision conversion and due transient
 park release under their own rules below.
 
+A **newer reason-only park record is the current hold (#16111)**. Resolved
+`Blocked by` records are not the whole park when the body also carries a record
+naming no blocker (`blocker == null`, not `transient`) with a **later** `at=`:
+that later record is what the park is for now — a step only a role or a human
+can finish — and `check_and_unblock` leaves `loom:blocked` in place, with a
+kept-parked line and no comment. On 2am#8896, `reason="attended: telemetry
+store"` (14:08) was written over blockers that closed at 10:09; the sweep read
+only the closed blockers, restored `loom:issue` and dispatched a Builder about
+hourly. The comparison is newest-`at=`-wins over parsed timestamps (the
+daemon's `2026-11-30T14:08:39Z` shape), never line order. A record that is
+undated, unparseable, or `--transient` (its own release path) counts for
+nothing, so an **older** leftover `(unstated)` record — a released daemon hold,
+a superseded Curator park (#14683) — never holds: the newer `Blocked by` record
+wins and the sweep lifts when those blockers close. The PR side reads the same
+signal through `pr_has_superseding_block` (`additional-park-record-*`).
+
 Permanent block (#8742): `<!-- loom:permanent-block -->` (own line; quoted prose
 doesn't count) counts from a trusted comment, or the body **only if its author is trusted** (`--with-body`). Champion
 and `check_and_unblock_prs` check the same. Removing `loom:blocked` ⇒ audit comment.
@@ -795,6 +811,28 @@ check_and_unblock() {
     deps_fully_resolved "$deps" "$resolved_deps" || continue
 
     if [ "$all_resolved" = true ]; then
+      # Reason-only park gate (#16111): resolved `Blocked by` records are not
+      # the whole park when a record naming no blocker (`blocker == null`,
+      # not `transient`) was written AFTER them. That later record is what the
+      # park is for now, and only a role or a human lifts it (2am#8896:
+      # `attended: telemetry store`, parked 14:08 over blockers closed at
+      # 10:09, was re-released hourly). Newest `at=` wins, compared as parsed
+      # timestamps in the daemon's own `2026-11-30T14:08:39Z` shape, never
+      # line order. An undated or unparseable `at` counts for nothing, so an
+      # older leftover `(unstated)` record never holds (#14683); a
+      # `--transient` record keeps its own release path. Unreadable or
+      # non-JSON => no hold signal (the gates below still apply).
+      local reason_park
+      reason_park=$(loom-daemon park-record parse --json <<<"$body" 2>/dev/null | jq -r '
+        def ts: .at // "" | try fromdateiso8601 catch empty;
+        ([.records[]? | select(.blocker == null and .transient == null) | ts] | max) as $r
+        | ([.records[]? | select(.blocker != null) | ts] | max) as $b
+        | if $r != null and ($b == null or $r > $b) then "hold" else "clear" end') || reason_park=''
+      if [ "$reason_park" = hold ]; then
+        echo "Skipped #$number (body dependency resolved, but a newer reason-only park record remains — leaving loom:blocked): $title"
+        continue
+      fi
+
       # Superseding-block gate (#4634): a resolved body dependency is NOT
       # sufficient on its own — check whether a linked implementation PR is
       # still open with a blocking review state before trusting it.
@@ -837,6 +875,7 @@ check_and_unblock() {
   # Pull requests (#8925): a SEPARATE enumeration (`gh issue list` never
   # surfaces a PR) — see "Problem: Stuck Blocked Issues".
   check_and_unblock_prs
+  guide_stack_roots                # #15970: a stack whose root cannot progress -> the root gets an owner
   convert_awaiting_revision_parks  # #10936: unnamed awaiting-revision parks -> revise path
   release_due_transient_parks      # #13606: expired `--transient` parks release by `until`
 }
@@ -848,6 +887,153 @@ Load the full PR sweep, including its reason-only evidence helper, from
 `.loom/docs/park-record.md#the-unblock-sweeps-pr-side-functions`. Run
 `check_and_unblock_prs` to restore the review lane or hand a cleared conflict
 to Doctor. Verify any reported reason-only candidate through that section.
+
+### Stack Roots: a chain whose root cannot progress (#15970)
+
+**This is the one place the root-ownership rule is written.** Champion's
+`champion-pr-merge.md` → "Part 1c" points here and does only its own half: it
+never merges a stack member, and it posts one notice per chain on the root.
+
+A stack is a chain of open PRs, each targeting the previous one's branch.
+Nothing in it can merge until its **root** — the PR based on the default
+branch, or on a branch no open PR heads — lands. When the root is a draft,
+carries no label any role's queue reads, or conflicts with its base, the
+whole chain waits forever while the repo reads as quiet: zero ready issues,
+a set of Champion holds, nobody's item. On 2026-11-29 two repos sat three
+days like that (twelve and eight PRs). The landing mechanics already exist
+(`merge-pr.sh` retargets each child as its parent merges); what was missing
+is an owner for the root. **Guide is that owner.** Run this once per triage
+cycle, right after `check_and_unblock_prs`.
+
+`loom-daemon forge pr-stack --roots` finds every such chain in one read and
+prints one line per stack: the root and its head sha, the members, the lines
+off the default branch, and the root's `root_state` (`draft`, `unlabelled`,
+`conflicting`; `ok` when none) with its `lane`. **Guide acts once per chain
+per root head sha**; a second pass is a silent skip.
+
+| Root `lane=` | Meaning | Guide |
+|---|---|---|
+| `unowned` | No label gives the root an owner — `draft` / `unlabelled` / `conflicting` are its only obstacles | **Act**, below |
+| `frozen`, `external` | Hard exclusion (`hard-exclusion-labels.sh`) | Nothing — never comment, never relabel |
+| `held` | `loom:blocked` / `loom:operator` (or a retired name): a decision is pending | Nothing — the unblock sweep or the operator owns it |
+| `review`, `approved`, `changes-requested`, `claimed` | Already in a lane | Nothing — it is moving — **unless the root is a draft**: no lane owner un-drafts it, so Guide runs `gh pr ready` and comments once, and writes **no label** (the lane stays) |
+
+Acting on an `unowned` root, in order: mark a draft ready (`gh pr ready`),
+then route it — to **Doctor** (`loom:changes-requested` + `loom:merge-conflict`,
+the existing conflict-handoff pair, only where `loom-daemon park-record
+guide-conflict-route` answers `enabled`) when it is `conflicting`, otherwise
+to **review** (`loom:review-requested`, so Judge takes the chain root-first).
+When Guide must not or cannot do one of those steps — the root is a fork's
+branch (`fork=1`), a write fails, or conflict routing answers anything but
+`enabled` — the chain becomes **one ranked decision on the root**
+(`loom-daemon operator-decision apply`, per `label-state-machine.md` →
+"Routing to a human"): never a bare `loom:operator`, never one per member.
+
+```bash
+# pr_stack_field <LINE> <KEY> — one `key=value` field of a LOOM-PR-STACK
+# line (every value is one shell word). The same parser as champion-pr-merge.md.
+pr_stack_field() {
+  printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
+# stack_root_body_has <ROOT> <NEEDLE> — does the root's description contain
+# NEEDLE? Asks after the operator-decision start marker (one hold per decision).
+stack_root_body_has() {
+  "$GH_READ" pr view "$1" --json body --jq .body | grep -qF -- "$2"
+}
+
+# stack_root_has_marker <ROOT> <MARKER> — does the root carry a comment that
+# STARTS with MARKER? A raw comment grep, like Champion's: it only suppresses
+# a repeat, it grants nothing (#5371: startswith, not a quote).
+stack_root_has_marker() {
+  [ "$("$GH_READ" pr view "$1" --json comments --jq "[.comments[].body] | any(startswith(\"$2\"))")" = "true" ]
+}
+
+# guide_stack_root_decide <ROOT> <MEMBERS> <WHY> <STEP> — the ONE operator ask
+# per chain: a ranked decision on the root (label-state-machine.md → "Routing
+# to a human"; apply writes the decision block, then loom:operator). A root
+# that already carries a decision is left alone: never a second hold on it.
+guide_stack_root_decide() {
+  local root="$1" members="$2" why="$3" step="$4"
+  if stack_root_body_has "$root" "loom:operator-decision:start"; then
+    echo "stack root #$root already carries an operator decision — no second ask"; return 0
+  fi
+  jq -n --arg root "$root" --arg members "$members" --arg why "$why" --arg step "$step" \
+    '{question: ("Should #" + $root + ", the root of a " + $members + "-PR stack, be moved forward by hand?"),
+      context: ("#" + $root + " is " + $why + ". Guide could not " + $step + ", and nothing in the stack can merge until this root lands."),
+      options: [
+        {id: "a", label: "Fix the root by hand and send it to review",
+         why: "Unblocks every member at once; costs the operator the one step Guide could not do."},
+        {id: "b", label: "Close the root and its stack",
+         why: "Ends the wait if the work is abandoned; worst when the work is wanted, since every member leaves the queue."}],
+      recommended: "a",
+      context_links: ["#" + $root]}' \
+    | loom-daemon operator-decision apply "$root" --input - >/dev/null \
+    && echo "stack root #$root: operator decision filed — $step"
+}
+
+# guide_stack_root <LINE> — act ONCE per chain per root head sha on one
+# LOOM-PR-STACK line. Idempotent: an act marker on the root stops a re-act
+# after someone undid the labels; a decision block stops a second ask; and a
+# root that has left the `unowned` lane (the usual result of acting) is
+# skipped by the lane check alone. Prints what it did; silent on a repeat.
+guide_stack_root() {
+  local line="$1" root head lane state members base fork route marker where
+  root=$(pr_stack_field "$line" root); head=$(pr_stack_field "$line" root_head)
+  lane=$(pr_stack_field "$line" lane); state=$(pr_stack_field "$line" root_state)
+  members=$(pr_stack_field "$line" members); base=$(pr_stack_field "$line" root_base)
+  fork=$(pr_stack_field "$line" fork)
+  [ -n "$root" ] && [ -n "$head" ] && [ -n "$state" ] || { echo "stack-root line unreadable — skipping"; return 0; }
+  # Who may act: an unowned root with any obstacle; a root already in a lane
+  # only for a draft (nobody in that lane un-drafts it). Anything else is
+  # held / frozen / external, or moving — and Champion's notice uses this same gate.
+  case "$lane" in
+    unowned) [ "$state" != ok ] || return 0 ;;
+    review|approved|changes-requested|claimed) case "$state" in *draft*) ;; *) return 0 ;; esac ;;
+    *) return 0 ;;
+  esac
+  marker="<!-- loom:guide-stack-root root=$root head=$head -->"
+  stack_root_has_marker "$root" "$marker" && { echo "stack root #$root already handled at this head"; return 0; }
+  [ "$fork" = 1 ] && { guide_stack_root_decide "$root" "$members" "$state" "act on a fork's branch ($base)"; return 0; }
+  case "$state" in
+    *draft*) gh pr ready "$root" 2>/dev/null || { guide_stack_root_decide "$root" "$members" "$state" "mark it ready (gh pr ready failed)"; return 0; } ;;
+  esac
+  if [ "$lane" != unowned ]; then
+    # Un-drafted; the lane already has its owner, so no label is written.
+    ./.loom/scripts/post-comment.sh "$root" --pr --body "$marker
+**Guide: stack root marked ready** — $members open PRs are stacked on #$root, which was still a draft in its \`$lane\` lane. It is ready for review now; the lane's owner continues from here and no label was changed."
+    "$GH_READ" --clear-cache
+    echo "stack root #$root: draft -> ready (lane $lane kept)"
+    return 0
+  fi
+  case "$state" in
+    *conflicting*)
+      route=$(loom-daemon park-record guide-conflict-route --base-ref "$base" 2>/dev/null)
+      if [ "$route" != enabled ]; then
+        guide_stack_root_decide "$root" "$members" "$state" "route it to Doctor (conflict routing answered: ${route:-nothing})"
+        return 0
+      fi
+      gh pr edit "$root" --add-label "loom:changes-requested" --add-label "loom:merge-conflict" \
+        || { guide_stack_root_decide "$root" "$members" "$state" "route it to Doctor (the label write failed)"; return 0; }
+      where="Doctor, with the conflict" ;;
+    *)
+      gh pr edit "$root" --add-label "loom:review-requested" \
+        || { guide_stack_root_decide "$root" "$members" "$state" "send it to review (the label write failed)"; return 0; }
+      where="review, root-first" ;;
+  esac
+  ./.loom/scripts/post-comment.sh "$root" --pr --body "$marker
+**Guide: stack root moved forward** — $members open PRs are stacked on #$root, which could not progress ($state). It is ready for review and goes to $where now; the chain lands bottom-up as \`merge-pr.sh\` retargets each base after its parent merges. Members need no action while the root is in review."
+  "$GH_READ" --clear-cache   # your own write must not be masked by your own cache
+  echo "stack root #$root: $state -> $where"
+}
+
+# The sweep: one resolver read, then one act per stranded chain. An
+# unanswered resolver (exit 5) prints nothing, so the cycle simply skips.
+guide_stack_roots() {
+  local line
+  loom-daemon forge pr-stack --roots 2>/dev/null | while IFS= read -r line; do guide_stack_root "$line"; done
+}
+```
 
 ### Awaiting-Revision Parks → Revise Path (#10936)
 
@@ -976,6 +1162,10 @@ resolve_dep_states "$deps"
 has_superseding_block 963
 # → false (no linked PR, or linked PR is merged/closed/not blocked)
 
+# 3b. Reason-only park gate (#16111): the body's newest park record is a
+#     `Blocked by: (unstated)` one (not `transient`) written AFTER the blocker
+#     records → hold; stay blocked, no label edit, no comment.
+
 # 4. Check whether #963 was approved before it was blocked
 was_previously_approved 963
 # → true  (loom:issue appears in its label history)
@@ -996,6 +1186,13 @@ gh issue edit 963 --remove-label "loom:blocked" --add-label "loom:issue"
 
 # Counter-example (#7267: #6925 vs PR #7246): deps CLOSED, but #7246 is OPEN
 # with loom:operator and DIRTY → true → stay blocked, same as above.
+
+# Counter-example (#16111: 2am#8896): deps #8894/#8895 CLOSED, but the body's
+# newest park record is `Blocked by: (unstated) ... at=2026-11-30T14:08:37Z
+# reason="attended: telemetry store"`, written after the two blocker records
+# (10:09) → that reason-only record is the current hold → stay blocked, no
+# label edit, no comment; only a role or a human lifts it. Reverse the two
+# times and the older `(unstated)` record is a leftover (#14683): unblock.
 
 # A PR-side worked example (#8925's own #8314 shape) is in park-record.md's
 # "The unblock sweep's PR-side functions" section, alongside the three
@@ -1026,6 +1223,10 @@ pr_state=$(gh pr view "$pr_number" --json state,mergedAt --jq '.state')
   "CONFLICTING"` or `mergeStateStatus` in (`DIRTY`, `CONFLICTING`) → Keep
   blocked**, regardless of its labels (`has_superseding_block`, #7267) — a PR
   in that state cannot currently land no matter what
+- **If the body's newest park record is a non-transient `Blocked by:
+  (unstated)` one written after the resolved blocker records → Keep blocked**
+  (#16111) — that reason-only record is the current hold; the closed blockers
+  under it are history
 - If issue was blocked for non-dependency reasons → Check comments for context
 - **PR-side (#10937)**: a standing Champion hold (`loom-daemon champion-hold
   classify` → `state=champion-hold`) is a human evidence gate: never unblock it
@@ -1310,27 +1511,46 @@ work_log_max_issue() {
   { grep -oE 'Issue #[0-9]+' "$DOCS_WT/WORK_LOG.md" 2>/dev/null | grep -oE '[0-9]+'; echo 0; } | sort -rn | head -1
 }
 
-# Whether "PR #<N>" is already literally recorded in WORK_LOG.md as its own
-# bullet entry (#5516, anchoring fixed by #6087). The pattern is anchored to
-# the bullet lead-in (`^- \*\*PR #N\*\*`, no trailing-space requirement — a
-# genuine PR entry reads `- **PR #N**: <title>`, immediately followed by a
-# colon, not a space), not a bare `PR #[0-9]+` scan of the whole file — an
-# unanchored scan can false-match a PR number that only appears inside
-# ANOTHER entry's title text (e.g. "PR #550" mentioned in an issue title),
-# permanently and silently suppressing that PR's own entry. The literal `$1`
-# immediately followed by `\*\*` already rules out a longer recorded number
-# extending it (e.g. `$1=550` cannot match a recorded `#5501`, since the next
-# character after "550" in that line is "1", not "*"). This is the presence
-# check update_work_log() uses INSTEAD of a pure `.number > $last_pr`
-# comparison — see the #5516 comment at its call site for why number order
-# cannot be trusted as a proxy for "already recorded".
+# Whether "PR #<N>" is already literally recorded as its own bullet entry
+# anywhere in the work-docs set — the active WORK_LOG.md or a
+# `work_log/WORK_LOG_YYYY-MM.md` rotation archive (#5516, anchoring fixed by
+# #6087, archives added by #16197). The pattern is anchored to the bullet
+# lead-in (`^- \*\*PR #N\*\*`, no trailing-space requirement — a genuine PR
+# entry reads `- **PR #N**: <title>`, immediately followed by a colon, not a
+# space), not a bare `PR #[0-9]+` scan of the whole file — an unanchored scan
+# can false-match a PR number that only appears inside ANOTHER entry's title
+# text (e.g. "PR #550" mentioned in an issue title), permanently and silently
+# suppressing that PR's own entry. The literal `$1` immediately followed by
+# `\*\*` already rules out a longer recorded number extending it (e.g.
+# `$1=550` cannot match a recorded `#5501`, since the next character after
+# "550" in that line is "1", not "*"). This is the presence check
+# update_work_log() uses INSTEAD of a pure `.number > $last_pr` comparison —
+# see the #5516 comment at its call site for why number order cannot be
+# trusted as a proxy for "already recorded".
+#
+# The active file is read first, so the ordinary already-recorded case costs
+# the same single grep as before; only an active-file miss goes on to the
+# archives (see the invariant note below for why an archive hit is possible
+# at all). On a hit the helper also sets WORK_LOG_FOUND_IN to `active` or
+# `archive` (empty on a miss) so update_work_log() can log an archive-only
+# hit — a candidate dropped for that reason is rare, and worth a line.
 work_log_has_pr() {
-  grep -qE "^- \*\*PR #${1}\*\*" "$DOCS_WT/WORK_LOG.md" 2>/dev/null
+  WORK_LOG_FOUND_IN=""
+  local pattern="^- \*\*PR #${1}\*\*"
+  if grep -qE "$pattern" "$DOCS_WT/WORK_LOG.md" 2>/dev/null; then
+    WORK_LOG_FOUND_IN=active
+  elif grep -qE "$pattern" "$DOCS_WT"/$WORK_LOG_ARCHIVE_GLOB 2>/dev/null; then
+    WORK_LOG_FOUND_IN=archive
+  else
+    return 1
+  fi
 }
 
-# Whether "Issue #<N>" is already literally recorded in WORK_LOG.md as its
-# own bullet entry (#5539, mirroring work_log_has_pr()/#5516 above; anchoring
-# fixed by #6087). Same bullet-lead-in anchoring, not a bare `Issue #[0-9]+`
+# Whether "Issue #<N>" is already literally recorded as its own bullet entry
+# anywhere in the work-docs set — the active WORK_LOG.md or a
+# `work_log/WORK_LOG_YYYY-MM.md` rotation archive (#5539, mirroring
+# work_log_has_pr()/#5516 above; anchoring fixed by #6087, archives added by
+# #16197). Same bullet-lead-in anchoring, not a bare `Issue #[0-9]+`
 # scan of the whole file — an unanchored scan can false-match an issue number
 # that only appears inside ANOTHER entry's title text (e.g. issue #6058's own
 # title containing the literal text "Issue #5895"), permanently and silently
@@ -1343,30 +1563,53 @@ work_log_has_pr() {
 # so the next tick re-appended it as a duplicate. Either alternative must
 # start immediately after `$1`, which still rules out a longer recorded
 # number (asking for `1302` cannot match `#13021`) and keeps the title-text
-# protection above. This is the presence check update_work_log() uses
-# INSTEAD of a pure `.number > $last_issue` comparison — see the #5539
+# protection above. The title text is never part of the pattern, so the
+# withheld-title row `- **Issue #N** (closed): [title redacted]` (#16151)
+# counts as recorded exactly like a verbatim one — the issue is not
+# re-evaluated on the next tick. This is the presence check update_work_log()
+# uses INSTEAD of a pure `.number > $last_issue` comparison — see the #5539
 # comment at its call site for why issue-close order cannot be trusted as a
 # proxy for "already recorded" any more than PR-merge order could.
+#
+# Active file first, then the archives; sets WORK_LOG_FOUND_IN exactly as
+# work_log_has_pr() above does. The archive read is what makes a RE-CLOSED
+# issue safe (#16197): GitHub's `closed:` qualifier follows the latest close,
+# so a reopen-then-close puts the issue back inside the lookback window while
+# the row written for its first close has already rotated out.
 work_log_has_issue() {
-  grep -qE "^- \*\*Issue #${1}(\*\* | \(closed\)\*\*:)" "$DOCS_WT/WORK_LOG.md" 2>/dev/null
+  WORK_LOG_FOUND_IN=""
+  local pattern="^- \*\*Issue #${1}(\*\* | \(closed\)\*\*:)"
+  if grep -qE "$pattern" "$DOCS_WT/WORK_LOG.md" 2>/dev/null; then
+    WORK_LOG_FOUND_IN=active
+  elif grep -qE "$pattern" "$DOCS_WT"/$WORK_LOG_ARCHIVE_GLOB 2>/dev/null; then
+    WORK_LOG_FOUND_IN=archive
+  else
+    return 1
+  fi
 }
 
-# Lookback-versus-rotation-floor invariant (#12634, slice 2 of #12589). The two
-# presence checks above read ONLY the active `$DOCS_WT/WORK_LOG.md`, and
+# Lookback-versus-rotation-floor invariant (#12634, slice 2 of #12589).
 # `update_work_log()` re-queries the last `WORK_LOG_LOOKBACK_DAYS` days of
-# merged PRs / closed issues every tick. Rotation (Step 2b) moves whole-day
-# sections into `work_log/WORK_LOG_YYYY-MM.md`, where these checks cannot see
-# them. That is safe ONLY while the rotation cutoff is older than the lookback:
-# every candidate the query can return then still has its entry in the active
-# file. If the lookback grows (or the cutoff shrinks) past that, an archived
-# entry is re-appended as a duplicate. Rather than also grepping the archives
-# on every tick (more I/O, and it would hide the drift instead of failing
-# safe), `rotate_work_log()` asserts the invariant and SKIPS rotation with a
-# logged warning when it does not hold. `update_work_log()` derives `since`
-# from WORK_LOG_LOOKBACK_DAYS, so the assertion tracks the real lookback.
+# merged PRs / closed issues every tick, and rotation (Step 2b) moves whole-day
+# sections into `work_log/WORK_LOG_YYYY-MM.md`. A cutoff older than the
+# lookback keeps every first-time candidate's entry in the active file, which
+# is why the two presence checks above read the active file FIRST. That
+# ordering cannot cover a re-closed issue (#16197): `closed:` follows the
+# latest close, so the candidate is back in the window while its row sits in
+# an archive — hence the archive fallback in the checks, which answers
+# "recorded anywhere in the set". `rotate_work_log()` still asserts the cutoff
+# and SKIPS rotation with a logged warning when it does not hold, so
+# lookback/floor drift stays visible instead of being quietly absorbed.
+# `update_work_log()` derives `since` from WORK_LOG_LOOKBACK_DAYS, so the
+# assertion tracks the real lookback.
 WORK_LOG_LOOKBACK_DAYS=30
 WORK_LOG_ROTATE_OLDER_THAN_DAYS=60   # `work-docs archive` default; the verb itself refuses < 45
 WORK_LOG_ROTATE_MARGIN_DAYS=15       # required headroom of the cutoff over the lookback
+
+# Exact archive pattern from the layout doc — the files the two presence
+# checks above fall back to, and the ones `create_docs_pr()` stages one file
+# at a time (Step 2b); NEVER widen it to `work_log/` or `git add -A`.
+WORK_LOG_ARCHIVE_GLOB='work_log/WORK_LOG_[0-9][0-9][0-9][0-9]-[0-9][0-9].md'
 ```
 
 Read them from `$DOCS_WT` (a fresh checkout of `origin/<default-branch>`), not
@@ -1582,22 +1825,45 @@ still a create (the file starts as preamble plus an empty current day), never
 a defer. See "WORK_PLAN.md vs a hand-written ROADMAP.md", rule 2.
 
 **Redact host identifiers, even quoting a title** — that is how 127 leaked
-into this public repo (#8589); the CI scrub job fails on the next one.
+into this public repo (#8589); the CI scrub job fails on the next one. When
+a closed issue's title cannot be published under that rule, **record the
+issue anyway, with its title withheld (#16151)** — never drop the row. A
+dropped row left the closure out of the history file, and every later tick
+re-discovered the issue, decided to omit it again, and reported the omission
+again: nothing recorded the decision, so it never ended. Put the issue's
+number in `WORK_LOG_WITHHELD_TITLES` (space-separated) in the shell that
+runs `update_work_log()`, and `compose_work_log_delta()` renders that issue
+as the one fixed row
+
+```
+- **Issue #N** (closed): [title redacted]
+```
+
+— its number and closed state, no text from the title. The provenance gate
+and Judge's docs-only fast path both accept exactly that literal for a real
+closed issue of `$GUIDE_REPO` (and refuse it for anything else), and the
+next tick's `work_log_has_issue` sees the row as recorded. Never write a
+paraphrase or a free-text description in place of the title, and never the
+withheld title itself: only the exact literal is mechanically verifiable.
+Whether a title is withheld stays this rule's call — nothing detects it for
+you; an unset or empty list renders every title verbatim.
 
 **Provenance gate (#13760).** Before anything is written, the tick composes the
 exact canonical lines it would publish (`compose_work_log_delta`, from the
 verified candidates only) and verifies every one against the pinned repo
 (`verify_work_log_provenance`): the number must exist in `$GUIDE_REPO`, with
 the matching kind (merged PR vs closed issue), under exactly the emitted
-title. A foreign listing, a missing item, a wrong kind, a mismatched title,
-or an unreadable lookup refuses the **whole** delta (fail closed, no partial
-writes) and names the offending entry on stderr — a Guide backfill once wrote
-another repository's merged history into a consumer repo's WORK_LOG.md
-(sg13g2-vco#311), and Judge's docs-only fast path approved the file-name shape
-without reading the content. Judge re-checks the same records independently
-from the PR diff (see "Docs-Only Fast Path" in judge.md, #13760); this gate
-stops the bad delta one step earlier, before the PR exists. Zero new entries
-skips the gate trivially (a no-op tick stays a no-op).
+title — or the one withheld-title literal above, for a closed issue listed in
+`WORK_LOG_WITHHELD_TITLES`. A foreign listing, a missing item, a wrong kind,
+a mismatched title, or an unreadable lookup refuses the **whole** delta (fail
+closed, no partial writes) and names the offending entry on stderr — a Guide
+backfill once wrote another repository's merged history into a consumer
+repo's WORK_LOG.md (sg13g2-vco#311), and Judge's docs-only fast path approved
+the file-name shape without reading the content. Judge re-checks the same
+records independently from the PR diff (see
+`judge-docs-only-fast-path.md`, #13760); this gate stops the bad delta one
+step earlier, before the PR exists. Zero new entries skips the gate trivially
+(a no-op tick stays a no-op).
 
 ```bash
 # #5454 BUG, DO NOT REINTRODUCE: this phase's OWN merged PRs must never count as
@@ -1879,10 +2145,28 @@ docs_maintenance_skipped() {
 # Grouping by date happens at write time; the gate needs only the lines
 # themselves. Entry format is the renderer's: `- **PR #N**: Title` and
 # `- **Issue #N** (closed): Title`.
+#
+# #16151 WITHHELD TITLES: $3 (optional) is a space-separated list of closed
+# issue numbers whose title must not be published (the #8589 redaction rule
+# in Step 2; update_work_log() passes $WORK_LOG_WITHHELD_TITLES). Each listed
+# issue is rendered as the ONE fixed row carrying the literal
+# `[title redacted]` in place of the title —
+# `- **Issue #N** (closed): [title redacted]` — never a paraphrase, so the
+# closure is still recorded (number and state, no text from the title)
+# instead of the whole row being dropped and re-decided every tick. PR rows
+# never take it. An absent or empty $3 renders every title verbatim.
+# REDACTION LOCKSTEP: the literal below is the ONLY text
+# verify_work_log_provenance() accepts in place of a closed issue's title,
+# and the same literal Judge's docs_only_fast_path_worklog_check()
+# (judge-docs-only-fast-path.md) accepts — change all three together.
 compose_work_log_delta() {
-  local prs="$1" issues="$2"
+  local prs="$1" issues="$2" withheld="${3:-}"
   printf '%s\n' "$prs" | jq -r '.[] | "- **PR #\(.number)**: \(.title)"'
-  printf '%s\n' "$issues" | jq -r '.[] | "- **Issue #\(.number)** (closed): \(.title)"'
+  printf '%s\n' "$issues" | jq -r --arg withheld " $withheld " '.[]
+    | . as $i
+    | if ($withheld | split(" ") | index($i.number | tostring)) != null
+      then "- **Issue #\($i.number)** (closed): [title redacted]"
+      else "- **Issue #\($i.number)** (closed): \($i.title)" end'
 }
 
 # #13760 PROVENANCE GATE, DO NOT REMOVE: a Guide backfill once wrote another
@@ -1903,10 +2187,24 @@ compose_work_log_delta() {
 # skipped. Zero entries passes (nothing to verify — a no-op tick).
 #
 # TITLE ESCAPING LOCKSTEP: the renderer emits titles verbatim from the
-# listing JSON's `.title`, so this gate compares verbatim too. If the renderer
-# ever applies additional escaping or redaction (e.g. the #8589 host-identifier
-# redaction), the SAME transformation must be applied here in the same change —
-# an unmirrored escaping fails closed and WORK_LOG.md stops updating.
+# listing JSON's `.title`, so this gate compares verbatim too. The ONE
+# exception is the withheld-title literal below (#16151). If the renderer
+# ever applies any other escaping or redaction, the SAME transformation must
+# be applied here in the same change — an unmirrored escaping fails closed
+# and WORK_LOG.md stops updating.
+#
+# WITHHELD TITLES (#16151): a closed issue whose title must not be published
+# (the #8589 host-identifier rule) is recorded by compose_work_log_delta()
+# as the one fixed row `- **Issue #N** (closed): [title redacted]` instead of
+# being dropped — a dropped row left the closure unrecorded and was
+# re-decided every tick. This gate accepts that literal IN PLACE OF the title
+# for an ISSUE record only, and only after the same number/kind/state checks
+# as a verbatim row: the number must be a real closed issue of $GUIDE_REPO.
+# Nothing else stands in for a title: the literal with any trailing text, a
+# paraphrase, or a free-text description is simply not the forge title and is
+# refused as a title mismatch, and a PR row carrying it is refused the same
+# way (PR titles are out of scope, #16151). No title text is present in the
+# row, so there is nothing of the withheld title to compare — or to leak.
 #
 # REPOSITORY METADATA CANNOT OVERRIDE THE TARGET BINDING: if an entry itself
 # names a repository (`owner/other#N` qualifier), that identity must be the
@@ -1968,6 +2266,13 @@ verify_work_log_provenance() {
         echo "provenance: #$num in $GUIDE_REPO is not closed but the entry records a closed issue: $line" >&2
         bad=1; continue
       fi
+    fi
+    # #16151: the withheld-title literal replaces a CLOSED ISSUE's title; the
+    # number/kind/state checks above already ran for this row, and no title
+    # text is present to compare. Anything else falls through to the verbatim
+    # comparison below.
+    if [ "$kind" = issue ] && [ "$rest" = '[title redacted]' ]; then
+      continue
     fi
     if [ "$rest" != "$got_title" ]; then
       echo "provenance: #$num title mismatch in $GUIDE_REPO (entry '$rest', forge '$got_title')" >&2
@@ -2036,7 +2341,8 @@ update_work_log() {
     | jq -c "[.[] | select(($GUIDE_DOCS_PR_EXCLUDE) | not)] | sort_by(.mergedAt) | reverse")
 
   # Presence check (#5516 fix): keep a candidate only if "PR #<N>" is not
-  # already literally recorded in WORK_LOG.md — not whether its number is
+  # already literally recorded anywhere in the work-docs set (the active
+  # WORK_LOG.md or a `work_log/` archive, #16197) — not whether its number is
   # above some watermark. This correctly KEEPS an out-of-order PR whose
   # number is below every previously-recorded PR but was itself never
   # written, and correctly DROPS anything (in or out of order, including
@@ -2048,6 +2354,10 @@ update_work_log() {
     n=$(printf '%s' "$pr_json" | jq -r '.number')
     if ! work_log_has_pr "$n"; then
       new_prs=$(printf '%s\n' "$new_prs" | jq -c --argjson pr "$pr_json" '. + [$pr]')
+    elif [ "$WORK_LOG_FOUND_IN" = archive ]; then
+      # Recorded only in a rotated-out archive (#16197). Not re-appended; the
+      # active-file hit is the ordinary already-recorded case and stays silent.
+      echo "WORK_LOG: PR #$n is already recorded in a work_log/ archive; not re-appending."
     fi
   done < <(printf '%s\n' "$candidate_prs" | jq -c '.[]')
 
@@ -2086,8 +2396,9 @@ update_work_log() {
   candidate_issues=$(fetch_closed_issues_complete "$since" "" | jq -c 'sort_by(.closedAt) | reverse')
 
   # Presence check (#5539 fix, mirroring #5516's work_log_has_pr): keep a
-  # candidate only if "Issue #<N>" is not already literally recorded in
-  # WORK_LOG.md — not whether its number is above some watermark. This
+  # candidate only if "Issue #<N>" is not already literally recorded
+  # anywhere in the work-docs set (the active WORK_LOG.md or a `work_log/`
+  # archive, #16197) — not whether its number is above some watermark. This
   # correctly KEEPS an out-of-order issue whose number is below every
   # previously-recorded issue but was itself never written, and correctly
   # DROPS anything (in or out of order) that a prior tick already recorded.
@@ -2098,6 +2409,12 @@ update_work_log() {
     n=$(printf '%s' "$issue_json" | jq -r '.number')
     if ! work_log_has_issue "$n"; then
       new_issues=$(printf '%s\n' "$new_issues" | jq -c --argjson issue "$issue_json" '. + [$issue]')
+    elif [ "$WORK_LOG_FOUND_IN" = archive ]; then
+      # Recorded only in a rotated-out archive (#16197): a re-closed issue
+      # whose latest close is inside the lookback but whose first close's row
+      # has already been rotated out. Not re-appended — a second row here is
+      # exactly what wedges `rotate_work_log()`'s conservation dry run.
+      echo "WORK_LOG: issue #$n is already recorded in a work_log/ archive; not re-appending."
     fi
   done < <(printf '%s\n' "$candidate_issues" | jq -c '.[]')
 
@@ -2213,12 +2530,14 @@ update_work_log() {
   # #13760 PROVENANCE GATE, DO NOT REMOVE: before anything can be written,
   # compose the exact canonical lines this tick would publish and verify every
   # reference against the pinned repo — the number exists there, the kind
-  # matches, the title matches — mirroring the same gate Judge applies
-  # independently to the resulting docs PR. Any foreign/missing/wrong-kind/
-  # mismatched/unreadable entry refuses the WHOLE delta (fail closed, no
-  # partial writes) and names it on stderr; write ONLY the verified lines.
+  # matches, the title matches (or the row is the withheld-title literal for
+  # a closed issue listed in $WORK_LOG_WITHHELD_TITLES, #16151) — mirroring
+  # the same gate Judge applies independently to the resulting docs PR. Any
+  # foreign/missing/wrong-kind/mismatched/unreadable entry refuses the WHOLE
+  # delta (fail closed, no partial writes) and names it on stderr; write ONLY
+  # the verified lines.
   local delta
-  delta="$(compose_work_log_delta "$new_prs" "$new_issues")"
+  delta="$(compose_work_log_delta "$new_prs" "$new_issues" "${WORK_LOG_WITHHELD_TITLES:-}")"
   if ! verify_work_log_provenance "$delta"; then
     echo "WORK_LOG.md NOT written: provenance check failed (fail closed) — see the provenance: lines above for the offending entries." >&2
     return 1
@@ -2231,11 +2550,14 @@ update_work_log() {
   # Format: ### YYYY-MM-DD
   #         - **PR #N**: Title
   #         - **Issue #N** (closed): Title
+  #         - **Issue #N** (closed): [title redacted]   (withheld title, #16151)
   #
   # Append ONLY the verified delta above — the exact lines
   # `compose_work_log_delta` produced and `verify_work_log_provenance` passed
   # — never hand-add a docs PR the filter above removed, and never "helpfully"
-  # log this tick's own PR.
+  # log this tick's own PR. A withheld-title row is written exactly as
+  # composed — the literal and nothing after it, never the title — and never
+  # dropped: the row IS the record of the closure.
   #
   # Write with the Edit/Write tool against the ABSOLUTE "$DOCS_WT/WORK_LOG.md"
   # path — a repo-relative `WORK_LOG.md` resolves to the main checkout and is
@@ -2244,7 +2566,8 @@ update_work_log() {
   # No side-car state to update: the newly-written entries themselves are
   # what the next tick reads back from WORK_LOG.md — PR filtering via the
   # `work_log_has_pr` presence check (#5516), issue filtering via the
-  # `work_log_has_issue` presence check (#5539). Excluded docs PRs are simply
+  # `work_log_has_issue` presence check (#5539), which a `[title redacted]`
+  # row satisfies like any other. Excluded docs PRs are simply
   # never written, so they are re-queried and re-filtered every tick no
   # matter how long they sit outside WORK_LOG.md — harmless either way.
 
@@ -2270,7 +2593,12 @@ eligible Guide pass. WORK_PLAN keeps its independent publication window.
 - **PR #1803**: Fix Rust clippy errors across loom-daemon and loom-api
 - **PR #1780**: Fix biome lint errors across quickstarts and src/lib
 - **Issue #1770** (closed): Stale heartbeat messages from previous phase
+- **Issue #1769** (closed): [title redacted]
 ```
+
+The last row is the withheld-title shape (#16151): the exact literal and
+nothing after it, written in place of a closed issue's title that must not be
+published — never instead of the row.
 
 ### Step 2b: Rotate WORK_LOG.md Into Archives (#12634)
 
@@ -2280,9 +2608,9 @@ Keeps the active `WORK_LOG.md` short by running `loom-daemon work-docs archive`
 bundled docs PR as everything else: it never opens a PR of its own.
 
 ```bash
-# Exact archive pattern from the layout doc. Staged by `create_docs_pr()` one
-# file at a time; NEVER widen it to `work_log/` or `git add -A`.
-WORK_LOG_ARCHIVE_GLOB='work_log/WORK_LOG_[0-9][0-9][0-9][0-9]-[0-9][0-9].md'
+# WORK_LOG_ARCHIVE_GLOB is defined with the other WORK_LOG_* constants in Step
+# 2 (the presence checks there read the archives too, #16197); it is in scope
+# here because the step-2 block ran first.
 
 # $1 = 1 when update_work_log() wrote entries this tick (it returned 0), else 0.
 # Returns 0 only when it moved sections; every other path leaves $DOCS_WT as it was.
@@ -2293,8 +2621,10 @@ rotate_work_log() {
   docs_maintenance_skipped WORK_LOG.md && return 1
 
   # Fail-safe invariant (see the note above work_log_has_pr()): the cutoff must
-  # stay older than the lookback by the margin, or archived entries would be
-  # re-appended by update_work_log(). Skip loudly, never rotate.
+  # stay older than the lookback by the margin. The presence checks also read
+  # the archives (#16197), so a drift no longer re-appends archived entries,
+  # but it still means the active file no longer covers the lookback — skip
+  # loudly, never rotate, so the drift is seen and fixed rather than absorbed.
   if [ "$WORK_LOG_ROTATE_OLDER_THAN_DAYS" -lt $(( WORK_LOG_LOOKBACK_DAYS + WORK_LOG_ROTATE_MARGIN_DAYS )) ]; then
     echo "WARNING: WORK_LOG rotation skipped: cutoff ${WORK_LOG_ROTATE_OLDER_THAN_DAYS}d is not at least ${WORK_LOG_ROTATE_MARGIN_DAYS}d older than the ${WORK_LOG_LOOKBACK_DAYS}d lookback (would re-append archived entries)." >&2
     return 1
@@ -2680,8 +3010,6 @@ render_plan_body() {
     --jq 'sort_by(.number)')
   building=$("$GH_READ" issue list --label "loom:building" --search "$(sed 's/^/-label:/' <<<"$op_q" | tr '\n' ' ') -label:loom:frozen" --state open --limit 200 --json number,title \
     --jq 'sort_by(.number) | .[] | "- **#\(.number)**: \(.title)"')
-  review=$("$GH_READ" pr list --label "loom:review-requested" --state open --limit 200 --json number,title,labels \
-    --jq 'sort_by(.number) | .[] | select(any(.labels[]?.name; . == "loom:frozen") | not) | "- **#\(.number)**: \(.title)"'"$held_sfx")
   # #5930/#6457: PRs carrying `loom:operator` are Judge-approved work stuck on
   # a human merge-risk-hold decision — folded into the generated region (see
   # the "#5930, DO NOT put a hand-written narrative section outside the
@@ -2737,6 +3065,21 @@ render_plan_body() {
   local approved_json
   approved_json=$(printf '%s' "$pr_inventory" | jq -c \
     '[.[] | select(any(.labels[]?.name; . == "loom:pr")) | select(any(.labels[]?.name; . == "loom:frozen") | not)]')
+  # #16147: `review` — the "PRs Awaiting Review" section AND its
+  # `| PRs awaiting review | N |` count — is the third jq filter of this one
+  # inventory, not its own search-backed labelled `gh pr list` query. That
+  # query resolves through GitHub's search index, which was measured missing
+  # an open PR entirely (the unlabelled listing returned 4 open PRs, the
+  # labelled search 3, seconds apart), so a live, labelled PR silently
+  # vanished from the section and from the count meant to disclose it — and
+  # a hand-restored row was erased again by the next byte-for-byte
+  # regeneration. Same guarantees as before (#14099): the label select, the
+  # frozen exclusion and the `$held_sfx` suffix; the inventory's one
+  # number-sort (#6993) is inherited, not repeated. An unreadable inventory
+  # renders it empty behind the inventory-unreadable note, which already
+  # makes update_work_plan() refuse to write.
+  review=$(printf '%s' "$pr_inventory" | jq -r \
+    '.[] | select(any(.labels[]?.name; . == "loom:review-requested")) | select(any(.labels[]?.name; . == "loom:frozen") | not) | "- **#\(.number)**: \(.title)"'"$held_sfx")
   # #13928: surface the closes-graph this query already fetched — a
   # merge-pending PR bullet annotates the issues it closes ("— closes #N"),
   # the single fact that explains why those issues are absent from "Ready"
@@ -3242,7 +3585,7 @@ check_readme_staleness() {
   fi
 
   # Check recently merged PRs for architectural file changes
-  local arch_patterns="Cargo.toml|package.json|loom-daemon/|loom-api/|install.sh|scripts/install"
+  local arch_patterns="Cargo.toml|package.json|loom-daemon/|install.sh|scripts/install"
 
   # Get last 10 merged PRs and check their changed files
   local recent_prs=$("$GH_READ" pr list --state merged --limit 10 --json number,files \

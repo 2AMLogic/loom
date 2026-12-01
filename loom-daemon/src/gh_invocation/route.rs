@@ -23,6 +23,7 @@
 //! constants. No path segment, query string, body, header or flag value is
 //! ever returned.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// GraphQL, by either spelling of the endpoint.
@@ -70,13 +71,17 @@ impl RouteFacts {
 }
 
 struct Flag<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     value: Option<&'a str>,
 }
 
 const API_FIELD_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field"];
 
-/// gh's argv as positionals and named flags (gh-shim's `splitArgs`).
+/// gh's argv as positionals and named flags (gh-shim's `splitArgs`). A
+/// short-flag token is one flag, a flag with its value glued on (`-XPOST`,
+/// `-X=POST`), or a cluster of boolean shorthands ending in either (`-iiXPOST`
+/// is `-i -X POST`, pflag's rule); a cluster is walked so a flag bundled
+/// behind the valueless `-i` is never lost (#16076).
 fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
     let mut pos = Vec::new();
     let mut flags = Vec::new();
@@ -92,24 +97,63 @@ fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
             pos.push(tok);
             continue;
         }
-        let long = tok.starts_with("--");
-        let name = if long {
-            tok.split_once('=').map_or(tok, |(n, _)| n)
-        } else {
-            tok.get(..2).unwrap_or(tok)
-        };
-        let mut value = None;
-        if VALUE_FLAGS.contains(&name) {
-            if long && tok.contains('=') {
-                value = tok.split_once('=').map(|(_, v)| v);
-            } else if !long && tok.len() > 2 {
-                value = tok.get(2..).map(|v| v.strip_prefix('=').unwrap_or(v));
-            } else if i < args.len() {
-                value = Some(args[i].as_ref());
-                i += 1;
+        if tok.starts_with("--") {
+            let name = tok.split_once('=').map_or(tok, |(n, _)| n);
+            let mut value = None;
+            if VALUE_FLAGS.contains(&name) {
+                if let Some((_, v)) = tok.split_once('=') {
+                    value = Some(v);
+                } else if i < args.len() {
+                    value = Some(args[i].as_ref());
+                    i += 1;
+                }
             }
+            flags.push(Flag {
+                name: Cow::Borrowed(name),
+                value,
+            });
+            continue;
         }
-        flags.push(Flag { name, value });
+        let mut at = 1;
+        while at < tok.len() {
+            let c = tok.as_bytes()[at];
+            if !c.is_ascii() {
+                // Not a shorthand letter: the rest is no flag this table knows.
+                flags.push(Flag {
+                    name: Cow::Owned(format!("-{}", &tok[at..])),
+                    value: None,
+                });
+                break;
+            }
+            let name: Cow<'_, str> = if at == 1 {
+                Cow::Borrowed(&tok[..2])
+            } else {
+                Cow::Owned(format!("-{}", c as char))
+            };
+            let tail = &tok[at + 1..];
+            let mut value = None;
+            if VALUE_FLAGS.contains(&name.as_ref()) {
+                if !tail.is_empty() {
+                    value = Some(tail.strip_prefix('=').unwrap_or(tail));
+                } else if i < args.len() {
+                    value = Some(args[i].as_ref());
+                    i += 1;
+                }
+                flags.push(Flag { name, value });
+                break;
+            }
+            // A boolean shorthand may carry `=value` (`-i=false`): that ends
+            // the token, so the value is never read as further shorthands.
+            if let Some(v) = tail.strip_prefix('=') {
+                flags.push(Flag {
+                    name,
+                    value: Some(v),
+                });
+                break;
+            }
+            flags.push(Flag { name, value: None });
+            at += 1;
+        }
     }
     (pos, flags)
 }
@@ -165,7 +209,7 @@ fn api_method(flags: &[Flag<'_>]) -> &'static str {
     }
     if flags
         .iter()
-        .any(|f| API_FIELD_FLAGS.contains(&f.name) || f.name == "--input")
+        .any(|f| API_FIELD_FLAGS.contains(&f.name.as_ref()) || f.name == "--input")
     {
         "POST"
     } else {
@@ -189,7 +233,7 @@ pub(crate) fn api_request<'a>(args: &'a [&'a str]) -> ApiRequest<'a> {
         .is_some_and(|segments| segments == ["graphql"]);
     let query = flags
         .iter()
-        .filter(|flag| API_FIELD_FLAGS.contains(&flag.name))
+        .filter(|flag| API_FIELD_FLAGS.contains(&flag.name.as_ref()))
         .filter_map(|flag| flag.value?.strip_prefix("query="))
         .next_back();
     ApiRequest {

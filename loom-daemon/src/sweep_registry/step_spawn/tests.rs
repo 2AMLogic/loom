@@ -5,9 +5,9 @@
 
 use super::capture::{
     emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
-    read_outcome_line, release_class_fallback, release_class_of_line, step_failure,
-    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
-    StepOutcomeClass, StepOutcomeLine,
+    read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
+    step_exit_evidence, step_failure, step_outcome_projection, tick_outcome, unlined_release_class,
+    StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
@@ -275,13 +275,18 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
 
 /// The gate holds only young running CI (#15972, the draw's rule): CI
 /// concluded, CI stuck past the 6 h cap, and an unreadable read all answer
-/// `None`, so the step spawns as before.
+/// `None`, so the step spawns as before — and so does a head whose only
+/// young pending check runs beside a completed failure a Judge can read
+/// mid-run (#15946): its snapshot settles RED and the verdict reads that
+/// job's log through the API, so the step spawns instead of waiting the
+/// sibling out.
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn the_judge_spawn_gate_fails_open_like_the_draw() {
     let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
     let running = serde_json::json!({"total_count": 1, "check_runs": [{"name": "ci", "status": "in_progress",
         "started_at": ago(1)}]});
+    let job = "https://github.com/acme/widgets/actions/runs/46261570701/job/141612323651";
     for (why, checks, pr_page, held) in [
         ("CI running at the head", running.clone(), true, true),
         (
@@ -299,6 +304,15 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
             false,
         ),
         ("an unreadable read", running, false, false),
+        (
+            "a completed failure beside running CI",
+            serde_json::json!({"total_count": 2, "check_runs": [
+                {"name": "m5a-fast", "status": "completed", "conclusion": "failure", "started_at": ago(1),
+                 "html_url": job, "details_url": job},
+                {"name": "tools", "status": "in_progress", "started_at": ago(1)}]}),
+            true,
+            false,
+        ),
     ] {
         let dir = tempdir().unwrap();
         let (gh, calls) = fake_ci_gh(dir.path());
@@ -854,12 +868,19 @@ fn a_launch_rejection_is_spent_only_on_a_genuine_exit_78_without_a_line() {
 
 /// #14951: each way a Judge step ends without ever reaching the model reaps
 /// with a reason that writes no no-verdict record; a Judge that ran and ended
-/// without a verdict still records (`exited`, `timeout`).
+/// without a verdict still records (`exited`, `timeout`). #16163: a step
+/// whose seat's sandbox refused every tool call is one of them — it exited 0
+/// having reviewed nothing, which the captain release (#14506) and the ledger
+/// (#14455) already charge the item nothing for.
 #[test]
 fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     use crate::cli::pr_lease::backstop::reaped_release_fields;
     use crate::cli::pr_lease::Role;
-    use crate::pr_lease_reap::{REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_TIMEOUT};
+    use crate::pr_lease_reap::{
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+        REASON_TIMEOUT,
+    };
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
     use std::time::Duration;
 
     let window = Duration::from_secs(120);
@@ -869,14 +890,20 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     let line = parse_outcome_line(
         "LOOM_STEP_OUTCOME role=judge target=7 class=noop reason=already_judged",
     );
+    // The line `end_step` synthesizes for a sandbox refusal.
+    let refused = parse_outcome_line(&format!(
+        "LOOM_STEP_OUTCOME role=judge target=7 class=failed reason={SANDBOX_UNAVAILABLE}"
+    ));
 
     // The reap reason `end_step` picks, as it picks it.
-    let reason = |end, line, typed, exhausted, ran_for| {
-        never_started_reason(end, line, typed, exhausted, ran_for, window).unwrap_or(match end {
-            StepEnd::TimedOut => REASON_TIMEOUT,
-            StepEnd::Cancelled => "cancelled",
-            StepEnd::Exited(_) => "exited",
-        })
+    let reason = |end, line, typed, exhausted, sandbox, ran_for| {
+        never_started_reason(end, line, typed, exhausted, sandbox, ran_for, window).unwrap_or(
+            match end {
+                StepEnd::TimedOut => REASON_TIMEOUT,
+                StepEnd::Cancelled => "cancelled",
+                StepEnd::Exited(_) => "exited",
+            },
+        )
     };
     let state = || {
         Some((
@@ -892,32 +919,129 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         |reason: &str| !reaped_release_fields(Role::Judge, state(), reason, None).is_empty();
 
     // A typed rejection (exit 78 + the launcher's report), however long it took.
-    assert_eq!(reason(exit78, None, true, false, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, true, false, false, slow), REASON_LAUNCH_REJECTED);
     // Codex hook trust / empty Claude pool: a spawn script's own `exit 78`,
     // untyped, inside the window (the incident's sub-second exits).
-    assert_eq!(reason(exit78, None, false, false, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, false, false, false, fast), REASON_LAUNCH_REJECTED);
     // A provider-exhausted run, whatever its exit.
     assert_eq!(
-        reason(StepEnd::Exited(Some(1)), None, false, true, slow),
+        reason(StepEnd::Exited(Some(1)), None, false, true, false, slow),
         REASON_PROVIDER_EXHAUSTED
     );
     // Typed rejection wins over exhaustion.
-    assert_eq!(reason(exit78, None, true, true, fast), REASON_LAUNCH_REJECTED);
-    for r in [REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED] {
+    assert_eq!(reason(exit78, None, true, true, false, fast), REASON_LAUNCH_REJECTED);
+    // #16163: a sandbox refusal, exit 0 with the synthesized line. The token
+    // is the ledger's, and its reap records nothing.
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), refused.as_ref(), false, false, true, fast),
+        REASON_SANDBOX_UNAVAILABLE
+    );
+    assert_eq!(REASON_SANDBOX_UNAVAILABLE, SANDBOX_UNAVAILABLE);
+    // A typed rejection or an exhausted seat still wins over the sandbox.
+    assert_eq!(reason(exit78, None, true, false, true, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, false, false, true, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, true, true, slow),
+        REASON_PROVIDER_EXHAUSTED
+    );
+    for r in [
+        REASON_LAUNCH_REJECTED,
+        REASON_PROVIDER_EXHAUSTED,
+        REASON_SANDBOX_UNAVAILABLE,
+    ] {
         assert!(!recorded(r), "{r} must not stamp a record");
     }
 
     // A Judge that ran stays bounded: a late exit 78, an exit 78 that wrote a
     // line, any other fast exit, a timeout (even a flagged one) and a cancel.
-    assert_eq!(reason(exit78, None, false, false, slow), "exited");
-    assert_eq!(reason(exit78, line.as_ref(), false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::TimedOut, None, false, true, slow), REASON_TIMEOUT);
-    assert_eq!(reason(StepEnd::Cancelled, None, true, true, fast), "cancelled");
+    assert_eq!(reason(exit78, None, false, false, false, slow), "exited");
+    assert_eq!(reason(exit78, line.as_ref(), false, false, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, false, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, false, false, fast), "exited");
+    assert_eq!(reason(StepEnd::TimedOut, None, false, true, false, slow), REASON_TIMEOUT);
+    assert_eq!(reason(StepEnd::Cancelled, None, true, true, false, fast), "cancelled");
+    // A sandbox flag never rewrites a timeout or a cancel: those spent the
+    // ceiling or were the operator's act, and still record.
+    assert_eq!(reason(StepEnd::TimedOut, None, false, false, true, slow), REASON_TIMEOUT);
+    assert_eq!(reason(StepEnd::Cancelled, None, false, false, true, fast), "cancelled");
     for r in ["exited", REASON_TIMEOUT] {
         assert!(recorded(r), "{r} must still stamp a record");
     }
+}
+
+#[test]
+fn a_sandbox_unavailable_terminal_record_is_read_from_this_steps_own_region() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let record = |category: &str| {
+        format!(
+            "# LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-4 category={category} \
+             exit_code=0 model=none\n"
+        )
+    };
+    let header =
+        |id: &str| format!("==== loom-daemon dispatch: t sweep_id={id} item=4 step=curator ====\n");
+    std::fs::write(
+        &log,
+        format!(
+            "{}{}{}{}",
+            header("step-curator-4-1"),
+            record("SANDBOX_UNAVAILABLE"),
+            header("step-curator-4-2"),
+            record("SUCCESS")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-2"));
+    assert!(sandbox_unavailable_in(&log, "step-curator-4-1"));
+
+    // A prefix match or a transcript mention of the earlier id cannot lend
+    // it the next dispatch's refusal.
+    std::fs::write(
+        &log,
+        format!(
+            "{}{}sweep_id=step-curator-4-1\n{}",
+            header("step-curator-4-1"),
+            header("step-curator-4-10"),
+            record("SANDBOX_UNAVAILABLE")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-1"));
+    assert!(sandbox_unavailable_in(&log, "step-curator-4-10"));
+    // Prose about a sandbox with no record is no verdict, and neither is an
+    // unreadable log.
+    std::fs::write(
+        &log,
+        format!(
+            "{}bwrap: No permissions to create a new namespace\n",
+            header("step-curator-4-1")
+        ),
+    )
+    .unwrap();
+    assert!(!sandbox_unavailable_in(&log, "step-curator-4-1"));
+    assert!(!sandbox_unavailable_in(&dir.path().join("none.log"), "step-curator-4-1"));
+}
+
+#[test]
+fn a_typed_launcher_receipt_skips_the_sandbox_fallback() {
+    let reported = Some("preflight_role_admission");
+    let rejected = StepEnd::Exited(Some(78));
+    let typed = step_exit_evidence(rejected, None, reported, || {
+        panic!("an authoritative launcher report must skip the terminal fallback")
+    });
+    assert_eq!(typed, (reported, false));
+
+    let clean_exit = StepEnd::Exited(Some(0));
+    assert_eq!(step_exit_evidence(clean_exit, None, reported, || true), (None, true));
+
+    let recorded = StepOutcomeLine {
+        role: "curator".into(),
+        target: 2,
+        class: StepOutcomeClass::Noop,
+        reason: "no_changes".into(),
+    };
+    assert_eq!(step_exit_evidence(rejected, Some(&recorded), reported, || false), (None, false));
 }
 
 #[test]
@@ -1073,6 +1197,66 @@ fn a_provider_exhausted_step_carries_the_exhaustion_class() {
     );
 }
 
+/// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
+/// ceiling is a memory-ceiling death; a timeout, a cancel, any other exit,
+/// or a plain SIGKILL with no ceiling behind it keeps its class.
+#[test]
+fn a_sigkill_behind_a_scope_at_its_ceiling_is_a_memory_ceiling_death() {
+    use crate::ram_peaks::{MemoryEvents, ScopeMemory};
+    let killed = ScopeMemory {
+        peak_bytes: 8,
+        limit_bytes: Some(8),
+        events: MemoryEvents {
+            max: 2,
+            oom_kill: 1,
+        },
+    };
+    let plain = ScopeMemory {
+        events: MemoryEvents::default(),
+        ..killed
+    };
+    let ceiling = |end, memory| super::capture::step_memory_ceiling(end, memory);
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&killed)),
+        Some(killed),
+        "the kernel's kill at the ceiling"
+    );
+    let touched = ScopeMemory {
+        events: MemoryEvents {
+            max: 1,
+            oom_kill: 0,
+        },
+        ..killed
+    };
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&touched)),
+        Some(touched),
+        "a limit touched, no kill counted at the last read"
+    );
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), Some(&plain)), None, "a plain SIGKILL");
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), None), None, "no scope to read");
+    for end in [
+        StepEnd::Exited(Some(1)),
+        StepEnd::Exited(None),
+        StepEnd::TimedOut,
+        StepEnd::Cancelled,
+    ] {
+        assert_eq!(ceiling(end, Some(&killed)), None, "{end:?} is not the kill's shape");
+    }
+    assert_eq!(super::capture::exit_code_of(StepEnd::Exited(Some(137))), Some(137));
+    assert_eq!(super::capture::exit_code_of(StepEnd::TimedOut), None);
+    assert_eq!(super::capture::exit_code_of(StepEnd::Cancelled), None);
+    // The end's fold: the sized failure replaces the exit shape on both
+    // vocabularies, and carries the code and the two sizes.
+    let failure = crate::observability::lifecycle::RoleFailure::memory_ceiling(
+        &killed,
+        super::capture::exit_code_of(StepEnd::Exited(Some(137))),
+    );
+    assert_eq!(failure.class(), crate::observability::lifecycle::MEMORY_CEILING_CLASS);
+    assert_eq!(failure.exit_code(), Some(137));
+    assert_eq!(failure.scope(), Some((8, Some(8))));
+}
+
 /// #13966: the bridge-to-end hand-off is a take-once read of a bounded map.
 #[test]
 fn a_noted_provider_exhaustion_is_taken_once() {
@@ -1167,6 +1351,94 @@ fn a_step_found_dead_at_startup_runs_its_end() {
         crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
         "the dead step's lease file is reaped and removed"
     );
+}
+
+/// #16163: a Judge step whose seat's sandbox refused every tool call exits 0
+/// having reviewed nothing (`SANDBOX_UNAVAILABLE`, #14455). `end_step` reaps
+/// the lease the daemon preclaimed for it as `sandbox_unavailable` — the token
+/// the ledger charges the item nothing for — so `lease pr reap` writes no
+/// no-verdict record and no host's next Judge is held for the seat's fault.
+/// The reason is read off the reap child's own argv, so a `never_started_reason`
+/// that `end_step` forgot to feed shows up here as `exited`. A record left by
+/// an earlier dispatch of the same item grants nothing: that step ran, and its
+/// reap stays `exited`.
+#[test]
+#[serial]
+fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
+    use crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE;
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    const ITEM: u32 = 16_163;
+    let id = "step-judge-16163-1";
+    for (recorded_by, expected) in [
+        (id, REASON_SANDBOX_UNAVAILABLE),
+        ("step-judge-16163-0", "exited"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut reg =
+            crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+        // The adapter's terminal record in the step's log: the sandbox refused
+        // every tool call, and that session exited 0 having run nothing. No
+        // `LOOM_STEP_OUTCOME` line of its own — the per-item log carries the
+        // record under `recorded_by`'s dispatch header, this step's or an
+        // earlier one's.
+        let log = reg.compute_step_log_path(ITEM, StepRole::Judge);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={recorded_by} item={ITEM} step=judge ====\n\
+                 # LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-1 \
+                 category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n"
+            ),
+        )
+        .unwrap();
+        // The Judge lease the daemon preclaimed at spawn, still listed.
+        let file = crate::pr_lease_reap::path_for(dir.path(), id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{ITEM} judge host-a {id}\n")).unwrap();
+        // A stand-in for `loom-daemon lease pr reap`, recording its argv.
+        let argv_log = dir.path().join("reap-argv.log");
+        let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+        std::fs::write(
+            &fake_daemon,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_daemon, perms).unwrap();
+        let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+        let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        let own = recorded_by == id;
+        assert_eq!(
+            line.is_some(),
+            own,
+            "only the step's own record synthesizes the failed line: {line:?}"
+        );
+        if let Some(line) = &line {
+            assert_eq!(
+                (line.class, line.reason.as_str()),
+                (StepOutcomeClass::Failed, SANDBOX_UNAVAILABLE)
+            );
+        }
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+                std::fs::read_to_string(&argv_log).unwrap_or_default().contains(&format!(
+                    "lease pr reap {ITEM} --role judge --host host-a --sweep-id {id} --reason {expected} "
+                ))
+            }),
+            "record from {recorded_by}: the reap must carry `{expected}`: {}",
+            std::fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
+            "the lease is reaped and its file removed, as for any other end"
+        );
+    }
 }
 
 /// Only a Builder step's child is told the issue claim is its invoker's:
@@ -1531,7 +1803,7 @@ if [[ "$1 $2" == 'issue edit' ]]; then
 fi
 if [[ "$1 $2" == 'issue view' ]]; then
   [[ -f '{root}/unreadable' ]] && exit 1
-  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",labels:map({{name:.}})}}' "$labels"
+  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",body:"",labels:map({{name:.}})}}' "$labels"
   exit 0
 fi
 if [[ "$1" == api && "$*" == *closed_at* ]]; then
@@ -2113,6 +2385,52 @@ mod captain {
         cancel_all(&mut reg);
     }
 
+    /// #14506: the sandbox refusal `end_step` reads off the step's own
+    /// terminal record (#14455) reaches the captain as its own outcome — not
+    /// as the `fast_fail` the same step was told before, which charged the
+    /// item for the seat's fault on the fleet-wide streak. The step is a fast
+    /// Builder failure in every other respect: no outcome line, well inside
+    /// the fast-fail window.
+    #[test]
+    #[serial]
+    fn a_sandbox_unavailable_step_releases_its_own_outcome_to_the_captain() {
+        use crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME;
+        use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        let server = granted();
+        enable(dir.path(), &server.url());
+        const ITEM: u32 = 9_454;
+        let (outcome, _) =
+            capture(|| reg.spawn_step(&StepSpawnRequest::new(ITEM, StepRole::Builder)));
+        let outcome = outcome.unwrap();
+        let sweep_id = outcome.sweep_id.to_string();
+        // The adapter's terminal record, in this dispatch's own section of
+        // the step's log: the sandbox refused every tool call.
+        let log = &outcome.log_path;
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item={ITEM} step=builder ====\n\
+                 # LOOM_TERMINAL_RESULT v=2 provider=codex account=agent-1 \
+                 category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n"
+            ),
+        )
+        .unwrap();
+        let line = reg
+            .end_step(&sweep_id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)))
+            .expect("the synthetic outcome line");
+        assert_eq!(line.class, StepOutcomeClass::Failed);
+        assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
+        let released = server.wait_for(RELEASE_PATH, 1);
+        assert_eq!(released.len(), 1, "{:?}", server.requests());
+        assert_eq!(released[0]["assignment_id"], "a-12450");
+        assert_eq!(released[0]["outcome"], SANDBOX_UNAVAILABLE_OUTCOME);
+        cancel_all(&mut reg);
+    }
+
     /// #12493: the flag set only in the daemon workspace's host-local tier
     /// reaches a step whose registry is another repo: the step asks the
     /// captain, and carries the grant. With the host tier off, nothing asks.
@@ -2242,6 +2560,52 @@ fn a_champion_requeued_noop_line_releases_as_ci_wait_for_any_gate() {
     };
     assert_eq!(rel(&line("requeued")), "ci_wait");
     assert_eq!(rel(&line("skipped")), "noop");
+}
+
+/// #14506: a step whose seat's sandbox refused every tool call ends
+/// `failed` / `sandbox_unavailable` (#14455). The ledger charges the item
+/// nothing for it, and the captain is told the same: the line releases as its
+/// own seat-fault outcome and is never a `fast_fail`, however fast the Builder
+/// step was. Before, the same step reached the captain as `fast_fail`, so a
+/// broken seat parked whatever issues were drawn onto it.
+#[test]
+fn a_sandbox_unavailable_failure_releases_as_its_own_outcome_never_fast_fail() {
+    use crate::fleet_dispatch::table::{FAST_FAIL_OUTCOME, SANDBOX_UNAVAILABLE_OUTCOME};
+    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    let parsed = |class: &str, reason: &str| {
+        parse_outcome_line(&format!(
+            "LOOM_STEP_OUTCOME role=builder target=7 class={class} reason={reason}"
+        ))
+        .unwrap()
+    };
+    let line = parsed("failed", SANDBOX_UNAVAILABLE);
+    assert_eq!(release_class_of_line(&line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // The captain's release as `end_step` composes it: the line's token, then
+    // the fast-fail window — which no longer sees a `failed`.
+    let fast = Duration::from_secs(10);
+    let captain = |role: StepRole, line: &StepOutcomeLine| {
+        super::capture::fast_fail_release_class(
+            role,
+            release_class_of_line(line),
+            Some(line.reason.as_str()),
+            fast,
+            60,
+        )
+    };
+    assert_eq!(captain(StepRole::Builder, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    assert_eq!(captain(StepRole::Judge, &line), SANDBOX_UNAVAILABLE_OUTCOME);
+    // A hyphenated spelling folds to the same token, like `ci-pending` (#13500).
+    let hyphenated = parsed("failed", "sandbox-unavailable");
+    assert_eq!(captain(StepRole::Builder, &hyphenated), SANDBOX_UNAVAILABLE_OUTCOME);
+    // Only that class and reason: any other fast Builder failure is still the
+    // item's, and the reason on another class is an ordinary token.
+    for reason in ["exit_1", "crash", "unclassified", "seat_dirty"] {
+        let other = parsed("failed", reason);
+        assert_eq!(release_class_of_line(&other), "failed", "{reason}");
+        assert_eq!(captain(StepRole::Builder, &other), FAST_FAIL_OUTCOME, "{reason}");
+    }
+    assert_eq!(captain(StepRole::Builder, &parsed("refused", SANDBOX_UNAVAILABLE)), "refused");
+    assert_eq!(captain(StepRole::Builder, &parsed("noop", SANDBOX_UNAVAILABLE)), "noop");
 }
 
 /// #13176: a Builder that opens a PR ends on the prompt's `## Completion`

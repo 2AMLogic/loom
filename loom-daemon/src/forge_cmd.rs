@@ -74,12 +74,11 @@
 //!   username and refuses `http://` unless `LOOM_ALLOW_INSECURE_BASIC_AUTH=1`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use crate::cmd_out::{run_command, CmdOutcome};
+use crate::cmd_out::CmdOutcome;
 use crate::config_resolver::{get_path, resolve_effective_config};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
@@ -141,10 +140,10 @@ impl ForgeType {
 ///
 /// Forge credentials (`forge.gitea.url` / token / detected type) are a
 /// per-repo fact, not a per-worktree one — the same reasoning #3938 applied to
-/// the `.loom/tokens/` pool. Runs `git rev-parse --git-common-dir` relative to
-/// `cwd` (or the process cwd when `cwd` is `None`), makes it absolute, and
-/// takes its parent — the canonical repo root whether invoked from the main
-/// checkout or a linked worktree.
+/// the `.loom/tokens/` pool. Runs `git rev-parse --path-format=absolute
+/// --git-common-dir` relative to `cwd` (or the process cwd when `cwd` is
+/// `None`) and takes its parent — the canonical repo root whether invoked from
+/// the main checkout or a linked worktree.
 ///
 /// Falls back to `cwd` (or the process cwd) unchanged — never fails — when git
 /// is unavailable or `cwd` is not inside a git repository at all.
@@ -154,36 +153,17 @@ pub fn canonical_repo_root(cwd: Option<&Path>) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let mut command = Command::new("git");
-    command.args(["rev-parse", "--git-common-dir"]);
-    command.current_dir(&base);
-    command.stdin(Stdio::null());
-
     // #7810 PR 2: bounded, and every non-success path falls back to `base`
     // exactly as before — "git is absent", "not a repo", and "timed out" all
     // mean the same thing to this function (use the directory we were given),
     // which is why collapsing them here is safe and stated rather than implicit.
-    let outcome = run_command(command, FORGE_CMD_TIMEOUT);
-    let Some(out) = outcome.ok_output() else {
+    let Some(common_dir) = crate::git_utils::git_common_dir_bounded(&base, FORGE_CMD_TIMEOUT)
+    else {
         return base;
-    };
-    let raw = match std::str::from_utf8(&out.stdout) {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => return base,
-    };
-    if raw.is_empty() {
-        return base;
-    }
-
-    let common_dir = PathBuf::from(&raw);
-    let abs = if common_dir.is_absolute() {
-        common_dir
-    } else {
-        base.join(common_dir)
     };
     // Canonicalize best-effort; fall back to the joined path if it can't be
     // canonicalized (e.g. a symlinked tmp path in a test).
-    let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let abs = common_dir.canonicalize().unwrap_or(common_dir);
 
     abs.parent().map(Path::to_path_buf).unwrap_or(base)
 }

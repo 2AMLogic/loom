@@ -145,6 +145,8 @@ pub mod agent_gh;
 pub mod agent_residue_reaper;
 pub mod agent_session;
 pub mod agent_skills;
+/// Per-model usage for the `agy` runtime, read off the launch's own log (#16152).
+pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
 pub mod api_keys_pool;
@@ -247,6 +249,7 @@ pub mod forge_mirror;
 pub mod forge_parser;
 pub mod forge_pr_congestion;
 pub(crate) mod forge_pr_diff;
+pub mod forge_pr_stack;
 pub mod forge_priority_labels;
 pub mod forge_probe;
 pub mod forge_pull_listing;
@@ -412,6 +415,7 @@ pub mod runtime_preference;
 pub(crate) mod runtime_selection_test_support;
 pub mod safehouse;
 pub mod scratch_reclaim;
+pub mod scratch_root_reaper;
 pub mod script_helpers;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;

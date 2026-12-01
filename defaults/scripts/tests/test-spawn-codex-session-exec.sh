@@ -401,14 +401,16 @@ assert_not_contains "would-exec:" "$out" "…and nothing is dispatched"
 assert_contains "requires an updated loom-daemon (>= $SESSION_EXEC_FLOOR) with session-exec supervision; update Loom before retrying" "$out" \
     "…and the refusal names the floor from the same marker, inside the existing wording (#15986)"
 
-# variant_scripts <name> <sed-script> -- a sibling of the scripts dir whose
-# spawn-codex.sh is a copy with its markers rewritten; everything else is
-# symlinked, so the copy resolves the same libs as the original.
+# variant_scripts <name> <sed-script> [nolib] -- a sibling of the scripts dir
+# whose spawn-codex.sh is a copy with its markers rewritten; everything else is
+# symlinked, so the copy resolves the same libs as the original. `nolib` leaves
+# out the lib/ link, for a run without lib/locate-daemon-bin.sh.
 variant_scripts() {
     local dir="$TMPROOT/$1" f
     mkdir -p "$dir"
     for f in "$SCRIPT_DIR"/../*; do
         [[ "${f##*/}" != spawn-codex.sh ]] || continue
+        [[ "${3:-}" != nolib || "${f##*/}" != lib ]] || continue
         ln -s "$f" "$dir/${f##*/}"
     done
     sed "$2" "$SPAWN_CODEX" > "$dir/spawn-codex.sh"
@@ -423,6 +425,18 @@ out="$(protocol_refusal "$TMPROOT/bumped/spawn-codex.sh")"
 assert_contains "rc=78" "$out" "protocol: a bumped marker still exits 78"
 assert_contains "requires an updated loom-daemon (>= 9.9.9) with session-exec supervision" "$out" "protocol: …and the refusal moves with the marker"
 
+# ...and so does a marker reformatted with the whitespace the gate's grammar
+# accepts between its tokens — any run of spaces or tabs, not only single
+# spaces (#15995): the floor read is lib/locate-daemon-bin.sh's one marker
+# parser, so it cannot drift narrower than check-daemon-subcommand-versions.sh.
+variant_scripts spaced $'s/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= [0-9][0-9.]*/\t#\t requires-daemon:\t session-exec\t>=\t9.9.9/'
+out="$(posture_refusal "$TMPROOT/spaced/spawn-codex.sh")"
+assert_contains "rc=78" "$out" "posture: a tab/space-run marker still exits 78"
+assert_contains "session-exec requires loom-daemon >= 9.9.9 — update Loom" "$out" "posture: …and a marker the gate accepts still names its floor (#15995)"
+out="$(protocol_refusal "$TMPROOT/spaced/spawn-codex.sh")"
+assert_contains "rc=78" "$out" "protocol: a tab/space-run marker still exits 78"
+assert_contains "requires an updated loom-daemon (>= 9.9.9) with session-exec supervision" "$out" "protocol: …and a marker the gate accepts still names its floor (#15995)"
+
 # An unreadable marker keeps the version-less wording and still refuses (78):
 # the read must never turn a refusal into a `set -e` abort.
 variant_scripts unmarked '/^[[:space:]]*#[[:space:]]*requires-daemon: session-exec >= /d'
@@ -434,6 +448,19 @@ out="$(protocol_refusal "$TMPROOT/unmarked/spawn-codex.sh")"
 assert_contains "rc=78" "$out" "protocol: an unreadable marker still exits 78"
 assert_contains "requires an updated loom-daemon with session-exec supervision; update Loom before retrying" "$out" "protocol: …with the version-less wording"
 assert_not_contains "loom-daemon (" "$out" "protocol: …and names no floor"
+
+# Without lib/locate-daemon-bin.sh — sourced only when it is present — there
+# is no marker parser to ask (#15995): both refusals keep the version-less
+# wording and still exit 78, rather than a `set -e` abort on the missing helper.
+variant_scripts nolib '' nolib
+out="$(posture_refusal "$TMPROOT/nolib/spawn-codex.sh")"
+assert_contains "rc=78" "$out" "posture: no lib/locate-daemon-bin.sh still exits 78"
+assert_contains "has no 'session-exec posture' — update Loom" "$out" "posture: …with the version-less wording when the lib is absent"
+assert_not_contains "command not found" "$out" "posture: …and never aborts on the missing helper"
+out="$(protocol_refusal "$TMPROOT/nolib/spawn-codex.sh")"
+assert_contains "rc=78" "$out" "protocol: no lib/locate-daemon-bin.sh still exits 78"
+assert_contains "requires an updated loom-daemon with session-exec supervision; update Loom before retrying" "$out" "protocol: …with the version-less wording when the lib is absent"
+assert_not_contains "command not found" "$out" "protocol: …and never aborts on the missing helper"
 
 # Bare-metal dispatch is unchanged: the requested sandbox is forwarded as before.
 out="$(cd "$WS" && env -u CODEX_HOME -u LOOM_CODEX_PROFILE \

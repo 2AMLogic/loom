@@ -1575,6 +1575,106 @@ fn spawned_claude_tick_with_empty_scan_or_no_transcripts_journals_usage_missing(
     assert_eq!(spans_b[0].attributes["loom.runtime"], "claude");
 }
 
+/// #16148: an OpenCode tick's close keys on the tick's own output. The ids it
+/// names are the by-id key, so a session the directory + window read can never
+/// see (another directory — the shape of the reported 7% gap) is still read;
+/// and the same output says whether a model session started at all: a legible
+/// stream that named none is `no_model_session`, while an unread output keeps
+/// the unknown `no_session_id`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn an_opencode_tick_keys_its_close_on_its_own_output() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    write_role_log(&root, "curator", &launch_line("opencode", "friendli", "glm-flash"));
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let db = dir.path().join("opencode.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (
+                 id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+                 tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                 tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_tick', ?1, 500, 40, 0, 10, 2, '/elsewhere', ?2)",
+            rusqlite::params![
+                serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "friendli"}).to_string(),
+                Utc::now().timestamp_millis(),
+            ],
+        )
+        .unwrap();
+    }
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+    let _tick_journal = crate::env_test_support::EnvGuard::set(
+        crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV,
+        dir.path().join("ticks.jsonl"),
+    );
+    let store = TraceStore::new(&root);
+    let emit = |exec: &str, output: Option<&str>| {
+        let saved = store.load_or_create(&root, exec).unwrap();
+        let mut launch = ResolvedLaunch::new("", "");
+        launch.output = LaunchOutput::read(output);
+        emit_for_tick_correlated(
+            &root,
+            "curator",
+            started,
+            &RoleTickOutcome::Success,
+            Some(launch),
+            Some(RoleTrace {
+                context: saved.context.clone(),
+                execution: exec.to_string(),
+                started_at: started,
+                failure: None,
+                judge: None,
+            }),
+            None,
+        );
+        Journal::for_context(&store.path(&root, exec))
+            .completed()
+            .unwrap()
+    };
+    let header = "==== loom-daemon role_runner: curator ====\n";
+    let stream = concat!(
+        "# LOOM_RUNTIME_RESOLVED runtime=opencode\n",
+        "{\"type\":\"server_connected\",\"version\":\"2.0.10\"}\n",
+    );
+
+    // The output names a session: read by id, wherever the session ran.
+    let named = format!("{stream}{}", r#"{"type":"message","sessionID":"ses_tick"}"#);
+    let spans = emit("role-curator-named", Some(&format!("{header}{named}")));
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsage);
+    assert_eq!(spans[0].attributes["loom.model"], "zai-org/GLM-5.3");
+    assert_eq!(spans[0].attributes["loom.tokens.input"], "500");
+    assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
+
+    // A legible stream that named no session: none started.
+    let sessionless =
+        format!("{stream}{}", r#"{"type":"error","error":{"message":"model not found"}}"#);
+    let spans = emit("role-curator-no-session", Some(&format!("{header}{sessionless}")));
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_model_session");
+    assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
+
+    // No output read: no opinion, and the unknown keeps its old name.
+    let spans = emit("role-curator-unread", None);
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_session_id");
+}
+
 /// #15911: a reader's own reason is never replaced; the unnamed cases are
 /// `no_usage_tokens` (read, no token row) and `no_attributable_usage`
 /// (nothing read), with `no_step_log` naming an unreadable step log first.

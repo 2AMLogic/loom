@@ -72,6 +72,7 @@ impl Source for Gh<'_> {
         Ok(Pr {
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
+            base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
@@ -165,6 +166,39 @@ impl Source for Gh<'_> {
         Ok((v["type"].as_str() == Some("file"))
             .then(|| v["sha"].as_str().map(str::to_string))
             .flatten())
+    }
+
+    fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.repo_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a file the PR adds is at its base; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let got = self.json(
+            "resync_waiver.repo_blob",
+            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+        );
+        match got {
+            Ok(v) => Ok((v["type"].as_str() == Some("file"))
+                .then(|| v["sha"].as_str().map(str::to_string))
+                .flatten()),
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 

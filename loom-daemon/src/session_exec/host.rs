@@ -1,10 +1,14 @@
 use super::*;
 use crate::tokens_pool::health::TerminalClassification;
-use anyhow::{bail, Context, Result};
+use crate::tokens_pool::seat::{CONTAINMENT_LABEL, RUNTIME_LABEL};
+use crate::tokens_pool::session_lifecycle::{SESSION_POSTURE, SESSION_POSTURE_LABEL};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
@@ -222,10 +226,190 @@ pub fn run(args: HostArgs) -> Result<i32> {
     run_with_seat(args, None)
 }
 
-pub(super) fn run_with_seat(
-    mut args: HostArgs,
-    seat_home: Option<(&std::path::Path, &std::path::Path)>,
-) -> Result<i32> {
+/// A per-seat launch (Claude #14371, OpenCode #14370): what the supervisor
+/// verifies about the inspected container before the exec, and the runtime it
+/// names in refusals. One transport serves every seat kind; a kind supplies
+/// only its own binding.
+pub(super) trait Seat {
+    /// The runtime, for refusal messages (`claude`, `opencode`).
+    fn runtime(&self) -> &'static str;
+    /// Bind both the launch record and the exec to the inspected instance,
+    /// after verifying the container is this kind of seat and mounts the
+    /// seat's registered state. A container recreated under the same name
+    /// cannot receive this launch.
+    fn bind_launch(&self, args: &mut HostArgs, state: &Value) -> Result<()>;
+}
+
+/// The verification every seat kind runs before its exec (Claude #14371,
+/// OpenCode #14370), shared so a third kind adds only its binding (#16155).
+/// The inspected container must be a managed seat of this kind — the
+/// `runtime` and `containment` labels under the shared label keys, and the
+/// hardened posture — and mount each entry of `state_mounts` (`(destination,
+/// host directory, what a refusal calls it)`) read-write from its registered
+/// host directory; every other mount's host source must pass
+/// `check_mount_sources`. Then both the launch record and the exec are bound
+/// to the inspected instance: a container recreated under the same name
+/// cannot receive this launch.
+pub(super) fn bind_seat_launch(
+    args: &mut HostArgs,
+    state: &Value,
+    kind: &str,
+    runtime: &str,
+    containment: &str,
+    state_mounts: &[(&str, &Path, &str)],
+    check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
+) -> Result<()> {
+    let labels = &state["Config"]["Labels"];
+    ensure!(
+        labels[RUNTIME_LABEL] == runtime
+            && labels[CONTAINMENT_LABEL] == containment
+            && labels[SESSION_POSTURE_LABEL] == SESSION_POSTURE,
+        "container {} is not a managed {kind} seat",
+        args.container
+    );
+    let violations = posture::container_violations(state);
+    ensure!(violations.is_empty(), "{kind} seat posture mismatch: {}", violations.join(", "));
+    let mounts = state["Mounts"]
+        .as_array()
+        .with_context(|| format!("missing {kind} seat mounts"))?;
+    let is_state_mount = |mount: &Value, destination: &str| {
+        mount["Destination"] == destination && mount["Type"] == "bind" && mount["RW"] == true
+    };
+    for (destination, dir, missing) in state_mounts.iter().copied() {
+        let registered = dir.canonicalize()?;
+        ensure!(
+            mounts.iter().any(|mount| {
+                is_state_mount(mount, destination)
+                    && mount["Source"].as_str().map(Path::new) == Some(registered.as_path())
+            }),
+            "{kind} seat does not mount its registered {missing}"
+        );
+    }
+    // Every other mount — workspace roots, credential directories, extra
+    // read-only mounts — must not expose the seat-state tree or a pool.
+    let others: Vec<&Path> = mounts
+        .iter()
+        .filter(|mount| {
+            !state_mounts
+                .iter()
+                .any(|(destination, _, _)| is_state_mount(mount, destination))
+        })
+        .filter_map(|mount| mount["Source"].as_str().map(Path::new))
+        .collect();
+    check_mount_sources(&others)?;
+    if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
+        if !dir.is_empty() && posture::mounted(state, &dir) {
+            args.env.push("GH_CONFIG_DIR".into());
+        }
+    }
+    let (Some(id), Some(digest), Some(image)) =
+        (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
+    else {
+        bail!("{kind} seat inspect has no container or image identity");
+    };
+    ensure!(
+        !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
+        "incomplete {kind} seat launch identity"
+    );
+    eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
+    args.container = id.to_owned();
+    Ok(())
+}
+
+/// Launch context every seat forwards into its exec, BY NAME only — never a
+/// value on argv (Claude #14371, OpenCode #14370): the Loom identifiers the
+/// in-container copy needs, plus the forge and tracing variables. HOME, the
+/// harness's own config directory, PATH, alternate provider keys and host
+/// pool paths belong to the container and are deliberately absent; a seat
+/// that needs a credential forwards its NAME separately, so docker reads the
+/// value from this process's environment and nowhere else.
+pub(super) fn seat_context_env() -> Vec<String> {
+    let mut env = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if !value.is_empty()
+            && (name.starts_with("OTEL_")
+                || matches!(
+                    name,
+                    "TRACEPARENT"
+                        | "GH_TOKEN"
+                        | "GITHUB_TOKEN"
+                        | "LOOM_ROLE"
+                        | "LOOM_RUNTIME"
+                        | "LOOM_TERMINAL_ID"
+                        | "LOOM_SWEEP_ID"
+                        | "LOOM_SWEEP_NICE"
+                        | "LOOM_SWEEP_NICENESS"
+                        | "LOOM_SWEEP_CPU_QUOTA"
+                        | "LOOM_SWEEP_CPU_BUDGET_CORES"
+                        | "LOOM_SWEEP_RESERVED_CORES"
+                        | "LOOM_SWEEP_CLAIM_OWNED"
+                        | "LOOM_SWEEP_LEASE_RENEW_DISPATCHED"
+                        | "LOOM_LEASE_HOST_ID"
+                        | "LOOM_LEASE_PUBLISH_HOSTNAME"
+                        | "LOOM_HOST_ID"
+                        | "LOOM_ACCOUNT_NAME"
+                        | "LOOM_ACCOUNT_PROVIDER"
+                        | "LOOM_ACCOUNT_UPSTREAM_ID"
+                        | "LOOM_DAEMON_ITEM_ID"
+                        | "LOOM_WORKTREE_PATH"
+                        | "LOOM_WORKTREE_ROOT"
+                        | "LOOM_PROJECT_ROOT"
+                        | "LOOM_ROLE_PR_LEASE_FILE"
+                        | "LOOM_PICK_JOURNAL"
+                        | "LOOM_CLAUDE_SESSION_ID"
+                        | "LOOM_RESUME_SESSION_ID"
+                        | "LOOM_RESUME_PROMPT"
+                        | "LOOM_ROLL_PAUSE_DIR"
+                        | "LOOM_MODEL"
+                        | "LOOM_EFFORT"
+                        | "LOOM_SERVICE_TIER"
+                        | "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                        | "CARGO_PROFILE_DEV_DEBUG"
+                        | "CARGO_PROFILE_TEST_DEBUG"
+                ))
+        {
+            env.push(name.to_owned());
+        }
+    }
+    env
+}
+
+/// The git identity a seat forwards, split the way the transport consumes it.
+#[derive(Default)]
+pub(super) struct GitIdentity {
+    /// The `--env NAME` entries (names only, never values).
+    pub env: Vec<String>,
+    /// The values, set on the `docker` client process only (#13916).
+    pub child_env: Vec<(String, String)>,
+}
+
+/// The git author/committer identity a seat forwards: the host's values, or
+/// git's own configured ones when unset. Names go on argv; values are set on
+/// the `docker` client process only (#13916), so a value never reaches argv.
+pub(super) fn git_identity_env() -> Result<GitIdentity> {
+    let mut env = Vec::new();
+    let mut child_env = Vec::new();
+    for (key, names) in [
+        ("user.name", ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"]),
+        ("user.email", ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"]),
+    ] {
+        let configured = Command::new("git")
+            .args(["config", "--get", key])
+            .output()?;
+        let fallback = String::from_utf8_lossy(&configured.stdout);
+        for name in names {
+            let value = std::env::var(name).unwrap_or_else(|_| fallback.trim().to_owned());
+            if !value.is_empty() {
+                env.push(name.into());
+                child_env.push((name.into(), value));
+            }
+        }
+    }
+    Ok(GitIdentity { env, child_env })
+}
+
+pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
     signals();
     let parent = unsafe { libc::getppid() };
     // A unique temporary marker revokes the captured shell's invocation without
@@ -286,28 +470,32 @@ pub(super) fn run_with_seat(
     };
     match preflight {
         Preflight::Ready(state) => {
-            if let Some((home, workspace)) = seat_home {
-                claude::bind_launch(&mut args, &state, home, workspace)?;
+            if let Some(seat) = seat {
+                seat.bind_launch(&mut args, &state)?;
             }
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
                 refusal::announce(TerminalClassification::SessionDown);
             }
-            if seat_home.is_some() {
+            if let Some(seat) = seat {
                 bail!(
-                    "Claude seat {} unavailable; check accounts session status --provider claude",
-                    args.container
+                    "{} seat {} unavailable; check accounts session status --provider {}",
+                    seat.runtime(),
+                    args.container,
+                    seat.runtime()
                 );
             }
             bail!("Session container '{}' is not running. Start it with: loom-daemon accounts session start {}", args.container, args.container.trim_start_matches("loom-codex-session-"))
         }
         Preflight::MountStale(state) => {
             refusal::announce(TerminalClassification::SessionMountStale);
-            if seat_home.is_some() {
+            if let Some(seat) = seat {
                 eprintln!(
-                    "Claude seat {} does not mount {}; recreate the seat with this workspace",
-                    args.container, args.workdir
+                    "{} seat {} does not mount {}; recreate the seat with this workspace",
+                    seat.runtime(),
+                    args.container,
+                    args.workdir
                 );
                 return Ok(refusal::REFUSAL_EXIT_CODE);
             }
@@ -348,8 +536,9 @@ pub(super) fn run_with_seat(
         return Ok(143);
     }
     let id = uuid::Uuid::new_v4().to_string();
-    // Claude seats only (#14371 AC7): Codex output stays byte-identical.
-    let timing = seat_home.is_some().then(seat_timing::SeatTiming::dispatch);
+    // Seats only (Claude #14371 AC7, OpenCode #14370 AC6): Codex output stays
+    // byte-identical.
+    let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
     let capture = args.stderr_file.as_ref().map(File::create).transpose()?;
     // Docker's client must survive the caller's process-group TERM so it can
     // deliver cancellation and collect the container cleanup acknowledgement.

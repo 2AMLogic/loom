@@ -203,6 +203,15 @@ pub const FAST_FAIL_PARK_HOLD: Duration =
 /// held — the next draw may take the item at once.
 pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 
+/// The `release` outcome of a step whose runtime sandbox refused every tool
+/// call (`SANDBOX_UNAVAILABLE`, #14455): the session ran nothing. Not
+/// progress, but not the item's fault either — the seat's sandbox is broken,
+/// and the seat is held for its own repair — so, like
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], the row ends and nothing is held: no
+/// no-progress rung, and the item's fleet-wide fast-fail streak is left as it
+/// was (#14506).
+pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
+
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
@@ -228,7 +237,8 @@ pub struct Policy {
     /// after the `n+1`th consecutive no-progress release, the last rung
     /// repeating. A zero rung arms no hold.
     pub no_progress: [Duration; 4],
-    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551).
+    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551) or a
+    /// `ci_pending` refuse (#15981).
     pub ci_wait: Duration,
 }
 
@@ -380,7 +390,8 @@ pub enum RefuseOutcome {
     /// `claim_lost`: the row is now held for the forge lease TTL. `granted`
     /// says whether the captain had granted it.
     Held { granted: bool },
-    /// A stale reason: the row is gone.
+    /// A stale reason, or `ci_pending` (which also arms the `ci_wait`
+    /// hold): the row is gone.
     Dropped,
     /// No such assignment for this host.
     Unknown,
@@ -995,6 +1006,12 @@ impl Table {
     }
 
     /// Apply `host`'s `refuse` of `assignment_id` for `reason` at `now`.
+    /// [`REFUSE_CLAIM_LOST`] holds the row for the forge lease TTL. A
+    /// `ci_pending` refuse (a step the worker would not spawn while CI is
+    /// still running at its head, #15972) drops the row like any stale
+    /// reason and arms the flat [`Policy::ci_wait`] hold a
+    /// [`CI_WAIT_OUTCOME`] release arms (#15981), so the item is not
+    /// offerable again at once. Every other reason just drops the row.
     pub fn refuse(
         &mut self,
         now: Mono,
@@ -1018,6 +1035,10 @@ impl Table {
         }
         if let Some(row) = self.remove(&key) {
             self.note_ended(&key, &row, PrevEnd::Released, now);
+            if reason == crate::sweep_registry::step_spawn::CI_PENDING_REASON {
+                let (repo, item) = key;
+                self.arm_ci_wait(now, (repo, item, row.step), assignment_id);
+            }
         }
         RefuseOutcome::Dropped
     }
@@ -1086,6 +1107,7 @@ impl Table {
             HOST_LOST_OUTCOME,
             CI_WAIT_OUTCOME,
             PROVIDER_EXHAUSTED_OUTCOME,
+            SANDBOX_UNAVAILABLE_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
@@ -1155,28 +1177,18 @@ impl Table {
         self.note_ended(&key, &row, end, now);
         let (repo, item) = key;
         // Host or seat failures end the row without a fleet-wide hold, so
-        // another worker can pick the item on its next draw.
+        // another worker can pick the item on its next draw: a lost host
+        // (#12876), an exhausted seat (#13966) or a seat whose sandbox refused
+        // every tool call (#14506).
         if host_lost
             || exhausted
+            || outcome.trim() == SANDBOX_UNAVAILABLE_OUTCOME
             || outcome.trim() == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;
         }
         if outcome.trim() == CI_WAIT_OUTCOME {
-            let triple = (repo, item, row.step);
-            let until = now.plus(self.policy.ci_wait);
-            let prior = self.cooldowns.get(&triple).cloned();
-            if !self.policy.ci_wait.is_zero() && prior.as_ref().is_none_or(|c| c.until < until) {
-                self.cooldowns.insert(
-                    triple,
-                    Cooldown {
-                        until,
-                        streak: prior.map_or(0, |c| c.streak),
-                        set_by_outcome: CI_WAIT_OUTCOME.to_string(),
-                        set_by_assignment_id: assignment_id.to_string(),
-                    },
-                );
-            }
+            self.arm_ci_wait(now, (repo, item, row.step), assignment_id);
             return true;
         }
         if release_progressed(outcome) {
@@ -1204,6 +1216,27 @@ impl Table {
             },
         );
         true
+    }
+
+    /// Arm the flat [`Policy::ci_wait`] hold on `(repo, item, step)` for the
+    /// assignment that waited on CI: a [`CI_WAIT_OUTCOME`] release, or a
+    /// `ci_pending` refuse ([`Self::refuse`], #15981). The hold never
+    /// climbs the ladder (the streak is kept as it was) and never shortens
+    /// a longer hold already in force; a zero `ci_wait` arms nothing.
+    fn arm_ci_wait(&mut self, now: Mono, triple: (String, u64, String), assignment_id: &str) {
+        let until = now.plus(self.policy.ci_wait);
+        let prior = self.cooldowns.get(&triple).cloned();
+        if !self.policy.ci_wait.is_zero() && prior.as_ref().is_none_or(|c| c.until < until) {
+            self.cooldowns.insert(
+                triple,
+                Cooldown {
+                    until,
+                    streak: prior.map_or(0, |c| c.streak),
+                    set_by_outcome: CI_WAIT_OUTCOME.to_string(),
+                    set_by_assignment_id: assignment_id.to_string(),
+                },
+            );
+        }
     }
 
     /// The assignment id of the repo's `champion_merge` row, if any (#13009):

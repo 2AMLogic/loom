@@ -14,7 +14,7 @@ Full architecture context: **ADR-0017**,
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's own `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code
+The base image's own `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code
 CLI, `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid
 `1000`, `/workspace`) is unchanged — see
 [`docker/worker/README.md`](../worker/README.md) for that contract in full.
@@ -236,6 +236,27 @@ the workspace, the profile, the bundle or a credential path — see the
 daemon reference for the full denylist. Track the derived image's
 repository in `autonomous.dockerImageRetention.trackedRepos` so its old
 tags are pruned per `keepLastN`.
+
+**OpenCode seats need the CLI in the derived image (issue #14370).** This
+image installs the Codex CLI and inherits Claude Code from the base; it
+installs **no** OpenCode CLI. `loom-daemon accounts session start <name>
+--provider opencode` therefore refuses the stock image, and the plumbing never
+installs the CLI for you. A derived image serving OpenCode seats installs it at
+the version `.loom/docs/guardrail-parity-native.md` records as tested — the
+same pin `docker/native/Dockerfile` and `.github/workflows/harness-pins.yml`
+carry — under the user-owned npm prefix this image sets:
+
+```dockerfile
+FROM ghcr.io/2amlogic/loom-worker-session:<version>
+RUN npm install -g "opencode-ai@<OPENCODE_VERSION>" \
+    && npm cache clean --force && rm -rf /home/loom/.npm
+```
+
+`start` runs `opencode --version` in a throwaway container from the image and
+refuses a CLI that is missing or outside the guarded range; the container runs
+with `OPENCODE_DISABLE_AUTOUPDATE=1`. Seat mounts: `/home/loom/.loom-opencode-seat/data`
+and `/home/loom/.loom-opencode-seat/config` are the seat's own directories —
+treat them like `CODEX_HOME`, as mount points rather than baked content.
 
 ## Security posture of a host-mode session container (issue #9979)
 
@@ -463,6 +484,31 @@ Git's native helper accepts requests only for the configured forge host.
 Local-path/SSH remotes and URL credentials are unsupported and fail before
 creation. The account's existing persistent authentication profile remains its
 single refresh owner.
+
+**The seat image follows the daemon's release (#14112).** A private-clone
+seat started without `--image` is created from
+`ghcr.io/2amlogic/loom-worker-session:<daemon version>` — the tag this
+release publishes, never the mutable `:latest` (which a seat created from an
+older daemon still runs). `accounts.session.image` wins when it is
+configured, and an explicit `--image` wins over both. The daemon's session
+reconcile pass keeps a seat on the stock image in step with the daemon: when
+a running seat's image is not the running daemon's release image, an **idle**
+seat moves to the release image using its existing volume, clones and profile.
+A busy seat waits. The reconciler obtains the image, checks mounts and rechecks
+the seat and holds under the account lease. It keeps the original container
+stopped while it provisions and verifies the replacement. If the replacement
+fails, it restores the original container's name, controls and running state
+before returning the error. If Docker also refuses restoration, the error
+identifies the original container for recovery. Failed pulls back off because
+the session image follows a release by about 25 minutes.
+`accounts session status` reports the running and expected images when they differ.
+
+An explicit `--image` selects the starting image. A tag or digest in the
+current or legacy stock repository still follows the daemon's release once
+idle, unless the seat is already on a newer release. The reconciler keeps
+images from other repositories and any recorded `accounts.session.image`
+digest pin. To move a derived image to a new release, rebuild it `FROM` the
+new base, update its configured digest, then stop and start the seat.
 
 **Several repositories per account (#10795).** The first `--private-clone`
 repository stays at `/workspace/repo` (an existing single-repository volume,

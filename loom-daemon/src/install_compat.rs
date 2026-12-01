@@ -63,11 +63,13 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.20.34 the first with `forge workflow-secrets-check`, which the Champion
 /// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
 /// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
+/// 0.20.62 is the first with `forge pr-stack`, which the Guide and Champion
+/// prompts call (#15970).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.58";
+pub const REQUIRES_DAEMON: &str = "0.20.62";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -439,6 +441,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge priority-labels",
     "forge rebase-guard",
     "forge pr-congestion",
+    "forge pr-stack",
     "forge wait-checks",
     "forge check-claim",
     "forge check-branch",
@@ -466,6 +469,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge merge-queue mode",
     "forge merge-queue preflight",
     "forge merge-queue status",
+    "forge merge-queue forecast",
     "forge merge-queue enqueue",
     "forge merge-queue dequeue",
     "forge merge-queue reconcile",

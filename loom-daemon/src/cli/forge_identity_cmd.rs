@@ -15,14 +15,7 @@ use serde_json::{json, Value};
 /// published reader tokens), else the cwd.
 pub(super) fn workspace() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let common = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(&cwd)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let common = crate::git_utils::git_common_dir(&cwd);
     if let Some(parent) = common
         .as_deref()
         .filter(|c| c.ends_with(".git"))

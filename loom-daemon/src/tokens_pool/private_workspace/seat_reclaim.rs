@@ -19,11 +19,29 @@
 //!   clean, fully published, and whose branch has a confirmed **merged** PR
 //!   at that exact tip past the existing reaper grace
 //!   (`autonomous.worktreeReaper.gracePeriodSecs`).
+//! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
+//!   carrying no linked worktree, no dirty files, no unpublished branch,
+//!   stranded detached commit or stash, and unused past
+//!   `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` (default 168h
+//!   / 7d). Keeps `.git` intact; the next `prepare_target` re-materializes
+//!   the working tree. The single primary clone (`repo`) keeps its working
+//!   tree because `bundle::observe` and `worker_setup::setup` evaluate
+//!   `/workspace/repo/.loom/scripts/provision-codex-hooks.sh` on every job
+//!   admission across the seat.
+//! - **Whole idle clones** (#16145): an additional clone already tree-evicted
+//!   whose last preparation is older still — past
+//!   `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours`
+//!   (default 720h / 30d) — and that still passes the same cleanliness check
+//!   is removed whole, `.git` and identity record included; the next
+//!   `prepare_target` for that repository clones it again. The primary
+//!   clone is never removed. Each window resolves to `0` = off.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
-//! never mutates `.identity` records, never quarantines and never takes a
-//! backup — a worktree it cannot prove finished is preserved with a reason.
+//! never mutates the `.identity` record of a clone it keeps (a whole-clone
+//! removal, #16145, takes its record with the clone), never quarantines and
+//! never takes a backup — a worktree it cannot prove finished is preserved
+//! with a reason.
 //! The host half ([`schedule_from_tick`], called from the eager-reclaim tier
 //! 1 the way [`crate::scratch_reclaim`] is, and since #15968 from the
 //! scheduled reaper's tick as well, so the pass keeps its own schedule
@@ -46,6 +64,10 @@
 //! nothing), the existing enable switch and host-wide cooldown still gate it,
 //! and the walk's verdict — reclaimed something, or empty — is folded into
 //! the originating root's eager-reclaim ledger exactly once on completion.
+//! The deferral is per-root and the settlement host-wide (#15980): the walk
+//! also settles every other root whose eager pass found it in flight, so a
+//! walk the reaper's tick started delivers those too instead of dropping
+//! them.
 //!
 //! # A pass that cannot run is visible (#15968)
 //!
@@ -82,6 +104,7 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -97,6 +120,19 @@ use crate::worktree_ops::clean_owner::PrAtHead;
 // The verb (container side)
 // ============================================================================
 
+/// Default idle clone working-tree eviction age floor in seconds (7 days,
+/// #16005). Used when a caller invokes `private-workspace seat-reclaim`
+/// without an explicit `--clone-max-age-secs`.
+pub const DEFAULT_CLONE_MAX_AGE_SECS: i64 =
+    (crate::scratch_reclaim::DEFAULT_CLONE_MAX_AGE_HOURS as i64) * 3600;
+
+/// Default idle window for removing an already tree-evicted clone whole
+/// (30 days, #16145). Used when a caller invokes
+/// `private-workspace seat-reclaim` without an explicit
+/// `--clone-remove-after-secs`.
+pub const DEFAULT_CLONE_REMOVE_AFTER_SECS: i64 =
+    (crate::scratch_reclaim::DEFAULT_CLONE_REMOVE_AFTER_HOURS as i64) * 3600;
+
 #[derive(clap::Args)]
 pub struct SeatReclaimArgs {
     #[arg(long)]
@@ -105,6 +141,18 @@ pub struct SeatReclaimArgs {
     /// `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`.
     #[arg(long)]
     pub max_age_secs: i64,
+    /// Idle clone working-tree age floor in seconds (#16005); the host
+    /// resolves it from
+    /// `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours`. `0`
+    /// disables the eviction.
+    #[arg(long, default_value_t = DEFAULT_CLONE_MAX_AGE_SECS)]
+    pub clone_max_age_secs: i64,
+    /// Idle window in seconds after which an already tree-evicted clone is
+    /// removed whole (#16145); the host resolves it from
+    /// `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours`. `0`
+    /// disables the removal.
+    #[arg(long, default_value_t = DEFAULT_CLONE_REMOVE_AFTER_SECS)]
+    pub clone_remove_after_secs: i64,
     /// Post-merge grace in seconds; the host resolves it from
     /// `autonomous.worktreeReaper.gracePeriodSecs`.
     #[arg(long)]
@@ -113,12 +161,12 @@ pub struct SeatReclaimArgs {
 
 /// One item the pass removed (#14889): what the host logs per item and
 /// exports as one `reaper.removal` span. `path` is relative to the seat
-/// volume (`cache/judge-42`, `repo/.loom/worktrees/issue-7`), so an operator
-/// can tell a cached scratch entry from a top-level one without ever seeing
-/// a host path.
+/// volume (`cache/judge-42`, `repo/.loom/worktrees/issue-7`, `work/<slug>`),
+/// so an operator can tell a cached scratch entry from a top-level one without
+/// ever seeing a host path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedItem {
-    /// `worktree` or `scratch`.
+    /// `worktree`, `scratch`, `tree`, or `clone`.
     pub kind: String,
     /// The item's path relative to the seat volume.
     pub path: String,
@@ -177,7 +225,8 @@ pub struct SeatReclaimOutcome {
     pub worktrees_failed: usize,
     /// The preserve wording of every worktree left in place.
     pub preserved: Vec<String>,
-    /// Bytes freed by worktree removals plus scratch removals.
+    /// Bytes freed by worktree removals, scratch removals, and clone
+    /// working-tree evictions.
     pub bytes: u64,
     /// Step-scratch entries removed (cache and top-level).
     pub scratch_removed: usize,
@@ -185,9 +234,42 @@ pub struct SeatReclaimOutcome {
     pub scratch_scanned: usize,
     /// Bytes freed by scratch removals alone.
     pub scratch_bytes: u64,
-    /// One record per successful removal, worktrees and scratch alike
-    /// (#14889). Absent from a counts-only seat image (serde default), which
-    /// still yields the summaries and counts above.
+    /// Materialized additional-clone working trees evaluated (#16005).
+    #[serde(default)]
+    pub trees_scanned: usize,
+    /// Idle additional-clone working trees evicted (#16005).
+    #[serde(default)]
+    pub trees_removed: usize,
+    /// Eligible clone working-tree evictions that failed (#16005).
+    #[serde(default)]
+    pub trees_failed: usize,
+    /// Bytes freed by clone working-tree evictions alone (#16005).
+    #[serde(default)]
+    pub tree_bytes: u64,
+    /// Preserve wording for each additional clone whose working tree was kept
+    /// (#16005).
+    #[serde(default)]
+    pub trees_preserved: Vec<String>,
+    /// Tree-evicted additional clones evaluated for whole removal (#16145).
+    #[serde(default)]
+    pub clones_scanned: usize,
+    /// Idle tree-evicted additional clones removed whole, `.git` included
+    /// (#16145).
+    #[serde(default)]
+    pub clones_removed: usize,
+    /// Eligible whole-clone removals that failed (#16145).
+    #[serde(default)]
+    pub clones_failed: usize,
+    /// Bytes freed by whole-clone removals alone (#16145).
+    #[serde(default)]
+    pub clone_bytes: u64,
+    /// Preserve wording for each tree-evicted clone kept whole (#16145).
+    #[serde(default)]
+    pub clones_preserved: Vec<String>,
+    /// One record per successful removal, worktrees, scratch, trees and
+    /// clones alike (#14889, #16005, #16145). Absent from a counts-only seat
+    /// image (serde default), which still yields the summaries and counts
+    /// above.
     #[serde(default)]
     pub removed: Vec<RemovedItem>,
     /// A Git error that stopped the worktree half's inspection (#14889).
@@ -216,6 +298,7 @@ pub(super) fn seat_reclaim(
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
     reap_merged_worktrees(&root, args, pr_at_head, now, &mut outcome);
+    evict_idle_trees(&root, args, now, &mut outcome);
     Ok(outcome)
 }
 
@@ -330,17 +413,29 @@ fn reclaim_scratch(
 // Worktree reap (merged-only, clean-only, in-volume)
 // ============================================================================
 
+struct VolumeClone {
+    path: PathBuf,
+    repository: String,
+    identity_record: PathBuf,
+    is_primary: bool,
+}
+
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
 /// `work/.identity/<slug>.json` record. A staging dir (`.cloning-*`) and an
 /// unrecorded directory are not ours to touch and are not enumerated.
-fn volume_clones(root: &Path) -> Vec<(PathBuf, String)> {
+fn volume_clones(root: &Path) -> Vec<VolumeClone> {
     let mut clones = Vec::new();
     let primary_record = root.join("identity.json");
     let primary = root.join("repo");
     if primary.is_dir() {
         if let Ok(Some((repository, _))) = repository::recorded_identity(&primary_record) {
-            clones.push((primary, repository));
+            clones.push(VolumeClone {
+                path: primary,
+                repository,
+                identity_record: primary_record,
+                is_primary: true,
+            });
         }
     }
     let work = root.join("work");
@@ -356,7 +451,12 @@ fn volume_clones(root: &Path) -> Vec<(PathBuf, String)> {
             }
             let record = identities.join(format!("{name}.json"));
             if let Ok(Some((repository, _))) = repository::recorded_identity(&record) {
-                clones.push((entry.path(), repository));
+                clones.push(VolumeClone {
+                    path: entry.path(),
+                    repository,
+                    identity_record: record,
+                    is_primary: false,
+                });
             }
         }
     }
@@ -376,11 +476,11 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    'pass: for (repo, repository) in volume_clones(root) {
+    'pass: for recorded in volume_clones(root) {
         let clone = CloneUnderInspection {
             root,
-            path: &repo,
-            repository: &repository,
+            path: &recorded.path,
+            repository: &recorded.repository,
         };
         let entries = match repository::worktree_entries(clone.path) {
             Ok(entries) => entries,
@@ -495,6 +595,294 @@ fn inspect_entry(
             } else {
                 outcome.worktrees_failed += 1;
             }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Idle clone eviction: working tree (#16005), then the whole clone (#16145)
+// ============================================================================
+
+/// Evict the checked-out working trees of idle additional clones (`work/<slug>`)
+/// while keeping `.git` intact (#16005), and remove whole the clones that stay
+/// evicted past a second, longer window (#16145). Runs after
+/// [`reap_merged_worktrees`] so a clone whose last merged worktree was reaped
+/// in the same pass becomes eligible immediately.
+///
+/// The single primary clone (`repo`) is never a candidate for either:
+/// `bundle::observe` and `worker_setup::setup` read
+/// `/workspace/repo/.loom/scripts/provision-codex-hooks.sh` on every admission
+/// across the seat without preparing `/workspace/repo`.
+///
+/// Each window is independent: a `clone_max_age_secs` of `0` turns the
+/// working-tree eviction off, a `clone_remove_after_secs` of `0` the whole
+/// clone removal, and with both off this half of the pass does nothing.
+fn evict_idle_trees(
+    root: &Path,
+    args: &SeatReclaimArgs,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) {
+    if outcome.inspection_error.is_some() {
+        return;
+    }
+    let tree_window = args.clone_max_age_secs;
+    let clone_window = args.clone_remove_after_secs;
+    if tree_window <= 0 && clone_window <= 0 {
+        return;
+    }
+    // Off means off: the residue of a whole-clone removal is only ever
+    // touched while the removal itself is enabled.
+    if clone_window > 0 {
+        // A removal whose last step failed left `work/.removing-<slug>`
+        // behind (#16145); finish it first, so what this pass frees is
+        // reported with everything else.
+        let swept = repository::sweep_abandoned_removals(&root.join("work"));
+        if swept > 0 {
+            log::debug!(
+                "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
+                root.join("work").display(),
+                crate::fs_util::human_size(swept)
+            );
+            outcome.clone_bytes += swept;
+            outcome.bytes += swept;
+        }
+    }
+    for clone in volume_clones(root) {
+        if clone.is_primary {
+            continue;
+        }
+        let Ok(canonical) = clone.path.canonicalize() else {
+            outcome.trees_scanned += 1;
+            outcome
+                .trees_preserved
+                .push(format!("clone state unreadable ({})", relative(root, &clone.path)));
+            continue;
+        };
+        if canonical != clone.path || !canonical.starts_with(root) {
+            outcome.trees_scanned += 1;
+            outcome
+                .trees_preserved
+                .push(format!("clone outside the private volume ({})", relative(root, &canonical)));
+            continue;
+        }
+        if !canonical.join(".git").is_dir() {
+            outcome.inspection_error =
+                Some(format!("clone {} is missing .git directory", relative(root, &canonical)));
+            break;
+        }
+        let entries = match repository::working_tree_entries(&canonical) {
+            Ok(entries) => entries,
+            Err(_) => {
+                outcome.trees_scanned += 1;
+                outcome
+                    .trees_preserved
+                    .push(format!("clone state unreadable ({})", relative(root, &canonical)));
+                continue;
+            }
+        };
+        let rel = relative(root, &canonical);
+        // Tree-evicted by an earlier pass — the marker, not an empty
+        // directory, is what says so, since a tool may have left an
+        // untracked file or a `.loom/` directory behind since: a candidate
+        // for whole removal once idle past the second window. With that
+        // window off it falls through to the tree path, which only ever
+        // evicts what the same gates let past.
+        if clone_window > 0 && repository::is_tree_evicted(&canonical) {
+            outcome.clones_scanned += 1;
+            let candidate = CloneRemovalCandidate {
+                root,
+                canonical: &canonical,
+                identity_record: &clone.identity_record,
+                rel: &rel,
+            };
+            if let Err(error) = inspect_evicted_clone(&candidate, clone_window, now, outcome) {
+                outcome.inspection_error = Some(error.to_string());
+                break;
+            }
+            continue;
+        }
+        if entries.is_empty() {
+            // An empty or unborn clone without the eviction marker was never
+            // evicted and is not ours to remove.
+            continue;
+        }
+        if tree_window <= 0 {
+            continue;
+        }
+        outcome.trees_scanned += 1;
+        let candidate = CloneTreeCandidate {
+            root,
+            canonical: &canonical,
+            identity_record: &clone.identity_record,
+            entries: &entries,
+            rel: &rel,
+        };
+        if let Err(error) = inspect_clone_tree(&candidate, tree_window, now, outcome) {
+            outcome.inspection_error = Some(error.to_string());
+            break;
+        }
+    }
+}
+
+/// The cleanliness gates a clone must pass before the pass removes any part
+/// of it, its working tree (#16005) or the whole clone (#16145): no linked
+/// worktree, no dirty files, no unpublished branch, no stranded detached
+/// commit and no stash — a stash lives only in `.git`, so it would be lost
+/// with the clone. `Ok(Some(reason))` preserves the clone with that wording;
+/// `Err` is a Git inspection failure, which stops the whole pass.
+fn unclean_reason(root: &Path, canonical: &Path, rel: &str) -> anyhow::Result<Option<String>> {
+    let worktrees = repository::worktree_entries(canonical)?;
+    if worktrees
+        .iter()
+        .any(|w| w.path.canonicalize().ok().as_ref() != Some(&canonical.to_path_buf()))
+    {
+        return Ok(Some(format!("linked worktree in use ({rel})")));
+    }
+    let work = repository::inspect_recoverable_work(root, canonical)?;
+    if !work.dirty_worktrees.is_empty() {
+        return Ok(Some(format!("uncommitted changes in clone ({rel})")));
+    }
+    if let Some(first) = work.branches.first() {
+        return Ok(Some(format!("unpushed commits on branch {} ({rel})", first.branch)));
+    }
+    if !work.detached.is_empty() {
+        return Ok(Some(format!("unpushed commits on detached HEAD ({rel})")));
+    }
+    if repository::has_stash(canonical)? {
+        return Ok(Some(format!("stash in clone ({rel})")));
+    }
+    Ok(None)
+}
+
+/// The idle gate both clone windows share: `None` when the clone's identity
+/// record — rewritten by every preparation, so its mtime is the last time
+/// the seat used this repository — is at least `window_secs` old; otherwise
+/// the preserve wording, covering a record that cannot be read and a
+/// clock-skewed future timestamp alike.
+fn recently_used_reason(
+    identity_record: &Path,
+    rel: &str,
+    window_secs: i64,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let Ok(modified) = std::fs::metadata(identity_record).and_then(|m| m.modified()) else {
+        return Some(format!("clone state unreadable ({rel})"));
+    };
+    let modified: DateTime<Utc> = modified.into();
+    let age_secs = (now - modified).num_seconds();
+    if !crate::scratch_reclaim::is_reclaimable_age(age_secs, window_secs) {
+        return Some(format!("clone used recently, grace period not passed ({rel})"));
+    }
+    None
+}
+
+struct CloneTreeCandidate<'a> {
+    root: &'a Path,
+    canonical: &'a Path,
+    identity_record: &'a Path,
+    entries: &'a [PathBuf],
+    rel: &'a str,
+}
+
+fn inspect_clone_tree(
+    candidate: &CloneTreeCandidate<'_>,
+    clone_max_age_secs: i64,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) -> anyhow::Result<()> {
+    let CloneTreeCandidate {
+        root,
+        canonical,
+        identity_record,
+        entries,
+        rel,
+    } = *candidate;
+    if let Some(reason) = unclean_reason(root, canonical, rel)? {
+        outcome.trees_preserved.push(reason);
+        return Ok(());
+    }
+    if let Some(reason) = recently_used_reason(identity_record, rel, clone_max_age_secs, now) {
+        outcome.trees_preserved.push(reason);
+        return Ok(());
+    }
+    match repository::evict_working_tree(canonical, entries) {
+        Ok(bytes) => {
+            outcome.trees_removed += 1;
+            outcome.tree_bytes += bytes;
+            outcome.bytes += bytes;
+            outcome.removed.push(RemovedItem {
+                kind: "tree".into(),
+                path: rel.to_owned(),
+                branch: None,
+                tip: None,
+                bytes: Some(bytes),
+            });
+        }
+        Err(error) => {
+            log::debug!(
+                "seat_reclaim: could not evict working tree {}: {error}",
+                canonical.display()
+            );
+            outcome.trees_failed += 1;
+        }
+    }
+    Ok(())
+}
+
+/// One tree-evicted additional clone under inspection for whole removal
+/// (#16145): the volume root for the cleanliness gates, the clone's canonical
+/// path, its identity record and its volume-relative path.
+struct CloneRemovalCandidate<'a> {
+    root: &'a Path,
+    canonical: &'a Path,
+    identity_record: &'a Path,
+    rel: &'a str,
+}
+
+/// A tree-evicted clone's gates and, when every gate passes, its whole
+/// removal (#16145). The same cleanliness gates as the working-tree eviction
+/// — a stash included, since it lives only in the `.git` this removes — then
+/// the second, longer idle window on the same identity-record timestamp.
+/// Preserve decisions land in `outcome.clones_preserved`; an `Err` is a Git
+/// inspection failure, which stops the whole pass.
+fn inspect_evicted_clone(
+    candidate: &CloneRemovalCandidate<'_>,
+    clone_remove_after_secs: i64,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) -> anyhow::Result<()> {
+    let CloneRemovalCandidate {
+        root,
+        canonical,
+        identity_record,
+        rel,
+    } = *candidate;
+    if let Some(reason) = unclean_reason(root, canonical, rel)? {
+        outcome.clones_preserved.push(reason);
+        return Ok(());
+    }
+    if let Some(reason) = recently_used_reason(identity_record, rel, clone_remove_after_secs, now) {
+        outcome.clones_preserved.push(reason);
+        return Ok(());
+    }
+    match repository::remove_idle_clone(canonical, identity_record) {
+        Ok(bytes) => {
+            outcome.clones_removed += 1;
+            outcome.clone_bytes += bytes;
+            outcome.bytes += bytes;
+            outcome.removed.push(RemovedItem {
+                kind: "clone".into(),
+                path: rel.to_owned(),
+                branch: None,
+                tip: None,
+                bytes: Some(bytes),
+            });
+        }
+        Err(error) => {
+            log::debug!("seat_reclaim: could not remove clone {}: {error}", canonical.display());
+            outcome.clones_failed += 1;
         }
     }
     Ok(())
@@ -644,6 +1032,39 @@ impl SeatReclaimReport {
             .sum()
     }
 
+    /// Idle clone working trees evicted across every seat that ran (#16005).
+    #[must_use]
+    pub fn trees_removed(&self) -> usize {
+        self.seats
+            .iter()
+            .filter_map(|walk| walk.result.as_ref().ok())
+            .map(|outcome| outcome.trees_removed)
+            .sum()
+    }
+
+    /// Idle tree-evicted clones removed whole across every seat that ran
+    /// (#16145).
+    #[must_use]
+    pub fn clones_removed(&self) -> usize {
+        self.seats
+            .iter()
+            .filter_map(|walk| walk.result.as_ref().ok())
+            .map(|outcome| outcome.clones_removed)
+            .sum()
+    }
+
+    /// Whether any seat removed a worktree, scratch entry, idle clone
+    /// working tree, or idle clone whole — or finished an earlier clone
+    /// removal's residue, which frees bytes without a count of its own.
+    #[must_use]
+    pub fn reclaimed_anything(&self) -> bool {
+        self.worktrees_removed() > 0
+            || self.scratch_removed() > 0
+            || self.trees_removed() > 0
+            || self.clones_removed() > 0
+            || self.bytes() > 0
+    }
+
     /// Bytes freed across every seat that ran.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -661,10 +1082,12 @@ impl SeatReclaimReport {
             return format!("skipped: {reason}");
         }
         format!(
-            "{} seat(s): {} worktree(s), {} scratch entries ({})",
+            "{} seat(s): {} worktree(s), {} scratch entries, {} tree(s), {} clone(s) ({})",
             self.seats.len(),
             self.worktrees_removed(),
             self.scratch_removed(),
+            self.trees_removed(),
+            self.clones_removed(),
             crate::fs_util::human_size(self.bytes())
         )
     }
@@ -767,7 +1190,9 @@ impl SeatReclaimReport {
 /// `reaper.pass` summaries (phases, counts and byte totals exactly as
 /// before), one `reaper.removal` span and one info line per removed item,
 /// and a warning when a Git error stopped the worktree half mid-pass — the
-/// removals recorded before it stand and are each reported once.
+/// removals recorded before it stand and are each reported once. A whole
+/// clone removed (#16145) is one `kind = "clone"` span in `PHASE_RECLAIM`,
+/// beside the `tree` evictions that precede it.
 pub(super) fn report_seat(
     account: &str,
     outcome: &SeatReclaimOutcome,
@@ -779,8 +1204,18 @@ pub(super) fn report_seat(
     // carrier, never a host path (`reaper::pass_span` takes the final
     // component only).
     let seat = Path::new("/private-workspace-seats").join(account);
-    let worktree_bytes = outcome.bytes.saturating_sub(outcome.scratch_bytes);
+    let worktree_bytes = outcome
+        .bytes
+        .saturating_sub(outcome.scratch_bytes)
+        .saturating_sub(outcome.tree_bytes)
+        .saturating_sub(outcome.clone_bytes);
     let preserved: Vec<&str> = outcome.preserved.iter().map(String::as_str).collect();
+    let trees_preserved: Vec<&str> = outcome.trees_preserved.iter().map(String::as_str).collect();
+    let clones_preserved: Vec<&str> = outcome
+        .clones_preserved
+        .iter()
+        .map(String::as_str)
+        .collect();
     reaper::publish(
         &seat,
         &reaper::Pass {
@@ -800,11 +1235,15 @@ pub(super) fn report_seat(
         &reaper::Pass {
             class: "seat",
             phase: reaper::PHASE_RECLAIM,
-            scanned: outcome.scratch_scanned,
-            removed: outcome.scratch_removed,
-            failed: 0,
-            preserved: Vec::new(),
-            bytes: outcome.scratch_bytes,
+            scanned: outcome.scratch_scanned + outcome.trees_scanned + outcome.clones_scanned,
+            removed: outcome.scratch_removed + outcome.trees_removed + outcome.clones_removed,
+            failed: outcome.trees_failed + outcome.clones_failed,
+            preserved: trees_preserved
+                .iter()
+                .copied()
+                .chain(clones_preserved.iter().copied())
+                .collect(),
+            bytes: outcome.scratch_bytes + outcome.tree_bytes + outcome.clone_bytes,
             backed_up: 0,
             backup_refs: Vec::new(),
         },
@@ -824,18 +1263,26 @@ pub(super) fn report_seat(
             outcome.removed.len()
         );
     }
-    if outcome.worktrees_removed > 0 || outcome.scratch_removed > 0 {
+    if outcome.worktrees_removed > 0
+        || outcome.scratch_removed > 0
+        || outcome.trees_removed > 0
+        || outcome.clones_removed > 0
+        || outcome.bytes > 0
+    {
         log::info!(
-            "private_workspace seat_reclaim: seat {account} removed {} worktree(s) and {} \
-             scratch entries ({}) — preserved {preserved:?}",
+            "private_workspace seat_reclaim: seat {account} removed {} worktree(s), {} \
+             scratch entries, {} tree(s), {} clone(s) ({}) — preserved worktrees={preserved:?} \
+             trees={trees_preserved:?} clones={clones_preserved:?}",
             outcome.worktrees_removed,
             outcome.scratch_removed,
+            outcome.trees_removed,
+            outcome.clones_removed,
             crate::fs_util::human_size(outcome.bytes),
         );
     } else {
         log::debug!(
             "private_workspace seat_reclaim: seat {account} (took {:?}s) nothing to reclaim — \
-             preserved {preserved:?}",
+             preserved worktrees={preserved:?} trees={trees_preserved:?} clones={clones_preserved:?}",
             elapsed.as_secs(),
         );
     }
@@ -862,11 +1309,18 @@ struct WalkState {
     unusable_cause: Option<String>,
 }
 
-/// The in-flight walk marker. Only the id is read: a late-clearing guard
-/// (a worker that panicked long after a test reset, say) may only ever
-/// clear its own walk.
+/// The in-flight walk marker. It carries the roots whose eager passes
+/// deferred their verdict to this walk (#15980): the walk is host-wide, so
+/// every eager pass that finds it in flight is settled by it, whatever path
+/// started the walk. Only the id is compared on clear: a late-clearing guard
+/// (a worker that panicked long after a test reset, say) may only ever clear
+/// its own walk.
 struct ActiveWalk {
     id: u64,
+    /// One entry per root whose eager pass returned [`SeatScheduling::Pending`]
+    /// to this walk, so owes — and is owed — one verdict on its completion.
+    /// A set: several passes from one root during one walk settle as one.
+    deferrers: BTreeSet<PathBuf>,
 }
 
 static WALK_STATE: OnceLock<Mutex<WalkState>> = OnceLock::new();
@@ -951,12 +1405,28 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Settle walk `id` at completion (#15980): take the roots that deferred to
+/// it and clear the in-flight marker in **one** lock acquisition, so an
+/// eager pass can never register against a walk that is already settling —
+/// it either made it into the set, or finds no walk in flight and is told
+/// so by the gates. Empty when `id` is no longer the active walk.
+fn settle_walk(id: u64) -> BTreeSet<PathBuf> {
+    let mut state = walk_state_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .active
+        .take_if(|walk| walk.id == id)
+        .map_or_default(|walk| walk.deferrers)
+}
+
 /// What the eligibility gates decided for one trigger. Pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WalkDecision {
     Start,
     /// A walk is already in flight — the trigger returns pending and queues
-    /// nothing, even past the cooldown.
+    /// no second walk, even past the cooldown; an eager trigger's verdict is
+    /// deferred to the walk in flight (#15980).
     AlreadyRunning,
     Skip(String),
 }
@@ -1010,10 +1480,24 @@ fn run_walk(workspace: &Path) -> SeatReclaimReport {
     let max_age_secs =
         i64::try_from(crate::scratch_reclaim::resolve_max_age_hours(&config).saturating_mul(3600))
             .unwrap_or(i64::MAX);
+    let clone_max_age_secs = i64::try_from(
+        crate::scratch_reclaim::resolve_clone_max_age_hours(&config).saturating_mul(3600),
+    )
+    .unwrap_or(i64::MAX);
+    let clone_remove_after_secs = i64::try_from(
+        crate::scratch_reclaim::resolve_clone_remove_after_hours(&config).saturating_mul(3600),
+    )
+    .unwrap_or(i64::MAX);
     let grace_secs = crate::worktree_reaper::resolve_grace_period(
         &crate::worktree_reaper::read_worktree_reaper_config(workspace),
     );
-    let seats = super::lifecycle::seat_reclaim(workspace, max_age_secs, grace_secs);
+    let seats = super::lifecycle::seat_reclaim(
+        workspace,
+        max_age_secs,
+        clone_max_age_secs,
+        clone_remove_after_secs,
+        grace_secs,
+    );
 
     for walk in &seats {
         match &walk.result {
@@ -1030,7 +1514,7 @@ fn run_walk(workspace: &Path) -> SeatReclaimReport {
         skipped: None,
         seats,
     };
-    if report.worktrees_removed() > 0 || report.scratch_removed() > 0 {
+    if report.reclaimed_anything() {
         log::info!(
             "private_workspace seat_reclaim: {} reclaimed across {} seat(s)",
             report.summary(),
@@ -1047,16 +1531,31 @@ fn secs_fmt(elapsed: Duration) -> String {
 /// Which path asked for a walk (#15968). Both share the enable gate, the
 /// host-wide cooldown and the single-flight marker, and both keep why the
 /// walk could not run for the next alert ([`record_walk_cause`]); they
-/// differ only in whether the walk owes the eager-reclaim ledger a verdict.
+/// differ only in whether the walk starts out owing its originating root a
+/// verdict. Whichever started it, the walk settles every eager pass that
+/// defers to it while it is in flight (#15980).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeatWalkTrigger {
-    /// The eager pass, which deferred its own empty-pass verdict to this
-    /// walk: completion folds that verdict into the originating root's
+    /// The eager pass, which defers its own empty-pass verdict to the walk
+    /// it starts: completion folds that verdict into the originating root's
     /// ledger.
     EagerPass,
-    /// The scheduled reaper's tick, which owes no eager pass anything: the
-    /// walk moves no streak and no flag in any root's ledger.
+    /// The scheduled reaper's tick, which owes no eager pass anything when
+    /// it starts a walk: the walk moves no streak and no flag in any root's
+    /// ledger unless an eager pass defers to it meanwhile.
     ReaperTick,
+}
+
+impl SeatWalkTrigger {
+    /// The roots the walk owes a verdict to from the moment it starts
+    /// (#15980): an eager pass defers to the walk it starts, the reaper's
+    /// tick to none.
+    fn initial_deferrers(self, origin: &Path) -> BTreeSet<PathBuf> {
+        match self {
+            Self::EagerPass => BTreeSet::from([origin.to_path_buf()]),
+            Self::ReaperTick => BTreeSet::new(),
+        }
+    }
 }
 
 /// Everything one completed walk logs: the one `warn` a walk with seats it
@@ -1093,16 +1592,10 @@ fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
 /// Spawn the walk on a blocking worker and return immediately. The worker
 /// clears the in-flight marker on exit (via [`ActiveGuard`], even on panic),
 /// keeps why the walk could not run for the eager-reclaim alert
-/// ([`record_walk_cause`]), settles what the walk owes the originating
-/// root's eager-reclaim ledger exactly once, and logs the walk
-/// ([`report_walk`]).
-fn spawn_walk(
-    handle: &tokio::runtime::Handle,
-    id: u64,
-    origin: PathBuf,
-    trigger: SeatWalkTrigger,
-    body: WalkBody,
-) {
+/// ([`record_walk_cause`]), settles what the walk owes every root that
+/// deferred to it exactly once per root ([`settle_walk`]), and logs the
+/// walk ([`report_walk`]).
+fn spawn_walk(handle: &tokio::runtime::Handle, id: u64, origin: PathBuf, body: WalkBody) {
     let guard = ActiveGuard { id };
     handle.spawn_blocking(move || {
         let _guard = guard;
@@ -1110,18 +1603,19 @@ fn spawn_walk(
         let report = body(origin.clone());
         let elapsed = started.elapsed();
         record_walk_cause(&report);
-        if trigger == SeatWalkTrigger::EagerPass {
-            crate::eager_reclaim::record_seat_verdict(&origin, &report);
+        for root in settle_walk(id) {
+            crate::eager_reclaim::record_seat_verdict(&root, &report);
         }
         report_walk(&origin, &report, elapsed);
     });
 }
 
 /// Schedule one walk if the existing gates allow it, against `now`. The
-/// eligibility check, the cooldown recording and the single-flight marker are
-/// one lock acquisition; the spawn happens after the lock is released. The
-/// `body` seam exists so the single-flight tests can hold the walk on a
-/// channel.
+/// eligibility check, the cooldown recording, the single-flight marker and
+/// — for an eager trigger that finds a walk in flight — the deferral into
+/// that walk's set are one lock acquisition (#15980); the spawn happens
+/// after the lock is released. The `body` seam exists so the single-flight
+/// tests can hold the walk on a channel.
 fn schedule_with(
     workspace: &Path,
     now: DateTime<Utc>,
@@ -1151,17 +1645,27 @@ fn schedule_with(
                 log::debug!("private_workspace seat_reclaim: trigger declined: {reason}");
                 return SeatScheduling::Skipped(reason);
             }
-            WalkDecision::AlreadyRunning => return SeatScheduling::Pending,
+            WalkDecision::AlreadyRunning => {
+                if trigger == SeatWalkTrigger::EagerPass {
+                    if let Some(walk) = state.active.as_mut() {
+                        walk.deferrers.insert(workspace.to_path_buf());
+                    }
+                }
+                return SeatScheduling::Pending;
+            }
             WalkDecision::Start => {
                 state.last_run_at = Some(now);
                 state.next_id += 1;
                 let id = state.next_id;
-                state.active = Some(ActiveWalk { id });
+                state.active = Some(ActiveWalk {
+                    id,
+                    deferrers: trigger.initial_deferrers(workspace),
+                });
                 id
             }
         }
     };
-    spawn_walk(&handle, id, workspace.to_path_buf(), trigger, body);
+    spawn_walk(&handle, id, workspace.to_path_buf(), body);
     SeatScheduling::Pending
 }
 
@@ -1307,6 +1811,36 @@ mod tests {
         SeatReclaimArgs {
             account: "fixture".into(),
             max_age_secs,
+            clone_max_age_secs: DEFAULT_CLONE_MAX_AGE_SECS,
+            clone_remove_after_secs: DEFAULT_CLONE_REMOVE_AFTER_SECS,
+            grace_secs,
+        }
+    }
+
+    fn args_with_clone_age(
+        max_age_secs: i64,
+        clone_max_age_secs: i64,
+        grace_secs: i64,
+    ) -> SeatReclaimArgs {
+        args_with_windows(
+            max_age_secs,
+            clone_max_age_secs,
+            DEFAULT_CLONE_REMOVE_AFTER_SECS,
+            grace_secs,
+        )
+    }
+
+    fn args_with_windows(
+        max_age_secs: i64,
+        clone_max_age_secs: i64,
+        clone_remove_after_secs: i64,
+        grace_secs: i64,
+    ) -> SeatReclaimArgs {
+        SeatReclaimArgs {
+            account: "fixture".into(),
+            max_age_secs,
+            clone_max_age_secs,
+            clone_remove_after_secs,
             grace_secs,
         }
     }
@@ -1908,10 +2442,20 @@ mod tests {
             worktrees_removed: 1,
             worktrees_failed: 0,
             preserved: vec!["PR still open".into()],
-            bytes: 100,
+            bytes: 300,
             scratch_removed: 2,
             scratch_scanned: 2,
             scratch_bytes: 40,
+            trees_scanned: 2,
+            trees_removed: 1,
+            trees_failed: 0,
+            tree_bytes: 200,
+            trees_preserved: vec!["uncommitted changes in clone (work/other)".into()],
+            clones_scanned: 0,
+            clones_removed: 0,
+            clones_failed: 0,
+            clone_bytes: 0,
+            clones_preserved: Vec::new(),
             removed: Vec::new(),
             inspection_error: None,
         };
@@ -1932,13 +2476,46 @@ mod tests {
         };
         assert_eq!(report.worktrees_removed(), 1);
         assert_eq!(report.scratch_removed(), 2);
-        assert_eq!(report.bytes(), 100);
+        assert_eq!(report.trees_removed(), 1);
+        assert_eq!(report.clones_removed(), 0);
+        assert!(report.reclaimed_anything());
+        assert_eq!(report.bytes(), 300);
         assert!(report.summary().contains("worktree"));
+        assert!(report.summary().contains("1 tree(s)"));
+        assert!(report.summary().contains("0 clone(s)"));
         let skipped = SeatReclaimReport {
             skipped: Some("disabled".into()),
             seats: Vec::new(),
         };
         assert!(skipped.summary().contains("disabled"));
+
+        // A whole-clone removal counts on its own, and residue an earlier
+        // pass left is a reclaim too (#16145).
+        let clones = walk(vec![SeatWalkResult {
+            account: "agent-3".into(),
+            result: Ok(SeatReclaimOutcome {
+                clones_scanned: 1,
+                clones_removed: 1,
+                clone_bytes: 4096,
+                bytes: 4096,
+                ..SeatReclaimOutcome::default()
+            }),
+            elapsed: std::time::Duration::from_secs(4),
+        }]);
+        assert_eq!(clones.clones_removed(), 1);
+        assert_eq!(clones.trees_removed(), 0);
+        assert!(clones.reclaimed_anything());
+        assert!(clones.summary().contains("1 clone(s)"), "{}", clones.summary());
+        let residue = walk(vec![SeatWalkResult {
+            account: "agent-4".into(),
+            result: Ok(SeatReclaimOutcome {
+                clone_bytes: 2048,
+                bytes: 2048,
+                ..SeatReclaimOutcome::default()
+            }),
+            elapsed: std::time::Duration::from_secs(1),
+        }]);
+        assert!(residue.reclaimed_anything(), "a sweep that freed bytes is a reclaim");
     }
 
     // ===================================================================
@@ -1970,7 +2547,18 @@ mod tests {
     }
 
     impl HeldWalk {
+        /// A held walk that reports nothing removed once released.
         fn new() -> Self {
+            Self::returning(SeatReclaimReport {
+                skipped: None,
+                seats: Vec::new(),
+            })
+        }
+
+        /// A held walk that reports `report` once released (#15980: the
+        /// deferral tests need a walk that removed something as well as an
+        /// empty one).
+        fn returning(report: SeatReclaimReport) -> Self {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let (started_tx, started_rx) = std::sync::mpsc::channel::<PathBuf>();
             let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1982,10 +2570,7 @@ mod tests {
                 // Hold the walk open: the trigger that scheduled it has long
                 // since returned.
                 let _ = release.lock().unwrap().recv();
-                SeatReclaimReport {
-                    skipped: None,
-                    seats: Vec::new(),
-                }
+                report.clone()
             });
             Self {
                 release: Some(release_tx),
@@ -2257,8 +2842,18 @@ mod tests {
             counter.set(counter.get() + 1);
             Ok((false, String::new()))
         }));
-        let skip =
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        let skip = endpoint_skip(
+            docker::seat_reclaim(
+                &config,
+                3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                60,
+                &auth,
+            ),
+            image,
+        )
+        .unwrap_err();
         assert_eq!(execs.get(), 1, "one exec: the verb's, no probe before it");
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert_eq!(skip.token(), "image");
@@ -2276,8 +2871,18 @@ mod tests {
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             Ok(r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string())
         }));
-        let skip =
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 60, &auth), image).unwrap_err();
+        let skip = endpoint_skip(
+            docker::seat_reclaim(
+                &config,
+                3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                60,
+                &auth,
+            ),
+            image,
+        )
+        .unwrap_err();
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert!(
             skip.to_string()
@@ -2334,7 +2939,7 @@ mod tests {
         assert!(
             line.contains(
                 "off-tick walk from /origin finished in 9.0s — 13 seat(s): 0 \
-                           worktree(s), 0 scratch entries (0B) [agent-1=1.4s:skip(image), \
+                           worktree(s), 0 scratch entries, 0 tree(s), 0 clone(s) (0B) [agent-1=1.4s:skip(image), \
                            agent-2=0.8s:skip(image), "
             ),
             "{line}"
@@ -2575,5 +3180,1110 @@ mod tests {
             "{scheduling:?}"
         );
         assert!(!walk_in_flight_for_test());
+    }
+
+    // ===================================================================
+    // Idle clone working-tree eviction (#16005)
+    // ===================================================================
+
+    impl Volume {
+        /// Prepare an additional clone under `work/<slug>` from its own bare/
+        /// initialized remote, returning `(clone_path, identity_record_path,
+        /// remote_path)`.
+        fn additional_clone(&self, slug: &str) -> (PathBuf, PathBuf, PathBuf) {
+            let remote = self._temp.path().join(format!("remote-{slug}"));
+            std::fs::create_dir(&remote).unwrap();
+            raw_git(&remote, &["init", "-b", "main"]);
+            configure(&remote);
+            std::fs::create_dir_all(remote.join("src")).unwrap();
+            std::fs::write(remote.join("fixture"), format!("payload-{slug}")).unwrap();
+            std::fs::write(remote.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+            raw_git(&remote, &["add", "."]);
+            raw_git(&remote, &["commit", "-m", "initial"]);
+            let args = repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: None,
+                slug: Some(slug.into()),
+                mirror_objects: None,
+            };
+            repository::prepare(&self.root, &args).unwrap();
+            configure(&self.root.join("work").join(slug));
+            (
+                self.root.join("work").join(slug),
+                self.root
+                    .join("work/.identity")
+                    .join(format!("{slug}.json")),
+                remote,
+            )
+        }
+    }
+
+    /// Non-`.git` top-level entries currently materialized in `clone`.
+    fn materialized_entries(clone: &Path) -> Vec<String> {
+        std::fs::read_dir(clone)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name != ".git").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idle_clone_evicts_working_tree_keeps_git_and_prepare_restores_it() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, remote) = volume.additional_clone("acme-widget-01234567");
+        assert!(clone.join("fixture").is_file());
+        assert!(clone.join("src/lib.rs").is_file());
+
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(10));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.trees_scanned, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_failed, 0);
+        assert!(outcome.tree_bytes > 0);
+        assert_eq!(outcome.bytes, outcome.tree_bytes);
+        assert!(outcome.trees_preserved.is_empty(), "{:?}", outcome.trees_preserved);
+        assert!(
+            materialized_entries(&clone).is_empty(),
+            "working tree must be completely gone: {:?}",
+            materialized_entries(&clone)
+        );
+        assert!(clone.join(".git").is_dir(), ".git stays intact");
+
+        // Typed reaper record: kind="tree", volume-relative path, bytes.
+        assert_eq!(
+            outcome.removed,
+            vec![RemovedItem {
+                kind: "tree".into(),
+                path: "work/acme-widget-01234567".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(outcome.tree_bytes),
+            }]
+        );
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            report_seat("agent-2", &outcome, std::time::Duration::from_secs(1));
+        });
+        let removal = captured
+            .spans
+            .iter()
+            .find(|s| s.name.as_str() == "reaper.removal")
+            .expect("reaper.removal span exported for evicted tree");
+        assert_eq!(removal.attributes["loom.reaper.removal.kind"], "tree");
+        assert_eq!(removal.attributes["loom.reaper.removal.path"], "work/acme-widget-01234567");
+        assert_eq!(removal.attributes["loom.reaper.removal.bytes"], outcome.tree_bytes.to_string());
+
+        // `accounts session recover` sees an evicted clone as clean, not dirty.
+        let recover_outcome = repository::recover(
+            &volume.root,
+            &repository::RecoverArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                publish: false,
+                discard: false,
+                issue: None,
+                branch: Vec::new(),
+                worktree: Vec::new(),
+                validate_worktrees: false,
+                slug: Some("acme-widget-01234567".into()),
+            },
+        )
+        .unwrap();
+        assert!(recover_outcome.dirty_worktrees.is_empty(), "{recover_outcome:?}");
+        assert!(recover_outcome.branches.is_empty());
+        assert!(recover_outcome.detached.is_empty());
+
+        // A second pass on an already-evicted clone is a quiet no-op.
+        let second = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now + Duration::hours(1),
+        )
+        .unwrap();
+        assert_eq!(second.trees_scanned, 0, "{second:?}");
+        assert_eq!(second.trees_removed, 0);
+        assert!(second.removed.is_empty());
+
+        // Advance origin and prepare the clone again: the tree re-materializes
+        // cleanly and picks up the new upstream commit.
+        std::fs::write(remote.join("new_file.txt"), "after-eviction").unwrap();
+        raw_git(&remote, &["add", "."]);
+        raw_git(&remote, &["commit", "-m", "advance"]);
+        let prepared = repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: Some("feature/issue-99".into()),
+                slug: Some("acme-widget-01234567".into()),
+                mirror_objects: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.revision.len(), 40);
+        assert_eq!(
+            std::fs::read_to_string(clone.join("fixture")).unwrap(),
+            "payload-acme-widget-01234567"
+        );
+        assert_eq!(
+            std::fs::read_to_string(clone.join("src/lib.rs")).unwrap(),
+            "pub fn answer() -> u32 { 42 }\n"
+        );
+        assert_eq!(std::fs::read_to_string(clone.join("new_file.txt")).unwrap(), "after-eviction");
+    }
+
+    #[test]
+    fn clones_with_dirty_unpublished_worktree_recent_skewed_or_primary_state_are_preserved() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+
+        // Primary `repo` clone aged past threshold, carrying Loom's hook
+        // provisioner that `bundle::observe` reads on every job: never evicted.
+        std::fs::create_dir_all(volume.remote.join(".loom/scripts")).unwrap();
+        std::fs::write(volume.remote.join(".loom/scripts/provision-codex-hooks.sh"), "#!/bin/sh\n")
+            .unwrap();
+        raw_git(&volume.remote, &["add", "."]);
+        raw_git(&volume.remote, &["commit", "-m", "hooks"]);
+        repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: volume.remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: None,
+                slug: None,
+                mirror_objects: None,
+            },
+        )
+        .unwrap();
+        set_mtime(&volume.root.join("identity.json"), now - Duration::days(30));
+
+        // 1. Dirty clone (untracked file), aged past threshold.
+        let (dirty, dirty_rec, _) = volume.additional_clone("dirty-clone-11111111");
+        std::fs::write(dirty.join("wip.txt"), "uncommitted").unwrap();
+        set_mtime(&dirty_rec, now - Duration::days(10));
+
+        // 2. Unpublished branch, aged past threshold.
+        let (unpub, unpub_rec, _) = volume.additional_clone("unpub-clone-22222222");
+        raw_git(&unpub, &["switch", "-c", "feature/local-only"]);
+        std::fs::write(unpub.join("local.txt"), "commit").unwrap();
+        raw_git(&unpub, &["add", "."]);
+        raw_git(&unpub, &["commit", "-m", "local"]);
+        raw_git(&unpub, &["switch", "--detach", "origin/main"]);
+        set_mtime(&unpub_rec, now - Duration::days(10));
+
+        // 3. Stranded detached HEAD commit, aged past threshold.
+        let (detached, detached_rec, _) = volume.additional_clone("detached-clone-33333333");
+        std::fs::write(detached.join("stranded.txt"), "detached").unwrap();
+        raw_git(&detached, &["add", "."]);
+        raw_git(&detached, &["commit", "-m", "stranded"]);
+        set_mtime(&detached_rec, now - Duration::days(10));
+
+        // 4. Live linked worktree (open PR so worktree reap keeps it), aged past threshold.
+        let (linked, linked_rec, linked_remote) = volume.additional_clone("linked-clone-44444444");
+        let wt = linked.join(".loom/worktrees/issue-50");
+        raw_git(
+            &linked,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/issue-50",
+                wt.to_string_lossy().as_ref(),
+            ],
+        );
+        std::fs::write(wt.join("wt.txt"), "in-progress").unwrap();
+        raw_git(&wt, &["add", "."]);
+        raw_git(&wt, &["commit", "-m", "wt"]);
+        raw_git(
+            &wt,
+            &[
+                "push",
+                linked_remote.to_string_lossy().as_ref(),
+                "feature/issue-50",
+            ],
+        );
+        raw_git(&wt, &["fetch", "origin"]);
+        set_mtime(&linked_rec, now - Duration::days(10));
+
+        // 5. Recently used clone (mtime 2 days ago < 7 day default).
+        let (recent, recent_rec, _) = volume.additional_clone("recent-clone-55555555");
+        set_mtime(&recent_rec, now - Duration::days(2));
+
+        // 6. Clock-skewed clone (future mtime): never reclaimable even at 0s floor.
+        let (skewed, skewed_rec, _) = volume.additional_clone("skewed-clone-66666666");
+        set_mtime(&skewed_rec, now + Duration::hours(3));
+
+        // 7. Empty/unborn clone (0 commits, no working tree files): skipped cleanly.
+        let empty_clone = volume.root.join("work/empty-clone-77777777");
+        std::fs::create_dir_all(&empty_clone).unwrap();
+        raw_git(&empty_clone, &["init", "-b", "main"]);
+        std::fs::write(
+            volume.root.join("work/.identity/empty-clone-77777777.json"),
+            serde_json::json!({
+                "protocol": super::super::PROTOCOL,
+                "account": "fixture",
+                "repository": "https://github.com/acme/empty",
+                "container_id": "test-container",
+                "revision": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        set_mtime(
+            &volume.root.join("work/.identity/empty-clone-77777777.json"),
+            now - Duration::days(30),
+        );
+
+        let lookup = |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            if branch == "feature/issue-50" {
+                PrAtHead::Open
+            } else {
+                PrAtHead::NoPr
+            }
+        };
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.trees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.trees_scanned, 6, "{outcome:?}");
+        assert!(volume
+            .repo()
+            .join(".loom/scripts/provision-codex-hooks.sh")
+            .is_file());
+        for kept in [&dirty, &unpub, &detached, &linked, &recent, &skewed] {
+            assert!(kept.join("fixture").is_file(), "{} lost its tree", kept.display());
+        }
+        let reasons = outcome.trees_preserved.join("\n");
+        assert!(
+            reasons.contains("uncommitted changes in clone (work/dirty-clone-11111111)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "unpushed commits on branch feature/local-only (work/unpub-clone-22222222)"
+            ),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains("unpushed commits on detached HEAD (work/detached-clone-33333333)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains("linked worktree in use (work/linked-clone-44444444)"),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "clone used recently, grace period not passed (work/recent-clone-55555555)"
+            ),
+            "{reasons}"
+        );
+        assert!(
+            reasons.contains(
+                "clone used recently, grace period not passed (work/skewed-clone-66666666)"
+            ),
+            "{reasons}"
+        );
+
+        // Even with a one-second floor, the future-dated clone is preserved.
+        // (`0` is the off switch since #16145, not a zero floor; the
+        // off switch itself is covered by `a_zero_window_disables_each_eviction`.)
+        let zero_floor =
+            seat_reclaim(&volume.root, &args_with_clone_age(24 * 3600, 1, 3600), &lookup, now)
+                .unwrap();
+        assert!(skewed.join("fixture").is_file(), "clock-skewed clone must stay");
+        assert!(
+            zero_floor
+                .trees_preserved
+                .iter()
+                .any(|r| r.contains("skewed-clone-66666666")),
+            "{:?}",
+            zero_floor.trees_preserved
+        );
+    }
+
+    #[test]
+    fn steady_state_seat_volume_keeps_only_recently_used_clone_trees() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+
+        let mut stale = Vec::new();
+        for i in 0..5 {
+            let (clone, record, remote) = volume.additional_clone(&format!("stale-repo-{i:08}"));
+            // Also give one stale clone a merged-past-grace linked worktree:
+            // `reap_merged_worktrees` removes it first so the same pass evicts
+            // the now-idle clone's working tree too.
+            if i == 0 {
+                let wt = clone.join(".loom/worktrees/issue-1");
+                raw_git(
+                    &clone,
+                    &[
+                        "worktree",
+                        "add",
+                        "-b",
+                        "feature/issue-1",
+                        wt.to_string_lossy().as_ref(),
+                    ],
+                );
+                std::fs::write(wt.join("done.txt"), "merged").unwrap();
+                raw_git(&wt, &["add", "."]);
+                raw_git(&wt, &["commit", "-m", "done"]);
+                raw_git(&wt, &["push", remote.to_string_lossy().as_ref(), "feature/issue-1"]);
+                raw_git(&wt, &["fetch", "origin"]);
+            }
+            set_mtime(&record, now - Duration::days(14));
+            stale.push(clone);
+        }
+
+        let mut recent = Vec::new();
+        for i in 0..2 {
+            let (clone, record, _) = volume.additional_clone(&format!("recent-repo-{i:08}"));
+            set_mtime(&record, now - Duration::days(1));
+            recent.push(clone);
+        }
+
+        let lookup = |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            if branch == "feature/issue-1" {
+                PrAtHead::Merged(merged_days_ago(30))
+            } else {
+                PrAtHead::NoPr
+            }
+        };
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_clone_age(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.trees_scanned, 7, "{outcome:?}");
+        assert_eq!(outcome.trees_removed, 5, "{outcome:?}");
+        assert_eq!(outcome.trees_preserved.len(), 2, "{:?}", outcome.trees_preserved);
+        for clone in &stale {
+            assert!(
+                materialized_entries(clone).is_empty(),
+                "stale clone {} still has working tree files",
+                clone.display()
+            );
+            assert!(clone.join(".git").is_dir());
+        }
+        for clone in &recent {
+            assert!(
+                !materialized_entries(clone).is_empty(),
+                "recent clone {} lost its working tree",
+                clone.display()
+            );
+        }
+    }
+
+    // ===================================================================
+    // Whole idle clone removal after the second window (#16145)
+    // ===================================================================
+
+    /// A tree-evicted clone aged past the second window loses `.git` and its
+    /// identity record too, is reported as one `kind = "clone"` removal with
+    /// its bytes, and the next preparation clones it again so a step runs
+    /// normally.
+    #[test]
+    fn idle_evicted_clone_is_removed_whole_after_the_second_window_and_prepare_clones_again() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, remote) = volume.additional_clone("acme-widget-01234567");
+        let now = Utc::now();
+
+        // Day 10: past the 7d tree window, well inside the 30d clone window.
+        set_mtime(&record, now - Duration::days(10));
+        let first = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert_eq!(first.trees_removed, 1, "{first:?}");
+        assert!(clone.join(".git").is_dir(), ".git stays until the second window");
+        // Whole removal only looks at a clone that was already evicted when
+        // the pass met it, so this pass did not evaluate it.
+        assert_eq!(first.clones_scanned, 0, "{first:?}");
+        assert_eq!(first.clones_removed, 0, "{first:?}");
+        assert_eq!(first.clone_bytes, 0);
+
+        // The next pass meets it evicted, 10 days idle: evaluated, kept.
+        let held = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert_eq!(held.trees_scanned, 0, "{held:?}");
+        assert_eq!(held.clones_scanned, 1, "{held:?}");
+        assert_eq!(held.clones_removed, 0, "{held:?}");
+        assert_eq!(
+            held.clones_preserved,
+            vec![
+                "clone used recently, grace period not passed (work/acme-widget-01234567)"
+                    .to_string()
+            ],
+            "{held:?}"
+        );
+        assert!(clone.join(".git").is_dir());
+
+        // Day 31: the eviction marker is still there and the identity record
+        // is now older than 30d — the whole clone goes.
+        set_mtime(&record, now - Duration::days(31));
+        let second = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert_eq!(second.trees_scanned, 0, "{second:?}");
+        assert_eq!(second.clones_scanned, 1, "{second:?}");
+        assert_eq!(second.clones_removed, 1, "{second:?}");
+        assert_eq!(second.clones_failed, 0);
+        assert!(second.clone_bytes > 0, ".git and the marker file have a size");
+        assert_eq!(second.clone_bytes, second.bytes);
+        assert!(second.clones_preserved.is_empty(), "{:?}", second.clones_preserved);
+        assert!(!clone.exists(), "the whole clone is gone, .git included");
+        assert!(!record.exists(), "the identity record goes with it");
+        assert!(
+            std::fs::read_dir(volume.root.join("work"))
+                .unwrap()
+                .flatten()
+                .all(|e| e.file_name() != std::ffi::OsStr::new(".removing-acme-widget-01234567")),
+            "no removal residue is left under work/"
+        );
+        assert_eq!(
+            second.removed,
+            vec![RemovedItem {
+                kind: "clone".into(),
+                path: "work/acme-widget-01234567".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(second.clone_bytes),
+            }]
+        );
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            report_seat("agent-2", &second, std::time::Duration::from_secs(1));
+        });
+        let removal = captured
+            .spans
+            .iter()
+            .find(|s| s.name.as_str() == "reaper.removal")
+            .expect("reaper.removal span exported for removed clone");
+        assert_eq!(removal.attributes["loom.reaper.removal.kind"], "clone");
+        assert_eq!(removal.attributes["loom.reaper.removal.path"], "work/acme-widget-01234567");
+        assert_eq!(removal.attributes["loom.reaper.removal.bytes"], second.clone_bytes.to_string());
+
+        // A third pass has nothing left to look at: no record, no clone.
+        let third = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert_eq!(third.clones_scanned, 0, "{third:?}");
+        assert_eq!(third.clones_removed, 0);
+        assert!(third.removed.is_empty());
+        assert_eq!(third.bytes, 0);
+
+        // The next preparation for that repository clones it again, from a
+        // fresh identity record, and the step's branch checks out normally.
+        std::fs::write(remote.join("new_file.txt"), "after-removal").unwrap();
+        raw_git(&remote, &["add", "."]);
+        raw_git(&remote, &["commit", "-m", "advance"]);
+        let prepared = repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                account: "fixture".into(),
+                repository: remote.to_string_lossy().into_owned(),
+                base: "main".into(),
+                container_id: "test-container".into(),
+                branch: Some("feature/issue-99".into()),
+                slug: Some("acme-widget-01234567".into()),
+                mirror_objects: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.revision.len(), 40);
+        assert!(record.is_file(), "a fresh identity record is written");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("fixture")).unwrap(),
+            "payload-acme-widget-01234567"
+        );
+        assert_eq!(std::fs::read_to_string(clone.join("new_file.txt")).unwrap(), "after-removal");
+        assert_eq!(raw_git(&clone, &["branch", "--show-current"]).trim(), "feature/issue-99");
+    }
+
+    /// A tree-evicted clone idle past the second window keeps everything a
+    /// whole removal would destroy: a stash (the case #16005 did not check), an
+    /// untracked file, an unpublished branch, a stranded detached commit and a
+    /// linked worktree are each preserved with a named reason, as is a
+    /// clock-skewed future record. The primary clone is never a candidate.
+    #[test]
+    fn evicted_clone_holding_unpublished_work_is_preserved_with_a_named_reason() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+
+        // Primary `repo`, 60 days idle: never evicted, never removed.
+        set_mtime(&volume.root.join("identity.json"), now - Duration::days(60));
+
+        // Build each fixture as a clean clone, then apply the state, then
+        // evict the tree directly — the shape a clone evicted before the
+        // stash gate existed (#16005) has when this pass first meets it.
+        let evicted = |slug: &str| -> (PathBuf, PathBuf, PathBuf) {
+            let (clone, record, remote) = volume.additional_clone(slug);
+            let entries = repository::working_tree_entries(&clone).unwrap();
+            repository::evict_working_tree(&clone, &entries).unwrap();
+            assert!(materialized_entries(&clone).is_empty(), "{slug}");
+            (clone, record, remote)
+        };
+
+        // 1. Stash: a change stashed, so the tree is clean again.
+        let (stashed, stashed_rec, _) = evicted("stash-clone-11111111");
+        std::fs::write(stashed.join("fixture"), "changed").unwrap();
+        raw_git(&stashed, &["stash"]);
+        assert!(raw_git(&stashed, &["stash", "list"])
+            .trim()
+            .starts_with("stash@{0}"));
+        let entries = repository::working_tree_entries(&stashed).unwrap();
+        repository::evict_working_tree(&stashed, &entries).unwrap();
+
+        // 2. Untracked file written after eviction.
+        let (dirty, dirty_rec, _) = evicted("dirty-clone-22222222");
+        std::fs::write(dirty.join("wip.txt"), "uncommitted").unwrap();
+
+        // 3. Unpublished branch, created before eviction.
+        let (unpub, unpub_rec, _) = volume.additional_clone("unpub-clone-33333333");
+        raw_git(&unpub, &["switch", "-c", "feature/local-only"]);
+        std::fs::write(unpub.join("local.txt"), "commit").unwrap();
+        raw_git(&unpub, &["add", "."]);
+        raw_git(&unpub, &["commit", "-m", "local"]);
+        raw_git(&unpub, &["switch", "--detach", "origin/main"]);
+        let entries = repository::working_tree_entries(&unpub).unwrap();
+        repository::evict_working_tree(&unpub, &entries).unwrap();
+
+        // 4. Stranded detached commit, created before eviction.
+        let (detached, detached_rec, _) = volume.additional_clone("detached-clone-44444444");
+        std::fs::write(detached.join("stranded.txt"), "detached").unwrap();
+        raw_git(&detached, &["add", "."]);
+        raw_git(&detached, &["commit", "-m", "stranded"]);
+        let entries = repository::working_tree_entries(&detached).unwrap();
+        repository::evict_working_tree(&detached, &entries).unwrap();
+
+        // 5. Linked worktree added after eviction.
+        let (linked, linked_rec, linked_remote) = evicted("linked-clone-55555555");
+        let wt = linked.join(".loom/worktrees/issue-50");
+        raw_git(
+            &linked,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/issue-50",
+                wt.to_string_lossy().as_ref(),
+            ],
+        );
+        std::fs::write(wt.join("wt.txt"), "in-progress").unwrap();
+        raw_git(&wt, &["add", "."]);
+        raw_git(&wt, &["commit", "-m", "wt"]);
+        raw_git(
+            &wt,
+            &[
+                "push",
+                linked_remote.to_string_lossy().as_ref(),
+                "feature/issue-50",
+            ],
+        );
+        raw_git(&wt, &["fetch", "origin"]);
+
+        // 6. Clock-skewed future record.
+        let (skewed, skewed_rec, _) = evicted("skewed-clone-66666666");
+
+        // 7. Control: clean, evicted, 31 days idle — the one that goes.
+        let (gone, gone_rec, _) = evicted("gone-clone-77777777");
+
+        for record in [
+            &stashed_rec,
+            &dirty_rec,
+            &unpub_rec,
+            &detached_rec,
+            &linked_rec,
+            &gone_rec,
+        ] {
+            set_mtime(record, now - Duration::days(31));
+        }
+        set_mtime(&skewed_rec, now + Duration::hours(3));
+
+        let lookup = |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            if branch == "feature/issue-50" {
+                PrAtHead::Open
+            } else {
+                PrAtHead::NoPr
+            }
+        };
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &lookup,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.clones_scanned, 7, "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.clones_failed, 0);
+        // Every evicted clone, residue or not, is evaluated as a whole clone
+        // and never as a tree to evict.
+        assert_eq!(outcome.trees_scanned, 0, "{outcome:?}");
+        assert!(outcome.trees_preserved.is_empty(), "{:?}", outcome.trees_preserved);
+        assert!(!gone.exists(), "the clean 31d-idle evicted clone is removed");
+        assert!(!gone_rec.exists());
+        for (kept, rec) in [
+            (&stashed, &stashed_rec),
+            (&dirty, &dirty_rec),
+            (&unpub, &unpub_rec),
+            (&detached, &detached_rec),
+            (&linked, &linked_rec),
+            (&skewed, &skewed_rec),
+        ] {
+            assert!(kept.join(".git").is_dir(), "{} lost .git", kept.display());
+            assert!(rec.is_file(), "{} lost its identity record", kept.display());
+        }
+        let reasons = outcome.clones_preserved.join("\n");
+        for expected in [
+            "stash in clone (work/stash-clone-11111111)",
+            "uncommitted changes in clone (work/dirty-clone-22222222)",
+            "unpushed commits on branch feature/local-only (work/unpub-clone-33333333)",
+            "unpushed commits on detached HEAD (work/detached-clone-44444444)",
+            "linked worktree in use (work/linked-clone-55555555)",
+            "clone used recently, grace period not passed (work/skewed-clone-66666666)",
+        ] {
+            assert!(reasons.contains(expected), "missing {expected:?} in:\n{reasons}");
+        }
+        assert_eq!(outcome.clones_preserved.len(), 6, "{reasons}");
+
+        // The primary keeps its tree, its `.git` and its record.
+        assert!(volume.repo().join("fixture").is_file());
+        assert!(volume.repo().join(".git").is_dir());
+        assert!(volume.root.join("identity.json").is_file());
+
+        // The stash survives and the clone still works: `recover` lists it as
+        // clean (a stash is not uncommitted work) and nothing was dropped.
+        assert!(raw_git(&stashed, &["stash", "list"])
+            .trim()
+            .starts_with("stash@{0}"));
+    }
+
+    /// `0` is the off switch for each window on its own (#16145): the tree
+    /// window off leaves a 10d clone's tree alone while a 31d evicted clone
+    /// still goes whole; the clone window off evicts the tree but never the
+    /// clone; both off touch nothing. Each scenario gets its own volume.
+    #[test]
+    fn a_zero_window_disables_its_own_eviction() {
+        let _fork = super::super::tests::fork_guard();
+        let now = Utc::now();
+        let lookup = |_: &Path, _: &str, _: &str, _: &str| -> PrAtHead { PrAtHead::NoPr };
+        let evict_by_hand = |clone: &Path| {
+            let entries = repository::working_tree_entries(clone).unwrap();
+            repository::evict_working_tree(clone, &entries).unwrap();
+            assert!(materialized_entries(clone).is_empty());
+        };
+
+        // Tree window off: the 10d clone keeps its tree; the 31d clone, evicted
+        // by hand, still goes whole.
+        let volume = Volume::new();
+        let (keep_tree, keep_tree_rec, _) = volume.additional_clone("keep-tree-11111111");
+        set_mtime(&keep_tree_rec, now - Duration::days(10));
+        let (goes, goes_rec, _) = volume.additional_clone("goes-clone-22222222");
+        evict_by_hand(&goes);
+        set_mtime(&goes_rec, now - Duration::days(31));
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_windows(24 * 3600, 0, DEFAULT_CLONE_REMOVE_AFTER_SECS, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+        assert_eq!(outcome.trees_scanned, 0, "{outcome:?}");
+        assert_eq!(outcome.trees_removed, 0, "{outcome:?}");
+        assert!(keep_tree.join("fixture").is_file(), "tree window off keeps the tree");
+        assert_eq!(outcome.clones_scanned, 1, "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 1, "{outcome:?}");
+        assert!(!goes.exists());
+
+        // Clone window off: a 10d clone's tree is evicted, a 31d clone evicted
+        // by hand keeps its `.git` and is not even evaluated.
+        let volume = Volume::new();
+        let (evicted, evicted_rec, _) = volume.additional_clone("evicted-clone-33333333");
+        set_mtime(&evicted_rec, now - Duration::days(10));
+        let (stays, stays_rec, _) = volume.additional_clone("stays-clone-44444444");
+        evict_by_hand(&stays);
+        set_mtime(&stays_rec, now - Duration::days(31));
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_windows(24 * 3600, DEFAULT_CLONE_MAX_AGE_SECS, 0, 3600),
+            &lookup,
+            now,
+        )
+        .unwrap();
+        assert_eq!(outcome.trees_removed, 1, "{outcome:?}");
+        assert!(materialized_entries(&evicted).is_empty());
+        assert_eq!(outcome.clones_scanned, 0, "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 0);
+        assert!(outcome.clones_preserved.is_empty(), "{:?}", outcome.clones_preserved);
+        assert!(stays.join(".git").is_dir(), "clone window off keeps .git");
+        assert!(stays_rec.is_file());
+
+        // Both off: nothing is scanned or removed.
+        let volume = Volume::new();
+        let (untouched, untouched_rec, _) = volume.additional_clone("untouched-55555555");
+        set_mtime(&untouched_rec, now - Duration::days(60));
+        let outcome =
+            seat_reclaim(&volume.root, &args_with_windows(24 * 3600, 0, 0, 3600), &lookup, now)
+                .unwrap();
+        assert_eq!(outcome.trees_scanned, 0, "{outcome:?}");
+        assert_eq!(outcome.clones_scanned, 0, "{outcome:?}");
+        assert_eq!(outcome.bytes, 0);
+        assert!(untouched.join("fixture").is_file());
+        assert!(untouched.join(".git").is_dir());
+    }
+
+    /// A clone with a stash keeps its working tree too (#16145: the issue's
+    /// "never touches a clone with … stashes"), where #16005 evicted it.
+    #[test]
+    fn a_stash_also_keeps_the_working_tree() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, _) = volume.additional_clone("stash-clone-11111111");
+        std::fs::write(clone.join("fixture"), "changed").unwrap();
+        raw_git(&clone, &["stash"]);
+        set_mtime(&record, Utc::now() - Duration::days(10));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(outcome.trees_removed, 0, "{outcome:?}");
+        assert!(clone.join("fixture").is_file());
+        assert_eq!(
+            outcome.trees_preserved,
+            vec!["stash in clone (work/stash-clone-11111111)".to_string()],
+            "{outcome:?}"
+        );
+    }
+
+    /// Residue of a removal whose last step failed is finished by the next
+    /// pass with the removal enabled, and its bytes reported; with the
+    /// removal off it is left alone.
+    #[test]
+    fn abandoned_removal_residue_is_finished_only_while_removal_is_enabled() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let residue = volume.root.join("work/.removing-acme-widget-01234567");
+        std::fs::create_dir_all(residue.join(".git/objects")).unwrap();
+        std::fs::write(residue.join(".git/objects/pack-1.pack"), vec![0u8; 4096]).unwrap();
+        // A symlink of the same shape is not ours to follow.
+        let elsewhere = volume._temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, volume.root.join("work/.removing-link")).unwrap();
+
+        let off = seat_reclaim(
+            &volume.root,
+            &args_with_windows(24 * 3600, 0, 0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(off.bytes, 0);
+        assert!(residue.join(".git/objects/pack-1.pack").is_file(), "off leaves the residue");
+
+        let on = seat_reclaim(
+            &volume.root,
+            &args_with_windows(
+                24 * 3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                3600,
+            ),
+            &|_, _, _, _| PrAtHead::NoPr,
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(!residue.exists(), "the residue is finished");
+        assert_eq!(on.clone_bytes, 4096, "{on:?}");
+        assert_eq!(on.bytes, 4096);
+        assert_eq!(on.clones_removed, 0, "no clone was removed this pass");
+        assert!(
+            volume
+                .root
+                .join("work/.removing-link")
+                .symlink_metadata()
+                .is_ok(),
+            "a symlink is never followed or removed"
+        );
+        assert!(elsewhere.join("keep").is_file());
+    }
+
+    // ===================================================================
+    // The deferral is per-root, the settlement host-wide (#15980)
+    // ===================================================================
+
+    use crate::eager_reclaim::PassLedger;
+
+    /// A walk that removed one worktree from one seat.
+    fn removed_one() -> SeatReclaimReport {
+        walk(vec![SeatWalkResult {
+            account: "seat-1".into(),
+            result: Ok(SeatReclaimOutcome {
+                worktrees_scanned: 1,
+                worktrees_removed: 1,
+                bytes: 1024,
+                ..SeatReclaimOutcome::default()
+            }),
+            elapsed: std::time::Duration::from_secs(2),
+        }])
+    }
+
+    fn ledger_of(root: &Path) -> PassLedger {
+        crate::eager_reclaim::ledger_for_test(root)
+    }
+
+    /// Schedule a held walk from `root` at `now` and wait until its body has
+    /// started, so the next trigger is guaranteed to find it in flight.
+    fn start_held_walk(root: &Path, now: DateTime<Utc>, trigger: SeatWalkTrigger, held: &HeldWalk) {
+        assert_eq!(schedule_with(root, now, trigger, held.body()), SeatScheduling::Pending);
+        held.started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the scheduled walk must start");
+    }
+
+    /// Open the gate and wait until the walk is no longer in flight — proof
+    /// that its body ended, **not** that its verdicts were folded: the worker
+    /// clears the in-flight marker in `settle_walk` *before* folding the
+    /// verdicts it owes (#15980), so a caller about to read a ledger waits on
+    /// that ledger's value ([`settled_ledger`], #16036).
+    fn finish_held_walk(held: &mut HeldWalk) {
+        held.open_the_gate();
+        assert!(soon(|| !walk_in_flight_for_test()), "the walk must finish after release");
+    }
+
+    /// `root`'s ledger once its empty streak reads `streak`, for the caller
+    /// to assert on: the wait is on the verdict the walk folds after it
+    /// clears the in-flight marker (#16036). On timeout the ledger is
+    /// returned as it is, for the assertion to report.
+    fn settled_ledger(root: &Path, streak: u32) -> PassLedger {
+        soon(|| ledger_of(root).empty_streak == streak);
+        ledger_of(root)
+    }
+
+    /// AC: an eager pass that defers to a **reaper-started** walk is settled
+    /// by that walk's completion. Before #15980 a `ReaperTick` walk folded
+    /// nothing, so the increment the pass had deferred was silently dropped:
+    /// the streak neither advanced nor alerted for that pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_eager_pass_deferring_to_a_reaper_walk_is_settled_by_its_completion() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let reaper_root = tmp.path().join("reaper");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&reaper_root, t0, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "the eager pass defers to the reaper's walk in flight"
+        );
+        assert_eq!(held.invocations.load(std::sync::atomic::Ordering::SeqCst), 1, "no second walk");
+        assert_eq!(ledger_of(&root_a), PassLedger::default(), "held while the walk is in flight");
+        finish_held_walk(&mut held);
+        assert_eq!(
+            settled_ledger(&root_a, 1).empty_streak,
+            1,
+            "the deferred increment is delivered by the reaper-started walk"
+        );
+        assert_eq!(
+            ledger_of(&reaper_root),
+            PassLedger::default(),
+            "the reaper's own root is owed nothing"
+        );
+
+        crate::eager_reclaim::reset_state_for_test();
+        crate::eager_reclaim::record_seat_verdict(&root_a, &walk(Vec::new()));
+        assert_eq!(ledger_of(&root_a).empty_streak, 1, "a streak the reset can be seen against");
+        let mut held = HeldWalk::returning(removed_one());
+        // Past the cooldown the previous walk recorded at schedule time.
+        let t1 = t0 + chrono::Duration::seconds(3600);
+        start_held_walk(&reaper_root, t1, SeatWalkTrigger::ReaperTick, &held);
+        assert_eq!(
+            schedule_with(&root_a, t1, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(
+            settled_ledger(&root_a, 0).empty_streak,
+            0,
+            "a walk that removed something resets the deferring root's streak"
+        );
+    }
+
+    /// AC: the settlement is host-wide and once per root. Root B's eager
+    /// pass, finding root A's `EagerPass` walk in flight, defers to it and is
+    /// settled with A — one verdict per root, however many passes from that
+    /// root deferred (set semantics). A `ReaperTick` trigger that finds the
+    /// walk registers nothing: no eager pass deferred through it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_walk_settles_every_root_that_deferred_to_it_exactly_once() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        let root_c = tmp.path().join("c");
+        for root in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let t0 = Utc::now();
+
+        let mut held = HeldWalk::new();
+        start_held_walk(&root_a, t0, SeatWalkTrigger::EagerPass, &held);
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "B's eager pass defers to A's walk"
+        );
+        assert_eq!(
+            schedule_with(&root_b, t0, SeatWalkTrigger::EagerPass, held.body()),
+            SeatScheduling::Pending,
+            "a second pass from B defers to the same walk"
+        );
+        assert_eq!(
+            schedule_with(&root_c, t0, SeatWalkTrigger::ReaperTick, held.body()),
+            SeatScheduling::Pending,
+            "the reaper's tick finds the walk and queues nothing"
+        );
+        assert_eq!(
+            held.invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one walk absorbed every trigger"
+        );
+        finish_held_walk(&mut held);
+        assert_eq!(settled_ledger(&root_a, 1).empty_streak, 1, "the origin");
+        assert_eq!(
+            settled_ledger(&root_b, 1).empty_streak,
+            1,
+            "exactly one verdict for the deferring root"
+        );
+        assert_eq!(
+            ledger_of(&root_c),
+            PassLedger::default(),
+            "a ReaperTick trigger defers nothing"
+        );
+    }
+
+    /// AC: a `ReaperTick` walk no eager pass deferred to still moves no
+    /// streak and no flag in any root's ledger — the #15968 guarantee,
+    /// checked against a ledger that already has a streak to lose.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reaper_walk_no_eager_pass_deferred_to_leaves_every_ledger_untouched() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        let reaper_root = tmp.path().join("reaper");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&reaper_root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let empty = walk(Vec::new());
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        crate::eager_reclaim::record_seat_verdict(&elsewhere, &empty);
+        let before = ledger_of(&elsewhere);
+        assert_eq!(before.empty_streak, 2);
+
+        let mut held = HeldWalk::returning(removed_one());
+        start_held_walk(&reaper_root, Utc::now(), SeatWalkTrigger::ReaperTick, &held);
+        finish_held_walk(&mut held);
+        assert_eq!(
+            ledger_of(&elsewhere),
+            before,
+            "a removal by a walk nobody deferred to resets nothing"
+        );
+        assert_eq!(ledger_of(&reaper_root), PassLedger::default());
     }
 }

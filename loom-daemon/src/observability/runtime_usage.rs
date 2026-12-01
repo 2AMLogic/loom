@@ -229,7 +229,11 @@ pub fn journal_missing(
                 .map(String::as_str)
                 .or(runtime);
             let reason = reason.or_else(|| {
-                (runtime == Some("opencode")).then_some(missing::UsageMissing::NoAttributableUsage)
+                // #16152: `agy` joins `opencode` — its reader has no recorded
+                // counter shape yet, so a run it could not count says so
+                // instead of staying silent.
+                matches!(runtime, Some("opencode" | "agy"))
+                    .then_some(missing::UsageMissing::NoAttributableUsage)
             })?;
             Some(marker(&run.context, (run.started_at, run.ended_at), reason, runtime))
         })
@@ -365,7 +369,7 @@ pub fn journal_phase_usage(
         let parent = &attempt.context;
         let mut common = TraceAttributes::new();
         billing::attempt(&trace, &runs, attempt).stamp(&mut common);
-        crate::observability::codex_seat::stamp_agreed(
+        crate::observability::llm_account::stamp_agreed(
             &mut common,
             billing::runs_for_attempt(&trace, &runs, attempt)
                 .into_iter()
@@ -457,7 +461,7 @@ pub fn journal_usage(
     // #10749: the per-model totals span every launch of the execution, so
     // they carry only a class all launches share (mixed: `unknown`).
     billing::execution(&runs).stamp(&mut common);
-    crate::observability::codex_seat::stamp_agreed(
+    crate::observability::llm_account::stamp_agreed(
         &mut common,
         runs.iter().map(|run| &run.attributes),
     );

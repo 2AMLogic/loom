@@ -30,7 +30,7 @@ base64 = "0.23"
 # math functions D1 ships and the bundled build does not (#9934). `limits`
 # enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
 # compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
-rusqlite = { version = "0.41", features = ["bundled", "functions", "limits"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions", "limits"] }
 regex = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
@@ -75,6 +75,13 @@ zstd = "0.14.0"
 # `display`); `serde` is deliberately off — the provisioner walks the document
 # tree directly rather than deserializing a profile's config into typed structs.
 toml_edit = "0.25"
+# Ed25519 verification of client-issued operator-decision attestations
+# (#15384): `operator-decision resolve --confirmation` trusts a signature the
+# daemon checks against a public key named in config; it never holds the
+# signing key. Pure Rust, so neither the glibc floor nor the bundled-native
+# pattern above is touched. Verification only — key generation needs no
+# `rand_core` feature here.
+ed25519-dalek = "3.0"
 
 [build-dependencies]
 # The install payload (#10717): `build.rs` packs the tracked `defaults/` tree
@@ -89,6 +96,9 @@ zstd = "0.14.0"
 # it also needs `--cfg tokio_unstable` (.cargo/config.toml).
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

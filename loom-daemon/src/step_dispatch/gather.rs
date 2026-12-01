@@ -68,6 +68,7 @@ use crate::forge_merge_queue::{
     mode::{resolve_merge_mode, MergeMode, MergeModeError},
 };
 use crate::forge_pull_listing::RestPull;
+use crate::host_affinity::HostConstraint;
 use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
@@ -121,6 +122,9 @@ pub struct Gathered {
     /// The item listing failed and the rows are the last good one
     /// ([`LAST_GOOD_TTL`] old at most).
     pub stale_listing: bool,
+    /// The repo's review lane is parked on this cause (#15971): its Judge
+    /// and Doctor steps leave the pool.
+    pub parked: Option<super::review_lane_park::Cause>,
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -233,6 +237,39 @@ pub fn has_tracker_marker(body: Option<&str>) -> bool {
     })
 }
 
+/// Whether the daemon writer `site` must NOT re-add `loom:issue` to `issue`
+/// in `root` (Issue #16162): a tracker is never work, so a restore that
+/// re-arms one buys a Builder draw and a Guide strip per pass, and the write
+/// on gf180-ldo#79 (2026-11-28) could not be attributed after the fact. So
+/// the one line this logs names the writer — site, issue, repo — and
+/// skipping the write is the suppression. A body the site could not read
+/// fails open: the write goes ahead, and that is logged too.
+#[must_use]
+pub(crate) fn tracker_restore_veto(
+    site: &str,
+    root: &Path,
+    issue: u32,
+    body: Option<&str>,
+) -> bool {
+    let Some(body) = body else {
+        log::warn!(
+            "{site}: the body of #{issue} in {} could not be read — re-adding `loom:issue` \
+             unchecked (fail-open, #16162)",
+            root.display()
+        );
+        return false;
+    };
+    if !has_tracker_marker(Some(body)) {
+        return false;
+    }
+    log::info!(
+        "{site}: NOT re-adding `loom:issue` to #{issue} in {} — the issue body carries the \
+         tracker marker, and a living tracker is never work (#16162)",
+        root.display()
+    );
+    true
+}
+
 /// A PR as the classifier reads it, from an issue-listing row alone: its
 /// body links it, its branch cannot (head unknown).
 #[must_use]
@@ -339,6 +376,9 @@ pub fn draw_inputs(
                 .and_then(|(row, label)| entry(row, label));
             DrawInput {
                 labels: own.map(|r| r.labels.clone()).unwrap_or_default(),
+                host_constraint: own.map_or_else(HostConstraint::default, |r| {
+                    crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
+                }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
                 stage_entry,
                 item,
@@ -841,6 +881,7 @@ pub struct Listed {
     items: Vec<Item>,
     pulls_complete: bool,
     stale_listing: bool,
+    parked: Option<super::review_lane_park::Cause>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -1069,6 +1110,17 @@ pub fn list(
             "work_finder: {slug}: {holds_lifted} no-change hold(s) released for one more look"
         );
     }
+    // #15971: the repo-level breaker over those holds — once one cause holds
+    // enough of the repo's PRs, its Judge and Doctor steps are parked and one
+    // operator item names the cause.
+    let parked = super::review_lane_park::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        main_red,
+        stale_listing,
+    );
     snapshot.note_live_reads(
         landed_reads,
         marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
@@ -1124,6 +1176,7 @@ pub fn list(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     }))
 }
 
@@ -1144,6 +1197,7 @@ pub fn finish(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1164,6 +1218,7 @@ pub fn finish(
         inputs: draw,
         pulls_complete,
         stale_listing,
+        parked,
     }
 }
 

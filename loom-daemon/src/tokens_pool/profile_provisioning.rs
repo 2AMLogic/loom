@@ -126,14 +126,7 @@ pub fn default_profile_home(rules: &ProviderProfileRules) -> Option<PathBuf> {
 /// `true` unless the daemon-start pass has been switched off.
 #[must_use]
 pub fn provision_on_start_enabled() -> bool {
-    !matches!(
-        std::env::var(PROVISION_ON_START_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    )
+    crate::env_flag::env_default_on(PROVISION_ON_START_ENV)
 }
 
 /// Provision every pooled profile registered for `rules.provider` in

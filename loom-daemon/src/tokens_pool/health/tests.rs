@@ -231,6 +231,8 @@ fn a_credit_exhaustion_without_a_usable_class_stays_account_wide() {
 /// releases only the class it names.
 #[test]
 fn class_holds_are_independent_and_success_clears_only_its_own_class() {
+    let profiles = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![descriptor(AccountProvider::Codex, "a")];
     for (model, at) in [("gpt-5-codex", 100), ("gpt-5-mini", 200)] {
@@ -480,6 +482,8 @@ fn pre_phase_two_state_reads_back_unchanged_and_stays_account_wide() {
 
 #[test]
 fn expired_survives_time_and_success_until_explicit_clear() {
+    let profiles = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let tmp = tempfile::tempdir().unwrap();
     let account = descriptor(AccountProvider::Codex, "a");
     record_terminal_at(
@@ -1391,6 +1395,57 @@ fn weekly_preference_never_resurrects_an_ineligible_seat() {
     for _ in 0..3 {
         assert_eq!(pick(tmp.path(), &accounts), "b");
     }
+}
+
+/// #15397: a `HOOKS_UNTRUSTED` terminal record records no hold — the seat,
+/// not the credential, is at fault — and never adds a `TransientFailure`
+/// hold the re-draw would treat as backoff. Like `SessionDown` and
+/// `SessionMountStale`, it neither creates an entry nor disturbs one.
+#[test]
+fn a_hooks_untrusted_refusal_records_no_hold() {
+    assert_eq!(
+        "HOOKS_UNTRUSTED".parse::<TerminalClassification>().unwrap(),
+        TerminalClassification::HooksUntrusted
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let account = descriptor(AccountProvider::Codex, "a");
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::HooksUntrusted,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    assert!(
+        account_health(tmp.path(), &account.id).unwrap().is_none(),
+        "no entry is written for a hooks-untrusted refusal"
+    );
+    // An existing hold is neither cleared nor stacked: the refusal says
+    // nothing about the account's credentials.
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::TokenExhausted,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::HooksUntrusted,
+        "adapter_v1",
+        200,
+    )
+    .unwrap();
+    let entry = account_health(tmp.path(), &account.id).unwrap().unwrap();
+    assert_eq!(entry.reason, HealthReason::PlanExhausted);
+    assert_eq!(
+        entry.cooldown_until,
+        Some(100 + DEFAULT_EXHAUSTED_COOLDOWN_SECS),
+        "the exhaustion hold is left exactly as it was"
+    );
 }
 
 // -----------------------------------------------------------------

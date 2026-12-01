@@ -67,13 +67,42 @@ pub const SCRATCH_RECLAIM_ENABLE_ENV: &str = "LOOM_SCRATCH_RECLAIM";
 /// Env override for the reclaim age floor (hours).
 pub const SCRATCH_RECLAIM_MAX_AGE_HOURS_ENV: &str = "LOOM_SCRATCH_RECLAIM_MAX_AGE_HOURS";
 
+/// Env override for the idle private-clone working-tree eviction age floor
+/// (hours, #16005). `0` disables the eviction.
+pub const SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS";
+
+/// Env override for the whole-clone removal idle window (hours, #16145):
+/// an additional clone whose tree was already evicted and whose last
+/// preparation is at least this old is removed, `.git` included. `0`
+/// disables the removal.
+pub const SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS";
+
 /// Env override for the cooldown between passes (seconds).
 pub const SCRATCH_RECLAIM_MIN_INTERVAL_ENV: &str = "LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS";
+
+/// Env override for the scratch-**root** pass's dry-run mode (#14952). `1`
+/// plans removals and reports them without deleting; `0` runs live.
+pub const SCRATCH_RECLAIM_DRY_RUN_ENV: &str = "LOOM_SCRATCH_RECLAIM_DRY_RUN";
 
 /// Default age floor: 24 hours. Comfortably above any single sweep's
 /// wall-clock duration, so a live or just-finished session's `TMPDIR`
 /// contents are never in the blast radius.
 pub const DEFAULT_SCRATCH_MAX_AGE_HOURS: u64 = 24;
+
+/// Default age floor for evicting an idle private-workspace clone's working
+/// tree (#16005): 168 hours (7 days). Keeps `.git` intact so the next
+/// preparation re-materializes the working tree from local/mirrored objects.
+/// A configured `0` disables the eviction.
+pub const DEFAULT_CLONE_MAX_AGE_HOURS: u64 = 7 * 24;
+
+/// Default idle window after which an already tree-evicted private-workspace
+/// clone is removed whole, `.git` included (#16145): 720 hours (30 days).
+/// Longer than [`DEFAULT_CLONE_MAX_AGE_HOURS`] so a clone loses its tree
+/// first and its object store only after a second, longer idle stretch. A
+/// configured `0` disables the removal.
+pub const DEFAULT_CLONE_REMOVE_AFTER_HOURS: u64 = 30 * 24;
 
 /// Default cooldown between passes: 30 minutes. This is a pure local
 /// filesystem walk (no forge/`docker` shell-out), so the cooldown exists only
@@ -97,9 +126,22 @@ pub struct ScratchReclaimConfig {
     pub enabled: Option<bool>,
     /// `…scratchReclaim.maxAgeHours` — reclaim entries at least this old.
     pub max_age_hours: Option<u64>,
+    /// `…scratchReclaim.cloneMaxAgeHours` — evict idle private-clone working
+    /// trees unused for at least this many hours (#16005, default 168 = 7d).
+    /// `Some(0)` disables the eviction.
+    pub clone_max_age_hours: Option<u64>,
+    /// `…scratchReclaim.cloneRemoveAfterHours` — remove an already
+    /// tree-evicted private clone whole, `.git` included, unused for at least
+    /// this many hours (#16145, default 720 = 30d). `Some(0)` disables it.
+    pub clone_remove_after_hours: Option<u64>,
     /// `…scratchReclaim.minIntervalSecs` — cooldown between passes (a
     /// zero/invalid value drops to `None`).
     pub min_interval_secs: Option<u64>,
+    /// `…scratchReclaim.dryRun` defaults to **true**. The scratch-root
+    /// reaper ([`crate::scratch_root_reaper`]) reports eligible roots in
+    /// preview mode. An explicit false enables removal. The TMPDIR pass
+    /// ignores this field.
+    pub dry_run: Option<bool>,
 }
 
 /// Read `.loom/config.json → autonomous.worktreeReaper.scratchReclaim`,
@@ -117,10 +159,17 @@ pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
     ScratchReclaimConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
         max_age_hours: block.get("maxAgeHours").and_then(serde_json::Value::as_u64),
+        clone_max_age_hours: block
+            .get("cloneMaxAgeHours")
+            .and_then(serde_json::Value::as_u64),
+        clone_remove_after_hours: block
+            .get("cloneRemoveAfterHours")
+            .and_then(serde_json::Value::as_u64),
         min_interval_secs: block
             .get("minIntervalSecs")
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
+        dry_run: block.get("dryRun").and_then(serde_json::Value::as_bool),
     }
 }
 
@@ -143,6 +192,32 @@ pub fn resolve_max_age_hours(config: &ScratchReclaimConfig) -> u64 {
         .unwrap_or(DEFAULT_SCRATCH_MAX_AGE_HOURS)
 }
 
+/// Resolve the idle private-clone working-tree eviction age floor (hours,
+/// #16005) — precedence **env > config > default(168)**. A resolved `0`
+/// disables the eviction (#16145): the env and config forms both accept it,
+/// and an unparseable env value falls through to config rather than silently
+/// switching the pass off.
+#[must_use]
+pub fn resolve_clone_max_age_hours(config: &ScratchReclaimConfig) -> u64 {
+    std::env::var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or(config.clone_max_age_hours)
+        .unwrap_or(DEFAULT_CLONE_MAX_AGE_HOURS)
+}
+
+/// Resolve the idle window (hours) after which an already tree-evicted
+/// private clone is removed whole, `.git` included (#16145) — precedence
+/// **env > config > default(720)**. A resolved `0` disables the removal.
+#[must_use]
+pub fn resolve_clone_remove_after_hours(config: &ScratchReclaimConfig) -> u64 {
+    std::env::var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or(config.clone_remove_after_hours)
+        .unwrap_or(DEFAULT_CLONE_REMOVE_AFTER_HOURS)
+}
+
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
 /// zero or unparseable env value falls through rather than disabling the
 /// anti-thrash gate.
@@ -151,6 +226,18 @@ pub fn resolve_min_interval_secs(config: &ScratchReclaimConfig) -> u64 {
     crate::env_flag::env_positive(SCRATCH_RECLAIM_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_SCRATCH_MIN_INTERVAL_SECS)
+}
+
+/// Resolve dry-run mode for [`crate::scratch_root_reaper::run_for`].
+/// The environment overrides config and the default is preview. An invalid
+/// environment value also selects preview.
+#[must_use]
+pub fn resolve_dry_run(config: &ScratchReclaimConfig) -> bool {
+    match std::env::var(SCRATCH_RECLAIM_DRY_RUN_ENV) {
+        Ok(v) => !crate::env_flag::parse_falsy(&v),
+        Err(std::env::VarError::NotPresent) => config.dry_run.unwrap_or(true),
+        Err(std::env::VarError::NotUnicode(_)) => true,
+    }
 }
 
 // ============================================================================
@@ -550,19 +637,107 @@ mod tests {
         let config = ScratchReclaimConfig::default();
         assert!(resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), DEFAULT_SCRATCH_MAX_AGE_HOURS);
+        assert_eq!(resolve_clone_max_age_hours(&config), DEFAULT_CLONE_MAX_AGE_HOURS);
+        assert_eq!(resolve_clone_remove_after_hours(&config), DEFAULT_CLONE_REMOVE_AFTER_HOURS);
         assert_eq!(resolve_min_interval_secs(&config), DEFAULT_SCRATCH_MIN_INTERVAL_SECS);
     }
 
     #[test]
+    #[serial]
     fn test_resolve_config_overrides_defaults() {
         let config = ScratchReclaimConfig {
             enabled: Some(false),
             max_age_hours: Some(6),
+            clone_max_age_hours: Some(72),
+            clone_remove_after_hours: Some(48),
             min_interval_secs: Some(60),
+            dry_run: None,
         };
         assert!(!resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), 6);
+        assert_eq!(resolve_clone_max_age_hours(&config), 72);
+        assert_eq!(resolve_clone_remove_after_hours(&config), 48);
         assert_eq!(resolve_min_interval_secs(&config), 60);
+
+        std::env::set_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV, "24");
+        assert_eq!(resolve_clone_max_age_hours(&config), 24);
+        std::env::remove_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV);
+
+        std::env::set_var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV, " 96 ");
+        assert_eq!(resolve_clone_remove_after_hours(&config), 96);
+        std::env::remove_var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV);
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+        std::fs::write(
+            tmp.path().join(".loom/config.json"),
+            r#"{"autonomous":{"worktreeReaper":{"scratchReclaim":{"cloneMaxAgeHours":48,"cloneRemoveAfterHours":240}}}}"#,
+        )
+        .unwrap();
+        let parsed = read_scratch_reclaim_config(tmp.path());
+        assert_eq!(parsed.clone_max_age_hours, Some(48));
+        assert_eq!(resolve_clone_max_age_hours(&parsed), 48);
+        assert_eq!(parsed.clone_remove_after_hours, Some(240));
+        assert_eq!(resolve_clone_remove_after_hours(&parsed), 240);
+    }
+
+    /// #16145: `0` is the off switch for both clone windows, through config
+    /// and through the environment alike — never folded back to the default.
+    #[test]
+    #[serial]
+    fn test_resolve_zero_disables_each_clone_window() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV,
+            SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV,
+        ]);
+        let config = ScratchReclaimConfig {
+            clone_max_age_hours: Some(0),
+            clone_remove_after_hours: Some(0),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_clone_max_age_hours(&config), 0);
+        assert_eq!(resolve_clone_remove_after_hours(&config), 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+        std::fs::write(
+            tmp.path().join(".loom/config.json"),
+            r#"{"autonomous":{"worktreeReaper":{"scratchReclaim":{"cloneMaxAgeHours":0,"cloneRemoveAfterHours":0}}}}"#,
+        )
+        .unwrap();
+        let parsed = read_scratch_reclaim_config(tmp.path());
+        assert_eq!(resolve_clone_max_age_hours(&parsed), 0);
+        assert_eq!(resolve_clone_remove_after_hours(&parsed), 0);
+
+        let defaults = ScratchReclaimConfig::default();
+        std::env::set_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV, "0");
+        std::env::set_var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV, "0");
+        assert_eq!(resolve_clone_max_age_hours(&defaults), 0);
+        assert_eq!(resolve_clone_remove_after_hours(&defaults), 0);
+        std::env::remove_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV);
+        std::env::remove_var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV);
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_dry_run_env_overrides_config() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[SCRATCH_RECLAIM_DRY_RUN_ENV]);
+        let preview = ScratchReclaimConfig::default();
+        let live = ScratchReclaimConfig {
+            dry_run: Some(false),
+            ..ScratchReclaimConfig::default()
+        };
+        assert!(resolve_dry_run(&preview));
+        assert!(!resolve_dry_run(&live));
+
+        for value in ["0", " FaLsE ", "no", "off"] {
+            std::env::set_var(SCRATCH_RECLAIM_DRY_RUN_ENV, value);
+            assert!(!resolve_dry_run(&preview), "explicit live override {value:?}");
+        }
+        for value in ["1", "true", "yes", "on", "", "invalid"] {
+            std::env::set_var(SCRATCH_RECLAIM_DRY_RUN_ENV, value);
+            assert!(resolve_dry_run(&live), "preview with override {value:?}");
+        }
     }
 
     // ===================================================================

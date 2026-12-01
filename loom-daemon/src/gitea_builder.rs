@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::comment_trust::{allowlist_from_config, trusted_by, Author};
-use crate::forge_check_claim::{classify_claim_labels, lease_leg, LabelLeg, LeaseLeg, LeaseRow};
+use crate::forge_check_claim::{
+    classify_claim_labels_with_body, lease_leg, LabelLeg, LeaseLeg, LeaseRow,
+};
 use crate::forge_cmd::GiteaConfig;
 use crate::parent_link::{parent_marker, split_state_from_children, SplitState};
 use crate::worktree_ops::gh::{
@@ -117,7 +119,7 @@ impl Repository {
             .iter()
             .map(|l| Ok(string(l, "name")?.to_owned()))
             .collect::<Result<Vec<_>>>()?;
-        Ok(classify_claim_labels(&labels, owned))
+        Ok(classify_claim_labels_with_body(&labels, owned, Some(body(&row)?)))
     }
 
     /// The same pull listing supplies both PR legs. Inspect promotion history
@@ -235,10 +237,14 @@ impl Repository {
         ttl: f64,
         allow_own_sweep: bool,
     ) -> Result<LeaseLeg> {
-        // The issue comments endpoint is unpaginated in Gitea 1.24.
+        // Measured on gitea/gitea 1.24.0, 1.24.6 and 1.24.7 (2026-11-30): one
+        // read answers every comment (61 posted, 61 rows) and `limit`/`page`
+        // are ignored — page 2 repeats the whole listing, so walking it would
+        // fail on the overlap — while `X-Total-Count` is the full count on
+        // every answer. A read without it cannot be told from a truncated one.
         let (response, count) = self.get(&format!("issues/{issue}/comments"))?;
         let comments = response.as_array().context("expected issue comments")?;
-        ensure!(count.is_none_or(|n| n == comments.len()), "incomplete issue comments");
+        ensure!(count == Some(comments.len()), "incomplete issue comments");
         let mut rows = Vec::new();
         for row in comments {
             let body = row["body"].as_str().context("missing comment body")?;

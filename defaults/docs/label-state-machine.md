@@ -228,6 +228,7 @@ the migration table in `priority-model.md`.
 | Champion (promotion) | A proposal's only recurring finding is an open dependency | `loom:blocked` + one park record per blocker (#11860, #11861) — Step 4 `park-record apply --blocked-by` |
 | Curator / Builder / Doctor / Judge | Encounters work that needs a ruling or a human's hands | `loom:operator` (#11795) — "Routing to a human" above |
 | Daemon (the per-head bound, #15967) | A PR's no-change review passes at one head (Judge without a verdict, Doctor without a change) reach `rework.noChangePassesPerHead`; `lease pr release` / `reap` writes the evidence comment and the label | `loom:operator` — `lease-record.md` § "The per-head bound"; lifted by a new head, a CI state change, `backstop-clear` or a human |
+| Daemon (the repo-level breaker, #15971) | ≥ `rework.reviewLaneParkHolds` open PRs of a repo whose `main` reads red carry the per-head bound's hold for one cause (an equal `ci=` token); the step gather files one issue per cause, marked `<!-- loom:review-lane-parked ci=<token> -->`, and parks the repo's Judge and Doctor steps | `loom:operator` on one repo-level issue — `hyperparameters.md` § "The repo-level breaker"; closed by the daemon when the cause stops tripping, or by a human to draw the lane again for that token |
 | Human | Applies the label directly to any issue or PR | Always available |
 
 ## Champion's PR holds (#11861)
@@ -549,9 +550,22 @@ that is meant to stay open with no finite deliverable. It must be a line by
 itself outside any code fence; a quoted or inline mention does not count.
 Champion's Priority 2 discovery skips it and `champion-issue-promo.md` treats it
 as `ALREADY_ROUTED`, so no rejection is counted and it never reaches the N=2
-escalation; Curator leaves it as found. Remove the marker to restore normal
-evaluation. It does not suppress a human-filed `loom:operator` decision.
+escalation; Curator leaves it as found; the step classifier never draws it
+(#13244); Builder's finding-work queries filter it out and `forge check-claim`
+refuses it with the never-overridable `TRACKER` token (#16137), so a tracker
+that has picked up `loom:issue` costs no Builder session either way. Remove the
+marker to restore normal evaluation. It does not suppress a human-filed
+`loom:operator` decision.
 `loom:needs-capability` waits need no marker: the registry `hold` set covers them.
+
+The daemon's own restore writers do not re-arm `loom:issue` on a tracker
+(#16162): the claim release, the quarantine release, the no-op hold lift, the
+claim reconciliation's reclaim and the startup quarantine reconciliation each
+lift their own label and skip the re-add, logging one line that names the
+writer (site, issue, repo) and says it is NOT re-adding `loom:issue`. A body
+those writers could not read fails open to the re-add. Not covered:
+`check-promotion-landed.sh` `--apply`, `curation-complete`'s `points:N`, and
+any `gh api` write by a role or a human.
 
 ### Capability marker (`<!-- loom:capability=<name> -->`, #6885/#6892)
 
@@ -976,10 +990,12 @@ that applied it. A human can also remove `loom:blocked` by hand; the next no-op 
 a fresh streak.
 
 **Holds applied before #12024** sit on `loom:operator` with the notice above.
-The daemon no longer lifts them (it never removes `loom:operator`); move them
-with `loom-daemon labels migrate --holds` (dry run, then `--apply`), which
-swaps `loom:operator` for the park record and `loom:blocked`; a daemon then
-adopts and releases them as above. See
+The daemon no longer lifts them: it removes `loom:operator` only for its own
+per-head PR hold (#15967, [`lease-record.md`](lease-record.md) § "The
+per-head bound"), never for an issue hold or a hold another caller applied;
+move them with `loom-daemon labels migrate --holds` (dry run, then `--apply`),
+which swaps `loom:operator` for the park record and `loom:blocked`; a daemon
+then adopts and releases them as above. See
 [Migrating the holds a role applied](#migrating-the-holds-a-role-applied-11861).
 
 ## Partial-increment remainder hold (#9264)

@@ -139,6 +139,10 @@ pub(super) struct IssueSnapshot {
     pub(super) linked_pr: String,
     /// `(reference, state)` per dependency the body names.
     pub(super) dependencies: Vec<(String, String)>,
+    /// The issue body the same read produced. Not part of the fingerprint
+    /// (a body matters through its dependencies); it is what the release
+    /// hands the tracker guard before restoring `loom:issue` (#16162).
+    pub(super) body: String,
 }
 
 impl IssueSnapshot {
@@ -237,6 +241,7 @@ mod tests {
             comments: vec!["1:2026-10-01T00:00:00Z".into()],
             linked_pr: "none".into(),
             dependencies: vec![("o/r#5".into(), "open".into())],
+            body: String::new(),
         }
     }
 

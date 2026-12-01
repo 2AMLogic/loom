@@ -79,7 +79,12 @@ caller-supplied set) plus the caller's wall-clock window:
 - **A sweep**: the workspace root *and* that issue's own worktree — a sibling
   issue's worktree is excluded, so two concurrent sweeps in one workspace never
   fold each other in (the window alone cannot separate them).
-- **A role tick**: the workspace root alone; a tick never gets a worktree.
+- **A role tick**: the workspace root alone; a tick never gets a worktree —
+  unless its own output names session ids (#16148), which then key the read
+  exactly as a step's do: the runner reads back the bytes the tick appended
+  to the per-role log after its own header (the Codex banner, #14664; the
+  OpenCode `sessionID`s), so a session that ran under another directory is
+  still the tick's.
 - **A step** (#14048): the exact session ids the step's own log names, when it
   names any — OpenCode's event stream carries `sessionID` on every event and
   Codex prints a `session id: <uuid>` banner, both captured in the step's
@@ -104,7 +109,12 @@ caller-supplied set) plus the caller's wall-clock window:
     (Curator, Builder, `champion_promote`) covers the workspace root *and*
     that issue's own worktree; a PR-keyed step (Judge, Doctor,
     `champion_merge`) covers the workspace root alone. An OpenCode or Codex
-    step that finds nothing there reports `no_session_id`.
+    step that finds nothing there reports `no_session_id` — unless its own
+    output shows that no model session started at all (#16148): an event
+    stream that was legible and named no session reports
+    `no_model_session` instead, so a tick that legitimately ran no model no
+    longer reads as "usage missing". An output that could not be read, or a
+    stream this code cannot parse, keeps the unknown `no_session_id`.
   - **Claude step.** The token match consults neither the step log nor a
     directory: the daemon scans the workspace's Claude project transcripts in
     the step's window and keeps a session only when its head names the role
@@ -217,7 +227,11 @@ and its `pi-ai` dependency (no fleet host had a captured run to survey):
 Each dispatch is selected by the caller's window over each message's own
 timestamp; each row keeps the exact session `id` from the stream's `session`
 header. Verify or backfill with `loom-daemon pi-usage --directory <root> --issue
-<N> [--messages] [--json]` (or `--role <role>`).
+<N> [--messages] [--json]` (or `--role <role>`). A step-dispatched session's own
+log (the "Pi step" source above) is read with `--role <step-role> --step <item>`
+— `--role builder --step 16164` reads `step-builder-16164.log` — where
+`<step-role>` is one of `curator`, `champion_promote`, `builder`, `judge`,
+`doctor`, `champion_merge` (#16265).
 
 **`tap_usage` reads the same shape (#8934).** It used to look for the counters on
 the `message_end` event itself rather than at `message.usage`, so a real Pi run

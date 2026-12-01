@@ -27,11 +27,22 @@ use crate::worktree_reaper::{self, WorktreeReaperConfig};
 use serial_test::serial;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
+use std::time::SystemTime;
 
 const BRANCH: &str = "feature/issue-42";
 const ISSUE_WT: &str = ".loom/worktrees/issue-42";
 const JUDGE_WT: &str = ".loom/worktrees/pr-9";
 const MERGED_AT: &str = "2026-11-21T10:00:00Z";
+
+/// When the merged PR's own worktrees got their sentinel: the day before
+/// the merge, so the created-after-merge gate (#15959) reads them as
+/// predating it — what a Builder's and a Judge's checkout of a merged PR are.
+fn before_merge() -> SystemTime {
+    chrono::DateTime::parse_from_rfc3339("2026-11-20T08:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into()
+}
 
 /// The env the code under test reads, cleared for the test's lifetime.
 fn clean_env() -> EnvGuard {
@@ -173,15 +184,50 @@ esac
         root
     }
 
-    /// The Builder's managed `issue-42` worktree on the merged branch.
+    /// The `.loom-managed` sentinel, dated `when` (#15959: the cleanup's
+    /// created-after-merge gate dates it against the merge).
+    fn write_sentinel(wt: &Path, when: SystemTime) {
+        let sentinel = wt.join(".loom-managed");
+        std::fs::write(&sentinel, "test").unwrap();
+        std::fs::File::open(&sentinel)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// The Builder's managed `issue-42` worktree on the merged branch: the
+    /// merged PR's own checkout, its sentinel dated the day before the merge.
     fn issue_worktree(&self, root: &Path) -> PathBuf {
         let wt = root.join(ISSUE_WT);
         git(root, &["worktree", "add", "-q", wt.to_str().unwrap(), BRANCH]);
-        std::fs::write(wt.join(".loom-managed"), "test").unwrap();
+        Self::write_sentinel(&wt, before_merge());
         wt
     }
 
-    /// The Judge's managed `pr-9` review worktree (#6264), detached at head.
+    /// The #15959 shape: a managed `issue-42` worktree created AFTER the
+    /// merge by the next increment's Builder — a fresh checkout of
+    /// `origin/main` (which already contains the merged head), clean, its
+    /// sentinel dated now.
+    fn fresh_issue_worktree(&self, root: &Path) -> PathBuf {
+        let wt = root.join(ISSUE_WT);
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "next-42",
+                wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        Self::write_sentinel(&wt, SystemTime::now());
+        wt
+    }
+
+    /// The Judge's managed `pr-9` review worktree (#6264), detached at head:
+    /// the merged PR's own, its sentinel dated the day before the merge.
     fn judge_worktree(&self, root: &Path) -> PathBuf {
         let wt = root.join(JUDGE_WT);
         git(
@@ -195,7 +241,7 @@ esac
                 &self.head,
             ],
         );
-        std::fs::write(wt.join(".loom-managed"), "test").unwrap();
+        Self::write_sentinel(&wt, before_merge());
         wt
     }
 
@@ -258,6 +304,8 @@ fn script_cleanup(fx: &Fixture, root: &Path) {
         preserve_env: false,
         worktree_path_override: String::new(),
         remove_ignored: false,
+        // merge-pr.sh passes the forge's merged_at when it has one (#15959).
+        merged_at: Some(MERGED_AT.into()),
     };
     let facts = cleanup::Facts {
         close_targets: Some("42\n".into()),
@@ -483,7 +531,7 @@ fn a_branch_discovered_worktree_gets_the_same_disposition() {
         let root = fx.workspace(label);
         let found = fx.base().join(format!("{label}-elsewhere"));
         git(&root, &["worktree", "add", "-q", found.to_str().unwrap(), BRANCH]);
-        std::fs::write(found.join(".loom-managed"), "test").unwrap();
+        Fixture::write_sentinel(&found, before_merge());
         (root, found)
     };
     let (observed, observed_wt) = place("observed-found");
@@ -692,4 +740,76 @@ fn a_failed_removal_keeps_the_merge_record_and_writes_no_false_ledger_line() {
     assert!(stray.is_empty(), "a temp record was left behind: {stray:?}");
     // The branch is still checked out in the locked worktree, so it stays.
     assert_eq!(git(&root, &["rev-parse", BRANCH]), fx.head);
+}
+
+// ---------------------------------------------------------------------------
+// #15959: a worktree created after the merge
+// ---------------------------------------------------------------------------
+
+#[test]
+#[serial]
+fn a_worktree_created_after_the_merge_survives_the_observed_merge() {
+    // The reported shape, against the production host: the next increment's
+    // Builder re-created `.loom/worktrees/issue-42` AFTER PR #9 merged — a
+    // fresh, clean checkout of `origin/main` whose HEAD already contains the
+    // merged head — and the tick replays PR #9's cleanup over it.
+    let _env = clean_env();
+    let fx = Fixture::new();
+    let observed = fx.workspace("fresh-observed");
+    let fresh = fx.fresh_issue_worktree(&observed);
+    // The merged PR's own Judge review worktree beside it: the pass really
+    // runs here, and the gate is surgical.
+    let judge = fx.judge_worktree(&observed);
+    let scripted = fx.workspace("fresh-scripted");
+    let script_fresh = fx.fresh_issue_worktree(&scripted);
+    let script_judge = fx.judge_worktree(&scripted);
+
+    tick(&fx, &observed);
+    script_cleanup(&fx, &scripted);
+
+    for (root, wt, review) in [
+        (&observed, &fresh, &judge),
+        (&scripted, &script_fresh, &script_judge),
+    ] {
+        assert!(wt.is_dir(), "the fresh worktree was removed");
+        assert!(
+            git(root, &["worktree", "list", "--porcelain"]).contains("issue-42"),
+            "the fresh worktree was unregistered"
+        );
+        // Still at `origin/main`'s tip — the merge commit, not the merged head.
+        assert_eq!(git(wt, &["rev-parse", "HEAD"]), git(root, &["rev-parse", "origin/main"]));
+        assert_ne!(git(wt, &["rev-parse", "HEAD"]), fx.head);
+        assert!(!review.exists(), "the merged PR's own review worktree survived");
+    }
+    // Only the review worktree was ledgered, by each caller's own name.
+    assert_eq!(mechanisms(&observed), ["merge_observation"]);
+    assert_eq!(mechanisms(&scripted), ["merge-pr.sh"]);
+    // Preserving is a finished disposition: the record completes, so no later
+    // tick replays this cleanup over the worktree again.
+    assert!(record(&observed).complete());
+    assert_eq!(
+        disposition(&observed, &[ISSUE_WT, JUDGE_WT], &[]),
+        disposition(&scripted, &[ISSUE_WT, JUDGE_WT], &[]),
+        "the two callers disposed of the fresh checkout differently"
+    );
+}
+
+#[test]
+#[serial]
+fn the_same_path_at_the_merged_head_is_removed_however_new_its_sentinel() {
+    // AC #2 / the gate's first rule: a worktree AT the merged head is the
+    // merged PR's own checkout whatever its sentinel says (a re-adoption
+    // rewrites the sentinel), and is removed exactly as before #15959.
+    let _env = clean_env();
+    let fx = Fixture::new();
+    let root = fx.workspace("at-head");
+    let wt = fx.issue_worktree(&root);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), fx.head);
+    Fixture::write_sentinel(&wt, SystemTime::now());
+
+    tick(&fx, &root);
+
+    assert!(!wt.exists(), "the merged PR's own worktree survived");
+    assert_eq!(mechanisms(&root), ["merge_observation"]);
+    assert!(record(&root).complete());
 }

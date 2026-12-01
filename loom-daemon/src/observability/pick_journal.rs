@@ -106,8 +106,9 @@ pub enum JournalEntry {
         head_sha: Option<String>,
     },
     /// A write a daemon subcommand made with its own forge calls, which the
-    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`)
-    /// and `operator-decision apply` (`escalated`). `by` names the command.
+    /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`),
+    /// `operator-decision apply` (`escalated`) and `forge doctor-handback`
+    /// (`handed_back`, #16102). `by` names the command.
     Applied {
         at: DateTime<Utc>,
         number: u32,
@@ -115,7 +116,9 @@ pub enum JournalEntry {
         action: String,
         by: String,
         /// The head the write was made against, when the caller knew it
-        /// (`forge verdict-labels --sha`, #12362).
+        /// (`forge verdict-labels --sha`, #12362), or the head `pulls/{pr}`
+        /// reported once `forge doctor-handback` confirmed the PR is at the
+        /// pushed SHA (#16102).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_sha: Option<String>,
     },
@@ -505,7 +508,14 @@ where
     let Some(role) = crate::pr_planning::PrRole::from_name(role) else {
         return;
     };
-    let Ok(rows) = fetch(role) else { return };
+    let rows = match fetch(role) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // #16179: a failed read is named on the tick's record, not silent.
+            crate::observability::pick_decision::record_serving_queue_failure(&e.to_string());
+            return;
+        }
+    };
     // The PATH the agent will receive: its own override, else the daemon's.
     let path_env = env_of("PATH").unwrap_or_else(|| std::env::var_os("PATH"));
     append_to(
@@ -666,13 +676,9 @@ fn is_marker(line: &str) -> bool {
 /// token; `champion-targeted.md` step 1, #13200). A local read; `None` when
 /// there is none.
 fn champion_pin_head(number: u32) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+    let common = crate::git_utils::git_common_dir(Path::new("."))?;
     // The shell side hashes `git rev-parse ... | sha256sum`: the path plus a newline.
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common = common.to_string_lossy();
     let key = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(format!("{common}\n").as_bytes()))[..12].to_string()
@@ -781,6 +787,21 @@ pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_
             head_sha: head_sha.filter(|s| !s.is_empty()).map(str::to_string),
         });
     }
+}
+
+/// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
+pub const DOCTOR_HANDBACK_BY: &str = "doctor-handback";
+
+/// The `action` of the hand-back write `forge doctor-handback` journals
+/// (#16102).
+pub const HANDED_BACK_ACTION: &str = "handed_back";
+
+/// Journal a Doctor hand-back on PR `pr` (#16102): `head_sha` is the head
+/// `pulls/{pr}` reported once the hand-back confirmed the PR is at the pushed
+/// SHA, so the Doctor step's record names the repaired head. A no-op outside
+/// a journaled run; makes no forge call.
+pub fn record_handback(pr: u64, head_sha: &str) {
+    record_applied_at(pr, true, HANDED_BACK_ACTION, DOCTOR_HANDBACK_BY, Some(head_sha));
 }
 
 /// Journal a successful Champion merge lease release only in the journal

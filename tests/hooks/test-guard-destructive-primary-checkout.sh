@@ -6,6 +6,17 @@
 # the only one in scope (an independent repository is allowed); without a
 # usable value the guard fails closed and denies any primary checkout.
 #
+# #15505: the same mutation inside a live command substitution (`$(...)` or
+# backticks) is denied too — its body is a command that runs in the parent's
+# cwd — while inert text (single-quoted, backslash-escaped, quoted-delimiter
+# heredoc body) and read-only captures stay allowed.
+#
+# #15523: a guarded command that does not start its segment (after a shell
+# keyword or a command launcher) is denied too, and a `cd` inside a heredoc
+# body, a `( ... )` group, a pipeline element, a backgrounded list or a
+# substitution -- also one that spans lines -- moves only the commands that
+# really run after it in that same shell environment.
+#
 # Usage: ./tests/hooks/test-guard-destructive-primary-checkout.sh
 
 set -euo pipefail
@@ -15,6 +26,13 @@ set -euo pipefail
 # Hermetic: a dispatched sweep exports these; the "operator session" cases need them unset.
 unset LOOM_SWEEP_ID LOOM_WORKTREE_PATH
 AGENT="LOOM_SWEEP_ID=step-builder-1-1"
+
+# Hermetic too (#15499): with a usable LOOM_WORKSPACE the guard also protects
+# every root the machine workspace registry lists, reading $LOOM_WORKSPACES_PATH
+# — else the operator's real ~/.loom/workspaces.json. Point it at a scratch
+# file so no case ever consults the real one; the #15499 block writes entries.
+PC_REGISTRY_DIR=$(mktemp -d 2>/dev/null)
+export LOOM_WORKSPACES_PATH="$PC_REGISTRY_DIR/workspaces.json"
 
 echo -e "${YELLOW}--- Primary-checkout mutation guard (#13589) ---${NC}"
 
@@ -97,6 +115,394 @@ if echo "$PC_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep 
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: deny names worktree.sh and the toggle: $PC_OUT"
 fi
+
+# --- DENY (#15505): the mutation inside a LIVE command substitution ---
+# `$( ... )` and backticks run their body as a command, in a subshell that has
+# the parent's cwd, wherever they sit. Single-quoted literals below need no
+# escaping and cannot run anything while this suite loads.
+assert_deny_env "substitution inside double quotes: echo (git commit) in primary is denied" "$AGENT" \
+    'echo "$(git commit -m z)"' "$PC_REPO"
+assert_deny_env "unquoted substitution after echo in primary is denied" "$AGENT" \
+    'echo $(git commit -m z)' "$PC_REPO"
+assert_deny_env "assignment capture x=(git commit) in primary is denied" "$AGENT" \
+    'x=$(git commit -m z)' "$PC_REPO"
+assert_deny_env "backtick substitution inside double quotes in primary is denied" "$AGENT" \
+    'echo "`git commit -m z`"' "$PC_REPO"
+assert_deny_env "backtick substitution with an inner quoted argument in primary is denied" "$AGENT" \
+    'echo "`git commit -m "a b"`"' "$PC_REPO"
+assert_deny_env "substitution at top level in primary is denied" "$AGENT" \
+    '$(git commit -m z)' "$PC_REPO"
+assert_deny_env "substitution holding git checkout <branch> in primary is denied" "$AGENT" \
+    'echo "$(git checkout other)"' "$PC_REPO"
+assert_deny_env "substitution holding gh pr checkout in primary is denied" "$AGENT" \
+    'echo "$(gh pr checkout 7)"' "$PC_REPO"
+assert_deny_env "substitution as an if-condition in primary is denied" "$AGENT" \
+    'if $(git commit -m z); then echo y; fi' "$PC_REPO"
+assert_deny_env "nested substitution in primary is denied" "$AGENT" \
+    'echo "$(echo "$(git commit -m z)")"' "$PC_REPO"
+assert_deny_env "a substitution earlier on the line survives an arithmetic expansion later on it" "$AGENT" \
+    'x=$(git checkout other); y=$(( $(printf 1) + 1 ))' "$PC_REPO"
+assert_deny_env "single quotes inside double quotes are literal, so the substitution is live" "$AGENT" \
+    "echo \"note '\$(git commit -m z)'\"" "$PC_REPO"
+assert_deny_env "substitution with git -C <primary> commit from a worktree cwd is denied" "$AGENT" \
+    "echo \"\$(git -C $PC_REPO commit -m z)\"" "$PC_WT"
+
+# The body runs in the cwd in effect WHERE it appears, and its own cd stays in
+# the subshell.
+assert_deny_env "cd <primary> then a substitution, from a worktree cwd, is denied" "$AGENT" \
+    "cd $PC_REPO && echo \"\$(git commit -m z)\"" "$PC_WT"
+assert_deny_env "cd <worktree> then a substitution that cd's to <primary> is denied" "$AGENT" \
+    "cd $PC_WT && echo \"\$(cd $PC_REPO && git commit -m z)\"" "$PC_REPO"
+assert_deny_env "cd <worktree> then a substitution with git -C <primary> is denied" "$AGENT" \
+    "cd $PC_WT && echo \"\$(git -C $PC_REPO commit -m z)\"" "$PC_REPO"
+assert_deny_env "a cd inside a body that shares its line with the mutation is kept" "$AGENT" \
+    "cd $PC_WT && echo \"\$(cd $PC_REPO && git commit -m z)\"" "$PC_WT"
+
+# Heredoc bodies: a QUOTED delimiter makes the body literal; an unquoted one
+# does not (the shell expands it, even inside single quotes in the body).
+PC_NL=$'\n'
+PC_TAB=$'\t'
+assert_deny_env "substitution in an unquoted-delimiter heredoc body is denied" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "single-quoted substitution in an unquoted-delimiter heredoc body is denied" "$AGENT" \
+    "cat <<EOF${PC_NL}x='\$(git commit -m z)'${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "a substitution after a quoted heredoc closes is live again" "$AGENT" \
+    "cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF${PC_NL}echo \"\$(git commit -m z)\"" "$PC_REPO"
+
+# --- ALLOW controls (#15505): inert text and read-only captures ---
+assert_allow_env "read-only capture x=(git rev-parse HEAD) in primary is allowed" "$AGENT" \
+    'x=$(git rev-parse HEAD)' "$PC_REPO"
+assert_allow_env "read-only capture echo (git status) in primary is allowed" "$AGENT" \
+    'echo "$(git status)"' "$PC_REPO"
+assert_allow_env "read-only capture echo (git log -1) in primary is allowed" "$AGENT" \
+    'echo "$(git log -1)"' "$PC_REPO"
+assert_allow_env "read-only backtick capture in primary is allowed" "$AGENT" \
+    'x=`git rev-parse HEAD`' "$PC_REPO"
+assert_allow_env "read-only capture holding a pipe into a non-git command is allowed" "$AGENT" \
+    'echo "$(git log --oneline | grep commit)"' "$PC_REPO"
+assert_allow_env "a left shift in an arithmetic expansion does not open a heredoc" "$AGENT" \
+    "x=\$(( 1 << shift ))${PC_NL}echo '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "single-quoted substitution text is inert" "$AGENT" \
+    "echo '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "single-quoted backtick text is inert" "$AGENT" \
+    "echo '\`git commit -m z\`'" "$PC_REPO"
+assert_allow_env "backslash-escaped substitution in double quotes is inert" "$AGENT" \
+    'echo "\$(git commit -m z)"' "$PC_REPO"
+assert_allow_env "git commit -m (date) inside a worktree is allowed" "$AGENT" \
+    "git commit -m \"\$(date)\"" "$PC_WT"
+assert_allow_env "cd <worktree> then a substitution runs in the worktree and is allowed" "$AGENT" \
+    "cd $PC_WT && echo \"\$(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "substitution in a quoted-delimiter heredoc body is inert" "$AGENT" \
+    "cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "substitution in a dash-form quoted-delimiter heredoc body is inert" "$AGENT" \
+    "cat <<-'EOF'${PC_NL}${PC_TAB}x=\$(git commit -m z)${PC_NL}${PC_TAB}EOF" "$PC_REPO"
+assert_allow_env "body-comment heredoc idiom with inert text, then nothing chained, is allowed" "$AGENT" \
+    "gh pr comment 7 --body \"\$(cat <<'EOF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF${PC_NL})\"" "$PC_REPO"
+assert_allow_env "multi-line single-quoted example text is inert" "$AGENT" \
+    "printf '%s\\n' 'Example:${PC_NL}x=\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "an escaped apostrophe inside an ANSI-C string does not end it" "$AGENT" \
+    "printf '%s\\n' \$'can\\'t run \$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "a here-string operator is not a heredoc opener" "$AGENT" \
+    "cat <<<word${PC_NL}printf '%s\\n' '\$(git commit -m z)'" "$PC_REPO"
+assert_allow_env "a backslash-quoted heredoc delimiter makes a quoted heredoc" "$AGENT" \
+    "cat <<\\EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "a partly quoted heredoc delimiter makes a quoted heredoc" "$AGENT" \
+    "cat <<E'OF'${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "a quoted heredoc delimiter containing a dash is read whole" "$AGENT" \
+    "cat <<'END-DOC'${PC_NL}x=\$(git commit -m z)${PC_NL}END-DOC" "$PC_REPO"
+assert_allow_env "a heredoc data line with a trailing blank is not the terminator" "$AGENT" \
+    "cat <<'EOF'${PC_NL}EOF ${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "two quoted heredocs on one command: example in the second body" "$AGENT" \
+    "cat <<'A' <<'B'${PC_NL}one${PC_NL}A${PC_NL}x=\$(git commit -m z)${PC_NL}B" "$PC_REPO"
+assert_deny_env "live substitution after a multi-line single-quoted argument is still denied" "$AGENT" \
+    "printf '%s\\n' 'a${PC_NL}b'${PC_NL}x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "live substitution after a closed ANSI-C string is still denied" "$AGENT" \
+    "printf '%s\\n' \$'a\\'b'; x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "unquoted heredoc after a here-string keeps its live substitution" "$AGENT" \
+    "cat <<<word <<EOF${PC_NL}x=\$(git commit -m z)${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "second heredoc is unquoted: its live substitution is denied" "$AGENT" \
+    "cat <<'A' <<B${PC_NL}one${PC_NL}A${PC_NL}x=\$(git commit -m z)${PC_NL}B" "$PC_REPO"
+assert_allow_env "operator session substitution (no agent env) is untouched" "" \
+    'x=$(git commit -m z)' "$PC_REPO"
+
+# --- #15523 gap 1: a guarded command that does not START its segment ---
+# The resolver judged a segment by its first word, so `then git commit -m z`
+# and `timeout 5 git commit -m z` were no record at all, and each of them
+# parks the primary checkout exactly as the bare form does. The command word
+# is looked for past the shell keywords and the command launchers -- with the
+# options those carry -- from the one list index_mutation_unisolated() skips
+# by (cmd_is_prefix). A process substitution runs its body like a command
+# substitution does. Every primary row has a worktree control.
+assert_deny_env "git commit after if/then in primary is denied" "$AGENT" \
+    "if true; then git commit -m z; fi" "$PC_REPO"
+assert_deny_env "git commit after else in primary is denied" "$AGENT" \
+    "if false; then echo n; else git commit -m z; fi" "$PC_REPO"
+assert_deny_env "git commit in a for loop body in primary is denied" "$AGENT" \
+    "for f in a; do git commit -m z; done" "$PC_REPO"
+assert_deny_env "git commit in a while loop body in primary is denied" "$AGENT" \
+    "while true; do git commit -m z; break; done" "$PC_REPO"
+assert_deny_env "negated git commit in primary is denied" "$AGENT" "! git commit -m z" "$PC_REPO"
+assert_deny_env "time git commit in primary is denied" "$AGENT" "time git commit -m z" "$PC_REPO"
+assert_deny_env "time -p git commit in primary is denied" "$AGENT" "time -p git commit -m z" "$PC_REPO"
+assert_deny_env "nohup git commit in primary is denied" "$AGENT" "nohup git commit -m z" "$PC_REPO"
+assert_deny_env "command git commit in primary is denied" "$AGENT" "command git commit -m z" "$PC_REPO"
+assert_deny_env "nice -n 10 git commit in primary is denied" "$AGENT" "nice -n 10 git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 git commit in primary is denied" "$AGENT" "timeout 5 git commit -m z" "$PC_REPO"
+assert_deny_env "timeout --signal=TERM 5s git commit in primary is denied" "$AGENT" \
+    "timeout --signal=TERM 5s git commit -m z" "$PC_REPO"
+assert_deny_env "env -u K V=1 git commit in primary is denied" "$AGENT" "env -u K V=1 git commit -m z" "$PC_REPO"
+assert_deny_env "sudo -u x git commit in primary is denied" "$AGENT" "sudo -u x git commit -m z" "$PC_REPO"
+assert_deny_env "sudo -E env A=1 git commit in primary is denied" "$AGENT" "sudo -E env A=1 git commit -m z" "$PC_REPO"
+assert_deny_env "xargs -I{} git commit in primary is denied" "$AGENT" "xargs -I{} git commit -m z <<< a" "$PC_REPO"
+assert_deny_env "time git switch <branch> in primary is denied" "$AGENT" "time git switch other" "$PC_REPO"
+assert_deny_env "nohup gh pr checkout in primary is denied" "$AGENT" "nohup gh pr checkout 7" "$PC_REPO"
+assert_deny_env "timeout 5 git -C <primary> commit from a worktree cwd is denied" "$AGENT" \
+    "timeout 5 git -C $PC_REPO commit -m z" "$PC_WT"
+assert_deny_env "git commit inside a process substitution in primary is denied" "$AGENT" \
+    "diff <(git commit -m z) f" "$PC_REPO"
+assert_deny_env "git commit inside an output process substitution in primary is denied" "$AGENT" \
+    "cat > >(git commit -m z)" "$PC_REPO"
+assert_deny_env "git commit in a process substitution that cd's to <primary> is denied" "$AGENT" \
+    "cd $PC_WT && diff <(cd $PC_REPO && git commit -m z) f" "$PC_WT"
+# The same shapes stay allowed inside a linked worktree.
+assert_allow_env "git commit after if/then inside a worktree is allowed" "$AGENT" \
+    "if true; then git commit -m z; fi" "$PC_WT"
+assert_allow_env "git commit in a for loop body inside a worktree is allowed" "$AGENT" \
+    "for f in a; do git commit -m z; done" "$PC_WT"
+assert_allow_env "git commit in a while loop body inside a worktree is allowed" "$AGENT" \
+    "while true; do git commit -m z; break; done" "$PC_WT"
+assert_allow_env "time git commit inside a worktree is allowed" "$AGENT" "time git commit -m z" "$PC_WT"
+assert_allow_env "nohup git commit inside a worktree is allowed" "$AGENT" "nohup git commit -m z" "$PC_WT"
+assert_allow_env "command git commit inside a worktree is allowed" "$AGENT" "command git commit -m z" "$PC_WT"
+assert_allow_env "nice -n 10 git commit inside a worktree is allowed" "$AGENT" "nice -n 10 git commit -m z" "$PC_WT"
+assert_allow_env "timeout 5 git commit inside a worktree is allowed" "$AGENT" "timeout 5 git commit -m z" "$PC_WT"
+assert_allow_env "xargs -I{} git commit inside a worktree is allowed" "$AGENT" \
+    "xargs -I{} git commit -m z <<< a" "$PC_WT"
+assert_allow_env "git commit inside a process substitution inside a worktree is allowed" "$AGENT" \
+    "diff <(git commit -m z) f" "$PC_WT"
+assert_allow_env "cd <worktree> && time git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && time git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> && timeout 5 git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && timeout 5 git commit -m z" "$PC_REPO"
+# What precedes the command word is data when it is quoted, a launcher may
+# run something else, and an interpreter argument stays out of scope (#14973).
+assert_allow_env "double-quoted text naming a keyword before git commit is inert" "$AGENT" \
+    "echo \"then git commit -m z\"" "$PC_REPO"
+assert_allow_env "single-quoted text naming a launcher before git commit is inert" "$AGENT" \
+    "echo 'timeout 5 git commit -m z'" "$PC_REPO"
+assert_allow_env "double-quoted text naming a process substitution is inert" "$AGENT" \
+    "echo \"<(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "an argument of a plain command does not become the command word" "$AGENT" \
+    "echo time git commit -m z" "$PC_REPO"
+assert_allow_env "xargs running another command is allowed" "$AGENT" \
+    "xargs -I{} echo git commit -m z <<< a" "$PC_REPO"
+assert_allow_env "read-only git behind a launcher is allowed" "$AGENT" "timeout 5 git status" "$PC_REPO"
+assert_allow_env "git commit help behind a launcher is allowed" "$AGENT" "timeout 5 git commit -h" "$PC_REPO"
+assert_allow_env "bash -c carrying git commit stays out of scope (#14973)" "$AGENT" \
+    "bash -c 'git commit -m z'" "$PC_REPO"
+
+# --- #15523 gap 2: a `cd` that is not a cd of the line ---
+# The cwd was one scalar threaded through every segment of every line, so a
+# `cd` written inside a heredoc body, a `( ... )` group or a pipeline element
+# moved the cwd of everything scanned after it: with a worktree named from
+# the primary, a false allow; with the two swapped, a false deny. The cwd now
+# belongs to a shell environment, and each of those is scanned in a scope of
+# its own that never hands its `cd` back.
+assert_deny_env "heredoc body: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "heredoc body: a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "heredoc body (dash form): a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat <<-'EOF'${PC_NL}${PC_TAB}cd $PC_WT${PC_NL}${PC_TAB}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_allow_env "heredoc body: a cd to <primary> does not move a later command (worktree)" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}EOF${PC_NL}git commit -m z" "$PC_WT"
+assert_allow_env "quoted cat document: a cd to <primary> and a checkout example are inert" "$AGENT" \
+    "cat > $PC_WT/examples.md <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}git checkout nosuchref${PC_NL}EOF" "$PC_REPO"
+# The body of an interpreter-fed heredoc keeps a scope of its own: a cd in it
+# moves the lines of that body, and nothing after the delimiter.
+assert_allow_env "bash fed a heredoc: cd <worktree> then commit in the body is allowed" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_WT${PC_NL}git commit -m z${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "bash fed an unquoted heredoc: cd <worktree> then commit in the body is allowed" "$AGENT" \
+    "bash <<EOF${PC_NL}cd $PC_WT${PC_NL}git commit -m z${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "bash fed a heredoc: its cd to <worktree> does not reach the line after the delimiter" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "bash fed a heredoc: cd <primary> then commit in the body, from a worktree, is denied" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}git commit -m z${PC_NL}EOF" "$PC_WT"
+# `( ... )` is a subshell, also across physical lines; `{ ...; }` is not.
+assert_deny_env "( ) group: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "(cd $PC_WT && echo hi); x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "( ) group: a cd to <worktree> does not move a later command" "$AGENT" \
+    "(cd $PC_WT && echo hi); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group before &&: its cd does not move the commit" "$AGENT" \
+    "(cd $PC_WT && echo hi) && git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group in an if condition: its cd does not move the commit" "$AGENT" \
+    "if (cd $PC_WT); then git commit -m z; fi" "$PC_REPO"
+assert_deny_env "( ) group spanning lines: its cd does not reach the next line" "$AGENT" \
+    "(cd $PC_WT && echo hi);${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "nested ( ) group: its cd does not reach the outer group's next line" "$AGENT" \
+    "(${PC_NL}(cd $PC_WT && echo hi)${PC_NL}git commit -m z${PC_NL})" "$PC_REPO"
+assert_allow_env "( ) group: a cd inside it moves the rest of the group" "$AGENT" \
+    "(cd $PC_WT && echo hi && git commit -m z)" "$PC_REPO"
+assert_allow_env "( ) group spanning lines: its cd moves the group's next line" "$AGENT" \
+    "(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})" "$PC_REPO"
+assert_allow_env "( ) group: a cd to <primary> does not move a later substitution (worktree)" "$AGENT" \
+    "(cd $PC_REPO && echo hi); x=\$(git commit -m z)" "$PC_WT"
+assert_allow_env "( ) group: a cd to <primary> does not move a later bare command (worktree)" "$AGENT" \
+    "(cd $PC_REPO && echo hi); git commit -m z" "$PC_WT"
+assert_allow_env "{ } is the current shell: its cd still threads to the next command" "$AGENT" \
+    "{ cd $PC_WT; }; git commit -m z" "$PC_REPO"
+assert_allow_env "{ } group: cd <worktree> then a commit after || is allowed" "$AGENT" \
+    "{ cd $PC_WT && echo hi; } || git commit -m z" "$PC_REPO"
+assert_deny_env "{ } is the current shell: its cd to <primary> threads too (worktree)" "$AGENT" \
+    "{ cd $PC_REPO; }; git commit -m z" "$PC_WT"
+# A pipeline element runs in a subshell of its own.
+assert_deny_env "pipeline element: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "cd $PC_WT | cat; x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "last pipeline element: a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat | cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_deny_env "pipeline element: a cd before && inside it does not move the commit" "$AGENT" \
+    "echo hi | cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "a cd before a pipeline still threads: its elements run in that cwd" "$AGENT" \
+    "cd $PC_WT && git commit -m z | cat" "$PC_REPO"
+assert_allow_env "pipeline element: a cd to <primary> does not move a later command (worktree)" "$AGENT" \
+    "cd $PC_REPO | cat; git commit -m z" "$PC_WT"
+# A backgrounded list is a child environment too.
+assert_deny_env "a backgrounded cd to <worktree> does not move the next command" "$AGENT" \
+    "cd $PC_WT & git commit -m z" "$PC_REPO"
+assert_deny_env "a backgrounded list: its cd does not move the command after &" "$AGENT" \
+    "cd $PC_WT && git commit & git commit -m z" "$PC_REPO"
+# A substitution body is recorded once, against the cwd of the body: the
+# segment scan no longer reads the body as commands of the line.
+assert_allow_env "cd <worktree> and commit inside a double-quoted substitution is allowed" "$AGENT" \
+    "echo \"\$(cd $PC_WT && git commit -m z)\"" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside an assignment substitution is allowed" "$AGENT" \
+    "x=\$(cd $PC_WT && git commit -m z)" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside a backtick substitution is allowed" "$AGENT" \
+    "echo \"\`cd $PC_WT && git commit -m z\`\"" "$PC_REPO"
+assert_deny_env "a cd to <worktree> and echo inside a substitution does not move the next command" "$AGENT" \
+    "echo \"\$(cd $PC_WT && echo hi)\"; git commit -m z" "$PC_REPO"
+assert_deny_env "a commit inside a cd <worktree> substitution does not cover a commit after it" "$AGENT" \
+    "echo \"\$(cd $PC_WT && git commit -m z)\"; git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside a substitution after a cd to <primary> (worktree)" "$AGENT" \
+    "cd $PC_REPO && echo \"\$(cd $PC_WT && git commit -m z)\"" "$PC_WT"
+# A substitution that spans lines runs in a scope of its own.
+assert_allow_env "multi-line substitution: cd <worktree> on its first line moves the body" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})\"" "$PC_REPO"
+assert_deny_env "multi-line substitution: cd <primary> on its first line moves the body (worktree)" "$AGENT" \
+    "x=\"\$(cd $PC_REPO &&${PC_NL}git commit -m z${PC_NL})\"" "$PC_WT"
+assert_deny_env "multi-line substitution: its cd does not reach the command after it" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})\"; git commit -m z" "$PC_REPO"
+assert_deny_env "multi-line substitution: its cd to <worktree> does not move the next line" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}echo hi)\"${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "multi-line substitution: a commit after it runs in the cwd of the line" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}echo hi)\" && git commit -m z" "$PC_REPO"
+assert_allow_env "multi-line substitution: a commit after it runs in the cwd of the line (worktree)" "$AGENT" \
+    "x=\"\$(cd $PC_REPO &&${PC_NL}echo hi)\" && git commit -m z" "$PC_WT"
+assert_allow_env "a nested multi-line substitution keeps the cd of the inner body" "$AGENT" \
+    "x=\"\$(echo \"\$(cd $PC_WT &&${PC_NL}git commit -m z)\"${PC_NL})\"" "$PC_REPO"
+assert_allow_env "unquoted heredoc body: a multi-line substitution in it keeps its own cd" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "unquoted heredoc body: a substitution's cd does not reach the line after EOF" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(cd $PC_WT && echo hi)${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+# A `cd` moves the tracked cwd only behind a keyword or a same-shell builtin:
+# behind a process launcher it is an external command and changes nothing.
+assert_allow_env "time cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "time cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "command cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "command cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "builtin cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "builtin cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> in a while condition moves the loop body" "$AGENT" \
+    "while cd $PC_WT; do git commit -m z; break; done" "$PC_REPO"
+assert_allow_env "an assignment before cd keeps the builtin" "$AGENT" \
+    "FOO=1 cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "sudo cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "sudo cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "env FOO=1 cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
+
+# --- #16138: pcm_blank() + segment trim stay linear on single-line substitution bodies ---
+PC_BLANK_AWK=$(sed -n '/^    function pcm_blank(/,/^    }$/p' "$GUARD")
+assert_pcm_blank() {
+    local desc="$1" input="$2" from="$3" to="$4" expected="$5" got
+    got=$(awk -v s="$input" -v f="$from" -v e="$to" "$PC_BLANK_AWK"'
+        BEGIN { printf "%s", pcm_blank(s, f + 0, e + 0) }
+    ')
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$expected" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc (expected '$expected', got '$got')"
+    fi
+}
+assert_pcm_blank "pcm_blank: empty range (to < from) returns input unchanged" "abcdef" 4 2 "abcdef"
+assert_pcm_blank "pcm_blank: range of length 1 blanks that byte" "abcdef" 3 3 "ab def"
+assert_pcm_blank "pcm_blank: range at start of string" "abcdef" 1 3 "   def"
+assert_pcm_blank "pcm_blank: range at end of string" "abcdef" 4 6 "abc   "
+assert_pcm_blank "pcm_blank: whole string of non-power-of-two length" "abcdefg" 1 7 "       "
+
+_pc_40k=$(printf '%*s' 40960 '' | tr ' ' a)
+_pc_blank_40k=$(awk -v body="$_pc_40k" "$PC_BLANK_AWK"'
+    BEGIN {
+        s = "pre<" body ">suf"
+        r = pcm_blank(s, 5, 4 + length(body))
+        nonsp = r; gsub(/ /, "", nonsp)
+        printf "%d:%s", length(r), nonsp
+    }
+')
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_blank_40k" == "40968:pre<>suf" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: pcm_blank: 40 KB interior range preserves length and bounds"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: pcm_blank: 40 KB interior range (got '$_pc_blank_40k')"
+fi
+
+assert_deny_env "empty substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_REPO"
+assert_allow_env "empty substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_WT"
+assert_deny_env "1-byte substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$(:)"; git commit -m z' "$PC_REPO"
+assert_deny_env "blank-padded and empty segments around substitution still deny primary commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_REPO"
+assert_allow_env "blank-padded and empty segments around substitution still allow worktree commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_WT"
+assert_deny_env "40 KB single-line substitution body before primary commit is denied (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_REPO"
+assert_allow_env "40 KB single-line substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_WT"
+
+# Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
+# pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
+# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
+# regression without flaking under CI load.
+_pc_100k=$(printf '%*s' 102400 '' | tr ' ' a)
+_pc_100k_out="$PC_REGISTRY_DIR/pcm-100k.out"
+rm -f "$_pc_100k_out"
+make_input "echo \"\$(${_pc_100k})\"; git commit -m z" "$PC_REPO" > "$PC_REGISTRY_DIR/pcm-100k.in"
+env LOOM_SWEEP_ID=step-builder-1-1 "$GUARD" < "$PC_REGISTRY_DIR/pcm-100k.in" > "$_pc_100k_out" 2>&1 &
+_pc_100k_pid=$!
+_pc_100k_timed_out=1
+for ((_pc_i = 0; _pc_i < 100; _pc_i++)); do
+    if ! kill -0 "$_pc_100k_pid" 2>/dev/null; then
+        _pc_100k_timed_out=0
+        break
+    fi
+    sleep 0.1
+done
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_100k_timed_out" -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$_pc_100k_out" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+else
+    pkill -P "$_pc_100k_pid" 2>/dev/null || true
+    kill "$_pc_100k_pid" 2>/dev/null || true
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+fi
+wait "$_pc_100k_pid" 2>/dev/null || true
+rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
+unset _pc_40k _pc_blank_40k _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
@@ -438,6 +844,412 @@ assert_deny_env "unquoted cat heredoc keeps its existing decision" "$AGENT" \
 git checkout nosuchref
 EOF" "$PC_REPO"
 
+# --- #15504: the sanctioned issue-filing and verdict-posting forms -------------
+# Same state as the #15487 block above. Every approval carries --review-started
+# and one --issue-body-sha per linked issue (judge.md, #12614), and
+# create-issue.sh is the mandated way to file (CLAUDE.md, #5047). Each new
+# allowance below is pinned by its own executable controls.
+verdict_ts=2026-01-01T00:00:00Z
+verdict_flag_doc="./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+| git commit -m x |
+EOF"
+assert_allow_env "verdict stdin with --review-started contains a commit table row" "$AGENT" "$verdict_flag_doc" "$PC_REPO"
+verdict_set_doc="./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 7=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --review-started 2026-11-30T07:03:23.880119535+00:00 --issue-body-sha 8=ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 --body-file - <<'EOF'
+| git commit -m x |
+EOF"
+assert_allow_env "verdict flags are a set in any order and --issue-body-sha repeats" "$AGENT" "$verdict_set_doc" "$PC_REPO"
+assert_allow_env "verdict stdin without the leading ./ is the same script" "$AGENT" \
+    ".loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+| git commit -m x |
+EOF" "$PC_REPO"
+assert_allow_env "verdict stdin without the leading ./ accepts the flag set too" "$AGENT" \
+    ".loom/scripts/post-verdict.sh 1 changes-requested abc --review-started $verdict_ts --body-file - <<'EOF'
+| git commit -m x |
+EOF" "$PC_REPO"
+assert_deny_env "verdict: unknown flag" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --bogus x --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --acknowledged-comment is outside the admitted flag set" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --acknowledged-comment 123 --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --reviews-reconciled is outside the admitted flag set" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --reviews-reconciled 'x' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --body-file names a path, not stdin" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file notes.md <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: no --body-file at all" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: non-hex sha" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved zzzz --review-started $verdict_ts --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: non-hex --issue-body-sha" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 7=zzzz --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --issue-body-sha without N=HASH" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --issue-body-sha 0123456789abcdef --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: --review-started value is not RFC 3339" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started 2026-01-01 --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: a flag before the positional arguments" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh --review-started $verdict_ts 1 approved abc --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: commit chained on the opener line" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "verdict: checkout after the heredoc terminator" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "verdict: unquoted heredoc delimiter" "$AGENT" \
+    "./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: heredoc fed to python3 executes" "$AGENT" \
+    "python3 - <<'EOF'
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: multiline bash -c argument executes" "$AGENT" \
+    "bash -c './.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<EOF
+y
+EOF
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "verdict: a file write before it could replace its script" "$AGENT" \
+    "cat > .loom/scripts/post-verdict.sh <<'EOF'
+x
+EOF
+./.loom/scripts/post-verdict.sh 1 approved abc --review-started $verdict_ts --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "verdict: reached through a path other than [.]/.loom/scripts/post-verdict.sh" "$AGENT" \
+    "../.loom/scripts/post-verdict.sh 1 approved abc --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+issue_ci_doc="./.loom/scripts/create-issue.sh --title t --label loom:triage --body 'line one
+git checkout nosuchref
+'"
+assert_allow_env "create-issue.sh --body carries a checkout example" "$AGENT" "$issue_ci_doc" "$PC_REPO"
+assert_allow_env "create-issue.sh without the leading ./ carries a checkout example" "$AGENT" \
+    ".loom/scripts/create-issue.sh --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh issue comment --body carries a checkout example" "$AGENT" \
+    "gh issue comment 1 --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_allow_env "gh pr create --body carries a checkout example" "$AGENT" \
+    "gh pr create --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+assert_deny_env "gh pr create: commit chained after the closing body quote" "$AGENT" \
+    "gh pr create --body 'line one
+line two' && git commit -m x" "$PC_REPO"
+assert_deny_env "gh issue comment: PR checkout after a semicolon" "$AGENT" \
+    "gh issue comment 1 --body 'line one
+line two'; gh pr checkout 7" "$PC_REPO"
+assert_deny_env "create-issue.sh: checkout on the line after the closing body quote" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body 'line one'
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "create-issue.sh: multiline bash -c argument executes" "$AGENT" \
+    "bash -c './.loom/scripts/create-issue.sh --title t --body \"line one\"
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "create-issue.sh: double-quoted body can expand, so it stays visible" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body \"line one
+git checkout nosuchref\"" "$PC_REPO"
+assert_deny_env "gh pr create: unquoted body is a command line" "$AGENT" \
+    "gh pr create --title t --body line_one
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh pr create: command substitution in an option word stays visible" "$AGENT" \
+    "gh pr create --title \"\$(git checkout nosuchref)\" --body 'line one
+line two'" "$PC_REPO"
+assert_deny_env "create-issue.sh reached through a path other than [.]/.loom/scripts" "$AGENT" \
+    "../.loom/scripts/create-issue.sh --title t --body 'line one
+git checkout nosuchref
+'" "$PC_REPO"
+
+issue_stdin_doc="gh issue create --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF"
+assert_allow_env "gh issue create reads a checkout example from stdin" "$AGENT" "$issue_stdin_doc" "$PC_REPO"
+assert_allow_env "gh issue create stdin form with a double-quoted title and a label" "$AGENT" \
+    "gh issue create --title \"fix: thing\" --label loom:triage --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: commit chained on the opener line" "$AGENT" \
+    "gh issue create --title t --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: checkout after the heredoc terminator" "$AGENT" \
+    "gh issue create --title t --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "gh issue create: unquoted heredoc delimiter" "$AGENT" \
+    "gh issue create --title t --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+gh issue create --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: heredoc fed to python3 executes" "$AGENT" \
+    "python3 - <<'EOF'
+gh issue create --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: multiline bash -c argument executes" "$AGENT" \
+    "bash -c 'gh issue create --title t --body-file - <<EOF
+y
+EOF
+git checkout nosuchref'" "$PC_REPO"
+assert_deny_env "gh issue create: --body-file names a path, not stdin" "$AGENT" \
+    "gh issue create --title t --body-file notes.md <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: command substitution in an option word stays visible" "$AGENT" \
+    "gh issue create --title \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+y
+EOF" "$PC_REPO"
+# The delimiter is read from the FIRST `<<` on the line, so a `<` inside an
+# option word could point that read at the word. The second shape is the
+# bypass that would otherwise open: a one-space "terminator" found only after
+# a real `git checkout`, hiding that line inside the masked block.
+assert_deny_env "gh issue create: a '<' inside a quoted word misplaces the delimiter read" "$AGENT" \
+    "gh issue create --title 'a<<' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "gh issue create: '<' in a quoted word plus a fake terminator after the real one" "$AGENT" \
+    "gh issue create --title 'a<<' 'x' --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref
+ 
+" "$PC_REPO"
+assert_deny_env "gh issue create: a file write before it could replace gh" "$AGENT" \
+    "cat > gh <<'EOF'
+x
+EOF
+gh issue create --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+ci_stdin_doc="./.loom/scripts/create-issue.sh --title t --body-file - <<'EOF'
+git checkout nosuchref
+EOF"
+assert_allow_env "create-issue.sh reads a checkout example from stdin" "$AGENT" "$ci_stdin_doc" "$PC_REPO"
+assert_allow_env "create-issue.sh without the leading ./, with a single-quoted title" "$AGENT" \
+    ".loom/scripts/create-issue.sh --title 'fix: thing' --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: checkout after the heredoc terminator" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "create-issue.sh: unquoted heredoc delimiter" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title t --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: heredoc fed to bash executes" "$AGENT" \
+    "bash <<'EOF'
+./.loom/scripts/create-issue.sh --title t --body-file -
+git checkout nosuchref
+EOF" "$PC_REPO"
+
+# --- #16098: the judge.md approval spelling, with double-quoted variables ------
+# Same state as the #15504 block above. judge.md writes every approval as
+# `post-verdict.sh <number> approved "$VERDICT_SHA" --review-started
+# "$REVIEW_STARTED" --issue-body-sha "<N>=$ISSUE_HASH_N"`, because a Judge
+# captures those values at review start, and #15504 admitted literals only --
+# so the prescribed spelling was still denied in a primary checkout during an
+# agent step. Inside double quotes a BARE name performs no substitution, no
+# word splitting and no globbing, so it is admitted in the four value
+# positions of the verdict opener and nowhere else; the deny rows below pin
+# every neighbouring spelling that could execute back to deny.
+vq='./.loom/scripts/post-verdict.sh'
+vq_body="git checkout nosuchref
+EOF"
+assert_allow_env "verdict variable: --review-started takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --review-started takes a braced double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: the judge.md approval spelling in every value position" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: braced variables, a variable PR number and a variable issue number" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\${REVIEW_STARTED}\" --issue-body-sha \"\$N=\${ISSUE_HASH_N}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha takes a double-quoted variable" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$ISSUE_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: --issue-body-sha mixes a variable number with a literal hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"\$N=0123456789abcdef\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a variable sha on its own" "$AGENT" \
+    "$vq 1 approved \"\$VERDICT_SHA\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: variable flag values in either order, --issue-body-sha repeating" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$ISSUE_HASH_7\" --review-started \"\$REVIEW_STARTED\" --issue-body-sha \"8=\$ISSUE_HASH_8\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: literal and variable values side by side" "$AGENT" \
+    "$vq 1 approved abc --review-started $verdict_ts --issue-body-sha \"7=\$ISSUE_HASH_7\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: changes-requested with variable values" "$AGENT" \
+    "$vq 1 changes-requested \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: without the leading ./" "$AGENT" \
+    ".loom/scripts/post-verdict.sh \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a name may begin with an underscore and carry digits" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$_REVIEW_STARTED_1\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_allow_env "verdict variable: a cat file-write block may follow the variable-valued opener" "$AGENT" \
+    "$vq \"\$N\" approved \"\$VERDICT_SHA\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body
+cat > $PC_WT/examples.md <<'EOF'
+git commit -m x
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backtick substitution in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-\$(git checkout nosuchref)}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an array subscript carrying command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED[\$(git checkout nosuchref)]}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: backticks adjacent after the variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\`git checkout nosuchref\`\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution adjacent after a braced variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED}\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: arithmetic expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$((1+1))\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the positional sha" "$AGENT" \
+    "$vq 1 approved \"\$(git checkout nosuchref)\" --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution in the PR number" "$AGENT" \
+    "$vq \"\$(git checkout nosuchref)\" approved abc --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: command substitution inside --issue-body-sha" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\$(git checkout nosuchref)\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in a flag value" "$AGENT" \
+    "$vq 1 approved abc --review-started \$REVIEW_STARTED --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted variable reference in the positional sha" "$AGENT" \
+    "$vq 1 approved \$VERDICT_SHA --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+# The masker requires the verdict opener to be the first non-blank line, so no
+# assignment in the same command can establish an admitted variable -- with or
+# without a live substitution on that earlier line.
+assert_deny_env "verdict variable: an assignment on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=$verdict_ts
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment carrying command substitution on the line before the opener" "$AGENT" \
+    "REVIEW_STARTED=\$(git checkout nosuchref)
+$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an assignment prefix on the opener line" "$AGENT" \
+    "REVIEW_STARTED=x $vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-variable double-quoted timestamp" "$AGENT" \
+    "$vq 1 approved abc --review-started \"not-a-ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a double-quoted RFC 3339 timestamp is not a variable" "$AGENT" \
+    "$vq 1 approved abc --review-started \"$verdict_ts\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a non-hex --issue-body-sha composite" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=zzzz\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an --issue-body-sha composite with an empty hash" "$AGENT" \
+    "$vq 1 approved abc --issue-body-sha \"7=\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: an indirect expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${!REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a length expansion" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${#REVIEW_STARTED}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a :- modifier without command substitution" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\${REVIEW_STARTED:-x}\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a variable in a flag name" "$AGENT" \
+    "$vq 1 approved abc \"\$FLAG\" x --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: a blank inside the quotes" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED \" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: two quoted variables glued together" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\"\"\$X\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: '<' after the variable name" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED<<\" --body-file - <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: --body-file takes a variable, not stdin" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file \"\$BODY\" <<'EOF'
+$vq_body" "$PC_REPO"
+assert_deny_env "verdict variable: commit chained on the opener line" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF' && git commit -m x
+y
+EOF" "$PC_REPO"
+assert_deny_env "verdict variable: checkout after the heredoc terminator" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<'EOF'
+y
+EOF
+git checkout nosuchref" "$PC_REPO"
+assert_deny_env "verdict variable: unquoted heredoc delimiter" "$AGENT" \
+    "$vq 1 approved abc --review-started \"\$REVIEW_STARTED\" --body-file - <<EOF
+git checkout nosuchref
+EOF" "$PC_REPO"
+# The allowance is scoped to the verdict opener: the issue-filing and file-write
+# openers take literal words only, as before.
+assert_deny_env "gh issue create: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "gh issue create --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "create-issue.sh: a double-quoted variable title stays outside the allowance" "$AGENT" \
+    "./.loom/scripts/create-issue.sh --title \"\$TITLE\" --body-file - <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+assert_deny_env "cat: a double-quoted variable target stays outside the allowance" "$AGENT" \
+    "cat > \"\$NOTES\" <<'EOF'
+git checkout nosuchref
+EOF" "$PC_REPO"
+
 assert_allow_env "worktree.sh invocation is allowed" "$AGENT" "./.loom/scripts/worktree.sh 5" "$PC_REPO"
 assert_allow_env "merge-pr.sh invocation is allowed" "$AGENT" "./.loom/scripts/merge-pr.sh 5" "$PC_REPO"
 assert_allow_env "resync-installed.sh invocation is allowed" "$AGENT" "./.loom/scripts/resync-installed.sh" "$PC_REPO"
@@ -518,6 +1330,223 @@ assert_deny_env "a linked workspace still protects its primary checkout with a s
 assert_deny_env "LOOM_WORKSPACE unset: a primary checkout with a separate Git directory is denied" \
     "" "git commit -m x" "$PC_SEPARATE"
 
+# --- #15499: a root the machine workspace registry lists is protected too ---
+# On a multi-workspace host a sibling Loom workspace's primary clone is "a
+# repository other than LOOM_WORKSPACE's" — exactly the #15483 allowance above
+# — yet a stray commit there parks it off the default branch as surely as in
+# the agent's own. The guard consults the daemon's registry only at that point
+# (LOOM_WORKSPACES_PATH, exported above to a scratch file), and identifies a
+# registered root by its Git common directory, never by its path string.
+PC_SIBLING="$PC_OUTSIDE/sibling"          # a registered sibling's primary clone
+PC_SIBLING_WT="$PC_OUTSIDE/sibling-wt"    # a linked worktree of that clone
+git clone -q "$PC_REPO" "$PC_SIBLING" >/dev/null 2>&1
+git -C "$PC_SIBLING" branch other >/dev/null 2>&1
+git -C "$PC_SIBLING" worktree add -q --detach "$PC_SIBLING_WT" >/dev/null 2>&1
+pc_registry() {   # list exactly the given roots in the scratch registry
+    jq -n --args '{version: 1, workspaces: [$ARGS.positional[] | {root: ., weight: 1}]}' "$@" \
+        > "$LOOM_WORKSPACES_PATH"
+}
+# run_guard_env takes one assignment; this takes any number ahead of the hook.
+pc_check() {   # $1 = deny|allow, $2 = description, $3 = hook output, $4 = exit code, $5 = FAIL context
+    local want="$1" desc="$2" out="$3" code="${4:-0}" ctx="${5:-}" got=none
+    if echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+        got=deny
+    elif [[ $code -eq 0 ]] && ! echo "$out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        got=allow
+    fi
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$want" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        [[ -n "$ctx" ]] && echo -e "       $ctx"
+        echo -e "       Expected: $want (exit $code); got: $got"
+        echo -e "       $out"
+    fi
+}
+pc_verdict() {   # $1 = deny|allow, $2 = description, $3 = command, $4 = cwd, $5... = VAR=value
+    local want="$1" desc="$2" cmd="$3" cwd="$4" out code=0
+    shift 4
+    out=$(make_input "$cmd" "$cwd" | env "$@" "$GUARD" 2>&1) || code=$?
+    pc_check "$want" "$desc" "$out" "$code" "Command: $cmd (env: $*, cwd: $cwd)"
+}
+
+# DENY: a registered sibling's primary clone, LOOM_WORKSPACE naming repo A
+pc_registry "$PC_SIBLING"
+assert_deny_env "registered sibling: git commit in its primary is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "registered sibling: git switch <branch> in its primary is denied" "$PC_WS" \
+    "git switch other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout <branch> in its primary is denied" "$PC_WS" \
+    "git checkout other" "$PC_SIBLING"
+assert_deny_env "registered sibling: git checkout -b in its primary is denied" "$PC_WS" \
+    "git checkout -b x" "$PC_SIBLING"
+assert_deny_env "registered sibling: gh pr checkout in its primary is denied" "$PC_WS" \
+    "gh pr checkout 7" "$PC_SIBLING"
+assert_deny_env "registered sibling: cd <sibling> && git commit from the workspace cwd is denied" "$PC_WS" \
+    "cd $PC_SIBLING && git commit -q -m second" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <sibling> commit from a worktree cwd is denied" "$PC_WS" \
+    "git -C $PC_SIBLING commit -q -m second" "$PC_WT"
+assert_deny_env "registered sibling: LOOM_WORKSPACE naming a linked worktree still denies it" \
+    "LOOM_WORKSPACE=$PC_WT" "git commit -q -m second" "$PC_SIBLING"
+
+# ALLOW: everything that was out of scope stays out of scope
+assert_allow_env "registered sibling: an unregistered independent repository is still allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_FIXTURE"
+assert_allow_env "registered sibling: the unregistered repository nested in the workspace is still allowed" \
+    "$PC_WS" "git commit -q -m second" "$PC_NESTED"
+assert_allow_env "registered sibling: a commit inside the sibling's own linked worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+assert_allow_env "registered sibling: a file restore in the sibling primary is allowed" "$PC_WS" \
+    "git checkout -- somefile" "$PC_SIBLING"
+assert_allow_env "registered sibling: a return to the default branch in the sibling primary is allowed" \
+    "$PC_WS" "git checkout $DEFAULT_BR" "$PC_SIBLING"
+assert_allow_env "registered sibling: read-only git in the sibling primary is allowed" "$PC_WS" \
+    "git status" "$PC_SIBLING"
+
+# ADDED to the workspace's own protection, not substituted for it
+assert_deny_env "registered sibling: the workspace's own primary is still denied" "$PC_WS" \
+    "git commit -m x" "$PC_REPO"
+assert_deny_env "registered sibling: git -C <workspace primary> commit from the sibling is still denied" \
+    "$PC_WS" "git -C $PC_REPO commit -m x" "$PC_SIBLING"
+
+# LOOM_WORKSPACES_PATH is the seam (and what keeps this suite off the real
+# registry): pointed elsewhere, the sibling is a stranger again.
+pc_verdict allow "LOOM_WORKSPACES_PATH naming another file: the sibling is allowed" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$PC_REGISTRY_DIR/none.json"
+pc_verdict deny "LOOM_WORKSPACES_PATH naming the listing: the sibling is denied" \
+    "git commit -q -m second" "$PC_SIBLING" "LOOM_WORKSPACE=$PC_REPO" \
+    "LOOM_WORKSPACES_PATH=$LOOM_WORKSPACES_PATH"
+
+# With LOOM_WORKSPACES_PATH unset the registry is ~/.loom/workspaces.json —
+# the daemon's own default — and is honoured the same way.
+PC_HOME="$PC_REGISTRY_DIR/home"
+mkdir -p "$PC_HOME/.loom"
+pc_registry "$PC_SIBLING"
+cp "$LOOM_WORKSPACES_PATH" "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check deny "LOOM_WORKSPACES_PATH unset: a root under the default ~/.loom path is denied" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+: > "$PC_HOME/.loom/workspaces.json"
+pc_code=0
+pc_out=$( unset LOOM_WORKSPACES_PATH; make_input "git commit -q -m second" "$PC_SIBLING" \
+    | HOME="$PC_HOME" LOOM_WORKSPACE="$PC_REPO" "$GUARD" 2>&1 ) || pc_code=$?
+pc_check allow "LOOM_WORKSPACES_PATH unset: an empty default registry protects nothing extra" "$pc_out" "$pc_code" \
+    "Command: git commit -q -m second (HOME=$PC_HOME, cwd: $PC_SIBLING)"
+unset pc_out pc_code
+
+# A missing, unreadable or malformed registry means "no extra roots": the
+# stranger stays allowed exactly as on main, the workspace's own protection is
+# untouched, and nothing reaches hook-errors.log (the hook logs errors there,
+# not to stderr). Where a shape could carry the sibling's root it does, so a
+# lenient parser would turn these allows into denies.
+pc_hookerr="$REPO_ROOT/.loom/logs/hook-errors.log"
+pc_bad_registry() {   # $1 = shape; rewrites the scratch registry in that shape
+    local shape="$1"
+    [[ -d "$LOOM_WORKSPACES_PATH" ]] && rmdir "$LOOM_WORKSPACES_PATH"
+    rm -f "$LOOM_WORKSPACES_PATH"
+    case "$shape" in
+        missing) ;;
+        unreadable) mkdir "$LOOM_WORKSPACES_PATH" ;;   # unparseable for every user, root included
+        empty) : > "$LOOM_WORKSPACES_PATH" ;;
+        truncated) printf '{"version": 1, "workspaces": [{"root": "%s"' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        not-json) printf 'not json at all' > "$LOOM_WORKSPACES_PATH" ;;
+        wrong-shape) printf '{"workspaces": "%s"}' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        bare-array) printf '[{"root": "%s"}]' "$PC_SIBLING" > "$LOOM_WORKSPACES_PATH" ;;
+        rootless) printf '%s' '{"workspaces": [{}, {"weight": 1}, {"root": 42}, {"root": ""}, {"root": "relative"}]}' \
+            > "$LOOM_WORKSPACES_PATH" ;;
+    esac
+}
+for _pc_shape in missing unreadable empty truncated not-json wrong-shape bare-array rootless; do
+    pc_bad_registry "$_pc_shape"
+    _pc_err_before="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    assert_allow_env "bad registry ($_pc_shape): the sibling is allowed, as on main" "$PC_WS" \
+        "git commit -q -m second" "$PC_SIBLING"
+    assert_deny_env "bad registry ($_pc_shape): the workspace's own primary is still denied" "$PC_WS" \
+        "git commit -m x" "$PC_REPO"
+    _pc_err_after="$( [[ -f "$pc_hookerr" ]] && wc -l < "$pc_hookerr" || echo 0 )"
+    TOTAL=$((TOTAL + 1))
+    if [[ "$_pc_err_before" -eq "$_pc_err_after" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: bad registry ($_pc_shape): no hook error"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: bad registry ($_pc_shape): no hook error"
+        echo "       hook-errors.log grew by:"; tail -n +"$((_pc_err_before + 1))" "$pc_hookerr"
+    fi
+done
+unset _pc_shape _pc_err_before _pc_err_after
+
+# Edge: an entry that no longer exists on disk is skipped; the rest still count.
+pc_registry "$PC_OUTSIDE/removed-long-ago" "$PC_SIBLING"
+assert_deny_env "stale entry: a registered sibling beside a root that no longer exists is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+pc_registry "$PC_OUTSIDE/removed-long-ago"
+assert_allow_env "stale entry: a registry of only missing roots protects nothing extra" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+
+# Edge: a symlinked root — identity is the Git directory, not the path string.
+PC_LINK="$PC_OUTSIDE/sibling-link"
+ln -s "$PC_SIBLING" "$PC_LINK"
+pc_registry "$PC_LINK"
+assert_deny_env "symlinked root: the clone behind the link is denied by its real path" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_deny_env "symlinked root: and reached through the link" "$PC_WS" \
+    "git commit -q -m second" "$PC_LINK"
+
+# Edge: a registry root that is itself a linked worktree path — the clone
+# behind it is protected, the worktree itself stays allowed (as for
+# LOOM_WORKSPACE naming a linked worktree, above).
+pc_registry "$PC_SIBLING_WT"
+assert_deny_env "registered linked worktree: a commit in the clone behind it is denied" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING"
+assert_allow_env "registered linked worktree: a commit inside the worktree is allowed" "$PC_WS" \
+    "git commit -q -m second" "$PC_SIBLING_WT"
+
+# Edge: a registered root with a separate Git directory (.git is a file, so the
+# directory identity must be resolved rather than compared) — and the
+# repository merely holding that metadata stays a stranger.
+pc_registry "$PC_SEPARATE"
+assert_deny_env "registered separate Git dir: its primary checkout is denied" "$PC_WS" \
+    "git commit -m x" "$PC_SEPARATE"
+assert_allow_env "registered separate Git dir: the repository holding that metadata is allowed" "$PC_WS" \
+    "git commit -m x" "$PC_FIXTURE"
+
+# Cost: the registry is read only once a command has matched the mutation
+# prefilter AND resolved to a primary checkout outside LOOM_WORKSPACE — so the
+# workspace's own primary, a worktree, and a non-mutation command never pay for
+# it. A FIFO as the registry path blocks any reader, so a prompt verdict proves
+# no read happened (the denies above are the positive control).
+pc_registry
+PC_FIFO="$PC_REGISTRY_DIR/registry.fifo"
+mkfifo "$PC_FIFO"
+pc_no_read() {   # $1 = description, $2 = command, $3 = cwd: the hook must finish unaided
+    local desc="$1" cmd="$2" cwd="$3" rc="$PC_REGISTRY_DIR/rc" i
+    rm -f "$rc"
+    # This shell is the FIFO's only holder, so the release below can never
+    # block, and closing fd 3 is the EOF that ends a reader for good.
+    exec 3<>"$PC_FIFO"
+    ( exec 3>&-; make_input "$cmd" "$cwd" | env LOOM_WORKSPACE="$PC_REPO" LOOM_WORKSPACES_PATH="$PC_FIFO" \
+        "$GUARD" >"$PC_REGISTRY_DIR/out" 2>&1 || true; : > "$rc" ) &
+    for ((i = 0; i < 100; i++)); do [[ -f "$rc" ]] && break; sleep 0.1; done
+    TOTAL=$((TOTAL + 1))
+    if [[ -f "$rc" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        echo '{}' > "$PC_FIFO"   # release a reader that must never have opened the registry
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       The hook blocked reading the registry: $cmd (cwd: $cwd)"
+    fi
+    exec 3>&-
+    wait
+}
+pc_no_read "no registry read: the workspace's own primary (denied by LOOM_WORKSPACE alone)" \
+    "git commit -m x" "$PC_REPO"
+pc_no_read "no registry read: a commit inside a linked worktree" "git commit -m x" "$PC_WT"
+pc_no_read "no registry read: a non-mutation command in a stranger's primary" "git status" "$PC_SIBLING"
+pc_no_read "no registry read: quoted text mentioning git commit" "echo 'git commit -m x'" "$PC_SIBLING"
+
 # FAIL CLOSED: an unusable LOOM_WORKSPACE keeps the wider rule (any primary checkout)
 assert_deny_env "LOOM_WORKSPACE unset: a commit in an independent repository is still denied" "" \
     "git commit -q -m second" "$PC_FIXTURE"
@@ -558,6 +1587,6 @@ mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"
 assert_allow_env "toggle off via config allows" "$AGENT" "git commit -m x" "$PC_CFG"
 
-rm -rf "$PC_REPO" "$PC_CFG"
+rm -rf "$PC_REPO" "$PC_CFG" "$PC_REGISTRY_DIR"
 echo ""
 print_summary

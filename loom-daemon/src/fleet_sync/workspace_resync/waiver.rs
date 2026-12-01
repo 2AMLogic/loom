@@ -7,7 +7,9 @@
 //! merge-gate paths, if any, are byte-copies of a published release's tag
 //! (#13982), the metadata at the head naming the same version, the tag
 //! existing, a complete file list, and every kept-set file byte-identical
-//! (blob SHA) to its `defaults/` counterpart at the tag. Every read that
+//! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
+//! `.claude/settings.json`, which has no counterpart and is proved instead to
+//! be exactly the installer's hook wiring (#16142). Every read that
 //! fails, and every surprise, is `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
@@ -19,6 +21,7 @@
 //! head. Anything else is [`Waived::Lane`] and the caller labels the PR
 //! `loom:review-requested`, as before.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// The kept set (#12528): paths no standing authorization may waive. Mirrors
@@ -95,6 +98,17 @@ pub const GATE: &[&str] = &[
 /// Tests that no merge path sources (#13486).
 const TESTS_DIR: &str = ".loom/scripts/tests/";
 
+/// The repo-owned hook wiring file (#16142): in the kept set, but with no
+/// single `defaults/` counterpart (the template is only composed into it), so
+/// a blob compare cannot vouch for it. The Loom proof shows its diff is the
+/// installer's own instead ([`settings_wiring`]).
+const SETTINGS: &str = ".claude/settings.json";
+
+/// The launcher every project-level Loom hook entry routes through
+/// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
+/// entry it launches is vouched for.
+const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
+
 /// Bash-style glob where `*` matches any run of characters (`/` included)
 /// and everything else is literal.
 #[must_use]
@@ -122,9 +136,10 @@ fn matches_any(patterns: &[&str], path: &str) -> bool {
 }
 
 /// The `defaults/` counterpart of an installed path, per the surface map in
-/// `resync-installed.sh`. `None` when the path has none. Roles and generated
-/// skill copies are unmapped here (#13313); the Loom proof maps them through
-/// [`strict_upstream_path`] (#13665), strict or not (#13982).
+/// `resync-installed.sh`. `None` when the path has none. Roles, generated
+/// skill copies and the single files are unmapped here (#13313, #16131); the
+/// Loom proof maps them through [`strict_upstream_path`] (#13665), strict or
+/// not (#13982).
 #[must_use]
 pub fn upstream_path(installed: &str) -> Option<String> {
     const MAP: &[(&str, &str)] = &[
@@ -143,12 +158,28 @@ pub fn upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// [`upstream_path`] plus the two surfaces the install surface map leaves out
-/// (#13665): roles and the generated skill copies. Both are committed under
-/// `defaults/` in the tag, so a blob compare is equivalent to regenerating.
-/// The Loom proof uses it for the daemon's strict landing and Champion's
-/// non-strict waiver alike (#13982).
+/// The single-file surfaces `resync-installed.sh` copies with one `sync_one`
+/// each (#5264, #6031, #8177, #15718): installed path to its `defaults/`
+/// source, matched exactly. Two sources are named unlike their destinations.
+/// A parity test holds this table to the script's own copy lines (#16131).
+const SINGLE_FILES: &[(&str, &str)] = &[
+    (".claude/README.md", "defaults/.claude/README.md"),
+    (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+    (".loom/README.md", "defaults/.loom-README.md"),
+    (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+    (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+    (".loom/pricing.json", "defaults/pricing.json"),
+];
+
+/// [`upstream_path`] plus the surfaces the install surface map leaves out:
+/// roles and the generated skill copies (#13665), and the single files
+/// ([`SINGLE_FILES`], #16131). All are committed under `defaults/` in the tag,
+/// so a blob compare is equivalent to regenerating. The Loom proof uses it for
+/// the daemon's strict landing and Champion's non-strict waiver alike (#13982).
 fn strict_upstream_path(installed: &str) -> Option<String> {
+    if let Some((_, to)) = SINGLE_FILES.iter().find(|(from, _)| *from == installed) {
+        return Some((*to).to_string());
+    }
     upstream_path(installed).or_else(|| {
         installed
             .strip_prefix(".loom/roles/")
@@ -213,13 +244,16 @@ impl Kind {
         }
     }
 
-    /// Whether `file` is inside this kind's install set (#12945).
+    /// Whether `file` is inside this kind's install set (#12945). Loom's is
+    /// its three directory roots plus the single files ([`SINGLE_FILES`],
+    /// #16131): under `.github/` only `CONFIGURATION.md` is a surface.
     fn in_install_set(self, file: &str) -> bool {
         match self {
             Self::Loom => {
                 file.starts_with(".loom/")
                     || file.starts_with(".claude/")
                     || file.starts_with(".agents/skills/")
+                    || SINGLE_FILES.iter().any(|(from, _)| *from == file)
             }
             Self::RepoSkills => {
                 file.starts_with(".claude/skills/repo/")
@@ -245,6 +279,8 @@ impl Kind {
 pub struct Pr {
     pub title: String,
     pub head_sha: String,
+    /// The base branch tip; empty when the forge did not report one.
+    pub base_sha: String,
     pub changed_files: usize,
 }
 
@@ -277,6 +313,12 @@ pub trait Source {
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there.
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
+    /// file there. `Err` on any other failure.
+    fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
+    /// not a file there. `Err` on any other failure.
+    fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
 }
 
 /// What the proof concluded.
@@ -368,6 +410,124 @@ fn classify(title: &str) -> Option<(Kind, &str)> {
     title_version(title)
         .map(|v| (Kind::Loom, v))
         .or_else(|| repo_skills_title_version(title).map(|v| (Kind::RepoSkills, v)))
+}
+
+/// The `defaults/hooks/` counterpart of a `.loom/hooks/<name>` script.
+fn defaults_hook(name: &str) -> String {
+    format!("defaults/hooks/{name}")
+}
+
+/// The settings.json carve-out (#16142). The file is repo-owned, so no blob
+/// compare can vouch for it; instead the head must be exactly what the
+/// installer writes into the base. The installer is
+/// `ensure_project_hook_wiring`, and `hook_wiring::wire` is its daemon-side
+/// copy (a drift test keeps them equal), so the proof recomputes the head
+/// from the base with it and compares the two as JSON. Only scripts present
+/// at the head and byte-identical to the tag's `defaults/hooks/` are wired
+/// into that expectation, so a resync that wires anything else, or carries
+/// any other difference — a repo-owned hook, a changed command, a permission
+/// entry, a hand-edited timeout — does not match. No command is matched by
+/// shape. An unreadable input or a parse failure is `Err` too: the caller
+/// holds the PR.
+fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
+    use crate::init::hook_wiring::{wire, Wired};
+    if base.is_empty() {
+        return Err(format!("{SETTINGS} unreadable at base"));
+    }
+    let at_base = src
+        .repo_text(SETTINGS, base)
+        .map_err(|e| format!("{SETTINGS} unreadable at base: {e}"))?;
+    let at_head = src
+        .repo_text(SETTINGS, head)
+        .map_err(|e| format!("{SETTINGS} unreadable at head: {e}"))?;
+    // A file the PR adds has no base; the installer seeds an empty object.
+    let base_text = at_base.unwrap_or_else(|| "{}".to_string());
+    let Some(head_text) = at_head else {
+        return Err(format!("{SETTINGS} unreadable at head"));
+    };
+    // Absent, an entry runs its script directly (checked below); present, the
+    // launcher every entry routes through must be the tag's.
+    if let Some(sha) = src
+        .repo_blob(LAUNCHER, head)
+        .map_err(|e| format!("{LAUNCHER} unreadable at head: {e}"))?
+    {
+        match src.upstream_blob(Kind::Loom, &defaults_hook("hook-wiring.sh"), tag) {
+            Ok(Some(up)) if !up.is_empty() && up == sha => {}
+            Ok(_) => return Err(format!("{LAUNCHER} differs from {tag}")),
+            Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
+        }
+    }
+    let verified = verified_scripts(src, head, tag)?;
+    let expected = match wire(&base_text, |name| verified.contains(name)) {
+        Wired::Unchanged => base_text,
+        Wired::Changed(text) => text,
+        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
+    };
+    let (Some(h), Some(e)) = (parse_object(&head_text), parse_object(&expected)) else {
+        return Err(format!("{SETTINGS} at head is not a JSON object"));
+    };
+    if canonical(&h) == canonical(&e) {
+        Ok(())
+    } else {
+        Err(format!("{SETTINGS} is not the installer's hook wiring"))
+    }
+}
+
+/// The hook scripts present at the head whose blob is the tag's
+/// `defaults/hooks/<name>`: the only ones the carve-out vouches for. An
+/// unreadable blob is `Err`; an absent one is simply not verified, as the
+/// installer never wires an absent script.
+fn verified_scripts(
+    src: &dyn Source,
+    head: &str,
+    tag: &str,
+) -> Result<BTreeSet<&'static str>, String> {
+    use crate::init::hook_wiring::HOOKS;
+    let mut verified = BTreeSet::new();
+    for (_, _, name, _) in HOOKS.iter().copied() {
+        if verified.contains(name) {
+            continue;
+        }
+        let path = format!(".loom/hooks/{name}");
+        let Some(sha) = src
+            .repo_blob(&path, head)
+            .map_err(|e| format!("{path} unreadable at head: {e}"))?
+        else {
+            continue;
+        };
+        match src.upstream_blob(Kind::Loom, &defaults_hook(name), tag) {
+            Ok(Some(up)) if !up.is_empty() && up == sha => {
+                verified.insert(name);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
+        }
+    }
+    Ok(verified)
+}
+
+/// `v` with every object's keys sorted, so two documents that differ only in
+/// key order compare equal; there it is not semantic. Arrays keep their order.
+fn canonical(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut pairs: Vec<(&String, &serde_json::Value)> = m.iter().collect();
+            pairs.sort_unstable_by_key(|(k, _)| *k);
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.clone(), canonical(v)))
+                .collect()
+        }
+        serde_json::Value::Array(a) => a.iter().map(canonical).collect(),
+        other => other.clone(),
+    }
+}
+
+/// `text` parsed, when it is a JSON object.
+fn parse_object(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text)
+        .ok()
+        .filter(serde_json::Value::is_object)
 }
 
 /// The proof, for PR `number`. Fails closed on every read error. Only the
@@ -480,6 +640,15 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         if f.status != "added" && f.status != "modified" {
             return no(format!("{} is {}", f.filename, f.status));
         }
+        // The one kept-set file with no `defaults/` counterpart is proved on
+        // its diff instead; the record pins the head blob that proof read.
+        if kind == Kind::Loom && f.filename == SETTINGS {
+            if let Err(why) = settings_wiring(src, &pr.head_sha, &pr.base_sha, &tag) {
+                return no(why);
+            }
+            record.push((f.filename.clone(), f.sha.clone()));
+            continue;
+        }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
@@ -582,12 +751,25 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
 ) -> String {
+    let (scope, wiring) = if record.iter().any(|(p, _)| p == SETTINGS) {
+        (
+            format!("except `{SETTINGS}` "),
+            format!(
+                "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
+                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
+                 and comparing the head with it as JSON, not by blob compare. "
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
          (gate_paths_included={gate_paths_included}, files={}).\n\n\
-         Every changed file is byte-identical to its `defaults/` counterpart at the tag \
-         (blob SHA), and checks are green on this head. The daemon merges this resync PR itself \
-         through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.\n\n\
+         Every changed file {scope}is byte-identical to its `defaults/` counterpart at the tag \
+         (blob SHA), and checks are green on this head. {wiring}The daemon merges this resync PR \
+         itself through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of \
+         a tag.\n\n\
          ```\n{}```\n",
         record.len(),
         Verdict::record_lines(record)
@@ -652,6 +834,7 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
 #[cfg(test)]
 mod glob_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn glob_matches_bash_star_semantics() {
@@ -681,6 +864,51 @@ mod glob_tests {
             Some("defaults/.agents/skills/loom-judge/SKILL.md")
         );
         assert_eq!(upstream_path(".claude/settings.json"), None);
+        assert_eq!(strict_upstream_path(".claude/settings.json"), None);
+        for (installed, up) in [
+            (".claude/README.md", "defaults/.claude/README.md"),
+            (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+            (".loom/README.md", "defaults/.loom-README.md"),
+            (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+            (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+            (".loom/pricing.json", "defaults/pricing.json"),
+        ] {
+            assert_eq!(strict_upstream_path(installed).as_deref(), Some(up));
+            assert_eq!(upstream_path(installed), None);
+        }
+        assert_eq!(strict_upstream_path(".claude/README.md.bak"), None);
+        assert_eq!(strict_upstream_path(".github/CONFIGURATION.md.bak"), None);
+    }
+
+    /// Every `sync_one "$DEFAULTS_DIR/<src>" "$WRITE_ROOT/<dst>"` call in
+    /// `resync-installed.sh` copies one single-file surface, so [`SINGLE_FILES`]
+    /// must name exactly those and nothing else: one growing without the other
+    /// fails here (#16131). Same shape as `resync_surface_parity_tests.rs`.
+    #[test]
+    fn single_file_map_mirrors_resync_installed_copy_lines() {
+        let script = include_str!("../../../../defaults/scripts/resync-installed.sh");
+        let mut copied = BTreeSet::new();
+        for line in script.lines() {
+            let Some(rest) = line.trim().strip_prefix("sync_one \"$DEFAULTS_DIR/") else {
+                continue;
+            };
+            let (src, tail) = rest
+                .split_once("\" \"$WRITE_ROOT/")
+                .unwrap_or_else(|| panic!("unparsable sync_one line: {line}"));
+            let dst = tail
+                .split_once('"')
+                .map_or_else(|| panic!("unparsable sync_one line: {line}"), |(dst, _)| dst);
+            copied.insert((dst.to_string(), format!("defaults/{src}")));
+        }
+        assert!(
+            !copied.is_empty(),
+            "no single-file sync_one line found in resync-installed.sh: the parser is stale"
+        );
+        let mapped = SINGLE_FILES
+            .iter()
+            .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(mapped, copied);
     }
 }
 

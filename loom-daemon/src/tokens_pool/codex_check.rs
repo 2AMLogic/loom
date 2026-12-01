@@ -73,6 +73,7 @@ use chrono::{DateTime, TimeZone, Utc};
 
 use super::account_registry::{AccountDescriptor, AccountProvider};
 use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
+use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
 
@@ -560,9 +561,11 @@ pub fn assess_account(
         row.error = Some("disabled".to_string());
         return row;
     }
-    if health.is_some_and(|h| h.reason == HealthReason::ReauthRequired) {
+    if let Some(entry) = health.filter(|h| {
+        matches!(h.reason, HealthReason::ReauthRequired | HealthReason::SandboxHoldUnreadable)
+    }) {
         let mut row = AccountResult::new(name, "blocked");
-        row.error = Some("reauth_required".to_string());
+        row.error = Some(health_hold_label(entry.reason).to_string());
         return row;
     }
 
@@ -631,6 +634,7 @@ fn health_hold_label(reason: HealthReason) -> &'static str {
     match reason {
         HealthReason::Healthy => "cooldown",
         HealthReason::ReauthRequired => "reauth_required",
+        HealthReason::SandboxHoldUnreadable => "sandbox_hold_unreadable",
         HealthReason::PlanExhausted => "plan_exhausted",
         HealthReason::TransientFailure => "transient_backoff",
         HealthReason::SessionLimit => "session_limit",
@@ -705,37 +709,52 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
     } else {
         None
     };
+    let health = health::inventory_health_snapshot(
+        workspace,
+        &inventory,
+        u64::try_from(now.timestamp()).unwrap_or(0),
+    )?;
     for account in &inventory {
-        let stored = health::account_health(workspace, &account.id)?;
+        let stored = health.get(&account.id);
         let live_probe = account.enabled && options.live;
+        // What a live reply says about unused resets (#16308). `None` on
+        // every other path, so each JSON key stays absent, never `0`.
+        let mut reset_credits = None;
+        let mut reset_credit_expires_at = None;
         let (snapshot, probe_detail) = if !account.enabled {
             (None, None)
         } else if options.live {
             let profile = &account.credential_reference;
-            let outcome = match &runtime_failure {
-                Some(failure) if is_session_managed(profile) => failure.clone(),
-                _ => super::codex_probe::probe_account(
+            let reading = match &runtime_failure {
+                Some(failure) if is_session_managed(profile) => {
+                    SeatReading::from_outcome(failure.clone())
+                }
+                _ => super::codex_probe::probe_account_reading(
                     transport,
                     account.id.name.as_str(),
                     profile,
                     now,
                 ),
             };
-            if let Some(diagnostic) = outcome.diagnostic() {
+            if let Some(diagnostic) = reading.outcome.diagnostic() {
                 if !effects.probe_diagnostics.contains(&diagnostic) {
                     effects.probe_diagnostics.push(diagnostic);
                 }
             }
-            match outcome {
+            reset_credits = reading.reset_credits;
+            reset_credit_expires_at = reading.reset_credit_expires_at;
+            match reading.outcome {
                 super::codex_probe::ProbeOutcome::Measured(snapshot) => (Some(snapshot), None),
                 other => (None, other.detail()),
             }
         } else {
             (latest_usage_snapshot(&account.credential_reference), None)
         };
-        let mut row = assess_account(account, stored.as_ref(), snapshot.as_ref(), now);
+        let mut row = assess_account(account, stored, snapshot.as_ref(), now);
         // A live probe was attempted for this row (#8972's `probed` key).
         row.probed = live_probe;
+        row.reset_credits = reset_credits;
+        row.reset_credit_expires_at = reset_credit_expires_at;
         // A live probe that measured nothing says *why* (not logged in, no
         // session container, ...) instead of the snapshot-only detail.
         if let (Some(detail), true) = (probe_detail, row.status == STATUS_UNKNOWN) {
