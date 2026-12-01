@@ -394,7 +394,8 @@ RS_MAIN_MANIFEST="$(git -C "$CONS" show HEAD:.loom/install-metadata.json)"
 git -C "$CONS" checkout -q chore/loom-resync-v0.20.59
 git -C "$CONS" merge -q --no-edit -m "Merge origin/main into chore/loom-resync-v0.20.59" main >/dev/null 2>&1
 RS_MERGED_MANIFEST="$(git -C "$CONS" show HEAD:.loom/install-metadata.json)"
-assert_eq 2 "$(git -C "$CONS" show -s --format=%P HEAD | wc -w)" "the base merged into the resync branch: merge=ours resolved the manifest, no conflict"
+# BSD `wc -w` (macOS) pads its count like `wc -l`, so strip it before comparing (#16172).
+assert_eq 2 "$(git -C "$CONS" show -s --format=%P HEAD | wc -w | tr -d '[:space:]')" "the base merged into the resync branch: merge=ours resolved the manifest, no conflict"
 assert_eq "$RS_BRANCH_MANIFEST" "$RS_MERGED_MANIFEST" "and the merged manifest is the resync branch's, byte for byte"
 assert_contains "$RS_MERGED_MANIFEST" ".loom/docs/retired.md" "so the entry the base pruned is back"
 assert_not_contains "$RS_MAIN_MANIFEST" ".loom/docs/retired.md" "while the base's own manifest dropped it"
