@@ -168,6 +168,25 @@ impl Source for Gh<'_> {
             .flatten())
     }
 
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.upstream_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a tag that ships no such file; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         let got = self.gh(
             "resync_waiver.repo_text",

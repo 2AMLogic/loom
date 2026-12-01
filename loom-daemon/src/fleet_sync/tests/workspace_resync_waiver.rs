@@ -32,6 +32,8 @@ struct Fake {
     fail_reads: Vec<(String, String)>,
     /// Upstream paths whose blob read fails.
     upstream_fail: Vec<String>,
+    /// `(path, text)` at the tag in the upstream repo; a path not listed is absent.
+    upstream_texts: Vec<(String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -68,6 +70,7 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
+            upstream_texts: Vec::new(),
         }
     }
 }
@@ -111,6 +114,16 @@ impl Source for Fake {
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
+    }
+    fn upstream_text(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .upstream_texts
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone()))
     }
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
@@ -607,12 +620,359 @@ fn the_settings_json_carve_out_is_the_loom_proofs_alone() {
     assert!(why(&evaluate(&f, 1)).contains("has no upstream counterpart"));
 }
 
+// ---- the co-owned files a resync rewrites through a managed block (#16325) ----
+
+const LABELS: &str = ".github/labels.yml";
+const LABELS_DEFAULTS: &str = "defaults/.github/labels.yml";
+const GITIGNORE: &str = ".gitignore";
+const GITIGNORE_BEGIN: &str = "# >>> loom-managed (do not edit) >>>";
+const GITIGNORE_HEADER: &str = "# Loom runtime state (don't commit these)";
+const GITIGNORE_END: &str = "# <<< loom-managed <<<";
+
+/// The tag's label entries, markers excluded.
+const TAG_BODY: &str = "# Loom's labels. Everything between the markers is the resync's to rewrite.\n- name: loom:issue\n  description: \"Approved, ready to build\"\n  color: \"0E8A16\"\n- name: loom:building\n  description: \"A builder has claimed it\"\n  color: \"FBCA04\"\n";
+
+/// The tag's `defaults/.github/labels.yml`: the block is the whole file.
+fn tag_labels() -> String {
+    format!("# BEGIN LOOM LABELS\n{TAG_BODY}# END LOOM LABELS\n")
+}
+
+/// The entries at the previous release: `loom:building` read differently.
+fn old_body() -> String {
+    TAG_BODY.replace("A builder has claimed it", "Under construction")
+}
+
+fn old_block() -> String {
+    format!("# BEGIN LOOM LABELS\n{}# END LOOM LABELS", old_body())
+}
+
+/// The block the resync splices in: the tag's, from its BEGIN to its END.
+fn tag_block() -> String {
+    use crate::init::payload::labels_block::{classify, Shape};
+    let source = tag_labels();
+    match classify(&source) {
+        Shape::Block { start, end } => source[start..end].to_string(),
+        _ => panic!("the tag's labels.yml has no Loom-managed block"),
+    }
+}
+
+/// A consumer's `.github/labels.yml`: its own label above the Loom-managed
+/// `block` and one below it.
+fn consumer_labels(block: &str) -> String {
+    const ABOVE: &str = "# the team's own label\n- name: team:review\n  description: \"Needs a team review\"\n  color: \"0000FF\"\n\n";
+    const BELOW: &str = "\n\n# and one after the block\n- name: team:qa\n  description: \"Needs QA\"\n  color: \"00FF00\"\n";
+    format!("{ABOVE}{block}{BELOW}")
+}
+
+/// A Loom resync that refreshes the Loom-managed block of `.github/labels.yml`
+/// to the tag's (the shape of sg13g2-sram#284), plus one kept-set file and one
+/// ordinary one. The base carries the previous release's block; `head` renders
+/// the head from the resync's output.
+fn labels_pr(head: impl FnOnce(String) -> String) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(LABELS, "l1", "modified"),
+        file(".loom/hooks/guard-x.sh", "b1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.changed = 3;
+    f.texts = vec![
+        (LABELS.to_string(), BASE.to_string(), Some(consumer_labels(&old_block()))),
+        (LABELS.to_string(), HEAD.to_string(), Some(head(consumer_labels(&tag_block())))),
+    ];
+    f.upstream_texts = vec![(LABELS_DEFAULTS.to_string(), tag_labels())];
+    f
+}
+
+#[test]
+fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligible() {
+    let f = labels_pr(|h| h);
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![
+                (LABELS.to_string(), "l1".to_string()),
+                (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+            ],
+            gate_paths_included: false,
+        }
+    );
+    // The daemon's strict landing merges on it; the record pins the head blob.
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    assert!(fx.comments.borrow()[0].contains(".github/labels.yml: l1"));
+}
+
+#[test]
+fn a_labels_change_outside_the_block_or_a_block_that_differs_from_the_tags_holds() {
+    // One byte of the consumer's own label above the block.
+    holds(&labels_pr(|h| h.replacen("Needs a team review", "Needs review", 1)), LABELS);
+    // One byte of its own label below the block.
+    holds(&labels_pr(|h| h.replacen("color: \"00FF00\"", "color: \"FF0000\"", 1)), LABELS);
+    // The tag's block plus a hand edit inside it.
+    holds(&labels_pr(|h| h.replacen("ready to build", "ready to build today", 1)), LABELS);
+    // The block was not refreshed: the head still carries the previous one.
+    let old = consumer_labels(&old_block());
+    holds(&labels_pr(move |_| old.clone()), LABELS);
+}
+
+#[test]
+fn a_labels_file_with_a_malformed_or_absent_marker_pair_at_the_base_holds() {
+    let old = old_body();
+    // Shapes the resync must not guess at: a second BEGIN, END before BEGIN,
+    // a lone BEGIN, and a line that reads like a marker without being one.
+    for block in [
+        format!("# BEGIN LOOM LABELS\n# BEGIN LOOM LABELS\n{old}# END LOOM LABELS"),
+        format!("# END LOOM LABELS\n{old}# BEGIN LOOM LABELS"),
+        format!("# BEGIN LOOM LABELS\n{old}"),
+        format!("#BEGIN LOOM LABELS\n{old}# END LOOM LABELS"),
+    ] {
+        let mut f = labels_pr(|h| h);
+        f.texts[0].2 = Some(consumer_labels(&block));
+        holds(&f, LABELS);
+    }
+    // No pair at the base: the resync appends the block after a blank line.
+    // That is the installer's output, but not a change confined to a block.
+    let base = consumer_labels(&old_body());
+    let head = crate::init::payload::labels_block::refresh(Some(&base), &tag_labels())
+        .expect("the installer appends the block");
+    let mut f = labels_pr(move |_| head.clone());
+    f.texts[0].2 = Some(base);
+    holds(&f, LABELS);
+}
+
+#[test]
+fn a_labels_file_the_pr_adds_is_not_waived() {
+    let mut f = labels_pr(|h| h);
+    f.texts.remove(0);
+    let mut files = f.files.clone().expect("files");
+    files[0].status = "added".to_string();
+    f.files = Ok(files);
+    f.texts[0].2 = Some(tag_labels());
+    holds(&f, LABELS);
+}
+
+#[test]
+fn a_labels_file_unreadable_at_the_base_head_or_tag_holds() {
+    let mut f = labels_pr(|h| h);
+    f.fail_reads.push((LABELS.to_string(), BASE.to_string()));
+    holds(&f, &format!("{LABELS} unreadable at base"));
+    let mut f = labels_pr(|h| h);
+    f.fail_reads.push((LABELS.to_string(), HEAD.to_string()));
+    holds(&f, &format!("{LABELS} unreadable at head"));
+    let mut f = labels_pr(|h| h);
+    f.base = String::new();
+    holds(&f, &format!("{LABELS} unreadable at base"));
+    let mut f = labels_pr(|h| h);
+    f.upstream_fail.push(LABELS_DEFAULTS.to_string());
+    holds(&f, &format!("{LABELS_DEFAULTS} unreadable at v1.2.3"));
+    let mut f = labels_pr(|h| h);
+    f.upstream_texts.clear();
+    holds(&f, LABELS);
+    // The tag's own file has no usable block.
+    let mut f = labels_pr(|h| h);
+    f.upstream_texts[0].1 = "# no markers here\n".to_string();
+    holds(&f, LABELS);
+}
+
 #[test]
 fn a_resync_with_no_kept_set_file_has_nothing_to_waive() {
     let mut f = Fake::ok();
     f.files = Ok(vec![file(".loom/docs/readme.md", "b2", "modified")]);
     f.changed = 1;
     assert_eq!(why(&evaluate(&f, 1)), "no kept-set file to waive");
+}
+
+/// A consumer's `.gitignore`: its own rules, the Loom-managed block with the
+/// first `n` of the daemon's runtime patterns, and its own rules again.
+fn gitignore(n: usize) -> String {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let mut out = String::from("node_modules/\ndist/\n\n");
+    out.push_str(GITIGNORE_BEGIN);
+    out.push('\n');
+    out.push_str(GITIGNORE_HEADER);
+    out.push('\n');
+    for pattern in &EPHEMERAL_PATTERNS[..n] {
+        out.push_str(pattern);
+        out.push('\n');
+    }
+    out.push_str(GITIGNORE_END);
+    out.push_str("\n\n# the team's build cache\n.build/\n");
+    out
+}
+
+/// A Loom resync whose `.gitignore` goes from `base` to `head` (the shape of
+/// sg13g2-sram#284: one runtime pattern gained inside the managed block), plus
+/// one kept-set file and one ordinary one.
+fn gitignore_pr(base: String, head: String) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(".loom/hooks/guard-x.sh", "b1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+        file(GITIGNORE, "g1", "modified"),
+    ]);
+    f.changed = 3;
+    f.texts = vec![
+        (GITIGNORE.to_string(), BASE.to_string(), Some(base)),
+        (GITIGNORE.to_string(), HEAD.to_string(), Some(head)),
+    ];
+    f
+}
+
+#[test]
+fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    // Champion's proof checks the pattern too, though `.gitignore` is not
+    // kept-set and stays out of its record.
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+            gate_paths_included: false,
+        }
+    );
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    assert!(fx.comments.borrow()[0].contains(".gitignore: g1"));
+}
+
+#[test]
+fn a_gitignore_that_drops_moves_or_changes_a_line_or_adds_a_foreign_one_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let (base, head) = (gitignore(n), gitignore(n + 1));
+    // A line of the base is gone: an old pattern the resync dropped ...
+    let f =
+        gitignore_pr(base.clone(), head.replacen(&format!("{}\n", EPHEMERAL_PATTERNS[0]), "", 1));
+    holds(&f, GITIGNORE);
+    // ... or one of the consumer's own rules.
+    let f = gitignore_pr(base.clone(), head.replacen(".build/\n", "", 1));
+    holds(&f, GITIGNORE);
+    // Two lines are reordered.
+    let f = gitignore_pr(
+        base.clone(),
+        head.replacen("node_modules/\ndist/\n", "dist/\nnode_modules/\n", 1),
+    );
+    holds(&f, GITIGNORE);
+    // A line is changed.
+    let f = gitignore_pr(base.clone(), head.replacen("dist/\n", "dist\n", 1));
+    holds(&f, GITIGNORE);
+    // An added line is not one of the daemon's patterns, Loom-looking or not;
+    // the reason says the daemon may be older than the tag.
+    let f = gitignore_pr(base.clone(), head.replacen(".build/\n", ".build/\n.secret-build/\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".secret-build/\""));
+    let f =
+        gitignore_pr(base.clone(), head.replacen(".build/\n", ".build/\n.loom/not-a-pattern\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".loom/not-a-pattern\""));
+    assert!(why(&evaluate(&f, 1)).contains("older than v1.2.3"), "{}", why(&evaluate(&f, 1)));
+    // The managed block's own header is not a pattern either.
+    let f = gitignore_pr(
+        base,
+        head.replacen(GITIGNORE_END, "# a hand-written note\n# <<< loom-managed <<<", 1),
+    );
+    holds(&f, &format!("{GITIGNORE} adds \"# a hand-written note\""));
+}
+
+#[test]
+fn a_gitignore_the_pr_adds_is_not_waived() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    // No base file: the installer writes the managed block alone, whose marker
+    // and header lines are not patterns.
+    let mut f = gitignore_pr(String::new(), gitignore(EPHEMERAL_PATTERNS.len()));
+    f.texts.remove(0);
+    let mut files = f.files.clone().expect("files");
+    files[2].status = "added".to_string();
+    f.files = Ok(files);
+    holds(&f, GITIGNORE);
+}
+
+#[test]
+fn a_gitignore_unreadable_at_the_base_or_head_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    f.fail_reads.push((GITIGNORE.to_string(), BASE.to_string()));
+    holds(&f, &format!("{GITIGNORE} unreadable at base"));
+    let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    f.fail_reads.push((GITIGNORE.to_string(), HEAD.to_string()));
+    holds(&f, &format!("{GITIGNORE} unreadable at head"));
+}
+
+#[test]
+fn a_removed_or_renamed_labels_file_or_gitignore_holds_in_both_proofs() {
+    for status in ["removed", "renamed"] {
+        let mut f = labels_pr(|h| h);
+        let mut files = f.files.clone().expect("files");
+        files[0].status = status.to_string();
+        f.files = Ok(files);
+        assert_eq!(why(&evaluate(&f, 1)), format!("{LABELS} is {status}"));
+        assert!(lane_reason(&f).contains(&format!("{LABELS} is {status}")));
+    }
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    for status in ["removed", "renamed"] {
+        let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+        let mut files = f.files.clone().expect("files");
+        files[2].status = status.to_string();
+        f.files = Ok(files);
+        // `.gitignore` is not kept-set: the non-strict proof skips such a file
+        // unchecked, so its removal must be refused before that.
+        assert_eq!(why(&evaluate(&f, 1)), format!("{GITIGNORE} is {status}"));
+        assert!(lane_reason(&f).contains(&format!("{GITIGNORE} is {status}")));
+    }
+}
+
+#[test]
+fn the_gitignore_proof_runs_in_the_non_strict_proof_before_the_kept_set_skip() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    // Admitted to the install set alone, `.gitignore` would be waived in the
+    // non-strict proof with no content check at all.
+    let f = gitignore_pr(
+        gitignore(n),
+        gitignore(n + 1).replacen(".build/\n", ".build/\n.secret-build/\n", 1),
+    );
+    assert!(why(&evaluate(&f, 1)).starts_with(GITIGNORE), "{}", why(&evaluate(&f, 1)));
+}
+
+#[test]
+fn the_managed_block_proofs_are_the_loom_proofs_alone() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    // The Repo Skills kind lists `.gitignore` with no proof of its own, as before.
+    let mut f = repo_skills();
+    let mut files = f.files.clone().expect("files");
+    files.push(file(GITIGNORE, "g1", "modified"));
+    f.files = Ok(files);
+    f.changed = 2;
+    f.texts = vec![
+        (GITIGNORE.to_string(), BASE.to_string(), Some(gitignore(n))),
+        (
+            GITIGNORE.to_string(),
+            HEAD.to_string(),
+            Some(gitignore(n + 1).replacen(".build/\n", ".build/\n.secret-build/\n", 1)),
+        ),
+    ];
+    let strict = evaluate_strict(&f, 1);
+    assert!(
+        why(&strict).contains("has no upstream counterpart") && why(&strict).contains(GITIGNORE),
+        "{}",
+        why(&strict)
+    );
+    // `.github/labels.yml` is outside its install set.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(LABELS, "l1", "modified")]);
+    assert!(why(&evaluate_strict(&f, 1)).contains("outside the install set"));
 }
 
 #[test]
