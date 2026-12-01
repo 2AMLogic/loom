@@ -145,9 +145,9 @@ pub struct LaunchFeedback {
 ///
 /// `None` when the anchor is absent, so a previous run's output can never be
 /// read as this one's. The same `rfind` anchoring
-/// `role_runner::failure_sentinel::tick_region` and
-/// `role_runner::toolless_launch` use. An empty anchor means "the whole text"
-/// — for a caller holding a log that belongs to exactly one launch.
+/// `role_runner::failure_sentinel::tick_region` uses. An empty anchor means
+/// "the whole text" — for a caller holding a log that belongs to exactly one
+/// launch.
 #[must_use]
 pub fn region_after<'a>(contents: &'a str, anchor: &str) -> Option<&'a str> {
     if anchor.is_empty() {
