@@ -118,7 +118,7 @@ struct RecordingTransport {
 }
 
 impl ProbeTransport for RecordingTransport {
-    fn host(&self, profile: &Path) -> Result<ExecOutput> {
+    fn host_program(&self, profile: &Path, _program: &str) -> Result<ExecOutput> {
         assert!(
             !self.forbid_host,
             "ADR-0017: a session-managed profile must never be probed host-directly ({})",
@@ -136,7 +136,7 @@ impl ProbeTransport for RecordingTransport {
         })
     }
 
-    fn container(&self, container: &str) -> Result<Option<ExecOutput>> {
+    fn container_program(&self, container: &str, _program: &str) -> Result<Option<ExecOutput>> {
         self.calls
             .borrow_mut()
             .push(format!("container:{container}"));
@@ -152,11 +152,11 @@ fn mark_session_managed(profile: &Path) {
 fn missing_runtime_is_distinct_from_a_missing_container() {
     struct MissingRuntime;
     impl ProbeTransport for MissingRuntime {
-        fn host(&self, _: &Path) -> Result<ExecOutput> {
+        fn host_program(&self, _: &Path, _: &str) -> Result<ExecOutput> {
             panic!("a session profile entered the host probe")
         }
 
-        fn container(&self, _: &str) -> Result<Option<ExecOutput>> {
+        fn container_program(&self, _: &str, _: &str) -> Result<Option<ExecOutput>> {
             Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
         }
     }
@@ -463,7 +463,7 @@ fn the_background_probe_asks_for_the_credit_detail_rows() {
 struct HostReply(String);
 
 impl ProbeTransport for HostReply {
-    fn host(&self, _: &Path) -> Result<ExecOutput> {
+    fn host_program(&self, _: &Path, _: &str) -> Result<ExecOutput> {
         Ok(ExecOutput {
             success: true,
             unavailable: false,
@@ -473,7 +473,7 @@ impl ProbeTransport for HostReply {
         })
     }
 
-    fn container(&self, _: &str) -> Result<Option<ExecOutput>> {
+    fn container_program(&self, _: &str, _: &str) -> Result<Option<ExecOutput>> {
         panic!("a host-managed profile is probed on the host")
     }
 }
