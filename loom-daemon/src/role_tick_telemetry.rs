@@ -437,7 +437,11 @@ pub fn emit_for_step(
 /// with (`trace.failure`, no second classifier); a tick refused before launch
 /// uses the class its site noted; a failure with neither falls back to an
 /// explicit `unclassified:*` label, never an absent attribute.
-fn failure_class_of(
+///
+/// Derived once per tick in [`emit_tick`] for both of its records, so the
+/// tick's `pick.decision` (#16179) carries the same value its
+/// `role_tick.outcome` does.
+pub(crate) fn failure_class_of(
     outcome: &RoleTickOutcome,
     trace: Option<&crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<&crate::observability::lifecycle::RoleFailure>,
@@ -472,6 +476,15 @@ fn emit_tick(
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
     step: Option<StepTelemetry<'_>>,
 ) {
+    // #12028: the one class both records of a failed tick carry.
+    let failure_class = failure_class_of(
+        outcome,
+        trace.as_ref(),
+        step.as_ref()
+            .and_then(|s| s.failure.as_ref())
+            .or(unlaunched.as_ref()),
+        step.is_some(),
+    );
     // #10212: the gate listing this tick read, as a ranked `pick.decision`.
     crate::observability::pick_decision::emit_role_tick(
         root,
@@ -479,6 +492,7 @@ fn emit_tick(
         started_at,
         outcome,
         trace.as_ref(),
+        failure_class.clone(),
     );
     let (result, detail) = classify(outcome);
     let (model, effort) = match &resolved {
@@ -511,14 +525,7 @@ fn emit_tick(
             effort,
             detail,
             gated_pool: outcome.gated_pool().map(str::to_string),
-            failure_class: failure_class_of(
-                outcome,
-                trace.as_ref(),
-                step.as_ref()
-                    .and_then(|s| s.failure.as_ref())
-                    .or(unlaunched.as_ref()),
-                step.is_some(),
-            ),
+            failure_class,
             preference_tier: preference
                 .as_ref()
                 .and_then(|stamp| u32::try_from(stamp.tier).ok()),

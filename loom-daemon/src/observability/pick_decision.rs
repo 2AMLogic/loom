@@ -12,6 +12,9 @@
 //! stashed in a thread-local by [`record_gate_listing`]. The probe, the launch
 //! and the end-of-tick emit run on the same blocking thread, and
 //! [`emit_role_tick`] drains both, so a tick can never see a previous tick's.
+//! A read that failed is stashed beside the rows
+//! ([`record_gate_listing_failure`], [`record_serving_queue_failure`]), so a
+//! record that observed no queue says why (#16179).
 //!
 //! The daemon gates on a role's queue but the role agent chooses among its
 //! items, so role candidates and decisions come from the journal whenever one
@@ -38,8 +41,9 @@ use crate::step_dispatch::item_draw::{
 use crate::telemetry::kinds::pick_decision::{
     source, split_into_chunks, PickAction, PickCandidate, PickDecisionRecord, PickDraw,
     PickDrawCandidate, PickItemClosure, PickItemDraw, PickItemDrawStep, PickItemExclusion,
-    PickItemPoolEntry, PickItemRepo, PickLane, PickQueueSkip, PickSkipReason, PickSortKey,
-    PickTick, PickVerdict, PickViDemotion, PickWorkspaceDraw, CHUNK_BYTES, WORK_FINDER_ROLE,
+    PickItemPoolEntry, PickItemRepo, PickLane, PickQueuePath, PickQueueRead, PickQueueReadStatus,
+    PickQueueSkip, PickQueueUnobserved, PickReadError, PickSkipReason, PickSortKey, PickTick,
+    PickVerdict, PickViDemotion, PickWorkspaceDraw, CHUNK_BYTES, WORK_FINDER_ROLE,
 };
 use crate::telemetry::{RoleTickResult, TelemetryRecord};
 use crate::types::{QueueDisposition, WorkFinderTickSummary};
@@ -62,6 +66,13 @@ thread_local! {
     /// `(root, label, rows)` listings this thread's tick read, in read order.
     static GATE_LISTINGS: RefCell<Vec<(std::path::PathBuf, String, Vec<GateRow>)>> =
         const { RefCell::new(Vec::new()) };
+    /// `(root, label, error)` gate listings this thread's tick tried and
+    /// failed (#16179, beside the rows above); the text stays in-process.
+    static GATE_LISTING_FAILURES: RefCell<Vec<(std::path::PathBuf, String, String)>> =
+        const { RefCell::new(Vec::new()) };
+    /// The error of this thread's dispatch-time `pr-queue` fetch, when it
+    /// failed (#16179); the text stays in-process.
+    static SERVING_QUEUE_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -113,9 +124,28 @@ pub fn record_gate_listing(root: &Path, label: &str, rows: &[RestIssue]) {
     });
 }
 
+/// Stash a gate listing the role runner tried and failed (#16179), so the
+/// tick's record can say the queue was not observed *because the read
+/// failed*. Without this a failed read left no trace, indistinguishable from
+/// a read that never happened.
+pub fn record_gate_listing_failure(root: &Path, label: &str, error: &str) {
+    GATE_LISTING_FAILURES.with(|s| {
+        s.borrow_mut()
+            .push((root.to_path_buf(), label.to_string(), error.to_string()))
+    });
+}
+
+/// Stash the error of this thread's dispatch-time `pr-queue` fetch (#16179),
+/// the read behind `candidate_source = serving_queue`.
+pub fn record_serving_queue_failure(error: &str) {
+    SERVING_QUEUE_FAILURE.with(|s| *s.borrow_mut() = Some(error.to_string()));
+}
+
 /// Drop anything stashed by an earlier tick on this (reused) blocking thread.
 pub fn clear_gate_listings() {
     GATE_LISTINGS.with(|s| s.borrow_mut().clear());
+    GATE_LISTING_FAILURES.with(|s| s.borrow_mut().clear());
+    SERVING_QUEUE_FAILURE.with(|s| s.borrow_mut().take());
     LANE_PLAN.with(|s| s.borrow_mut().clear());
     super::pick_journal::discard();
 }
@@ -128,6 +158,20 @@ fn take_gate_listings(root: &Path) -> Vec<(String, Vec<GateRow>)> {
             .map(|(_, label, rows)| (label, rows))
             .collect()
     })
+}
+
+fn take_gate_listing_failures(root: &Path) -> Vec<(String, String)> {
+    GATE_LISTING_FAILURES.with(|s| {
+        std::mem::take(&mut *s.borrow_mut())
+            .into_iter()
+            .filter(|(r, _, _)| r == root)
+            .map(|(_, label, error)| (label, error))
+            .collect()
+    })
+}
+
+fn take_serving_queue_failure() -> Option<String> {
+    SERVING_QUEUE_FAILURE.with(|s| s.borrow_mut().take())
 }
 
 /// The forge slug for `root`, from its `origin` remote (a local git call,
@@ -648,20 +692,80 @@ fn tick_skip_reason(result: RoleTickResult) -> Option<PickSkipReason> {
     }
 }
 
+/// The queue reads this thread's tick tried and failed (#16179): the
+/// dispatch-time `pr-queue` fetch, and each gate listing, in read order. Only
+/// the closed class and HTTP status of each reach a record, never the text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueReadFailures {
+    /// The dispatch-time `pr-queue` fetch's error text.
+    pub serving_queue: Option<String>,
+    /// `(label, error text)` per failed gate listing.
+    pub gate: Vec<(String, String)>,
+}
+
 /// What a role tick saw and did: the journal its agent wrote (when one was
-/// attached) and the gate listings the daemon itself read.
+/// attached), the gate listings the daemon itself read, and the reads that
+/// failed.
 #[derive(Debug, Clone, Default)]
 pub struct RoleObservation {
     /// The agent's pick journal; `None` when none was attached.
     pub journal: Option<Journal>,
     /// The admission gate's listings, in read order.
     pub gate: Vec<(String, Vec<GateRow>)>,
+    /// The queue reads that failed (#16179).
+    pub failed: QueueReadFailures,
 }
 
 /// Rows deduplicated by number, first occurrence (its first rank) kept.
 fn dedup(rows: impl IntoIterator<Item = JournalRow>) -> Vec<JournalRow> {
     let mut seen = std::collections::HashSet::new();
     rows.into_iter().filter(|r| seen.insert(r.number)).collect()
+}
+
+/// One read path's end, for a tick that observed no queue (#16179).
+fn queue_read(path: PickQueuePath, error: Option<&str>) -> PickQueueRead {
+    match error {
+        Some(error) => PickQueueRead {
+            path,
+            status: PickQueueReadStatus::Failed,
+            error_class: Some(PickReadError::classify(error)),
+            http_status: crate::writer_limit::parse_http_status(error),
+        },
+        None => PickQueueRead {
+            path,
+            status: PickQueueReadStatus::NotAttempted,
+            error_class: None,
+            http_status: None,
+        },
+    }
+}
+
+/// Why the record's `candidate_source` resolved to `none` (#16179), per read
+/// path in resolution order. The serving queue is read once at dispatch and
+/// journaled, so at `none` it either failed or was never made; a listing is
+/// only ever the agent's, and an unjournaled one was never read; the gate
+/// stash keeps every successful read, rows or not, so a stashed entry with no
+/// row is an empty read and no entry a read never made.
+#[must_use]
+fn queue_unobserved(observed: &RoleObservation) -> PickQueueUnobserved {
+    PickQueueUnobserved {
+        paths: vec![
+            queue_read(PickQueuePath::ServingQueue, observed.failed.serving_queue.as_deref()),
+            queue_read(PickQueuePath::Listing, None),
+            if let Some((_, error)) = observed.failed.gate.first() {
+                queue_read(PickQueuePath::GateListing, Some(error))
+            } else if observed.gate.is_empty() {
+                queue_read(PickQueuePath::GateListing, None)
+            } else {
+                PickQueueRead {
+                    path: PickQueuePath::GateListing,
+                    status: PickQueueReadStatus::Empty,
+                    error_class: None,
+                    http_status: None,
+                }
+            },
+        ],
+    }
 }
 
 /// A role tick's decision (#10212, #10432).
@@ -680,6 +784,8 @@ pub fn role_record(
     repo: &str,
     holds: &[&str],
 ) -> PickDecisionRecord {
+    // #16179: read before the observation is consumed below.
+    let unobserved = queue_unobserved(&observed);
     let skip_all = tick_skip_reason(result);
     let attached = observed.journal.is_some();
     let journal = observed.journal.unwrap_or_default();
@@ -801,21 +907,30 @@ pub fn role_record(
         number,
         action: action.to_string(),
     }));
+    // #16179: a record with no queue says, per read path, why.
+    if source == source::NONE {
+        record.queue_unobserved = Some(unobserved);
+    }
     record
 }
 
 /// Emit one role tick's decision. Always drains this thread's stashed
 /// listings; builds and emits only with an OTLP exporter running. `trace` is
 /// the tick's root span when it launched: it names the tick and (#11858) the
-/// record joins its trace.
+/// record joins its trace. `failure_class` is the class the caller derived
+/// once for the tick's `role_tick.outcome` record (#16179), so the two
+/// records never disagree; `None` for every non-failure outcome.
 pub fn emit_role_tick(
     root: &Path,
     role: &str,
     started_at: DateTime<Utc>,
     outcome: &RoleTickOutcome,
     trace: Option<&super::lifecycle::RoleTrace>,
+    failure_class: Option<String>,
 ) {
     let gate = take_gate_listings(root);
+    let gate_failed = take_gate_listing_failures(root);
+    let serving_queue_failed = take_serving_queue_failure();
     let journal = super::pick_journal::take(root);
     let step = super::step_verdict::take_staged_step();
     let lane_plan = take_lane_plan_if_exporting();
@@ -858,9 +973,18 @@ pub fn emit_role_tick(
     }
     let holds: &[&str] = crate::role_runner::demand::DebtAxis::for_role(role)
         .map_or(&[], crate::role_runner::demand::axis_park_labels);
-    let observed = RoleObservation { journal, gate };
+    let observed = RoleObservation {
+        journal,
+        gate,
+        failed: QueueReadFailures {
+            serving_queue: serving_queue_failed,
+            gate: gate_failed,
+        },
+    };
     let mut record = role_record(tick, result, observed, &repo_label(root), holds);
     record.lanes = lane_plan;
+    // #16179: the class the `role_tick.outcome` record carries for this tick.
+    record.failure_class = failure_class;
     emit_in(record, trace.map(|t| &t.context));
 }
 
