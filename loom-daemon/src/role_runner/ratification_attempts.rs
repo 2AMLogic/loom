@@ -14,7 +14,8 @@
 //!
 //! A session that ran and left no usable review — [`WithheldClass::OutputMissing`],
 //! [`WithheldClass::VerdictInvalid`], [`WithheldClass::VerdictPlaceholder`],
-//! or a launched [`WithheldClass::InvocationFailed`] whose class the PR may
+//! a [`WithheldClass::VerdictTooLong`] review (too long to post whole), or a
+//! launched [`WithheldClass::InvocationFailed`] whose class the PR may
 //! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]) —
 //! is one **counted attempt** for its `(repo, pr, head, key)`. At most
 //! [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched per
@@ -100,7 +101,9 @@ pub fn ledger_path(root: &Path) -> PathBuf {
 /// Whether a withheld key is a counted attempt: the session ran and left no
 /// usable review. That is every [`WithheldClass::OutputMissing`],
 /// [`WithheldClass::VerdictInvalid`] and [`WithheldClass::VerdictPlaceholder`],
-/// and an [`WithheldClass::InvocationFailed`] session that launched and failed
+/// every [`WithheldClass::VerdictTooLong`] (a review too long to post whole
+/// is one the PR will likely get again, #16143), and an
+/// [`WithheldClass::InvocationFailed`] session that launched and failed
 /// with a class the PR may have caused — `timeout-ceiling`, an `exit-<n>`,
 /// `runtime-fatal`, `model-refusal`, `killed-by-signal`, an unclassified
 /// failure — so a head whose session always fails that way is still bounded
@@ -113,7 +116,8 @@ pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>)
     match class {
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => true,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong => true,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
@@ -181,7 +185,8 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
         WithheldClass::PostFailed => Backoff::Pr,
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => Backoff::None,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong => Backoff::None,
     }
 }
 
