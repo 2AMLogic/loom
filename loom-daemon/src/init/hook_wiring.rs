@@ -19,9 +19,12 @@
 //!   the script and nothing else — no broken-install signal, and no deny when
 //!   a PreToolUse guard is missing. Nothing is removed or reordered;
 //! * an entry an earlier Loom writer left in that bare form (quoted, or
-//!   unquoted before #6544) is upgraded to the launcher form in place (#15741).
-//!   Only those two exact commands are Loom's: a hand-written variant that
-//!   merely references the same script is never touched;
+//!   unquoted before #6544) is upgraded to the launcher form in place (#15741),
+//!   and so is the pre-#16394 launcher itself, whose workspace gate let a
+//!   dangling `.loom/hooks` symlink through to a silent allow (#16394). Only
+//!   those exact commands are Loom's: a hand-written variant that merely
+//!   references the same script — or edits the launcher by one byte — is never
+//!   touched;
 //! * a timeout-bearing hook converges a Loom-authored entry to the table's
 //!   `timeout_s` in place (#13959) instead of leaving pre-timeout wiring
 //!   unbounded;
@@ -88,19 +91,40 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 /// 2. The launcher runs the hook when it is readable and owns everything from
 ///    there.
 /// 3. Otherwise the hook runs inline: directly when executable, via `bash`
-///    when merely readable, so a lost `+x` bit costs no coverage.
-/// 4. A workspace with no `.loom/hooks/` is not a Loom workspace: allow.
+///    when merely readable, so a lost `+x` bit costs no coverage. Both pass
+///    `LOOM_PROJECT_ROOT=$W`, so the hook's logs go to the consumer whatever
+///    directory the hook itself was loaded from (#16394).
+/// 4. A workspace with neither a `.loom/hooks/` directory nor a `.loom/hooks/`
+///    symlink is not a Loom workspace: allow. A DANGLING symlink — `-L` but not
+///    `-d`, a linked install whose target is gone — is NOT that case: it is a
+///    workspace that expects guards and has none (#16394), so it falls through
+///    to 5 with `$T` holding its `readlink` target for the stderr report and
+///    `$J` the same, JSON-escaped for `\` and `"` with parameter expansion
+///    only (no `jq`, no single quote), for the decision.
 /// 5. Otherwise the install is broken: say so on stderr, and [`DENY`] for a
 ///    PreToolUse guard.
-const BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && exec "$G"; [ -r "$G" ] && exec bash "$G"; [ -d "$W/.loom/hooks" ] || exit 0; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@); re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+const BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
 /// Rung 5 for a PreToolUse guard: a deny, expressed the way every Loom guard
 /// expresses one — exit 0 plus a `hookSpecificOutput.permissionDecision`
 /// document, never a non-zero exit that could wedge the client in a retry
 /// loop. Emitted with `printf`, not `jq`: a host missing `jq` must still get
 /// the decision. `LOOM_GUARD_WIRING_FAILOPEN=1` downgrades it to the
-/// warn-and-allow every other event gets.
-const DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"@EVENT@\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook @NAME@ is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/@NAME@), but .loom/hooks/ exists, so this workspace does carry per-repo hook copies and expects this one. A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; "##;
+/// warn-and-allow every other event gets. `$J` is the launcher body's
+/// JSON-escaped symlink target — empty unless `.loom/hooks` is dangling, in
+/// which case the reason names the missing install (#16394).
+const DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"@EVENT@\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook @NAME@ is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/@NAME@), but this workspace has a .loom/hooks/ entry, so it carries per-repo hook copies and expects this one.${J:+ .loom/hooks is a DANGLING SYMLINK whose target is missing: $J -- restore that install or re-run scripts/install-loom.sh.} A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; "##;
+
+/// The pre-#16394 launcher, verbatim. Its gate was `[ -d "$W/.loom/hooks" ] ||
+/// exit 0` — a dangling symlink fails `-d`, so a linked install whose target
+/// was missing allowed every guard silently — and its inline rung 3 did not
+/// pass `LOOM_PROJECT_ROOT`. Nothing is emitted from it any more; it exists so
+/// [`converge`] recognizes the entries it wrote as Loom's own (whole-command
+/// equality, like [`bare_forms`]) and upgrades them in place instead of
+/// leaving every already-wired repo on the fail-open gate.
+const PRIOR_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && exec "$G"; [ -r "$G" ] && exec bash "$G"; [ -d "$W/.loom/hooks" ] || exit 0; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@); re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+
+const PRIOR_DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"@EVENT@\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook @NAME@ is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/@NAME@), but .loom/hooks/ exists, so this workspace does carry per-repo hook copies and expects this one. A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; "##;
 
 /// The command a project-level `.claude/settings.json` entry runs to execute
 /// `name` on `event`.
@@ -109,6 +133,16 @@ const DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; p
 /// `scripts/install/provision-hooks.sh`, which writes the same entries from the
 /// installer; a test generates every table row through both and compares.
 fn project_command(event: &str, name: &str) -> String {
+    command(BODY, DENY, event, name)
+}
+
+/// What [`project_command`] emitted before #16394; byte-identical to
+/// `_phook_prior_project_cmd` in `scripts/install/provision-hooks.sh`.
+fn prior_project_command(event: &str, name: &str) -> String {
+    command(PRIOR_BODY, PRIOR_DENY, event, name)
+}
+
+fn command(body: &str, deny: &str, event: &str, name: &str) -> String {
     // The escape hatch is exported inside the hook's own shell, so only that
     // process sees it — hook-wiring.sh's one committed exception (#10830).
     let pre = if event == "PreToolUse" && FAIL_OPEN.contains(&name) {
@@ -117,11 +151,11 @@ fn project_command(event: &str, name: &str) -> String {
         ""
     };
     let deny = if event == "PreToolUse" {
-        DENY.replace("@EVENT@", event).replace("@NAME@", name)
+        deny.replace("@EVENT@", event).replace("@NAME@", name)
     } else {
         String::new()
     };
-    let body = BODY
+    let body = body
         .replace("@DENY@", &deny)
         .replace("@EVENT@", event)
         .replace("@NAME@", name);
@@ -129,8 +163,9 @@ fn project_command(event: &str, name: &str) -> String {
 }
 
 /// The bare `${CLAUDE_PROJECT_DIR}` commands pre-#15741 Loom writers emitted
-/// for `name`: quoted since #6544, unquoted before. Besides [`project_command`]'s
-/// output, the only commands that count as Loom-authored.
+/// for `name`: quoted since #6544, unquoted before. Together with
+/// [`project_command`]'s and [`prior_project_command`]'s output, the only
+/// commands that count as Loom-authored.
 fn bare_forms(name: &str) -> [String; 2] {
     [
         format!("\"${{CLAUDE_PROJECT_DIR}}/.loom/hooks/{name}\""),
@@ -149,13 +184,15 @@ fn is_wired(entries: &[Value], name: &str) -> bool {
 }
 
 /// Bring the Loom-authored entries for `name` on `event` up to date
-/// (#13959, #15741): a bare-form command is rewritten to the launcher form,
-/// and a launcher-form entry of a timeout-bearing hook gets the table's
-/// `timeout`. Returns whether anything changed. Nothing else is touched: only
-/// [`project_command`]'s output and the two [`bare_forms`] are Loom's, so a
-/// hand-written variant that merely references the same script is left alone.
+/// (#13959, #15741, #16394): a bare-form or prior-launcher command is rewritten
+/// to the launcher form, and a launcher-form entry of a timeout-bearing hook
+/// gets the table's `timeout`. Returns whether anything changed. Nothing else
+/// is touched: only [`project_command`]'s output, [`prior_project_command`]'s
+/// and the two [`bare_forms`] are Loom's, so a hand-written variant that merely
+/// references the same script is left alone.
 fn converge(entries: &mut [Value], event: &str, name: &str, timeout: Option<u64>) -> bool {
     let ours = project_command(event, name);
+    let prior = prior_project_command(event, name);
     let bare = bare_forms(name);
     let mut changed = false;
     for hook in entries
@@ -165,13 +202,14 @@ fn converge(entries: &mut [Value], event: &str, name: &str, timeout: Option<u64>
     {
         let command = hook.get("command").and_then(Value::as_str);
         let is_bare = bare.iter().any(|b| Some(b.as_str()) == command);
-        if command != Some(ours.as_str()) && !is_bare {
+        let is_prior = command == Some(prior.as_str());
+        if command != Some(ours.as_str()) && !is_bare && !is_prior {
             continue;
         }
         let Some(obj) = hook.as_object_mut() else {
             continue;
         };
-        if is_bare {
+        if is_bare || is_prior {
             obj.insert("command".to_string(), Value::String(ours.clone()));
             changed = true;
         }
@@ -255,8 +293,9 @@ pub(crate) fn wire(text: &str, present: impl Fn(&str) -> bool) -> Wired {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use tempfile::TempDir;
 
@@ -589,13 +628,20 @@ mod tests {
                  LOOM_PROJECT_ROOT=$W exec bash \"$L\" {event} {name}; "
             )));
             assert!(body.contains(&format!(
-                "G=$W/.loom/hooks/{name}; [ -x \"$G\" ] && exec \"$G\"; \
-                 [ -r \"$G\" ] && exec bash \"$G\"; "
+                "G=$W/.loom/hooks/{name}; [ -x \"$G\" ] && \
+                 LOOM_PROJECT_ROOT=$W exec \"$G\"; \
+                 [ -r \"$G\" ] && LOOM_PROJECT_ROOT=$W exec bash \"$G\"; "
             )));
+            // #16394: the workspace gate admits a DANGLING `.loom/hooks`
+            // symlink to the broken-install path (a bare `-d` let it through
+            // to a silent allow), and the report names the link's target.
             assert!(body.contains(
-                "[ -d \"$W/.loom/hooks\" ] || exit 0; \
-                 echo \"[loom] BROKEN GUARD INSTALL: "
+                r#"[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: "#
             ));
+            assert!(body.contains(&format!(
+                "($W/.loom/hooks/{name})${{T:+; .loom/hooks is a DANGLING SYMLINK \
+                 whose target is missing: $T}}; re-run scripts/install-loom.sh.\" >&2; "
+            )));
             // Every PreToolUse command carries the deny document (the fail-open
             // hook's too — its exported escape hatch exits before the printf);
             // no other event has a deny channel and so carries none.
@@ -614,6 +660,15 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains(name));
+                // #16394: the reason carries the launcher body's escaped target,
+                // interpolated by the hook's own shell (empty unless dangling).
+                assert!(
+                    body.contains(
+                        "${J:+ .loom/hooks is a DANGLING SYMLINK whose target is missing: $J -- \
+                         restore that install or re-run scripts/install-loom.sh.}"
+                    ),
+                    "{command}"
+                );
             } else {
                 assert!(deny_document(&command).is_none(), "{event}/{name} must carry no decision");
             }
@@ -667,6 +722,198 @@ mod tests {
         assert_eq!(wire(&out, present), Wired::Unchanged, "a second pass is a no-op");
     }
 
+    /// A project settings file as the pre-#16394 writers left it: every table
+    /// hook wired as the prior launcher command, with the operator's own entry
+    /// beside one of them.
+    fn prior_launcher_install() -> String {
+        let mut hooks = Map::new();
+        for (event, matcher, name, timeout) in HOOKS {
+            let mut hook =
+                json!({"type": "command", "command": prior_project_command(event, name)});
+            if timeout.is_some() {
+                hook["timeout"] = json!(10);
+            }
+            let slots = hooks
+                .entry((*event).to_string())
+                .or_insert_with(|| json!([]));
+            let slots = slots.as_array_mut().unwrap();
+            match slots.iter_mut().find(|s| s["matcher"] == *matcher) {
+                Some(slot) => slot["hooks"].as_array_mut().unwrap().push(hook),
+                None => slots.push(json!({"matcher": matcher, "hooks": [hook]})),
+            }
+        }
+        json!({"permissions": {"allow": ["Bash(gh:*)"]}, "hooks": hooks}).to_string()
+    }
+
+    /// Run `command` the way Claude Code does — from inside `dir`, with
+    /// `CLAUDE_PROJECT_DIR` set to it and an isolated `HOME`/`LOOM_HOME` — and
+    /// return `(exit, stdout, stderr)`.
+    fn run_command(dir: &Path, command: &str, env: &[(&str, &str)]) -> (i32, String, String) {
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(dir)
+            .env_remove("LOOM_PROJECT_ROOT")
+            .env_remove("LOOM_GUARD_WIRING_FAILOPEN")
+            .env("CLAUDE_PROJECT_DIR", dir)
+            .env("HOME", dir.join("home"))
+            .env("LOOM_HOME", dir.join("loom-home"))
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .expect("bash is required for the provision-hooks.sh drift tests");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// #16394: the entries the pre-#16394 launcher wrote are upgraded in place
+    /// — every already-wired repo was left on the gate that let a dangling
+    /// `.loom/hooks` symlink allow silently — with nothing duplicated or
+    /// reordered; a launcher edited by one byte is the operator's and stays.
+    #[test]
+    fn prior_launcher_entries_upgrade_in_place() {
+        let before = prior_launcher_install();
+        let Wired::Changed(out) = wire(&before, all) else {
+            panic!("expected change")
+        };
+        assert_one_launcher_per_row(&out);
+        let after: Value = serde_json::from_str(&out).unwrap();
+        let before: Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(
+            after["hooks"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            before["hooks"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            "event order preserved"
+        );
+        for (event, entries) in before["hooks"].as_object().unwrap() {
+            assert_eq!(
+                after["hooks"][event].as_array().unwrap().len(),
+                entries.as_array().unwrap().len(),
+                "no entry added or removed under {event}"
+            );
+        }
+        assert_eq!(after["permissions"], before["permissions"]);
+        assert_eq!(wire(&out, all), Wired::Unchanged, "a second pass is a no-op");
+
+        let mut edited = prior_project_command("PreToolUse", "guard-destructive.sh");
+        edited.insert(8, ' ');
+        let before = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+            {"type":"command","command":edited}]}]}});
+        assert_eq!(
+            wire(&before.to_string(), |n| n == "guard-destructive.sh"),
+            Wired::Unchanged,
+            "a one-byte edit of the prior launcher is hand-written"
+        );
+    }
+
+    /// #16394: a `.loom/hooks` symlink whose target is gone — a linked install
+    /// on a host whose link root is missing — is a broken install, not "not a
+    /// Loom workspace". Every PreToolUse guard entry denies with a reason
+    /// naming the missing target; the fail-open entry allows, still reported;
+    /// a repo with no `.loom/hooks` entry at all stays silent.
+    #[test]
+    fn dangling_hooks_symlink_denies_naming_the_missing_target() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let loom_home = dir.path().join("loom-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&loom_home).unwrap();
+        let init = |repo: &Path| {
+            fs::create_dir_all(repo.join(".loom")).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success());
+        };
+        // The target carries a space, a quote and a backslash: the inline body
+        // escapes it for JSON with parameter expansion alone.
+        let target = r#"/opt/agent-tools/loom/versions/0.20.68 "canary"\hooks"#;
+        let linked = dir.path().join("linked");
+        init(&linked);
+        symlink(target, linked.join(".loom/hooks")).unwrap();
+
+        let command = project_command("PreToolUse", "guard-destructive.sh");
+        let (code, stdout, stderr) = run_command(&linked, &command, &[]);
+        assert_eq!(code, 0, "a deny is a decision, never a non-zero exit");
+        let doc: Value = serde_json::from_str(&stdout).expect("the deny document is valid JSON");
+        assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+        let reason = doc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("guard-destructive.sh"), "{reason}");
+        assert!(
+            reason.contains(&format!("DANGLING SYMLINK whose target is missing: {target}")),
+            "{reason}"
+        );
+        assert!(
+            stderr.contains("BROKEN GUARD INSTALL") && stderr.contains(target),
+            "stderr names it too: {stderr}"
+        );
+
+        // Every PreToolUse guard in the table, not only the one above.
+        for (event, _, name, _) in HOOKS {
+            let (event, name) = (*event, *name);
+            if event != "PreToolUse" || FAIL_OPEN.contains(&name) {
+                continue;
+            }
+            let (_, stdout, _) = run_command(&linked, &project_command(event, name), &[]);
+            let doc: Value =
+                serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{name}: {stdout}"));
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny", "{name}");
+            assert!(
+                doc["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(target),
+                "{name}"
+            );
+        }
+
+        // The escape hatch downgrades the deny; the report stays.
+        let (_, stdout, stderr) =
+            run_command(&linked, &command, &[("LOOM_GUARD_WIRING_FAILOPEN", "1")]);
+        assert_eq!(stdout, "");
+        assert!(stderr.contains("DANGLING SYMLINK") && stderr.contains(target), "{stderr}");
+
+        // roll-pause.sh is not a guard: it allows, loudly.
+        let (code, stdout, stderr) =
+            run_command(&linked, &project_command("PreToolUse", "roll-pause.sh"), &[]);
+        assert_eq!((code, stdout.as_str()), (0, ""));
+        assert!(stderr.contains("DANGLING SYMLINK") && stderr.contains(target), "{stderr}");
+
+        // A non-PreToolUse event has no deny channel: report and allow.
+        let (code, stdout, stderr) =
+            run_command(&linked, &project_command("Stop", "guard-uncommitted-work.sh"), &[]);
+        assert_eq!((code, stdout.as_str()), (0, ""));
+        assert!(stderr.contains("DANGLING SYMLINK"), "{stderr}");
+
+        // No `.loom/hooks` entry at all — a copy-free repo, or one that never
+        // installed Loom — is not this failure: silent allow, unchanged.
+        let copy_free = dir.path().join("copy-free");
+        let plain = dir.path().join("plain");
+        init(&copy_free);
+        init(&plain);
+        for repo in [&copy_free, &plain] {
+            for (event, _, name, _) in HOOKS {
+                let (code, stdout, stderr) = run_command(repo, &project_command(event, name), &[]);
+                assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""), "{event}/{name}");
+            }
+        }
+    }
+
     /// #15741: anything that is not one of Loom's own commands is the
     /// operator's. It still counts as wiring the hook (nothing is appended),
     /// but it is never rewritten.
@@ -715,46 +962,49 @@ mod tests {
         }
     }
 
-    /// #15741: the two writers are interchangeable. Over a bare-form install,
+    /// #15741, #16394: the two writers are interchangeable. Over an install the
+    /// earlier writers left — bare-form, or the pre-#16394 launcher —
     /// whichever goes first, the other's pass on the result changes nothing —
     /// and either order leaves one launcher entry per (event, hook), with the
     /// table's timeout.
     #[test]
     fn the_two_writers_converge_on_the_same_entries() {
-        let before = bare_install();
-        let rust_then_shell = TempDir::new().unwrap();
-        let shell_then_rust = TempDir::new().unwrap();
-        for dir in [rust_then_shell.path(), shell_then_rust.path()] {
-            let hooks = dir.join(".loom/hooks");
-            fs::create_dir_all(&hooks).unwrap();
-            for (_, _, name, _) in HOOKS {
-                fs::write(hooks.join(name), "#!/bin/sh\n").unwrap();
+        for before in [bare_install(), prior_launcher_install()] {
+            let rust_then_shell = TempDir::new().unwrap();
+            let shell_then_rust = TempDir::new().unwrap();
+            for dir in [rust_then_shell.path(), shell_then_rust.path()] {
+                let hooks = dir.join(".loom/hooks");
+                fs::create_dir_all(&hooks).unwrap();
+                for (_, _, name, _) in HOOKS {
+                    fs::write(hooks.join(name), "#!/bin/sh\n").unwrap();
+                }
+                fs::create_dir_all(dir.join(".claude")).unwrap();
+                fs::write(dir.join(".claude/settings.json"), &before).unwrap();
             }
-            fs::create_dir_all(dir.join(".claude")).unwrap();
-            fs::write(dir.join(".claude/settings.json"), &before).unwrap();
+
+            // The daemon resync, then the installer: the installer's pass must
+            // not add or change anything.
+            let Wired::Changed(after_rust) = wire(&before, all) else {
+                panic!("expected change")
+            };
+            fs::write(rust_then_shell.path().join(".claude/settings.json"), &after_rust).unwrap();
+            let after_shell = shell_wire(rust_then_shell.path());
+            assert_eq!(
+                serde_json::from_str::<Value>(&after_shell).unwrap(),
+                serde_json::from_str::<Value>(&after_rust).unwrap(),
+                "the installer's pass over the daemon's output changed it"
+            );
+            assert_one_launcher_per_row(&after_rust);
+
+            // The installer, then the daemon resync: the resync's pass is a
+            // no-op.
+            let after_shell = shell_wire(shell_then_rust.path());
+            assert_eq!(
+                wire(&after_shell, all),
+                Wired::Unchanged,
+                "the daemon's pass over the installer's output changed it"
+            );
+            assert_one_launcher_per_row(&after_shell);
         }
-
-        // The daemon resync, then the installer: the installer's pass must not
-        // add or change anything.
-        let Wired::Changed(after_rust) = wire(&before, all) else {
-            panic!("expected change")
-        };
-        fs::write(rust_then_shell.path().join(".claude/settings.json"), &after_rust).unwrap();
-        let after_shell = shell_wire(rust_then_shell.path());
-        assert_eq!(
-            serde_json::from_str::<Value>(&after_shell).unwrap(),
-            serde_json::from_str::<Value>(&after_rust).unwrap(),
-            "the installer's pass over the daemon's output changed it"
-        );
-        assert_one_launcher_per_row(&after_rust);
-
-        // The installer, then the daemon resync: the resync's pass is a no-op.
-        let after_shell = shell_wire(shell_then_rust.path());
-        assert_eq!(
-            wire(&after_shell, all),
-            Wired::Unchanged,
-            "the daemon's pass over the installer's output changed it"
-        );
-        assert_one_launcher_per_row(&after_shell);
     }
 }

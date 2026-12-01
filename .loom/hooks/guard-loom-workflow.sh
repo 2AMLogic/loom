@@ -40,36 +40,63 @@
 # diagnostics, and results in an "allow" decision to prevent infinite retry
 # loops in Claude Code.
 
-# Determine log directory relative to this script's location
+# This script's own location: only to source the shared libs alongside it
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
-# Runtime log directory (#7882) — identical resolution to
-# guard-destructive-generic.sh, deliberately kept in lockstep so both guards
-# always write to the same place. At runtime SCRIPT_DIR is the INSTALLED hook's
-# own dir (.loom/hooks/) and ../logs is .loom/logs; when the guard is invoked
-# directly from its SOURCE location (defaults/hooks/) the same expression would
-# resolve to defaults/logs, depositing runtime telemetry inside the VENDORED
-# tree that ships to every consumer repo and that
-# scripts/check-vendored-private-refs.sh scans. Redirect that case to the repo's
-# own .loom/logs. Pure parameter expansion (no subshells) — this runs on every
-# hook invocation.
-_LOOM_HOOK_PARENT="${SCRIPT_DIR%/*}"
-if [[ "${_LOOM_HOOK_PARENT##*/}" == "defaults" ]]; then
-    HOOK_LOG_DIR="${_LOOM_HOOK_PARENT%/*}/.loom/logs"
-else
-    HOOK_LOG_DIR="${SCRIPT_DIR}/../logs"
+# Runtime log directory (#7882, #16394) — identical resolution to
+# guard-destructive-generic.sh and guard-readonly-dirs.sh, deliberately kept
+# in lockstep so all three always write to the same place: the CONSUMER's
+# .loom/logs, never a path derived from this script's own location. Under the
+# linked install mode `.loom/hooks` is a symlink into a read-only host install,
+# so `${SCRIPT_DIR}/../logs` would be a write into the link root; and a
+# destination that depends on which copy of the script ran is how live
+# telemetry once landed in defaults/logs/ (#7882).
+#
+#   1. LOOM_PROJECT_ROOT  — set by hook-wiring.sh and the settings.json
+#                           launcher; already worktree-aware.
+#   2. CLAUDE_PROJECT_DIR — exported by Claude Code.
+#   3. neither            — HOOK_LOG_DIR stays empty here and is resolved by
+#                           _loom_hook_log_dir() on the first log write, so
+#                           no fork is paid before one is needed.
+#
+# Pure parameter expansion (no subshells) at this top level.
+HOOK_LOG_DIR=""
+if [[ -n "${LOOM_PROJECT_ROOT:-}" ]]; then
+    HOOK_LOG_DIR="$LOOM_PROJECT_ROOT/.loom/logs"
+elif [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
+    HOOK_LOG_DIR="$CLAUDE_PROJECT_DIR/.loom/logs"
 fi
 
-HOOK_ERROR_LOG="${HOOK_LOG_DIR}/hook-errors.log"
+# Resolve HOOK_LOG_DIR on first use when no env var named the consumer root.
+# `<common-dir>/..` is the MAIN checkout even from inside a linked worktree;
+# the substitution is emptiness-tested BEFORE the `cd` (an empty one would make
+# `cd /..` succeed at `/`). Never derives a path from SCRIPT_DIR. Returns 0.
+_loom_hook_log_dir() {
+    if [[ -z "$HOOK_LOG_DIR" ]]; then
+        local d=""
+        d="$(git rev-parse --git-common-dir 2>/dev/null)" || d=""
+        if [[ -n "$d" ]]; then
+            d="$(cd "$d/.." 2>/dev/null && pwd)" || d=""
+        fi
+        if [[ -n "$d" ]]; then
+            HOOK_LOG_DIR="$d/.loom/logs"
+        elif [[ -d "$PWD/.loom" ]]; then
+            HOOK_LOG_DIR="$PWD/.loom/logs"
+        else
+            HOOK_LOG_DIR="${HOME:-/tmp}/.loom/logs"
+        fi
+    fi
+    return 0
+}
 
 # Decision telemetry log (issue #3771 / #3898) — a SEPARATE JSONL file from
-# HOOK_ERROR_LOG, sharing the SAME schema + stable rule tags as
+# the hook error log, sharing the SAME schema + stable rule tags as
 # guard-destructive.sh so a single reader (#3772 / the standing per-trigger
 # review policy) aggregates BOTH guards' fires. Resolves to
 # .loom/logs/guard-decisions.log. LOOM_GUARD_DECISION_LOG_FILE overrides the
 # path (test seam / operator override). Off by default — see
 # decision_log_enabled() below.
-DECISION_LOG="${LOOM_GUARD_DECISION_LOG_FILE:-${HOOK_LOG_DIR}/guard-decisions.log}"
+DECISION_LOG="${LOOM_GUARD_DECISION_LOG_FILE:-}"
 
 # Shared config-tier resolver (#4063). Source defaults/scripts/lib/config-resolver.sh
 # so decision_log_enabled() below reads the full config tier chain through the
@@ -99,8 +126,9 @@ fi
 log_hook_error() {
     local msg="$1"
     # Ensure log directory exists
-    mkdir -p "$(dirname "$HOOK_ERROR_LOG")" 2>/dev/null || true
-    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-loom-workflow] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
+    _loom_hook_log_dir
+    mkdir -p "$HOOK_LOG_DIR" 2>/dev/null || true
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-loom-workflow] $msg" >> "$HOOK_LOG_DIR/hook-errors.log" 2>/dev/null || true
 }
 
 # Redact the quoted VALUES of known text-carrying flags (--body, -m/--message,
@@ -1628,6 +1656,10 @@ log_guard_decision() {
         '{ts:$ts, decision:$decision, pattern:$pattern, tier:$tier, command:$command}' \
         2>/dev/null) || return 0
     [[ -n "$line" ]] || return 0
+    if [[ -z "$DECISION_LOG" ]]; then
+        _loom_hook_log_dir
+        DECISION_LOG="$HOOK_LOG_DIR/guard-decisions.log"
+    fi
     mkdir -p "$(dirname "$DECISION_LOG")" 2>/dev/null || true
     { printf '%s\n' "$line" >> "$DECISION_LOG"; } 2>/dev/null || true
     return 0
