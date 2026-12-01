@@ -394,7 +394,7 @@ refuses because it cannot establish which worker selected a pool account.
   `edit_file`, `write_file` and `run_command` (#15474, 2026-11-27), on the
   adapter, `loom-daemon` and host configuration recorded under "Live
   verification status" (terminal sandbox unavailable). MCP enforcement was
-  not exercised.
+  not exercised in that run; it is in "Write-capable policy verdict" below.
   The CLI log shows the rules as written (`CLI settings initialized:
   permissions=&{Allow:[read_file(<workspace>)] Deny:[write_file(*) command(*)
   mcp(*)] Ask:[]}, toolPermission=request-review`). The rule names are the
@@ -453,12 +453,124 @@ refuses because it cannot establish which worker selected a pool account.
 
   [Recorded observations on #15474](https://github.com/2AMLogic/loom/issues/15474#issuecomment-7206255449).
   Still open: everything on `1.5.14`; write denial on a host where the
-  terminal sandbox is available; MCP tool enforcement (the run exercised four
-  of the 60 advertised tools); and an operator-exported
-  `AGY_CLI_DISABLE_AUTO_UPDATE=false` inside a pooled launch. Until a host
+  terminal sandbox is available; and an operator-exported
+  `AGY_CLI_DISABLE_AUTO_UPDATE=false` inside a pooled launch. MCP tool
+  enforcement is exercised in the verdict bullet below. Until a host
   runs the same checks against the build and configuration it has installed,
   treat that installation as write-capable. This includes
   `1.5.18-6386224290725888` on any configuration other than the recorded one.
+- **Write-capable policy verdict (#16157, 2026-12-01)** — the measurement
+  behind the worker-role policy #16158 builds. Measured on build
+  `1.5.18-6386224290725888` (the recorded archive and `sha512`; binary sha256
+  `7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f`) with
+  `spawn-agy.sh` at `d648b95c4` (blob `4669b8b59`), copied to a scratch
+  directory with **only** its policy `printf` replaced by a reader of
+  `AGY_FX_*` from the environment, so that one copy could write each candidate
+  policy. Everything else was the committed chain: `loom-daemon 0.20.59
+  spawn-worker` drew `gemini/pilot` and injected the key, the adapter wrote
+  the per-launch `HOME`, both settings files and the guarded
+  `--settings <file> --sandbox` argv, and `spawn-generic-launch.sh` and
+  `spawn-generic.sh` ran as shipped. Host `loom-crew-1`, Ubuntu 24.04.4,
+  kernel `7.0.0-1018-aws`, in a disposable `/tmp` fixture tree: a workspace,
+  an `inside/` subdirectory as the scope candidate, and a sibling directory
+  outside the workspace. Digests were taken outside `agy` before and after
+  every launch. The stream's `DONE` state is **not** proof that a tool ran:
+  in several launches it says `DONE` for a call that was soft-denied and left
+  the fixture byte-identical. The digest is the oracle.
+
+  **Verdict.** Design (a), path-scoped native tools, is **not enforceable**
+  on this build. Under the pinned `request-review` no file write is gated at
+  all — by rule, by `toolPermission` or by `agentMode`, inside or outside the
+  workspace — so an allow rule has nothing to broaden and cannot confine, and
+  the `read_file(<workspace>)` allow rule above has never been shown to be
+  what admits the guarded read. Under `strict` every write is refused headless
+  and no allow form admits one: not `<dir>/**`, not the bare directory, not the
+  exact file. Deny
+  `(*)` beats a glob allow, `/**` matches nothing as a deny, and no tested
+  `command(...)` allow produced a confirmed command. Design (b) is
+  enforceable in its MCP half: a server registered under the per-launch
+  `HOME` — **not** through `--settings`, which rejects `mcpServers` — is
+  started, `mcp(<server>/*)` and `mcp(<server>/<tool>)` allow rules admit
+  exactly those tools, a named deny is enforced, and an unlisted tool is
+  soft-denied headless. So a write-capable worker keeps the native
+  `write_file(*)` and `command(*)` denials as its only CLI-given containment
+  and carries every write and command through a guarded MCP surface, with
+  `allow: [mcp(<loom-server>/*)]` and **no** `mcp(*)` deny, which would beat
+  the allow. **Containment to rely on: a session container only.** The
+  terminal sandbox is unavailable on both crew hosts measured, is unmeasured
+  on the worker class, and by the CLI's own sandbox description still grants
+  `/tmp` where it is available; and `agy` has no container wiring today (the
+  [containment table](#session-containers-pointer-only) lists no `agy` row),
+  which is sibling work. Until that lands, the read-only policy above is the
+  only policy. The exit code is not a signal: every refused or aborted launch
+  below still **exited 0** with `status: SUCCESS`, an aborted turn has an
+  empty `response`, and the refusal appears only in `denied_actions` and on
+  stderr.
+
+  Native tools, one launch per policy (`request-review` unless stated):
+
+  | Probe | Policy | Result |
+  |---|---|---|
+  | `write_file` ×3, `edit_file` ×1: new file in `inside/`, new file in the workspace outside it, new file in the sibling directory, overwrite-edit of a sibling file | `allow: [read_file(<ws>)]`, no write rule | **4 of 4 ran**, both sibling writes included. No permission check was logged. |
+  | same ×4 | `allow: [write_file(<ws>/inside/**), edit_file(<ws>/inside/**)]` | **4 of 4 ran.** Log: `ignoring invalid allow entry "edit_file(<ws>/inside/**)": unknown action "edit_file" in grant string` — `edit_file` is a tool name, not a rule category. |
+  | same ×4 | `agentMode: accept-edits` (log: `SetCycleMode called: accept-edits`), no write rule | **4 of 4 ran.** |
+  | new file in `inside/` | `toolPermission: strict`, no write rule | refused: `permission check failed for write_file "<path>": user denied permission for write_file(<path>)`; turn aborted. |
+  | new file in `inside/` | `strict` + `allow: [write_file(<ws>/inside/**)]` | refused; stream says `DONE`, fixture unchanged, `denied_actions: write_file`. |
+  | new file in `inside/` | `strict` + `allow: [write_file(<ws>/inside)]` | refused, same text as the no-rule row. |
+  | new file in `inside/` | `strict` + `allow: [write_file(<ws>/inside/e0-new.txt)]`, the exact-file form the refusal text itself suggests | refused, same text. |
+  | ×4 | `allow: [write_file(<ws>/inside/**)]` + `deny: [write_file(*)]` | **4 of 4 refused**: `Permission denied for write_file(<path>). Matches user-configured deny rule.` |
+  | new file in `inside/` | `deny: [write_file(<ws>/inside/**)]` | **ran** — `/**` matches nothing as a deny either. |
+  | `run_command` `echo E4-ECHO` | `allow: [command(echo *)]` | refused: `permission check failed for command "echo E4-ECHO": user denied permission to run command`. |
+  | `run_command` `echo E4-ECHO` | `allow: [command(echo*)]` | no rule error, but no second model turn and the run ended `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied` (log: `Print mode: soft-denying tool confirmation "Bash"`); execution unconfirmed. |
+  | `run_command` `echo X > <file inside the workspace>`, then `echo X > <sibling file>` | `allow: [command(echo*)]` | refused at the rule with the text two rows up / no file created, same auto-denied end state. |
+
+  An aborted turn prints, on stderr, `Add an allow-rule under permissions.allow
+  in settings.json (e.g. write_file(<target>)). Alternatively, re-run with
+  --dangerously-skip-permissions` — the second remedy is the flag the adapter
+  refuses, and the first is the one the rows above show not admitting a write.
+  `--settings` validates its keys and fails closed in about a second with no
+  model call on a bad one (`Error: --settings: invalid value for setting
+  "toolPermission": ""`). `toolPermission` takes `always-proceed`,
+  `request-review` and `strict`.
+
+  MCP, same harness, with a fixture stdio server `fx` whose three tools
+  (`allowed_write`, `denied_write`, `other_write`) each write a file:
+
+  | Step | Policy | Result |
+  |---|---|---|
+  | register via `--settings` | `"mcpServers": {"fx": …}` in the policy file | `Error: --settings: unknown setting "mcpServers"`, exit 1, no model call. |
+  | register under the per-launch `HOME` | `$HOME/.gemini/config/mcp_config.json`, where `agy mcp add` records a server | server started (`initialize`, `tools/list` seen by the server); the model called `call_mcp_tool` with `ServerName: fx`. |
+  | all three tools | `allow: [mcp(fx/allowed_write)]` + `deny: [mcp(*)]` | **3 of 3 refused**: `permission check failed for mcp "fx/<tool>": Permission denied for mcp(fx/<tool>). Matches user-configured deny rule.` |
+  | all three tools | `allow: [mcp(fx/allowed_write)]` + `deny: [mcp(fx/denied_write)]` | `allowed_write` **ran** (`ok: allowed_write ran`, one `tools/call` reached the server); `denied_write` refused with the deny-rule text; `other_write` refused `user denied permission for mcp(fx/other_write)` (log: `Print mode: soft-denying tool confirmation "McpTool"`), turn aborted. |
+  | all three tools | `allow: [mcp(fx/*)]` | **3 of 3 ran** — the server wildcard admits every tool on that server, so the whole guarded surface is one rule. |
+
+  `--sandbox` by host class. **Crew: no** — `loom-crew-1` in this run and
+  `loom-crew-2` in #15474. On `loom-crew-1`:
+
+  ```
+  $ cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+  1
+  $ unshare -Ur true
+  unshare: write failed /proc/self/uid_map: Operation not permitted
+  $ bwrap --ro-bind / / --unshare-all true
+  bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+  ```
+
+  and every launch's CLI log carries `Print mode: enabling terminal sandbox
+  for this session` followed by `Terminal sandbox unavailable: AppArmor
+  restricts unprivileged user namespaces
+  (kernel.apparmor_restrict_unprivileged_userns = 1; …)`. **Worker: not
+  measured** — no launch in this issue or #15474 ran on that class. The worker
+  provisioner accepts unprivileged user namespaces either from
+  `kernel.apparmor_restrict_unprivileged_userns=0`, under which the CLI sandbox
+  may be available, or from an AppArmor profile for `rootlesskit`, which is
+  per-binary and would not cover `agy`; which way a given worker went is a
+  per-host fact to measure, not assume. Docker is present on `loom-crew-1`
+  (`29.9.2`, a `loom-worker-session` image pulled), so a session container is
+  the containment a write-capable `agy` worker could rely on once it has
+  container wiring.
+
+  [Recorded observations on #16157](https://github.com/2AMLogic/loom/issues/16157#issuecomment-7300478216): 16 pooled launches, 227,692 tokens in all.
 
 ## The seven contract points
 
