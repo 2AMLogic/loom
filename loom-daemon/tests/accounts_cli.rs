@@ -1000,12 +1000,16 @@ fn reset_credit_consume_spends_inside_the_session_container_and_exits_zero() {
     assert!(consumes[0].contains(&format!(r#""idempotencyKey":"{key}""#)), "{}", consumes[0]);
     let execs = fixture.execs();
     assert_eq!(execs.len(), 3, "pre-read, consume, re-probe: {execs:?}");
+    let probes: Vec<&String> = execs
+        .iter()
+        .filter(|exec| !exec.contains("rateLimitResetCredit/consume"))
+        .collect();
+    assert_eq!(probes.len(), 2, "pre-read and re-probe: {execs:?}");
     assert!(
-        execs
+        probes
             .iter()
-            .filter(|exec| !exec.contains("rateLimitResetCredit/consume"))
-            .all(|exec| exec.contains(r#""excludeResetCreditDetails":true"#)),
-        "both probes ask for no credit detail rows: {execs:?}"
+            .all(|exec| exec.contains(r#""method":"account/rateLimits/read""#)),
+        "both probes are the probe program: {execs:?}"
     );
     assert!(
         fixture

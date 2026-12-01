@@ -33,9 +33,10 @@
 //!   `{"outcome": "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed"}`.
 //!   `creditId` is never sent: the backend picks the next available credit.
 //! - `-32601` on the method is an older CLI: `unsupported`, not a failed spend.
-//! - The pre-read and the re-probe are the probe's background program
-//!   (`excludeResetCreditDetails: true`), so only `availableCount` crosses the
-//!   wire — never a credit detail row.
+//! - The pre-read and the re-probe are the probe's own program
+//!   ([`codex_probe::probe_script`]). Of its reset-credit detail rows the
+//!   daemon keeps only `availableCount` and the earliest expiry (#16308); a
+//!   credit's `id` is never read.
 //!
 //! # Refusal before spending
 //!
@@ -459,12 +460,7 @@ fn read<T: ProbeTransport + ?Sized>(
     profile: &Path,
     now: DateTime<Utc>,
 ) -> Result<SeatReading, ProbeOutcome> {
-    let run = codex_probe::run_program(
-        transport,
-        name,
-        profile,
-        &codex_probe::background_probe_script(),
-    )?;
+    let run = codex_probe::run_program(transport, name, profile, &codex_probe::probe_script())?;
     if run.unavailable {
         return Err(ProbeOutcome::Failed("codex_cli_unavailable"));
     }

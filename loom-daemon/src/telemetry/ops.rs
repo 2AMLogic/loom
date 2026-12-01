@@ -810,6 +810,11 @@ macro_rules! metric_name_table {
             /// the Codex CLI does not report it (#15292).
             CodexSessionResetCredits = "loom.codex_session.reset_credits",
 
+            /// When the account's earliest `available` limit reset expires (Unix
+            /// seconds). Absent when no credit is available, the Codex CLI reports
+            /// no expiry for one, or no live reading was possible (#16308).
+            CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
+
             /// `accounts reset-credit consume` attempts per account, by `outcome`
             /// (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`,
             /// `unknown`, `unsupported`, `refused`, or the probe detail for an attempt
@@ -1078,7 +1083,8 @@ impl MetricName {
             }
             Self::CodexSessionHoldAge
             | Self::CodexSessionQuotaResetsAt
-            | Self::CodexSessionQuotaObservedAt => "s",
+            | Self::CodexSessionQuotaObservedAt
+            | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
             Self::CodexSessionResetCreditConsumes => "{attempt}",
             Self::ForgeMirrorReads => "{request}",
@@ -1254,6 +1260,10 @@ impl MetricName {
             }
             Self::CodexSessionResetCredits => {
                 "Unused rate-limit resets a Codex session account holds."
+            }
+            Self::CodexSessionResetCreditExpiresAt => {
+                "When a Codex session account's earliest available rate-limit reset expires \
+                 (Unix seconds)."
             }
             Self::CodexSessionResetCreditConsumes => {
                 "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \

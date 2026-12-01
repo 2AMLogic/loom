@@ -343,3 +343,171 @@ fn the_probe_script_pipelines_all_four_messages_and_names_itself() {
         assert!(script.contains(needle), "probe script is missing {needle}");
     }
 }
+
+// ---- reset-credit expiry (#16308) ------------------------------------------
+
+/// An `account/rateLimits/read` reply (id 3) whose result carries `credits`
+/// beside empty `rateLimits`.
+fn credits_reply(credits: &str) -> String {
+    format!("{{\"id\":3,\"result\":{{\"rateLimits\":{{}}{credits}}}}}\n")
+}
+
+fn credits(credits: &str) -> SeatReading {
+    parse_probe_replies(&credits_reply(credits), now())
+}
+
+#[test]
+fn one_available_credit_yields_its_count_and_expiry() {
+    let reading = credits(
+        r#","rateLimitResetCredits":{"availableCount":1,"credits":[{"id":"RateLimitResetCredit_x","resetType":"codexRateLimits","status":"available","grantedAt":1795672504,"expiresAt":1798264504,"title":"Full reset","description":"…"}]}"#,
+    );
+    assert_eq!(reading.reset_credits, Some(1));
+    assert_eq!(reading.reset_credit_expires_at, Some(1_798_264_504));
+}
+
+#[test]
+fn two_available_credits_yield_the_earlier_expiry_whatever_their_order() {
+    const EARLY: i64 = 1_798_264_504;
+    const LATE: i64 = EARLY + 86_400;
+    for (first, second) in [(EARLY, LATE), (LATE, EARLY)] {
+        let reading = credits(&format!(
+            r#","rateLimitResetCredits":{{"availableCount":2,"credits":[{{"status":"available","expiresAt":{first}}},{{"status":"available","expiresAt":{second}}}]}}"#
+        ));
+        assert_eq!(reading.reset_credits, Some(2));
+        assert_eq!(reading.reset_credit_expires_at, Some(EARLY));
+    }
+}
+
+#[test]
+fn a_credit_that_is_not_available_contributes_no_expiry() {
+    // The other credits expire sooner, but only an `available` one is an
+    // unused reset; a row without a `status` says nothing.
+    let reading = credits(
+        r#","rateLimitResetCredits":{"availableCount":1,"credits":[{"status":"used","expiresAt":100},{"status":"available","expiresAt":200},{"status":"granted","expiresAt":50},{"expiresAt":10}]}"#,
+    );
+    assert_eq!(reading.reset_credits, Some(1));
+    assert_eq!(reading.reset_credit_expires_at, Some(200));
+    // Nothing `available`: a count, but no expiry.
+    let reading = credits(
+        r#","rateLimitResetCredits":{"availableCount":1,"credits":[{"status":"used","expiresAt":100}]}"#,
+    );
+    assert_eq!(reading.reset_credits, Some(1));
+    assert_eq!(reading.reset_credit_expires_at, None);
+}
+
+#[test]
+fn an_expiry_must_be_a_non_negative_integer() {
+    let reading = credits(
+        r#","rateLimitResetCredits":{"credits":[{"status":"available","expiresAt":-1},{"status":"available","expiresAt":1.5},{"status":"available","expiresAt":"1798264504"},{"status":"available","expiresAt":null},{"status":"available"}]}"#,
+    );
+    assert_eq!(reading.reset_credit_expires_at, None);
+    // Zero is non-negative, and an unusable row does not hide a usable one.
+    let reading = credits(
+        r#","rateLimitResetCredits":{"credits":[{"status":"available","expiresAt":true},{"status":"available","expiresAt":0}]}"#,
+    );
+    assert_eq!(reading.reset_credit_expires_at, Some(0));
+}
+
+#[test]
+fn no_reset_credit_reply_yields_neither_count_nor_expiry() {
+    // An older CLI: no `rateLimitResetCredits` at all.
+    let reading = parse_probe_replies("{\"id\":3,\"result\":{\"rateLimits\":{}}}\n", now());
+    assert_eq!(reading.reset_credits, None);
+    assert_eq!(reading.reset_credit_expires_at, None);
+    // No credit available: a measured zero count, and no expiry to report.
+    let reading = credits(r#","rateLimitResetCredits":{"availableCount":0,"credits":[]}"#);
+    assert_eq!(reading.reset_credits, Some(0));
+    assert_eq!(reading.reset_credit_expires_at, None);
+}
+
+#[test]
+fn the_count_and_the_expiry_are_read_independently() {
+    // Detail rows without a count: the expiry is still evidence.
+    let reading = credits(
+        r#","rateLimitResetCredits":{"credits":[{"status":"available","expiresAt":1798264504}]}"#,
+    );
+    assert_eq!(reading.reset_credits, None);
+    assert_eq!(reading.reset_credit_expires_at, Some(1_798_264_504));
+    // A count without detail rows, or with a list that is not one: no expiry
+    // is invented from the count.
+    for reply in [
+        r#","rateLimitResetCredits":{"availableCount":2}"#,
+        r#","rateLimitResetCredits":{"availableCount":2,"credits":"none"}"#,
+        r#","rateLimitResetCredits":{"availableCount":2,"credits":null}"#,
+    ] {
+        let reading = credits(reply);
+        assert_eq!(reading.reset_credits, Some(2), "{reply}");
+        assert_eq!(reading.reset_credit_expires_at, None, "{reply}");
+    }
+    // A row that is not an object contributes nothing.
+    let reading = credits(
+        r#","rateLimitResetCredits":{"credits":["x",null,{"status":"available","expiresAt":5}]}"#,
+    );
+    assert_eq!(reading.reset_credit_expires_at, Some(5));
+}
+
+#[test]
+fn the_background_probe_asks_for_the_credit_detail_rows() {
+    // The expiry of an `available` credit (#16308) is only in the per-credit
+    // rows, so the daemon's background read must not exclude them.
+    let script = background_probe_script();
+    assert!(
+        !script.contains("excludeResetCreditDetails"),
+        "the background probe excludes the rows carrying `expiresAt`: {script}"
+    );
+    assert!(script.contains("\"method\":\"account/rateLimits/read\""));
+}
+
+/// A transport that answers every host probe with one fixed reply and
+/// refuses the container seam.
+struct HostReply(String);
+
+impl ProbeTransport for HostReply {
+    fn host_program(&self, _: &Path, _: &str) -> Result<ExecOutput> {
+        Ok(ExecOutput {
+            success: true,
+            unavailable: false,
+            timed_out: false,
+            exit_code: Some(0),
+            output: self.0.clone(),
+        })
+    }
+
+    fn container_program(&self, _: &str, _: &str) -> Result<Option<ExecOutput>> {
+        panic!("a host-managed profile is probed on the host")
+    }
+}
+
+#[test]
+fn probe_account_reading_keeps_the_reset_credits_beside_the_outcome() {
+    let profile = tempfile::tempdir().unwrap();
+    let out = format!(
+        "{}\n{}\n",
+        r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#,
+        r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":43,"windowDurationMins":10080,"resetsAt":1790713159}},"rateLimitResetCredits":{"availableCount":1,"credits":[{"status":"available","expiresAt":1798264504}]}}}"#
+    );
+    let reading = probe_account_reading(&HostReply(out.clone()), "agent-3", profile.path(), now());
+    assert_eq!(reading.login, Some(true));
+    assert_eq!(reading.reset_credits, Some(1));
+    assert_eq!(reading.reset_credit_expires_at, Some(1_798_264_504));
+    assert!(matches!(reading.outcome, ProbeOutcome::Measured(_)));
+    // `probe_account` is the same probe's quota outcome alone.
+    assert_eq!(
+        probe_account(&HostReply(out), "agent-3", profile.path(), now()),
+        reading.outcome
+    );
+}
+
+#[test]
+fn a_probe_that_never_ran_yields_no_reset_credits() {
+    let profile = tempfile::tempdir().unwrap();
+    mark_session_managed(profile.path());
+    let transport = RecordingTransport {
+        container_output: None,
+        calls: RefCell::new(Vec::new()),
+        forbid_host: true,
+    };
+    let reading = probe_account_reading(&transport, "agent-1", profile.path(), now());
+    assert_eq!(reading, SeatReading::from_outcome(ProbeOutcome::SessionUnavailable));
+    assert_eq!((reading.reset_credits, reading.reset_credit_expires_at), (None, None));
+}

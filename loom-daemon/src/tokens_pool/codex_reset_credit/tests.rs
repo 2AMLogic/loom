@@ -545,7 +545,7 @@ fn an_invalid_idempotency_key_is_refused_before_any_exec_and_emits_nothing() {
 }
 
 #[test]
-fn the_pre_read_asks_for_no_credit_detail_rows_and_the_consume_sends_no_credit_id() {
+fn the_pre_read_is_the_probe_program_and_the_consume_sends_one_request_under_the_key() {
     let fake = Fake::new(&[output(&walled()), output(&fresh())], answered("reset"));
     let profile = session_profile();
     let (result, _) = consume(&fake, profile.path(), KEY, false);
@@ -553,17 +553,19 @@ fn the_pre_read_asks_for_no_credit_detail_rows_and_the_consume_sends_no_credit_i
     let programs = fake.programs.borrow();
     let reads: Vec<&String> = programs.iter().filter(|p| !Fake::is_consume(p)).collect();
     let consumes: Vec<&String> = programs.iter().filter(|p| Fake::is_consume(p)).collect();
+    // Pre-read and re-probe are the probe's own program, unchanged.
     assert_eq!(reads.len(), 2);
-    assert!(reads
-        .iter()
-        .all(|p| p.contains(r#""excludeResetCreditDetails":true"#)));
+    assert!(reads.iter().all(|p| *p == &codex_probe::probe_script()));
+    // The consume is one request: no credit id (the backend picks), nothing
+    // else read in the same program.
     assert_eq!(consumes.len(), 1);
     let request = format!(
         r#"'{{"jsonrpc":"2.0","id":2,"method":"{CONSUME_METHOD}","params":{{"idempotencyKey":"{KEY}"}}}}'"#
     );
     assert!(consumes[0].contains(&request), "{}", consumes[0]);
     assert!(!consumes[0].contains("creditId"));
-    assert!(!consumes[0].contains("excludeResetCreditDetails"), "{}", consumes[0]);
+    assert!(!consumes[0].contains("account/rateLimits/read"), "{}", consumes[0]);
+    assert_ne!(consumes[0], &codex_probe::probe_script());
 }
 
 #[test]
