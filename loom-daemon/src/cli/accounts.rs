@@ -293,6 +293,18 @@ pub(crate) fn handle_accounts_command(action: AccountsAction, workspace: &str) -
             json,
             &workspace,
         ),
+        AccountsAction::ResetCredit { action } => match action {
+            super::accounts_args::ResetCreditAction::Consume {
+                provider,
+                account,
+                idempotency_key,
+                force,
+                json,
+            } => {
+                require_codex(&provider)?;
+                run_reset_credit_consume(&account, idempotency_key, force, json, &workspace)
+            }
+        },
     }
 }
 
@@ -496,6 +508,103 @@ fn run_availability_check(
     }
 
     if !codex_check::has_usable_account(&report) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `loom-daemon accounts reset-credit consume <account>` (issue #16348):
+/// spend one Codex rate-limit reset credit through `codex app-server`.
+///
+/// # Exit-code contract
+///
+/// | Exit | Meaning |
+/// |---|---|
+/// | `0` | The backend answered `reset`. |
+/// | `1` | Everything else, each reported by its own word: the backend's other three answers, `unknown` (retry with the printed key), `unsupported`, `refused` (nothing sent), or a probe detail such as `session_unavailable` (nothing attempted). |
+/// | other | The ordinary CLI error path: no such account, or an `--idempotency-key` outside the charset, which clap refuses before anything runs. |
+///
+/// The account is consumed inside its session container when it is
+/// session-managed (ADR-0017); with no container running nothing is attempted.
+/// Output is secret-free by construction: the report carries the outcome, the
+/// key and the windows' numbers — no credit id, token or email.
+fn run_reset_credit_consume(
+    reference: &str,
+    idempotency_key: Option<String>,
+    force: bool,
+    json: bool,
+    workspace: &std::path::Path,
+) -> Result<()> {
+    use crate::tokens_pool::account_registry::{
+        account_inventory, account_matches_reference, AccountProvider,
+    };
+    use crate::tokens_pool::codex_probe::{ProbeOutcome, ProcessProbeTransport};
+    use crate::tokens_pool::codex_reset_credit::{consume_reset_credit, new_idempotency_key};
+
+    // Resolved to its descriptor first: the container name, the `account`
+    // label and the output all use the profile's short name, never the raw
+    // reference, which may be an email.
+    let account = account_inventory(workspace, AccountProvider::Codex)?
+        .into_iter()
+        .find(|account| account_matches_reference(account, reference))
+        .ok_or_else(|| {
+            anyhow!(
+                "Codex account {reference:?} does not exist (checked profile names and registered \
+                 emails)"
+            )
+        })?;
+    let name = account.id.name.clone();
+    let key = idempotency_key.unwrap_or_else(new_idempotency_key);
+
+    // Said before anything is sent, so a process killed mid-attempt still
+    // leaves the key a retry needs. On stderr: stdout is the report's.
+    eprintln!("idempotency key: {key} (retry this attempt with --idempotency-key {key})");
+
+    // A one-shot caller registers the standalone ops sink so the attempt's
+    // `loom.codex_session.reset_credit_consumes` point exports instead of
+    // vanishing with the process (#14129's precedent), then drains it once.
+    const RESET_CREDIT_QUEUE_TAG: &str = "reset-credit";
+    let config = crate::observability::read_config(workspace);
+    let export_in_process = crate::observability::standalone_ops::register_sink(
+        &config,
+        workspace,
+        RESET_CREDIT_QUEUE_TAG,
+    );
+    let report = consume_reset_credit(
+        &ProcessProbeTransport,
+        &name,
+        &account.credential_reference,
+        &key,
+        force,
+        chrono::Utc::now(),
+    )?;
+    if export_in_process {
+        let _ = crate::observability::standalone_ops::flush_pending(
+            &config,
+            workspace,
+            RESET_CREDIT_QUEUE_TAG,
+            std::time::Duration::from_secs(10),
+        );
+    }
+
+    if let Some(diagnostic) = &report.diagnostic {
+        eprintln!("{diagnostic}");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json(&name))?);
+    } else {
+        println!("codex/{name}: {} — {}", report.outcome.token(), report.outcome.explain(&key));
+        if let Some(before) = &report.before {
+            println!("  before: {}", before.line());
+        }
+        if let Some(after) = &report.after {
+            println!("  after:  {}", after.line());
+        }
+        if let Some(detail) = report.after_error.as_ref().and_then(ProbeOutcome::detail) {
+            println!("  after:  the re-probe measured nothing ({detail})");
+        }
+    }
+    if !report.outcome.spent() {
         std::process::exit(1);
     }
     Ok(())
