@@ -767,3 +767,128 @@ fn an_exit_after_the_in_run_deadline_opens_no_fresh_hold() {
     assert_eq!(after, vec![in_run], "the lapsed mark is not renewed");
     assert_eq!(exit_metrics, 0);
 }
+
+// ---- #15824: the shared Codex core covers this path too ----
+
+/// #15824: the v3 `requested_model` warning (#14121) and the v4
+/// `effort`/`tier` line (#14141) landed only in the role-tick copy of the
+/// Codex bridge, so sweeps and steps — which come through here — never logged
+/// them. Both now come from the shared core, under this path's own prefix.
+#[test]
+fn provider_health_feedback_logs_the_dropped_pin_and_the_applied_speed_settings() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        79,
+        "profile-pin",
+        "# LOOM_TERMINAL_RESULT v=3 provider=codex account=profile-pin \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none requested_model=gpt-5-codex\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let dropped: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Warn && msg.contains("dropped the pinned model")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(dropped.len(), 1, "{logs:?}");
+    assert!(
+        dropped[0].starts_with("sweep_registry: ") && dropped[0].contains("'gpt-5-codex'"),
+        "{}",
+        dropped[0]
+    );
+    // A v3 record carries no speed settings: nothing may claim it applied any.
+    assert!(logs.iter().all(|(_, msg)| !msg.contains("applied effort=")), "{logs:?}");
+
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        80,
+        "profile-speed",
+        "# LOOM_TERMINAL_RESULT v=4 provider=codex account=profile-speed \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none effort=high tier=fast\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let applied: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Info && msg.contains("applied effort=high tier=fast")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(applied.len(), 1, "{logs:?}");
+    assert!(
+        applied[0].starts_with("sweep_registry: ") && applied[0].contains(&sweep_id),
+        "{}",
+        applied[0]
+    );
+    assert!(
+        logs.iter()
+            .all(|(_, msg)| !msg.contains("dropped the pinned model")),
+        "{logs:?}"
+    );
+    // The record still lands as account health, as every other record does.
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "profile-speed".into(),
+    };
+    assert!(
+        tokens_pool::account_health(dir.path(), &id)
+            .unwrap()
+            .is_some_and(|health| health.cooldown_until.is_some()),
+        "a v4 TOKEN_EXHAUSTED record still holds the account"
+    );
+}
+
+/// The shared core's mismatch guard is this path's too: a record naming an
+/// account the sweep did not spawn against is ignored under the sweep prefix
+/// and writes no health for anyone.
+#[test]
+fn provider_health_feedback_ignores_a_record_for_another_account() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        81,
+        "profile-spawned",
+        "# LOOM_TERMINAL_RESULT v=2 provider=codex account=profile-other \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let ignored: Vec<&String> = logs
+        .iter()
+        .filter(|(_, msg)| msg.contains("ignored mismatched Codex terminal feedback"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(ignored.len(), 1, "{logs:?}");
+    assert!(
+        ignored[0].starts_with("sweep_registry: ") && ignored[0].contains(&sweep_id),
+        "{}",
+        ignored[0]
+    );
+    for name in ["profile-spawned", "profile-other"] {
+        let id = AccountId {
+            provider: AccountProvider::Codex,
+            name: name.into(),
+        };
+        assert!(
+            tokens_pool::account_health(dir.path(), &id)
+                .unwrap()
+                .is_none(),
+            "a mismatched record must write no health for {name}"
+        );
+    }
+}

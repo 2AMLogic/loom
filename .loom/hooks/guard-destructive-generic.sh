@@ -1977,6 +1977,24 @@ function has_live_subst(str,    i, c, bs) {
 # also records that operator in the global qsplit_op[k] (k = 1..qsplit_nops,
 # reset per call), so qsplit_op[k] is the operator BETWEEN output segments k
 # and k+1. Callers that ignore it are unaffected; parse_force_ops() reads it.
+#
+# `&>` / `&>>` IS A REDIRECTION, NOT A SEPARATOR (#16203). bash reads `cmd &>f`
+# and `cmd &>>f` as ONE simple command with a combined stdout+stderr redirect;
+# only an `&` NOT immediately followed by `>` is the background operator (so
+# `cmd & >f`, with a space, really is `&`; `2>&1` never reached this branch,
+# its `&` is followed by `1`; and `&&>` still splits as `&&` because that test
+# runs first -- bash's longest-operator read). Splitting on it recorded a `&`
+# op, which every qsplit_op reader treats as a child-shell boundary, so
+# `cd /usr && f() ( rm -f x ) &>/dev/null && f` dropped the cd link and judged
+# the relative rm against the session cwd (allow) while the `>`-redirect twin
+# denied. Not splitting REMOVES a boundary -- the fail-OPEN direction in
+# general, like #8166 above -- but it is the correct parse, and the measured
+# flips on the 20-suite corpus were allow -> deny only (the rm-scope cd link;
+# the other readers at the cdpwd capture, pcm_text and sql_ddl_exec_match were
+# verdict-identical). One consumer needed to learn the shape: rm_command_text()
+# lists the redirections allowed after a subshell close, and without `&>>?`
+# there the `)` leaked in as a phantom operand and falsely denied an ephemeral
+# target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
 function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk) {
@@ -2096,6 +2114,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 if (ch == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; k++; continue }
                 if (ch == "&") {
                     if (substr(s, k + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
+                    if (substr(s, k + 1, 1) == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
                     out = out "\n"; qsplit_op[++qsplit_nops] = "&"; k++; continue
                 }
                 if (ch == "|") {
@@ -2187,6 +2206,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
         if (c == "&") {
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
+            if (i < n && substr(s, i + 1, 1) == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
             out = out "\n"; qsplit_op[++qsplit_nops] = "&"; i++; continue
         }
         if (c == "|") {
@@ -5448,14 +5468,30 @@ resolve_primary_mutations() {
         return ne
     }
 
-    # t with the characters from..to replaced by blanks. The segment scan
-    # must not see inside a substitution body: pcm_text scans the body as
-    # text of its own, in the scope it runs in.
-    function pcm_blank(t, from, to,    out, i) {
+    # t with the characters from..to replaced by blanks, built by doubling so
+    # a multi-KB single-line body stays O(log n) in mawk/BSD awk (#16138). The
+    # segment scan must not see inside a substitution body: pcm_text scans the
+    # body as text of its own, in the scope it runs in.
+    function pcm_blank(t, from, to,    out, chunk, n) {
         if (to < from) return t
-        out = substr(t, 1, from - 1)
-        for (i = from; i <= to; i++) out = out " "
-        return out substr(t, to + 1)
+        n = to - from + 1
+        out = ""; chunk = " "
+        while (length(out) < n) {
+            if (length(out) + length(chunk) <= n) { out = out chunk; chunk = chunk chunk }
+            else chunk = substr(chunk, 1, n - length(out))
+        }
+        return substr(t, 1, from - 1) out substr(t, to + 1)
+    }
+
+    # Trim leading and trailing spaces/tabs by walking from the ends. An
+    # unanchored `sub(/[ \t]+$/, "", seg)` scans from every byte of the blank
+    # run pcm_blank just placed inside `$(...)` to the closing `)` (#16138).
+    function pcm_trim(s,    a, b, c) {
+        a = 1; b = length(s)
+        while (a <= b && ((c = substr(s, a, 1)) == " " || c == "\t")) a++
+        if (a > b) return ""
+        while (b > a && ((c = substr(s, b, 1)) == " " || c == "\t")) b--
+        return (a == 1 && b == length(s)) ? s : substr(s, a, b - a + 1)
     }
 
     # A context is the state of one shell environment: the cwd at each open
@@ -5868,8 +5904,7 @@ resolve_primary_mutations() {
         k = 1
         for (i = 1; i <= n; i++) {
             hi = (i < n) ? so[i + 1] : length(t) + 1
-            seg = segs[i]
-            sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
+            seg = pcm_trim(segs[i])
             if (seg == "") continue
             # Keep a trailing operator across physical lines, including blanks.
             before = next_op
@@ -7378,12 +7413,38 @@ mask_catastrophic_filesink_heredocs() {
         # RFC 3339 as `date -u +%Y-%m-%dT%H:%M:%SZ` and its fractional and
         # numeric-offset spellings, the shape verdict-gate parses.
         TS = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt][0-9][0-9]:[0-9][0-9]:[0-9][0-9]([.][0-9]+)?([Zz]|[+-][0-9][0-9]:[0-9][0-9])"
+        # A double-quoted BARE variable reference (#16098): the spelling
+        # judge.md writes for the four value positions of the verdict opener
+        # (`"$VERDICT_SHA"`, `"$REVIEW_STARTED"`, `"<N>=$ISSUE_HASH_N"`), which
+        # #15504 admitted as literals only. Inside double quotes a bare name
+        # performs no substitution, no word splitting and no globbing, and the
+        # name admits none of the characters that could change that -- `(`,
+        # backtick, `[`, `!`, `#`, `:`, `-`, `\` or a blank -- so `$(...)`,
+        # `$((...))`, `${x:-...}`, `${x[...]}`, `${!x}`, an unquoted `$x` and
+        # a substitution glued to the name all leave the line unmatched. The
+        # opener must also be the first non-blank line (nblocks == 0 below), so
+        # no assignment in the same command can feed it. `[$]`, `[{]` and
+        # `[}]` are bracketed so no anchor or interval reads them, and there
+        # are no `{n}` intervals (mawk 1.3.3).
+        VNAME = "[A-Za-z_][A-Za-z0-9_]*"
+        VREF = "[$](" VNAME "|[{]" VNAME "[}])"
+        DQVAR = DQ VREF DQ
         # A closed FLAG SET in any order, repeated as often as post-verdict.sh
         # repeats it: exactly the two flags every approval carries (judge.md,
-        # #12614). Any other flag leaves the line unmatched.
-        FLAG = "(--review-started" SP TS "|--issue-body-sha" SP "[0-9]+=[[:xdigit:]]+)"
-        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "[0-9]+" SP \
-                  "(approved|changes-requested)" SP "[[:xdigit:]]+" SP \
+        # #12614). A value is the literal or, in double quotes, a bare variable
+        # reference -- and for --issue-body-sha `<number>=<hash>` with either
+        # half a literal or such a reference. Any other flag leaves the line
+        # unmatched.
+        FLAG = "(--review-started" SP "(" TS "|" DQVAR ")" \
+               "|--issue-body-sha" SP "([0-9]+=[[:xdigit:]]+" \
+               "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
+               "|" DQVAR "))"
+        # DQVAR is admitted in the four value positions of THIS opener only:
+        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # literal words as before. post-verdict.sh validates each value itself
+        # and hands the flags on as quoted data, never through eval.
+        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
+                  "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
                   "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
@@ -8590,7 +8651,7 @@ _extract_rm_targets_scan() {
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
-        sdepth = 0
+        sdepth = 0; fdepth = 0
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
         BAD = "$`*?[ \t" SQ DQ BS CDM UNRM RSM
@@ -8609,6 +8670,18 @@ _extract_rm_targets_scan() {
         sdepth++
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
         st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
+    }
+    # Save/restore the directory state around the `}` of a brace-bodied
+    # function definition (#15463). The definition runs no body statement, so
+    # the state after its closing brace is exactly what its header saw.
+    function push_fn() {
+        fdepth++
+        fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
+        fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
+    }
+    function pop_fn() {
+        curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
+        fdepth--
     }
     # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
     function track_cd(   k, arg, cls, bad, wasbroken) {
@@ -8664,6 +8737,8 @@ _extract_rm_targets_scan() {
     function scan_rm_line(line) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
+        # Only definitions opened on THIS line are closed on it (see pop_fn()).
+        fdepth = 0
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
         # newline records none: when the counts disagree the operators cannot be
@@ -8677,6 +8752,19 @@ _extract_rm_targets_scan() {
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
+            # THE `}` OF A BRACE-BODIED FUNCTION DEFINITION (#15463). Bash
+            # requires `;` (or a newline) before it, and qsplit() makes that
+            # `;` a segment separator, so the operator test above zeroed cdlink
+            # for it: a call after the definition replayed the body relative
+            # operands with no directory prefix (allow) while its top-level twin
+            # and the subshell-bodied spelling denied. A definition runs no body
+            # statement, so restore the directory state its header saw. Only a
+            # brace that closes a definition opened on this line qualifies,
+            # optionally followed by its own redirection: a `;` anywhere else,
+            # including the one AFTER the definition (`finish() { …; }; finish`)
+            # and the `}` of a plain `{ …; }` group, keeps the #15169 rule.
+            if (fdepth > 0 && (seg ~ /^\}[ \t]*$/ || seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]/))
+                pop_fn()
             # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
             # (#15221). qsplit() breaks only on ;/&/|, so `probe() { rm -f
             # "$X/y"; }` keeps the rm mid-segment behind the definition
@@ -8706,11 +8794,17 @@ _extract_rm_targets_scan() {
                 if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\(\).*$/, "", fname)
                     if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
+                    else push_fn()
                     sub(/^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
                     fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*(\(\))?[ \t]*[\{(].*$/, "", fname)
-                    if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*\(/) lead++
+                    # Test the brace opener directly: a `... \(` test cannot tell
+                    # `function f() {` from `function f (` — ERE skips the
+                    # optional `()` and matches the `(` of `()` itself, reading
+                    # the brace body as a subshell (#15463).
+                    if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*\{/) push_fn()
+                    else lead++
                     sub(/^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^\{[ \t]/)
@@ -8803,7 +8897,9 @@ _extract_rm_targets_scan() {
                 if (tail ~ /^[) \t]+$/) return args
                 # A redirection or comment can follow the subshell. Only
                 # discard that trailer when no unquoted ${...} is still open.
-                if (tail !~ /^[) \t]+(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|#)/) continue
+                # `&>>?` is the combined stdout+stderr redirect (#16203): it
+                # reaches here intact now that qsplit() no longer splits on it.
+                if (tail !~ /^[) \t]+(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|&>>?|#)/) continue
                 # Only an unquoted, still-open ${...} could hide this paren;
                 # quoted text was skipped by the scan above.
                 if (bdepth == 0) return args

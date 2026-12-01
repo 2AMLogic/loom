@@ -26,7 +26,7 @@ printf '%s\n' "$*" >> "{log}"
   api*--include*) printf 'HTTP/2.0 200 OK\r\n\r\n'
     echo '[{{"number":99,"state":"open","labels":[{{"name":"loom:building"}}],"updated_at":"{now}"}}]' ;;
   *"issues/99 --jq .state"*) echo open ;;
-  *"issues/99 --jq"*) echo '["loom:building","loom:curated"]' ;;
+  *"issues/99 --jq"*) echo '{{"labels":["loom:building","loom:curated"],"body":""}}' ;;
 esac
 exit 0
 "#,
