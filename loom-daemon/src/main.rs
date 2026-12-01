@@ -5,6 +5,11 @@ mod daemon_service;
 #[cfg(test)]
 #[path = "env_test_support.rs"]
 mod env_test_support;
+// The lib's test-only capturing logger, for the bin's tests that assert on
+// log lines (#15642); the lib is linked here without its `cfg(test)` modules.
+#[cfg(test)]
+#[path = "test_log_capture.rs"]
+mod test_log_capture;
 
 /// Process entry point.
 ///
