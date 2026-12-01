@@ -7413,12 +7413,38 @@ mask_catastrophic_filesink_heredocs() {
         # RFC 3339 as `date -u +%Y-%m-%dT%H:%M:%SZ` and its fractional and
         # numeric-offset spellings, the shape verdict-gate parses.
         TS = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt][0-9][0-9]:[0-9][0-9]:[0-9][0-9]([.][0-9]+)?([Zz]|[+-][0-9][0-9]:[0-9][0-9])"
+        # A double-quoted BARE variable reference (#16098): the spelling
+        # judge.md writes for the four value positions of the verdict opener
+        # (`"$VERDICT_SHA"`, `"$REVIEW_STARTED"`, `"<N>=$ISSUE_HASH_N"`), which
+        # #15504 admitted as literals only. Inside double quotes a bare name
+        # performs no substitution, no word splitting and no globbing, and the
+        # name admits none of the characters that could change that -- `(`,
+        # backtick, `[`, `!`, `#`, `:`, `-`, `\` or a blank -- so `$(...)`,
+        # `$((...))`, `${x:-...}`, `${x[...]}`, `${!x}`, an unquoted `$x` and
+        # a substitution glued to the name all leave the line unmatched. The
+        # opener must also be the first non-blank line (nblocks == 0 below), so
+        # no assignment in the same command can feed it. `[$]`, `[{]` and
+        # `[}]` are bracketed so no anchor or interval reads them, and there
+        # are no `{n}` intervals (mawk 1.3.3).
+        VNAME = "[A-Za-z_][A-Za-z0-9_]*"
+        VREF = "[$](" VNAME "|[{]" VNAME "[}])"
+        DQVAR = DQ VREF DQ
         # A closed FLAG SET in any order, repeated as often as post-verdict.sh
         # repeats it: exactly the two flags every approval carries (judge.md,
-        # #12614). Any other flag leaves the line unmatched.
-        FLAG = "(--review-started" SP TS "|--issue-body-sha" SP "[0-9]+=[[:xdigit:]]+)"
-        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "[0-9]+" SP \
-                  "(approved|changes-requested)" SP "[[:xdigit:]]+" SP \
+        # #12614). A value is the literal or, in double quotes, a bare variable
+        # reference -- and for --issue-body-sha `<number>=<hash>` with either
+        # half a literal or such a reference. Any other flag leaves the line
+        # unmatched.
+        FLAG = "(--review-started" SP "(" TS "|" DQVAR ")" \
+               "|--issue-body-sha" SP "([0-9]+=[[:xdigit:]]+" \
+               "|" DQ "([0-9]+|" VREF ")=([[:xdigit:]]+|" VREF ")" DQ \
+               "|" DQVAR "))"
+        # DQVAR is admitted in the four value positions of THIS opener only:
+        # LIT, ISSUE, the cat OPENER and the #9870 catastrophic consumer take
+        # literal words as before. post-verdict.sh validates each value itself
+        # and hands the flags on as quoted data, never through eval.
+        VERDICT = "^" WS "([.]/)?[.]loom/scripts/post-verdict[.]sh" SP "([0-9]+|" DQVAR ")" SP \
+                  "(approved|changes-requested)" SP "([[:xdigit:]]+|" DQVAR ")" SP \
                   "(" FLAG SP ")*" "--body-file" SP "-" WS HD WS "$"
         ISSUE = "^" WS "(gh" SP "issue" SP "create" \
                 "|([.]/)?[.]loom/scripts/create-issue[.]sh)" \
