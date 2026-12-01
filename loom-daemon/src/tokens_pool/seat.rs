@@ -4,13 +4,16 @@
 //! container-name prefix, mounted paths, `docker run` argv, lifecycle type —
 //! and delegates what every kind does the same way here, so a third kind
 //! (#16152) adds its own binding and never a third copy (issue #16155).
-//! What differs between kinds is data, never a second implementation.
+//! What differs between kinds is data: a [`SeatKind`].
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use super::session_lifecycle::is_session_managed;
+use super::session_image::ExtraMount;
+use super::session_lifecycle::{
+    is_session_managed, resolve_host_session_mounts, ProcessContainerRunner,
+};
 
 /// Container label naming the runtime a session container serves. One label
 /// vocabulary for every seat kind, so a reader never needs to know which
@@ -20,6 +23,22 @@ pub const RUNTIME_LABEL: &str = "loom.session-runtime";
 /// Container label and `containment=` telemetry value of a seat, distinct
 /// from the per-sweep ephemeral shapes the `spawn-*` scripts write.
 pub const CONTAINMENT_LABEL: &str = "loom.containment";
+
+/// What one seat kind supplies to the shared helpers: the words its refusals
+/// use, and how strictly its mount check shields token-pool paths.
+#[derive(Debug, Clone, Copy)]
+pub struct SeatKind {
+    /// How a refusal names the seat kind (`Claude`, `OpenCode`).
+    pub label: &'static str,
+    /// How a refusal names the pools a mount must never overlap (`the token
+    /// pool`, `a credential pool`).
+    pub pool_noun: &'static str,
+    /// Whether a token-pool path must exist to be shielded (`false` for a
+    /// kind whose host always runs a token pool, `true` for one whose host
+    /// need not: its per-repo fallback is then a phantom — no directory, no
+    /// credential — that must not make every workspace unmountable).
+    pub token_pools_must_exist: bool,
+}
 
 /// The machine-level seat-state root: `$env_var`, else
 /// `~/.loom/<default_subdir>`; `None` when explicitly disabled (empty
@@ -86,4 +105,110 @@ pub fn ensure_seat_subdirs<const N: usize>(
         }
     }
     Ok(dirs)
+}
+
+/// Workspace, credential and operator-supplied mounts cannot expose the
+/// host's pools or another seat, even through an ancestor or a symlink. The
+/// seat's own state directories — `state_dirs`, each `<seat root>/<name>/<sub>`
+/// and mounted read-write — are the only allowed binds from the seat-state
+/// tree; `others` is every other mount's host source.
+///
+/// # Errors
+/// A state directory is not the seat's own registered directory or overlaps
+/// a pool, or one of `others` overlaps the seat-state tree or a pool.
+pub fn check_seat_mount_sources<'a>(
+    kind: &SeatKind,
+    state_dirs: &[&Path],
+    workspace: &Path,
+    others: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+    use crate::workspace_registry::normalize_path;
+    let label = kind.label;
+    let invalid = move || format!("invalid {label} seat state directory");
+    let seat_dir = state_dirs
+        .first()
+        .and_then(|dir| dir.parent())
+        .with_context(invalid)?;
+    let seat_root = seat_dir.parent().with_context(invalid)?;
+    let root = normalize_path(seat_root);
+    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    let pools = shielded_pools(workspace, kind);
+    // Every state directory is an RW bind, so each must be the seat's own
+    // directory, not an alias (symlink) of another seat or a credential pool.
+    for dir in state_dirs {
+        let registered = root.join(dir.strip_prefix(seat_root)?);
+        if normalize_path(dir) != registered || pools.iter().any(|pool| overlaps(pool, &registered))
+        {
+            bail!(
+                "{} seat state directory {} aliases another directory or overlaps {}",
+                kind.label,
+                dir.display(),
+                kind.pool_noun
+            );
+        }
+    }
+    for source in others {
+        let source = normalize_path(source);
+        if overlaps(&source, &root) || pools.iter().any(|dir| overlaps(&source, dir)) {
+            bail!(
+                "refusing {} seat mount {} overlapping seat state or {}",
+                kind.label,
+                source.display(),
+                kind.pool_noun
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every pool directory a seat mount must never overlap, normalized: the
+/// shared and effective token pools, and the shared API-key pool wherever it
+/// exists. The pool that supplies the credential is protected, not only the
+/// shared one: a populated legacy pool in a workspace outside Git resolves
+/// there.
+fn shielded_pools(workspace: &Path, kind: &SeatKind) -> Vec<PathBuf> {
+    use crate::workspace_registry::normalize_path;
+    let token_pools = super::paths::shared_tokens_dir()
+        .into_iter()
+        .chain(std::iter::once(super::paths::resolve_tokens_dir(workspace)));
+    let pools = if kind.token_pools_must_exist {
+        token_pools.filter(|path| path.exists()).collect::<Vec<_>>()
+    } else {
+        token_pools.collect::<Vec<_>>()
+    };
+    pools
+        .into_iter()
+        .chain(crate::api_keys_pool::paths::shared_api_keys_dir().filter(|path| path.exists()))
+        .map(|path| normalize_path(&path))
+        .collect()
+}
+
+/// The real-`docker` create pipeline shared by every kind: resolve the host
+/// mounts, refuse any whose source would expose a pool or the seat-state tree
+/// (`check_mount_sources`), then run the kind's own `docker run` argv —
+/// `run_args` receives the resolved workspace roots and credential
+/// directories.
+///
+/// # Errors
+/// A mount root is refused, the workspace registry cannot narrow the mount, a
+/// mount source is refused, or `docker run` fails.
+pub fn docker_create_seat(
+    image: &str,
+    workspace: &Path,
+    daemon_root: &Path,
+    extra_mounts: &[ExtraMount],
+    check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
+    run_args: impl FnOnce(&[PathBuf], &[PathBuf]) -> Vec<String>,
+) -> Result<()> {
+    let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
+    let sources: Vec<&Path> = mounts
+        .roots
+        .iter()
+        .chain(&mounts.credentials)
+        .map(PathBuf::as_path)
+        .chain(extra_mounts.iter().map(|mount| mount.host.as_path()))
+        .collect();
+    check_mount_sources(&sources)?;
+    let args = run_args(&mounts.roots, &mounts.credentials);
+    ProcessContainerRunner::run_create(image, &args)
 }

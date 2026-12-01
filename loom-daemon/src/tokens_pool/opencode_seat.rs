@@ -54,12 +54,12 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 
 use super::account_registry::validate_name;
-use super::seat::{self};
+use super::seat::{self, SeatKind};
 pub use super::seat::{is_seat, seat_dir, CONTAINMENT_LABEL, RUNTIME_LABEL};
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
-    hardened_session_run_args, mark_session_managed, resolve_host_session_mounts, ContainerRunner,
-    ContainerState, ProcessContainerRunner, SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    hardened_session_run_args, mark_session_managed, ContainerRunner, ContainerState,
+    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
 };
 
 /// Container-name prefix of an OpenCode seat: `loom-opencode-session-<name>`,
@@ -131,6 +131,16 @@ pub fn is_reserved_env(name: &str) -> bool {
 /// The adoption marker lives beside them, outside either mount.
 const DATA_SUBDIR: &str = "data";
 const CONFIG_SUBDIR: &str = "config";
+
+/// What the shared seat helpers need to know about an OpenCode seat (#16155):
+/// its host need not run a Claude token pool at all, so only a token-pool
+/// path that exists shields (the Claude seat's host does, so its check keeps
+/// the strict form).
+const KIND: SeatKind = SeatKind {
+    label: "OpenCode",
+    pool_noun: "a credential pool",
+    token_pools_must_exist: true,
+};
 
 /// The machine-level seat-state root: `$LOOM_OPENCODE_SEAT_ROOT`, else
 /// `~/.loom/opencode-seats`; `None` when explicitly disabled (empty override).
@@ -249,52 +259,15 @@ pub(crate) fn check_mount_sources<'a>(
     workspace: &Path,
     others: impl Iterator<Item = &'a Path>,
 ) -> Result<()> {
-    use crate::workspace_registry::normalize_path;
     let seat_dir = homes
         .data
         .parent()
         .context("invalid OpenCode seat data directory")?;
-    let seat_root = seat_dir
-        .parent()
-        .context("invalid OpenCode seat data directory")?;
-    let root = normalize_path(seat_root);
-    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
-    // Every pool that could supply a credential is protected, not only the
-    // shared ones: a populated legacy pool in a workspace outside Git resolves
-    // there.
-    let pools: Vec<PathBuf> = super::paths::shared_tokens_dir()
-        .into_iter()
-        .chain(std::iter::once(super::paths::resolve_tokens_dir(workspace)))
-        .chain(crate::api_keys_pool::paths::shared_api_keys_dir())
-        .filter(|path| path.exists())
-        .map(|path| normalize_path(&path))
-        .collect();
-    // Both state directories are RW binds, so each must be the seat's own
-    // directory, not an alias (symlink) of another seat or a credential pool.
     ensure!(
         homes.config.parent() == Some(seat_dir) && homes.config != homes.data,
         "OpenCode seat config directory is not beside its data directory"
     );
-    for dir in [homes.data, homes.config] {
-        let registered = root.join(dir.strip_prefix(seat_root)?);
-        if normalize_path(dir) != registered || pools.iter().any(|pool| overlaps(pool, &registered))
-        {
-            bail!(
-                "OpenCode seat state directory {} aliases another directory or overlaps a credential pool",
-                dir.display()
-            );
-        }
-    }
-    for source in others {
-        let source = normalize_path(source);
-        if overlaps(&source, &root) || pools.iter().any(|dir| overlaps(&source, dir)) {
-            bail!(
-                "refusing OpenCode seat mount {} overlapping seat state or a credential pool",
-                source.display()
-            );
-        }
-    }
-    Ok(())
+    seat::check_seat_mount_sources(&KIND, &[homes.data, homes.config], workspace, others)
 }
 
 /// Create and start a seat container with the real `docker` CLI: the
@@ -311,27 +284,24 @@ pub fn docker_create_seat(
     daemon_root: &Path,
     extra_mounts: &[ExtraMount],
 ) -> Result<()> {
-    let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
-    check_mount_sources(
-        homes,
-        workspace,
-        mounts
-            .roots
-            .iter()
-            .chain(&mounts.credentials)
-            .map(PathBuf::as_path)
-            .chain(extra_mounts.iter().map(|mount| mount.host.as_path())),
-    )?;
-    let args = opencode_seat_run_args(
-        container,
+    seat::docker_create_seat(
         image,
-        homes,
         workspace,
-        &mounts.roots,
-        &mounts.credentials,
+        daemon_root,
         extra_mounts,
-    );
-    ProcessContainerRunner::run_create(image, &args)
+        |sources| check_mount_sources(homes, workspace, sources.iter().copied()),
+        |roots, credentials| {
+            opencode_seat_run_args(
+                container,
+                image,
+                homes,
+                workspace,
+                roots,
+                credentials,
+                extra_mounts,
+            )
+        },
+    )
 }
 
 /// The `opencode --version` a seat's image must report. The session plumbing

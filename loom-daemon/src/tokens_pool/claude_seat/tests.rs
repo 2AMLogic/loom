@@ -403,6 +403,28 @@ fn a_mount_over_the_effective_legacy_pool_is_refused() {
 }
 
 #[test]
+#[serial_test::serial]
+fn a_mount_over_an_existing_api_key_pool_is_refused() {
+    let (workspace, seats) = fixture(&["alpha", "beta"]);
+    let home = home_dir(seats.path(), "alpha");
+    std::fs::create_dir_all(&home).unwrap();
+    let ws = workspace.path();
+    let unrelated = tempfile::tempdir().unwrap();
+    std::env::set_var(
+        crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV,
+        unrelated.path().join("api-keys"),
+    );
+    // An API-key pool that does not exist holds no credential and shields nothing.
+    let absent = check_mount_sources(&home, ws, [unrelated.path()].into_iter());
+    std::fs::create_dir_all(unrelated.path().join("api-keys")).unwrap();
+    let existing = check_mount_sources(&home, ws, [unrelated.path()].into_iter());
+    std::env::remove_var(crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV);
+    assert!(absent.is_ok(), "an absent API-key pool must not shield: {absent:?}");
+    let err = existing.unwrap_err();
+    assert!(err.to_string().contains("refusing Claude seat mount"), "{err:#}");
+}
+
+#[test]
 fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
     let without_extra = claude_seat_run_args(
         "loom-claude-session-alice",
