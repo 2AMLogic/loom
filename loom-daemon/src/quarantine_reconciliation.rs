@@ -987,7 +987,8 @@ exit 0
     #[serial]
     fn a_breaker_skip_is_reported_for_the_deferred_retry() {
         use crate::rate_limit_breaker::{
-            with_test_global, RateLimitBreakerConfig, SharedRateLimitBreaker,
+            evidence::ResetEvidence, with_test_global, RateLimitBreakerConfig,
+            SharedRateLimitBreaker,
         };
         let fresh =
             || std::sync::Arc::new(SharedRateLimitBreaker::new(RateLimitBreakerConfig::default()));
@@ -1004,7 +1005,7 @@ exit 0
         let ws = WritableRoot::register_with_gh(&repo_root, &fake_gh);
 
         let tripped = fresh();
-        tripped.observe_failure("API rate limit exceeded", "test", None, Utc::now());
+        tripped.trip("test", &ResetEvidence::Fallback { reason: "test" }, Utc::now());
         let out = with_test_global(tripped, || forge::reconcile_workspace_pass(&ws.gh, &repo_root));
         assert_eq!(out, None);
         assert!(!gh_log.exists(), "a cooling breaker makes no gh call");
