@@ -413,6 +413,29 @@ fn a_symlinked_home_directory_is_refused_before_any_chmod() {
     assert_eq!(mode & 0o777, 0o755);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (workspace, seats) = fixture(&["alice"]);
+    // A world-readable directory aliased as alice's own seat directory, one
+    // level above the state directory the mount check would refuse.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(other.path(), seat_dir(seats.path(), "alice")).unwrap();
+    let lifecycle = lifecycle(workspace.path(), seats.path(), None);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    assert!(!is_seat(seats.path(), "alice"));
+    let mode = std::fs::metadata(other.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_mount_over_the_effective_legacy_pool_is_refused() {
