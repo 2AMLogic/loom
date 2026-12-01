@@ -32,7 +32,9 @@
 //! No row is dropped, but one sample enqueues at most
 //! [`MAX_EMISSIONS_PER_SAMPLE`] of them (#13538): the rest stay due and the
 //! following samples emit them, so one sample never fills the shared export
-//! queue.
+//! queue. Changed rows go first, so while more than that many change every
+//! sample the `refresh` rows wait for a quieter one: above the cap the
+//! re-state window is best-effort.
 //!
 //! Each record carries when the current class began ([`block_start`]), the
 //! effective eligible work-ahead (host pool and repo pool), and the resource

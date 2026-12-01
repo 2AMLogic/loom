@@ -28,6 +28,9 @@
 //! No row is dropped, but a tick enqueues at most [`MAX_EMISSIONS_PER_TICK`]
 //! of them (#13538): the rest stay due and the following ticks emit them, so
 //! one tick over a large classified set never fills the shared export queue.
+//! Changed rows go first, so while more than that many change every tick the
+//! `refresh` rows wait for a quieter tick: above the cap the re-state window
+//! is best-effort.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
