@@ -33,6 +33,11 @@
 //!   new comment, or a `loom:estimate` marker does not;
 //! - the approved **option ID** and its **effect**.
 //!
+//! A receipt recorded from an attended session (#16032) carries one more
+//! field, [`Via`]: `via=attended-session round=<round> question=<question>`,
+//! naming the `/fleet:decide` round and question whose quoted ruling it
+//! records. The terminal and attestation paths write no `via=`.
+//!
 //! # Who may resolve
 //!
 //! Only a comment whose forge-reported author is an *operator*
@@ -44,9 +49,10 @@
 //! **Residual limit, stated rather than hidden:** the forge reports an
 //! account, not a person. When automation authenticates as the operator's own
 //! user account, the verifier cannot tell the two apart. The `resolve` command
-//! narrows that to an explicit attended action (TTY, typed confirmation,
-//! refused under a dispatched sweep), and nothing else in the pipeline can
-//! mint the record.
+//! narrows that to an attended action — a typed confirmation at a terminal, a
+//! trusted client's attestation (#15384), or an attended session's quoted
+//! ruling (#16032) — each refused under a dispatched run, and nothing else in
+//! the pipeline can mint the record.
 //!
 //! # What the verifier answers
 //!
@@ -103,6 +109,43 @@ impl Effect {
     }
 }
 
+/// How a resolution was recorded, as the marker's `via=` field says (#16032).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Via {
+    /// An attended agent session recorded the ruling its operator gave in
+    /// the named `/fleet:decide` round and question: no typed confirmation
+    /// and no attestation stands behind it.
+    AttendedSession { round: String, question: String },
+}
+
+impl Via {
+    /// The marker's `via=` value for an attended-session record.
+    pub const ATTENDED_SESSION: &'static str = "attended-session";
+
+    /// # Errors
+    ///
+    /// An unknown `via=` value, or a round or question id the marker cannot
+    /// carry.
+    pub fn parse(via: &str, round: &str, question: &str) -> Result<Self, String> {
+        match via {
+            Self::ATTENDED_SESSION => {
+                for (k, id) in [("round", round), ("question", question)] {
+                    if !id_is_markable(id) {
+                        return Err(format!(
+                            "{k}={id} is not a valid {k} id (letters, digits, . _ : -)"
+                        ));
+                    }
+                }
+                Ok(Self::AttendedSession {
+                    round: round.to_string(),
+                    question: question.to_string(),
+                })
+            }
+            other => Err(format!("via={other} (want {})", Self::ATTENDED_SESSION)),
+        }
+    }
+}
+
 /// One parsed resolution record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
@@ -114,6 +157,11 @@ pub struct Resolution {
     pub option: String,
     pub option_digest: String,
     pub effect: Effect,
+    /// How the resolution was recorded; `None` — no `via=` in the marker —
+    /// is a typed terminal confirmation or a `--confirmation` attestation,
+    /// whose comments are byte-identical. Not part of the resolution's
+    /// identity: the same choice recorded either way is one resolution.
+    pub via: Option<Via>,
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -195,9 +243,9 @@ pub fn digest_scope(title: &str, body: &str) -> String {
 /// Render the marker line for `r`.
 #[must_use]
 pub fn render_marker(r: &Resolution) -> String {
-    format!(
+    let mut marker = format!(
         "{MARKER} v={VERSION} repo={} issue={} decision={} scope={} option={} option-digest={} \
-         effect={} -->",
+         effect={}",
         r.repo,
         r.issue,
         r.decision,
@@ -205,25 +253,41 @@ pub fn render_marker(r: &Resolution) -> String {
         r.option,
         r.option_digest,
         r.effect.as_str()
-    )
+    );
+    if let Some(Via::AttendedSession { round, question }) = &r.via {
+        marker
+            .push_str(&format!(" via={} round={round} question={question}", Via::ATTENDED_SESSION));
+    }
+    marker.push_str(" -->");
+    marker
 }
 
 /// The comment body `resolve` posts: the marker first, then readable text.
 #[must_use]
 pub fn render_comment(r: &Resolution, label: &str) -> String {
-    format!(
-        "{}\n**Operator resolution recorded** on #{}: option `{}` ({}), effect `{}`.\n\n\
-         Bound to decision `{}` and proposal scope `{}`. A change to either, or a different \
-         issue, needs a new resolution. This comment is the record `premise-check` verifies \
-         (`defaults/docs/premise-gate.md`).\n",
+    let mut comment = format!(
+        "{}\n**Operator resolution recorded** on #{}: option `{}` ({}), effect `{}`.\n",
         render_marker(r),
         r.issue,
         r.option,
         label.replace(['\r', '\n'], " ").trim(),
-        r.effect.as_str(),
+        r.effect.as_str()
+    );
+    if let Some(Via::AttendedSession { round, question }) = &r.via {
+        comment.push_str(&format!(
+            "\nRecorded from an attended session (`/fleet:decide` round `{round}`, question \
+             `{question}`): the approval is the operator's ruling quoted in that round, not a \
+             typed confirmation.\n"
+        ));
+    }
+    comment.push_str(&format!(
+        "\nBound to decision `{}` and proposal scope `{}`. A change to either, or a different \
+         issue, needs a new resolution. This comment is the record `premise-check` verifies \
+         (`defaults/docs/premise-gate.md`).\n",
         &r.decision[..12],
-        &r.scope[..12],
-    )
+        &r.scope[..12]
+    ));
+    comment
 }
 
 /// Parse a comment that starts with the marker.
@@ -231,7 +295,8 @@ pub fn render_comment(r: &Resolution, label: &str) -> String {
 /// # Errors
 ///
 /// A human-readable reason. Unknown keys are errors, as in the premise
-/// record: a typo must not silently drop a binding.
+/// record: a typo must not silently drop a binding. `via=attended-session`
+/// needs both `round=` and `question=`, and neither is valid without it.
 pub fn parse_marker(body: &str) -> Result<Resolution, String> {
     let rest = body
         .trim_start()
@@ -240,6 +305,7 @@ pub fn parse_marker(body: &str) -> Result<Resolution, String> {
     let span = &rest[..rest.find("-->").ok_or("marker is not closed with -->")?];
     let (mut v, mut repo, mut issue, mut decision) = (None, None, None, None);
     let (mut scope, mut option, mut option_digest, mut effect) = (None, None, None, None);
+    let (mut via, mut round, mut question) = (None, None, None);
     for field in span.split_whitespace() {
         let (k, val) = field
             .split_once('=')
@@ -253,6 +319,9 @@ pub fn parse_marker(body: &str) -> Result<Resolution, String> {
             "option" => &mut option,
             "option-digest" => &mut option_digest,
             "effect" => &mut effect,
+            "via" => &mut via,
+            "round" => &mut round,
+            "question" => &mut question,
             other => return Err(format!("unknown key `{other}`")),
         };
         if slot.replace(val.to_string()).is_some() {
@@ -284,6 +353,16 @@ pub fn parse_marker(body: &str) -> Result<Resolution, String> {
     if !id_is_markable(&option) {
         return Err("option= is not a valid option id".to_string());
     }
+    let via = match (via, round, question) {
+        (None, None, None) => None,
+        (Some(via), Some(round), Some(question)) => Some(Via::parse(&via, &round, &question)?),
+        (None, _, _) => {
+            return Err("round=/question= are only valid with via=attended-session".to_string());
+        }
+        (Some(_), _, _) => {
+            return Err("via=attended-session needs both round= and question=".to_string());
+        }
+    };
     Ok(Resolution {
         repo,
         issue,
@@ -292,6 +371,7 @@ pub fn parse_marker(body: &str) -> Result<Resolution, String> {
         option,
         option_digest: digest(option_digest, "option-digest")?,
         effect: Effect::parse(&req(effect, "effect")?)?,
+        via,
     })
 }
 
