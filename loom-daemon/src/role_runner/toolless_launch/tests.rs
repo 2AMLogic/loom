@@ -232,6 +232,37 @@ fn an_earlier_ticks_tool_use_does_not_exonerate_this_tick() {
     assert_eq!(detect_in(&log, Some(&resolved("opencode")), "2026-09-21T01:00:00+00:00"), None);
 }
 
+/// #16129: the read stops at the next tick's header. A tick with no parseable
+/// native events of its own is a gap in Loom's observation, not a toolless
+/// run — it never borrows the next tick's events to become one.
+#[test]
+fn a_tick_without_parseable_events_does_not_inherit_the_next_ticks_toolless_run() {
+    let (earlier, unparseable) = (
+        "2026-09-21T01:00:00+00:00",
+        "Some entirely different output format\nwith no JSON events at all",
+    );
+    let log = format!("{}{}", log_with(earlier, unparseable), log_with(ANCHOR, TOOLLESS_STREAM));
+    assert_eq!(detect_in(&log, Some(&resolved("opencode")), earlier), None);
+    // …and the next tick, anchored on its own header, is still toolless, so
+    // the fixture carries a real verdict.
+    assert!(detect_in(&log, Some(&resolved("opencode")), ANCHOR).is_some());
+}
+
+/// #16129: a toolless tick keeps its verdict — and its own event count —
+/// beside a next tick that did use a `loom_*` tool: the later tool use does
+/// not exonerate it.
+#[test]
+fn a_toolless_tick_stays_toolless_beside_a_tool_using_next_tick() {
+    let log = format!(
+        "{}{}",
+        log_with(ANCHOR, TOOLLESS_STREAM),
+        log_with("2026-09-21T03:00:00+00:00", TOOL_USING_STREAM)
+    );
+    let detail = detect_in(&log, Some(&resolved("opencode")), ANCHOR).unwrap();
+    assert!(detail.contains("2 native event(s)"), "{detail}");
+    assert!(detail.contains("0 step_finish"), "{detail}");
+}
+
 /// The conservatism that keeps this from becoming a fleet-wide outage the
 /// day a harness renames its event types: a stream with no parseable native
 /// events is a gap in Loom's own observation, so the tick keeps its

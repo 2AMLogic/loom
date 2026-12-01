@@ -23,9 +23,9 @@
 //!    invocation that opted out of admission (`spawn_bin` override) leaves
 //!    `admission` as `None` and is left alone — the same guard
 //!    [`super::provider_health_feedback`] applies.
-//! 3. This tick's own region of the role log — everything after its unique
-//!    `tick_anchor` header, the same anchor scoping the provider-health
-//!    bridge uses — could be read.
+//! 3. This tick's own region of the role log — from its `tick_anchor` header
+//!    to the next tick's, the same anchor scoping the provider-health bridge
+//!    uses — could be read.
 //! 4. That region contains at least one parseable native event
 //!    ([`LaunchOutcome::observed_a_toolless_run`]). A stream Loom cannot
 //!    parse is a gap in Loom's own observation, NOT evidence about the
@@ -63,7 +63,10 @@ pub(super) fn detect_in(
     if !crate::worker_spawn::is_native(&admission.runtime) {
         return None;
     }
-    let region = tick_region(contents, tick_anchor)?;
+    if tick_anchor.is_empty() {
+        return None;
+    }
+    let region = model_resolution::role_log_section(contents, tick_anchor)?;
     let outcome = classify_native_stream(region);
     if !outcome.observed_a_toolless_run() {
         return None;
@@ -86,18 +89,6 @@ pub(super) fn detect(
         return None;
     }
     detect_in(&read_role_log(log_path), admission, tick_anchor)
-}
-
-/// This tick's own slice of the shared, append-only per-role log: everything
-/// from the last occurrence of `tick_anchor` (written into the header line
-/// immediately before the spawn) onward. `None` when the anchor is absent, so
-/// a previous tick's events can never be read as this one's — the same
-/// `rfind` anchoring `failure_sentinel::tick_region` uses.
-fn tick_region<'a>(contents: &'a str, tick_anchor: &str) -> Option<&'a str> {
-    if tick_anchor.is_empty() {
-        return None;
-    }
-    contents.rfind(tick_anchor).map(|at| &contents[at..])
 }
 
 fn describe(
