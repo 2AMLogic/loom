@@ -296,8 +296,14 @@ LEFT JOIN attributed AS a
 ORDER BY g.hour, g.account, g.owner, g.resource;
 
 -- 4. Span cross-check, last 24 h: `invoke github` spans per bucket, billing
---    class and hour. For `github.billing = 'ok'`, `known_requests` must agree
---    with query 2's attributed_min per host; `unknown_request_spans` is how
+--    class and hour. Since #16167 a clean successful READ is exported for
+--    only ~1 in 10 executions (deterministic on the span id; failures, writes
+--    and unusual billing classes are always exported), so `spans` and
+--    `known_requests` undercount reads ~10x by design: for
+--    `github.billing = 'ok'` they agree with query 2's attributed_min per host
+--    only for writes, NOT for reads. Read query 2 (ledger-derived, unsampled)
+--    for read volume; multiply a read-only slice by 10 for a rough estimate.
+--    `unknown_request_spans` is how
 --    many spans could not say how many requests they stood for (a porcelain
 --    or bare `--paginate` call), and `not_sent` spans never reached GitHub.
 SELECT attributes_string['github.account'] AS account,
