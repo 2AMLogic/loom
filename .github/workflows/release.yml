@@ -540,6 +540,14 @@ jobs:
         if: ${{ !matrix.cross }}
         run: target/${{ matrix.target }}/release/loom-daemon telemetry-capabilities --require-otlp
 
+      # Not a duplicate of ci.yml's `otlp-collector` job (#16318). Both run
+      # `scripts/run-otlp-collector-test.sh --release`, but CI sets no
+      # `LOOM_OTLP_TEST_BINARY`, so the test falls back to the binary cargo
+      # built for it (`CARGO_BIN_EXE_loom-daemon`): host target, no release
+      # stamp. Here the variable points at the artifact the matrix leg just
+      # built under `LOOM_RELEASE_BUILD_TAG` and is about to package, so this
+      # step decodes the binary that ships. See
+      # `defaults/docs/otlp-transport.md` § "Explicit artifact canary".
       - name: Decode released binary telemetry with the pinned Collector
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
