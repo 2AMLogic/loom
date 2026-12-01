@@ -324,7 +324,7 @@ fn read_commit_timestamp(git_bin: &Path, root: &Path, sha: &str) -> Option<Strin
         .arg("--format=%cI")
         .arg(sha)
         .current_dir(root);
-    let out = cmd.output().ok()?;
+    let out = crate::proc_exec::output(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -349,7 +349,7 @@ pub(crate) fn probe_remote_branch(git_bin: &Path, root: &Path, branch: &str) -> 
         // `refs/heads/<prefix>/<branch>` ref — an exact-name question.
         .arg(format!("refs/heads/{branch}"))
         .current_dir(root);
-    let out = match cmd.output() {
+    let out = match crate::proc_exec::output(&mut cmd) {
         Ok(out) => out,
         Err(_) => return BranchProbe::ProbeFailed,
     };
@@ -540,14 +540,7 @@ mod tests {
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
-        }
+        crate::exec_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}"));
         path
     }
 
@@ -615,6 +608,61 @@ esac"#,
                 sha: "aef1c2d".to_string(),
                 committed_at: None,
             }
+        );
+    }
+
+    #[test]
+    fn probe_remote_branch_waits_out_a_fixture_still_open_for_writing() {
+        let dir = tempdir().unwrap();
+        let git = write_exec(
+            dir.path(),
+            "git-busy.sh",
+            r#"case "$1" in
+  ls-remote) echo "aef1c2d	refs/heads/feature/issue-42" ;;
+  log) echo "2026-09-29T03:48:22+00:00" ;;
+esac"#,
+        );
+        let writer = std::fs::OpenOptions::new().write(true).open(&git).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(writer);
+        });
+        crate::exec_test_support::reset_refused_execs();
+
+        let probe = probe_remote_branch(&git, dir.path(), "feature/issue-42");
+        releaser.join().unwrap();
+
+        assert_eq!(
+            probe,
+            BranchProbe::Exists {
+                sha: "aef1c2d".to_string(),
+                committed_at: Some("2026-09-29T03:48:22+00:00".to_string()),
+            }
+        );
+        assert!(
+            crate::exec_test_support::take_refused_execs() >= 1,
+            "the exec was never refused, so no wait was exercised"
+        );
+    }
+
+    #[test]
+    fn read_commit_timestamp_waits_out_a_fixture_still_open_for_writing() {
+        let dir = tempdir().unwrap();
+        let git = write_exec(dir.path(), "git-busy-log.sh", "echo 2026-09-29T03:48:22+00:00");
+        let writer = std::fs::OpenOptions::new().write(true).open(&git).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(writer);
+        });
+        crate::exec_test_support::reset_refused_execs();
+
+        let timestamp = read_commit_timestamp(&git, dir.path(), "aef1c2d");
+        releaser.join().unwrap();
+
+        assert_eq!(timestamp.as_deref(), Some("2026-09-29T03:48:22+00:00"));
+        assert!(
+            crate::exec_test_support::take_refused_execs() >= 1,
+            "the exec was never refused, so no wait was exercised"
         );
     }
 
