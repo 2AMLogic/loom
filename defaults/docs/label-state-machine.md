@@ -550,8 +550,12 @@ that is meant to stay open with no finite deliverable. It must be a line by
 itself outside any code fence; a quoted or inline mention does not count.
 Champion's Priority 2 discovery skips it and `champion-issue-promo.md` treats it
 as `ALREADY_ROUTED`, so no rejection is counted and it never reaches the N=2
-escalation; Curator leaves it as found. Remove the marker to restore normal
-evaluation. It does not suppress a human-filed `loom:operator` decision.
+escalation; Curator leaves it as found; the step classifier never draws it
+(#13244); Builder's finding-work queries filter it out and `forge check-claim`
+refuses it with the never-overridable `TRACKER` token (#16137), so a tracker
+that has picked up `loom:issue` costs no Builder session either way. Remove the
+marker to restore normal evaluation. It does not suppress a human-filed
+`loom:operator` decision.
 `loom:needs-capability` waits need no marker: the registry `hold` set covers them.
 
 ### Capability marker (`<!-- loom:capability=<name> -->`, #6885/#6892)
