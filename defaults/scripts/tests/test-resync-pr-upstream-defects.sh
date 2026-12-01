@@ -28,8 +28,9 @@
 #      scripts -- so a surface added to one is a visible drift, not a gap,
 #   4. runs the REAL resync-installed.sh dry-run the role text prescribes, from
 #      a linked worktree, pinning the flags: --output is what makes a dry-run
-#      legal there (#4563 refuses the bare form) and the exit code, not the
-#      "would ..." housekeeping lines, is the byte-match verdict,
+#      legal there (#4563 refuses the bare form); exit 0 is the byte-match
+#      verdict, and on exit 2 the listed would-update/would-remove/blocked
+#      lines decide, because a manifest prune alone also exits 2 (#16286),
 #   5. runs the recipe's own step 2 and rm, verbatim, with its one named scratch
 #      parent bound to a fresh directory and an empty TMPDIR to read back
 #      (#16243): the parent is gone afterwards on either exit code, nothing
@@ -305,7 +306,8 @@ for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'gh issue list -R 2AMLogic/loom --state all --search' \
               'create-issue.sh --repo 2AMLogic/loom --label loom:triage' \
               'no linked issue: intentional' '--reviews-reconciled' '--overrules-prior' \
-              'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file'; do
+              'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file' \
+              'would prune manifest entry'; do
     assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
     assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
 done
@@ -410,6 +412,31 @@ pass "the recipe removes its scratch parent on the drift path, and rc survives t
 OUT_C="$(cd "$PR" && bash "$RESYNC" --dry-run --source "$REL5" 2>&1)"; RC_C=$?
 assert_eq 1 "$RC_C" "the same dry-run WITHOUT --output is refused from the linked worktree (#4563)"
 assert_contains "$OUT_C" "invoked from a linked git worktree" "and the refusal says why"
+
+# Prune-only exit 2 (#16286): no copied file differs, but .loom/install-metadata.json
+# names a file that is gone on disk and retired upstream. prune_stale_manifest_entries()
+# counts that bookkeeping in N_REMOVED, so the dry-run exits 2 exactly as drift does;
+# only the lines it lists tell the two apart. The recipe treats this one as proven.
+printf 'tool\n' > "$PR/.loom/scripts/tool.sh"
+printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": [".loom/scripts/gone.sh"]\n}\n' \
+    > "$PR/.loom/install-metadata.json"
+git -C "$PR" commit -qam "chore: resync installed Loom surfaces" >/dev/null 2>&1
+OUT_P="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-p" --source "$REL5" 2>&1)"; RC_P=$?
+assert_eq 2 "$RC_P" "no copied file differs, but a prunable manifest entry -> exit 2 (the prune counts in N_REMOVED, #16286)"
+assert_contains "$OUT_P" "would prune manifest entry .loom/scripts/gone.sh" "and the report names the pruned entry"
+assert_eq "" "$(grep -E '^  (would update|would remove|blocked)' <<<"$OUT_P")" "and no would update / would remove / blocked line names a file"
+pass "prune-only exit 2 is told from drift by its lines, not its rc"
+recipe_tail prune
+assert_eq "rc=2" "$(tail -n1 "$WORKDIR/recipe-prune.out")" "the recipe prints the same rc=2 for prune-only as for drift: the exit code alone cannot separate them"
+
+# Mixed: a prune AND a differing copied file is the blocking row -- `any` would
+# update line, not `only` prune lines.
+printf 'tool, hand-edited\n' > "$PR/.loom/scripts/tool.sh"
+git -C "$PR" commit -qam "chore: resync installed Loom surfaces" >/dev/null 2>&1
+OUT_M="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-m" --source "$REL5" 2>&1)"; RC_M=$?
+assert_eq 2 "$RC_M" "mixed prune + drift -> exit 2"
+assert_contains "$OUT_M" "would prune manifest entry .loom/scripts/gone.sh" "mixed: the prune is still listed"
+assert_contains "$OUT_M" "would update scripts/tool.sh" "mixed: and so is the differing file, which keeps it blocking"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"
