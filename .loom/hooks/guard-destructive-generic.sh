@@ -8674,10 +8674,41 @@ _extract_rm_targets_scan() {
     # Save/restore the directory state around the `}` of a brace-bodied
     # function definition (#15463). The definition runs no body statement, so
     # the state after its closing brace is exactly what its header saw.
+    #
+    # fn_sd is the subshell depth of the shell the body runs in (the `lead`
+    # pushes of the header strip follow, so `lead` levels in already), and
+    # fn_moved turns on once a cd ran in THAT shell since the header
+    # (track_cd). The two answer, at the header of a nested definition,
+    # whether the enclosing body moved the shell that nested function will
+    # be defined in (#16365).
     function push_fn() {
         fdepth++
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
+        fn_moved[fdepth] = 0; fn_sd[fdepth] = sdepth + lead
+    }
+    # A definition header (re)binds its name (#16365). Called once the name
+    # of the header is known and BEFORE push_fn(): fdepth is then the depth
+    # of the ENCLOSING body, and `name` may still carry the call-site record
+    # of its previous definition.
+    function define_fn(name) {
+        # Redefinition: a second `name() { … }` replaces the function, so the
+        # operands of the first body must not replay at a call of the second
+        # (`f() { rm -f a; }; f() { echo x; }; cd /usr && f` removes nothing).
+        # A call BETWEEN the two definitions was replayed where it stood
+        # (tokens are emitted at once), so it keeps its verdict.
+        if (name in fn_tok) delete fn_tok[name]
+        if (name in fn_base) delete fn_base[name]
+        # Nested definition after a cd in the enclosing body: the enclosing
+        # function runs that cd before it defines `name`, in the shell of the
+        # caller, so that directory is still in effect when `name` is later
+        # called. Record it for a call that has no directory of its own
+        # (replay_fn). A top-level `cd … && outer() { name() { … } }` is NOT
+        # a body cd: that directory belongs to the call site and keeps its
+        # #15169/#15463 verdicts, and neither is a cd inside a `( … )` of
+        # the body that has closed again.
+        if (fdepth > 0 && fn_moved[fdepth] && cdlink && !cdunres && curcwd ~ /^\//)
+            fn_base[name] = curcwd
     }
     function pop_fn() {
         curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
@@ -8685,6 +8716,11 @@ _extract_rm_targets_scan() {
     }
     # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
     function track_cd(   k, arg, cls, bad, wasbroken) {
+        # A cd in the shell of a definition body itself moves the shell that
+        # a nested definition is later defined in (define_fn, #16365); one
+        # inside a `( … )` of the body does not, and the subshell pop undoes
+        # it.
+        if (fdepth > 0 && sdepth == fn_sd[fdepth]) fn_moved[fdepth] = 1
         # A prior cd whose effect no longer reliably reaches this point (a `;`,
         # newline, `|`, `||` or `&` followed it) makes a relative base unknowable.
         wasbroken = (cdseen && !cdlink)
@@ -8793,12 +8829,14 @@ _extract_rm_targets_scan() {
             while (1) {
                 if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\(\).*$/, "", fname)
+                    define_fn(fname)
                     if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
                     else push_fn()
                     sub(/^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
                     fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*(\(\))?[ \t]*[\{(].*$/, "", fname)
+                    define_fn(fname)
                     # Test the brace opener directly: a `... \(` test cannot tell
                     # `function f() {` from `function f (` — ERE skips the
                     # optional `()` and matches the `(` of `()` itself, reading
@@ -8919,7 +8957,17 @@ _extract_rm_targets_scan() {
     # Replay the operands of a function-body rm at a call site.
     function replay_fn(name,   k, cnt, parts) {
         cnt = split(fn_tok[name], parts, " ")
-        for (k = 1; k <= cnt; k++) emit_tok(parts[k])
+        for (k = 1; k <= cnt; k++) {
+            # The directory put in effect by the enclosing body of a nested
+            # definition (#16365, define_fn) stands in only when the call has
+            # no linked directory of its own: `f; cd /tmp && g` decided where
+            # the shell is, exactly as for any other function, and keeps
+            # emit_tok().
+            if ((name in fn_base) && !cdlink && index(parts[k], CDM) == 0 && index(parts[k], UNRM) == 0)
+                print mark CDM fn_base[name] CDM parts[k]
+            else
+                emit_tok(parts[k])
+        }
     }
     # Split on unquoted whitespace so a quoted or escaped filename stays one
     # word (spaces inside it become SPM); toks[1..m] as before.

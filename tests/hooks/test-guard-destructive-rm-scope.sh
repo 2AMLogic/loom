@@ -351,6 +351,75 @@ assert_allow "#15463: function keyword brace body inside the repo still allows" 
     "cd $REPO_ROOT && function finish { rm -f x; } && finish" "$REPO_ROOT"
 assert_allow "#15463: a brace body on an ephemeral target still allows" \
     'cd /usr && finish() { rm -f /tmp/x/foo; } && finish' "$REPO_ROOT"
+# ---- #16365: two wrong verdicts of the fn_tok replay model, measured on main
+# ---- @ 52299fb59 (dry run: each command piped to the hook as
+# ---- tool_input.command JSON). A body rm is recorded per function NAME and
+# ---- replayed at every later call of that name with the directory state of
+# ---- the CALL. (1) A definition nested inside a body cd: `f` runs `cd /usr`
+# ---- before it defines `g`, in the shell of the caller, so a later `g`
+# ---- removes /usr/x — but `g` was recorded like any other function, and the
+# ---- `;` before its call drops the link (#15169), so `x` replayed bare
+# ---- against the session cwd (allow). The directory the ENCLOSING BODY put
+# ---- in effect is now recorded on the nested name (define_fn) and stands in
+# ---- for a call that has no linked directory of its own (replay_fn). (2) A
+# ---- redefinition appended to the record instead of replacing it, so the
+# ---- first body replayed at a call of the second (deny /usr/local-note).
+# Row 1 (false allow): nested definition after a body cd.
+assert_deny_reason_matches "#16365: nested definition after a body cd resolves its relative operand in the body directory" \
+    'cd /usr && f() { cd /usr && g() { rm -f x; }; }; f; g' '/usr/x$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: same with no top-level cd before the enclosing definition" \
+    'f() { cd /usr && g() { rm -f x; }; }; f; g' '/usr/x$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: same for the function keyword form of the nested definition" \
+    'f() { cd /usr && function g { rm -f x; }; }; f; g' '/usr/x$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: same for the function keyword form of the enclosing definition" \
+    'function f { cd /usr && g() { rm -f x; }; }; f; g' '/usr/x$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: the innermost body cd decides for a doubly nested definition" \
+    'f() { cd /usr && g() { cd /opt && h() { rm -f x; }; }; }; f; g; h' '/opt/x$' "$REPO_ROOT"
+# A body cd inside the repo is no deny.
+assert_allow "#16365: a nested definition after an in-repo body cd still allows" \
+    'f() { cd sub && g() { rm -f x; }; }; f; g' "$REPO_ROOT"
+# The call directory still decides when the call HAS one: the filer's
+# false-deny guard. Recording the body directory must not turn the nested
+# body into a static verdict (the rejected "inherit into nested frames").
+assert_allow "#16365: nested definition called after cd /tmp resolves in /tmp (ephemeral)" \
+    'f() { g() { rm -f x; }; }; f; cd /tmp && g' "$REPO_ROOT"
+assert_allow "#16365: a linked cd at the call site decides over the enclosing body cd" \
+    'f() { cd /usr && g() { rm -f x; }; }; f; cd /tmp && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a linked out-of-repo cd at the call site names that directory, not the body one" \
+    'f() { cd /usr && g() { rm -f x; }; }; f; cd /opt && g' '/opt/x$' "$REPO_ROOT"
+# Only a cd in the enclosing BODY counts. A top-level cd before the enclosing
+# definition is the call site business and keeps the #15169 `;`-call verdict
+# (the nested twin of the rows below); a cd inside a `( … )` of the body
+# that has closed again never moved the shell the nested function is
+# defined in.
+assert_allow "#16365: a top-level cd before the enclosing definition is not a body cd (; call keeps #15169)" \
+    'cd /usr && outer() { finish() { rm -f local-note; }; }; finish' "$REPO_ROOT"
+assert_allow "#16365: a cd inside a closed subshell of the enclosing body does not reach the nested definition" \
+    'f() { (cd /usr) && g() { rm -f x; }; }; f; g' "$REPO_ROOT"
+assert_allow "#16365: same with a top-level cd the subshell cd must not be mistaken for a body cd" \
+    "cd /usr && f() { (cd /usr) && g() { rm -f x; }; }; cd $REPO_ROOT && f; g" "$REPO_ROOT"
+# Row 2 (false deny): a second `name() { … }` header resets the record.
+assert_allow "#16365: a redefined function does not replay the operands of its first body" \
+    'f() { rm -f local-note; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
+assert_allow "#16365: function keyword redefinition resets the record" \
+    'f() { rm -f local-note; }; function f { echo x; }; cd /usr && f' "$REPO_ROOT"
+assert_allow "#16365: subshell-bodied redefinition resets the record" \
+    'f() { rm -f local-note; }; f() ( echo x ); cd /usr && f' "$REPO_ROOT"
+assert_allow "#16365: double redefinition replays only the last body" \
+    'f() { rm -f a; }; f() { rm -f b; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
+# The reset must not drop the operands of the FIRST definition at a call
+# that stands between the two definitions: it was replayed where it stood.
+assert_deny_reason_matches "#16365: a call between the two definitions keeps the verdict of the first body" \
+    'f() { rm -f a; }; cd /usr && f; f() { echo x; }' '/usr/a$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: the second definition operands replay at a later call" \
+    'f() { echo x; }; f() { rm -f a; }; cd /usr && f' '/usr/a$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: double redefinition with a final rm body denies on that body alone" \
+    'f() { rm -f a; }; f() { rm -f b; }; f() { rm -f c; }; cd /usr && f' '/usr/c$' "$REPO_ROOT"
+# A redefinition drops the recorded body directory with the operands.
+assert_allow "#16365: a nested function redefined at top level loses the body directory" \
+    'f() { cd /usr && g() { rm -f x; }; }; g() { rm -f y; }; g' "$REPO_ROOT"
+assert_allow "#16365: a nested function redefined inside the same body loses the first operands" \
+    'f() { g() { rm -f a; }; g() { echo x; }; }; f; g' "$REPO_ROOT"
 # The `;`-call rows keep their verdicts: the `;` AFTER the definition is a real
 # uncontinued separator and still drops the cd link (#15169).
 assert_allow "#15463: semicolon call after a brace body still allows" \
