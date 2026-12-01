@@ -1244,7 +1244,7 @@ gh pr view <number> --json mergeStateStatus --jq '.mergeStateStatus'
 |--------|--------|
 | `CLEAN` | Continue to evaluation |
 | `BEHIND` | Continue to evaluation, no update push (see BEHIND below) |
-| `DIRTY` | Attempt automated rebase (see If DIRTY section below) |
+| `DIRTY` | Attempt automated rebase (see If DIRTY section below; never on a resync PR) |
 | `BLOCKED`/`UNSTABLE` | Continue to evaluation (CI issue, not branch issue) |
 
 ### If DIRTY: Attempt Automated Rebase
@@ -1255,6 +1255,13 @@ Doctor** — this reduces the Doctor→Judge→Merge cycle for simple conflicts.
 prints `rebase` (#10771): where the repo bars rebase, a rebase deletes other
 agents' merge commits and orphans reviewed heads. Merge mode never force-pushes;
 a rejected plain push means someone pushed — fall back, never force.
+
+**Never on a resync PR** (#16226): a title beginning `chore(loom): resync
+installed Loom to v` or `chore: resync installed Loom surfaces` gets no update
+even when the merge would succeed — this block's gates never compare the
+installed tree against the release the PR pins, so a clean merge is an
+unchecked one. The guard below takes it straight to the fallback for Doctor,
+whose push path runs the drift gate (#16126).
 
 **Both `gh pr edit` fallback writes below are verdict-label writes** — run the
 Verdict-Time CAS Recheck immediately before each (see above) and abort instead
@@ -1274,6 +1281,14 @@ continue in the selected worktree:
 if [ "$MERGE_STATE" = "DIRTY" ]; then
     [[ "${WORKTREE_PR:-}" == "$PR_NUMBER" && "$(pwd -P)" == "${WORKTREE_ABS:-}" ]] || exit 1
     GATE_OK=true
+    # Resync PR guard (#16226): before the automated update is attempted. A PR whose title begins either pattern Doctor's resync drift gate (#16126) keys on gets no update here, even when the merge below would succeed: this block's gates (workflow-lint, version, rebase-guard, lease) never compare the installed tree against the release the PR pins, and a clean three-way merge of two non-overlapping hunks in one installed file yields content that is neither side's. Fail closed: a title that cannot be read stops too, since a resync PR cannot be ruled out. Either way GATE_OK=false -- no merge, no push -- and the block takes its fallback below (changes-requested + loom:merge-conflict); Doctor's push path runs the drift gate.
+    RS_TITLE=$(gh pr view "$PR_NUMBER" --json title --jq .title) || RS_TITLE=
+    [ -n "$RS_TITLE" ] || { echo "Cannot read the PR title, so cannot rule out a resync PR - not updating. Routing to Doctor via the fallback below (changes-requested + loom:merge-conflict)." >&2; GATE_OK=false; }
+    case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync installed Loom surfaces"*)
+      echo "Resync PR ($RS_TITLE): a resync PR's installed files are DEFINED by the release it pins, and this block has no drift gate, so an automated merge is UNCHECKED even when it succeeds. Not updating. Routing to Doctor via the fallback below: changes-requested + loom:merge-conflict (#16226)." >&2
+      GATE_OK=false ;;
+    esac
+    # End resync PR guard (#16226)
     # Detached HEAD: skip the update, fall back to change request (below)
     BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null) || GATE_OK=false
     PUSH_LEASE_SHA=$(git rev-parse HEAD)  # pin BEFORE the update, never re-read (#9487)
@@ -1333,6 +1348,7 @@ fi
 | Detached HEAD after checkout | Skip the update, fall back to change request |
 | Update succeeds but CI may fail | Continue to evaluation - CI verification handles this |
 | Update would empty the PR or drop a hand-made merge resolution | `rebase-guard` blocks (#9282, was #8298); fall back to change request |
+| PR title begins a resync pattern (`chore(loom): resync installed Loom to v` / `chore: resync installed Loom surfaces`), or the title cannot be read | No update, no push: the resync PR guard sets `GATE_OK=false` before the merge/rebase, so the block goes straight to the change request; Doctor's push path runs the drift gate (#16226) |
 
 ### BEHIND: review as-is (#12063)
 
@@ -1355,10 +1371,20 @@ or routed to Doctor.
 - Conflicting logic or behavior changes
 - Structural changes (renamed files, moved code)
 - Multiple files with interdependent conflicts
+- **Any conflict on a resync PR, whatever its textual shape** (#16170): the PR title begins `chore(loom): resync installed Loom to v` or `chore: resync installed Loom surfaces` — the two patterns Doctor's resync drift gate keys on (#16126). A resync PR's installed files are DEFINED by the release it pins, so the union that is right for "both sides adding to same list/config" is always wrong here, and the Simple recipe below has no gate to catch it. Never hand-resolve one: abort the update and route it to Doctor through the DIRTY fallback above (`changes-requested` + `loom:merge-conflict`); Doctor's push path runs the drift gate.
 
 ### For Simple Conflicts (Judge Resolves)
 
 ```bash
+# Resync PR guard (#16170): first step, before any hand-resolution. A PR whose title begins either pattern Doctor's resync drift gate (#16126) keys on is ALWAYS a Complex conflict (table above): its installed files are DEFINED by the release it pins, so a hand-resolved union is always wrong, and this recipe carries no drift gate to catch one. Fail closed: a title that cannot be read stops too, since a resync PR cannot be ruled out. Either way exit 1 -> abort the in-progress update (git merge --abort; git rebase --abort in rebase mode) and apply the DIRTY fallback above (changes-requested + loom:merge-conflict): Doctor's push path runs the drift gate.
+RS_TITLE=$(gh pr view "$PR_NUMBER" --json title --jq .title) || RS_TITLE=
+[ -n "$RS_TITLE" ] || { echo "Cannot read the PR title, so cannot rule out a resync PR - not hand-resolving. Abort the update and route to Doctor via the DIRTY fallback (changes-requested + loom:merge-conflict)." >&2; exit 1; }
+case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync installed Loom surfaces"*)
+  echo "Resync PR ($RS_TITLE): a resync PR's installed files are DEFINED by the release it pins, so a hand-resolved union is always wrong - a COMPLEX conflict. Not hand-resolving. Abort the update (git merge --abort, or git rebase --abort in rebase mode) and route to Doctor via the DIRTY fallback: changes-requested + loom:merge-conflict (#16170)." >&2
+  exit 1 ;;
+esac
+# End resync PR guard (#16170)
+
 # Resolve the conflict (e.g., keep both additions), `git add <resolved-files>`, then finish
 if [ "$BRANCH_UPDATE" = rebase ]; then git rebase --continue; else git commit --no-edit; fi
 
@@ -1513,7 +1539,7 @@ gh pr view <PR_NUMBER> --json mergeStateStatus --jq '.mergeStateStatus'
 
 ### When Merge Conflicts Exist
 
-If the PR has merge conflicts (`mergeStateStatus` is `DIRTY`), **attempt the automated update first** before requesting changes — see "If DIRTY: Attempt Automated Rebase" above: merge `origin/main` in (rebase only in rebase mode, #10771), push without force (rebase mode: pinned lease), and continue evaluation; on failure abort and apply `loom:merge-conflict` + `loom:changes-requested` (removing `loom:reviewing`) with the update-instructions comment.
+If the PR has merge conflicts (`mergeStateStatus` is `DIRTY`), **attempt the automated update first** before requesting changes — see "If DIRTY: Attempt Automated Rebase" above: merge `origin/main` in (rebase only in rebase mode, #10771), push without force (rebase mode: pinned lease), and continue evaluation; on failure abort and apply `loom:merge-conflict` + `loom:changes-requested` (removing `loom:reviewing`) with the update-instructions comment. Not on a resync PR (title begins `chore(loom): resync installed Loom to v` or `chore: resync installed Loom surfaces`): its guard skips the update and applies that fallback at once, for Doctor (#16226).
 
 ### When CI is Pending
 
@@ -1805,6 +1831,26 @@ the checks, from a marker, or from the PR's stated intent. Champion re-derives
 the same checks independently from its own mirrored copy
 (`champion-docs-only-fast-path.md`; mirrored, not shared, pinned by
 `test-docs-only-fast-path.sh`).
+
+**Sibling absent (#16205).** When the load condition in the table above is
+met but the sibling is not found where that table points (this repo's
+installed tree — never a host-level command directory), the fail-closed rule
+above still holds, and the report must name the gap. Probe this repo's
+installed copy of this prompt for the pre-#15236 inlined definition,
+`docs_only_fast_path_check() {`:
+
+- **Present** — the installed surfaces predate #15236: the checks are still
+  inlined here; only the sibling's location is new. Report "installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run `./.loom/scripts/resync-installed.sh`"
+  and continue with the full evaluation (steps 5-7b and the Evaluation
+  Focus Areas).
+- **Absent too** — a genuinely missing file: report
+  "`judge-docs-only-fast-path.md` isn't installed in this repo" and continue
+  with the full evaluation.
+
+Either way there is no fast path in this pass. Never run the inlined checks
+from a revision this repo did not install, and never write `ELIGIBLE` or a
+fast-path approval on the strength of the probe: it changes the reason text
+only.
 
 ## Evaluation Focus Areas
 

@@ -19,7 +19,7 @@ use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
 };
-use super::item_draw::{weigh, ItemWeights, PoolKnobs, WeighContext};
+use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
@@ -633,6 +633,9 @@ impl StepDriver {
         crate::observability::ops::hold_age::observe(&snapshot);
         // Pass 3, serial and in walk order: stage entry, weighing, shaping.
         let filter_started = Instant::now();
+        // Resolved once per tick: the weighing's host (#7456) and the draw's
+        // seed name the same host.
+        let host_id = crate::sweep_registry::host_identity();
         let now_ts = now.timestamp();
         let writer_holds_before_draw: HashMap<_, _> =
             forge_bucket_book::writer_holds_snapshot(now_ts)
@@ -690,10 +693,27 @@ impl StepDriver {
                 // #15971: a parked review lane keeps the repo's Judge and
                 // Doctor steps out of the pool.
                 parked_roles: super::review_lane_park::parked_roles(gathered.parked.is_some()),
+                host_id: host_id.clone(),
                 workspace_idx: idx,
                 cooldowns,
             };
             let mut weighing = weigh(&gathered.inputs, &ctx, &ItemWeights::for_root(root));
+            // #7456: an item pinned to other hosts never entered the pool;
+            // name each, as the retired finder's step 0b did (#16248).
+            for e in weighing
+                .excluded_items
+                .iter()
+                .filter(|e| e.exclusion == Exclusion::HostConstraint)
+            {
+                if let Some(input) = gathered.inputs.iter().find(|i| i.item == e.item) {
+                    log::info!(
+                        "work_finder: {repo}: {}",
+                        input
+                            .host_constraint
+                            .skip_line(input.item.target().unwrap_or_default(), &host_id)
+                    );
+                }
+            }
             // #13367: a queue-mode repo's merge limit follows its eligible debt.
             let eligible = weighing
                 .pool
@@ -807,7 +827,7 @@ impl StepDriver {
         let minute = u64::try_from(now.timestamp() / 60).unwrap_or(0);
         let seed = SeedBase {
             minute,
-            host: crate::sweep_registry::host_identity(),
+            host: host_id,
             tick_counter: tick::next_tick_counter(),
         };
         // The draw spawns from what was gathered: its pre-claim reads run

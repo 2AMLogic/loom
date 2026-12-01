@@ -69,6 +69,11 @@ pub(crate) enum OperatorDecisionCommand {
     /// An attended chat session has no terminal (#15384): `--prepare` prints
     /// the reviewed slate for a trusted client to show the operator, and
     /// `--confirmation` records a client-issued attestation over that slate.
+    ///
+    /// An attended session records its operator's ruling directly (#16032):
+    /// `--attended-session --round R --question Q` names the `/fleet:decide`
+    /// round and question, needs no terminal and no key, and is refused
+    /// under a dispatched run.
     Resolve {
         /// Issue whose published decision is being resolved.
         #[arg(
@@ -87,9 +92,10 @@ pub(crate) enum OperatorDecisionCommand {
 
         /// Batch mode (#15108): a file of `owner/repo#issue=option` lines
         /// (blank lines and `#` comments ignored; `-` reads stdin, which only
-        /// works with `--dry-run` — a recording run needs the terminal on
-        /// stdin for its confirmation). Every item is reviewed, ONE typed
-        /// confirmation (`resolve <reviewed count>`) records them all.
+        /// works with `--dry-run` or `--attended-session` — a terminal
+        /// recording run needs the terminal on stdin for its confirmation).
+        /// Every item is reviewed, ONE confirmation (typed, or the attended
+        /// session's ruling) records them all.
         #[arg(
             long,
             value_name = "FILE|-",
@@ -134,6 +140,28 @@ pub(crate) enum OperatorDecisionCommand {
             ]
         )]
         confirmation: Option<PathBuf>,
+
+        /// Record an attended session's ruling (#16032): the operator's
+        /// answer in a `/fleet:decide` round is the approval, so no terminal
+        /// is typed and no key signs. Needs --round and --question, which
+        /// every receipt carries as `via=attended-session`. Refused under a
+        /// dispatched run (exit 5).
+        #[arg(
+            long,
+            requires_all = ["round", "question"],
+            conflicts_with_all = ["dry_run", "prepare", "confirmation"]
+        )]
+        attended_session: bool,
+
+        /// The /fleet:decide round the ruling was given in (letters, digits,
+        /// . _ : -), e.g. 20261126-r21. Only with --attended-session.
+        #[arg(long, value_name = "ROUND", requires = "attended_session")]
+        round: Option<String>,
+
+        /// The question in that round (letters, digits, . _ : -), e.g.
+        /// r21-od1. Only with --attended-session.
+        #[arg(long, value_name = "ID", requires = "attended_session")]
+        question: Option<String>,
 
         /// Target repository; defaults to the checkout's remote.
         #[arg(long, value_name = "OWNER/REPO")]
@@ -192,7 +220,8 @@ impl OperatorDecisionCommand {
     /// is not attended, or names an unknown effect, refuses before any forge
     /// call, so it must not be turned into a mode error first (exit 5/2 stay).
     /// `--prepare` is read-only like `--dry-run`, and `--confirmation` refuses
-    /// a dispatched or keyless run itself (exit 5), so neither is gated here.
+    /// a dispatched or keyless run itself (exit 5), so neither is gated here;
+    /// `--attended-session` (#16032) refuses a dispatched run itself too.
     pub(crate) fn reaches_forge(&self) -> bool {
         match self {
             OperatorDecisionCommand::Validate { .. } => false,
@@ -202,12 +231,14 @@ impl OperatorDecisionCommand {
                 dry_run,
                 prepare,
                 confirmation,
+                attended_session,
                 ..
             } => {
                 crate::operator_decision::resolution::Effect::parse(effect).is_ok()
                     && (*dry_run
                         || *prepare
                         || confirmation.is_some()
+                        || *attended_session
                         || crate::operator_decision::resolve::require_attended().is_ok())
             }
         }
@@ -272,10 +303,50 @@ impl OperatorDecisionCommand {
                 dry_run,
                 prepare,
                 confirmation,
+                attended_session,
+                round,
+                question,
                 repo,
             } => {
                 if let Some(path) = confirmation {
                     run_resolve_attested(writer, path, &mut out, &mut err)
+                } else if attended_session {
+                    match session_from(round, question) {
+                        Ok(session) => match (issue, option, from) {
+                            (Some(n), Some(opt), None) => run_resolve_session(
+                                writer,
+                                SessionForm::Single {
+                                    issue: n,
+                                    option: &opt,
+                                    repo: repo.as_deref(),
+                                },
+                                &effect,
+                                release,
+                                &session,
+                                &mut out,
+                                &mut err,
+                            ),
+                            (None, None, Some(path)) => run_resolve_session(
+                                writer,
+                                SessionForm::Batch { from: &path },
+                                &effect,
+                                release,
+                                &session,
+                                &mut out,
+                                &mut err,
+                            ),
+                            _ => {
+                                eprintln!(
+                                    "ERROR: pass an ISSUE and --option ID, or --from FILE|- (not both)"
+                                );
+                                cli::exit::USAGE
+                            }
+                        },
+                        Err(why) => {
+                            eprintln!("ERROR: {why}");
+                            cli::exit::USAGE
+                        }
+                    }
                 } else {
                     match (issue, option, from) {
                         (Some(n), Some(opt), None) if prepare => {
@@ -619,6 +690,117 @@ fn run_resolve_attested(
     resolve::resolve_attested(&mut forge_for, &policy, &checker, &att, attest::now_unix(), out, err)
 }
 
+/// `--round` / `--question` as a [`resolve::Session`]: both present (clap
+/// insists on that too) and both ids a marker can carry.
+fn session_from(
+    round: Option<String>,
+    question: Option<String>,
+) -> Result<resolve::Session, String> {
+    let (Some(round), Some(question)) = (round, question) else {
+        return Err("--attended-session needs a --round and a --question".to_string());
+    };
+    resolve::Session::new(&round, &question)
+}
+
+/// What a `--attended-session` run resolves: the single or the batch form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionForm<'a> {
+    /// `resolve <ISSUE> --option <ID>`.
+    Single {
+        issue: u64,
+        option: &'a str,
+        repo: Option<&'a str>,
+    },
+    /// `resolve --from <FILE|->`.
+    Batch { from: &'a Path },
+}
+
+/// `--attended-session` (#16032), either form: a dispatched run is refused
+/// before anything is read (the same gate as `--confirmation`); then the
+/// items are reviewed and recorded with no terminal and no key, every
+/// receipt carrying the session's round and question.
+#[allow(clippy::too_many_arguments)]
+fn run_resolve_session(
+    writer: WorkflowWriter,
+    form: SessionForm<'_>,
+    effect: &str,
+    release: bool,
+    session: &resolve::Session,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    use crate::operator_decision::{resolution::Effect, resolve};
+    if let Err(why) = resolve::require_not_dispatched() {
+        eprint!("{}", unattended_refusal_head(why));
+        return resolve::UNATTENDED;
+    }
+    let effect = match Effect::parse(effect) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return cli::exit::USAGE;
+        }
+    };
+    let root = default_repo_root();
+    let items = match form {
+        SessionForm::Single {
+            issue,
+            option,
+            repo,
+        } => {
+            let repo = match writer.forge(root.clone(), repo.map(str::to_string)).repo() {
+                Ok(r) => r.to_ascii_lowercase(),
+                Err(e) => {
+                    let _ =
+                        writeln!(err, "operator-decision: could not determine the repository: {e}");
+                    return cli::exit::FORGE;
+                }
+            };
+            vec![resolve::ResolveItem {
+                repo,
+                issue,
+                option: option.to_string(),
+            }]
+        }
+        SessionForm::Batch { from } => {
+            let text = match read_input(from) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return cli::exit::USAGE;
+                }
+            };
+            match resolve::parse_items(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ERROR: --from: {e}");
+                    return cli::exit::USAGE;
+                }
+            }
+        }
+    };
+    let policy = crate::comment_trust::TrustPolicy::for_root(&root);
+    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
+        Box::new(
+            writer
+                .forge(root.clone(), Some(repo.to_string()))
+                .with_call_site("operator_decision.resolve"),
+        )
+    };
+    resolve::resolve_session(
+        &mut forge_for,
+        &policy,
+        &resolve::SessionRequest {
+            items,
+            effect,
+            release,
+        },
+        session,
+        out,
+        err,
+    )
+}
+
 /// What a `--from -` slate is reprinted as: a recording run needs the
 /// terminal on stdin for its confirmation.
 const STDIN_SLATE_PLACEHOLDER: &str = "<slate-file>";
@@ -938,5 +1120,157 @@ mod tests {
         let text = no_trusted_key_refusal(Some(Unattended::Dispatched("LOOM_SWEEP_ID")));
         assert!(text.contains("LOOM_SWEEP_ID is set"), "{text}");
         assert!(!text.contains("Paste"), "a dispatched run is not coached: {text}");
+    }
+
+    /// `--attended-session` (#16032) parses in both forms, needs both ids,
+    /// and replaces the read-only and attested modes.
+    #[test]
+    fn an_attended_session_parses_needs_its_ids_and_replaces_the_other_modes() {
+        for args in [
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--attended-session",
+                "--round",
+                "20261126-r21",
+                "--question",
+                "r21-od1",
+            ],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+                "--release",
+                "--repo",
+                "o/r",
+            ],
+            vec![
+                "--from",
+                "slate.txt",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+                "--effect",
+                "defer",
+            ],
+            vec![
+                "--from",
+                "-",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+            ],
+        ] {
+            assert!(resolve_args(&args).is_ok(), "{args:?}");
+        }
+        for args in [
+            vec!["7", "--option", "a", "--attended-session"],
+            vec!["7", "--option", "a", "--attended-session", "--round", "r"],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--attended-session",
+                "--question",
+                "q",
+            ],
+            vec!["7", "--option", "a", "--round", "r", "--question", "q"],
+            vec!["7", "--option", "a", "--round", "r"],
+            vec![
+                "--from",
+                "s.txt",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+                "--dry-run",
+            ],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+                "--prepare",
+            ],
+            vec![
+                "--confirmation",
+                "att.txt",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+            ],
+            vec![
+                "7",
+                "--option",
+                "a",
+                "--prepare",
+                "--attended-session",
+                "--round",
+                "r",
+                "--question",
+                "q",
+            ],
+            vec!["--attended-session", "--round", "r", "--question", "q"],
+        ] {
+            assert!(resolve_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    /// `--attended-session` refuses a dispatched run itself (exit 5) rather
+    /// than being turned into a mode error before it runs (#16032).
+    #[test]
+    fn an_attended_session_run_reaches_the_forge_gate() {
+        let single = resolve_args(&[
+            "7",
+            "--option",
+            "a",
+            "--attended-session",
+            "--round",
+            "r",
+            "--question",
+            "q",
+        ])
+        .unwrap();
+        assert!(single.reaches_forge());
+        let batch = resolve_args(&[
+            "--from",
+            "s.txt",
+            "--attended-session",
+            "--round",
+            "r",
+            "--question",
+            "q",
+        ])
+        .unwrap();
+        assert!(batch.reaches_forge());
+    }
+
+    #[test]
+    fn session_ids_come_from_the_flags_or_name_what_is_wrong() {
+        let s = session_from(Some(" 20261126-r21 ".into()), Some("r21-od1".into())).unwrap();
+        assert_eq!((s.round.as_str(), s.question.as_str()), ("20261126-r21", "r21-od1"));
+        for (round, question) in [(None, Some("q".to_string())), (Some("r".to_string()), None)] {
+            let err = session_from(round, question).unwrap_err();
+            assert!(err.contains("--attended-session needs a --round and a --question"), "{err}");
+        }
+        let err = session_from(Some("r21 od1".into()), Some("q".into())).unwrap_err();
+        assert!(err.contains("not a valid round id"), "{err}");
     }
 }

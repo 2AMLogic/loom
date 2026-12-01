@@ -966,7 +966,8 @@ fn cargo_env_clears_every_role_runtime_pin() {
     }
 }
 
-// ---- #14945: the bundled `agy` manifest admits read-only roles only ----
+// ---- #14945: the bundled `agy` manifest — read-only roles admitted, and  ----
+// ---- #16158: Builder, Doctor and Judge admitted on the worker policy    ----
 
 /// A consumer-layout workspace (`.loom/roles` + `.loom/scripts`, NO
 /// `.loom/runtimes/`) with an `agy` adapter stub: the pilot's manifest —
@@ -1002,9 +1003,11 @@ fn agy_consumer_layout() -> tempfile::TempDir {
 }
 
 /// The bundled `agy` manifest is registered in the fallback table and
-/// declares every capability "no", so a role with no `runtimeRequirements`
-/// (Curator, Guide) admits on it — the pilot's read-only audience — exactly
-/// as it would against an on-disk manifest.
+/// declares Builder, Doctor and Judge's requirements met (#16158: on the
+/// worker policy `spawn-agy.sh` writes, not on a terminal sandbox), and a
+/// role with no `runtimeRequirements` (Curator, Guide) is admitted without
+/// the capabilities being read — the pilot's read-only audience — exactly as
+/// it would be against an on-disk manifest.
 #[test]
 fn bundled_agy_manifest_admits_requirement_free_roles() {
     let d = agy_consumer_layout();
@@ -1023,20 +1026,78 @@ fn bundled_agy_manifest_admits_requirement_free_roles() {
 }
 
 /// Builder, Doctor (worktreeIsolation + loomControl) and Judge (loomControl)
-/// are refused on the bundled `agy` capabilities — the same
-/// fail-closed-mechanism that keeps every other tier-3 runtime out of
-/// worktree-mutating and Loom-controlled roles (#14945 criterion 4).
+/// are ADMITTED on the bundled `agy` capabilities since #16158. Until then
+/// the all-`"no"` declaration refused them, the same fail-closed mechanism
+/// that keeps every other tier-3 runtime out of worktree-mutating and
+/// Loom-controlled roles (#14945 criterion 4). The declaration is honest only
+/// while `spawn-agy.sh` writes the worker policy for exactly these roles —
+/// `defaults/scripts/tests/test-spawn-agy.sh` and
+/// `worker_spawn_api_keys.rs` pin that policy; this test pins the admission
+/// it bought, so a manifest edit in either direction is a reviewed change.
 #[test]
-fn bundled_agy_manifest_refuses_worktree_mutating_and_loom_controlled_roles() {
+fn bundled_agy_manifest_admits_worktree_mutating_and_loom_controlled_roles() {
     let d = agy_consumer_layout();
-    for (role, expected) in [
-        ("builder", vec!["loomControl", "worktreeIsolation"]),
-        ("doctor", vec!["loomControl", "worktreeIsolation"]),
-        ("judge", vec!["loomControl"]),
-    ] {
-        let rejection = resolve_and_admit(d.path(), role, Some("agy")).unwrap_err();
-        let mut unmet = rejection.unmet_capabilities.clone();
-        unmet.sort();
-        assert_eq!(unmet, expected, "{role}: {}", rejection.reason);
+    for role in ["builder", "doctor", "judge"] {
+        let admitted = resolve_and_admit(d.path(), role, Some("agy"))
+            .unwrap_or_else(|rejection| panic!("{role}: {}", rejection.reason));
+        assert_eq!(admitted.runtime, "agy", "{role}");
+        assert_eq!(admitted.role, role, "{role}");
+        assert!(
+            admitted.runtime_manifest.ends_with("agy.json"),
+            "{role}: {}",
+            admitted.runtime_manifest.display()
+        );
     }
+}
+
+/// The bundled `agy` declaration #16158 landed, read from the manifest the
+/// daemon was built with: `worktreeIsolation` and `loomControl` are `"yes"`
+/// — the two requirements Builder, Doctor and Judge declare — and `mcp`
+/// stays `"no"`, because it declares Loom's operator MCP servers (none is
+/// wired for agy), not the guarded `loom_*` tool surface the worker policy
+/// registers. Every other tier-3 manifest still declares every capability
+/// `"no"`; agy is the one exception, and this is where it is stated.
+#[test]
+fn bundled_agy_manifest_declares_exactly_the_worker_policy_bought() {
+    let bundled = bundled_runtime_manifest("agy").expect("agy ships a bundled manifest");
+    let doc: serde_json::Value = serde_json::from_str(bundled).unwrap();
+    assert_eq!(doc["capabilities"]["worktreeIsolation"], "yes");
+    assert_eq!(doc["capabilities"]["loomControl"], "yes");
+    assert_eq!(doc["capabilities"]["mcp"], "no");
+    assert_eq!(doc["capabilities"]["subagents"], "no");
+    assert_eq!(doc["capabilities"]["hooks"], "no");
+    assert_eq!(doc["capabilities"]["skills"], "no");
+    // The pool obligation the flip must not touch.
+    assert_eq!(doc["credentialPool"], "gemini");
+    assert_eq!(doc["credentialEnv"], "GEMINI_API_KEY");
+    // The other tier-3 manifest the binary bundles still declares every
+    // capability "no"; agy is the one exception, and this is where it is
+    // stated.
+    let aider: serde_json::Value =
+        serde_json::from_str(bundled_runtime_manifest("aider").unwrap()).unwrap();
+    assert_eq!(aider["capabilities"]["worktreeIsolation"], "no");
+    assert_eq!(aider["capabilities"]["loomControl"], "no");
+}
+
+/// The roles the worker policy is written for are exactly the roles whose
+/// manifest declares a non-empty `runtimeRequirements`: Builder, Doctor and
+/// Judge, and nothing else. `spawn-agy.sh` reads the same fact to choose the
+/// policy, so a role manifest that gained or lost a requirement would move
+/// the policy with the admission — this pins the set that moved.
+#[test]
+fn shipped_role_manifests_declare_requirements_for_builder_doctor_and_judge_only() {
+    let roles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/roles");
+    let mut with_requirements = Vec::new();
+    for entry in fs::read_dir(&roles).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let doc: RoleManifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if !doc.runtime_requirements.is_empty() {
+            with_requirements.push(path.file_stem().unwrap().to_string_lossy().to_string());
+        }
+    }
+    with_requirements.sort();
+    assert_eq!(with_requirements, ["builder", "doctor", "judge"]);
 }

@@ -251,9 +251,11 @@ pub fn start(
 }
 
 /// `start`, optionally unattended: `unattended` is the caller's hold probe. An
-/// operator start (`None`) lifts the hold an operator `stop` left; an
-/// unattended one honours it, checked under the lease before the first
-/// mutation, and recreates nothing the recorded identity says is gone.
+/// operator start (`None`) lifts the hold an operator `stop` left and, once
+/// the session is up, releases the seat's sandbox hold (#14500); an
+/// unattended one honours the operator hold, checked under the lease before
+/// the first mutation, leaves the sandbox hold to age out, and recreates
+/// nothing the recorded identity says is gone.
 fn start_with(
     workspace: &Path,
     name: &str,
@@ -403,6 +405,20 @@ fn start_with(
     // session whose guard code lives in worker-writable paths (issue #8839).
     docker::setup(&config)?;
     docker::control(&config, id)?;
+    // #14500: an operator start is a state change the seat's sandbox hold
+    // cannot outlive, as on the host-mounted path. Only an operator's: an
+    // unattended start says nothing about the sandbox, and leaves the hold
+    // to age out.
+    if unattended.is_none() {
+        if let Err(error) = super::super::sandbox_seat_hold::clear(workspace, &account.id) {
+            log::warn!(
+                "private session {} is running, but its sandbox seat hold could not be released \
+                 ({error:#}); the seat stays passed over until the hold ages out or a dispatch \
+                 on it runs a command",
+                account.id.name
+            );
+        }
+    }
     // Host mirrors (#14680): populate and refresh the per-repository object
     // stores from origin under a proved read authority. Deliberately last
     // and never a gate — a mirror that cannot be proved or fetched leaves
@@ -1246,15 +1262,18 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
 ///
 /// Every seat is independent: a busy, stopped or non-idle seat is skipped
 /// with its typed reason ([`super::seat_reclaim::SeatSkip`] — a retry is the
-/// next pass's job, not a failure), never holding up the others. `.identity`
-/// records and the private-clone invariants (an alternate only ever being
-/// the clone's own read-only origin mirror, #14680) are untouched — the
-/// in-container verb only ever removes step scratch and clean, published,
-/// merged-past-grace worktrees.
+/// next pass's job, not a failure), never holding up the others. The
+/// `.identity` record of every clone the pass keeps, and the private-clone
+/// invariants (an alternate only ever being the clone's own read-only origin
+/// mirror, #14680), are untouched — the in-container verb only ever removes
+/// step scratch, clean, published, merged-past-grace worktrees, the working
+/// tree of an idle additional clone and, past a second idle window (#16145),
+/// such a clone whole, its record with it.
 pub fn seat_reclaim(
     workspace: &Path,
     max_age_secs: i64,
     clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
 ) -> Vec<super::seat_reclaim::SeatWalkResult> {
     use super::super::account_registry::{account_inventory, AccountProvider};
@@ -1275,8 +1294,14 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
-        let result =
-            seat_reclaim_one(workspace, &config, max_age_secs, clone_max_age_secs, grace_secs);
+        let result = seat_reclaim_one(
+            workspace,
+            &config,
+            max_age_secs,
+            clone_max_age_secs,
+            clone_remove_after_secs,
+            grace_secs,
+        );
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
@@ -1295,6 +1320,7 @@ fn seat_reclaim_one(
     config: &Config,
     max_age_secs: i64,
     clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
     use super::seat_reclaim::SeatSkip;
@@ -1329,7 +1355,14 @@ fn seat_reclaim_one(
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
     super::seat_reclaim::endpoint_skip(
-        docker::seat_reclaim(config, max_age_secs, clone_max_age_secs, grace_secs, &auth),
+        docker::seat_reclaim(
+            config,
+            max_age_secs,
+            clone_max_age_secs,
+            clone_remove_after_secs,
+            grace_secs,
+            &auth,
+        ),
         state["Config"]["Image"].as_str(),
     )
 }

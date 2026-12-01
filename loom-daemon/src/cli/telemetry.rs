@@ -141,8 +141,8 @@ pub(crate) enum TelemetryCommand {
     ///
     /// The Pi sibling of `opencode-usage`/`codex-usage` (backfill, and
     /// verifying what a sweep's `tokens_by_model` carries). Read-only — the
-    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log`,
-    /// never Pi's agent directory or its `auth.json`.
+    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log` /
+    /// `step-<role>-<item>.log`, never Pi's agent directory or its `auth.json`.
     PiUsage(super::pi_usage_cli::PiUsageArgs),
 
     /// Roll raw Claude Code transcripts into a verified, incremental

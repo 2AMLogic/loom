@@ -87,10 +87,7 @@ const IN_FLIGHT_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Is this pass enabled? See [`REVIEW_CONFLICT_ENABLED_ENV`].
 #[must_use]
 pub fn review_conflict_enabled() -> bool {
-    match std::env::var(REVIEW_CONFLICT_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(REVIEW_CONFLICT_ENABLED_ENV)
 }
 
 /// GitHub's `mergeable` field. Anything other than the two definite answers

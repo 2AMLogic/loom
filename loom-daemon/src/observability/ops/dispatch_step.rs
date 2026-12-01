@@ -83,8 +83,10 @@ pub struct StepDispatch<'a> {
 pub struct StepModels<'a> {
     /// The model the role draw's pick named, if it named one.
     pub selected: Option<&'a str>,
-    /// The `--model` the child was launched with; `None` when the runtime
-    /// picks its own.
+    /// The model the child was launched with (#16148): the `--model` the
+    /// dispatch handed over, else — for a native harness, which adds the flag
+    /// itself — the model its selected profile resolves. `None` when neither
+    /// names one (an adapter left on its CLI's own default).
     pub launched: Option<&'a str>,
     /// The model the launch was configured for, before any selection-time
     /// fallback (#13873); `None` when no model was resolved. Equal to
@@ -329,6 +331,48 @@ mod tests {
         let none = super::span(&judge(RESULT_SPAWNED, "ok"), None, Utc::now());
         assert!(!none.attributes.contains_key("loom.step.model_selected"));
         assert!(!none.attributes.contains_key("loom.step.model_launched"));
+    }
+
+    /// #16148: every runtime's step span names the model that launched. An
+    /// OpenCode step names its profile's model (the launch carries it as
+    /// `launched`, no `--model` having been handed over), and a Claude or
+    /// Codex step the model handed to its adapter; the draw's own selection
+    /// stays apart, and a launch that resolved none leaves the key absent.
+    #[test]
+    fn a_step_span_names_the_launched_model_for_every_runtime() {
+        for (runtime, launched) in [
+            ("opencode", "glm-5.4"),
+            ("claude", "sonnet"),
+            ("codex", "gpt-5.3-codex"),
+        ] {
+            let step = StepDispatch {
+                models: Some(StepModels {
+                    selected: None,
+                    launched: Some(launched),
+                    configured: None,
+                    fallback: None,
+                }),
+                runtime: Some(runtime),
+                ..judge(RESULT_SPAWNED, "ok")
+            };
+            let span = span(&step, None, Utc::now());
+            assert_eq!(span.attributes["loom.runtime"], runtime);
+            assert_eq!(span.attributes["loom.step.model_launched"], launched);
+            assert!(!span.attributes.contains_key("loom.step.model_selected"));
+            assert_eq!(span.clone().bounded().attributes["loom.step.model_launched"], launched);
+        }
+        let unresolved = StepDispatch {
+            models: Some(StepModels {
+                selected: None,
+                launched: None,
+                configured: None,
+                fallback: None,
+            }),
+            runtime: Some("codex"),
+            ..judge(RESULT_SPAWNED, "ok")
+        };
+        let span = span(&unresolved, None, Utc::now());
+        assert!(!span.attributes.contains_key("loom.step.model_launched"));
     }
 
     /// #13873: the span names the configured model, and — when a

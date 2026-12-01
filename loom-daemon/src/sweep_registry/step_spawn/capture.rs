@@ -202,6 +202,10 @@ pub(crate) fn fast_fail_window(insta_crash_secs: i64) -> std::time::Duration {
 ///   window is what proves the run never worked.
 /// - `provider_exhausted`: the exit-time provider feedback said the seat was
 ///   exhausted (#13966).
+/// - `sandbox_unavailable`: the step's own terminal record said its seat's
+///   sandbox refused every tool call (#14455), so it exited 0 having run
+///   nothing (#16163) — the evidence the ledger already charges the item
+///   nothing for ([`crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE`]).
 ///
 /// Pure.
 pub(crate) fn never_started_reason(
@@ -209,10 +213,13 @@ pub(crate) fn never_started_reason(
     line: Option<&StepOutcomeLine>,
     typed_rejection: bool,
     provider_exhausted: bool,
+    sandbox_unavailable: bool,
     ran_for: std::time::Duration,
     window: std::time::Duration,
 ) -> Option<&'static str> {
-    use crate::pr_lease_reap::{REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED};
+    use crate::pr_lease_reap::{
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+    };
     if !matches!(end, StepEnd::Exited(_)) {
         return None;
     }
@@ -222,6 +229,8 @@ pub(crate) fn never_started_reason(
         Some(REASON_LAUNCH_REJECTED)
     } else if provider_exhausted {
         Some(REASON_PROVIDER_EXHAUSTED)
+    } else if sandbox_unavailable {
+        Some(REASON_SANDBOX_UNAVAILABLE)
     } else {
         None
     }
@@ -238,10 +247,19 @@ const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 
 /// The captain release outcome for a step that ended `class` / `reason`: the
 /// class, except that a `noop` waiting on CI is `ci_wait` (#12551), which the
-/// captain holds briefly instead of climbing its no-progress ladder.
+/// captain holds briefly instead of climbing its no-progress ladder, and a
+/// `failed` whose seat's sandbox refused every tool call is
+/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506),
+/// which the captain holds not at all and charges to no streak — the same
+/// nothing the ledger charges it (`effect_of`, #14455). Keyed on the line
+/// like the ledger, so the two never disagree about one step.
 fn release_token(class: &'static str, reason: &str) -> &'static str {
     if class == "noop" && CI_WAIT_REASONS.contains(&reason) {
         crate::fleet_dispatch::table::CI_WAIT_OUTCOME
+    } else if class == "failed"
+        && reason == crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE
+    {
+        crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME
     } else {
         class
     }
@@ -256,6 +274,11 @@ fn release_token(class: &'static str, reason: &str) -> &'static str {
 /// a failure the local ladder counts is never told to the captain as a plain
 /// `failed`, which would end the fleet's streak. Anything else passes
 /// through. Pure.
+///
+/// A seat whose sandbox refused every tool call never arrives here as
+/// `failed`: [`release_token`] has already given it its own outcome, the one
+/// the ladder's own carve-out (`effect_of`) charges nothing (#14506), so it
+/// is not this function's to attribute.
 pub(crate) fn fast_fail_release_class(
     role: StepRole,
     class: &'static str,
@@ -692,15 +715,19 @@ impl SweepRegistry {
         // to the captain apart from a plain `failed`, so it counts the fleet-wide
         // streak. Same window and carve-outs as the ladder's (`effect_of`,
         // `is_environmental_failure_class`); a progressing release never is,
-        // and neither is `provider_exhausted`.
+        // and neither is `provider_exhausted` nor a sandbox refusal (#14506:
+        // already its own outcome, never a `failed` here).
         let ran_for = (Utc::now() - started_at).to_std().unwrap_or_default();
         // #14951: a step that never reached the model reaps with its own
         // reason, so a Judge's reap writes no no-verdict record for it.
+        // #16163: so does a step whose sandbox refused every tool call — the
+        // same evidence the ledger and the captain release are keyed on.
         let never_started = never_started_reason(
             end,
             line.as_ref(),
             launch_rejection.is_some(),
             provider_exhausted,
+            sandbox_unavailable,
             ran_for,
             fast_fail_window(self.quarantine_config.insta_crash_secs),
         );

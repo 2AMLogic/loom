@@ -508,7 +508,14 @@ where
     let Some(role) = crate::pr_planning::PrRole::from_name(role) else {
         return;
     };
-    let Ok(rows) = fetch(role) else { return };
+    let rows = match fetch(role) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // #16179: a failed read is named on the tick's record, not silent.
+            crate::observability::pick_decision::record_serving_queue_failure(&e.to_string());
+            return;
+        }
+    };
     // The PATH the agent will receive: its own override, else the daemon's.
     let path_env = env_of("PATH").unwrap_or_else(|| std::env::var_os("PATH"));
     append_to(
@@ -669,13 +676,9 @@ fn is_marker(line: &str) -> bool {
 /// token; `champion-targeted.md` step 1, #13200). A local read; `None` when
 /// there is none.
 fn champion_pin_head(number: u32) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+    let common = crate::git_utils::git_common_dir(Path::new("."))?;
     // The shell side hashes `git rev-parse ... | sha256sum`: the path plus a newline.
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common = common.to_string_lossy();
     let key = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(format!("{common}\n").as_bytes()))[..12].to_string()
