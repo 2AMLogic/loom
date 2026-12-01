@@ -29,6 +29,10 @@
 #        a .loom/resync-ignore pin         -> exit 0 (the pin is the repo's)
 #        a non-resync title                -> skipped: no release is fetched
 #        every "cannot run" shape          -> non-zero (fail closed)
+#   3. gives every run its own empty $TMPDIR and reads it back afterwards
+#      (#16171: a run extracts a ~92 MB release tree and hands the dry-run a
+#      staging parent, and a shared worker's /tmp is never swept):
+#        every run, passed or aborted      -> that $TMPDIR is empty again
 #
 # Usage: ./.loom/scripts/tests/test-resync-conflict-union-gate.sh
 
@@ -120,11 +124,14 @@ for needle in 'gh pr view "$N" --json title --jq .title' \
               '"chore(loom): resync installed Loom to v"*' '"chore: resync installed Loom surfaces"*' \
               'jq -r .loom_commit .loom/install-metadata.json' \
               'set -o pipefail' 'repos/2AMLogic/loom/tarball/$RS_COMMIT' \
-              'resync-installed.sh --dry-run --output "$(mktemp -d)/staging" --source "$RS_REL"' \
+              'RS_TMP=$(mktemp -d)' \
+              'resync-installed.sh --dry-run --output "$RS_TMP/staging" --source "$RS_REL"' \
+              'rm -rf "$RS_TMP"' \
               '[ "$RS_RC" = 0 ] ||'; do
     assert_contains "$GATE" "$needle" "the gate pins: $needle"
 done
 assert_not_contains "$GATE" ' --force' "the gate never applies a resync (--force would write)"
+assert_not_contains "$GATE" '"$(mktemp -d)' "every scratch directory the gate creates is named (RS_TMP), so each can be removed"
 
 echo "the generated skill twin"
 assert_eq "$GATE" "$(nth_gate "$DOCTOR_SKILL" 1)" "loom-doctor/SKILL.md carries the same gate"
@@ -256,20 +263,25 @@ chmod +x "$STUB_BIN/gh" "$STUB_BIN/loom-daemon"
 export STUB_GH_LOG STUB_TARBALL
 
 # gate <label> -- run the SHIPPED gate in the PR head with gh stubbed. Prints
-# its exit code; the gate's stdout/stderr land in gate-<label>.out/.err.
+# its exit code; the gate's stdout/stderr land in gate-<label>.out/.err. The
+# run gets its own empty TMPDIR (tmp-<label>) for the gate's scratch, so what
+# it left behind there can be read afterwards with scratch_left (#16171).
 gate() {
     : > "$STUB_GH_LOG"
-    ( cd "$PR" && export PATH="$STUB_BIN:$PATH" && N=9 && eval "$GATE" ) >"$WORKDIR/gate-$1.out" 2>"$WORKDIR/gate-$1.err"
+    RUN_TMP="$WORKDIR/tmp-$1"; rm -rf "$RUN_TMP"; mkdir -p "$RUN_TMP"
+    ( cd "$PR" && export PATH="$STUB_BIN:$PATH" TMPDIR="$RUN_TMP" && N=9 && eval "$GATE" ) >"$WORKDIR/gate-$1.out" 2>"$WORKDIR/gate-$1.err"
     echo $?
 }
 out() { cat "$WORKDIR/gate-$1.out"; }
 err() { cat "$WORKDIR/gate-$1.err"; }
+scratch_left() { ls -A "$WORKDIR/tmp-$1" 2>/dev/null; }
 
 echo "a faithful resync PR head passes, under either resync title"
 export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
 assert_eq 0 "$(gate clean-daemon)" "daemon-form title: a tree byte-identical to the release -> exit 0"
 assert_not_contains "$(err clean-daemon)" "Aborting" "and nothing aborted"
 assert_contains "$(out clean-daemon)" "already in sync" "the dry-run says so"
+assert_eq "" "$(scratch_left clean-daemon)" "and its \$TMPDIR is empty again: the extracted release tree and the staging parent both went"
 assert_eq "api repos/2AMLogic/loom/tarball/$SHA" "$(grep -F 'tarball/' "$STUB_GH_LOG")" \
     "the release is the PR's recorded loom_commit, never a tag"
 export STUB_TITLE='chore: resync installed Loom surfaces'
@@ -287,6 +299,7 @@ assert_contains "$(out union)" "would update docs/d.md" "the dry-run names the f
 assert_contains "$(err union)" "resync drift gate rc=2" "the abort says rc=2: drift"
 assert_contains "$(err union)" "not release $SHA" "and names the release it compared against"
 assert_contains "$(err union)" "do not claim the conflict resolved" "and forbids the resolved claim"
+assert_eq "" "$(scratch_left union)" "and the drift abort left nothing in its \$TMPDIR either"
 export STUB_TITLE='chore: resync installed Loom surfaces'
 assert_eq 1 "$(gate union-versionless)" "the same union under the versionless title -> aborts too"
 export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
@@ -365,11 +378,17 @@ chmod +x "$PR/.loom/scripts/resync-installed.sh"
 
 # The dry-run never writes: across every run above, no commit was made, the
 # working trees stayed clean (a written .resync-in-progress marker or a synced
-# file would show), and no staging worktree was left registered.
+# file would show), no staging worktree was left registered, and -- #16171 --
+# every run's own $TMPDIR is empty again: on pass, on drift and on every
+# "cannot run" abort after the scratch directory exists, and nothing at all
+# created on the paths that stop before it.
 assert_eq "$HEAD_BEFORE" "$(git -C "$PR" rev-parse HEAD)" "no gate run committed anything"
 assert_eq "" "$(git -C "$CONS" status --short)" "the primary checkout is untouched"
 assert_eq "" "$(git -C "$PR" status --short)" "and so is the PR head's working tree"
 assert_eq 2 "$(git -C "$CONS" worktree list | wc -l)" "no staging worktree was left behind"
+for run_tmp in "$WORKDIR"/tmp-*; do
+    assert_eq "" "$(ls -A "$run_tmp")" "${run_tmp##*/}: no scratch directory left in \$TMPDIR"
+done
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"
