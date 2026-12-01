@@ -12,7 +12,11 @@ use serial_test::serial;
 #[test]
 fn claim_check_legs_are_counted_and_keep_their_classification() {
     let tmp = tempfile::tempdir().unwrap();
-    let labels = stub(tmp.path(), "gh-labels", r#"echo '{"labels":[{"name":"loom:issue"}]}'"#);
+    let labels = stub(
+        tmp.path(),
+        "gh-labels",
+        r#"echo '{"labels":[{"name":"loom:issue"}],"body":""}'"#,
+    );
     let failing = stub(tmp.path(), "gh-fail", "echo boom >&2; exit 1");
     let now = chrono::Utc::now();
     let mut leg = None;

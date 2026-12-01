@@ -276,6 +276,36 @@ fn the_park_comment_names_the_failure_class() {
     assert!(log.contains(QUARANTINE_COMMENT_MARKER), "{log}");
 }
 
+/// #16273: a `memory-ceiling` streak parks on the third death like any other,
+/// and its comment names the ceiling and the peak the class carries — never
+/// the fast-fail window, since the attempt did real work.
+#[test]
+fn the_park_comment_of_a_memory_ceiling_streak_names_the_ceiling_and_peak() {
+    let dir = tempdir().unwrap();
+    let gh_log = dir.path().join("gh.log");
+    let fake_gh =
+        crate::sweep_registry::test_support::install_fake_gh_env_logger(dir.path(), &gh_log, "", 0);
+    let mut reg = registry(dir.path());
+    reg.config.skip_label_flip = false;
+    reg.config.gh_bin = Some(fake_gh);
+    let class = "memory-ceiling: MemoryMax=8589934592, peak=8589934592";
+    for sweep in ["a", "b"] {
+        reg.charge_fast_failure(sweep, 53, class, false);
+    }
+    assert!(!reg.is_quarantined(53), "two deaths back off; the third parks");
+    reg.charge_fast_failure("c", 53, class, false);
+    assert!(reg.is_quarantined(53));
+    let log = std::fs::read_to_string(&gh_log).unwrap_or_default();
+    assert!(log.contains("--add-label loom:blocked"), "{log}");
+    assert!(
+        log.contains("killed at its agent scope's memory ceiling 3 times in a row (MemoryMax=8589934592, peak=8589934592)"),
+        "{log}"
+    );
+    assert!(!log.contains("within 120s of dispatch"), "not a fast failure: {log}");
+    assert!(!log.contains("failed fast"), "{log}");
+    assert!(log.contains(QUARANTINE_COMMENT_MARKER), "{log}");
+}
+
 /// #15413: both parks — this host's own streak and the captain's order — tell
 /// the operator how to find each attempt of the streak, including attempts on
 /// other workers: the outcome comment's per-attempt lines, then the log path
