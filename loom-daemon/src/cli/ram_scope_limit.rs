@@ -147,6 +147,35 @@ fn describe(s: &Resolved, limit: Option<u64>) -> String {
     format!("{what}; agentMemoryMax from {}", s.max.source)
 }
 
+/// What `ram-scope-limit` answers for `workspace`, independent of how the
+/// caller receives it: the CLI below turns it into the exit-code contract in
+/// the module docs, and an in-process caller
+/// (`worker_spawn::agent_scope`, #16272) reads the fields directly rather
+/// than paying a self-exec for the same answer.
+pub(crate) struct Decision {
+    /// The limit in MiB — printed on exit 0 and exit 3 alike.
+    pub limit_mb: Option<u64>,
+    /// systemd rejected the property on the throwaway probe scope (exit 3).
+    pub probe_rejected: bool,
+    /// The one-line account of the decision and the source that made it,
+    /// exactly as the CLI writes it to stderr.
+    pub description: String,
+}
+
+/// Resolve the scope limit for `workspace`; `probe` asks whether systemd
+/// accepts it on this host (see [`Decision::probe_rejected`]).
+pub(crate) fn decide(workspace: &Path, probe: bool) -> Decision {
+    let settings = crate::ram_scope_limit::resolve_process(workspace);
+    let peak = observed_peak(workspace);
+    let limit = scope_limit_mb(&settings, peak, host_total_mb());
+    let probe_rejected = probe && limit.is_some_and(|mb| !systemd_accepts(mb));
+    Decision {
+        limit_mb: limit,
+        probe_rejected,
+        description: describe(&settings, limit),
+    }
+}
+
 impl RamScopeLimitArgs {
     pub(crate) fn run(self) -> Result<()> {
         let workspace = self
@@ -158,15 +187,17 @@ impl RamScopeLimitArgs {
             })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        let settings = crate::ram_scope_limit::resolve_process(&workspace);
-        let peak = observed_peak(&workspace);
-        let limit = scope_limit_mb(&settings, peak, host_total_mb());
-        eprintln!("ram-scope-limit: {}", describe(&settings, limit));
+        let Decision {
+            limit_mb: limit,
+            probe_rejected,
+            description,
+        } = decide(&workspace, self.probe);
+        eprintln!("ram-scope-limit: {description}");
         let Some(mb) = limit else {
             std::process::exit(EX_NO_LIMIT);
         };
         println!("{mb}");
-        if self.probe && !systemd_accepts(mb) {
+        if probe_rejected {
             std::process::exit(EX_PROBE_REJECTED);
         }
         Ok(())

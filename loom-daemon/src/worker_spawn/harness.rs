@@ -1,11 +1,13 @@
 //! Harness-specific command construction. No provider HTTP client, shell parsing or retries.
 use super::{
+    agent_scope,
     credential::{Resolved, Source},
     opencode_version::Major,
     profiles::Selection,
     LaunchError, Options,
 };
 use std::{
+    ffi::OsString,
     io::{Seek, SeekFrom, Write as _},
     path::PathBuf,
     process::{Command, Stdio},
@@ -67,6 +69,13 @@ impl Harness {
             Self::Kimi => "kimi",
         }
     }
+    /// Build the harness's [`Command`]. `scope_prefix` is the per-launch
+    /// containment wrap the dispatcher decided (`agent_scope::Scope`), or
+    /// `None` on a host without a systemd `--user` manager; it is applied
+    /// HERE, where the `Command` is born, so the prompt pipe and every env
+    /// set below are systemd-run's own and reach the harness unchanged
+    /// (#16272).
+    #[allow(clippy::too_many_arguments)] // one launch shape; each argument is a distinct launch fact
     pub fn command(
         self,
         options: &Options,
@@ -75,6 +84,7 @@ impl Harness {
         prompt: Option<&str>,
         root: &std::path::Path,
         guarded: bool,
+        scope_prefix: Option<&[OsString]>,
     ) -> Result<Command, LaunchError> {
         let bin_key = match self {
             Self::Pi => "LOOM_PI_BIN",
@@ -85,7 +95,7 @@ impl Harness {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.name().into());
-        let mut command = Command::new(&bin);
+        let mut command = agent_scope::command_for(scope_prefix, &bin);
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
         // #15455: this pid owns the session for as long as the launch lasts —
