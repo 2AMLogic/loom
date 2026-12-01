@@ -237,9 +237,10 @@ pub struct ResolvedLaunch {
 /// The runner hands back the bytes its child appended to the per-role log
 /// after the tick's own header; this is the one reading of them the telemetry
 /// close needs, so a Codex banner (#14664), an OpenCode `sessionID` (#16148),
-/// the launch record and the resolved-runtime marker (Issue #16307) are
-/// parsed once, here, and the evidence of a session at all is taken from the
-/// same lines. `Default` is "nothing was read".
+/// the launch record and the resolved-runtime marker (Issue #16307) and the
+/// metered-backstop preference marker (Issue #16403) are parsed once, here,
+/// and the evidence of a session at all is taken from the same lines.
+/// `Default` is "nothing was read".
 ///
 /// The launch facts come from here, not from the per-role log, because that
 /// log is append-only across every invocation of the role: "the last
@@ -268,6 +269,12 @@ pub struct LaunchOutput {
     /// The runtime the invocation's own `# LOOM_RUNTIME_RESOLVED` marker
     /// named (Issue #16307) — written by every runtime, native or legacy.
     pub(crate) resolved_runtime: Option<String>,
+    /// Whether the invocation's own lines recorded a metered-backstop
+    /// preference marker (`# LOOM_RUNTIME_PREFERENCE … backstop=`, #8555):
+    /// this launch fell through to a governed metered tap (#16403). Read off
+    /// the invocation's region only — a launch on the static path writes no
+    /// marker, so the whole per-role log's last one was an earlier tick's.
+    pub(crate) metered_backstop: bool,
 }
 
 impl LaunchOutput {
@@ -287,6 +294,7 @@ impl LaunchOutput {
             evidence: crate::usage_source::SessionEvidence::of(Some(&region)),
             launch: crate::launch_record::last_launch_runtime(&region),
             resolved_runtime: crate::launch_record::last_resolved_runtime(&region),
+            metered_backstop: region_records_metered_backstop(&region),
         }
     }
 
@@ -1248,12 +1256,21 @@ fn emit_correlated(
         .unwrap_or_default();
     // #10749: how the tick was billed — read once, stamped on the usage spans. A launch record's own class wins; otherwise a
     // Claude/Codex tick is classified by runtime (and a metered backstop tap).
+    // #16403: that tap is the launch's OWN — read off the same region its
+    // launch record and resolved-runtime marker are, never the per-role log's
+    // last marker, which a static-path launch that followed a metered-backstop
+    // tick would otherwise inherit. A step whose own log is unreadable is not
+    // metered as far as its own lines say; the per-role log is not consulted.
     let llm_billing = tick.result.spawned().then(|| {
         tick_llm_billing(
             runtime_attribution.as_ref(),
             usage_runtime_name.as_deref(),
             tick.preference_tap.as_deref(),
-            &role_log,
+            match &step_log {
+                Some((_, region)) => region_records_metered_backstop(region),
+                None if tick.step_log.is_some() => false,
+                None => output.metered_backstop,
+            },
         )
     });
     // #9303: the tick's per-model usage, kept for its usage spans below.
@@ -1395,10 +1412,18 @@ fn exportable(mut record: TelemetryRecord) -> TelemetryRecord {
     record
 }
 
-/// Whether the role log's last preference marker records a metered-backstop
-/// slot (`backstop=`, #8555) — the tick fell through to a governed metered tap.
-fn log_records_metered_backstop(log: &str) -> bool {
-    log.lines()
+/// Whether one launch's own lines record a metered-backstop slot
+/// (`backstop=`, #8555) — the launch fell through to a governed metered tap.
+///
+/// `region` is the launch's own lines and nothing else: the bytes a role
+/// invocation appended after its header ([`LaunchOutput`]), or a step's own
+/// dispatch region (#14048). Never the per-role log, which is append-only
+/// across every invocation of the role — its last marker is this launch's
+/// only when the launch wrote one, and a static-path launch writes none, so
+/// the whole log's was an earlier tick's (#16403).
+fn region_records_metered_backstop(region: &str) -> bool {
+    region
+        .lines()
         .rev()
         .find(|line| line.contains("LOOM_RUNTIME_PREFERENCE"))
         .is_some_and(|line| line.contains(" backstop="))
@@ -1406,11 +1431,16 @@ fn log_records_metered_backstop(log: &str) -> bool {
 
 /// The billing class of one spawned role tick (#10749). Never a guess: a
 /// runtime this cannot classify is reported `unknown`.
+///
+/// `metered_backstop` is whether the launch's OWN lines recorded a
+/// `backstop=` preference marker ([`region_records_metered_backstop`]) —
+/// decided by the caller, which alone knows whether the launch is a role
+/// tick's invocation or a step's dispatch, and so which region is its own.
 fn tick_llm_billing(
     attribution: Option<&crate::launch_record::RuntimeAttribution>,
     usage_runtime: Option<&str>,
     preference_tap: Option<&str>,
-    role_log: &Path,
+    metered_backstop: bool,
 ) -> crate::observability::llm_billing::LlmBilling {
     use crate::observability::llm_billing::LlmBilling;
     if let Some(attribution) = attribution {
@@ -1429,15 +1459,12 @@ fn tick_llm_billing(
             .and_then(|tap| tap.split_once(':'))
             .map(|(_, p)| p.to_string())
     });
-    let metered = std::fs::read_to_string(role_log)
-        .map(|log| log_records_metered_backstop(&log))
-        .unwrap_or(false);
     // No launch record and no resolved-runtime marker is a Claude tick.
     let runtime = attribution
         .map(|a| a.runtime.as_str())
         .or(usage_runtime)
         .unwrap_or("claude");
-    LlmBilling::for_runtime(runtime, profile.as_deref(), metered)
+    LlmBilling::for_runtime(runtime, profile.as_deref(), metered_backstop)
 }
 
 /// A [`RoleTickResult`]'s serialized name (`success`, `failure`, …) — the
