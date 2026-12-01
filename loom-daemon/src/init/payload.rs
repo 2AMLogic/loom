@@ -251,8 +251,8 @@ pub struct PayloadDiff {
     /// Loom-owned files in the workspace that the payload no longer ships.
     pub removed: Vec<String>,
     /// `installed_files` entries whose file an earlier run already removed
-    /// and that the payload no longer ships (#16309). No file is touched for
-    /// them; the entries are dropped when the metadata is re-stamped.
+    /// and for which this resync staged nothing (#16309). No file is touched
+    /// for them; the entries are dropped when the metadata is re-stamped.
     pub stale: Vec<String>,
     /// An earlier resync of this workspace did not finish (its metadata still
     /// carries `resync_pending`), so the stamp is owed even with no file left
@@ -667,9 +667,9 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
 }
 
 /// `installed_files` entries whose file an earlier run already removed and
-/// that the payload no longer ships (#16309): the over-claim #14012 named,
-/// on the path that never reaches the shell prune. With no source tree,
-/// `resync-installed.sh` hands the whole run to `resync-payload`, and the
+/// for which this resync staged nothing (#16309): the over-claim #14012
+/// named, on the path that never reaches the shell prune. With no source
+/// tree, `resync-installed.sh` hands the whole run to `resync-payload`, and the
 /// diff above is read off the filesystem, so a path no run removed today is
 /// in none of its lists and its entry would outlive every later resync.
 ///
@@ -681,8 +681,16 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
 ///   2. nothing is at that path in the workspace, and the path is not
 ///      excluded ([`diff_excludes`]): a pinned file, or one behind a symlink
 ///      this run could not reach, is the repo's to keep;
-///   3. the payload does not ship it. A listed file gone from disk but still
-///      shipped is a copy gap this run restores (`added`), not a retirement.
+///   3. this resync staged nothing for it. A listed file gone from disk that
+///      the run stages is a copy gap it restores (`added`), not a retirement,
+///      and its entry stays. What is staged is asked, not what the release
+///      ships, and the two part on the conditional-copy surfaces (#16336): a
+///      `Rule::CopyIfPresent` file (`.claude/README.md`,
+///      `.github/CONFIGURATION.md`) the workspace removed, or a `.claude/agents/`
+///      directory it no longer has, is shipped but neither staged nor
+///      recreated, so an entry there is dropped; an agent missing from a
+///      directory that is there is staged, and kept. The shell's prune asks
+///      the `defaults/` source instead, and keeps such an entry.
 ///
 /// Nothing here follows an entry to the filesystem: the list is repo data,
 /// so an entry is only ever compared, as a string, against paths already

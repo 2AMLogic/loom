@@ -2258,7 +2258,7 @@ a second resync at the same release writes nothing.
 | `.claude/settings.json` | missing project-level Loom hook entries are added (#13793) for each hook script under `.loom/hooks/`, from a table in `loom-daemon/src/init/hook_wiring.rs` that a test keeps equal to `scripts/install/provision-hooks.sh`. A hook counts as wired only when a command under the same event contains `.loom/hooks/<name>` (a Repo Skills path does not). Additive and idempotent: nothing is removed or reordered. A file that is not a JSON object, or whose `hooks` shape is unexpected, is left as it is and reported. Never listed in `installed_files` |
 | `.loom/CLAUDE.md`, `.loom/AGENTS.md` | re-rendered from the release's template with the install date the file already carries, so an unchanged template changes nothing. Only when the file exists and has an `**Installation Date**:` line |
 | files in `defaults/.loom-retired.list` | removed when present, whether or not `installed_files` lists them |
-| `installed_files` entries whose file is already gone and that the release no longer ships | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. A listed file gone from disk but still shipped is a copy gap the resync restores, and its entry stays; a pinned path, a marker-gated skill and a re-rendered guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
+| `installed_files` entries whose file is already gone and for which the resync staged nothing | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. Eligibility is read off what the resync staged, not off what the release ships (#16336): a listed file gone from disk that the resync stages is a copy gap it restores, and its entry stays; an entry for a `.claude/README.md` or `.github/CONFIGURATION.md` the repo removed, or under a `.claude/agents/` directory it no longer has, is dropped, because no resync stages or recreates those (copied only when present), while an agent missing from a directory that is there is restored and kept. The shell prune keeps such an entry (it asks whether the `defaults/` source is gone). A pinned path, a marker-gated skill and a re-rendered guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
 
 A path pinned in `.loom/resync-ignore` is never written or removed, in either
 form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
@@ -7709,18 +7709,18 @@ without parsing `loom.payload`. On a fleet host `secs_since_start` includes
 the startup jitter (up to the jitter window), up to one work-finder interval
 and the first tick's own run time, so several minutes is normal.
 
-### Per-agent scope MemoryMax (#11094, #12246)
+### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
 On a systemd host each agent's `--user` scope gets a `MemoryMax`, so an
 over-budget build is OOM-killed inside its own cgroup rather than by the
 kernel's global OOM killer. `spawn-claude.sh` asks `loom-daemon
 ram-scope-limit` for the value on every spawn; by default it is derived from
 the repo's observed memory peak (`~/.loom/ram-peaks.json`), and a repo with no
-history gets no limit.
+history gets the fixed backstop (#16271).
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `LOOM_SWEEP_MEMORY_MAX` (env) > `autonomous.agentMemoryMax` (any config tier) | `auto` | `"off"` disables the limit; `"auto"` derives it from history as `max(floor, peak * pct / 100)`; a positive integer (string or JSON number) is an explicit limit in MiB |
+| `LOOM_SWEEP_MEMORY_MAX` (env) > `autonomous.agentMemoryMax` (any config tier) | `auto` | `"off"` disables the limit; `"auto"` derives it from history as `max(floor, peak * pct / 100)` and falls back to the fixed backstop with no history; `"backstop"` is always the fixed backstop (40% of host RAM); a positive integer (string or JSON number) is an explicit limit in MiB |
 | `LOOM_SWEEP_MEMORY_MAX_PCT` (env) > `autonomous.agentMemoryMaxPct` | `200` | Multiple of the observed peak, in percent; values under 100 are ignored |
 | `LOOM_SWEEP_MEMORY_MAX_MIN_MB` (env) > `autonomous.agentMemoryMaxMinMb` | `4096` | Floor for a derived limit, MiB |
 
@@ -7734,6 +7734,24 @@ directly below the repo's own `.loom-local/local.json` (above the repo's
 fleet, project and `.loom/config.json` tiers and the machine tier). So a fleet
 turns the limit off everywhere with `"agentMemoryMax": "off"` in the machine
 tier, or on one host in that host's local tier.
+
+**The fixed backstop (#16271).** `"backstop"` is a ceiling, not a measurement:
+40% of host RAM, about 24 GiB on the fleet's 61 GiB hosts — room for a 13 GiB
+compile, while no single runaway can take the host — and scaled down on a
+smaller host (30 GiB → about 12 GiB; a host that needs a different ceiling
+gets an explicit MiB value in its local tier). It never reads the peak history
+and no observed peak can lower it, and a scope that runs into it is not folded
+into the history: its peak is the cap, not the build's need. `auto` uses it
+only while a repo has no history. A fleet that wants the backstop without the
+peak-learning limit sets `"agentMemoryMax": "backstop"` in the machine tier
+(one line); `"off"` is today's behaviour, and a per-host value goes in that
+host's local tier.
+
+Each scope also gets `MemorySwapMax=0` when systemd accepts it — probed on its
+own, so a host that rejects it keeps its CPU quota — and runs at
+`oom_score_adj` 200, above the daemon's own 100 (`OOMScoreAdjust=100` in its
+unit, the lowest a `--user` unit can hold), so a starved host kills an agent
+before the daemon that would relaunch it.
 
 The keys are live: every spawn runs a fresh `ram-scope-limit`, so a change
 applies to the next agent without a daemon restart. The subcommand prints one

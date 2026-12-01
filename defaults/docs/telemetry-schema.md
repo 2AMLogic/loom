@@ -2227,6 +2227,7 @@ a label.
 | `loom.codex_session.quota_observed_at` | `s` | `account`, `container` | Unix time of the reading behind the `quota_*` points: the probe time for a live reading, the rollout line's time for a local snapshot |
 | `loom.codex_session.reset_credits` | `{reset}` | `account`, `container` | unused limit resets (`rateLimitResetCredits.availableCount`) from the live reading; absent for an older Codex CLI or when no live reading was possible. Credit details are never read into a label |
 | `loom.codex_session.reset_credit_expires_at` | `s` | `account`, `container` | Unix time at which the seat's earliest `available` limit reset expires, from the same live reading as `reset_credits` (#16308); absent when no credit is `available`, none reports a usable `expiresAt`, or no live reading was possible. Only the `status` and `expiresAt` of a credit are read; `id`, `title` and `description` never leave the reply |
+| `loom.codex_session.reset_credit_consumes` | `{attempt}` | `account`, `outcome` | a delta counter: one point per `loom-daemon accounts reset-credit consume` invocation (#16348), so a spent credit is attributable from telemetry. `outcome` is the backend's answer (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`), `unknown` (the consume went out and no answer established the result), `unsupported` (an older CLI), `refused` (the pre-read showed no credit or a weekly window below its limit), or the probe's own detail for an attempt that sent nothing (`session_unavailable`, `not_logged_in`, ...). No credit id, key, token or email is ever a label |
 
 The dwell names (#8856) are `loom.queue.oldest_wait`, `loom.queue.starved`,
 `loom.queue.starved.by_reason` and `loom.queue.dispatch_wait[.samples]`. They
@@ -4138,13 +4139,14 @@ The JSON body contains:
 - `limit_source`: where the limit came from, as `loom-daemon ram-scope-limit`
   decides it:
   - `env`: the explicit `LOOM_SWEEP_MEMORY_MAX` MiB value;
-  - `config`: reserved for the `autonomous.agentMemoryMax` config key (#12246),
-    not produced yet;
+  - `config`: the explicit `autonomous.agentMemoryMax` MiB value (#12246);
   - `floor`: a derived limit equal to the floor
     (`LOOM_SWEEP_MEMORY_MAX_MIN_MB`, default 4096 MiB);
   - `history`: derived from the repo's observed peak;
-  - `none`: no limit (disabled, no history, at or above host RAM, or rejected
-    by systemd).
+  - `backstop`: the fixed backstop, 40% of host RAM (#16271) — `backstop`
+    mode, or `auto` with no history for the repo;
+  - `none`: no limit (disabled, host RAM unknown, at or above host RAM, or
+    rejected by systemd).
   The daemon classifies from the applied `memory.max` and its own environment
   (which `spawn-claude.sh` inherits).
 - `peak_bytes`: the scope's `memory.peak`.
@@ -4156,7 +4158,10 @@ The JSON body contains:
   no limit it is always `false`: cgroup v2 `oom_kill` also counts kills by the
   global OOM killer, and such a scope's peak is genuine. The flag is a signal
   only. The peak history (`~/.loom/ram-peaks.json`) still records every peak,
-  clipped or not; how it should treat a clipped peak is #11094's to decide.
+  clipped or not, except one clipped at the fixed backstop (#16271), which is
+  not folded in; how it should treat any other clipped peak is #11094's to
+  decide. A watch on kills at the ceiling is `clipped` with
+  `limit_source = backstop`, by repo and role.
 - `observed_at`, and standard `loom` build provenance. A record whose
   provenance does not validate is not exported. Both OTLP timestamps are
   `observed_at`.

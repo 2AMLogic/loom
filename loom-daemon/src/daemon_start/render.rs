@@ -170,6 +170,14 @@ pub fn systemd_restart_prevent_exit_status() -> String {
 /// `OOMPolicy=continue` (#11058) stops the OOM kill of ONE child (a `git`, a
 /// sweep) from stopping the whole unit, which is the systemd default
 /// (`OOMPolicy=stop`).
+/// `OOMScoreAdjust=100` (#16271) keeps the daemon off the front of the OOM
+/// killer's list: the kernel adds it to a process's badness, and the agent
+/// scopes are raised to 200 at spawn (`spawn-claude.sh`), so a starved host
+/// kills an agent before the daemon that would relaunch it. `100`, not a
+/// negative value: an unprivileged `--user` unit cannot go below the user
+/// manager's own `100` (`user@.service`), and systemd 255 silently floors a
+/// lower request there — a unit asking for `-500` reads as protection it
+/// does not give.
 #[must_use]
 pub fn systemd_supervision_block() -> String {
     format!(
@@ -189,11 +197,15 @@ pub fn systemd_supervision_block() -> String {
          # bound a crash loop; past that the unit is failed and the autonomy-loss\n\
          # watchdog takes over. OOMPolicy=continue: an OOM-killed child no longer\n\
          # stops the whole unit (the systemd default, OOMPolicy=stop, did).\n\
+         # OOMScoreAdjust=100: below the agent scopes (200), so a starved host\n\
+         # kills an agent before the daemon (#16271). The lowest a --user unit\n\
+         # can hold; a lower value is silently refused.\n\
          Restart=always\n\
          RestartSec=5\n\
          KillMode=mixed\n\
          TimeoutStopSec=20\n\
          OOMPolicy=continue\n\
+         OOMScoreAdjust=100\n\
          SuccessExitStatus=143 130\n\
          RestartPreventExitStatus={}\n",
         systemd_restart_prevent_exit_status()
@@ -827,6 +839,9 @@ mod tests {
         assert_eq!(sole_value(&u, "KillMode"), "mixed");
         assert_eq!(sole_value(&u, "TimeoutStopSec"), "20");
         assert!(!u.contains("Restart=on-success"));
+        // #16271: below the agent scopes' 200 (spawn-claude.sh), and the
+        // lowest value a --user unit can hold.
+        assert_eq!(sole_value(&u, "OOMScoreAdjust"), "100");
         // StartLimit* are [Unit] settings; systemd ignores them under [Service].
         let unit_section = u.split("[Service]").next().expect("has [Unit]");
         assert_eq!(sole_value(unit_section, "StartLimitIntervalSec"), "600");
