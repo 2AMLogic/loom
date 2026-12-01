@@ -36,6 +36,14 @@
 #        either resync title               -> non-zero, routed to Doctor
 #        a non-resync title                -> exit 0 (the Simple path goes on)
 #        an unreadable title               -> non-zero (fail closed)
+#   4. extracts the DIRTY block's guard the same way (first step of the block
+#      that recipe sits under, mirrored in its skill twin) and RUNS the WHOLE
+#      block in a hermetic repo with a local origin (#16226):
+#        either resync title, or an unreadable one
+#                                          -> no merge, no push; the block's
+#                                             own changes-requested +
+#                                             loom:merge-conflict fallback
+#        a non-resync title                -> merged and pushed, as before
 #
 # Usage: ./.loom/scripts/tests/test-resync-conflict-union-gate.sh
 
@@ -255,6 +263,7 @@ case "$1 $2" in
     "api repos/2AMLogic/loom/tarball/"*)
         [[ -z "${STUB_API_RC:-}" ]] || exit "$STUB_API_RC"
         cat "$STUB_TARBALL"; exit $? ;;
+    "pr comment"|"pr edit") exit 0 ;;  # section 4: the DIRTY block's own writes (logged above)
 esac
 echo "stub gh: unexpected invocation: $*" >&2; exit 99
 STUB
@@ -473,6 +482,218 @@ for f in "$JUDGE_MD" "$JUDGE_SKILL" "$DOCTOR_MD" "$DOCTOR_SKILL"; do
     assert_not_contains "$(cat "$f")" 'neither role handles resync-PR conflict repair' \
         "$f does not carry it"
 done
+
+# =====================================================================
+# 4. Judge's DIRTY block: the resync-title guard, the whole block run
+# =====================================================================
+# Section 3's guard stops the hand-resolution recipe. The DIRTY block around
+# it still updated and pushed whenever `git merge origin/main` succeeded, and
+# nothing in it compares the installed tree against the release a resync PR
+# pins (#16226). So a resync PR now gets no update there either: the guard is
+# the block's first step and sets GATE_OK=false -- the lever its merge and
+# its push are both conditioned on -- which drops the block into its own
+# fallback (changes-requested + loom:merge-conflict) for Doctor. Same
+# discipline, the shipped text extracted and RUN, never retyped; and the run
+# is the WHOLE block, in a hermetic repo of its own so the never-writes
+# invariants at the end stay about Doctor's dry-run: a local bare origin a
+# commit ahead of the PR branch (so the merge does succeed whenever the guard
+# lets it run), a stub loom-daemon answering the three calls the block makes,
+# and a stub post-verdict.sh logging the fallback's verdict write.
+echo "judge's DIRTY block"
+DIRTY_MARK='# Resync PR guard (#16226)'
+DIRTY_END='# End resync PR guard (#16226)'
+assert_eq 1 "$(grep -cF -- "$DIRTY_MARK" "$JUDGE_MD")" "judge.md carries the DIRTY-block guard exactly once"
+assert_eq 1 "$(grep -cF -- "$DIRTY_END" "$JUDGE_MD")" "and closes it with its end marker"
+
+# indented_block <file> <mark> <end> -- the one block from the line whose
+# first non-blank text is <mark> through the line whose first non-blank text
+# is <end>, inclusive, verbatim. The DIRTY block's guard sits inside an
+# indented fence, so its marker is not at column 0 the way nth_gate requires.
+indented_block() {
+    awk -v m="$2" -v e="$3" '
+        { t = $0; sub(/^[[:space:]]+/, "", t) }
+        !ing && index(t, m) == 1 { ing = 1 }
+        ing { print }
+        ing && index(t, e) == 1 { exit }
+    ' "$1"
+}
+DGUARD="$(indented_block "$JUDGE_MD" "$DIRTY_MARK" "$DIRTY_END")"
+[[ -n "$DGUARD" ]] || { echo "FATAL: could not extract the DIRTY-block guard from judge.md" >&2; exit 1; }
+assert_contains "$DGUARD" "$DIRTY_END" "the block runs marker to end marker"
+if ! bash -n <(printf '%s\n' "$DGUARD"); then
+    echo "FATAL: the shipped guard is not valid bash" >&2
+    exit 1
+fi
+pass "the shipped guard parses as bash"
+# trim <text> -- <text> without its leading whitespace
+trim() { local s="$1"; printf '%s\n' "${s#"${s%%[![:space:]]*}"}"; }
+assert_eq "$(trim "$(case_line "$GATE")")" "$(trim "$(case_line "$DGUARD")")" \
+    "the guard keys on exactly the two title patterns Doctor's gate does"
+
+# Placement: the one bash fence holding the guard is the DIRTY block; the
+# guard is its first step after GATE_OK=true; the merge/rebase, the push and
+# the fallback all follow it, and the first two stay conditioned on GATE_OK --
+# the lever the guard pulls. (The needles below are the block's literal text.)
+DF="$(nth_fence_with "$JUDGE_MD" "$DIRTY_MARK" 1)"
+[[ -n "$DF" ]] || { echo "FATAL: the guard is not inside a bash fence" >&2; exit 1; }
+assert_eq "" "$(nth_fence_with "$JUDGE_MD" "$DIRTY_MARK" 2)" "and no second fence carries it"
+# shellcheck disable=SC2016
+assert_contains "$DF" 'if [ "$MERGE_STATE" = "DIRTY" ]; then' "that fence is the DIRTY block"
+GOK="$(line_of "$DF" 'GATE_OK=true')"
+DGL="$(line_of "$DF" "$DIRTY_MARK")"
+DGLE="$(line_of "$DF" "$DIRTY_END")"
+MERGE="$(line_of "$DF" 'git merge --no-ff')"
+PUSH="$(line_of "$DF" 'git push')"
+assert_eq yes "$( [[ -n "$GOK" && -n "$DGL" && -n "$DGLE" && -n "$MERGE" && -n "$PUSH" \
+                    && "$GOK" -lt "$DGL" && "$DGL" -lt "$DGLE" && "$DGLE" -lt "$MERGE" && "$MERGE" -lt "$PUSH" ]] && echo yes || echo no )" \
+    "GATE_OK=true, the guard, the merge/rebase, the push: in that order"
+# nth_line <text> <n> -- line <n> of <text>; empty when out of range.
+nth_line() { [[ "$2" -ge 1 ]] && sed -n "${2}p" <<<"$1"; }
+MERGE_OPEN="$(trim "$(nth_line "$DF" $((MERGE - 1)))")"
+MERGE_CLOSE="$(trim "$(nth_line "$DF" $((MERGE + 1)))")"
+# shellcheck disable=SC2016
+assert_eq yes "$( [[ "$MERGE_OPEN" == 'if [ "$GATE_OK" = true ]; then' && "$MERGE_CLOSE" == 'fi' ]] && echo yes || echo no )" \
+    "the merge/rebase sits inside its own if-GATE_OK-true: it runs only while GATE_OK is true"
+# shellcheck disable=SC2016
+assert_eq yes "$( [[ "$(trim "$(grep -F -- 'git push origin "HEAD:$BRANCH"' <<<"$DF")")" == 'if [ "$GATE_OK" = true ] && '* ]] && echo yes || echo no )" \
+    "and so does the push"
+# shellcheck disable=SC2016
+FALLBACK="$(line_of "$DF" 'post-verdict.sh $PR_NUMBER changes-requested')"
+assert_eq yes "$( [[ -n "$FALLBACK" && "$PUSH" -lt "$FALLBACK" ]] && echo yes || echo no )" \
+    "the block keeps its fallback (changes-requested via post-verdict.sh) after the push"
+assert_contains "$DF" '--add-label "loom:changes-requested" --add-label "loom:merge-conflict"' \
+    "which routes the PR to Doctor with loom:merge-conflict"
+
+echo "the generated skill twin"
+assert_eq "$DGUARD" "$(indented_block "$JUDGE_SKILL" "$DIRTY_MARK" "$DIRTY_END")" "loom-judge/SKILL.md carries the same guard"
+assert_eq 1 "$(grep -cF -- "$DIRTY_MARK" "$JUDGE_SKILL")" "exactly once"
+
+# The hermetic repo: the PR branch one commit past base, origin/main one
+# commit past that, so the block's `git merge origin/main` succeeds whenever
+# the guard lets it run.
+DWORK="$WORKDIR/dirty"
+DORIGIN="$DWORK/origin.git"
+git init -q --bare "$DORIGIN"
+DCONS="$DWORK/pr-9"
+git init -q -b main "$DCONS"
+DCONS="$(cd "$DCONS" && pwd -P)"  # the block compares `pwd -P` with WORKTREE_ABS
+mkdir -p "$DCONS/.loom/scripts"
+printf 'base\n' > "$DCONS/README"
+# post-verdict.sh is the repo's own script: a stub stands in for it and logs
+# the fallback's verdict write.
+STUB_PV_LOG="$WORKDIR/post-verdict.log"
+cat > "$DCONS/.loom/scripts/post-verdict.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_PV_LOG"
+STUB
+chmod +x "$DCONS/.loom/scripts/post-verdict.sh"
+git -C "$DCONS" add -A >/dev/null 2>&1
+git -C "$DCONS" commit -qm "base" >/dev/null 2>&1
+git -C "$DCONS" remote add origin "$DORIGIN"
+git -C "$DCONS" push -q origin main 2>/dev/null
+git -C "$DCONS" checkout -q -b pr-branch
+git -C "$DCONS" commit -q --allow-empty -m "pr work" >/dev/null 2>&1
+PR_HEAD="$(git -C "$DCONS" rev-parse HEAD)"
+git -C "$DCONS" push -q origin pr-branch 2>/dev/null
+git -C "$DCONS" checkout -q main
+git -C "$DCONS" commit -q --allow-empty -m "main advances" >/dev/null 2>&1
+MAIN_HEAD="$(git -C "$DCONS" rev-parse HEAD)"
+git -C "$DCONS" push -q origin main 2>/dev/null
+git -C "$DCONS" checkout -q pr-branch
+
+# The block's three loom-daemon calls, answered: merge mode, rebase-guard
+# silent, lease held. First on PATH, ahead of section 2's "older binary" stub.
+STUB_LD_LOG="$WORKDIR/loom-daemon.log"
+STUB_BIN2="$WORKDIR/bin2"
+mkdir -p "$STUB_BIN2"
+cat > "$STUB_BIN2/loom-daemon" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LD_LOG"
+case "$1 $2" in
+    "branch-update strategy") exit 1 ;;  # unknown = merge, the block's default
+    "forge rebase-guard") exit 1 ;;      # no answer: the block lets rc 1 through
+    "lease pr") exit 0 ;;                # `lease pr fence`: lease held
+esac
+echo "stub loom-daemon: unexpected invocation: $*" >&2; exit 99
+STUB
+chmod +x "$STUB_BIN2/loom-daemon"
+export STUB_PV_LOG STUB_LD_LOG
+
+# dguard <label> -- run the SHIPPED guard alone with gh stubbed, GATE_OK=true
+# as the block has just set it; prints the GATE_OK it leaves behind (its
+# stderr lands in dguard-<label>.err).
+dguard() {
+    : > "$STUB_GH_LOG"
+    ( cd "$DCONS" && export PATH="$STUB_BIN:$PATH" && PR_NUMBER=9 GATE_OK=true && eval "$DGUARD" && printf '%s' "$GATE_OK" ) 2>"$WORKDIR/dguard-$1.err"
+}
+dgerr() { cat "$WORKDIR/dguard-$1.err"; }
+
+# dblock <label> -- run the SHIPPED block, the whole fence, with gh and
+# loom-daemon stubbed, as Judge runs it once the setup fence above it has set
+# PR_NUMBER and MERGE_STATE. Prints its exit code; output lands in
+# dblock-<label>.out/.err.
+dblock() {
+    : > "$STUB_GH_LOG"; : > "$STUB_PV_LOG"; : > "$STUB_LD_LOG"
+    # shellcheck disable=SC2034  # read inside the eval'd block
+    ( cd "$DCONS" && export PATH="$STUB_BIN2:$STUB_BIN:$PATH" && PR_NUMBER=9 MERGE_STATE=DIRTY WORKTREE_PR=9 WORKTREE_ABS="$DCONS" VERDICT_SHA="$PR_HEAD" && eval "$DF" ) >"$WORKDIR/dblock-$1.out" 2>"$WORKDIR/dblock-$1.err"
+    echo $?
+}
+derr() { cat "$WORKDIR/dblock-$1.err"; }
+
+echo "the guard's lever: GATE_OK"
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+assert_eq false "$(dguard resync-daemon)" "daemon-form title: the guard lowers GATE_OK"
+assert_contains "$(dgerr resync-daemon)" "Not updating" "and says so"
+assert_contains "$(dgerr resync-daemon)" "loom:merge-conflict" "and names the fallback that routes to Doctor"
+assert_eq "pr view 9 --json title --jq .title" "$(cat "$STUB_GH_LOG")" "having read only the title"
+export STUB_TITLE='chore: resync installed Loom surfaces'
+assert_eq false "$(dguard resync-versionless)" "versionless title: lowered too"
+export STUB_PR_RC=1
+assert_eq false "$(dguard no-title)" "an unreadable title: lowered too (a resync PR cannot be ruled out)"
+assert_contains "$(dgerr no-title)" "cannot rule out a resync PR" "and says so"
+unset STUB_PR_RC
+export STUB_TITLE='feat: add a widget'
+assert_eq true "$(dguard nonresync)" "a non-resync title -> GATE_OK untouched"
+assert_eq "" "$(dgerr nonresync)" "and says nothing"
+N=0
+for t in 'chore(loom): Install Loom v0.20.59 orchestration framework' 'Bump Repo Skills 1.0.0 -> 2.0.0' \
+         'feat: resync installed Loom to v9.9.9'; do
+    N=$((N + 1)); export STUB_TITLE="$t"
+    assert_eq true "$(dguard "title-$N")" "not a Loom resync title: $t"
+done
+
+# assert_not_updated <label> <title> -- the block ran on <title> and changed
+# nothing: no merge, no push, the fallback's verdict and labels instead.
+assert_not_updated() {
+    assert_eq 0 "$(dblock "$1")" "$2: the block completes through its fallback"
+    assert_eq "$PR_HEAD" "$(git -C "$DCONS" rev-parse HEAD)" "  the branch was not merged"
+    assert_eq "$PR_HEAD" "$(git -C "$DORIGIN" rev-parse refs/heads/pr-branch)" "  nothing was pushed"
+    assert_contains "$(cat "$STUB_PV_LOG")" "9 changes-requested $PR_HEAD" "  the fallback posted changes-requested through post-verdict.sh"
+    assert_contains "$(cat "$STUB_GH_LOG")" 'pr edit 9 --remove-label loom:review-requested --remove-label loom:reviewing --add-label loom:changes-requested --add-label loom:merge-conflict' \
+        "  with the labels that route the PR to Doctor"
+    assert_not_contains "$(cat "$STUB_GH_LOG")" 'pr comment' "  and no 'automatically updated' comment"
+}
+
+echo "the block, run: a resync PR is not updated and goes to Doctor"
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+assert_not_updated resync-daemon "daemon-form title"
+export STUB_TITLE='chore: resync installed Loom surfaces'
+assert_not_updated resync-versionless "versionless title"
+export STUB_PR_RC=1
+assert_not_updated no-title "unreadable title"
+assert_contains "$(derr no-title)" "cannot rule out a resync PR" "  and says so"
+unset STUB_PR_RC
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+
+echo "the block, run: any other PR still gets the automated update"
+export STUB_TITLE='feat: add a widget'
+assert_eq 0 "$(dblock nonresync)" "a non-resync title: the block runs to completion"
+assert_eq "$PR_HEAD" "$(git -C "$DCONS" rev-parse HEAD^1)" "the branch got the merge: its first parent is the PR head"
+assert_eq "$MAIN_HEAD" "$(git -C "$DCONS" rev-parse HEAD^2)" "its second parent is origin/main"
+assert_eq "$(git -C "$DCONS" rev-parse HEAD)" "$(git -C "$DORIGIN" rev-parse refs/heads/pr-branch)" "and the push landed it on the remote branch"
+assert_contains "$(cat "$STUB_GH_LOG")" 'pr comment 9 --body' "with the automated-update comment"
+assert_eq "" "$(cat "$STUB_PV_LOG")" "and no verdict was posted"
+assert_eq "" "$(grep -F 'pr edit' "$STUB_GH_LOG")" "and no verdict labels were written"
 
 # The dry-run never writes: across every run above, no commit was made, the
 # working trees stayed clean (a written .resync-in-progress marker or a synced
