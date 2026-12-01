@@ -266,7 +266,7 @@ codex_run 0 LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_HOME="$PROFILE" LOOM_SPAWN_NO_EXPORT
 ERR="$SPAWN_ERR"
 if grep -q "^session-exec host " "$DAEMON_LOG" && [[ "$SPAWN_RC" == "0" ]]; then
     if [[ "$(calls)" == "0" ]]; then
-        ok "a session-container dispatch (docker exec transport) makes no scope on a systemd host"
+        ok "a session-container dispatch (docker-exec transport) makes no scope on a systemd host"
     else
         bad "session-exec made a scope: $(cat "$SYSTEMD_RUN_LOG")"
     fi
