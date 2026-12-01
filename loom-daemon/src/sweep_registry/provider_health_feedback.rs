@@ -66,13 +66,10 @@ fn forget_in_run_watch(sweep_id: &str) -> (Option<crate::api_keys_pool::BadMark>
 /// never claim a hold for an account the dispatch did not actually use.
 /// `caller` prefixes every log line and `subject` names the dispatch in it.
 ///
-/// A `SANDBOX_UNAVAILABLE` record hands the caller the seat through
-/// `on_sandbox_unavailable` before the persist: the sweep path holds that one
-/// seat (#14455) and a role tick does nothing — #14455 scoped the role-tick
-/// arm to its own follow-up.
-// Eight arguments, each one a fact the two callers differ on; a parameter
-// struct would only move this same list to the two construction sites.
-#[allow(clippy::too_many_arguments)]
+/// A `SANDBOX_UNAVAILABLE` record also holds that verified seat (#14455,
+/// #14500) before the persist — for both sweeps and role ticks — so the next
+/// draw passes the broken seat over until the hold ages out, a dispatch on it
+/// succeeds, or an operator restarts its session.
 pub(crate) fn apply_codex_terminal_feedback(
     workspace_root: &Path,
     result: &TerminalResult,
@@ -81,7 +78,6 @@ pub(crate) fn apply_codex_terminal_feedback(
     exit_code: Option<i32>,
     caller: &str,
     subject: &str,
-    on_sandbox_unavailable: impl FnOnce(&AccountId),
 ) {
     if result.provider != AccountProvider::Codex
         || result.account != expected_account
@@ -126,10 +122,10 @@ pub(crate) fn apply_codex_terminal_feedback(
         .ok()
         .flatten()
         .is_some_and(|health| health.reason == tokens_pool::HealthReason::ReauthRequired);
-    tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
     if result.category == tokens_pool::TerminalClassification::SandboxUnavailable {
-        on_sandbox_unavailable(&id);
+        hold_sandbox_unavailable_seat(workspace_root, caller, subject, &id);
     }
+    tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
     match tokens_pool::record_terminal_for_model_with_reset(
         workspace_root,
         &id,
@@ -149,22 +145,28 @@ pub(crate) fn apply_codex_terminal_feedback(
     }
 }
 
-/// #14455: a sandbox that ran nothing holds THIS seat, not the runtime and
-/// not the account's credentials: the next draw passes it over (in-process
+/// #14455/#14500: a sandbox that ran nothing holds THIS seat, not the runtime
+/// and not the account's credentials: the next draw passes it over (in-process
 /// walk and the `tokens select` child alike, through the shared profile) until
-/// the hold ages out or a tick on it succeeds.
-fn hold_sandbox_unavailable_seat(workspace_root: &Path, sweep_id: &str, id: &AccountId) {
+/// the hold ages out, a dispatch on it succeeds, or an operator restarts its
+/// session.
+fn hold_sandbox_unavailable_seat(
+    workspace_root: &Path,
+    caller: &str,
+    subject: &str,
+    id: &AccountId,
+) {
     let secs = crate::runtime_preference::sandbox_hold::hold_secs();
     let now = crate::script_helpers::now_epoch_secs();
     match crate::tokens_pool::sandbox_seat_hold::hold_seat(workspace_root, id, secs, now) {
         Ok(true) => log::warn!(
-            "sweep_registry: {sweep_id} ran no tool call on Codex seat {}: sandbox \
+            "{caller}: {subject} ran no tool call on Codex seat {}: sandbox \
              unavailable, seat held {secs}s (#14455)",
             id.name
         ),
         Ok(false) => {}
         Err(error) => log::warn!(
-            "sweep_registry: failed to hold Codex seat {} after {sweep_id}'s sandbox \
+            "{caller}: failed to hold Codex seat {} after {subject}'s sandbox \
              refused every command: {error} (#14455)",
             id.name
         ),
@@ -204,7 +206,6 @@ impl SweepRegistry {
             exit_code,
             "sweep_registry",
             sweep_id,
-            |id| hold_sandbox_unavailable_seat(&self.config.workspace_root, sweep_id, id),
         );
     }
 

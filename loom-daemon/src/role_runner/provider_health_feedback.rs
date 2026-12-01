@@ -16,10 +16,12 @@
 //! looked spawnable no matter how many times it had already died on
 //! `TOKEN_EXHAUSTED`.
 //!
-//! The account, terminal record and any evidence for releasing a shared
-//! sandbox hold come from the same bounded tick section, read with the same
-//! parsers the sweep path uses; the validate-then-write core is that path's
-//! own — `sweep_registry::apply_codex_terminal_feedback` (#15824).
+//! The account, terminal record and the sandbox hold's evidence — the
+//! refusal that arms a seat, the command that releases it — come from the
+//! same bounded tick section, read with the same parsers the sweep path uses;
+//! the validate-then-write core (including the per-seat sandbox hold,
+//! #14455/#14500) is that path's own —
+//! `sweep_registry::apply_codex_terminal_feedback` (#15824).
 
 use super::*;
 // Consumed by the sibling test module only (#15824 moved the validate-then-
@@ -97,9 +99,6 @@ pub(super) fn apply_role_tick_provider_health_feedback(
         exit_code,
         "role_runner",
         &format!("role={}", admission.role),
-        // #14455 scoped the role-tick seat hold to its own follow-up: a
-        // tick whose sandbox ran nothing records health but holds no seat.
-        |_| {},
     );
 }
 
