@@ -834,10 +834,13 @@ fn is_timestamp(s: &str) -> bool {
 /// the lane's own: the PR under review, and when the lane posted.
 ///
 /// After the marker: a visible `reviewer=` line, then `review` — the
-/// extracted review text (#13762), bounded to [`MAX_VERDICT_CHARS`] (keeping
-/// the head, with an explicit truncation notice — the heading and verdict
-/// line survive) and its `<!--` / `-->` escaped so it can never form or
-/// alter a marker that [`scan_markers`] would parse.
+/// extracted review text (#13762), escaped and split into parts of at most
+/// [`MAX_VERDICT_CHARS`] characters each ([`verdict_parts`]). This comment
+/// is part 1 and, when the review has more, says so; the other parts are
+/// continuation comments ([`continuation_body`]) posted before it, so a
+/// review is never cut ([`post_review`], #16143). The text's `<!--` and
+/// `-->` are escaped before it is split, so no part can form or alter a
+/// marker that [`scan_markers`] would parse.
 #[must_use]
 pub fn marker_body(
     key: Key,
@@ -848,31 +851,103 @@ pub fn marker_body(
     date: &str,
     review: Option<&str>,
 ) -> String {
+    let parts = review.map(verdict_parts).unwrap_or_default();
+    marker_comment(key, verdict, block, head_sha, reviewer, date, &parts)
+}
+
+/// [`marker_body`] for a review already split into `parts`.
+fn marker_comment(
+    key: Key,
+    verdict: &str,
+    block: &str,
+    head_sha: &str,
+    reviewer: &str,
+    date: &str,
+    parts: &[String],
+) -> String {
     let head_sha = head_sha.to_ascii_lowercase();
     let mut body = format!(
         "<!-- RATIFY-KEY: {} verdict={verdict} block={block} sha={head_sha} reviewer={reviewer} date={date} -->\n\
          reviewer={reviewer}\nReviewed head: {head_sha}\n",
         key.wire()
     );
-    if let Some(text) = review.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some((first, rest)) = parts.split_first() {
+        if !rest.is_empty() {
+            body.push_str(&format!(
+                "Review part 1/{}; parts 2..{} follow as separate comments.\n",
+                parts.len(),
+                parts.len()
+            ));
+        }
         body.push_str("\nVerdict:\n\n");
-        body.push_str(&bound_verdict(text));
+        body.push_str(first);
         body.push('\n');
     }
     body
 }
 
-/// Longest verdict text posted, in characters.
+/// A continuation comment (#16143): part `part` of `of` of a review that did
+/// not fit its marker comment. It repeats the marker comment's `reviewer=`
+/// and `Reviewed head:` lines so a reader can tell which key and head it
+/// belongs to, and carries no marker line — the key is in exactly when the
+/// marker comment says so. `text` is one escaped part ([`verdict_parts`]).
+fn continuation_body(reviewer: &str, head_sha: &str, part: usize, of: usize, text: &str) -> String {
+    format!(
+        "Review part {part}/{of}: continuation of the {reviewer} review.\n\
+         reviewer={reviewer}\nReviewed head: {}\n\n{text}\n",
+        head_sha.to_ascii_lowercase()
+    )
+}
+
+/// Longest review text one comment carries, in characters (#16143). Each
+/// part, with its header, stays far below the forge's comment limit.
 pub const MAX_VERDICT_CHARS: usize = 4000;
 
-fn bound_verdict(text: &str) -> String {
-    let escaped = text.replace("<!--", "&lt;!--").replace("-->", "--&gt;");
-    let total = escaped.chars().count();
-    if total <= MAX_VERDICT_CHARS {
-        return escaped;
+/// The most parts a review may be posted as: its marker comment and at most
+/// `MAX_VERDICT_PARTS - 1` continuations. A longer review is withheld whole
+/// ([`WithheldClass::VerdictTooLong`]), never posted in part.
+pub const MAX_VERDICT_PARTS: usize = 10;
+
+/// The review, trimmed and with its `<!--` / `-->` escaped, split into parts
+/// of at most [`MAX_VERDICT_CHARS`] characters each — escaped whole before
+/// it is split, so no part can hold a marker lookalike. A part ends at the
+/// last line break among the second half of its characters when there is
+/// one (so no line is split), else at the character boundary. Concatenated
+/// in order, the parts are the escaped review exactly; an empty review is
+/// no parts.
+fn verdict_parts(text: &str) -> Vec<String> {
+    let escaped = text
+        .trim()
+        .replace("<!--", "&lt;!--")
+        .replace("-->", "--&gt;");
+    let mut parts = Vec::new();
+    let mut rest = escaped.as_str();
+    while !rest.is_empty() {
+        let (part, tail) = rest.split_at(cut_after(rest));
+        parts.push(part.to_string());
+        rest = tail;
     }
-    let head: String = escaped.chars().take(MAX_VERDICT_CHARS).collect();
-    format!("{head}\n[truncated: last {} characters omitted]", total - MAX_VERDICT_CHARS)
+    parts
+}
+
+/// Where the first part of `rest` ends: the byte index just past its last
+/// character — all of `rest` when it fits in one part.
+fn cut_after(rest: &str) -> usize {
+    let (mut end, mut seen, mut line_end) = (0, 0, None);
+    for (i, c) in rest.char_indices().take(MAX_VERDICT_CHARS) {
+        seen += 1;
+        end = i + c.len_utf8();
+        if c == '\n' {
+            line_end = Some((end, seen));
+        }
+    }
+    if end == rest.len() {
+        return end;
+    }
+    match line_end {
+        Some((at, at_char)) if at_char > MAX_VERDICT_CHARS / 2 => at,
+        _ => end,
+    }
 }
 
 /// What the lane did for one key of one PR.
@@ -893,6 +968,9 @@ pub enum WithheldClass {
     /// The output was the instruction template echoed back (#15315).
     VerdictPlaceholder,
     PostFailed,
+    /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
+    /// is withheld whole, never posted in part.
+    VerdictTooLong,
 }
 
 impl WithheldClass {
@@ -906,6 +984,7 @@ impl WithheldClass {
             Self::VerdictInvalid => "verdict_invalid",
             Self::VerdictPlaceholder => "verdict_placeholder",
             Self::PostFailed => "post_failed",
+            Self::VerdictTooLong => "verdict_too_long",
         }
     }
 }
@@ -917,7 +996,8 @@ impl WithheldClass {
 /// that ran but did not succeed, or no parsed verdict) posts nothing: fail
 /// closed. One key's outcome never affects the other. A key this pass did
 /// not attempt (already complete for this head, #14797) contributes no
-/// result: no post and no withheld count.
+/// result: no post and no withheld count. A parsed review is posted whole,
+/// across as many comments as it takes ([`post_review`], #16143).
 ///
 /// `nwo` (`owner/name`) and `pr` are the marker's `block=`: the PR under
 /// review, so a reader can tell a marker for this PR from one copied over
@@ -929,11 +1009,10 @@ pub fn post_markers(
     dispatched: &super::ratification_dispatch::Dispatched,
     sink: &dyn CommentSink,
 ) -> Vec<(Key, KeyPost)> {
-    use super::ratification_dispatch::{role_name, KeyOutcome};
+    use super::ratification_dispatch::KeyOutcome;
     use super::RoleTickOutcome;
     use WithheldClass::{
-        InvocationFailed, OutputMissing, PostFailed, PreLaunchFailed, VerdictInvalid,
-        VerdictPlaceholder,
+        InvocationFailed, OutputMissing, PreLaunchFailed, VerdictInvalid, VerdictPlaceholder,
     };
     let block = format!("{nwo}#{pr}");
     let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -943,23 +1022,9 @@ pub fn post_markers(
             let result = match dispatched.get(key)? {
                 KeyOutcome::Ran(RoleTickOutcome::Success) => {
                     match dispatched.output(key).map(|out| parse_review(key, out)) {
-                        Some(Ok(review)) => sink
-                            .post(
-                                pr,
-                                &marker_body(
-                                    key,
-                                    &review.token,
-                                    &block,
-                                    head_sha,
-                                    role_name(key),
-                                    &date,
-                                    Some(&review.text),
-                                ),
-                            )
-                            .map(|()| KeyPost::Posted)
-                            .unwrap_or_else(|e| {
-                                KeyPost::Withheld(PostFailed, format!("marker post failed: {e}"))
-                            }),
+                        Some(Ok(review)) => {
+                            post_review(pr, key, &review, &block, head_sha, &date, sink)
+                        }
                         Some(Err(ReviewError::Placeholder(reason))) => {
                             KeyPost::Withheld(VerdictPlaceholder, reason)
                         }
@@ -991,6 +1056,60 @@ pub fn post_markers(
             Some((key, result))
         })
         .collect()
+}
+
+/// Post one key's parsed review whole (#16143): its continuations first
+/// (parts 2..n), then the marker comment with part 1 — so the gate never
+/// sees "key posted" over a partial review. A continuation the forge refuses
+/// leaves no marker (`PostFailed`) and the next pass posts the whole review
+/// again. The full review text is logged once, first, so recovering a
+/// review — posted, refused or withheld — is a re-read and never a
+/// re-review. One that needs more than [`MAX_VERDICT_PARTS`] parts is
+/// withheld whole as [`WithheldClass::VerdictTooLong`].
+fn post_review(
+    pr: u64,
+    key: Key,
+    review: &ParsedReview,
+    block: &str,
+    head_sha: &str,
+    date: &str,
+    sink: &dyn CommentSink,
+) -> KeyPost {
+    let reviewer = super::ratification_dispatch::role_name(key);
+    let parts = verdict_parts(&review.text);
+    log::info!(
+        "ratification_lane: PR #{pr} key {} review text ({} characters, {} part{}):\n{}",
+        key.wire(),
+        review.text.chars().count(),
+        parts.len(),
+        if parts.len() == 1 { "" } else { "s" },
+        review.text
+    );
+    if parts.len() > MAX_VERDICT_PARTS {
+        return KeyPost::Withheld(
+            WithheldClass::VerdictTooLong,
+            format!(
+                "review is {} characters: {} parts of at most {MAX_VERDICT_CHARS} characters each, \
+                 more than the {MAX_VERDICT_PARTS} a key may post",
+                review.text.chars().count(),
+                parts.len()
+            ),
+        );
+    }
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        let body = continuation_body(reviewer, head_sha, i + 1, parts.len(), part);
+        if let Err(e) = sink.post(pr, &body) {
+            return KeyPost::Withheld(
+                WithheldClass::PostFailed,
+                format!("continuation post failed: {e}"),
+            );
+        }
+    }
+    sink.post(pr, &marker_comment(key, &review.token, block, head_sha, reviewer, date, &parts))
+        .map(|()| KeyPost::Posted)
+        .unwrap_or_else(|e| {
+            KeyPost::Withheld(WithheldClass::PostFailed, format!("marker post failed: {e}"))
+        })
 }
 
 /// Per-PR key results of one lane pass.
@@ -1332,7 +1451,7 @@ pub struct TickOutcome {
     key_counts: [[usize; CLASSES_PER_KEY]; 2],
 }
 
-const CLASSES_PER_KEY: usize = 1 + WithheldClass::PostFailed as usize;
+const CLASSES_PER_KEY: usize = 1 + WithheldClass::VerdictTooLong as usize;
 
 impl TickOutcome {
     fn bare(reason: &'static str) -> Self {
@@ -1478,6 +1597,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.ee.verdict_invalid",
     "loom.ratification.ee.verdict_placeholder",
     "loom.ratification.ee.post_failed",
+    "loom.ratification.ee.verdict_too_long",
     "loom.ratification.market.posted",
     "loom.ratification.market.pre_launch_failed",
     "loom.ratification.market.invocation_failed",
@@ -1485,6 +1605,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.market.verdict_invalid",
     "loom.ratification.market.verdict_placeholder",
     "loom.ratification.market.post_failed",
+    "loom.ratification.market.verdict_too_long",
 ];
 
 /// The `ratification_lane.tick` span: an instant, its own root.
