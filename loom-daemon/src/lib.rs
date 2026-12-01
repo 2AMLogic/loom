@@ -145,6 +145,8 @@ pub mod agent_gh;
 pub mod agent_residue_reaper;
 pub mod agent_session;
 pub mod agent_skills;
+/// Per-model usage for the `agy` runtime, read off the launch's own log (#16152).
+pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
 pub mod api_keys_pool;

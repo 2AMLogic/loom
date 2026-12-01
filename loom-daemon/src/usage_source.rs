@@ -60,6 +60,13 @@ pub const CODEX_RUNTIME: &str = "codex";
 /// `worker_spawn::run` writes into its `# LOOM_LAUNCH` record.
 pub const PI_RUNTIME: &str = "pi";
 
+/// The `runtime` value that selects the Antigravity launch-log reader (Issue
+/// #16152). Matches `defaults/runtimes/agy.json`'s own `runtime` key, which
+/// `worker_spawn::run` writes into the launch record — the second route of
+/// the Gemini pilot (#14945), priced against the same Gemini rows the
+/// OpenCode route reads.
+pub const AGY_RUNTIME: &str = "agy";
+
 /// The store a given runtime's per-model token usage is read from.
 ///
 /// Deliberately an enum rather than a bare boolean: each runtime with a store
@@ -81,6 +88,12 @@ pub enum UsageSource {
     /// Pi's `--mode json` event stream as captured in the launch's own log
     /// ([`crate::pi_usage`]) — not Pi's session store; see that module's doc.
     PiLaunchStream,
+    /// Antigravity's `--output-format stream-json` events and own log lines as
+    /// captured in the launch's own log ([`crate::agy_usage`]) — never the
+    /// CLI's per-launch state tree. A native store so an `agy` run is never
+    /// read through Claude's transcripts; its reader names why it found
+    /// nothing until a capture records the counter shape (#16152).
+    AgyLaunchStream,
 }
 
 impl UsageSource {
@@ -98,6 +111,7 @@ impl UsageSource {
             Some(KIMI_RUNTIME) => Self::KimiSessionStore,
             Some(CODEX_RUNTIME) => Self::CodexSessionRollouts,
             Some(PI_RUNTIME) => Self::PiLaunchStream,
+            Some(AGY_RUNTIME) => Self::AgyLaunchStream,
             _ => Self::ClaudeTranscripts,
         }
     }
@@ -111,6 +125,7 @@ impl UsageSource {
             Self::KimiSessionStore => "kimi-session-store",
             Self::CodexSessionRollouts => "codex-session-rollouts",
             Self::PiLaunchStream => "pi-launch-stream",
+            Self::AgyLaunchStream => "agy-launch-stream",
         }
     }
 
@@ -400,6 +415,12 @@ pub fn sweep_tokens_by_model(
             &crate::launch_record::sweep_log_path(workspace_root, issue),
             window,
         ),
+        // No window: the reader decodes no counter yet, so there is nothing
+        // to select this dispatch's records out of (#16152).
+        UsageSource::AgyLaunchStream => {
+            crate::agy_usage::close(&crate::launch_record::sweep_log_path(workspace_root, issue))
+                .ok()
+        }
         UsageSource::ClaudeTranscripts => {
             let projects_dir = crate::transcript_tokens::claude_projects_dir()?;
             crate::transcript_tokens::sum_sweep_tokens_by_model(
@@ -653,6 +674,13 @@ pub(crate) fn native_close_usage(
             crate::codex_usage::IdLookup::NoUsage => Err(UsageMissing::NoUsageTokens),
         };
     }
+    // #16152: an `agy` close reads its own log and names the miss itself —
+    // a refused or unreadable log is `StoreUnreadable`, a read one that
+    // decoded no counter is `NoAttributableUsage` — so the run is never
+    // silent and never reads as a measured zero.
+    if UsageSource::for_runtime(runtime) == UsageSource::AgyLaunchStream {
+        return crate::agy_usage::close(log_path);
+    }
     let rows = match step_item {
         Some(item) => step_tokens_by_model(runtime, root, item, log_path, window, session_ids),
         None => role_tick_tokens_by_model(runtime, root, log_path, window, session_ids),
@@ -691,6 +719,7 @@ fn native_tokens_by_model(
             None,
         ),
         UsageSource::PiLaunchStream => crate::pi_usage::tokens_by_model(log_path, window),
+        UsageSource::AgyLaunchStream => crate::agy_usage::close(log_path).ok(),
         UsageSource::ClaudeTranscripts => None,
     }
 }
@@ -746,6 +775,76 @@ mod tests {
         let rows = close("opencode", &ids("ses_zero")).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input, 10);
+    }
+
+    /// #16152: an `agy` close is never silent. A step whose own log is
+    /// missing, refused or unreadable says `store_unreadable`; one whose log
+    /// was read but decoded no counter — the only kind there is until a
+    /// capture records the `result` event's shape — says
+    /// `no_attributable_usage`. Neither is a measured zero, and no path
+    /// returns a row.
+    #[test]
+    fn an_agy_close_says_why_it_found_nothing() {
+        use crate::observability::runtime_usage::missing::UsageMissing as M;
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join(".loom").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let ids = NativeSessionIds::default();
+        let step = logs.join("step-builder-16152.log");
+        let step_item = Some((16152, false));
+        let window = Some((at("2026-11-27T00:00:00Z"), at("2026-11-27T01:00:00Z")));
+
+        // Nothing on disk yet.
+        assert_eq!(
+            native_close_usage(Some("agy"), tmp.path(), step_item, &step, window, &ids),
+            Err(M::StoreUnreadable)
+        );
+        // The step's own log, read, with no counter decoded.
+        std::fs::write(
+            &step,
+            "# LOOM_LAUNCH {\"runtime\":\"agy\",\"model\":\"gemini-4-neon\"}\nmodel alias \"gemini-4-neon\" resolved to \"gemini-4-neon-medium\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            native_close_usage(Some("agy"), tmp.path(), step_item, &step, window, &ids),
+            Err(M::NoAttributableUsage)
+        );
+        assert_eq!(
+            step_tokens_by_model(Some("agy"), tmp.path(), (16152, false), &step, window, &ids),
+            None
+        );
+        // A role tick's log: the same answer, through the tick reader.
+        let role_log = logs.join("role-curator.log");
+        std::fs::write(&role_log, "").unwrap();
+        assert_eq!(
+            native_close_usage(Some("agy"), tmp.path(), None, &role_log, window, &ids),
+            Err(M::NoAttributableUsage)
+        );
+        assert_eq!(
+            role_tick_tokens_by_model(Some("agy"), tmp.path(), &role_log, window, &ids),
+            None
+        );
+        // A path outside `.loom/logs/` is refused before any open, whatever it holds.
+        let outside = tmp.path().join("settings.json");
+        std::fs::write(&outside, "model alias \"a\" resolved to \"b\"\n").unwrap();
+        assert_eq!(
+            native_close_usage(Some("agy"), tmp.path(), None, &outside, window, &ids),
+            Err(M::StoreUnreadable)
+        );
+        // The sweep-level reader agrees: unknown, never an empty row set.
+        assert_eq!(sweep_tokens_by_model(Some("agy"), tmp.path(), 16152, None), None);
+        std::fs::write(logs.join("sweep-issue-16152.log"), "{}\n").unwrap();
+        assert_eq!(sweep_tokens_by_model(Some("agy"), tmp.path(), 16152, None), None);
+        assert_eq!(
+            sweep_tokens_by_window(
+                Some("agy"),
+                tmp.path(),
+                16152,
+                window,
+                &[(at("2026-11-27T00:00:00Z"), at("2026-11-27T00:30:00Z"))]
+            ),
+            vec![None]
+        );
     }
 
     /// Seed one rollout into a fixture `$CODEX_HOME` — the minimal live-shape
@@ -947,10 +1046,15 @@ mod tests {
         assert_eq!(UsageSource::for_runtime(Some("opencode")), UsageSource::OpenCodeSessionDb);
         assert_eq!(UsageSource::for_runtime(Some("codex")), UsageSource::CodexSessionRollouts);
         assert_eq!(UsageSource::for_runtime(Some("pi")), UsageSource::PiLaunchStream);
+        // #16152: `agy` is a native store of its own — never Claude's
+        // transcripts, which it would otherwise be read through by default.
+        assert_eq!(UsageSource::for_runtime(Some("agy")), UsageSource::AgyLaunchStream);
+        assert_eq!(UsageSource::for_runtime(Some(AGY_RUNTIME)), UsageSource::AgyLaunchStream);
         for (runtime, expected) in [
             (" opencode ", UsageSource::OpenCodeSessionDb),
             (" codex ", UsageSource::CodexSessionRollouts),
             (" pi ", UsageSource::PiLaunchStream),
+            (" agy ", UsageSource::AgyLaunchStream),
         ] {
             assert_eq!(
                 UsageSource::for_runtime(Some(runtime)),
@@ -959,7 +1063,13 @@ mod tests {
             );
         }
         // Matching is exact: `pi-coding-agent` (the npm package) is not a runtime.
-        for other in [None, Some("claude"), Some("pi-coding-agent"), Some("")] {
+        for other in [
+            None,
+            Some("claude"),
+            Some("pi-coding-agent"),
+            Some("antigravity"),
+            Some(""),
+        ] {
             assert_eq!(
                 UsageSource::for_runtime(other),
                 UsageSource::ClaudeTranscripts,
@@ -1002,6 +1112,8 @@ mod tests {
         // A Pi launch normally has a record (guard 1); one that lost it — a
         // pre-#8401 binary — still reaches its own reader through the marker.
         assert_eq!(usage_runtime_fallback(None, &resolved_log("pi")).as_deref(), Some("pi"));
+        // #16152: same for an `agy` launch that lost its record.
+        assert_eq!(usage_runtime_fallback(None, &resolved_log("agy")).as_deref(), Some("agy"));
         // Guard 2: every runtime whose store is the Claude transcripts anyway
         // yields `None`, so the caller's behavior — and its payload — is
         // byte-identical to pre-#8594. `claude` is the one that matters: its
@@ -1132,6 +1244,7 @@ mod tests {
             (UsageSource::KimiSessionStore, "kimi-session-store"),
             (UsageSource::CodexSessionRollouts, "codex-session-rollouts"),
             (UsageSource::PiLaunchStream, "pi-launch-stream"),
+            (UsageSource::AgyLaunchStream, "agy-launch-stream"),
         ] {
             assert_eq!(source.as_str(), name);
         }
@@ -1194,6 +1307,7 @@ mod tests {
         assert!(UsageSource::KimiSessionStore.is_native_store());
         assert!(UsageSource::CodexSessionRollouts.is_native_store());
         assert!(UsageSource::PiLaunchStream.is_native_store());
+        assert!(UsageSource::AgyLaunchStream.is_native_store());
         assert!(!UsageSource::ClaudeTranscripts.is_native_store());
     }
 
