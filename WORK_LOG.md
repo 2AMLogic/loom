@@ -18,6 +18,27 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-11-30
 
+- **PR #16106**: fix: scope cd to its shell and see launcher-led git in checkout guard
+- **PR #16077**: feat: per-seat OpenCode session containers dispatched through spawn-worker
+- **PR #15066**: feat: reap agent per-ticket scratch roots on the worktree volume
+- **PR #16094**: fix: allow the sanctioned issue-filing and verdict-posting forms in the primary-checkout guard
+- **PR #15994**: feat: detect stranded PR stacks (forge pr-stack) and give the root an owner
+- **PR #16057**: refactor: delegate token_pool_size to tokens_pool::paths
+- **PR #16060**: fix(judge,doctor): file an upstream defect on a mechanical resync PR instead of blocking
+- **PR #16058**: fix: read the requires-daemon floor through the shared marker parser in the spawn scripts
+- **PR #16067**: feat(verdict-reconcile): report "listed-after=N" when only a re-read lists the verdict comment
+- **PR #14498**: fix: pass over unprovisioned and sandbox-held Codex seats before a draw
+- **PR #16122**: docs: name Champion Step 5 as a reader of the park-record verdict
+- **Issue #15884** (closed): Live-verify Doctor's ancestry-based base check end to end on a real PR (#15878 follow-up)
+- **Issue #15523** (closed): Primary-checkout guard: a guarded command that does not start its segment, and a cd that is not the line's, are missed (pre-existing; found via #15505)
+- **Issue #15504** (closed): Primary-checkout guard: inert-documentation allowlist misses the sanctioned issue-filing and verdict-posting forms (follow-up to #15487)
+- **Issue #15970** (closed): Stacked draft PR chains strand a repo: no role owns the root and nothing surfaces it
+- **Issue #16045** (closed): Consolidate duplicate token-pool path resolver in tokens.rs onto tokens_pool::paths
+- **Issue #16050** (closed): Judge: a defect in an unchanged upstream Loom file must not block a consumer resync PR; file it on Loom and approve
+- **Issue #15995** (closed): spawn-claude.sh's claude-seat floor read duplicates a narrower copy of the marker grammar; _loom_daemon_declared_floor is already in scope
+- **Issue #16004** (closed): verdict-reconcile: surface "listed after N reads" so read-after-write lag is measurable in production
+- **Issue #14455** (closed): Codex Curator steps are dispatched to stopped, unprovisioned seats and end SANDBOX_UNAVAILABLE every time
+- **Issue #16120** (closed): park-record.md's #16111 reader paragraph names only guide.md, not Champion Step 5
 - **PR #16119**: fix: add Guide's reason-only park gate to Champion Step 5 unblocking
 - **PR #16117**: docs(docker): re-measure npm figures on 26.04 and explain CA floor
 - **PR #15978**: feat(telemetry): name the pool seat on runtime spans for every provider
