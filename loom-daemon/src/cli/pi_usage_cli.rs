@@ -15,8 +15,8 @@
 //!    carries — how #8594's "matches the numbers in Pi's own stream for that
 //!    launch" criterion is checked by hand.
 //!
-//! Read-only: the reader opens nothing but a `.loom/logs/sweep-issue-<N>.log`
-//! or `role-<role>.log` (its single open is gated on
+//! Read-only: the reader opens nothing but a `.loom/logs/sweep-issue-<N>.log`,
+//! `role-<role>.log` or `step-<role>-<item>.log` (its single open is gated on
 //! [`crate::pi_usage::is_launch_log_path`]), so Pi's agent directory and
 //! its auth store are unreachable from here. This command adds no read of its
 //! own.

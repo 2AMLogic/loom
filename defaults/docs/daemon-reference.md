@@ -838,9 +838,9 @@ across several hosts (epic #4340; architecture Option A — **federated daemons*
 one full `loom-daemon` per host, coordination stays label-based through the
 forge, no new wire protocol). The **boundary decision** puts the fanout brain in
 `loom-daemon` (`loom-daemon/src/fleet/`): when to expand, what a worker is,
-dispatch/drain/teardown, fleet status. Generic VM provisioning stays in
-`repo:remote` (rjwalters/repo) — the seam `fleet` consumes is "a reachable Ubuntu
-box + an SSH alias", never a cloud CLI. v1 is operator-triggered, **not**
+dispatch/drain/teardown, fleet status. Generic VM provisioning stays outside
+loom — the seam `fleet` consumes is "a reachable Ubuntu box + an SSH alias",
+never a cloud CLI. v1 is operator-triggered, **not**
 auto-elastic (no queue-depth/cost-cap triggers — deferred until the manual
 command has mileage).
 
@@ -993,8 +993,8 @@ the plan/ordering/checklist; the per-phase shell is rendered in
    path:
    - **Power the host back on** via the provider's own console or CLI. Loom
      deliberately never calls a cloud CLI itself here (the "Boundary" note
-     above/epic #4340's scope) — this is an operator (or `repo:remote`) action,
-     not something `loom-daemon` automates.
+     above/epic #4340's scope) — this is an operator action, not something
+     `loom-daemon` automates.
    - **Tailnet identity**: a Tailscale node's identity/key is stored on local
      disk (`/var/lib/tailscale` or the equivalent state dir), not tied to the
      instance being *running* — a plain power-off/power-on (not a
@@ -1079,8 +1079,7 @@ Provisions a **pinned SPICE simulation toolchain** (ngspice + Xyce, built from
 source) plus the **gf180mcu and sky130 open PDKs** onto an already-reachable SSH
 host, so analog-repo simulation load can be offloaded off the agent fleet's
 primary host. Same seam as `add-worker`: it consumes "a reachable Ubuntu box + an
-SSH alias" (from `repo:remote` or operator-supplied) and never wrangles a cloud
-CLI.
+SSH alias" (operator-supplied) and never wrangles a cloud CLI.
 
 **A sim runner is not a loom worker.** `spice_runner.rs` is a *sibling* of
 `add_worker.rs`, not a profile of it: it reuses the same `Plan`/`Step`/
@@ -1335,8 +1334,9 @@ the persisted phase); `2` the remote drain timed out **without**
 phase completed but the safehoused flush is unverified (#3998).
 
 **Boundary (epic #4340)**: loom never calls a cloud CLI. The final report
-prints the exact `repo:remote --down <ssh-host>` teardown command for the
-operator to run — this command hands the box back, it does not execute it.
+hands the box back with provider-neutral teardown guidance — "terminate
+`<ssh-host>` at your provider" — rather than a command: it names the host, and
+the operator runs the teardown at their provider.
 
 ### `fleet roll [<ssh-host>|--all] [--timeout N] [--json]` (#5504)
 
@@ -7484,18 +7484,27 @@ string match — no normalization rescues a near-miss).
 Two independent enforcement points, mirroring the AC1–AC3 split the issue
 asked for:
 
-1. **`work_finder`'s autonomous tick** (`loom_daemon::host_affinity`,
-   `WorkItem::host_constraint`) checks every ready-issue candidate against
-   `WorkDispatcher::current_host_id()` (which defaults to
-   `sweep_registry::host_identity()`) *before* any other skip/park logic —
-   before the in-flight/capacity gates, and without ever calling `dispatch()`.
-   A non-matching host logs one INFO line —
-   `work_finder: skipping issue #N — requires host X, this is Y` — increments
-   its own `host-constraint-skip` counter on the per-tick summary line, and
-   leaves behind **no** claim flip, no comment, and no cooldown/backoff
-   record: the candidate simply was not actionable on this host at all, so it
-   is never even attempted. A matching host dispatches exactly as it would an
-   unconstrained issue.
+1. **The step engine's weighing** (`step_dispatch::item_draw::weigh`, the
+   work finder's only item dispatch path since #11909) reads each item's
+   labels and body off the listing the gather already holds
+   (`step_dispatch::gather::draw_inputs`; no extra forge read) and weighs an
+   item whose constraint does not name this host —
+   `sweep_registry::host_identity()`, the `WeighContext` field `host_id` — at
+   weight 0 (`Exclusion::HostConstraint`) *before every other gate and
+   before the draw*. No draw means the claim is never reached. A non-matching
+   host counts the skip once as `host-constraint-skip` on the per-tick
+   summary line, lists it as `host_constraint` on the tick record's
+   `pick.decision` and its repo depth, logs one INFO line per item —
+   `work_finder: <repo>: skipping #N — requires host X, this is Y` — and
+   leaves behind **no** claim flip, no lease record, no comment, and no
+   cooldown/backoff record: the item simply is not actionable on this host at
+   all, so it is never even attempted. An item the classifier already passes
+   (parked, frozen, …) keeps its pass reason — no draw could have claimed it
+   either way — and a fleet captain's offer cannot take a pinned item past
+   the gate, since offers are taken from the pool. A matching host draws
+   exactly as it would an unconstrained issue. (#16248 moved the check here
+   from the `work_finder` tick's step 0b, which #11909 took off the dispatch
+   path; until then a pinned issue was drawn by any host in the fleet.)
 2. **`loom-daemon dispatch <issue>`** (the explicit-operator path) fetches the
    issue's current labels/body via one `gh issue view` call and refuses with a
    clear message — naming both the required host(s) and the actual one — when
@@ -7509,7 +7518,7 @@ asked for:
 
 The Builder-side "landed on the wrong host, no changes made" bail-out this
 feature exists to make rare is unchanged and stays the backstop for a
-mislabelled issue — this is a `work_finder`/`dispatch`-level *filter*, not a
+mislabelled issue — this is a step-engine/`dispatch`-level *filter*, not a
 replacement for the sweep's own toolchain check.
 
 ### GitHub rate-limit circuit breaker (#4429)
@@ -14898,9 +14907,12 @@ disk-backed FIFO (`<workspace>/.loom/logs/observability-queue.jsonl`,
 override `LOOM_OBSERVABILITY_QUEUE_PATH`) that survives a clean daemon
 restart across host sleep/idle-shutdown (#4467/#4697): every push/ack
 atomically rewrites the file (temp-file + rename, mirroring
-`idle_exit::write_marker`). Once `queueCapacity` is reached, the **oldest**
-queued record is dropped and a running `dropped_total` counter is logged —
-bounded growth, never an unbounded queue, and never a silent loss.
+`idle_exit::write_marker`). Once `queueCapacity` is reached, the **oldest
+queued record that is not a role outcome/usage span** is dropped
+(`loom.role_attempt`, `loom.runtime.run`, `loom.runtime.usage` and
+`loom.dispatch.step` go last, and only when nothing else is queued; #13538)
+and a running `dropped_total` counter is logged — bounded growth, never an
+unbounded queue, and never a silent loss.
 
 ### Exporter trait boundary
 

@@ -208,6 +208,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
         &[DrawInput {
             item: follower,
             labels: labels(&[READY]),
+            host_constraint: crate::host_affinity::HostConstraint::default(),
             created_at: None,
             stage_entry: None,
         }],
@@ -216,6 +217,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
             build_backoff_engaged: false,
             pool_exhausted_roles: Default::default(),
             parked_roles: Default::default(),
+            host_id: "host-a".into(),
             workspace_idx: 0,
             cooldowns: Default::default(),
         },
