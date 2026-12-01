@@ -440,6 +440,52 @@ fn settings_json_held_only_by_its_wiring_lands_as_the_sole_kept_set_file() {
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
 }
 
+fn prose(comment: &str) -> &str {
+    comment.split("\n\n").nth(1).expect("prose paragraph")
+}
+
+#[test]
+fn the_record_comment_without_settings_json_keeps_its_wording() {
+    let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
+    assert_eq!(
+        record_comment("v1.2.3", HEAD, &record, false),
+        "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
+         (gate_paths_included=false, files=1).\n\n\
+         Every changed file is byte-identical to its `defaults/` counterpart at the tag \
+         (blob SHA), and checks are green on this head. The daemon merges this resync PR itself \
+         through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.\n\n\
+         ```\n.loom/hooks/guard-x.sh: b1\n```\n"
+    );
+}
+
+#[test]
+fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_copy() {
+    let settings = (SETTINGS.to_string(), "s1".to_string());
+    let guard = (".loom/hooks/guard-x.sh".to_string(), "b1".to_string());
+    let expected = "Every changed file except `.claude/settings.json` is byte-identical to its \
+                    `defaults/` counterpart at the tag (blob SHA), and checks are green on this \
+                    head. `.claude/settings.json` has no `defaults/` counterpart: it was proved \
+                    by recomputing the installer's hook wiring from the base with the tag's \
+                    `defaults/hooks/` scripts and comparing the head with it as JSON, not by \
+                    blob compare. The daemon merges this resync PR itself through `merge-pr.sh`; \
+                    no Judge or Champion decision applies to a byte-copy of a tag.";
+    for record in [
+        vec![settings.clone(), guard.clone()],
+        vec![settings.clone()],
+    ] {
+        assert_eq!(prose(&record_comment("v1.2.3", HEAD, &record, false)), expected, "{record:?}");
+    }
+    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false);
+    assert!(comment.contains("files=2).\n\n"), "{comment}");
+    assert!(
+        comment.ends_with("```\n.claude/settings.json: s1\n.loom/hooks/guard-x.sh: b1\n```\n"),
+        "{comment}"
+    );
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&settings_pr(), &fx, 1).word(), "landed-by-daemon");
+    assert_eq!(prose(&fx.comments.borrow()[0]), expected);
+}
+
 #[test]
 fn settings_json_with_any_repo_owned_hunk_holds() {
     // A hook of the repo's own rides along.
