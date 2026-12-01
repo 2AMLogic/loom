@@ -2155,24 +2155,48 @@ pub mod forge {
     /// manufacturing a false failure — consistent with this module's
     /// existing best-effort convention (mirrors `reclaim_pr`'s own
     /// best-effort label re-fetch).
-    pub(crate) fn reclaim(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
-        reclaim_edit(gh_bin, root, issue)?;
-        verify_reclaim_labels(gh_bin, root, issue)
+    /// Issue #16162: the `body` is what the caller's release read already
+    /// carried. When it marks the issue a tracker, the edit is claim-only —
+    /// `loom:issue` is not re-added — and there is no second half to confirm.
+    pub(crate) fn reclaim(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
+        if reclaim_edit(gh_bin, root, issue, body)? {
+            verify_reclaim_labels(gh_bin, root, issue, body)
+        } else {
+            Ok(())
+        }
     }
 
-    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    /// `Ok(true)` when the edit re-added `loom:issue`; `Ok(false)` when the
+    /// tracker guard (Issue #16162) kept it claim-only.
+    fn reclaim_edit(gh_bin: &Path, root: &Path, issue: u32, body: Option<&str>) -> Result<bool> {
         let n = issue.to_string();
-        let out = gh_call::output(
-            gh_call::write("claim.issue_reclaim", gh_bin, root)
-                .args(["issue", "edit", &n, "--remove-label", "loom:building"])
-                .args(["--add-label", "loom:issue"])
-                .args(gh_call::loom_repo_flag()),
-        )?;
+        let readd = !crate::step_dispatch::gather::tracker_restore_veto(
+            "claim_reconciliation: reclaim",
+            root,
+            issue,
+            body,
+        );
+        let mut cmd = gh_call::write("claim.issue_reclaim", gh_bin, root).args([
+            "issue",
+            "edit",
+            &n,
+            "--remove-label",
+            "loom:building",
+        ]);
+        if readd {
+            cmd = cmd.args(["--add-label", "loom:issue"]);
+        }
+        let out = gh_call::output(cmd.args(gh_call::loom_repo_flag()))?;
         if !out.status.success() {
             let (root, err) = (root.display(), gh_call::stderr(&out));
             return Err(anyhow!("gh issue edit failed for #{issue} in {root}: {err}"));
         }
-        Ok(())
+        Ok(readd)
     }
 
     /// Fetch `issue`'s current label names (best-effort). Mirrors
@@ -2217,7 +2241,12 @@ pub mod forge {
 
     /// Post-mutation verification for [`reclaim`] (#6263) — see its doc
     /// comment for the full rationale. Bounded to exactly one retry.
-    fn verify_reclaim_labels(gh_bin: &Path, root: &Path, issue: u32) -> Result<()> {
+    fn verify_reclaim_labels(
+        gh_bin: &Path,
+        root: &Path,
+        issue: u32,
+        body: Option<&str>,
+    ) -> Result<()> {
         match reclaim_labels_confirmed(gh_bin, root, issue) {
             Ok(true) => return Ok(()),
             Ok(false) => {
@@ -2240,7 +2269,7 @@ pub mod forge {
 
         // Bounded retry: exactly one. Re-issuing --remove-label/--add-label
         // is idempotent for whichever half already landed.
-        reclaim_edit(gh_bin, root, issue).with_context(|| {
+        reclaim_edit(gh_bin, root, issue, body).with_context(|| {
             format!("retry of partial reclaim for #{issue} in {} failed", root.display())
         })?;
 

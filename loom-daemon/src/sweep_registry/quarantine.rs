@@ -2010,6 +2010,65 @@ mod tests {
         );
     }
 
+    /// #16162: a quarantined tracker — the body's standalone marker — loses
+    /// its `loom:blocked` but does not get `loom:issue` re-armed, and the line
+    /// names this writer. A fenced or inline mention is not a tracker: it
+    /// gets the label.
+    #[test]
+    fn clear_quarantine_does_not_re_arm_a_tracker() {
+        for (body, restores) in [
+            ("hub\n<!-- loom:tracker -->\n- [ ] #1", false),
+            ("see <!-- loom:tracker --> inline", true),
+            ("```\n<!-- loom:tracker -->\n```", true),
+        ] {
+            let dir = tempdir().unwrap();
+            let gh_log = dir.path().join("gh-invocations.log");
+            // The body as a JSON string literal, so a multi-line body survives.
+            let body = serde_json::to_string(body).unwrap().replace('\'', r"'\''");
+            let fake_gh = dir.path().join("fake-gh.sh");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  *'.state'*) printf '{{"state":"open","closed_at":null,"labels":["loom:blocked"],"body":%s}}' '{body}' ;;
+esac
+exit 0
+"#,
+                log = gh_log.display(),
+            );
+            std::fs::write(&fake_gh, &script).unwrap();
+            let mut perms = std::fs::metadata(&fake_gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_gh, perms).unwrap();
+
+            let mut config = SweepRegistryConfig::new(dir.path().to_path_buf());
+            config.gh_bin = Some(fake_gh);
+            config.skip_label_flip = false;
+            let mut registry = SweepRegistry::new(config);
+            registry.quarantined.insert(16165, Utc::now());
+            registry.insta_crash_counts.insert(16165, 3);
+
+            let lines = crate::test_log_capture::capture_logs(|| {
+                assert!(registry.clear_quarantine(16165));
+            });
+
+            let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+            assert!(
+                gh_calls.contains("issue edit 16165 --remove-label loom:blocked"),
+                "{body}: {gh_calls}"
+            );
+            assert_eq!(gh_calls.contains("--add-label loom:issue"), restores, "{body}: {gh_calls}");
+            assert_eq!(
+                lines.iter().any(|(level, line)| *level == log::Level::Info
+                    && line.contains("sweep_registry: quarantine release:")
+                    && line.contains("NOT re-adding `loom:issue`")
+                    && line.contains("#16165")),
+                !restores,
+                "{body}: {lines:?}"
+            );
+        }
+    }
+
     /// A no-op clear (issue not quarantined) must NOT touch the forge — no
     /// stray label edit for an issue that was never blocked.
     #[test]
@@ -2542,6 +2601,10 @@ exit 0
 /// because it is this module's extracted half, not a new peer subsystem.
 #[path = "provider_health_feedback.rs"]
 mod provider_health_feedback;
+// The shared Codex validate-then-write core, reachable as
+// `sweep_registry::apply_codex_terminal_feedback` for the role-tick seam
+// (#15824) — the same one-level re-export `crash_signals`' parsers get.
+pub(crate) use provider_health_feedback::apply_codex_terminal_feedback;
 
 #[cfg(test)]
 #[path = "quarantine_empty_pool_tests.rs"]
