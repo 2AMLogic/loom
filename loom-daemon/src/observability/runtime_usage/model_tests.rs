@@ -213,7 +213,7 @@ fn glm_flash_usage_spans_carry_a_usd_estimate_on_both_cards() {
 /// publishes a write price, so a write bills at the uncached INPUT rate while
 /// a read bills at the much cheaper cached rate — equal 1k buckets must not
 /// fold into one rate. glm-5.3: 0.00026 + 0.0014 + 0.0014 = 0.00306;
-/// gemini-4-carbon: 0.0001 + 0.002 + 0.002 = 0.0041.
+/// gemini-4-carbon: 0.0002 + 0.004 + 0.004 = 0.0082.
 #[test]
 fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
     let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
@@ -224,7 +224,7 @@ fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
 
         let spans = spans_for(&[model("google/gemini-4-carbon", 0, 0, 1000, 1000, 1000)], &pricing);
         assert_eq!(spans.len(), 1);
-        assert!((usd(&spans[0]) - 0.0041).abs() < 1e-9, "{}", usd(&spans[0]));
+        assert!((usd(&spans[0]) - 0.0082).abs() < 1e-9, "{}", usd(&spans[0]));
     }
 }
 

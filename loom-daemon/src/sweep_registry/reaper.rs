@@ -82,10 +82,7 @@ pub(crate) const REAP_GH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// (`0`/`false`/`no`/`off`, case-insensitive). Any other value — or the var
 /// being unset — keeps the wrapper on.
 pub(crate) fn wrapper_dispatch_enabled() -> bool {
-    match std::env::var("LOOM_USE_WRAPPER") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on("LOOM_USE_WRAPPER")
 }
 
 /// Resolve the per-call reaper `gh` timeout (Issue #3973): the
