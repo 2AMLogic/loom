@@ -251,9 +251,11 @@ pub fn start(
 }
 
 /// `start`, optionally unattended: `unattended` is the caller's hold probe. An
-/// operator start (`None`) lifts the hold an operator `stop` left; an
-/// unattended one honours it, checked under the lease before the first
-/// mutation, and recreates nothing the recorded identity says is gone.
+/// operator start (`None`) lifts the hold an operator `stop` left and, once
+/// the session is up, releases the seat's sandbox hold (#14500); an
+/// unattended one honours the operator hold, checked under the lease before
+/// the first mutation, leaves the sandbox hold to age out, and recreates
+/// nothing the recorded identity says is gone.
 fn start_with(
     workspace: &Path,
     name: &str,
@@ -403,6 +405,20 @@ fn start_with(
     // session whose guard code lives in worker-writable paths (issue #8839).
     docker::setup(&config)?;
     docker::control(&config, id)?;
+    // #14500: an operator start is a state change the seat's sandbox hold
+    // cannot outlive, as on the host-mounted path. Only an operator's: an
+    // unattended start says nothing about the sandbox, and leaves the hold
+    // to age out.
+    if unattended.is_none() {
+        if let Err(error) = super::super::sandbox_seat_hold::clear(workspace, &account.id) {
+            log::warn!(
+                "private session {} is running, but its sandbox seat hold could not be released \
+                 ({error:#}); the seat stays passed over until the hold ages out or a dispatch \
+                 on it runs a command",
+                account.id.name
+            );
+        }
+    }
     // Host mirrors (#14680): populate and refresh the per-repository object
     // stores from origin under a proved read authority. Deliberately last
     // and never a gate — a mirror that cannot be proved or fetched leaves
