@@ -2158,8 +2158,10 @@ the primary clone off the default branch (observed on loom-worker-4,
 Builder and Doctor work in `.loom/worktrees/issue-<N>`.
 
 - **Agent step** = `LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH` or `LOOM_WORKSPACE` is
-  exported (set by the dispatcher). An operator's interactive session has none
-  of the three and is untouched. `LOOM_WORKSPACE` joined the pair in #16371:
+  exported (set by the dispatcher). An operator's plain interactive session has none
+  of the three and is untouched; a tmux/MOM terminal started in the primary
+  checkout exports `LOOM_WORKSPACE`, so it is an agent step and is now guarded
+  (opt out with `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0`). `LOOM_WORKSPACE` joined the pair in #16371:
   the role runner starts every tick in the workspace's primary checkout
   (`role_runner/launch.rs`: `current_dir(workspace_root)`) and exports
   `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME` into it — never

@@ -271,6 +271,14 @@ fn mixed_runtime_role_launch_is_admitted_and_pinned_before_spawn() {
 #[test]
 #[serial(loom_shared_tokens_dir_env)]
 fn invoke_sets_loom_role_env_on_admitted_spawn() {
+    invoke_sets_loom_role_env_on_admitted_spawn_body();
+}
+
+// The default-key `#[serial]` is kept on a no-arg `_body` (#9548): serial_test
+// keys are independent mutexes, so dropping it would un-serialize this against
+// every bare-`#[serial]` test that also clears `LOOM_RUNTIME*`.
+#[serial]
+fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
     let (_dir, observed) =
         admitted_spawn_recording(r#"printf '%s' "${LOOM_ROLE:-unset}" > "$OBSERVED""#);
     assert_eq!(
@@ -286,7 +294,7 @@ fn invoke_sets_loom_role_env_on_admitted_spawn() {
 /// built-in `claude` runtime — with that fixture replaced by a `/bin/sh`
 /// script that runs `snippet` with `$OBSERVED` naming a file under the root.
 /// Returns the tempdir (the caller keeps it alive) and that file's content.
-/// Callers hold the `loom_shared_tokens_dir_env` lock.
+/// Callers hold both the `loom_shared_tokens_dir_env` lock and the default `#[serial]` key.
 fn admitted_spawn_recording(snippet: &str) -> (tempfile::TempDir, String) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -376,6 +384,12 @@ impl Drop for ClearedStepMarkerEnv {
 #[test]
 #[serial(loom_shared_tokens_dir_env)]
 fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone() {
+    admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body();
+}
+
+// Same two-lock idiom as `invoke_sets_loom_role_env_on_admitted_spawn_body`.
+#[serial]
+fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body() {
     let _markers = ClearedStepMarkerEnv::new();
     let (dir, observed) = admitted_spawn_recording(
         r#"{
