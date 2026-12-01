@@ -3301,8 +3301,8 @@ regression class the epic's own Success Criteria line names; see the
 `defaults/scripts/tests/test-spawn-claude.sh` for the regression coverage.
 
 Session containers are created under the same `--memory` rule (issue #16274):
-every Codex, Claude and OpenCode session container gets `--memory <v>
---memory-swap <v>`, with `<v>` from the chain above read against the daemon's
+every Codex (host-mounted and private-clone), Claude and OpenCode session
+container gets `--memory <v> --memory-swap <v>`, with `<v>` from the chain above read against the daemon's
 effective config, so `runtimes.containment.memory` and
 `LOOM_SWEEP_CONTAINER_MEMORY` size a session exactly as they size a contained
 sweep. `--memory-swap` equals `--memory`, which denies the container swap, so
@@ -3310,7 +3310,14 @@ the cap is its real ceiling: a runaway session is OOM-killed inside its own
 cgroup instead of freezing the host. The computed share is only as tight as
 the daemon's own environment — with `LOOM_SWEEP_INFLIGHT_SWEEPS` unset there, a
 session gets the whole usable host share — so set `runtimes.containment.memory`
-on a daemon host that needs a tighter session cap.
+on a daemon host that needs a tighter session cap. A session's cap is
+visible through `docker inspect` (`HostConfig.Memory`) only: session containers
+carry no `loom.dispatch.*` label and write no `LOOM_DISPATCH_MODE` line, so the
+two bullets below describe sweep dispatch alone. A repo-tier
+`runtimes.containment.memory` does not apply when the session's workspace is a
+checkout parent rather than a repo root, and a private-clone seat is sized from
+the host tier alone; the host tier and `LOOM_SWEEP_CONTAINER_MEMORY` are the
+reliable knobs.
 
 Applied limits are surfaced two ways:
 
