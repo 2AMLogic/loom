@@ -14333,11 +14333,11 @@ deliberate and unit-pinned, so the spelling is lane-sensitive:
 | Lane | Reader | `0`, `false`, `no` | `off`, `OFF`, `FALSE`, `No`, ` 0 `, ` Off ` |
 |---|---|---|---|
 | `loom-daemon daemon-update` | `util::falsy` — whole-value, case-sensitive | fetch off (`--no-fetch`) | **`auto` — the run still fetches** |
-| daemon auto-update tick (`auto_update::native_probe`) | `env_flag::env_default_on` | artifact path off; then a **fleet host** (one with a floor store) skips the tick (#10885: never rebuilds from source), any other host takes the source fallback — which runs `daemon-update` (next row's `util::falsy` reader) | same: artifact path off, then the same skip / source fallback |
+| daemon auto-update tick (`auto_update::native_probe`) | `env_flag::env_default_on` | artifact path off; then a **fleet host** (one with a floor store) skips the tick (#10885: never rebuilds from source), any other host takes the source fallback — which runs `daemon-update` (the first row's `util::falsy` reader) with fetch off, so a source rebuild | artifact path off, then a **fleet host** skips the same way; any other host's source fallback re-enters `daemon-update`, which stays in **`auto` and still fetches** |
 | `loom-daemon release-resolve` | `env_flag::env_default_on` | `ok:false`, `artifact-fetch is disabled on this host …` | same |
 
-`off` is therefore **not an effective artifact-fetch kill switch in any lane**.
-The tick's own probe honours it, but on a non-fleet host the tick's source
+`off` is therefore **not a reliable cross-lane artifact-fetch kill switch**.
+`release-resolve` and the tick's own probe honour it, but on a non-fleet host the tick's source
 fallback is itself a `loom-daemon daemon-update` run (`loom-daemon-update.sh
 --no-restart`, environment inherited), and there `off` stays in `auto` and still
 fetches and provisions an artifact; on a fleet host the tick merely skips. A manual
@@ -14715,12 +14715,12 @@ anything about whether a newer signed binary exists.
 - **The tick's kill switch is `LOOM_DAEMON_UPDATE_FETCH`, read with the
   default-on kill-switch set** (`env_flag::env_default_on`: `0`/`false`/`no`/`off`,
   trimmed, ASCII case-insensitive — #16223). A value in that set turns the
-  artifact path off here and the tick takes the source path, under `off`, `OFF`
-  or ` 0 ` too — spellings at which `loom-daemon daemon-update` (whole-value,
-  case-sensitive `0`/`false`/`no`) stays in `auto` and still fetches. That is a
-  leak, not a contrast: on a non-fleet host the tick's source fallback is itself a
-  `daemon-update` run with the environment inherited, so under `off` it re-enters
-  `auto` and fetches (a fleet host skips instead, #10885). `0` is the
+  artifact path off here; a fleet host then skips (#10885) and any other host
+  takes the source path, under `off`, `OFF` or ` 0 ` too — spellings at which
+  `loom-daemon daemon-update` (whole-value, case-sensitive `0`/`false`/`no`)
+  stays in `auto` and still fetches. That is a leak, not a contrast: on a
+  non-fleet host the tick's source fallback is itself a `daemon-update` run with
+  the environment inherited, so under `off` it re-enters `auto` and fetches. `0` is the
   spelling that behaves identically in every lane; the per-lane table is under
   [Artifact-based self-update](#artifact-based-self-update-epic-4990-phase-3-5020).
 - **Same-version convergence is attempted once, not every tick.** Provisioning
