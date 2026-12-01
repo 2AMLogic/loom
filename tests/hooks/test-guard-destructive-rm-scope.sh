@@ -322,6 +322,53 @@ assert_allow "#15221: same call-directory rule for the function keyword form" \
     'cd /usr && function finish { rm -f local-note; }; cd /tmp && finish' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: function called under /usr resolves its relative operand there" \
     'cd /usr && finish() ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+# #15463: bash requires `;` before the `}` of a brace body, and qsplit() makes
+# that `;` a segment separator whose operator dropped the cd link before the
+# call site — so the brace-bodied spelling of the row above ALLOWED while its
+# subshell twin and the top-level `cd /usr && rm -f local-note` denied. A `}`
+# closing a definition opened on the line now restores the directory state its
+# header saw. The `;` AFTER the definition (the `;`-call rows) still breaks the
+# link exactly as before (#15169), and a call from inside the repo still allows.
+assert_deny_reason_matches "#15463: brace-bodied function called under /usr resolves its relative operand there" \
+    'cd /usr && finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword form" \
+    'cd /usr && function finish { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + parens form" \
+    'cd /usr && function finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + space before parens" \
+    'cd /usr && function finish () { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: redirection on the brace body does not hide its closing brace" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: nested brace-bodied definition keeps the call directory" \
+    'cd /usr && outer() { finish() { rm -f local-note; }; } && finish' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the shell-expanded literal repo path, like the #15221 in-repo
+# control above — a variable `cd "$REPO_ROOT"` is the unresolved-variable
+# dimension (#15221/#15224), whose top-level twin `cd "$REPO_ROOT" && rm -f x`
+# denies too.
+assert_allow "#15463: brace body defined and called from inside the repo still allows" \
+    "cd $REPO_ROOT && finish() { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: function keyword brace body inside the repo still allows" \
+    "cd $REPO_ROOT && function finish { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: a brace body on an ephemeral target still allows" \
+    'cd /usr && finish() { rm -f /tmp/x/foo; } && finish' "$REPO_ROOT"
+# The `;`-call rows keep their verdicts: the `;` AFTER the definition is a real
+# uncontinued separator and still drops the cd link (#15169).
+assert_allow "#15463: semicolon call after a brace body still allows" \
+    'cd /usr && finish() { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a function keyword brace body still allows" \
+    'cd /usr && function finish { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a brace body with a redirection still allows" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null; finish' "$REPO_ROOT"
+# Known gaps of the same family, tracked in #16191 (documented, not asserted
+# as correct — pinned so a future fix flips them deliberately, like the #9323
+# pins below). A multi-statement body loses `fname` after its first `;`, so its
+# rm is neither attributed to the function nor recorded for the call site; a
+# `}` closing a plain { …; } GROUP is not a restore point, so that `;` keeps
+# the #15169 rule.
+assert_allow "#15463 (out-of-scope pin, #16191): multi-statement brace body still allows today" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && finish' "$REPO_ROOT"
+assert_allow "#15463 (out-of-scope pin, #16191): brace GROUP close still drops the cd link (#15169 rule unchanged)" \
+    'cd /usr && { echo hi; } && finish() { rm -f local-note; } && finish' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: redirection after a quoted-space operand does not hide the real target" \
     'cd /usr && rm -f "local note" 2>/dev/null' '/usr/local note$' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: continued AND-list keeps the outer directory for the next rm" \
@@ -444,6 +491,14 @@ assert_deny_reason_matches "#15246: function keyword + spaced parens, called und
     'cd /usr && function finish( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#15246: bracketed bash name called under /usr resolves its relative operand there" \
     'cd /usr && probe[1]() ( rm -f local-note ) && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Intersection with the #15463 cd-link shape (brace body => push_fn, not a
+# subshell): the widened header spellings must keep the link across `}`.
+assert_deny_reason_matches "#15246+#15463: spaced-paren brace body keeps the cd link" \
+    'cd /usr && probe ( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: function keyword + spaced parens brace body keeps the cd link" \
+    'cd /usr && function probe( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: metacharacter name brace body keeps the cd link" \
+    'cd /usr && probe[1]() { rm -f local-note; } && probe[1]' '/usr/local-note$' "$REPO_ROOT"
 # Controls: the widened patterns still strip only OPENERS — a literal in-scope
 # target in the body allows, the same-command mktemp fast path (#6520) still
 # resolves, a word that merely contains rm stays invisible, and `((` is never

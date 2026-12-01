@@ -8651,7 +8651,7 @@ _extract_rm_targets_scan() {
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
-        sdepth = 0
+        sdepth = 0; fdepth = 0
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
         BAD = "$`*?[ \t" SQ DQ BS CDM UNRM RSM
@@ -8670,6 +8670,18 @@ _extract_rm_targets_scan() {
         sdepth++
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
         st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
+    }
+    # Save/restore the directory state around the `}` of a brace-bodied
+    # function definition (#15463). The definition runs no body statement, so
+    # the state after its closing brace is exactly what its header saw.
+    function push_fn() {
+        fdepth++
+        fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
+        fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
+    }
+    function pop_fn() {
+        curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
+        fdepth--
     }
     # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
     function track_cd(   k, arg, cls, bad, wasbroken) {
@@ -8725,6 +8737,8 @@ _extract_rm_targets_scan() {
     function scan_rm_line(line) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
+        # Only definitions opened on THIS line are closed on it (see pop_fn()).
+        fdepth = 0
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
         # newline records none: when the counts disagree the operators cannot be
@@ -8738,6 +8752,19 @@ _extract_rm_targets_scan() {
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
+            # THE `}` OF A BRACE-BODIED FUNCTION DEFINITION (#15463). Bash
+            # requires `;` (or a newline) before it, and qsplit() makes that
+            # `;` a segment separator, so the operator test above zeroed cdlink
+            # for it: a call after the definition replayed the body relative
+            # operands with no directory prefix (allow) while its top-level twin
+            # and the subshell-bodied spelling denied. A definition runs no body
+            # statement, so restore the directory state its header saw. Only a
+            # brace that closes a definition opened on this line qualifies,
+            # optionally followed by its own redirection: a `;` anywhere else,
+            # including the one AFTER the definition (`finish() { …; }; finish`)
+            # and the `}` of a plain `{ …; }` group, keeps the #15169 rule.
+            if (fdepth > 0 && (seg ~ /^\}[ \t]*$/ || seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]/))
+                pop_fn()
             # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
             # (#15221). qsplit() breaks only on ;/&/|, so `probe() { rm -f
             # "$X/y"; }` keeps the rm mid-segment behind the definition
@@ -8768,11 +8795,17 @@ _extract_rm_targets_scan() {
                 if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
                     if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) lead++
+                    else push_fn()
                     sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(]/) {
                     fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*([ \t]*\([ \t]*\))?[ \t]*[\{(].*$/, "", fname)
-                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\(/) lead++
+                    # Test the brace opener directly: a `... \(` test cannot tell
+                    # `function f() {` from `function f (` — ERE skips the
+                    # optional `()` and matches the `(` of `()` itself, reading
+                    # the brace body as a subshell (#15463).
+                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn()
+                    else lead++
                     sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^\{[ \t]/)
