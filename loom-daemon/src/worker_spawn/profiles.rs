@@ -415,6 +415,44 @@ pub fn profile_rejects_model(
     (resolved.model != model).then_some(name)
 }
 
+/// #16148: the model a native launch of `runtime` runs with, for a caller in
+/// the daemon that must name it before the child opens a span — the model
+/// profile that launch will select, read on [`select`]'s own lookup path so
+/// the two cannot disagree: `profile` is the explicitly chosen profile (a
+/// preference tap's `modelProfile`), `None` falls back exactly as the launch
+/// does (`LOOM_MODEL_PROFILE`, `runtimes.defaultModelProfile`, the bundled
+/// `zai-flash`), and a profile with no provider for this harness is not the
+/// model the harness runs.
+///
+/// `model` is the `--model` the launch was handed. With no requested profile
+/// a qualified `provider/model` is honoured verbatim by [`select`] before any
+/// lookup, so the profile does not describe the launch and this returns
+/// `None` — the caller already holds the model. Non-native runtimes return
+/// `None`: a Claude or Codex adapter runs the `--model` it was handed.
+#[must_use]
+pub fn launch_model(
+    runtime: &str,
+    profile: Option<&str>,
+    model: Option<&str>,
+    config: &Value,
+) -> Option<String> {
+    if !super::is_native(runtime) {
+        return None;
+    }
+    let env_profile = super::nonempty_env("LOOM_MODEL_PROFILE");
+    let requested = profile
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or(env_profile.as_deref());
+    // Mirror `select`'s early return (see `profile_rejects_model`).
+    if requested.is_none() && model.is_some_and(is_qualified_model) {
+        return None;
+    }
+    let (_, resolved) = lookup(requested, config).ok()?;
+    (!resolved.model.trim().is_empty() && resolved.providers.contains_key(runtime))
+        .then_some(resolved.model)
+}
+
 /// `loom-daemon validate` findings for `excludedRoles` (#11400): every entry,
 /// in configured `runtimes.modelProfiles` and in the bundled set, must name a
 /// known role. An unknown name would silently exclude nothing.
@@ -1362,6 +1400,75 @@ mod tests {
                 Some("zai-flash".to_string()),
                 "model {model:?} is not a qualified pin"
             );
+        }
+
+        if let Some(v) = saved {
+            std::env::set_var("LOOM_MODEL_PROFILE", v);
+        }
+    }
+
+    /// #16148: `launch_model` names the model a native launch runs with, on
+    /// `select`'s own lookup path — pinned here against the real `select`, so
+    /// the daemon's `loom.step.model_launched` and the child's
+    /// `loom.runtime.run` can never disagree about the launch's model.
+    #[test]
+    fn launch_model_names_what_select_launches() {
+        let _g = env_lock();
+        let saved = std::env::var_os("LOOM_MODEL_PROFILE");
+        std::env::remove_var("LOOM_MODEL_PROFILE");
+        let config = serde_json::json!({"runtimes":{"defaultModelProfile":"zai-full","modelProfiles":{
+            "zai-full": {"model": "glm-5.4", "providers": {"opencode": "zai-coding-plan"}},
+            "flash": {"model": "glm-5.4-flash", "providers": {"opencode": "zai-coding-plan"}},
+            "pi-only": {"model": "glm-5.4", "providers": {"pi": "zai"}}
+        }}});
+        let selected = |profile: Option<&str>, model: Option<&str>| {
+            select(
+                "opencode",
+                &Options {
+                    profile: profile.map(str::to_string),
+                    model: model.map(str::to_string),
+                    ..Options::default()
+                },
+                &config,
+            )
+            .ok()
+            .map(|selection| selection.model)
+        };
+
+        // A tap's profile, the configured default, and LOOM_MODEL_PROFILE.
+        for (profile, env, expected) in [
+            (Some("flash"), None, "glm-5.4-flash"),
+            (None, None, "glm-5.4"),
+            (None, Some("flash"), "glm-5.4-flash"),
+        ] {
+            if let Some(env) = env {
+                std::env::set_var("LOOM_MODEL_PROFILE", env);
+            }
+            assert_eq!(
+                launch_model("opencode", profile, None, &config).as_deref(),
+                Some(expected),
+                "profile {profile:?} env {env:?}"
+            );
+            // The launcher's own `Options::parse` lifts LOOM_MODEL_PROFILE
+            // into `--profile`, so that is what its `select` is handed.
+            assert_eq!(selected(profile.or(env), None).as_deref(), Some(expected));
+            if env.is_some() {
+                std::env::remove_var("LOOM_MODEL_PROFILE");
+            }
+        }
+        // A profile that binds another harness is not this launch's model.
+        assert_eq!(launch_model("opencode", Some("pi-only"), None, &config), None);
+        // Neither is an unknown one: the launch fails closed on its own.
+        assert_eq!(launch_model("opencode", Some("nope"), None, &config), None);
+        // With no requested profile a qualified pin is the launch itself.
+        assert_eq!(launch_model("opencode", None, Some("google/gemini"), &config), None);
+        assert_eq!(
+            launch_model("opencode", Some("flash"), Some("google/gemini"), &config).as_deref(),
+            Some("glm-5.4-flash")
+        );
+        // A Claude or Codex adapter runs the --model it was handed.
+        for runtime in ["claude", "codex"] {
+            assert_eq!(launch_model(runtime, None, None, &config), None, "{runtime}");
         }
 
         if let Some(v) = saved {
