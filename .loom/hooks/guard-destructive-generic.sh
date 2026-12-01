@@ -8810,11 +8810,12 @@ _extract_rm_targets_scan() {
             # invisible to every rm-scope check, while the same rm after any
             # earlier ; statement denied — the fail-open asymmetry #15221
             # reports. Strip a leading `name [()] {` / `name [()] (` or
-            # `function name [()] {` header (bash function names allow `-`,
-            # `.`, `:`, `/` and other non-metacharacter word chars beyond POSIX
-            # `NAME`, e.g. `loom-daemon() { ... }`) and leading `{ `/`( `
-            # openers, mirroring the cd-tracker opener strip in
-            # extract_write_targets() (#12082) and the
+            # `function name [()] {` header (the name is whatever precedes the
+            # parens as long as it holds no separator, since bash allows `-`,
+            # `.`, `:`, `/`, `!`, `[`, `#` and more beyond POSIX `NAME`, e.g.
+            # `loom-daemon() { ... }`; the parens may be spelled `( )`, #15246)
+            # and leading `{ `/`( ` openers, mirroring the cd-tracker opener
+            # strip in extract_write_targets() (#12082) and the
             # wt_write_tmp_cwd_loop_var_safe() strip (#11975) rather than
             # inventing a parser. `((` (arithmetic) is never a subshell opener;
             # `do`/`then`/`else`/`if` openers are deliberately NOT stripped
@@ -8827,23 +8828,23 @@ _extract_rm_targets_scan() {
             lead = 0   # number of subshells enclosing the command word
             fname = "" # function whose body this segment starts (its rm runs at CALL time)
             while (1) {
-                if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
-                    fname = seg; sub(/[ \t]*\(\).*$/, "", fname)
+                if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
+                    fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
                     define_fn(fname)
-                    if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
+                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) lead++
                     else push_fn()
-                    sub(/^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
+                    sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
-                else if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
-                    fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*(\(\))?[ \t]*[\{(].*$/, "", fname)
+                else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(]/) {
+                    fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*([ \t]*\([ \t]*\))?[ \t]*[\{(].*$/, "", fname)
                     define_fn(fname)
                     # Test the brace opener directly: a `... \(` test cannot tell
                     # `function f() {` from `function f (` — ERE skips the
                     # optional `()` and matches the `(` of `()` itself, reading
                     # the brace body as a subshell (#15463).
-                    if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*\{/) push_fn()
+                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn()
                     else lead++
-                    sub(/^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
+                    sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^\{[ \t]/)
                     sub(/^\{[ \t]+/, "", seg)
