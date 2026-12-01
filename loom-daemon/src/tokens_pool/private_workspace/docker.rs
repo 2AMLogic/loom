@@ -1219,12 +1219,14 @@ pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
     clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let clone_max_age = clone_max_age_secs.to_string();
+    let clone_remove_after = clone_remove_after_secs.to_string();
     let grace = grace_secs.to_string();
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     for name in auth.names() {
@@ -1241,6 +1243,8 @@ pub(super) fn seat_reclaim(
         &max_age,
         "--clone-max-age-secs",
         &clone_max_age,
+        "--clone-remove-after-secs",
+        &clone_remove_after,
         "--grace-secs",
         &grace,
     ]);
