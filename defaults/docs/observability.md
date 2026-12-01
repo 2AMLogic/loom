@@ -972,8 +972,10 @@ cadence. Two more per-account gauges ride the same pass:
 `reason` ∈ `operator_stop`, `other`), `hook_trust` (`state` ∈ `recorded`,
 `sealed`, `missing`), and the latest rate limits (`quota_used` as a 0-1
 fraction and `quota_resets_at` by `kind` ∈ `5h`, `7d`, `quota_observed_at`,
-`reset_credits`). Login and live limits come from one bounded in-container
-`codex app-server` round trip per running seat; hold, hook trust and the local
+`reset_credits`, and `reset_credit_expires_at`: when the earliest `available`
+reset credit lapses, #16308). Login, live limits and the reset-credit reading
+come from one bounded in-container `codex app-server` round trip per running
+seat; hold, hook trust and the local
 rollout snapshot are files and still export while docker is down. A source that
 cannot be read emits nothing for its field, never a false value, so a held or
 signed-out seat with weekly quota left is a join of `record{kind=hold}` or

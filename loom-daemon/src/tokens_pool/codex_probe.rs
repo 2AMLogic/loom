@@ -73,12 +73,14 @@ pub fn probe_script() -> String {
     script("{}")
 }
 
-/// [`probe_script`] for the daemon's background sampling (#15292): the
-/// rate-limit read asks Codex to leave out the per-credit detail rows, which
-/// are never kept, so only the available count crosses the wire.
+/// [`probe_script`] for the daemon's background sampling (#15292). It asks
+/// for the per-credit detail rows: the expiry of an `available` reset credit
+/// ([`SeatReading::reset_credit_expires_at`], #16308) is only in those rows.
+/// Of each row the daemon keeps that one number, when the credit is
+/// `available`; `id`, `title` and `description` are never read.
 #[must_use]
 pub fn background_probe_script() -> String {
-    script("{\"excludeResetCreditDetails\":true}")
+    probe_script()
 }
 
 fn script(rate_limit_params: &str) -> String {
@@ -190,7 +192,8 @@ pub trait ProbeTransport {
     /// (the container is missing or stopped). Spawn errors remain typed.
     fn container(&self, container: &str) -> Result<Option<ExecOutput>>;
     /// [`Self::container`] for the daemon's background sampling (#15292),
-    /// which asks for reset-credit counts without their detail rows.
+    /// which reads the reset-credit count and the earliest expiry of an
+    /// `available` credit from the same reply (#16308).
     fn container_background(&self, container: &str) -> Result<Option<ExecOutput>> {
         self.container(container)
     }
@@ -239,32 +242,45 @@ fn exec_in_container(container: &str, script: &str) -> Result<Option<ExecOutput>
     Ok(Some(out))
 }
 
-/// Probe one account, honoring ADR-0017's ownership rule.
+/// Probe one account, honoring ADR-0017's ownership rule, and keep the whole
+/// reading: the quota outcome beside the login verdict, the reset-credit
+/// count and the earliest expiry of an `available` credit, which
+/// `accounts check --live` reports (#16308).
+pub fn probe_account_reading<T: ProbeTransport + ?Sized>(
+    transport: &T,
+    name: &str,
+    profile: &Path,
+    now: DateTime<Utc>,
+) -> SeatReading {
+    let run = if session_lifecycle::is_session_managed(profile) {
+        match transport.container(&session_lifecycle::container_name(name)) {
+            Ok(Some(out)) => out,
+            Ok(None) => return SeatReading::from_outcome(ProbeOutcome::SessionUnavailable),
+            Err(err) => return SeatReading::from_outcome(session_error(&err, "inspect/exec")),
+        }
+    } else {
+        match transport.host(profile) {
+            Ok(out) => out,
+            Err(_) => return SeatReading::from_outcome(ProbeOutcome::Failed("host_probe_error")),
+        }
+    };
+    if run.unavailable {
+        return SeatReading::from_outcome(ProbeOutcome::Failed("codex_cli_unavailable"));
+    }
+    if run.timed_out {
+        return SeatReading::from_outcome(ProbeOutcome::Failed("probe_timed_out"));
+    }
+    parse_probe_replies(&run.output, now)
+}
+
+/// [`probe_account_reading`]'s quota outcome alone.
 pub fn probe_account<T: ProbeTransport + ?Sized>(
     transport: &T,
     name: &str,
     profile: &Path,
     now: DateTime<Utc>,
 ) -> ProbeOutcome {
-    let run = if session_lifecycle::is_session_managed(profile) {
-        match transport.container(&session_lifecycle::container_name(name)) {
-            Ok(Some(out)) => out,
-            Ok(None) => return ProbeOutcome::SessionUnavailable,
-            Err(err) => return session_error(&err, "inspect/exec"),
-        }
-    } else {
-        match transport.host(profile) {
-            Ok(out) => out,
-            Err(_) => return ProbeOutcome::Failed("host_probe_error"),
-        }
-    };
-    if run.unavailable {
-        return ProbeOutcome::Failed("codex_cli_unavailable");
-    }
-    if run.timed_out {
-        return ProbeOutcome::Failed("probe_timed_out");
-    }
-    parse_probe_output(&run.output, now)
+    probe_account_reading(transport, name, profile, now).outcome
 }
 
 /// Interpret the app-server's replies. Pure, for the tests.
@@ -284,16 +300,36 @@ pub struct SeatReading {
     /// `rateLimitResetCredits.availableCount` when the reply carries it,
     /// whatever the windows say. Older CLIs omit it.
     pub reset_credits: Option<u64>,
+    /// Unix seconds at which the earliest `available` reset credit expires
+    /// (#16308). `None` when no credit is `available`, none reports a usable
+    /// expiry, or the reply carries no detail rows. Read independently of
+    /// [`Self::reset_credits`].
+    pub reset_credit_expires_at: Option<i64>,
     /// The quota outcome, as `accounts check --live` reads it.
     pub outcome: ProbeOutcome,
 }
 
-/// [`parse_probe_output`] with the login verdict and reset-credit count kept.
-/// Pure, for the tests.
+impl SeatReading {
+    /// A reading whose probe established only `outcome`: no login verdict and
+    /// nothing about reset credits.
+    #[must_use]
+    pub fn from_outcome(outcome: ProbeOutcome) -> Self {
+        Self {
+            login: None,
+            reset_credits: None,
+            reset_credit_expires_at: None,
+            outcome,
+        }
+    }
+}
+
+/// [`parse_probe_output`] with the login verdict, the reset-credit count and
+/// the earliest expiry of an `available` credit kept. Pure, for the tests.
 #[must_use]
 pub fn parse_probe_replies(text: &str, now: DateTime<Utc>) -> SeatReading {
     let mut login: Option<bool> = None;
     let mut reset_credits: Option<u64> = None;
+    let mut reset_credit_expires_at: Option<i64> = None;
     let mut limits: Option<serde_json::Value> = None;
     let mut capability_absent = false;
     for line in text.lines() {
@@ -318,10 +354,11 @@ pub fn parse_probe_replies(text: &str, now: DateTime<Utc>) -> SeatReading {
                 {
                     capability_absent = code == -32600 || code == -32601;
                 } else if let Some(result) = message.get("result") {
-                    reset_credits = result
-                        .get("rateLimitResetCredits")
+                    let credits = result.get("rateLimitResetCredits");
+                    reset_credits = credits
                         .and_then(|c| c.get("availableCount"))
                         .and_then(serde_json::Value::as_u64);
+                    reset_credit_expires_at = credits.and_then(earliest_available_expiry);
                     if let Some(rl) = result.get("rateLimits") {
                         limits = Some(rl.clone());
                     }
@@ -334,8 +371,29 @@ pub fn parse_probe_replies(text: &str, now: DateTime<Utc>) -> SeatReading {
     SeatReading {
         login,
         reset_credits,
+        reset_credit_expires_at,
         outcome,
     }
+}
+
+/// The earliest `expiresAt` (Unix seconds) among the `available` reset
+/// credits of a `rateLimitResetCredits` reply (#16308). Only `status` and
+/// `expiresAt` are read: a credit's `id`, `title` and `description` never
+/// leave the reply. A credit that is not `available`, or whose `expiresAt` is
+/// not a non-negative integer, contributes nothing; no usable credit, no
+/// detail rows or a reply without `rateLimitResetCredits` gives `None`.
+fn earliest_available_expiry(credits: &serde_json::Value) -> Option<i64> {
+    let is_available = |credit: &serde_json::Value| {
+        credit.get("status").and_then(serde_json::Value::as_str) == Some("available")
+    };
+    credits
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .filter(|credit| is_available(credit))
+        .filter_map(|credit| credit.get("expiresAt").and_then(serde_json::Value::as_i64))
+        .filter(|expires_at| *expires_at >= 0)
+        .min()
 }
 
 fn quota_outcome(
@@ -368,7 +426,8 @@ fn quota_outcome(
 }
 
 /// One bounded in-container round trip for a session seat's background
-/// sampling (#15292): login, live limits and the reset-credit count from one
+/// sampling (#15292): login, live limits, the reset-credit count and the
+/// earliest expiry of an `available` credit (#16308) from one
 /// `codex app-server`. Never host-direct: the container owns the seat's
 /// `auth.json` (ADR-0017). `None` when no reading was possible (container
 /// missing or stopped, docker or the CLI unavailable, the probe timed out).
