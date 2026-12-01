@@ -109,13 +109,28 @@ impl Scope {
 /// `bin`, or `bin` alone when the launch is unscoped. Everything the caller
 /// sets afterwards — env, cwd, the prompt on stdin — is systemd-run's own and
 /// reaches the harness unchanged, because `--scope` execs in place.
+///
+/// A `bin` that does not resolve is left unwrapped too: `systemd-run` would
+/// report its own exit 1 for the missing executable, hiding the 127 the
+/// launcher's exec failure maps to (a scope has nothing to contain when
+/// nothing launches).
 pub(crate) fn command_for(prefix: Option<&[OsString]>, bin: &Path) -> Command {
-    let Some([runner, rest @ ..]) = prefix else {
+    let Some([runner, rest @ ..]) = prefix.filter(|_| resolves(bin)) else {
         return Command::new(bin);
     };
     let mut command = Command::new(runner);
     command.args(rest).arg(bin);
     command
+}
+
+/// Whether `bin` names an existing file: a path as given, a bare name by
+/// searching `PATH` as `exec` would.
+fn resolves(bin: &Path) -> bool {
+    if bin.components().count() > 1 || bin.is_absolute() {
+        return bin.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
 }
 
 /// A host with a user manager: resolve the policy, then probe what systemd
@@ -339,13 +354,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_bin_is_never_wrapped() {
+        let prefix = systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None);
+        let missing = command_for(Some(&prefix), Path::new("/nonexistent/loom-missing-bin"));
+        assert_eq!(missing.get_program(), "/nonexistent/loom-missing-bin");
+        assert_eq!(missing.get_args().count(), 0);
+        let bare = command_for(Some(&prefix), Path::new("loom-no-such-harness-bin"));
+        assert_eq!(bare.get_program(), "loom-no-such-harness-bin");
+    }
+
+    #[test]
     fn command_for_prefixes_the_bin_or_stands_it_alone() {
         let plain = command_for(None, Path::new("opencode"));
         assert_eq!(plain.get_program(), "opencode");
         assert_eq!(plain.get_args().count(), 0);
 
         let prefix = systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None);
-        let wrapped = command_for(Some(&prefix), Path::new("opencode"));
+        let exe = std::env::current_exe().unwrap();
+        let wrapped = command_for(Some(&prefix), &exe);
         assert_eq!(wrapped.get_program(), "systemd-run");
         assert_eq!(
             strings(wrapped.get_args()),
@@ -356,7 +382,7 @@ mod tests {
                 "-p",
                 "OOMPolicy=continue",
                 "--",
-                "opencode"
+                exe.to_str().unwrap()
             ]
         );
     }
