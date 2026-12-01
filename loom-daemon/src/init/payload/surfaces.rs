@@ -223,6 +223,19 @@ pub(super) fn records_ownership(path: &str) -> bool {
     })
 }
 
+/// May the manifest prune drop `path` from `installed_files` once its file
+/// is gone and the payload no longer ships it (#16309)? The surfaces a resync
+/// records ownership of, less two it never prunes an already-absent entry of,
+/// as in `resync-installed.sh`'s prune: a marker-gated skill, whose proof of
+/// being Loom's (the marker) went with the file, and a re-rendered guide,
+/// which the shell prune leaves to a reinstall.
+pub(super) fn manifest_prune_eligible(path: &str) -> bool {
+    records_ownership(path)
+        && !EXTRA_SURFACES.iter().any(|s| {
+            matches!(s.rule, Rule::MarkerGatedSkills | Rule::DatedGuide) && within(path, s.path)
+        })
+}
+
 /// The names `path` can be pinned under in `.loom/resync-ignore`: itself, and
 /// the report-relative form `resync-installed.sh` prints and documents for
 /// the two surfaces whose form is not a plain `.loom/` strip
