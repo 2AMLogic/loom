@@ -66,9 +66,16 @@ check() {   # <description> <expected> <actual>
 # ordinary characters and backslash pairs, never `]` -- is followed by a bare
 # `/`. Written for `grep -E`, one line at a time: an awk regex literal cannot
 # span lines.
-INTRO='(~|sub\(|gsub\()[[:space:]]*/'
-BODY='([^/\\]|\\.|\[[^]]*\])*\[([^]/\\]|\\.)*[^]/\\]/'
-BAD_LITERAL="${INTRO}${BODY}"
+#
+# Positions: after `~`, or after the `(` / `,` that opens a regex argument
+# (`sub(/`, `gsub(/`, `match($0, /`, `split(s, a, /`); a `/` there is never
+# division. The open bracket may be `[` or `[^`, its content may include POSIX
+# classes (`[:alpha:]`), and a bare `/` directly after the `[`, `[^` or a class
+# counts.
+ITEM='(\[:[a-z]+:\]|[^]/\\]|\\.)'
+INTRO='(~|[(,])[[:space:]]*/'
+BODY='([^/\\[]|\\.|\[\^?'"${ITEM}"'*\])*'
+BAD_LITERAL="${INTRO}${BODY}"'\[\^?'"${ITEM}"'*/'
 
 echo ""
 echo -e "=== Testing guard-destructive.sh awk portability (static) ==="
@@ -85,11 +92,28 @@ cat >"$FIXTURE/fixture.awk" <<'EOF'
 EOF
 check "the pattern finds the bracketed-/ literal that broke the macOS leg (#16172)" \
     "2" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/fixture.awk" || true)"
+# One form per line, each rejected by the one-true-awk on its own (Judge, #16297),
+# so each line must match by itself.
+cat >"$FIXTURE/forms.awk" <<'EOF'
+    $0 ~ /[/ab]/
+    $0 ~ /[^/ab]/
+    $0 ~ /[[:alpha:]/]/
+    match($0, /[a/b]/)
+    split($0, a, /[a/b]/)
+EOF
+check "the pattern finds a bare / right after [, after [^, after a POSIX class, and in match()/split() literals" \
+    "5" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/forms.awk" || true)"
 cat >"$FIXTURE/fixed.awk" <<'EOF'
                     if (seg ~ /^[A-Za-z0-9_.\/+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) lead++
                     sub(/^function[ \t]+[A-Za-z0-9_.\/+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
                     if (x ~ /a[0-9]+\/b/) y++
                     if (x ~ /^\/usr\/local\//) z++
+                    if ($0 ~ /[\/ab]/) y++
+                    if ($0 ~ /[^\/ab]/) y++
+                    if ($0 ~ /[[:alpha:]\/]/) y++
+                    if (match($0, /[a\/b]/)) y++
+                    n = split($0, a, /[a\/b]/)
+                    if ($0 ~ /[[:alpha:]]\/x/) y++
 EOF
 check "and accepts the escaped form, a bracket that closes before the slash, and escaped slashes outside brackets" \
     "0" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/fixed.awk" || true)"
