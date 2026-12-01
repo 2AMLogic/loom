@@ -202,27 +202,9 @@ pub fn usage_limit_reset_in(region: &str) -> Option<DateTime<Utc>> {
     })
 }
 
-/// [`usage_limit_reset_in`], scoped to the caller's own dispatch region — the
-/// text from the **last** occurrence of `anchor` onward.
-///
-/// The same region discipline `parse_terminal_result_after` and
-/// `api_keys_pool::ingest` already apply, and for the same reason: one sweep or
-/// role tick must never be attributed a horizon printed by an earlier run
-/// sharing the same log file.
-#[must_use]
-pub fn usage_limit_reset_after(contents: &str, anchor: &str) -> Option<DateTime<Utc>> {
-    usage_limit_reset_in(&contents[contents.rfind(anchor)?..])
-}
-
-/// The horizon as a Unix timestamp, ready for
-/// `health::record_terminal_for_class_with_reset_at`.
-#[must_use]
-pub fn usage_limit_reset_epoch_after(contents: &str, anchor: &str) -> Option<u64> {
-    u64::try_from(usage_limit_reset_after(contents, anchor)?.timestamp()).ok()
-}
-
 /// The one entry point a dispatch surface should call: the reset horizon for
-/// `category`, or `None` when this failure is not an exhaustion at all.
+/// `category` read from `region` — the caller's own already-bounded dispatch
+/// section — or `None` when this failure is not an exhaustion at all.
 ///
 /// **The classification gate lives here, not at each call site.** It is the
 /// property that makes module-docs point 1 true — the adapter's own
@@ -230,16 +212,11 @@ pub fn usage_limit_reset_epoch_after(contents: &str, anchor: &str) -> Option<u64
 /// is held, and the transcript is consulted only to refine *when* that hold
 /// ends. Both dispatch surfaces (`sweep_registry` and `role_runner`) call this
 /// rather than the raw scanner so neither can drift from that rule.
-#[must_use]
-pub fn exhaustion_reset_horizon(
-    contents: &str,
-    anchor: &str,
-    category: TerminalClassification,
-) -> Option<u64> {
-    exhaustion_reset_horizon_in(&contents[contents.rfind(anchor)?..], category)
-}
-
-/// The provider reset time from an already bounded dispatch section.
+///
+/// Bounding the region is the caller's job (#15491 retired the unbounded
+/// `*_after` readers): `sweep_registry::dispatch_terminal_result` returns the
+/// section beside the result, and `role_runner::model_resolution::role_log_section`
+/// is the role tick's.
 pub(crate) fn exhaustion_reset_horizon_in(
     region: &str,
     category: TerminalClassification,

@@ -5,8 +5,9 @@
 //!
 //! The vocabulary is the sweep `failure_class`'s wherever the two describe
 //! the same shape, because the same classifiers read the same adapter
-//! output: a role tick's own region of `role-<role>.log` (everything after
-//! its `tick_anchor`) is the counterpart of a sweep's newest dispatch region.
+//! output: a role tick's own region of `role-<role>.log` (from its
+//! `tick_anchor` header to the next tick's header) is the counterpart of a
+//! sweep's newest dispatch region.
 //!
 //! | Class | Observed |
 //! |---|---|
@@ -137,8 +138,11 @@ pub(super) fn hook_denied() -> RoleFailure {
     )
 }
 
-/// A child that exited unsuccessfully, read against this tick's own region
-/// of its role log (`full_log` is the whole append-only file).
+/// A child that exited unsuccessfully, read against this tick's own section
+/// of its role log (`full_log` is the whole append-only file): from its
+/// `tick_anchor` header to the next tick's header, so a later tick's record
+/// or sentinel classifies nothing here (#15491). An empty or absent anchor
+/// keeps the whole-log fallback of `failure_sentinel::tick_region`.
 pub(super) fn exited(
     status: std::process::ExitStatus,
     full_log: &str,
@@ -151,8 +155,9 @@ pub(super) fn exited(
         };
         return RoleFailure::new("killed-by-signal", None, &message);
     };
-    let region = super::super::failure_sentinel::tick_region(full_log, tick_anchor);
-    let adapter = sweep_registry::parse_terminal_result_after(full_log, tick_anchor)
+    let section = super::super::model_resolution::role_log_section(full_log, tick_anchor);
+    let adapter = section
+        .and_then(sweep_registry::parse_terminal_result_in)
         .map(|result| result.category);
     let message = match adapter {
         Some(category) => format!(
@@ -161,6 +166,8 @@ pub(super) fn exited(
         ),
         None => format!("role child exited with code {code}"),
     };
+    let region = section
+        .unwrap_or_else(|| super::super::failure_sentinel::tick_region(full_log, tick_anchor));
     RoleFailure::new(classify_exit(region, adapter, code), Some(code), &message)
 }
 

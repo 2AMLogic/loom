@@ -1391,7 +1391,9 @@ and `# CLAUDE_CLI_START` records remain supported.
 
 `spawn-codex.sh` and `spawn-generic.sh` emit one more line to stderr right
 before exiting: a strict, exact-arity terminal-feedback record consumed by
-`sweep_registry::crash_signals::parse_terminal_result_after` (never by the
+`sweep_registry::crash_signals::parse_terminal_result_in` over the dispatch's
+own bounded log region — `dispatch_terminal_result` for a sweep,
+`role_runner::model_resolution::role_log_section` for a role tick (never by the
 Claude runtime — `tokens_pool::health` is Codex/generic-only, see that
 module's header comment).
 
