@@ -61,7 +61,8 @@ concurrency:
 # On 2026-09-26 it held 14.7 GB, and PR caches were evicting each other within
 # minutes, so a PR's own saves bought nothing but churn. main-only saves make
 # the cache one deterministic mechanism: every PR restores main's entry for
-# that job.
+# that job. rust-cache-prune.yml (#16319) deletes the superseded generation
+# each Cargo.lock change leaves behind, after every CI run on main.
 # Test and dev builds keep line numbers in backtraces but drop the rest of
 # the DWARF debug info (#9065). Measured on 4 cores, `nextest --no-run`
 # (PR #9070): rebuild + relink of every test binary 55s -> 37s, cold build
