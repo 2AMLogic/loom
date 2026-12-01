@@ -5448,14 +5448,30 @@ resolve_primary_mutations() {
         return ne
     }
 
-    # t with the characters from..to replaced by blanks. The segment scan
-    # must not see inside a substitution body: pcm_text scans the body as
-    # text of its own, in the scope it runs in.
-    function pcm_blank(t, from, to,    out, i) {
+    # t with the characters from..to replaced by blanks, built by doubling so
+    # a multi-KB single-line body stays O(log n) in mawk/BSD awk (#16138). The
+    # segment scan must not see inside a substitution body: pcm_text scans the
+    # body as text of its own, in the scope it runs in.
+    function pcm_blank(t, from, to,    out, chunk, n) {
         if (to < from) return t
-        out = substr(t, 1, from - 1)
-        for (i = from; i <= to; i++) out = out " "
-        return out substr(t, to + 1)
+        n = to - from + 1
+        out = ""; chunk = " "
+        while (length(out) < n) {
+            if (length(out) + length(chunk) <= n) { out = out chunk; chunk = chunk chunk }
+            else chunk = substr(chunk, 1, n - length(out))
+        }
+        return substr(t, 1, from - 1) out substr(t, to + 1)
+    }
+
+    # Trim leading and trailing spaces/tabs by walking from the ends. An
+    # unanchored `sub(/[ \t]+$/, "", seg)` scans from every byte of the blank
+    # run pcm_blank just placed inside `$(...)` to the closing `)` (#16138).
+    function pcm_trim(s,    a, b, c) {
+        a = 1; b = length(s)
+        while (a <= b && ((c = substr(s, a, 1)) == " " || c == "\t")) a++
+        if (a > b) return ""
+        while (b > a && ((c = substr(s, b, 1)) == " " || c == "\t")) b--
+        return (a == 1 && b == length(s)) ? s : substr(s, a, b - a + 1)
     }
 
     # A context is the state of one shell environment: the cwd at each open
@@ -5868,8 +5884,7 @@ resolve_primary_mutations() {
         k = 1
         for (i = 1; i <= n; i++) {
             hi = (i < n) ? so[i + 1] : length(t) + 1
-            seg = segs[i]
-            sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
+            seg = pcm_trim(segs[i])
             if (seg == "") continue
             # Keep a trailing operator across physical lines, including blanks.
             before = next_op
