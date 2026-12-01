@@ -498,7 +498,7 @@ It runs in three places, with one pattern list:
 
 | Where | Mode | Covers |
 |---|---|---|
-| `guard-loom-workflow.sh` (PreToolUse, every Loom repo) | `--for-command` | `git … commit`: everything the command could stage, including untracked files, since the hook runs before the command's own `git add`. `git … push`: every commit no remote-tracking ref has. |
+| `guard-loom-workflow.sh` (PreToolUse, every Loom repo, tag `loom:secret-scan`) | `--for-command` | `git … commit`: everything the command could stage, including untracked files, since the hook runs before the command's own `git add`. `git … push`: every commit no remote-tracking ref has. |
 | `.githooks/pre-commit`, `.githooks/pre-push` (this repo) | `--staged`, `--pre-push` | Commits made outside a Claude session. Needs `core.hooksPath=.githooks`. |
 | CI `Daemon Checks` → `Secret Scan` | `--range <base>..<head>` | Every PR, and every push to `main`, including one that bypassed the PR rules. |
 
@@ -547,8 +547,10 @@ loom-daemon role-tool-policy check [ROLE] --roles-dir <dir> --workspace <dir> --
 `ROLE` defaults to `$LOOM_ROLE`, with the daemon dispatch aliases resolved
 (`sweep-lifecycle` and `development-worker` map to builder, `pr-fixer` to
 doctor). Exit 0 allows. Exit 1 denies, with a reason on stdout that starts
-`BLOCKED [role-tool-policy]`. The matcher is a small shell lexer in
-`loom-daemon/src/role_tool_policy/command_match.rs`, unit-tested per capability:
+`BLOCKED [role-tool-policy]`; `guard-loom-workflow.sh` carries that verdict as
+a Bash PreToolUse denial (tag `loom:role-tool-policy`). The matcher is a small
+shell lexer in `loom-daemon/src/role_tool_policy/command_match.rs`,
+unit-tested per capability:
 
 | Capability | Denied when |
 |---|---|
@@ -1446,7 +1448,7 @@ In a repo that is **not** Loom's own source tree, `.loom/hooks|scripts|roles|doc
 The guard denies such a write on **both** `PreToolUse` matchers, so being denied on one is not an invitation to retry on the other:
 
 - **`Edit|Write`** — `guard-worktree-paths.sh`, on the resolved `file_path`.
-- **`Bash`** — `guard-loom-workflow.sh`, on the same write idioms `guard-destructive-generic.sh`'s write-confinement category already handles: `>`/`>>` redirection, `tee`, `sed -i`, and the destination of `cp`/`mv`. Reads (`cat`, `grep`), and *running* an installed script, are never matched.
+- **`Bash`** — `guard-loom-workflow.sh` (tag `loom:installed-file-write`), on the same write idioms `guard-destructive-generic.sh`'s write-confinement category already handles: `>`/`>>` redirection, `tee`, `sed -i`, and the destination of `cp`/`mv`. Reads (`cat`, `grep`), and *running* an installed script, are never matched.
 
 The deny message names the only two valid dispositions, with the concrete paths already substituted in: **upstream it** (a PR against `2AMLogic/loom`'s matching `defaults/<path>`, which returns here via the normal `chore: resync installed Loom surfaces` commit), or **pin it** (add the path to `.loom/resync-ignore`). A path already pinned there is **never denied** — the pin is the repo declaring the file its own, and denying it would block the very remedy the guard recommends.
 
