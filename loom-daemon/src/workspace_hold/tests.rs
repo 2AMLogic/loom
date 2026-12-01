@@ -624,12 +624,110 @@ fn the_role_runner_skips_held_roots_and_logs_once_per_change() {
 
 #[test]
 fn the_work_finder_cause_tokens_round_trip() {
-    for kind in [HoldKind::InstallIncompatible, HoldKind::DaemonTooOld] {
+    for kind in [
+        HoldKind::InstallIncompatible,
+        HoldKind::DaemonTooOld,
+        HoldKind::LinkRootMissing,
+    ] {
         let cause = kind.halt_cause();
         assert_eq!(HaltCause::from_wire(cause.as_str()), Some(cause));
     }
     assert_eq!(HoldKind::InstallIncompatible.halt_cause().as_str(), "install_incompatible");
     assert_eq!(HoldKind::DaemonTooOld.halt_cause().as_str(), "daemon_too_old");
+    assert_eq!(HoldKind::LinkRootMissing.as_str(), "link-root-missing");
+    assert_eq!(HoldKind::LinkRootMissing.halt_cause().as_str(), "link_root_missing");
+}
+
+/// #16408: a workspace whose checkout is a linked install with no link root
+/// on this host is held for that, ahead of the version holds on either copy,
+/// because it is the one a person has to fix. A roll demand another copy
+/// raises still stands. The root appearing clears it, and a W4 that was
+/// under it decides from then on, on a new clock.
+#[test]
+fn a_missing_link_root_outranks_the_version_holds_and_keeps_their_demand() {
+    let missing = || {
+        Finding::link_root_missing(
+            ".loom/scripts is a symlink to /opt/agent-tools/loom/stable/scripts, and \
+             /opt/agent-tools does not exist on this host"
+                .into(),
+        )
+    };
+    let mut holds = Holds::default();
+    let a = "/nonexistent/a";
+    let events = holds.step(&[obs(a, w4("0.19.950"), missing())], v(RUNNING), t0(), ALERT_AFTER);
+    assert_eq!(events.iter().map(|e| e.event).collect::<Vec<_>>(), ["set"]);
+    let hold = holds.holds().remove(Path::new(a)).unwrap();
+    assert_eq!((hold.kind, hold.copy), (HoldKind::LinkRootMissing, HeldCopy::Checkout));
+    assert!(hold
+        .detail
+        .contains("/opt/agent-tools does not exist on this host"));
+    assert_eq!(
+        holds.demand().map(|d| d.version),
+        Some("0.19.950".to_string()),
+        "W4's demand stands"
+    );
+
+    // Held again the same way: same clock, nothing announced.
+    let events =
+        holds.step(&[obs(a, w4("0.19.950"), missing())], v(RUNNING), t0() + mins(5), ALERT_AFTER);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(holds.holds().get(Path::new(a)).unwrap().since, t0());
+
+    // A read failure on the default branch keeps the hold on what it was.
+    let events = holds.step(
+        &[obs(a, Finding::unknown(), missing())],
+        v(RUNNING),
+        t0() + mins(10),
+        ALERT_AFTER,
+    );
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(holds.holds().get(Path::new(a)).unwrap().kind, HoldKind::LinkRootMissing);
+
+    // The root is provisioned: the checkout is clear, and W4 decides now.
+    let events = holds.step(
+        &[obs(a, w4("0.19.950"), Finding::clear())],
+        v(RUNNING),
+        t0() + mins(15),
+        ALERT_AFTER,
+    );
+    assert_eq!(events.iter().map(|e| e.event).collect::<Vec<_>>(), ["set"]);
+    let hold = holds.holds().remove(Path::new(a)).unwrap();
+    assert_eq!(
+        (hold.kind, hold.copy, hold.since),
+        (HoldKind::DaemonTooOld, HeldCopy::DefaultBranch, t0() + mins(15))
+    );
+    assert_eq!(holds.demand().map(|d| d.version), Some("0.19.950".to_string()));
+}
+
+/// #16408: the missing link root refuses every dispatch path with the typed
+/// error, and the refusal names the path and how it clears. No copy of it
+/// is ever a roll demand or a guessed one.
+#[test]
+fn a_missing_link_root_refusal_names_the_path_and_the_remedy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut missing = hold(HoldKind::LinkRootMissing);
+    missing.copy = HeldCopy::Checkout;
+    missing.detail = ".loom/scripts is a symlink to /opt/agent-tools/loom/stable/scripts, and \
+         /opt/agent-tools does not exist on this host"
+        .into();
+    assert_eq!(missing.describe(), "link-root-missing, checkout copy");
+    set_for_test(dir.path(), Some(missing));
+
+    let err = guard(dir.path()).expect_err("held");
+    assert_eq!(err.kind, HoldKind::LinkRootMissing);
+    let text = err.to_string();
+    assert!(text.contains("link-root-missing"), "{text}");
+    assert!(text.contains("/opt/agent-tools does not exist on this host"), "{text}");
+    assert!(text.contains("once that path exists on this host"), "{text}");
+    assert!(text.contains("`force` does not override"), "{text}");
+    assert!(refuse_role_start(dir.path(), "champion"), "the idle edge is refused too");
+    assert_eq!(hold_log_level(HoldKind::LinkRootMissing), log::Level::Warn);
+    let found = Finding::link_root_missing("x".into());
+    assert_eq!((found.demand, found.guessed), (None, false));
+
+    set_for_test(dir.path(), None);
+    assert!(guard(dir.path()).is_ok());
+    assert!(!refuse_role_start(dir.path(), "champion"));
 }
 
 /// The work finder's per-root pre-filter: the held workspace is held with the
@@ -655,6 +753,13 @@ async fn the_work_finder_holds_only_the_held_root_and_names_the_cause() {
     set_for_test(held_dir.path(), Some(hold(HoldKind::InstallIncompatible)));
     let (_, causes, _) = preflight_held_causes_per_root(&pool, &roots, t0());
     assert_eq!(causes[0], Some(HaltCause::InstallIncompatible));
+
+    // #16408: a checkout with no link root on this host, named the same way.
+    set_for_test(held_dir.path(), Some(hold(HoldKind::LinkRootMissing)));
+    let (held, causes, probes) = preflight_held_causes_per_root(&pool, &roots, t0());
+    assert!(held[0]);
+    assert_eq!(causes[0], Some(HaltCause::LinkRootMissing));
+    assert!(!probes.contains(&roots[0]), "no recovery probe into a held workspace");
 
     set_for_test(held_dir.path(), None);
     let (_, causes, _) = preflight_held_causes_per_root(&pool, &roots, t0());
