@@ -361,6 +361,7 @@ tests/install/test-setup-branch-protection-required-checks.sh
 tests/install/test-setup-repository-settings-merge-method.sh
 tests/install/test-uninstall-clean-preserves-unmanaged-hooks.sh
 tests/install/test-uninstall-labels-block.sh
+tests/install/test-uninstall-linked-mode.sh
 tests/install/test-uninstall-preserve-siblings.sh
 tests/install/test-uninstall-settings-permissions.sh
 tests/install/test-uninstall-shim-cleanup.sh

@@ -495,6 +495,211 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Case 7: linked installs (issue #16391). A managed directory delivered as a
+# symlink is recorded in install-metadata.json "installed_links" rather than
+# as files. generate must succeed on an EMPTY installed_files and write an
+# optional "links" map; verify must require each link to be a symlink, point
+# where it was recorded to point, and not dangle -- and copy-mode manifests
+# must not gain a "links" key at all.
+# ---------------------------------------------------------------------------
+echo "Case 7: linked installs -- installed_links generate/verify (#16391)"
+
+# seed_linked_repo — a linked consumer: .loom/docs and .loom/scripts are live
+# symlinks into a host tree holding files Loom ships; installed_files is
+# EMPTY; both links are recorded with their literal readlink targets. CLAUDE.md
+# links to the symlinked DIRECTORY .loom/docs -- the shape resolve_link_target
+# needs `find -L` for (find reports a symlink starting point as type l and
+# descends into nothing without it). Prints the repo path.
+seed_linked_repo() {
+    local tmp host
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/loom-vlinked.XXXXXX")
+    host=$(mktemp -d "${TMPDIR:-/tmp}/loom-vlinked-host.XXXXXX")
+    (
+        cd "$tmp" || exit 1
+        git init -q .
+        git config user.email "test@example.com"
+        git config user.name "Test"
+        mkdir -p .loom "$host/docs" "$host/scripts"
+        echo "shipped doc, delivered through the link" > "$host/docs/build-gate.md"
+        echo "#!/usr/bin/env bash" > "$host/scripts/kept.sh"
+        ln -s "$host/docs" .loom/docs
+        ln -s "$host/scripts" .loom/scripts
+        printf '# top\n\n<!-- BEGIN LOOM ORCHESTRATION -->\nsee [docs](.loom/docs)\n<!-- END LOOM ORCHESTRATION -->\n' > CLAUDE.md
+        cat > .loom/install-metadata.json <<EOF
+{
+  "loom_version": "0.10.9",
+  "loom_commit": "deadbee",
+  "installed_files": [],
+  "installed_links": [
+    {"path": ".loom/docs", "target": "$host/docs"},
+    {"path": ".loom/scripts", "target": "$host/scripts"}
+  ]
+}
+EOF
+    )
+    echo "$tmp"
+}
+
+# 7a: intact linked fixture. generate succeeds with zero files and records
+# both links with their literal readlink targets; verify is clean in both
+# modes; check-links resolves the symlinked directory target.
+echo "Case 7a: intact linked fixture"
+REPO=$(seed_linked_repo)
+HOST_DOCS=$(readlink "$REPO/.loom/docs")
+GEN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" generate 2>&1 )
+assert_eq "0" "$?" "Case 7a: generate succeeds on an EMPTY installed_files when links are recorded"
+assert_not_contains "$GEN_OUT" "falling back to legacy directory walk" "Case 7a: no legacy-walk warning for a linked consumer"
+MANIFEST=$(cat "$REPO/.loom/manifest.json")
+assert_contains "$MANIFEST" '"file_count": 0' "Case 7a: manifest records zero files"
+assert_contains "$MANIFEST" '"links": {' "Case 7a: manifest carries a links map"
+assert_contains "$MANIFEST" '".loom/docs": {' "Case 7a: links map names the managed directory"
+assert_contains "$MANIFEST" "\"target\": \"$HOST_DOCS\"" "Case 7a: links map records the literal readlink target"
+TESTS_RUN=$((TESTS_RUN + 1))
+if echo "$MANIFEST" | jq -e '.links | length == 2' >/dev/null 2>&1; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    echo -e "  ${GREEN}PASS${NC}: Case 7a: manifest is well-formed JSON with exactly two links"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    echo -e "  ${RED}FAIL${NC}: Case 7a: manifest links map malformed (expected 2 entries)"
+fi
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "0" "$?" "Case 7a: verify exit 0 on an intact linked fixture"
+HUMAN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify 2>&1 )
+assert_contains "$HUMAN_OUT" "ALL FILES MATCH" "Case 7a: human output reports a clean linked install"
+JSON_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --json 2>&1 )
+assert_contains "$JSON_OUT" '"status": "ok"' "Case 7a: json status ok"
+assert_contains "$JSON_OUT" '"links": []' "Case 7a: json links array empty when every link is intact"
+rm -rf "$REPO"
+
+# 7b: a dangling link (the host version was retired) is drift.
+echo "Case 7b: dangling managed link"
+REPO=$(seed_linked_repo)
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+HOST_SCRIPTS=$(readlink "$REPO/.loom/scripts")
+rm -rf "$HOST_SCRIPTS"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "1" "$?" "Case 7b: dangling link -> verify exit 1 (EXIT_DRIFT)"
+HUMAN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify 2>&1 )
+assert_contains "$HUMAN_OUT" ".loom/scripts: dangling (target does not exist)" "Case 7b: human output names the dangling link"
+assert_contains "$HUMAN_OUT" "DRIFT DETECTED" "Case 7b: reported as drift"
+JSON_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --json 2>&1 )
+assert_contains "$JSON_OUT" '"status": "drift"' "Case 7b: json status is drift"
+assert_eq "1" "$(echo "$JSON_OUT" | jq '(.links // []) | length' 2>/dev/null || echo '?')" "Case 7b: json links array lists exactly the broken link"
+assert_eq ".loom/scripts" "$(echo "$JSON_OUT" | jq -r '.links[0].path' 2>/dev/null || echo '?')" "Case 7b: json links entry names the path"
+assert_contains "$JSON_OUT" "dangling" "Case 7b: json links entry names the problem"
+rm -rf "$REPO"
+
+# 7c: a repointed link (now points somewhere else than recorded) is drift.
+echo "Case 7c: repointed managed link"
+REPO=$(seed_linked_repo)
+OTHER=$(mktemp -d "${TMPDIR:-/tmp}/loom-vlinked-other.XXXXXX")
+mkdir -p "$OTHER/docs"; echo "other" > "$OTHER/docs/x.md"
+rm "$REPO/.loom/docs"; ln -s "$OTHER/docs" "$REPO/.loom/docs"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "1" "$?" "Case 7c: repointed link -> verify exit 1 (EXIT_DRIFT)"
+HUMAN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify 2>&1 )
+assert_contains "$HUMAN_OUT" ".loom/docs: repointed (readlink target differs)" "Case 7c: human output names the repointed link"
+JSON_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --json 2>&1 )
+assert_eq "$OTHER/docs" "$(echo "$JSON_OUT" | jq -r '.links[] | select(.path == ".loom/docs") | .actual_target' 2>/dev/null || echo '?')" "Case 7c: json reports where it actually points now"
+rm -rf "$REPO" "$OTHER"
+
+# 7d: a deleted link is drift -- and still drift when only install-metadata.json
+# remembers it (manifest not yet regenerated).
+echo "Case 7d: missing managed link"
+REPO=$(seed_linked_repo)
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+rm "$REPO/.loom/docs"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "1" "$?" "Case 7d: deleted link -> verify exit 1 (EXIT_DRIFT)"
+HUMAN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify 2>&1 )
+assert_contains "$HUMAN_OUT" ".loom/docs: missing (no symlink on disk)" "Case 7d: human output names the missing link"
+rm -rf "$REPO"
+
+# 7e: a link replaced by a REAL directory is drift (the consumer silently fell
+# back to copy mode under a linked manifest).
+echo "Case 7e: managed link replaced by a real directory"
+REPO=$(seed_linked_repo)
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+rm "$REPO/.loom/docs"; mkdir -p "$REPO/.loom/docs"; echo "local" > "$REPO/.loom/docs/x.md"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "1" "$?" "Case 7e: real directory where a link was recorded -> verify exit 1"
+HUMAN_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify 2>&1 )
+assert_contains "$HUMAN_OUT" ".loom/docs: replaced by a real path (no longer a symlink)" "Case 7e: human output says it is no longer a symlink"
+rm -rf "$REPO"
+
+# 7f: transition manifest -- an installed_files entry that sits beneath a
+# now-symlinked directory is never hashed into this repo's manifest (that
+# would read the host install's copy), and verify does not flag it.
+echo "Case 7f: installed_files entry behind a managed link"
+REPO=$(seed_linked_repo)
+HOST_DOCS=$(readlink "$REPO/.loom/docs")
+cat > "$REPO/.loom/install-metadata.json" <<EOF
+{
+  "loom_version": "0.10.9",
+  "loom_commit": "deadbee",
+  "installed_files": [".loom/docs/build-gate.md","CLAUDE.md"],
+  "installed_links": [{"path": ".loom/docs", "target": "$HOST_DOCS"}]
+}
+EOF
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+assert_eq "0" "$?" "Case 7f: generate succeeds on a transition manifest"
+MANIFEST=$(cat "$REPO/.loom/manifest.json")
+assert_not_contains "$MANIFEST" '".loom/docs/build-gate.md"' "Case 7f: a file behind the link is not hashed into the manifest"
+assert_contains "$MANIFEST" '"CLAUDE.md"' "Case 7f: regular files beside the link are still tracked"
+assert_contains "$MANIFEST" '"links": {' "Case 7f: the link is recorded"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
+assert_eq "0" "$?" "Case 7f: verify exit 0 (entry behind the link is neither hashed nor reported uninstalled)"
+rm -rf "$REPO"
+
+# 7g: copy mode is unchanged -- no "links" key appears in a copy-mode manifest,
+# and verify --json reports an empty links array.
+echo "Case 7g: copy-mode manifest has no links key"
+REPO=$(seed_repo)
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+assert_not_contains "$(cat "$REPO/.loom/manifest.json")" '"links"' "Case 7g: copy-mode .loom/manifest.json carries no links key"
+JSON_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --json 2>&1 )
+assert_contains "$JSON_OUT" '"links": []' "Case 7g: verify --json reports an empty links array in copy mode"
+rm -rf "$REPO"
+
+# 7h: check-links -- with an installed .md file tracked beside the links. A
+# directory target that is itself a live managed symlink resolves (the -L fix:
+# without it `find` reports the symlink starting point and descends into
+# nothing, so the link read as dangling), while a DANGLING symlinked
+# directory target is still reported. The "1 file(s) checked" count guards
+# against the check passing vacuously on an empty tracked set.
+echo "Case 7h: check-links through a managed symlink"
+REPO=$(seed_linked_repo)
+HOST_DOCS=$(readlink "$REPO/.loom/docs")
+HOST_SCRIPTS=$(readlink "$REPO/.loom/scripts")
+cat > "$REPO/.loom/install-metadata.json" <<EOF
+{
+  "loom_version": "0.10.9",
+  "loom_commit": "deadbee",
+  "installed_files": ["CLAUDE.md"],
+  "installed_links": [
+    {"path": ".loom/docs", "target": "$HOST_DOCS"},
+    {"path": ".loom/scripts", "target": "$HOST_SCRIPTS"}
+  ]
+}
+EOF
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+LINK_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" check-links 2>&1 )
+assert_eq "0" "$?" "Case 7h: a live symlinked directory target resolves (needs find -L)"
+assert_contains "$LINK_OUT" "1 file(s) checked" "Case 7h: the installed CLAUDE.md was actually checked (not a vacuous pass)"
+HOST_SCRIPTS=$(readlink "$REPO/.loom/scripts")
+rm -rf "$HOST_SCRIPTS"
+printf '# top\n\n<!-- BEGIN LOOM ORCHESTRATION -->\nsee [docs](.loom/docs) and [gone](.loom/scripts)\n<!-- END LOOM ORCHESTRATION -->\n' > "$REPO/CLAUDE.md"
+( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
+( cd "$REPO" && bash "$VERIFY_SCRIPT" check-links 2>&1 )
+assert_eq "6" "$?" "Case 7h: a dangling symlinked directory target is still a dangling link (exit 6)"
+LINK_OUT=$( cd "$REPO" && bash "$VERIFY_SCRIPT" check-links 2>&1 )
+assert_contains "$LINK_OUT" "CLAUDE.md -> .loom/scripts" "Case 7h: names the dangling directory target"
+assert_not_contains "$LINK_OUT" "CLAUDE.md -> .loom/docs" "Case 7h: the live symlinked directory target is not reported"
+rm -rf "$REPO"
+echo ""
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo "==============================="
