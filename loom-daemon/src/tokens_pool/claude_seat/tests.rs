@@ -1,4 +1,6 @@
+use super::super::session_lifecycle::ContainerState;
 use super::*;
+use anyhow::bail;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -172,6 +174,7 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     let joined = args.join("\n");
     assert!(joined.contains("/seats/alice/home:/home/loom/.claude"), "{joined}");
@@ -181,6 +184,12 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
     assert!(joined.contains("loom.workspace=/ws"), "{joined}");
     assert!(joined.contains("--cap-drop\nALL"), "{joined}");
     assert!(joined.contains("no-new-privileges"), "{joined}");
+    // Issue #16274: the seat is memory-capped, swap denied, like every
+    // session container.
+    assert!(
+        joined.contains("no-new-privileges\n--memory\n2048m\n--memory-swap\n2048m"),
+        "{joined}"
+    );
     // The token and its pool never reach the container at create time.
     for forbidden in [
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -295,6 +304,25 @@ fn a_different_workspace_than_the_running_seat_is_refused() {
 }
 
 #[test]
+fn a_crash_looping_seat_is_never_reused() {
+    let (workspace, root) = fixture(&["alice"]);
+    let lifecycle = lifecycle(workspace.path(), root.path(), None);
+    lifecycle.start("alice", None).unwrap();
+    // Docker reports `Running=true, Restarting=true` while it backs off a
+    // crashed container, and a runner is free to surface that pair as-is.
+    let mut containers = lifecycle.runner.containers.lock().unwrap();
+    let state = containers.get_mut("loom-claude-session-alice").unwrap();
+    state.running = true;
+    state.restarting = true;
+    drop(containers);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("restarting"), "{error}");
+    assert!(error.contains("--provider claude --force"), "{error}");
+    assert!(lifecycle.runner.starts.lock().unwrap().is_empty());
+    assert_eq!(lifecycle.runner.creates.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn stop_refuses_an_in_flight_exec_unless_forced_and_keeps_the_seat_registered() {
     let (workspace, root) = fixture(&["alice"]);
     let lifecycle = lifecycle(workspace.path(), root.path(), None);
@@ -364,6 +392,50 @@ fn a_runner_without_seat_support_refuses_rather_than_building_a_codex_container(
     assert!(!is_seat(root.path(), "alice"), "a failed create must not register the seat");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_home_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (workspace, seats) = fixture(&["alice", "bob"]);
+    // Another seat's home, world-readable, aliased as alice's own.
+    let other = home_dir(seats.path(), "bob");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(seat_dir(seats.path(), "alice")).unwrap();
+    std::os::unix::fs::symlink(&other, home_dir(seats.path(), "alice")).unwrap();
+    let lifecycle = lifecycle(workspace.path(), seats.path(), None);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    assert!(!is_seat(seats.path(), "alice"));
+    // `set_permissions` follows symlinks: the aliased directory keeps its mode.
+    let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (workspace, seats) = fixture(&["alice"]);
+    // A world-readable directory aliased as alice's own seat directory, one
+    // level above the state directory the mount check would refuse.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(other.path(), seat_dir(seats.path(), "alice")).unwrap();
+    let lifecycle = lifecycle(workspace.path(), seats.path(), None);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    assert!(!is_seat(seats.path(), "alice"));
+    let mode = std::fs::metadata(other.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_mount_over_the_effective_legacy_pool_is_refused() {
@@ -382,6 +454,28 @@ fn a_mount_over_the_effective_legacy_pool_is_refused() {
 }
 
 #[test]
+#[serial_test::serial]
+fn a_mount_over_an_existing_api_key_pool_is_refused() {
+    let (workspace, seats) = fixture(&["alpha", "beta"]);
+    let home = home_dir(seats.path(), "alpha");
+    std::fs::create_dir_all(&home).unwrap();
+    let ws = workspace.path();
+    let unrelated = tempfile::tempdir().unwrap();
+    std::env::set_var(
+        crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV,
+        unrelated.path().join("api-keys"),
+    );
+    // An API-key pool that does not exist holds no credential and shields nothing.
+    let absent = check_mount_sources(&home, ws, [unrelated.path()].into_iter());
+    std::fs::create_dir_all(unrelated.path().join("api-keys")).unwrap();
+    let existing = check_mount_sources(&home, ws, [unrelated.path()].into_iter());
+    std::env::remove_var(crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV);
+    assert!(absent.is_ok(), "an absent API-key pool must not shield: {absent:?}");
+    let err = existing.unwrap_err();
+    assert!(err.to_string().contains("refusing Claude seat mount"), "{err:#}");
+}
+
+#[test]
 fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
     let without_extra = claude_seat_run_args(
         "loom-claude-session-alice",
@@ -391,6 +485,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo"), PathBuf::from("/ws/other")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     assert_eq!(
         without_extra,
@@ -405,6 +500,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",
@@ -445,6 +544,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &extra,
+        Some("2048m"),
     );
     let expected_extra_label =
         format!("loom.extra-mounts={}", session_image::extra_mounts_label_json(&extra));
@@ -461,6 +561,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",

@@ -104,6 +104,7 @@ pub mod rng;
 pub mod rotation;
 pub mod round_summary;
 pub mod sandbox_seat_hold;
+pub(super) mod seat;
 pub mod select;
 pub mod session_dispatch_lock;
 pub mod session_drift_removal;

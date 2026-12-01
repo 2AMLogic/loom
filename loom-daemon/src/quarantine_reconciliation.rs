@@ -113,10 +113,7 @@ pub const RECENCY_TOLERANCE_SECS: i64 = 5;
 /// Resolve whether the startup quarantine reconciliation pass is enabled.
 #[must_use]
 pub fn reconciliation_enabled() -> bool {
-    match std::env::var(RECONCILE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(RECONCILE_ENABLED_ENV)
 }
 
 /// A `loom:blocked` issue reported by the forge, trimmed to the fields the

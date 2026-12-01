@@ -318,7 +318,8 @@ refuses because it cannot establish which worker selected a pool account.
   `LOOM_RUNTIME=agy .loom/scripts/spawn-worker.sh -p "<prompt>"` carrying a
   one-shot read-only prompt or a fixture check. Never a
   `runtimes.preference`, `runtimes.rolePreference` or `runtimes.roleDraw`
-  entry naming `agy`.
+  entry naming `agy`. This launch journals no usage span (#16206); "Usage
+  records" below says why and names the launch that does.
 - **Version pin**: a pin is a **recorded build** — the archive URL and the
   release manifest's `sha512` for one build — because the vendor channel is
   latest-only: the installer takes only `--dir` and installs whatever the
@@ -541,12 +542,39 @@ refuses because it cannot establish which worker selected a pool account.
   `store_unreadable` (log missing, refused or unreadable) or
   `no_attributable_usage` (log read, no counter decoded) — never silence,
   never a `0`.
+  - **Where the span is written (#16206)** — a bare pooled launch
+    journals no `loom.runtime.usage` or `usage_missing` span, ever.
+    `.loom/scripts/spawn-worker.sh` is an `exec` of `loom-daemon
+    spawn-worker`, which `exec`s the adapter (or, behind the egress proxy,
+    returns once the child exits), so nothing wraps the child and no code
+    runs at the launch's end. The spans are journaled only at a terminal
+    transition: a step's (`role_tick_telemetry::emit_for_step`, read from
+    `step-<role>-<item>.log`), a role tick's (`emit_for_tick`, read from
+    `role-<role>.log`) or a sweep's (`outcome_journal`). The `-p` launch
+    above therefore cannot produce the span #16152's live criterion asks
+    for. The launch that does, for `agy`, is a role tick for a role that
+    declares no `runtimeRequirements`, under the operator pin
+    `LOOM_RUNTIME_<ROLE>=agy` (for example `LOOM_RUNTIME_GUIDE=agy`)
+    exported in the daemon's environment: the pin short-circuits
+    `resolve_runtime`, `runtime_admission` admits the role without reading
+    the manifest's capabilities, and the tick's end journals the span from
+    `role-<role>.log`; a step under the same pin journals from its own step
+    log. Admitted and journaled, never completed: the role's finishing
+    command is denied, so the span is the launch's only product and is a
+    `usage_missing` span until a counter is decoded. The pin disables
+    fall-through, so the role's every interval launches the same tick until
+    the pin is removed, and a tick is the daemon's, not a one-shot command:
+    `loom-daemon worker run` takes only builder and doctor, onto which no
+    `agy` dispatch is wired until #16159. Read at `e371c6342` (2026-12-01), not run — the building
+    host has no `agy` binary.
   - **Capture status (2026-12-01): not performed.** The building host has no
     `agy` binary. The capture is #16152's live step: one pooled launch with
     `--output-format stream-json`, which the adapter does **not** pass by
     default (#15474's run carried it as an extra argument, e.g.
     `LOOM_GENERIC_EXTRA_ARGS="--output-format stream-json"`), the launch log
-    committed as a fixture, and the decode written against it.
+    committed as a fixture, and the decode written against it. A bare
+    launch's log is a fixture for the decoder only; the span in #16152's
+    live criterion comes from the pinned tick above.
   - **Effort variant**: a row's model is the id the CLI resolved — its own log
     line `model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"`,
     which `spawn-generic.sh`'s combined `2>&1` replay puts in the launch log —
@@ -3299,6 +3327,25 @@ regression class the epic's own Success Criteria line names; see the
 `defaults/scripts/tests/test-memory-budget.sh` and the
 `LOOM_SWEEP_INFLIGHT_SWEEPS`-driven container test in
 `defaults/scripts/tests/test-spawn-claude.sh` for the regression coverage.
+
+Session containers are created under the same `--memory` rule (issue #16274):
+every Codex (host-mounted and private-clone), Claude and OpenCode session
+container gets `--memory <v> --memory-swap <v>`, with `<v>` from the chain above read against the daemon's
+effective config, so `runtimes.containment.memory` and
+`LOOM_SWEEP_CONTAINER_MEMORY` size a session exactly as they size a contained
+sweep. `--memory-swap` equals `--memory`, which denies the container swap, so
+the cap is its real ceiling: a runaway session is OOM-killed inside its own
+cgroup instead of freezing the host. The computed share is only as tight as
+the daemon's own environment — with `LOOM_SWEEP_INFLIGHT_SWEEPS` unset there, a
+session gets the whole usable host share — so set `runtimes.containment.memory`
+on a daemon host that needs a tighter session cap. A session's cap is
+visible through `docker inspect` (`HostConfig.Memory`) only: session containers
+carry no `loom.dispatch.*` label and write no `LOOM_DISPATCH_MODE` line, so the
+two bullets below describe sweep dispatch alone. A repo-tier
+`runtimes.containment.memory` does not apply when the session's workspace is a
+checkout parent rather than a repo root, and a private-clone seat is sized from
+the host tier alone; the host tier and `LOOM_SWEEP_CONTAINER_MEMORY` are the
+reliable knobs.
 
 Applied limits are surfaced two ways:
 

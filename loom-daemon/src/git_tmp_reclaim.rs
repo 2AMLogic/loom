@@ -215,20 +215,10 @@ pub fn is_tmp_debris_path(objects_dir: &Path, path: &Path) -> bool {
 /// the directory does not exist — the caller skips the repo.
 #[must_use]
 pub fn resolve_common_dir(repo_root: &Path) -> Option<PathBuf> {
-    let out =
-        crate::cmd_out::run("git", &["rev-parse", "--git-common-dir"], repo_root, GIT_TIMEOUT);
-    let output = out.ok_output()?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(raw);
-    let abs = if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
-    };
-    abs.canonicalize().ok().filter(|p| p.is_dir())
+    crate::git_utils::git_common_dir_bounded(repo_root, GIT_TIMEOUT)?
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
 }
 
 /// The directories a live `git` process may be working in for this object

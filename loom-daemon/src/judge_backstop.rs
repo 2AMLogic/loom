@@ -386,9 +386,7 @@ const CLAIM_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Whether the backstop is on, given [`DISABLE_ENV`]'s value.
 #[must_use]
 pub fn enabled_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    !value.is_some_and(crate::env_flag::parse_falsy)
 }
 
 /// Whether the backstop is on in this process.
