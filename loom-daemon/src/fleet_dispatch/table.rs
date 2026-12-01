@@ -203,6 +203,15 @@ pub const FAST_FAIL_PARK_HOLD: Duration =
 /// held — the next draw may take the item at once.
 pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 
+/// The `release` outcome of a step whose runtime sandbox refused every tool
+/// call (`SANDBOX_UNAVAILABLE`, #14455): the session ran nothing. Not
+/// progress, but not the item's fault either — the seat's sandbox is broken,
+/// and the seat is held for its own repair — so, like
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], the row ends and nothing is held: no
+/// no-progress rung, and the item's fleet-wide fast-fail streak is left as it
+/// was (#14506).
+pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
+
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
@@ -1098,6 +1107,7 @@ impl Table {
             HOST_LOST_OUTCOME,
             CI_WAIT_OUTCOME,
             PROVIDER_EXHAUSTED_OUTCOME,
+            SANDBOX_UNAVAILABLE_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
@@ -1167,9 +1177,12 @@ impl Table {
         self.note_ended(&key, &row, end, now);
         let (repo, item) = key;
         // Host or seat failures end the row without a fleet-wide hold, so
-        // another worker can pick the item on its next draw.
+        // another worker can pick the item on its next draw: a lost host
+        // (#12876), an exhausted seat (#13966) or a seat whose sandbox refused
+        // every tool call (#14506).
         if host_lost
             || exhausted
+            || outcome.trim() == SANDBOX_UNAVAILABLE_OUTCOME
             || outcome.trim() == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;

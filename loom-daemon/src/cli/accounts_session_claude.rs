@@ -12,9 +12,28 @@ use crate::tokens_pool::session_lifecycle::{ProcessContainerRunner, DEFAULT_SESS
 
 /// `Ok(true)` when `--provider` names Claude, `Ok(false)` for Codex (the
 /// default), and an error listing the vocabulary for anything else.
+///
+/// That vocabulary is the one the calling commands accept, which is wider
+/// than [`AccountProvider`]: every caller runs this only after
+/// [`is_opencode`](super::accounts_session_opencode::is_opencode) returned
+/// false, so the OpenCode seat runtime is listed too (issue #16095).
 pub(crate) fn is_claude(provider: &str) -> Result<bool> {
-    let provider: AccountProvider = provider.parse()?;
-    Ok(provider == AccountProvider::Claude)
+    match provider.parse::<AccountProvider>() {
+        Ok(provider) => Ok(provider == AccountProvider::Claude),
+        Err(_) => bail!("invalid provider {provider:?}; expected one of: {}", accepted_providers()),
+    }
+}
+
+/// The `--provider` names the seat-aware commands accept, comma-separated in
+/// the wording of `InvalidAccountProvider`: every pool [`AccountProvider`]
+/// plus the OpenCode seat runtime, which has no pool account to be.
+fn accepted_providers() -> String {
+    let mut names: Vec<String> = AccountProvider::ALL
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    names.push(crate::tokens_pool::opencode_seat::RUNTIME.to_string());
+    names.join(", ")
 }
 
 /// The operator-facing actions a Claude seat supports.
@@ -204,5 +223,22 @@ mod tests {
         let line = list_line(&seat(false, false, None));
         assert!(line.starts_with("alice: no seat"), "{line}");
         assert!(!line.contains("containment="), "{line}");
+    }
+
+    #[test]
+    fn a_known_provider_resolves_without_error() {
+        assert!(is_claude("claude").unwrap());
+        assert!(!is_claude("codex").unwrap());
+    }
+
+    #[test]
+    fn an_unknown_provider_is_rejected_in_the_vocabulary_the_seat_commands_accept() {
+        for typo in ["opencdoe", ""] {
+            let error = is_claude(typo).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(r#"invalid provider {typo:?}; expected one of: claude, codex, opencode"#)
+            );
+        }
     }
 }
