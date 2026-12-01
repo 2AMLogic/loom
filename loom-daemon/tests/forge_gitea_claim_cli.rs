@@ -180,6 +180,7 @@ fn claim_refuses_target_kind_state_holds_and_claim_labels() {
         (issue(12, "closed", &[]), "CLOSED"),
         (issue(12, "open", &["loom:frozen"]), "FROZEN"),
         (issue(12, "open", &["loom:operator"]), "OPERATOR"),
+        (issue(12, "open", &["loom:issue"]), "TRACKER"),
         (issue(12, "open", &["loom:triage"]), "TRIAGE"),
         (issue(12, "open", &["loom:building"]), "BUILDING"),
     ] {
@@ -187,11 +188,19 @@ fn claim_refuses_target_kind_state_holds_and_claim_labels() {
         if token.starts_with("TARGET_IS_PR") {
             row["pull_request"] = json!({});
         }
+        if token == "TRACKER" {
+            // #10886: a tracker that has picked up `loom:issue`. Same verdict
+            // as on GitHub, and --force-claim never buys past it.
+            row["body"] = json!("Track the gap.\n<!-- loom:tracker -->\n");
+        }
         f.route("/issues/12", row);
         f.defaults();
         f.expect(CLAIM, false, 0, &format!("{token}\n"));
         if token == "BUILDING" {
             f.expect(FORCE, false, 1, "");
+        }
+        if token == "TRACKER" {
+            f.expect(FORCE, false, 0, "TRACKER\n");
         }
     }
 }

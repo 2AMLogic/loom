@@ -279,6 +279,10 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.result"
                     | "loom.failure_class"
                     | "loom.exit_code"
+                    // #16273: the scope's peak and limit on a `memory-ceiling`
+                    // close, the `scope.memory` record's own keys.
+                    | "loom.scope.peak_bytes"
+                    | "loom.scope.limit_bytes"
                     | STATUS_MESSAGE
                     // Issue #10642: the cause on a `no-phase-signal` sweep.
                     | "loom.no_phase.exit"

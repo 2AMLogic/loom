@@ -10,8 +10,9 @@
 //!
 //! 1. **It is already captured, per launch.** `worker_spawn::attach_log`
 //!    points the harness's stdout at the launch's own `--log` file — a sweep's
-//!    `.loom/logs/sweep-issue-<N>.log`, a role tick's `role-<role>.log` — the
-//!    same capture #8448's toolless verdict and #8556's tap accounting read.
+//!    `.loom/logs/sweep-issue-<N>.log`, a role tick's `role-<role>.log`, a
+//!    dispatched step's `step-<role>-<item>.log` — the same capture #8448's
+//!    toolless verdict and #8556's tap accounting read.
 //!    The file is per issue / per role, so it attributes by construction,
 //!    with no directory matching at all.
 //! 2. **The session store is private and short-lived.** A guarded (role-tagged)
@@ -29,8 +30,9 @@
 //!
 //! [`read_log`] is the only function in this module that touches the
 //! filesystem, and it refuses any path [`is_launch_log_path`] rejects: only a
-//! `sweep-issue-<N>.log` or `role-<role>.log` directly under a `.loom/logs/`
-//! directory. `tests::the_only_file_open_in_this_module_is_the_guarded_log_reader`
+//! `sweep-issue-<N>.log`, `role-<role>.log` or `step-<role>-<item>.log`
+//! directly under a `.loom/logs/` directory.
+//! `tests::the_only_file_open_in_this_module_is_the_guarded_log_reader`
 //! pins that against this module's own **source text**, not only its behavior,
 //! so a future edit that adds a second open, or names Pi's auth store, fails a
 //! test that says why. Every open is read-only (`File::open`).
@@ -119,9 +121,15 @@ const USAGE_EVENT: &str = "message_end";
 const SESSION_HEADER: &str = "session";
 
 /// Whether `path` is a Loom launch log this reader may open: a
-/// `sweep-issue-<digits>.log` or `role-<name>.log` whose parent directory is
-/// `logs` inside a `.loom` directory. Everything else — Pi's own state tree
-/// included — is refused before any open.
+/// `sweep-issue-<digits>.log`, `role-<name>.log` or `step-<role>-<item>.log`
+/// whose parent directory is `logs` inside a `.loom` directory. Everything
+/// else — Pi's own state tree included — is refused before any open.
+///
+/// The step shape is here because the daemon dispatches every role session as
+/// a step (#11898), logging to `step-<role>-<item>.log`
+/// ([`crate::launch_record::step_log_path`]): a gate without it refused the
+/// very file a step-dispatched Pi launch writes, so that step's usage was
+/// never attributable (#16164).
 #[must_use]
 pub fn is_launch_log_path(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
@@ -145,12 +153,29 @@ pub fn is_launch_log_path(path: &Path) -> bool {
         return !issue.is_empty() && issue.bytes().all(|b| b.is_ascii_digit());
     }
     if let Some(role) = stem.strip_prefix("role-") {
-        return !role.is_empty()
-            && role
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        return is_name_segment(role);
+    }
+    if let Some(step) = stem.strip_prefix("step-") {
+        // Split at the LAST `-`, so a role that itself contains one still
+        // parses whole; the item is always the digit-only tail.
+        let Some((role, item)) = step.rsplit_once('-') else {
+            return false;
+        };
+        return is_name_segment(role)
+            && !item.is_empty()
+            && item.bytes().all(|b| b.is_ascii_digit());
     }
     false
+}
+
+/// A role-shaped log-name segment: non-empty, and only the characters a role
+/// name is written with — which also rules out every path separator and dot,
+/// so no `..` can ride in through a name.
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Read a launch log, or `None` when `path` is not one ([`is_launch_log_path`])

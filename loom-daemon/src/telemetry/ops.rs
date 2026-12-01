@@ -207,6 +207,12 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "gen_ai.cost.usd_estimate",
     "loom.pricing.verified_on",
     "loom.pricing.source",
+    // #16149: the Z.ai Coding Plan credits a usage span burns, beside the
+    // USD figure (never inside it) and with the date its weights were read
+    // off the vendor page. `loom.pricing.source=unpriced` on a span with
+    // tokens reuses the key above, so it needs no new entry.
+    "loom.cost.plan_credits_estimate",
+    "loom.pricing.plan_credits_verified_on",
     "loom.usage.scope",
     // `loom.runtime.usage_missing` (#14566): why a run's usage was unreadable.
     "loom.usage.missing_reason",
@@ -804,6 +810,17 @@ macro_rules! metric_name_table {
             /// the Codex CLI does not report it (#15292).
             CodexSessionResetCredits = "loom.codex_session.reset_credits",
 
+            /// When the account's earliest `available` limit reset expires (Unix
+            /// seconds). Absent when no credit is available, the Codex CLI reports
+            /// no expiry for one, or no live reading was possible (#16308).
+            CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
+
+            /// `accounts reset-credit consume` attempts per account, by `outcome`
+            /// (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`,
+            /// `unknown`, `unsupported`, `refused`, or the probe detail for an attempt
+            /// that sent nothing): one point per invocation (#16348).
+            CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
+
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
             AgentScopePeakMemoryBytes = "loom.agent_scope.peak_memory_bytes",
@@ -993,7 +1010,8 @@ impl MetricName {
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
             | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems => MetricKind::DeltaCounter,
+            | Self::CiTelemetryCycleItems
+            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1065,8 +1083,10 @@ impl MetricName {
             }
             Self::CodexSessionHoldAge
             | Self::CodexSessionQuotaResetsAt
-            | Self::CodexSessionQuotaObservedAt => "s",
+            | Self::CodexSessionQuotaObservedAt
+            | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
+            Self::CodexSessionResetCreditConsumes => "{attempt}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1240,6 +1260,14 @@ impl MetricName {
             }
             Self::CodexSessionResetCredits => {
                 "Unused rate-limit resets a Codex session account holds."
+            }
+            Self::CodexSessionResetCreditExpiresAt => {
+                "When a Codex session account's earliest available rate-limit reset expires \
+                 (Unix seconds)."
+            }
+            Self::CodexSessionResetCreditConsumes => {
+                "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
+                 one per invocation, by account and outcome."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."

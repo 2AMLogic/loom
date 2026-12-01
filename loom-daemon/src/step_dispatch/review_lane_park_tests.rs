@@ -117,6 +117,7 @@ fn step(
             operator_hold_issue: None,
         },
         labels: Vec::new(),
+        host_constraint: crate::host_affinity::HostConstraint::default(),
         created_at: Some(at("2026-10-01T00:00:00Z")),
         stage_entry: None,
     }
@@ -128,6 +129,7 @@ fn weigh_ctx(parked: bool) -> WeighContext {
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
         parked_roles: parked_roles(parked),
+        host_id: "host-a".into(),
         workspace_idx: 0,
         cooldowns: Default::default(),
     }

@@ -367,13 +367,13 @@ pub(crate) enum ForgeAction {
     /// lease (`LOOM_LEASE_TTL_MINUTES`), remote `feature/issue-N` branch.
     ///
     /// Exits `0` BLOCKED with the reason token on stdout (`OPEN_PR #X` /
-    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRIAGE` / `BUILDING` /
-    /// `LEASE_ALREADY_HELD <host> <sweep-id>` /
+    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRACKER` / `TRIAGE` /
+    /// `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` /
     /// `BRANCH_EXISTS feature/issue-N`), `1` verified safe to claim, `5`
     /// when the probe cannot establish a verdict. GitHub and Gitea use the
     /// same verdicts. `--force-claim` overrides the label/lease/branch legs only —
-    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN` or
-    /// `OPERATOR`.
+    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN`,
+    /// `OPERATOR` or `TRACKER`.
     #[command(name = "check-claim")]
     CheckClaim {
         /// Issue number you are about to claim.
@@ -404,10 +404,11 @@ pub(crate) enum ForgeAction {
     ///
     /// `--branch NAME` probes NAME instead of `feature/issue-N` (#10027).
     /// `--closed-pr-head` adds one forge read on an existing branch and exits
-    /// `6` (closed PR number on stdout) when its tip is the head of a PR
-    /// closed without merging, no open PR heads it, and the issue has no open
-    /// linked PR — a preserved closed head, not a competing PR. Without it,
-    /// zero forge-API calls.
+    /// `6` (the PR's number on stdout) when its tip is a dead PR's preserved
+    /// head — a PR closed without merging (#10027), or a PR merged whose head
+    /// is an ancestor of the default branch (#16198) — no open PR heads it,
+    /// and the issue has no open linked PR. Not a competing PR. Without the
+    /// flag, zero forge-API calls.
     #[command(name = "check-branch")]
     CheckBranch {
         /// Issue number whose `feature/issue-N` branch you are about to push.
@@ -417,7 +418,8 @@ pub(crate) enum ForgeAction {
         #[arg(long, value_name = "BRANCH")]
         branch: Option<String>,
         /// Exit 6 instead of 0 when the existing branch is a closed-unmerged
-        /// PR's preserved head and the issue has no open linked PR.
+        /// PR's preserved head, or a merged PR's head that is on the default
+        /// branch (#16198), and the issue has no open linked PR.
         #[arg(long)]
         closed_pr_head: bool,
     },

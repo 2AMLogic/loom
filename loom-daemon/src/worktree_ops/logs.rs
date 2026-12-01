@@ -12,7 +12,7 @@ use std::process::Command;
 /// `"0"`/`"false"`/`"no"`/`"off"` (any case) is `false`, anything else `true`.
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Ok(v) => !crate::env_flag::parse_falsy(&v),
         Err(_) => default,
     }
 }

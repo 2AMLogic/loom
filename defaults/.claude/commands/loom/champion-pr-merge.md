@@ -564,7 +564,7 @@ load condition above but the sibling is not found where the table points
 (this repo's installed tree — never a host-level command directory),
 `FAST_PATH_RESULT` keeps its fail-closed `NOT ELIGIBLE:` shape; only the
 reason string may change. Probe this repo's installed copy of this prompt for
-the pre-#15236 inlined definition, `docs_only_fast_path_plan_check() {`:
+the pre-#15236 inlined definition, `docs_only_fast_path_check() {`:
 
 - **Present** — the installed surfaces predate #15236: the checks are still
   inlined here; only the sibling's location is new. Set `FAST_PATH_RESULT="NOT ELIGIBLE: installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run ./.loom/scripts/resync-installed.sh"`

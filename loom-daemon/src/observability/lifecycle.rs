@@ -714,25 +714,11 @@ pub(crate) fn checkpoint_workspace(root: &Path) -> PathBuf {
     if root.canonicalize().ok().as_ref() == Some(&candidate) {
         return candidate;
     }
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    if let Ok(crate::proc_exec::Completion::Exited(output)) =
-        crate::proc_exec::run_bounded(command, std::time::Duration::from_secs(2))
-    {
-        if output.status.success() {
-            if let Ok(path) = std::str::from_utf8(&output.stdout) {
-                if Path::new(path.trim())
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .as_ref()
-                    == Some(&candidate)
-                {
-                    return candidate;
-                }
-            }
-        }
+    let primary = crate::git_utils::git_common_dir_bounded(root, std::time::Duration::from_secs(2))
+        .and_then(|common| common.parent().map(Path::to_path_buf))
+        .and_then(|p| p.canonicalize().ok());
+    if primary.as_ref() == Some(&candidate) {
+        return candidate;
     }
     root.to_owned()
 }
@@ -1581,8 +1567,8 @@ pub mod role_target;
 pub mod roll_interruption;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
-    ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH,
-    UNCLASSIFIED_STEP,
+    MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,
+    SCOPE_PEAK_BYTES, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH, UNCLASSIFIED_STEP,
 };
 
 #[cfg(test)]

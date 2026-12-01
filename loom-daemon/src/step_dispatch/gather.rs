@@ -68,6 +68,7 @@ use crate::forge_merge_queue::{
     mode::{resolve_merge_mode, MergeMode, MergeModeError},
 };
 use crate::forge_pull_listing::RestPull;
+use crate::host_affinity::HostConstraint;
 use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
@@ -375,6 +376,9 @@ pub fn draw_inputs(
                 .and_then(|(row, label)| entry(row, label));
             DrawInput {
                 labels: own.map(|r| r.labels.clone()).unwrap_or_default(),
+                host_constraint: own.map_or_else(HostConstraint::default, |r| {
+                    crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
+                }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
                 stage_entry,
                 item,

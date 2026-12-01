@@ -5,6 +5,7 @@
 
 use super::super::{admission_attributes, attributes, Journal, SpanName, SpanStatus};
 use super::*;
+use crate::ram_peaks::{MemoryEvents, ScopeMemory};
 use crate::telemetry::trace::TraceContext;
 use chrono::Utc;
 
@@ -54,6 +55,47 @@ fn the_attributes_carry_the_class_the_code_and_the_message() {
     assert_eq!(attrs[STATUS_MESSAGE], "role child exited with code 1");
     let no_code = RoleFailure::new("timeout-ceiling", None, "ran past the timeout").attributes();
     assert!(!no_code.contains_key(EXIT_CODE), "no exit code is absent, never 0");
+}
+
+/// #16273: a `memory-ceiling` failure carries the scope's peak and limit
+/// beside the class, under the `scope.memory` record's own keys; without a
+/// limit the limit attribute is absent, never 0. Every other class carries
+/// neither.
+#[test]
+fn a_memory_ceiling_failure_carries_the_scope_peak_and_limit() {
+    let memory = ScopeMemory {
+        peak_bytes: 8 * 1024 * 1024 * 1024,
+        limit_bytes: Some(8 * 1024 * 1024 * 1024),
+        events: MemoryEvents {
+            max: 3,
+            oom_kill: 1,
+        },
+    };
+    let at_ceiling = RoleFailure::memory_ceiling(&memory, Some(137));
+    assert_eq!(at_ceiling.class(), MEMORY_CEILING_CLASS);
+    assert_eq!(at_ceiling.class(), step::MEMORY_CEILING.class);
+    assert_eq!(at_ceiling.exit_code(), Some(137));
+    assert_eq!(at_ceiling.scope(), Some((memory.peak_bytes, memory.limit_bytes)));
+    assert_eq!(
+        at_ceiling.message(),
+        "agent was killed at its scope's memory ceiling (MemoryMax=8589934592, peak=8589934592 bytes)"
+    );
+    let attrs = at_ceiling.attributes();
+    assert_eq!(attrs[FAILURE_CLASS], "memory-ceiling");
+    assert_eq!(attrs[EXIT_CODE], "137");
+    assert_eq!(attrs[SCOPE_PEAK_BYTES], "8589934592");
+    assert_eq!(attrs[SCOPE_LIMIT_BYTES], "8589934592");
+    let uncapped = RoleFailure::memory_ceiling(
+        &ScopeMemory {
+            limit_bytes: None,
+            ..memory
+        },
+        None,
+    )
+    .attributes();
+    assert!(!uncapped.contains_key(SCOPE_LIMIT_BYTES));
+    assert!(!uncapped.contains_key(EXIT_CODE));
+    assert!(!failure().attributes().contains_key(SCOPE_PEAK_BYTES));
 }
 
 /// The pre-#10640 `failure` literal only repeated `loom.result`; the other

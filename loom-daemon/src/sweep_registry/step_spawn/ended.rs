@@ -82,6 +82,11 @@ pub struct AttemptEvidence {
     /// ([`super::capture::never_started_reason`] answered `launch_rejected`):
     /// the coarse launch rejection, when no typed reason was reported.
     pub launch_rejected: bool,
+    /// The step died at its scope's memory ceiling (#16273): the scope's
+    /// peak, limit and `memory.events` at the death, read by the end
+    /// ([`super::capture::step_memory_ceiling`]). The ledger names the
+    /// ceiling and the peak from it, in its reason and in the park comment.
+    pub memory_ceiling: Option<crate::ram_peaks::ScopeMemory>,
 }
 
 /// One ended step.

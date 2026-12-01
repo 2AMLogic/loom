@@ -7,11 +7,11 @@
 //! re-runs it.
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-use super::{host, posture, HostArgs};
-use crate::tokens_pool::{opencode_seat as seat, session_lifecycle};
+use super::{host, HostArgs};
+use crate::tokens_pool::opencode_seat as seat;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -120,78 +120,27 @@ impl host::Seat for OpenCodeSeat<'_> {
     /// Bind both the log record and the exec to the same inspected instance.
     /// A container recreated under the same name cannot receive this launch.
     fn bind_launch(&self, args: &mut HostArgs, state: &Value) -> Result<()> {
-        let labels = &state["Config"]["Labels"];
-        ensure!(
-            labels[seat::RUNTIME_LABEL] == seat::RUNTIME
-                && labels[seat::CONTAINMENT_LABEL] == seat::CONTAINMENT
-                && labels[session_lifecycle::SESSION_POSTURE_LABEL]
-                    == session_lifecycle::SESSION_POSTURE,
-            "container {} is not a managed OpenCode seat",
-            args.container
-        );
-        let violations = posture::container_violations(state);
-        ensure!(
-            violations.is_empty(),
-            "OpenCode seat posture mismatch: {}",
-            violations.join(", ")
-        );
-        let mounts = state["Mounts"]
-            .as_array()
-            .context("missing OpenCode seat mounts")?;
-        let registered_data = self.data.canonicalize()?;
-        let registered_config = self.config.canonicalize()?;
-        let is_state_mount = |m: &Value, destination: &str| {
-            m["Destination"] == destination && m["Type"] == "bind" && m["RW"] == true
-        };
-        let mounts_registered = |destination: &str, registered: &Path| {
-            mounts.iter().any(|m| {
-                is_state_mount(m, destination)
-                    && m["Source"].as_str().map(Path::new) == Some(registered)
-            })
-        };
-        ensure!(
-            mounts_registered(seat::CONTAINER_DATA_HOME, &registered_data),
-            "OpenCode seat does not mount its registered data directory"
-        );
-        ensure!(
-            mounts_registered(seat::CONTAINER_CONFIG_HOME, &registered_config),
-            "OpenCode seat does not mount its registered config directory"
-        );
-        // Every other mount — workspace roots, credential directories, extra
-        // read-only mounts — must not expose the seat-state tree or a pool.
-        let others: Vec<&Path> = mounts
-            .iter()
-            .filter(|m| {
-                !is_state_mount(m, seat::CONTAINER_DATA_HOME)
-                    && !is_state_mount(m, seat::CONTAINER_CONFIG_HOME)
-            })
-            .filter_map(|m| m["Source"].as_str().map(Path::new))
-            .collect();
-        seat::check_mount_sources(
-            seat::SeatHomes {
-                data: self.data,
-                config: self.config,
+        host::bind_seat_launch(
+            args,
+            state,
+            "OpenCode",
+            seat::RUNTIME,
+            seat::CONTAINMENT,
+            &[
+                (seat::CONTAINER_DATA_HOME, self.data, "data directory"),
+                (seat::CONTAINER_CONFIG_HOME, self.config, "config directory"),
+            ],
+            |others| {
+                seat::check_mount_sources(
+                    seat::SeatHomes {
+                        data: self.data,
+                        config: self.config,
+                    },
+                    self.workspace,
+                    others.iter().copied(),
+                )
             },
-            self.workspace,
-            others.into_iter(),
-        )?;
-        if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
-            if !dir.is_empty() && posture::mounted(state, &dir) {
-                args.env.push("GH_CONFIG_DIR".into());
-            }
-        }
-        let (Some(id), Some(digest), Some(image)) =
-            (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
-        else {
-            bail!("OpenCode seat inspect has no container or image identity");
-        };
-        ensure!(
-            !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
-            "incomplete OpenCode seat launch identity"
-        );
-        eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={} container_id={id} image_digest={digest}", seat::CONTAINMENT);
-        args.container = id.to_owned();
-        Ok(())
+        )
     }
 }
 

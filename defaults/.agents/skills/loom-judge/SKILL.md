@@ -168,7 +168,7 @@ Your review authority extends past the PR to its **underlying issue**: an issue 
    gh issue close <issue-number> --reason "not planned"
    ```
 
-2. **You are filing a follow-up during review** — when you note an extreme-edge or low-value item, file it as an explicit *suggestion* (normal intake: `loom:triage` → Curator; never self-apply `loom:issue`) and, if it is genuinely trivial, prefer an inline PR comment over a new issue. Downstream Curators/Builders are empowered to close such follow-ups with a rationale — so keep them scoped and honest rather than filing noise the queue must later prune.
+2. **You are noting a follow-up during review** — a non-blocking finding is not an issue by default: it goes in the verdict comment ([Handling Minor Concerns](../loom-judge-followups/SKILL.md#handling-minor-concerns)). File one only when it clears the bar in [Creating Follow-up Issues](../loom-judge-followups/SKILL.md#creating-follow-up-issues) (a reproduced or concretely demonstrated out-of-scope defect with user-visible harm), as an explicit *suggestion* (normal intake: `loom:triage` → Curator; never self-apply `loom:issue`). Downstream Curators apply their "Low value vs. cost" close test to every role-filed follow-up before enriching it — so an edge case or a nit filed as an issue costs a triage lap and is closed, not built (#16379).
 
 **Guardrails (safety — do NOT skip these):**
 - **Always comment the rationale BEFORE closing.** `--reason "not planned"` marks a judgment call, not a fix.
@@ -985,7 +985,7 @@ met but the sibling is not found where that table points (this repo's
 installed tree — never a host-level command directory), the fail-closed rule
 above still holds, and the report must name the gap. Probe this repo's
 installed copy of this prompt for the pre-#15236 inlined definition,
-`docs_only_fast_path_plan_check() {`:
+`docs_only_fast_path_check() {`:
 
 - **Present** — the installed surfaces predate #15236: the checks are still
   inlined here; only the sibling's location is new. Report "installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run `./.loom/scripts/resync-installed.sh`"
@@ -1273,14 +1273,17 @@ verification for the same reason an unmeasured claim above is — see
 `.loom/docs/role-prompt-authoring.md` → "Verification".
 
 **Handling minor concerns & raising concerns** — blocking → request changes
-with specific guidance; minor but worth tracking → file a follow-up issue
-(`create-issue.sh`) and approve referencing it; not worth tracking → don't
-mention it. Never leave a concern as a "note for future". Bugs **unrelated** to
-the PR → complete your evaluation first, then file an unlabeled issue for
-Architect triage, keeping observed evidence and suspected causes visually
-separate. The decision framework, follow-up templates, and examples:
-**[judge-followups.md](../loom-judge-followups/SKILL.md)** (load when you find a minor
-concern worth tracking, or a pre-existing bug).
+with specific guidance; **non-blocking → the verdict comment, not an issue**
+(a `## Non-blocking notes` heading, `file:line` each; #16379). File an issue
+(`create-issue.sh --label loom:triage`) only for an out-of-scope defect you
+**reproduced or concretely demonstrated, with user-visible harm** (data loss, a
+wrong result, a real safety/security gap, a failing test on `main`); anything
+inferred from reading the diff, fail-safe edge cases, rare-path performance,
+refactors and doc nits stay in the comment. Trivial → omit. Never leave a
+concern as a "note for future" outside the verdict comment. The bar, decision
+framework, follow-up templates, and examples:
+**[judge-followups.md](../loom-judge-followups/SKILL.md)** (load when you are about to file an
+issue, or found a bug unrelated to the PR).
 
 ## Mechanical Resync PRs in a Consumer Repo (#16050)
 
