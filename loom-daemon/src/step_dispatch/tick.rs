@@ -598,7 +598,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 &mut report.skipped_in_flight
             }
             E::Pass(PassReason::SharedPr) => &mut report.skipped_pr_open,
-            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted => {
+            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted | E::HostConstraint => {
                 &mut report.skipped_host_constraint
             }
             E::BuildBackoff => &mut report.deferred_build_backoff,

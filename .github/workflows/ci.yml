@@ -451,9 +451,12 @@ jobs:
         with:
           node-version: "24"
       # --- MCP Server Build ---
+      # `npm ci` for the same lockfile reason as the quickstart steps below
+      # (#16224): `npm install` would silently rewrite a stale lockfile
+      # instead of failing on it.
       - name: Build unified MCP server
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
-        run: cd mcp-loom && npm install && npm run build
+        run: cd mcp-loom && npm ci && npm run build
       - name: Run MCP server test suite
         if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.mcp == 'true') }}
         run: cd mcp-loom && npm test

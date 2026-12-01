@@ -535,6 +535,7 @@ printf 'UPDATER=%s\n' "${AGY_CLI_DISABLE_AUTO_UPDATE:-<unset>}" >>"$AGY_CAPTURE"
 printf 'HANDOFF=%s\n' "${LOOM_SPAWN_WORKER_DAEMON_BIN-<unset>}" >>"$AGY_CAPTURE"
 printf 'SETTINGS=%s\n' "$(flat "$HOME/settings.json")" >>"$AGY_CAPTURE"
 printf 'DEFAULT_SETTINGS=%s\n' "$(flat "$HOME/.gemini/antigravity-cli/settings.json")" >>"$AGY_CAPTURE"
+printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AGY_CAPTURE"
 "#,
             )
             .unwrap();
@@ -649,6 +650,68 @@ printf 'DEFAULT_SETTINGS=%s\n' "$(flat "$HOME/.gemini/antigravity-cli/settings.j
         fn workspace(&self) -> PathBuf {
             self.root.path().canonicalize().unwrap()
         }
+
+        /// A role-tagged launch (#16158): `LOOM_ROLE` names the role and
+        /// `LOOM_WORKTREE_PATH` the directory its guarded tools run in, with
+        /// the shipped role manifests installed where the adapter reads them
+        /// (`<scripts>/../roles`) — so the policy profile follows the role's
+        /// own `runtimeRequirements` exactly as it would in a consumer
+        /// install. `LOOM_NATIVE_GUARD_DIR` is removed: a dispatched test run
+        /// inherits its host's pin, which the registration must derive on its
+        /// own here.
+        fn worker_as(&self, role: &str, worktree: &Path) -> Command {
+            let roles_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("defaults/roles");
+            let roles = self.root.path().join(".loom/roles");
+            std::fs::create_dir_all(&roles).unwrap();
+            for name in ["builder", "doctor", "judge", "curator"] {
+                std::fs::copy(
+                    roles_src.join(format!("{name}.json")),
+                    roles.join(format!("{name}.json")),
+                )
+                .unwrap();
+            }
+            let mut c = self.worker();
+            c.env("LOOM_ROLE", role)
+                .env("LOOM_WORKTREE_PATH", worktree)
+                .env_remove("LOOM_NATIVE_GUARD_DIR");
+            c
+        }
+
+        /// The server registration the CLI found under the per-launch HOME, or
+        /// `None` when the launch wrote none (the stub reports `absent`).
+        fn mcp_config(&self) -> Option<serde_json::Value> {
+            let raw = self.fact("MCP_CONFIG=");
+            if raw == "absent" {
+                return None;
+            }
+            Some(
+                serde_json::from_str(&raw)
+                    .unwrap_or_else(|e| panic!("mcp_config.json is not JSON ({e}): {raw}")),
+            )
+        }
+    }
+
+    /// The worker policy spawn-agy.sh pins for a role that declares
+    /// `runtimeRequirements` (#16158), on the #16157 verdict: the native
+    /// write and command denials of the read-only policy kept, this launch's
+    /// guarded server as the ONE MCP allow, and no `mcp(*)` deny — which
+    /// would beat that allow.
+    fn expected_worker_policy(worktree: &Path, server: &str) -> serde_json::Value {
+        serde_json::json!({
+            "modelProvider": "gemini",
+            "agentMode": "",
+            "toolPermission": "request-review",
+            "permissions": {
+                "allow": [
+                    format!("read_file({})", worktree.display()),
+                    format!("mcp({server}/*)"),
+                ],
+                "deny": ["write_file(*)", "command(*)"],
+            }
+        })
     }
 
     /// The read-only policy spawn-agy.sh pins (#15474): the gemini provider,
@@ -1007,6 +1070,141 @@ printf 'DEFAULT_SETTINGS=%s\n' "$(flat "$HOME/.gemini/antigravity-cli/settings.j
             .output()
             .unwrap();
         assert_refused(&out, scratch.path(), &["spawn-agy", "workspace", "control character"]);
+    }
+
+    /// #16158: a role that declares `runtimeRequirements` (Builder, Doctor,
+    /// Judge) launches with the WORKER policy — native writes and commands
+    /// still denied, exactly this launch's guarded server allowed, no
+    /// `mcp(*)` deny — and that server registered under the per-launch HOME
+    /// where `agy mcp add` records one, pointing at the daemon whose floor
+    /// this launch verified with the worktree passed as the Kimi binding
+    /// passes it. Everything a read-only launch pins still holds: the guarded
+    /// argv, the policy in both settings locations, the updater kill switch,
+    /// and the POOL's key in the child environment only.
+    #[test]
+    fn a_worker_role_launch_pins_the_worker_policy_and_registers_the_guarded_server() {
+        for role in ["builder", "doctor", "judge"] {
+            let w = AgyWorkspace::new();
+            w.register_pool("alpha");
+            let worktree = w.root.path().canonicalize().unwrap();
+            let out = w
+                .worker_as(role, &worktree)
+                .env("GEMINI_API_KEY", AMBIENT_KEY)
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{role}: {stderr}");
+            // The guarded policy still leads the argv: settings, containment.
+            let args = w.args();
+            assert_eq!(args[0], "--settings", "{role}: {args:?}");
+            assert_eq!(args[2], "--sandbox", "{role}: {args:?}");
+            assert_eq!(args.iter().filter(|a| *a == "--sandbox").count(), 1, "{role}: {args:?}");
+            // The server is named after the per-launch HOME, so the allow
+            // rule and the registration can only name the same server.
+            let home = w.fact("HOME=");
+            let server = Path::new(&home)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(w.policy(), expected_worker_policy(&worktree, &server), "{role}");
+            assert_eq!(w.fact("DEFAULT_SETTINGS="), w.fact("SETTINGS="), "{role}");
+            assert!(
+                !w.fact("SETTINGS=").contains("mcp(*)"),
+                "{role}: an mcp(*) deny would beat the server allow"
+            );
+            assert_eq!(w.fact("UPDATER="), "true", "{role}");
+            assert_eq!(w.fact("KEY="), POOL_KEY, "{role}");
+            // The registration: the Kimi binding's shape, anchored to the
+            // workspace and running in the worktree.
+            let daemon = std::fs::canonicalize(env!("CARGO_BIN_EXE_loom-daemon")).unwrap();
+            let daemon = daemon.display().to_string();
+            let root = w.workspace().display().to_string();
+            let worktree = worktree.display().to_string();
+            let mut servers = serde_json::Map::new();
+            servers.insert(
+                server.clone(),
+                serde_json::json!({
+                    "command": daemon,
+                    "args": ["native-mcp", "--workspace", root, "--cwd", worktree],
+                    "cwd": worktree,
+                    "env": {
+                        "LOOM_WORKSPACE": root,
+                        "LOOM_NATIVE_TOOL_BIN": daemon,
+                        "LOOM_NATIVE_GUARD_DIR": format!("{root}/defaults/hooks"),
+                        "LOOM_DAEMON_SELF_BIN": daemon,
+                    },
+                    "disabled": false,
+                }),
+            );
+            let expected = serde_json::json!({ "mcpServers": servers });
+            let mcp = w
+                .mcp_config()
+                .unwrap_or_else(|| panic!("{role}: no server was registered"));
+            assert_eq!(mcp, expected, "{role}");
+            assert_eq!(launch_field(&stderr, "credentialSource"), "pool", "{role}");
+            for haystack in [
+                stderr.as_ref(),
+                stdout.as_ref(),
+                w.fact("MCP_CONFIG=").as_str(),
+                w.fact("SETTINGS=").as_str(),
+            ] {
+                assert!(!haystack.contains(POOL_KEY), "{role}: key material leaked: {haystack}");
+                assert!(!haystack.contains(AMBIENT_KEY), "{role}: ambient key leaked: {haystack}");
+            }
+            assert!(stdout.trim().is_empty(), "{role}: {stdout}");
+        }
+    }
+
+    /// A worker-role launch that cannot name the directory its guarded tools
+    /// run in refuses at 78 BEFORE the CLI runs — the #16157 containment
+    /// verdict leaves a write-capable launch nothing else to anchor to. This
+    /// is also what keeps a `roleDraw`/`preference` entry naming `agy` for a
+    /// worker role from launching anything until the dispatch wiring lands
+    /// (#16159): a daemon-dispatched step carries no LOOM_WORKTREE_PATH.
+    #[test]
+    fn a_worker_role_launch_without_a_worktree_path_refuses_before_exec() {
+        for role in ["builder", "judge"] {
+            let w = AgyWorkspace::new();
+            w.register_pool("alpha");
+            let scratch = tempfile::tempdir().unwrap();
+            let out = w
+                .worker_as(role, Path::new(""))
+                .env_remove("LOOM_WORKTREE_PATH")
+                .env("TMPDIR", scratch.path())
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            assert_refused(
+                &out,
+                scratch.path(),
+                &[
+                    "spawn-agy",
+                    "the worktree path",
+                    "LOOM_WORKTREE_PATH is unset",
+                ],
+            );
+        }
+    }
+
+    /// The worker refusals are the worker profile's alone: a role with no
+    /// `runtimeRequirements` (Curator) keeps the read-only policy — the pilot,
+    /// unchanged — and never reaches the worktree path, however unusable.
+    #[test]
+    fn a_read_only_role_keeps_the_read_only_policy_and_registers_no_server() {
+        let w = AgyWorkspace::new();
+        w.register_pool("alpha");
+        let out = w
+            .worker_as("curator", Path::new("relative/nowhere"))
+            .args(["-p", "hello"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        w.assert_launches_with_pinned_policy(&w.args(), "true");
+        assert_eq!(w.fact("MCP_CONFIG="), "absent", "a read-only launch registers no server");
     }
 
     /// Direct native `loom-daemon spawn-worker` (without `spawn-worker.sh`)
