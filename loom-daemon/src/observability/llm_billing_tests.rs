@@ -90,8 +90,13 @@ fn agreed_keeps_only_the_shared_kind_and_profile() {
 /// the gateway's span `keep_keys` must forward it — before this, every
 /// runtime stamped it and the collector stripped it, which is exactly why
 /// the fleet's `loom.runtime.run` rows had no pool attribution.
+///
+/// #16195: the same held for the other two keys this module owns, so a store
+/// fed through the collector could not group spend by billing class or by
+/// profile. The allowlist is asserted against `KEYS` as a whole: a class is
+/// only a split once the store can group by it.
 #[test]
-fn the_collector_keeps_the_credential_kind_on_runtime_spans() {
+fn the_collector_keeps_every_billing_key_on_runtime_spans() {
     let config = include_str!("../../../defaults/observability/collector/config.yaml");
     let mut current = String::new();
     let mut span_allowlist = None;
@@ -106,8 +111,11 @@ fn the_collector_keeps_the_credential_kind_on_runtime_spans() {
     let Some(line) = span_allowlist else {
         panic!("the collector config declares no span keep_keys allowlist");
     };
-    assert!(
-        line.split('"').any(|piece| piece == CREDENTIAL_KIND_KEY),
-        "llm.credential.kind is dropped at export; the span keep_keys must list it"
-    );
+    let quoted: Vec<&str> = line.split('"').collect();
+    for key in KEYS {
+        assert!(
+            quoted.contains(key),
+            "{key} is dropped at export; the span keep_keys must list it"
+        );
+    }
 }
