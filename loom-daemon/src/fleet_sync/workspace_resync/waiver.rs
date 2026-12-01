@@ -122,9 +122,10 @@ fn matches_any(patterns: &[&str], path: &str) -> bool {
 }
 
 /// The `defaults/` counterpart of an installed path, per the surface map in
-/// `resync-installed.sh`. `None` when the path has none. Roles and generated
-/// skill copies are unmapped here (#13313); the Loom proof maps them through
-/// [`strict_upstream_path`] (#13665), strict or not (#13982).
+/// `resync-installed.sh`. `None` when the path has none. Roles, generated
+/// skill copies and the single files are unmapped here (#13313, #16131); the
+/// Loom proof maps them through [`strict_upstream_path`] (#13665), strict or
+/// not (#13982).
 #[must_use]
 pub fn upstream_path(installed: &str) -> Option<String> {
     const MAP: &[(&str, &str)] = &[
@@ -143,12 +144,28 @@ pub fn upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// [`upstream_path`] plus the two surfaces the install surface map leaves out
-/// (#13665): roles and the generated skill copies. Both are committed under
-/// `defaults/` in the tag, so a blob compare is equivalent to regenerating.
-/// The Loom proof uses it for the daemon's strict landing and Champion's
-/// non-strict waiver alike (#13982).
+/// The single-file surfaces `resync-installed.sh` copies with one `sync_one`
+/// each (#5264, #6031, #8177, #15718): installed path to its `defaults/`
+/// source, matched exactly. Two sources are named unlike their destinations.
+/// A parity test holds this table to the script's own copy lines (#16131).
+const SINGLE_FILES: &[(&str, &str)] = &[
+    (".claude/README.md", "defaults/.claude/README.md"),
+    (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+    (".loom/README.md", "defaults/.loom-README.md"),
+    (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+    (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+    (".loom/pricing.json", "defaults/pricing.json"),
+];
+
+/// [`upstream_path`] plus the surfaces the install surface map leaves out:
+/// roles and the generated skill copies (#13665), and the single files
+/// ([`SINGLE_FILES`], #16131). All are committed under `defaults/` in the tag,
+/// so a blob compare is equivalent to regenerating. The Loom proof uses it for
+/// the daemon's strict landing and Champion's non-strict waiver alike (#13982).
 fn strict_upstream_path(installed: &str) -> Option<String> {
+    if let Some((_, to)) = SINGLE_FILES.iter().find(|(from, _)| *from == installed) {
+        return Some((*to).to_string());
+    }
     upstream_path(installed).or_else(|| {
         installed
             .strip_prefix(".loom/roles/")
@@ -213,13 +230,16 @@ impl Kind {
         }
     }
 
-    /// Whether `file` is inside this kind's install set (#12945).
+    /// Whether `file` is inside this kind's install set (#12945). Loom's is
+    /// its three directory roots plus the single files ([`SINGLE_FILES`],
+    /// #16131): under `.github/` only `CONFIGURATION.md` is a surface.
     fn in_install_set(self, file: &str) -> bool {
         match self {
             Self::Loom => {
                 file.starts_with(".loom/")
                     || file.starts_with(".claude/")
                     || file.starts_with(".agents/skills/")
+                    || SINGLE_FILES.iter().any(|(from, _)| *from == file)
             }
             Self::RepoSkills => {
                 file.starts_with(".claude/skills/repo/")
@@ -652,6 +672,7 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
 #[cfg(test)]
 mod glob_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn glob_matches_bash_star_semantics() {
@@ -681,6 +702,51 @@ mod glob_tests {
             Some("defaults/.agents/skills/loom-judge/SKILL.md")
         );
         assert_eq!(upstream_path(".claude/settings.json"), None);
+        assert_eq!(strict_upstream_path(".claude/settings.json"), None);
+        for (installed, up) in [
+            (".claude/README.md", "defaults/.claude/README.md"),
+            (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+            (".loom/README.md", "defaults/.loom-README.md"),
+            (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+            (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+            (".loom/pricing.json", "defaults/pricing.json"),
+        ] {
+            assert_eq!(strict_upstream_path(installed).as_deref(), Some(up));
+            assert_eq!(upstream_path(installed), None);
+        }
+        assert_eq!(strict_upstream_path(".claude/README.md.bak"), None);
+        assert_eq!(strict_upstream_path(".github/CONFIGURATION.md.bak"), None);
+    }
+
+    /// Every `sync_one "$DEFAULTS_DIR/<src>" "$WRITE_ROOT/<dst>"` call in
+    /// `resync-installed.sh` copies one single-file surface, so [`SINGLE_FILES`]
+    /// must name exactly those and nothing else: one growing without the other
+    /// fails here (#16131). Same shape as `resync_surface_parity_tests.rs`.
+    #[test]
+    fn single_file_map_mirrors_resync_installed_copy_lines() {
+        let script = include_str!("../../../../defaults/scripts/resync-installed.sh");
+        let mut copied = BTreeSet::new();
+        for line in script.lines() {
+            let Some(rest) = line.trim().strip_prefix("sync_one \"$DEFAULTS_DIR/") else {
+                continue;
+            };
+            let (src, tail) = rest
+                .split_once("\" \"$WRITE_ROOT/")
+                .unwrap_or_else(|| panic!("unparsable sync_one line: {line}"));
+            let dst = tail
+                .split_once('"')
+                .map_or_else(|| panic!("unparsable sync_one line: {line}"), |(dst, _)| dst);
+            copied.insert((dst.to_string(), format!("defaults/{src}")));
+        }
+        assert!(
+            !copied.is_empty(),
+            "no single-file sync_one line found in resync-installed.sh: the parser is stale"
+        );
+        let mapped = SINGLE_FILES
+            .iter()
+            .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(mapped, copied);
     }
 }
 
