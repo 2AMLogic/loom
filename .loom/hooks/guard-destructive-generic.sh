@@ -1977,6 +1977,24 @@ function has_live_subst(str,    i, c, bs) {
 # also records that operator in the global qsplit_op[k] (k = 1..qsplit_nops,
 # reset per call), so qsplit_op[k] is the operator BETWEEN output segments k
 # and k+1. Callers that ignore it are unaffected; parse_force_ops() reads it.
+#
+# `&>` / `&>>` IS A REDIRECTION, NOT A SEPARATOR (#16203). bash reads `cmd &>f`
+# and `cmd &>>f` as ONE simple command with a combined stdout+stderr redirect;
+# only an `&` NOT immediately followed by `>` is the background operator (so
+# `cmd & >f`, with a space, really is `&`; `2>&1` never reached this branch,
+# its `&` is followed by `1`; and `&&>` still splits as `&&` because that test
+# runs first -- bash's longest-operator read). Splitting on it recorded a `&`
+# op, which every qsplit_op reader treats as a child-shell boundary, so
+# `cd /usr && f() ( rm -f x ) &>/dev/null && f` dropped the cd link and judged
+# the relative rm against the session cwd (allow) while the `>`-redirect twin
+# denied. Not splitting REMOVES a boundary -- the fail-OPEN direction in
+# general, like #8166 above -- but it is the correct parse, and the measured
+# flips on the 20-suite corpus were allow -> deny only (the rm-scope cd link;
+# the other readers at the cdpwd capture, pcm_text and sql_ddl_exec_match were
+# verdict-identical). One consumer needed to learn the shape: rm_command_text()
+# lists the redirections allowed after a subshell close, and without `&>>?`
+# there the `)` leaked in as a phantom operand and falsely denied an ephemeral
+# target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
 function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk) {
@@ -2096,6 +2114,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 if (ch == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; k++; continue }
                 if (ch == "&") {
                     if (substr(s, k + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
+                    if (substr(s, k + 1, 1) == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
                     out = out "\n"; qsplit_op[++qsplit_nops] = "&"; k++; continue
                 }
                 if (ch == "|") {
@@ -2187,6 +2206,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
         if (c == "&") {
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
+            if (i < n && substr(s, i + 1, 1) == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
             out = out "\n"; qsplit_op[++qsplit_nops] = "&"; i++; continue
         }
         if (c == "|") {
@@ -8803,7 +8823,9 @@ _extract_rm_targets_scan() {
                 if (tail ~ /^[) \t]+$/) return args
                 # A redirection or comment can follow the subshell. Only
                 # discard that trailer when no unquoted ${...} is still open.
-                if (tail !~ /^[) \t]+(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|#)/) continue
+                # `&>>?` is the combined stdout+stderr redirect (#16203): it
+                # reaches here intact now that qsplit() no longer splits on it.
+                if (tail !~ /^[) \t]+(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|&>>?|#)/) continue
                 # Only an unquoted, still-open ${...} could hide this paren;
                 # quoted text was skipped by the scan above.
                 if (bdepth == 0) return args
