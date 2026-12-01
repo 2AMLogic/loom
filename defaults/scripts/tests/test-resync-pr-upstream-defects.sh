@@ -29,7 +29,11 @@
 #   4. runs the REAL resync-installed.sh dry-run the role text prescribes, from
 #      a linked worktree, pinning the flags: --output is what makes a dry-run
 #      legal there (#4563 refuses the bare form) and the exit code, not the
-#      "would ..." housekeeping lines, is the byte-match verdict.
+#      "would ..." housekeeping lines, is the byte-match verdict,
+#   5. runs the recipe's own step 2 and rm, verbatim, with its one named scratch
+#      parent bound to a fresh directory and an empty TMPDIR to read back
+#      (#16243): the parent is gone afterwards on either exit code, nothing
+#      anonymous is left behind, and the printed rc is still the dry-run's.
 #
 # Usage: ./.loom/scripts/tests/test-resync-pr-upstream-defects.sh
 
@@ -314,6 +318,15 @@ assert_contains "$JCMD" ".[] | [.status, .filename] | @tsv" "feeds the classifie
 assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file list"
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
 assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
+# One named scratch parent, removed after the dry-run (#16243: the release tree
+# is ~92 MB and a shared dispatch worker's TMPDIR is never swept between
+# sessions). Its removal and the rc it prints are run for real in part 5.
+assert_contains "$JCMD" 'SCRATCH=$(mktemp -d)' "names the one scratch parent, so the recipe can remove it"
+assert_contains "$JCMD" 'tar -xz -C "$SCRATCH"' "extracts the release under the scratch parent"
+assert_contains "$JCMD" '"$SCRATCH"/*/' "re-points REL at the extracted tree without losing the parent"
+assert_contains "$JCMD" 'resync-installed.sh --dry-run --output "$SCRATCH/staging" --source "$REL"' "stages the dry-run under the scratch parent"
+assert_contains "$JCMD" 'rm -rf "$SCRATCH"' "removes the scratch parent"
+assert_not_contains "$JCMD" '"$(mktemp -d)' "every scratch directory the recipe creates is named (SCRATCH), so each can be removed"
 assert_eq "$JCMD" "$(fence_with "$SHARED_SKILL" 'resync-installed.sh --dry-run')" "the shared skill twin prescribes the same dry-run"
 pass "the shared file pins the dry-run flags"
 
@@ -354,6 +367,32 @@ assert_contains "$OUT_A" "already in sync" "and the summary says so"
 pass "the dry-run's staging worktree is auto-removed (no residue)"
 assert_eq "" "$(git -C "$CONS" status --short)" "the primary checkout is untouched"
 
+# The recipe's own step 2 and rm, verbatim (#16243). recipe_tail <label> runs
+# the block from its dry-run line to its end, from the PR head, with SCRATCH
+# bound to a fresh directory standing in for the one step 0 made -- holding a
+# file for the extracted release -- and REL bound to this fixture's release
+# tree. The installed script path is swapped for the real one: the fixture
+# consumer carries no copy. TMPDIR is an empty directory of our own, so any
+# anonymous scratch the recipe leaves lands where it can be read back. Output
+# goes to recipe-<label>.out; the two directories stay in RECIPE_SCRATCH and
+# RECIPE_TMP for the caller. Exported, not merely assigned: the recipe reads
+# them inside eval, and TMPDIR must reach mktemp as an environment variable
+# whatever the caller's shell exports.
+recipe_tail() {
+    local tail_
+    tail_="$(sed -n '/resync-installed.sh --dry-run/,$p' <<<"$JCMD")"
+    tail_="${tail_/"./.loom/scripts/resync-installed.sh"/"bash $RESYNC"}"
+    RECIPE_SCRATCH="$WORKDIR/scratch-$1"; RECIPE_TMP="$WORKDIR/tmp-$1"
+    rm -rf "$RECIPE_SCRATCH" "$RECIPE_TMP"; mkdir -p "$RECIPE_SCRATCH" "$RECIPE_TMP"
+    printf 'release\n' > "$RECIPE_SCRATCH/2AMLogic-loom-abc1234"
+    ( cd "$PR" && export SCRATCH="$RECIPE_SCRATCH" REL="$REL5" TMPDIR="$RECIPE_TMP" && eval "$tail_" ) >"$WORKDIR/recipe-$1.out" 2>&1
+}
+recipe_tail sync
+assert_eq "rc=0" "$(tail -n1 "$WORKDIR/recipe-sync.out")" "in sync: the recipe prints the dry-run's rc=0"
+assert_eq yes "$( [[ ! -e "$RECIPE_SCRATCH" ]] && echo yes || echo no )" "and the scratch parent is gone"
+assert_eq "" "$(ls -A "$RECIPE_TMP")" "and no anonymous scratch directory is left in TMPDIR"
+pass "the recipe removes its scratch parent on the in-sync path (#16243)"
+
 printf 'tool, hand-edited\n' > "$PR/.loom/scripts/tool.sh"
 git -C "$PR" commit -qam "chore: resync installed Loom surfaces" >/dev/null 2>&1
 OUT_B="$(cd "$PR" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg-b" --source "$REL5" 2>&1)"; RC_B=$?
@@ -361,6 +400,12 @@ assert_eq 2 "$RC_B" "a copied file that differs from the release -> exit 2"
 assert_contains "$OUT_B" "would update scripts/tool.sh" "and the report names the file"
 [[ ! -e "$WORKDIR/stg-b" ]]
 pass "the refused dry-run leaves no staging worktree either"
+
+recipe_tail drift
+assert_eq "rc=2" "$(tail -n1 "$WORKDIR/recipe-drift.out")" "on drift: rc is still the dry-run's 2, not the rm's 0"
+assert_eq yes "$( [[ ! -e "$RECIPE_SCRATCH" ]] && echo yes || echo no )" "and the scratch parent is gone on the failing path too"
+assert_eq "" "$(ls -A "$RECIPE_TMP")" "and nothing is left in TMPDIR"
+pass "the recipe removes its scratch parent on the drift path, and rc survives the rm (#16243)"
 
 OUT_C="$(cd "$PR" && bash "$RESYNC" --dry-run --source "$REL5" 2>&1)"; RC_C=$?
 assert_eq 1 "$RC_C" "the same dry-run WITHOUT --output is refused from the linked worktree (#4563)"

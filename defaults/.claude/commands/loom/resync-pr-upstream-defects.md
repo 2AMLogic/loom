@@ -106,20 +106,32 @@ PR_NUMBER=<number>
 # Run in the checked-out PR head (the pr-<N> worktree).
 LOOM_COMMIT=$(jq -r .loom_commit .loom/install-metadata.json)
 # 0. Provenance -- "behind" or "identical": the release is in 2AMLogic/loom's
-#    main history, not a side branch.
+#    main history, not a side branch. One scratch parent, $SCRATCH, holds the
+#    extracted release and step 2's staging dir; step 2 removes it (#16243).
 gh api "repos/2AMLogic/loom/compare/main...$LOOM_COMMIT" --jq .status
-REL=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar -xz -C "$REL" && REL=$(printf '%s\n' "$REL"/*/)
+SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar -xz -C "$SCRATCH" && REL=$(printf '%s\n' "$SCRATCH"/*/)
 # 1. Scope -- every changed file is resync output, none of it the repo's own.
 gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename] | @tsv' | resync_pr_scope "$REL"
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: the files
-#    it lists differ. Any other exit: not proven.
-./.loom/scripts/resync-installed.sh --dry-run --output "$(mktemp -d)/staging" --source "$REL"; echo "rc=$?"
+#    it lists differ. Any other exit: not proven. The rm comes after the echo
+#    has read rc.
+./.loom/scripts/resync-installed.sh --dry-run --output "$SCRATCH/staging" --source "$REL"; echo "rc=$?"
+rm -rf "$SCRATCH"
 ```
 
 `--output` is required from the `pr-<N>` worktree: a bare run there is refused
 (#4563), and a dry-run removes its staging worktree itself. Read the **exit
 code**, not the `would …` lines: the `.gitignore`/`.gitattributes`
 housekeeping is previewed on every run, including an in-sync one.
+
+Everything the block creates sits under `$SCRATCH`, and only the last line
+removes it. Keep that `rm` after the `echo`: `$?` is read by the `echo` before
+the `rm` runs, so the `rc=` printed is the dry-run's, never the `rm`'s. The
+block is pasted step by step, not run as a script, so nothing removes
+`$SCRATCH` for you when a step aborts — if step 0 or 1 fails, or you stop
+before step 2, run `rm -rf "$SCRATCH"` yourself. The release tree alone is
+~92 MB, and the `TMPDIR` of a shared dispatch worker is never swept between
+sessions (#16243).
 
 | Result | Meaning | Verdict |
 |---|---|---|
