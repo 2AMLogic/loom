@@ -208,6 +208,7 @@ pub(crate) fn validate_seat_name(reference: &str) -> Result<&str> {
 /// `~/.config/gh`, the Docker socket, host network/PID namespaces and any
 /// added capability.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // one positional arg per seat mount class + the memory cap (#16274)
 pub fn opencode_seat_run_args(
     container: &str,
     image: &str,
