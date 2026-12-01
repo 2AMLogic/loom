@@ -19,6 +19,29 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-01
 
+- **PR #16381**: docs(resync): state the manifest prune's third condition as "not staged" and pin it with tests
+- **PR #16374**: fix(native_readiness): wait out ETXTBSY at the probe tests' fake-CLI re-run exec site
+- **PR #16352**: test: add black-box suite for scripts/ci-result-gate.sh
+- **Issue #16351** (closed): LOOM_DAEMON_UPDATE_FETCH=off is a half-honoured kill switch: the daemon tick disables artifact fetch, a manual daemon-update does not
+- **PR #16350**: fix: scope the resync waiver record's byte-identical claim to blob-compared paths
+- **Issue #16347** (closed): test: scripts/ci-result-gate.sh (the CI Result rule) has no automated tests
+- **PR #16343**: docs: document the per-lane LOOM_DAEMON_UPDATE_FETCH token sets
+- **PR #16337**: fix(refresh): emit the #14936 writer diagnostic for a deadline-abandoned primary tick
+- **Issue #16336** (closed): Daemon manifest prune (#16309) uses "not in staging" where the shell prune uses "defaults/ source absent"
+- **Issue #16334** (closed): LOOM_DAEMON_UPDATE_FETCH honours two different token sets per lane (off/FALSE disables the tick but not daemon-update)
+- **Issue #16326** (closed): loom-daemon lib tests: one more fake-binary exec site bypasses the ETXTBSY wait (native_readiness/probe_tests.rs:339)
+- **PR #16296**: feat: classify a memory-ceiling kill as memory-ceiling, carry the scope peak, and park after bounded retries
+- **PR #16292**: fix: split the resync-PR recipe's dry-run exit 2 by cause so a manifest-prune-only run is not blocking
+- **PR #16288**: feat: fixed host-RAM MemoryMax backstop for agent scopes
+- **Issue #16286** (closed): resync-pr-upstream-defects: dry-run exit 2 is not only "a copied file differs" — N_REMOVED (manifest prune) trips it too, blocking a faithful resync PR
+- **Issue #16273** (closed): Classify a ceiling-killed step as memory-ceiling, record the peak, and do not retry it in a tight loop
+- **Issue #16271** (closed): Default per-scope MemoryMax from host RAM when no history, add MemorySwapMax=0, and lower the daemon's OOM score
+- **PR #16218**: feat(forge): refuse tracker-marked issues in check-claim and filter them from builder.md's finding-work tiers
+- **Issue #16202** (closed): Resync waiver merge comment claims every changed file is a defaults/ byte-copy, which settings.json is not
+- **PR #16169**: fix: match spaced parens and any separator-free name in rm-scope function headers
+- **Issue #16137** (closed): Builder still draws tracker-marker issues: forge check-claim has no tracker leg and the finding-work listing is label-only (#13244 closed the daemon path only)
+- **Issue #15642** (closed): github_app_refresh: the deadline-overrun path records a primary-credential failure with no #14936 writer diagnostic
+- **Issue #15246** (closed): rm-scope guard: function-definition header still fails open for 'name ( )' spacing and non-allowlisted bash function names
 - **PR #16335**: docs(guard-hooks): name the secret-scan, role-tool-policy and installed-file-write deny tags
 - **PR #16333**: feat(codex): report when the earliest available reset credit expires
 - **Issue #16332** (closed): guard-hooks.md: four deny tags of guard-loom-workflow.sh are undocumented, including the new blanket masker-failed deny
