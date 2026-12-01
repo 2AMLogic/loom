@@ -676,13 +676,9 @@ fn is_marker(line: &str) -> bool {
 /// token; `champion-targeted.md` step 1, #13200). A local read; `None` when
 /// there is none.
 fn champion_pin_head(number: u32) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+    let common = crate::git_utils::git_common_dir(Path::new("."))?;
     // The shell side hashes `git rev-parse ... | sha256sum`: the path plus a newline.
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common = common.to_string_lossy();
     let key = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(format!("{common}\n").as_bytes()))[..12].to_string()

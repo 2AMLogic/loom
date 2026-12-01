@@ -122,24 +122,8 @@ pub enum AcquireError {
 /// `--git-dir` (per-worktree) instead.
 #[must_use]
 pub fn locks_dir(repo: &Path) -> PathBuf {
-    let common = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    match common {
-        Some(c) => {
-            // `--git-common-dir` may come back relative to the repo.
-            let abs = if Path::new(&c).is_absolute() {
-                PathBuf::from(&c)
-            } else {
-                repo.join(&c)
-            };
+    match crate::git_utils::git_common_dir(repo) {
+        Some(abs) => {
             let abs = abs.canonicalize().unwrap_or(abs);
             abs.parent()
                 .unwrap_or(Path::new("."))
