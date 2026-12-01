@@ -22,6 +22,8 @@
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
+//! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
+//! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
 //! | any other `refused` (a state refusal) | [`Effect::Reclassify`]; a **second identical** one in a row arms a cooldown (below) |
 //! | `failed` inside the fast-fail window, Builder step | [`Effect::FastFailLadder`]: the #11854/#11872 ladder |
 //! | `failed` inside the fast-fail window, any other step | [`Effect::FastFailWindow`]: a ledger-local doubling window, never the issue quarantine |
@@ -192,6 +194,16 @@ pub const PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 /// [`PROVIDER_EXHAUSTED`]. Daemon-synthesized from the step's terminal
 /// record, not an outcome-line token.
 pub const SANDBOX_UNAVAILABLE: &str = "sandbox_unavailable";
+
+/// The failure reason of a step the kernel killed at its scope's `MemoryMax`
+/// (#16273): a SIGKILL-shaped exit (137) whose scope OOM-killed a process or
+/// touched its limit (`ram_peaks::ScopeMemory::hit_ceiling`). Deterministic —
+/// the same work in the same scope hits the same ceiling — so it takes the
+/// fast-fail brake however long it ran ([`Effect::FastFailLadder`] on a
+/// Builder step, [`Effect::FastFailWindow`] on any other), and the park names
+/// the ceiling and the peak. Daemon-synthesized from the scope's cgroup, not
+/// an outcome-line token.
+pub const MEMORY_CEILING: &str = "memory_ceiling";
 
 /// `noop` reasons that waited on something outside the item; they are not
 /// runs for the repeat cap, and they cool down for
@@ -603,6 +615,13 @@ pub fn effect_of(
             PROVIDER_EXHAUSTED => Effect::Uncharged,
             _ => Effect::Reclassify,
         },
+        // #16273: a death at the memory ceiling is deterministic whatever its
+        // run time, so it takes the fast-fail brake and never the repeat
+        // cap's unbacked retries.
+        OutcomeClass::Failed if reason == MEMORY_CEILING && step == StepRole::Builder => {
+            Effect::FastFailLadder
+        }
+        OutcomeClass::Failed if reason == MEMORY_CEILING => Effect::FastFailWindow,
         OutcomeClass::Failed if ran_for < cfg.fast_fail_window && step == StepRole::Builder => {
             Effect::FastFailLadder
         }

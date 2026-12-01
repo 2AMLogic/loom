@@ -15,8 +15,8 @@ use anyhow::{bail, Context, Result};
 
 use super::session_image::ExtraMount;
 use super::session_lifecycle::{
-    is_session_managed, resolve_host_session_mounts, ContainerRunner, ContainerState,
-    ProcessContainerRunner, STOP_GRACE,
+    is_session_managed, resolve_host_session_mounts, session_memory_limit, ContainerRunner,
+    ContainerState, ProcessContainerRunner, STOP_GRACE,
 };
 
 /// Container label naming the runtime a session container serves. One label
@@ -286,8 +286,8 @@ pub fn stop_container<R: ContainerRunner + ?Sized>(
 /// The real-`docker` create pipeline shared by every kind: resolve the host
 /// mounts, refuse any whose source would expose a pool or the seat-state tree
 /// (`check_mount_sources`), then run the kind's own `docker run` argv —
-/// `run_args` receives the resolved workspace roots and credential
-/// directories.
+/// `run_args` receives the resolved workspace roots, credential
+/// directories and the [`session_memory_limit`] cap.
 ///
 /// # Errors
 /// A mount root is refused, the workspace registry cannot narrow the mount, a
@@ -298,7 +298,7 @@ pub fn docker_create_seat(
     daemon_root: &Path,
     extra_mounts: &[ExtraMount],
     check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
-    run_args: impl FnOnce(&[PathBuf], &[PathBuf]) -> Vec<String>,
+    run_args: impl FnOnce(&[PathBuf], &[PathBuf], Option<&str>) -> Vec<String>,
 ) -> Result<()> {
     let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
     let sources: Vec<&Path> = mounts
@@ -309,7 +309,9 @@ pub fn docker_create_seat(
         .chain(extra_mounts.iter().map(|mount| mount.host.as_path()))
         .collect();
     check_mount_sources(&sources)?;
-    let args = run_args(&mounts.roots, &mounts.credentials);
+    // One sizing rule for every session container (#16274).
+    let memory = session_memory_limit(workspace);
+    let args = run_args(&mounts.roots, &mounts.credentials, memory.as_deref());
     ProcessContainerRunner::run_create(image, &args)
 }
 

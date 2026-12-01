@@ -2226,6 +2226,7 @@ a label.
 | `loom.codex_session.quota_resets_at` | `s` | `account`, `container`, `kind` ∈ `5h`, `7d` | Unix time at which that window resets; absent when the window reports none (an unused window has not started) |
 | `loom.codex_session.quota_observed_at` | `s` | `account`, `container` | Unix time of the reading behind the `quota_*` points: the probe time for a live reading, the rollout line's time for a local snapshot |
 | `loom.codex_session.reset_credits` | `{reset}` | `account`, `container` | unused limit resets (`rateLimitResetCredits.availableCount`) from the live reading; absent for an older Codex CLI or when no live reading was possible. Credit details are never read into a label |
+| `loom.codex_session.reset_credit_expires_at` | `s` | `account`, `container` | Unix time at which the seat's earliest `available` limit reset expires, from the same live reading as `reset_credits` (#16308); absent when no credit is `available`, none reports a usable `expiresAt`, or no live reading was possible. Only the `status` and `expiresAt` of a credit are read; `id`, `title` and `description` never leave the reply |
 
 The dwell names (#8856) are `loom.queue.oldest_wait`, `loom.queue.starved`,
 `loom.queue.starved.by_reason` and `loom.queue.dispatch_wait[.samples]`. They
@@ -2490,7 +2491,7 @@ Tokens, providers and pools (Issues #8908, #8931):
 | `loom.pool.hold` span | own root trace (derived from `loom.pool.hold.pool` + hold start) | `loom.pool.hold.pool` (16-hex SHA-256 prefix of the pool directory — the pool's identity, never its path), `loom.pool.hold.post_mortem` (`true` when a real token-selection death armed it), `loom.pool.hold.accounts` | one work-finder pool dispatch hold, from arming to clearing. A hold still armed when the daemon stops emits no span |
 | `loom.egress.requests` / `.tokens` / `.latency` / `.ttft` | delta `Sum` | `{request}` / `{token}` / `s` / `s`; labels `provider`, `account` (the seat), `model`, `role`, `outcome` (`ok`/`error`), `reason` (classified code on an error), plus `kind` (`input`/`output`/`cache_read`/`cache_write`) on `.tokens` | egress-proxy observe mode (#11300), default off: one set per proxied provider request. Counts and classified codes only, never a body or credential |
 | `loom.egress.request` span | own root trace (derived from launch id, start, sequence) | `loom.egress.{seat,tap,profile,launch_id,status,latency_ms,ttft_ms,error_code,stream}`, `loom.runtime`, `loom.role`, `loom.issue`, `loom.pr_number`, `loom.sweep_id`, `loom.model`, `loom.tokens.*` | the per-request record behind the metrics above, carrying the ids too high-cardinality for a label |
-| `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `llm.account` (the seat every run it covers agrees on, see [Pool seat](#pool-seat-15291-15418)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled`); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No cost attributes for a model the rate card does not know (never a Sonnet fallback). Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
+| `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `llm.account` (the seat every run it covers agrees on, see [Pool seat](#pool-seat-15291-15418)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled` \| `unpriced` — the last on a span whose tokens no USD rate row covers, #16149); `loom.cost.plan_credits_estimate` with `loom.pricing.plan_credits_verified_on` on a Z.ai Coding Plan model (its plan credits, never dollars — see [Plan credits](#plan-credits-16149)); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No USD attributes for a model the rate card does not know (never a Sonnet fallback) — such a span says so with `loom.pricing.source=unpriced` (#16149), so the gap is countable from the span and not only visible as a daemon warn. Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
 | `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing; a session may have run, and only `no_model_session` rules one out; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `no_model_session` (no model session started (#16148): the run's own output was read, its event stream was legible, and no event named a session — the harness ran and started nothing, so there is no usage to read), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session — or, for a Claude tick, the attributable transcript — recorded no tokens in the window), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — a Claude tick whose scan found no attributable transcript, #15911; Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant); `loom.usage.scope`, `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known; a run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
 
 Guard denies (Issue #11582):
@@ -2639,6 +2640,41 @@ estimate from its own `loom.model` and token buckets with a newer
 `defaults/pricing.json`, so a rate correction is retroactive for analysis,
 while an already-exported `loom.cost.usd_estimate` keeps the value it was
 recorded with (it names its own `loom.pricing.verified_on`).
+
+**An unpriced model is on the span, not only in the log (#16149).** A usage
+span whose tokens no USD rate row covers carries `loom.pricing.source=unpriced`
+and no `loom.cost.usd_estimate`: a blank estimate is still a model the rate
+card does not know, never a $0 model, and the marker makes that countable
+(`count() … WHERE loom.pricing.source = 'unpriced' GROUP BY loom.model`)
+instead of a silent absence. A span with no tokens carries neither, so the
+marker keeps meaning "tokens went unpriced".
+
+#### Plan credits (#16149)
+
+The z.ai profiles ride the **Coding Plan**, which bills in plan credits, not
+dollars: the vendor publishes one multiplier per token class per model and
+charges `(input × input + cached_input × cached_input + output × output) / 10,000`
+credits. The weights differ by model — the GLM-5.3 → GLM-5.4 switch was made
+for exactly that difference — so a USD-per-token figure cannot stand in for
+them. A usage span whose model has published weights therefore also carries:
+
+| Attribute | Values | Notes |
+|---|---|---|
+| `loom.cost.plan_credits_estimate` | a decimal count | At the published **peak-hour** rate; the vendor halves it off-peak, so this is the upper bound. A cache-write token bills as uncached input (the same reading the USD card takes for this vendor), because the formula has no write term. A measured zero on a weighted model is `"0.0000"`. |
+| `loom.pricing.plan_credits_verified_on` | `YYYY-MM-DD` | The date those weights were read off <https://docs.z.ai/devpack/overview> ("Credit Calculation"). |
+
+Never add this to, or convert it into, `loom.cost.usd_estimate`: a credit is a
+quota unit whose dollar value depends on the plan tier. The weights are
+GLM-5.4 4.6 / 1.1 / 16, GLM-5.3 6.9 / 1.7 / 24 and GLM-5.3-Flash 2.3 / 0.56 /
+8 (input / cached input / output, read 2026-12-01; the Flash row carries its
+standard rate, not the limited-time 50% offer of 1.15 / 0.28 / 4 that runs
+2026-11-24 to 2026-12-24), exact-match like the GLM USD rows.
+**GLM-5.4 has published credit weights but no published USD list price**
+(Coding Plan only as of 2026-12-01), so its spans carry
+`loom.pricing.source=unpriced` *and* a credit estimate: count its dollars as
+unknown and its quota burn from `loom.cost.plan_credits_estimate`. A model
+without weights (every non-Z.ai model, and GLM near-misses such as
+`glm-5.4-flash`) carries neither credits attribute.
 
 `reason` is a closed enum and `provider` is a fixed literal or a pool
 namespace that must be a short `[a-z0-9_-]` token (anything else is
@@ -4135,6 +4171,28 @@ kill inside it.
 (when a limit applied) / `limit_source` / `peak_bytes` / `events_max` /
 `oom_kills` / `clipped` (a bool) (`SCOPE_MEMORY_LOG_ATTRIBUTE_KEYS`, kept by the
 collector's `transform/privacy` `keep_keys`, contract-tested).
+
+#### `memory-ceiling` — the failure class of an agent its scope killed
+
+When an agent dies by SIGKILL (a role tick's signal 9; a step's or an issue
+sweep's exit `137`, the shell's `128 + 9`) and its scope's facts say the scope
+ran into its ceiling, the death is classified **`memory-ceiling`** (Issue
+#16273) instead of the bare `killed-by-signal` / `exit-137`. The rule is
+`oom_kills > 0`, or a limit applied and `events_max > 0`; a plain SIGKILL with
+neither keeps its old class. The classifiers read the scope's cgroup at the
+death — a step's end often runs before systemd collects the empty scope — and
+fall back to the last sample this record carries, so a kill in the final
+interval can still be missed, as above. The scope is named from the dispatch's
+sweep id (`loom-agent-<sweep id>.scope`), the record's `scope`; no new cgroup
+reader and no join on a new key.
+
+| Where | `memory-ceiling` appears as |
+|---|---|
+| a role tick's `loom.role_attempt` close | `loom.failure_class`; deterministic, so it counts toward the launch-failure hold (`LOOM_LAUNCH_FAILURE_HOLD_SECS`) instead of retrying next tick |
+| a step's `loom.sweep` close | `loom.failure_class`, with `loom.scope.peak_bytes` and `loom.scope.limit_bytes` (this record's keys, kept by the collector's span `keep_keys`) beside the class |
+| a step's `role_tick.outcome` | `loom.failure_class` |
+| the step ledger (`step-ledger.json`) | reason `memory_ceiling`: a Builder step takes the fast-fail ladder however long it ran — doubling backoff, then a park whose comment names `MemoryMax=<limit>, peak=<peak>`; any other step takes the ledger's own window |
+| an issue sweep's `sweep.issue.{N}.crashed` payload and outcome journal | `failure_class` |
 
 
 ### `daemon.exit` — why the daemon process ended

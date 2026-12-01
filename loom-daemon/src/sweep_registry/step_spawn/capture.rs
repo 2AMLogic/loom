@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::observability::lifecycle::RoleFailure;
+use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::TraceContext;
 
@@ -514,6 +515,33 @@ pub fn step_failure(
     failure
 }
 
+/// The scope's memory facts behind a step's death at its memory ceiling
+/// (#16273): `Some(memory)` when the step's end is SIGKILL-shaped — exit 137,
+/// the shell's `128 + 9`, the wrapper's code for a CLI the kernel killed and
+/// the reaper's for a leader it saw die — and `memory` says the scope ran
+/// into its ceiling ([`ScopeMemory::hit_ceiling`]). A timeout, a cancel or
+/// any other exit is the clock's, the operator's or the session's own story,
+/// whatever its scope did; `None` too for a run with no scope to read (until
+/// #16272 those have no per-step cgroup). Pure.
+#[must_use]
+pub(crate) fn step_memory_ceiling(
+    end: StepEnd,
+    memory: Option<&ScopeMemory>,
+) -> Option<ScopeMemory> {
+    matches!(end, StepEnd::Exited(Some(137)))
+        .then(|| memory.filter(|m| m.hit_ceiling()).copied())
+        .flatten()
+}
+
+/// The code a [`StepEnd`] exited with, when it exited with one.
+#[must_use]
+pub(crate) fn exit_code_of(end: StepEnd) -> Option<i32> {
+    match end {
+        StepEnd::Exited(code) => code,
+        StepEnd::TimedOut | StepEnd::Cancelled => None,
+    }
+}
+
 /// A step's outcome as the span close and the `role_tick.outcome` record
 /// carry it (#12362, #14168): the class and the bounded reason of its
 /// `LOOM_STEP_OUTCOME` line, or `none` with an empty reason when it wrote no
@@ -683,6 +711,16 @@ impl SweepRegistry {
         // carve-out, unlike `step_failure`: a cancelled step never reaches
         // the provider feedback that sets the flag (`reaper::finish_cancel`
         // does not run it), so it keeps its own release.
+        // #16273: the scope's memory facts at the death, read while its
+        // cgroup may still exist — for a SIGKILL-shaped end only, the one
+        // shape they can explain. The step's sweep id names the scope
+        // (`spawn-claude.sh` names it from the item id); a run with no scope
+        // reads nothing.
+        let scope_memory = matches!(end, StepEnd::Exited(Some(137)))
+            .then(|| super::super::resume_handle::scope_unit_of(sweep_id))
+            .flatten()
+            .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
+        let memory_ceiling = step_memory_ceiling(end, scope_memory.as_ref());
         let seat_busy = seat_busy_exit_reason(role, item, end, line.as_ref());
         // #15818: a Builder that concluded with its marker alone wrote no
         // line. Its claim release reads the marker as a no-op; the captain is
@@ -777,6 +815,7 @@ impl SweepRegistry {
                             .to_string(),
                         launch_rejected: never_started
                             == Some(crate::pr_lease_reap::REASON_LAUNCH_REJECTED),
+                        memory_ceiling,
                     },
                 },
             );
@@ -795,6 +834,15 @@ impl SweepRegistry {
         let mut failure = step_failure(role, end, line.as_ref(), provider_exhausted);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
+        }
+        // #16273: a death at the scope's memory ceiling is `memory-ceiling`
+        // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`
+        // close below — ahead of the exit shape and of a provider exhaustion.
+        let ceiling_failure = memory_ceiling
+            .as_ref()
+            .map(|memory| RoleFailure::memory_ceiling(memory, exit_code_of(end)));
+        if let Some(at_ceiling) = &ceiling_failure {
+            failure = Some(at_ceiling.clone());
         }
         let outcome = tick_outcome(role, end, line.as_ref());
         // #12253: the step's `loom.sweep` span ends here, with the outcome
@@ -827,7 +875,7 @@ impl SweepRegistry {
                 )
             })
             .flatten();
-        let (result, close) = super::span::sweep_close(
+        let (result, mut close) = super::span::sweep_close(
             end,
             line.as_ref(),
             &outcome,
@@ -841,6 +889,12 @@ impl SweepRegistry {
             post,
             verdict.as_ref(),
         );
+        // #16273: the same class on the `loom.sweep` close, with the scope's
+        // peak and limit beside it; the exit code the close already carries
+        // stays.
+        if let Some(at_ceiling) = &ceiling_failure {
+            close.extend(at_ceiling.attributes());
+        }
         let trace_context = self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.

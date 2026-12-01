@@ -322,6 +322,53 @@ assert_allow "#15221: same call-directory rule for the function keyword form" \
     'cd /usr && function finish { rm -f local-note; }; cd /tmp && finish' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: function called under /usr resolves its relative operand there" \
     'cd /usr && finish() ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+# #15463: bash requires `;` before the `}` of a brace body, and qsplit() makes
+# that `;` a segment separator whose operator dropped the cd link before the
+# call site — so the brace-bodied spelling of the row above ALLOWED while its
+# subshell twin and the top-level `cd /usr && rm -f local-note` denied. A `}`
+# closing a definition opened on the line now restores the directory state its
+# header saw. The `;` AFTER the definition (the `;`-call rows) still breaks the
+# link exactly as before (#15169), and a call from inside the repo still allows.
+assert_deny_reason_matches "#15463: brace-bodied function called under /usr resolves its relative operand there" \
+    'cd /usr && finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword form" \
+    'cd /usr && function finish { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + parens form" \
+    'cd /usr && function finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + space before parens" \
+    'cd /usr && function finish () { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: redirection on the brace body does not hide its closing brace" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: nested brace-bodied definition keeps the call directory" \
+    'cd /usr && outer() { finish() { rm -f local-note; }; } && finish' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the shell-expanded literal repo path, like the #15221 in-repo
+# control above — a variable `cd "$REPO_ROOT"` is the unresolved-variable
+# dimension (#15221/#15224), whose top-level twin `cd "$REPO_ROOT" && rm -f x`
+# denies too.
+assert_allow "#15463: brace body defined and called from inside the repo still allows" \
+    "cd $REPO_ROOT && finish() { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: function keyword brace body inside the repo still allows" \
+    "cd $REPO_ROOT && function finish { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: a brace body on an ephemeral target still allows" \
+    'cd /usr && finish() { rm -f /tmp/x/foo; } && finish' "$REPO_ROOT"
+# The `;`-call rows keep their verdicts: the `;` AFTER the definition is a real
+# uncontinued separator and still drops the cd link (#15169).
+assert_allow "#15463: semicolon call after a brace body still allows" \
+    'cd /usr && finish() { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a function keyword brace body still allows" \
+    'cd /usr && function finish { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a brace body with a redirection still allows" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null; finish' "$REPO_ROOT"
+# Known gaps of the same family, tracked in #16191 (documented, not asserted
+# as correct — pinned so a future fix flips them deliberately, like the #9323
+# pins below). A multi-statement body loses `fname` after its first `;`, so its
+# rm is neither attributed to the function nor recorded for the call site; a
+# `}` closing a plain { …; } GROUP is not a restore point, so that `;` keeps
+# the #15169 rule.
+assert_allow "#15463 (out-of-scope pin, #16191): multi-statement brace body still allows today" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && finish' "$REPO_ROOT"
+assert_allow "#15463 (out-of-scope pin, #16191): brace GROUP close still drops the cd link (#15169 rule unchanged)" \
+    'cd /usr && { echo hi; } && finish() { rm -f local-note; } && finish' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: redirection after a quoted-space operand does not hide the real target" \
     'cd /usr && rm -f "local note" 2>/dev/null' '/usr/local note$' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: continued AND-list keeps the outer directory for the next rm" \
@@ -408,6 +455,71 @@ assert_allow "#16203: &> directly attached to a subshell close is a redirection,
     'finish() (rm -f /tmp/x/foo)&>/dev/null; finish' "$REPO_ROOT"
 assert_deny_reason_matches "#16203 (control): an out-of-repo operand before an attached close and &> is still checked" \
     'finish() (rm -f /opt/loom-fixture)&>/dev/null; finish' '/opt/loom-fixture$' "$REPO_ROOT"
+
+# ---- #15246: the function-definition header must also be recognised when
+# ---- the parens are spaced (`name ( ) {`, the spelling POSIX's own grammar
+# ---- uses) and when the name holds a char outside the old allowlist (`!`,
+# ---- `[`, `#`, `*`, `^`). The `\(\)` literal plus the name allowlist left
+# ---- these eight spellings invisible to the scan: an rm that is the only
+# ---- statement of such a body allowed where the identical top-level rm
+# ---- denied. The header patterns now take any separator-free name and `( )`
+# ---- with whitespace, so each row denies like its top-level twin. All eight
+# ---- are valid bash 5.2 and delete when run. (`probe=x()` / `probe<>()` are
+# ---- not valid bash and are deliberately not asserted.)
+assert_deny_reason_matches "rmScope default (#15246): spaced parens, name ( ) { rm … } denies unresolved-var" \
+    'probe ( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): wide-spaced parens, name (  ) { rm … } denies unresolved-var" \
+    'probe (  ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): function keyword + spaced parens denies unresolved-var" \
+    'function probe( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bang in bash function name probe!() denies unresolved-var" \
+    'probe!() { rm -f "$NOPE/.p"; }; probe!' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bracket in bash function name probe[1]() denies unresolved-var" \
+    'probe[1]() { rm -f "$NOPE/.p"; }; probe[1]' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): glob char in bash function name pro*be() denies unresolved-var" \
+    'pro*be() { rm -f "$NOPE/.p"; }; pro*be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): caret in bash function name pro^be() denies unresolved-var" \
+    'pro^be() { rm -f "$NOPE/.p"; }; pro^be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): hash inside bash function name probe#x() denies unresolved-var" \
+    'probe#x() { rm -f "$NOPE/.p"; }; probe#x' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# The stripped name is also the fn_tok[] key for the call-site replay
+# (#15221): a relative operand in these definitions resolves at the directory
+# of the CALL only when the header strip extracted the name itself.
+assert_deny_reason_matches "#15246: spaced-paren function called under /usr resolves its relative operand there" \
+    'cd /usr && finish ( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: function keyword + spaced parens, called under /usr resolves there" \
+    'cd /usr && function finish( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: bracketed bash name called under /usr resolves its relative operand there" \
+    'cd /usr && probe[1]() ( rm -f local-note ) && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Intersection with the #15463 cd-link shape (brace body => push_fn, not a
+# subshell): the widened header spellings must keep the link across `}`.
+assert_deny_reason_matches "#15246+#15463: spaced-paren brace body keeps the cd link" \
+    'cd /usr && probe ( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: function keyword + spaced parens brace body keeps the cd link" \
+    'cd /usr && function probe( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: metacharacter name brace body keeps the cd link" \
+    'cd /usr && probe[1]() { rm -f local-note; } && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the widened patterns still strip only OPENERS — a literal in-scope
+# target in the body allows, the same-command mktemp fast path (#6520) still
+# resolves, a word that merely contains rm stays invisible, and `((` is never
+# a header or a subshell opener.
+assert_allow "rmScope default (#15246): function-body rm on literal ephemeral path allows" \
+    'probe() { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): echo rm inside a function body stays invisible" \
+    'probe() { echo rm -f "$NOPE/x"; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): (( arithmetic )) is not a header or a subshell opener" \
+    'x=1; (( x++ )); rm -f /tmp/x/foo' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): spaced-paren function-body rm on literal ephemeral path allows" \
+    'probe ( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): non-allowlisted name function-body rm on literal ephemeral path allows" \
+    'probe[1]() { rm -f /tmp/x/foo; }; probe[1]' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): function keyword + spaced parens body rm on literal ephemeral path allows" \
+    'function probe( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow_env "rmScope repo (#15246): spaced-paren function-body rm on same-command mktemp -d var still allows (#6520)" \
+    "LOOM_RM_SCOPE=repo" 'D=$(mktemp -d); finish ( ) { rm -rf "$D"; }; finish' "$REPO_ROOT"
+# The opt-out stays byte-for-byte permissive for the newly visible shapes.
+assert_allow_env "rmScope off (#15246): spaced-paren function-body unresolved rm allowed (unresolved-var check does not apply)" \
+    "LOOM_RM_SCOPE=off" 'probe ( ) { rm -f "$NOPE/.p"; }; probe' "$REPO_ROOT"
 
 # ---- Same-command mktemp resolution (#6520) — a NARROW escape hatch inside
 # ---- the unresolved-var branch above: when the rm target variable is

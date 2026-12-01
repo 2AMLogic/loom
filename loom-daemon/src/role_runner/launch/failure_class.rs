@@ -15,6 +15,7 @@
 //! | `wait-failed` | polling the child for its exit returned an error |
 //! | `timeout-ceiling` | the role timeout fired and the child was terminated |
 //! | `killed-by-signal` | the child was ended by a signal it did not send itself |
+//! | `memory-ceiling` | a SIGKILL-shaped death (signal 9, or 137) whose scope the kernel OOM-killed, or that touched its `MemoryMax` (#16273); the peak and the limit ride the close as `loom.scope.peak_bytes` / `.limit_bytes` |
 //! | `toolless-launch` | exit 0, but the native launch never offered the `loom_*` tools (#8448) |
 //! | `sandbox-unavailable` | exit 0, but the runtime sandbox refused every tool call (#10003) |
 //! | `hook-denied` | exit 0, but a guard hook denied every tool call (#11727) |
@@ -35,7 +36,8 @@
 //! text, argv, environment or path reaches the span.
 
 use super::*;
-use crate::observability::lifecycle::RoleFailure;
+use crate::observability::lifecycle::{RoleFailure, MEMORY_CEILING_CLASS};
+use crate::ram_peaks::ScopeMemory;
 use crate::sweep_registry::PreflightOutcome;
 use crate::tokens_pool::TerminalClassification;
 
@@ -63,6 +65,10 @@ const ACCOUNT_POOL_EXHAUSTED_SENTINEL: &str = "# ACCOUNT_POOL_EXHAUSTED";
 ///   `runtime-fatal`, `execution-error` — network, slowness, ops.
 /// - `session-down`, `session-mount-stale` — own handling (#10454/#10364).
 /// - `model-refusal`, `cwd-deleted`, and any other `exit-<code>`.
+///
+/// `memory-ceiling` (#16273) counts: the same work in the same scope hits the
+/// same `MemoryMax`, so a retry next tick only burns a seat's quota into the
+/// same kill. The hold skips the tap for its cooldown and then probes once.
 #[must_use]
 pub(crate) fn is_deterministic(class: &str) -> bool {
     matches!(
@@ -78,6 +84,7 @@ pub(crate) fn is_deterministic(class: &str) -> bool {
             | "exit-78"
             | "exit-126"
             | "exit-127"
+            | MEMORY_CEILING_CLASS
     )
 }
 
@@ -143,11 +150,43 @@ pub(super) fn hook_denied() -> RoleFailure {
 /// `tick_anchor` header to the next tick's header, so a later tick's record
 /// or sentinel classifies nothing here (#15491). An empty or absent anchor
 /// keeps the whole-log fallback of `failure_sentinel::tick_region`.
+/// The launch site reads the scope's memory facts first
+/// ([`exited_with_memory`]); this is that, for a run with no scope.
+#[cfg(test)]
 pub(super) fn exited(
     status: std::process::ExitStatus,
     full_log: &str,
     tick_anchor: &str,
 ) -> RoleFailure {
+    exited_with_memory(status, full_log, tick_anchor, None)
+}
+
+/// Whether `status` is a SIGKILL-shaped death (#16273): ended by signal 9, or
+/// exited 137 — the shell's `128 + 9`, which the wrapper passes through for a
+/// CLI the kernel killed and the reaper reports for a leader it saw die. The
+/// only shape a scope's memory facts can explain.
+#[must_use]
+pub(super) fn sigkill_shaped(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(137) || exit_signal(status) == Some(9)
+}
+
+/// [`exited`] with the scope's memory facts at the death (#16273). A
+/// SIGKILL-shaped death whose scope hit its memory ceiling
+/// ([`ScopeMemory::hit_ceiling`]) is `memory-ceiling`, ahead of every rung
+/// below, so a kill at the ceiling is never a bare `killed-by-signal` or
+/// `exit-137`. `memory` is `None` for a run with no scope (nothing is read
+/// here: the launch site reads it, and only for this shape).
+pub(super) fn exited_with_memory(
+    status: std::process::ExitStatus,
+    full_log: &str,
+    tick_anchor: &str,
+    memory: Option<&ScopeMemory>,
+) -> RoleFailure {
+    if sigkill_shaped(status) {
+        if let Some(memory) = memory.filter(|m| m.hit_ceiling()) {
+            return RoleFailure::memory_ceiling(memory, status.code());
+        }
+    }
     let Some(code) = status.code() else {
         let message = match exit_signal(status) {
             Some(signal) => format!("role child was killed by signal {signal}"),
