@@ -15,9 +15,10 @@ name: Merge-queue group check
 # `statuses: write` token, NOT the `branches:` filter. A `workflow_run` runs in
 # base-repo, default-branch context, and its `branches:` filter matches the
 # triggering run's head branch, which a fork PR author names freely (a fork
-# branch `gh-readonly-queue/x` passes it). The job checks out that run's head and
-# `group-check` runs `forge.mergeQueue.statusCommand` from the checked-out
-# `.loom/config.json`, so a fork head must never reach it. The gate accepts a
+# branch `gh-readonly-queue/x` passes it). The job names that run's head as the
+# commit to judge, so a fork head must never reach it. `group-check` reads
+# `.loom/config.json` (including any `forge.mergeQueue.statusCommand`) from
+# protected `main`, not from the commit it is judging. The gate accepts a
 # `workflow_run` only when the CI run it reacts to was itself a `merge_group`
 # run of this repository (merge groups exist only in the base repo). Anything
 # else is skipped and posts nothing, which authorizes nothing (fail-closed).
@@ -68,31 +69,34 @@ jobs:
     steps:
       # `group-check` refuses to post a status unless it runs inside a checkout
       # that has `.loom/` and whose origin is this repository (write_scope, #9548).
-      # Sparse + depth 1 keeps it cheap; the default ref is the merge-group commit.
-      - name: Check out .loom
+      # Sparse + depth 1 keeps it cheap. The configuration that decides the
+      # authorization (trusted commenters, any statusCommand) is read from
+      # protected `main`, never from the merge-group commit being judged: the
+      # group commit is named only as `--commit` below.
+      - name: Check out trusted .loom from main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/heads/main
           sparse-checkout: .loom
           fetch-depth: 1
-          ref: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
       - name: Install loom-daemon
         env:
-          GH_TOKEN: ${{ github.token }}
-          # Pinned (#14159); bump deliberately. Must include `forge merge-queue group-check`.
-          LOOM_VERSION: v0.19.1311
+          # Pinned (#14159); bump deliberately, version and checksum together.
+          # Must include `forge merge-queue group-check`. The checksum is
+          # recorded here, not read from the release it verifies.
+          LOOM_VERSION: v0.20.65
+          LOOM_SHA256: f2407f1989fedcab6b15d8ae61abe6834f85c9924e722a0e72b63a12e0dafacc
         run: |
           set -euo pipefail
           asset=loom-daemon-x86_64-unknown-linux-gnu
-          if [ "$LOOM_VERSION" = latest ]; then
-            gh release download --repo rjwalters/loom --pattern "$asset*" --dir "$RUNNER_TEMP"
-          else
-            gh release download "$LOOM_VERSION" --repo rjwalters/loom --pattern "$asset*" --dir "$RUNNER_TEMP"
-          fi
-          # Integrity only: the .sha256 comes from the same release and the
-          # published .sig/.pem are not verified, so a pinned LOOM_VERSION is the guard.
-          (cd "$RUNNER_TEMP" && sha256sum -c "$asset.sha256")
-          install -m 0755 "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/loom-daemon"
+          binary="$RUNNER_TEMP/loom-daemon"
+          curl --fail --silent --show-error --location --proto '=https' \
+            "https://github.com/2AMLogic/loom/releases/download/$LOOM_VERSION/$asset" \
+            --output "$binary"
+          printf '%s  %s\n' "$LOOM_SHA256" "$binary" | sha256sum --check -
+          chmod 0755 "$binary"
 
       - name: Check merge-group authorization
         env:
@@ -100,6 +104,7 @@ jobs:
           # `checks: read` (above), which cover the queue, PR and check-run reads.
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GROUP_SHA: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
         run: |
           "$RUNNER_TEMP/loom-daemon" forge merge-queue group-check \
-            --commit "${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}" --repo "$GH_REPO"
+            --commit "$GROUP_SHA" --repo "$GH_REPO"
