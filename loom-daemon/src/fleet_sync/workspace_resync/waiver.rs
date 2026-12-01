@@ -9,8 +9,11 @@
 //! existing, a complete file list, and every kept-set file byte-identical
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142). Every read that
-//! fails, and every surprise, is `NotEligible`: the proof fails closed.
+//! be exactly the installer's hook wiring (#16142). An upstream entry that
+//! is a symlink at the tag is compared to its target's blob, not the link's:
+//! the installer copies it dereferenced, and the forge reports the link as a
+//! file carrying the link's own blob (#16338). Every read that fails, and
+//! every surprise, is `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
 //! `loom-daemon forge resync-waiver`, so the daemon and Champion hold one
@@ -311,8 +314,14 @@ pub trait Source {
     /// (empty when the file does not exist). `Err` on any other failure.
     fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String>;
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
-    /// not a file there.
+    /// not a file there. A symlink's is its own, never its target's: see
+    /// [`Source::upstream_symlink`].
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The target of `path` at `tag` in `kind.upstream()` when it is a
+    /// symlink, as committed (the link's own text, unresolved); `None` when
+    /// it is not a symlink there. `Err` on any failure to read.
+    fn upstream_symlink(&self, kind: Kind, path: &str, tag: &str)
+        -> Result<Option<String>, String>;
     /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
     /// file there. `Err` on any other failure.
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
@@ -530,6 +539,87 @@ fn parse_object(text: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+/// The upstream root a Loom symlink's target must stay under.
+const DEFAULTS: &str = "defaults/";
+
+/// Where a symlink committed at `link` points, as a repo path. Git stores the
+/// link's own text, so the target is taken relative to `link`'s directory
+/// (`..` folded, `.` and empty components dropped). `Err` when it is absolute
+/// or leaves `defaults/`: the proof names only a target it can read there.
+fn symlink_target(link: &str, target: &str) -> Result<String, String> {
+    let outside = || format!("{link} is a symlink to {target}, outside {DEFAULTS}");
+    if target.is_empty() || target.starts_with('/') {
+        return Err(outside());
+    }
+    let dir = link.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut parts: Vec<&str> = dir
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(outside());
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    let resolved = parts.join("/");
+    resolved
+        .starts_with(DEFAULTS)
+        .then_some(resolved)
+        .ok_or_else(outside)
+}
+
+/// The blob an installed copy of upstream `path` at `tag` must byte-match,
+/// and the `<path>[ -> <target>]` it was read from. A regular file is its own
+/// entry's blob, as ever. A symlink is its target's (#16338): the installer
+/// copies it dereferenced while the forge reports the link as a file carrying
+/// the link's own blob, which can never equal the copy's. The target is
+/// resolved once ([`symlink_target`]) and must be a file under `defaults/`;
+/// one outside it, absent or itself a symlink is `Err`, as is any read that
+/// fails, and the reason names `path`. Loom only: the Repo Skills paths are
+/// compared as committed.
+fn upstream_file_blob(
+    src: &dyn Source,
+    kind: Kind,
+    path: &str,
+    tag: &str,
+) -> Result<Option<(String, String)>, String> {
+    let own = || {
+        Ok(src
+            .upstream_blob(kind, path, tag)
+            .ok()
+            .flatten()
+            .map(|sha| (path.to_string(), sha)))
+    };
+    if kind != Kind::Loom {
+        return own();
+    }
+    let unreadable = |e: String| format!("{path} unreadable at {tag}: {e}");
+    let Some(target) = src.upstream_symlink(kind, path, tag).map_err(unreadable)? else {
+        return own();
+    };
+    let resolved = symlink_target(path, &target)?;
+    match src
+        .upstream_symlink(kind, &resolved, tag)
+        .map_err(unreadable)?
+    {
+        Some(_) => Err(format!("{path} is a symlink to {resolved}, itself a symlink")),
+        None => match src
+            .upstream_blob(kind, &resolved, tag)
+            .map_err(unreadable)?
+        {
+            Some(sha) if !sha.is_empty() => Ok(Some((format!("{path} -> {resolved}"), sha))),
+            Some(_) => Err(format!("{path} is a symlink to {resolved}, not a file at {tag}")),
+            None => Err(format!("{path} is a symlink to {resolved}, which is absent at {tag}")),
+        },
+    }
+}
+
 /// The proof, for PR `number`. Fails closed on every read error. Only the
 /// kept-set files are byte-checked: Champion's waiver lifts just that hold and
 /// leaves the rest to Judge and the other merge-risk axes.
@@ -652,11 +742,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
-        match src.upstream_blob(kind, &up, &tag) {
-            Ok(Some(sha)) if !sha.is_empty() && sha == f.sha => {
+        match upstream_file_blob(src, kind, &up, &tag) {
+            Ok(Some((_, sha))) if !sha.is_empty() && sha == f.sha => {
                 record.push((f.filename.clone(), f.sha.clone()));
             }
-            _ => return no(format!("{} differs from {tag}:{up}", f.filename)),
+            Ok(Some((at, _))) => return no(format!("{} differs from {tag}:{at}", f.filename)),
+            Ok(None) => return no(format!("{} differs from {tag}:{up}", f.filename)),
+            Err(why) => return no(why),
         }
     }
     if record.is_empty()
@@ -865,6 +957,31 @@ mod glob_tests {
         }
         assert_eq!(strict_upstream_path(".claude/README.md.bak"), None);
         assert_eq!(strict_upstream_path(".github/CONFIGURATION.md.bak"), None);
+    }
+
+    #[test]
+    fn symlink_target_resolves_relative_to_the_link_under_defaults() {
+        assert_eq!(
+            symlink_target(
+                "defaults/roles/judge-ci-red.md",
+                "../.claude/commands/loom/judge-ci-red.md"
+            )
+            .as_deref(),
+            Ok("defaults/.claude/commands/loom/judge-ci-red.md")
+        );
+        assert_eq!(
+            symlink_target("defaults/roles/a.md", "./b.md").as_deref(),
+            Ok("defaults/roles/b.md")
+        );
+        for target in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "..",
+            "../roles/../..",
+            "",
+        ] {
+            assert!(symlink_target("defaults/roles/a.md", target).is_err(), "{target}");
+        }
     }
 
     /// Every `sync_one "$DEFAULTS_DIR/<src>" "$WRITE_ROOT/<dst>"` call in
