@@ -47,7 +47,7 @@ case "$*" in
   *comments*) [ ! -f read-failed ] || exit 1; cat comments;;
   'repo view '*) echo acme/widget;;
   *'/pulls?'*) echo '[]';;
-  'issue view '*) echo '{"state":"OPEN","url":"https://github.com/acme/widget/issues/42","labels":[{"name":"loom:building"}]}' ;;
+  'issue view '*) echo '{"state":"OPEN","url":"https://github.com/acme/widget/issues/42","labels":[{"name":"loom:building"}],"body":""}' ;;
   'pr list '*) echo '[]';;
   *) echo "unexpected fake gh: $*" >&2; exit 97;;
 esac
