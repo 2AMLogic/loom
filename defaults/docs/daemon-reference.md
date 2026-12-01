@@ -2256,9 +2256,9 @@ a second resync at the same release writes nothing.
 | `.gitignore` | only the Loom-managed block is merged (as `loom-daemon update-gitignore` does), and only when the file exists. The file is never listed in `installed_files` |
 | `.github/labels.yml` | only the block between `# BEGIN LOOM LABELS` and `# END LOOM LABELS` is replaced from the release (#11033); every byte outside it is kept, so a consumer's own labels above or below survive. With no markers the block is appended; with no file the release's file is written. Malformed markers (a second BEGIN or END, END before BEGIN, a lone or near-miss marker) leave the file untouched, log a warning, and make `resync-payload` and `resync-installed.sh` exit 1. The file is never listed in `installed_files`. Live forge labels are never deleted here: that is `loom-daemon labels migrate --apply` |
 | `.claude/settings.json` | missing project-level Loom hook entries are added (#13793) for each hook script under `.loom/hooks/`, from a table in `loom-daemon/src/init/hook_wiring.rs` that a test keeps equal to `scripts/install/provision-hooks.sh`. A hook counts as wired only when a command under the same event contains `.loom/hooks/<name>` (a Repo Skills path does not). Additive and idempotent: nothing is removed or reordered. A file that is not a JSON object, or whose `hooks` shape is unexpected, is left as it is and reported. Never listed in `installed_files` |
-| `.loom/CLAUDE.md`, `.loom/AGENTS.md` | re-rendered from the release's template with the install date the file already carries, so an unchanged template changes nothing. Only when the file exists and has an `**Installation Date**:` line |
+| `.loom/CLAUDE.md`, `.loom/AGENTS.md` | written as the release's template renders, which depends on nothing per install (#16398: the templates carry no placeholder and their link targets are already relative to `.loom/`), so an unchanged template changes nothing. Only when the file exists; a guide installed from an older template, date line included, is brought up to it |
 | files in `defaults/.loom-retired.list` | removed when present, whether or not `installed_files` lists them |
-| `installed_files` entries whose file is already gone and that the release no longer ships | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. A listed file gone from disk but still shipped is a copy gap the resync restores, and its entry stays; a pinned path, a marker-gated skill and a re-rendered guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
+| `installed_files` entries whose file is already gone and that the release no longer ships | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. A listed file gone from disk but still shipped is a copy gap the resync restores, and its entry stays; a pinned path, a marker-gated skill and a guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
 
 A path pinned in `.loom/resync-ignore` is never written or removed, in either
 form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
@@ -2274,17 +2274,17 @@ the marker line still in it is removed on the next resync. To keep a customised
 skill, detach it: delete the `<!-- loom-managed-skill -->` line from its
 `SKILL.md` (or pin the path). Loom then never writes or removes it.
 
-One file a resync cannot use does not stop the rest. A `.gitignore` or guide
-that is not UTF-8, or a directory where a `SKILL.md` or `.claude/biome.jsonc`
+One file a resync cannot use does not stop the rest. A `.gitignore` that is
+not UTF-8, or a directory where a guide, a `SKILL.md` or `.claude/biome.jsonc`
 should be, is skipped: the daemon logs one warning naming the repo and the
-path, never writes or removes that file, and resyncs every other surface. A
-guide with no `**Installation Date**:` line is logged once per repo at `info`,
-since it stays at its old template until the repo is reinstalled. Both are
-logged once per repo and path for the life of the daemon, not once per tick.
+path, never writes or removes that file, and resyncs every other surface. Each
+is logged once per repo and path for the life of the daemon, not once per tick.
 
 The first resync after a host moves to a release with these surfaces can commit
-more than usual in each repo: the skills are backfilled, and a guide rendered
-from an older template is brought up to date.
+more than usual in each repo: the skills are backfilled, and a guide installed
+from an older template is brought up to date. A host on a release from #16398
+on brings every guide to the template as it is, which drops the install date
+line an older install still carries.
 
 **Install-time only.** No daemon resync touches these. The installer or
 `resync-installed.sh` does:

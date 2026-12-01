@@ -61,8 +61,8 @@ pub(super) fn fake_defaults(root: &Path) -> PathBuf {
     write(&d.join("runtimes/r.json"), "{}\n");
     write(&d.join(".loom/bin/loom"), "#!/bin/sh\n");
     write(&d.join(".loom/biome.jsonc"), "{}\n");
-    // Scaffolded (template-substituted), never part of the payload diff.
-    write(&d.join(".loom/CLAUDE.md"), "installed {{INSTALL_DATE}}\n");
+    // Written as its template renders, never part of the payload diff.
+    write(&d.join(".loom/CLAUDE.md"), "installed guide\n");
     write(&d.join(".claude/commands/loom/builder.md"), "cmd\n");
     write(&d.join(".claude/commands/loom/internal.md"), "internal\n");
     write(&d.join(".loom-internal.list"), ".claude/commands/loom/internal.md\n");

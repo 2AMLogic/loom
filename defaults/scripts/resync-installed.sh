@@ -192,9 +192,9 @@
 # present or not — this script's gate above is the stricter one),
 # `.claude/biome.jsonc`, the managed `.gitignore` block, the Loom-managed
 # block of `.github/labels.yml` (#11033), the retired-payload
-# sweep, and `.loom/CLAUDE.md` / `.loom/AGENTS.md` (re-rendered from the
-# template with the install date the file carries, which this script does not
-# do). It honors `.loom/resync-ignore` in the forms this script reports.
+# sweep, and `.loom/CLAUDE.md` / `.loom/AGENTS.md` (written as the template
+# renders, which this script does not do). It honors `.loom/resync-ignore` in
+# the forms this script reports.
 #
 # Still done ONLY here or by the installer, never by the daemon resync: the
 # package.json stub `version` removal (#4285), the root CLAUDE.md version
@@ -3268,10 +3268,12 @@ PY
 # authoritative, non-prefix-injected record of the installed version.
 #
 # Only the version line is removed. The "**Installation Date**" header and any
-# "Last updated:" footer are deliberately left alone — the former records the
-# ORIGINAL install date, and re-stamping the latter would reintroduce a
-# per-resync mutable token in a prefix-injected file, which is the very thing
-# this change exists to eliminate.
+# "Last updated:" footer an install made before #16398 still carries are
+# deliberately left alone — the former records the ORIGINAL install date, and
+# re-stamping the latter would reintroduce a per-resync mutable token in a
+# prefix-injected file, which is the very thing this change exists to
+# eliminate. (Since #16398 the template has neither line; the daemon resync,
+# which writes the guide as the template renders, is what retires them.)
 strip_claude_md_version_header() {
     local rel="$1" issue_ref="$2"
     local target="$WRITE_ROOT/$rel"
@@ -3318,9 +3320,15 @@ strip_claude_md_version_header "CLAUDE.md" "#6612 -> #8147"
 #   The root AGENTS.md managed block points at `.loom/AGENTS.md`, but an install
 #   that predates that file and was only ever resynced never got it, leaving a
 #   dangling pointer for Codex and other AGENTS.md-aware runtimes. Create it,
-#   rendered like a fresh install, ONLY when it is absent AND the repo has a root
-#   AGENTS.md (so a non-Codex install does not gain a file it never had). A
-#   present copy is never touched. Honors `.loom/resync-ignore`.
+#   copied from the template exactly as a fresh install writes it, ONLY when it
+#   is absent AND the repo has a root AGENTS.md (so a non-Codex install does not
+#   gain a file it never had). A present copy is never touched. Honors
+#   `.loom/resync-ignore`.
+#
+#   The template is installed byte for byte (#16398): it carries no
+#   placeholder and its link targets are already relative to `.loom/`, so
+#   there is nothing to substitute here and the created file does not depend
+#   on the install date, the repo or this host.
 create_loom_agents_md_if_missing() {
     local rel=".loom/AGENTS.md"
     local target="$WRITE_ROOT/$rel"
@@ -3336,27 +3344,16 @@ create_loom_agents_md_if_missing() {
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '%b\n' "  ${BOLD}would create${NC} $rel (absent; rendered from defaults/.loom/AGENTS.md, #13576)"
+        printf '%b\n' "  ${BOLD}would create${NC} $rel (absent; copied from defaults/.loom/AGENTS.md, #13576)"
         N_UPDATED=$((N_UPDATED + 1))
         return 0
     fi
 
-    # Install date: the recorded one, else today (matches a fresh install).
-    local install_date="" meta
-    for meta in "$WRITE_ROOT/.loom/install-metadata.json" "$REPO_ROOT/.loom/install-metadata.json"; do
-        [[ -f "$meta" ]] || continue
-        install_date="$(sed -n 's/.*"install_date" *: *"\([^"]*\)".*/\1/p' "$meta" 2>/dev/null | head -1)"
-        [[ -n "$install_date" ]] && break
-    done
-    [[ -n "$install_date" ]] || install_date="$(date +%Y-%m-%d)"
-
     mkdir -p "$(dirname "$target")"
     local tmp="${target}.tmp.$$"
-    if sed -e "s|{{INSTALL_DATE}}|${install_date}|g" \
-           -e 's|](\.loom/|](|g' \
-           -e 's|](\.github/|](../.github/|g' "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+    if cat "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
         mv "$tmp" "$target"
-        printf '%b\n' "  ${GREEN}created${NC}   $rel (was absent; rendered from defaults/.loom/AGENTS.md, #13576)"
+        printf '%b\n' "  ${GREEN}created${NC}   $rel (was absent; copied from defaults/.loom/AGENTS.md, #13576)"
         N_UPDATED=$((N_UPDATED + 1))
     else
         rm -f "$tmp"

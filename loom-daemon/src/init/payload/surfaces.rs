@@ -53,9 +53,10 @@ pub(crate) enum Rule {
     /// [`update_gitignore_in`]. Only when the file exists. The file is the
     /// repo's, so it is never recorded as Loom-owned.
     GitignoreBlock,
-    /// A template-substituted guide, re-rendered with the install date the
-    /// existing file already carries. Only when the file exists.
-    DatedGuide,
+    /// A guide (`.loom/CLAUDE.md`, `.loom/AGENTS.md`), written as its
+    /// template renders. The templates hold no placeholder, so the bytes
+    /// depend on nothing per install (#16398). Only when the file exists.
+    Guide,
     /// The Loom-managed block of `.github/labels.yml` (#11033), replaced
     /// from the payload by [`super::labels_block`]; appended when the file
     /// has no markers, the whole file written when it is absent. Malformed
@@ -129,11 +130,11 @@ pub(crate) const EXTRA_SURFACES: &[Surface] = &[
     },
     Surface {
         path: ".loom/CLAUDE.md",
-        rule: Rule::DatedGuide,
+        rule: Rule::Guide,
     },
     Surface {
         path: ".loom/AGENTS.md",
-        rule: Rule::DatedGuide,
+        rule: Rule::Guide,
     },
     Surface {
         path: ".claude/settings.json",
@@ -227,12 +228,12 @@ pub(super) fn records_ownership(path: &str) -> bool {
 /// is gone and the payload no longer ships it (#16309)? The surfaces a resync
 /// records ownership of, less two it never prunes an already-absent entry of,
 /// as in `resync-installed.sh`'s prune: a marker-gated skill, whose proof of
-/// being Loom's (the marker) went with the file, and a re-rendered guide,
-/// which the shell prune leaves to a reinstall.
+/// being Loom's (the marker) went with the file, and a guide, which the shell
+/// prune leaves to a reinstall.
 pub(super) fn manifest_prune_eligible(path: &str) -> bool {
     records_ownership(path)
         && !EXTRA_SURFACES.iter().any(|s| {
-            matches!(s.rule, Rule::MarkerGatedSkills | Rule::DatedGuide) && within(path, s.path)
+            matches!(s.rule, Rule::MarkerGatedSkills | Rule::Guide) && within(path, s.path)
         })
 }
 
@@ -271,9 +272,6 @@ pub(crate) enum SkipReason {
     /// The workspace's own file cannot be merged into or replaced: it is not
     /// a regular file (a directory sits at the path), or it is not UTF-8.
     Unusable(String),
-    /// A guide with no `**Installation Date**:` line cannot be re-rendered
-    /// exactly, so it stays at whatever template it was rendered from.
-    NoInstallDate,
     /// A managed block whose markers are malformed (#11033): a second BEGIN
     /// or END, END before BEGIN, a lone or near-miss marker. Not guessed at;
     /// the run is reported failed so someone fixes the markers.
@@ -343,9 +341,7 @@ pub(super) fn stage_extras(
                     _ => false,
                 }
             }
-            Rule::DatedGuide => {
-                present && stage_guide(&defaults.join(surface.path), &dst, surface.path, skipped)?
-            }
+            Rule::Guide => present && stage_guide(&defaults.join(surface.path), &dst)?,
             Rule::LabelsBlock => match labels_block::stage(&defaults.join(surface.path), &dst)? {
                 labels_block::Staged::Wrote => true,
                 labels_block::Staged::NoSource => false,
@@ -439,9 +435,7 @@ fn first_report(repo: &Path, path: &str) -> bool {
 
 /// Log each surface a resync of `repo` skipped, once per repo and path per
 /// daemon lifetime: the condition is the repo's to fix and does not change
-/// from one tick to the next, so repeating it would only bury it. An
-/// unusable file is a WARN; a guide that can never be refreshed is INFO, so a
-/// permanently stale one is visible without being an alarm.
+/// from one tick to the next, so repeating it would only bury it.
 ///
 /// The caller names the repo: staging runs over an export or a throwaway
 /// worktree, whose path says nothing to an operator.
@@ -454,12 +448,6 @@ pub(crate) fn log_skipped_once(repo: &Path, skipped: &[Skipped]) {
             SkipReason::Unusable(why) => log::warn!(
                 "resync: {}: {} is skipped ({why}); it is left as is and the rest of the \
                  payload still resyncs",
-                repo.display(),
-                skip.path
-            ),
-            SkipReason::NoInstallDate => log::info!(
-                "resync: {}: {} records no install date, so it is not re-rendered and stays \
-                 at its current template; reinstall to refresh it",
                 repo.display(),
                 skip.path
             ),
@@ -587,25 +575,10 @@ fn carries_skill_marker(path: &Path) -> bool {
     fs::read(path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(agent_skills::MARKER))
 }
 
-/// The line of a rendered guide that carries its install date.
-const INSTALL_DATE_LINE: &str = "**Installation Date**:";
-/// The one placeholder a guide template may hold: its value is read back from
-/// the installed file, so re-rendering is exact. Any other placeholder would
-/// be filled from this host or this moment and could never be an empty diff.
-const INSTALL_DATE_PLACEHOLDER: &str = "{{INSTALL_DATE}}";
-
-/// The install date an installed guide records; `None` when it has no such
-/// line or the line holds no usable value.
-pub(super) fn recorded_install_date(guide: &str) -> Option<&str> {
-    guide
-        .lines()
-        .find_map(|line| line.trim().strip_prefix(INSTALL_DATE_LINE))
-        .map(str::trim)
-        .filter(|date| !date.is_empty() && !date.contains("{{"))
-}
-
-/// The `{{UPPER_CASE}}` placeholders of `template` that a resync cannot
-/// reproduce: every one but the install date.
+/// The `{{UPPER_CASE}}` placeholders of `template`: every one a value a
+/// resync can only fill from this host or this moment (`OWNER`, `unknown`,
+/// an empty date), so a template holding any could never be an empty diff.
+/// The shipped guide templates hold none (#16398); a test keeps that true.
 pub(super) fn unreproducible_placeholders(template: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = template;
@@ -617,7 +590,7 @@ pub(super) fn unreproducible_placeholders(template: &str) -> Vec<String> {
             .count();
         if len > 0 && rest[len..].starts_with("}}") {
             let placeholder = format!("{{{{{}}}}}", &rest[..len]);
-            if placeholder != INSTALL_DATE_PLACEHOLDER && !found.contains(&placeholder) {
+            if !found.contains(&placeholder) {
                 found.push(placeholder);
             }
         }
@@ -625,26 +598,14 @@ pub(super) fn unreproducible_placeholders(template: &str) -> Vec<String> {
     found
 }
 
-/// Re-render the guide at `dst` from `template_path`, keeping the install
-/// date `dst` already records. `false` (and `dst` untouched) when that cannot
-/// be done exactly: no template, no recorded date, or a template that needs
-/// a value only the installer has. A guide left alone for a reason in the
-/// workspace's own file is added to `skipped` under `rel`.
-fn stage_guide(
-    template_path: &Path,
-    dst: &Path,
-    rel: &str,
-    skipped: &mut Vec<Skipped>,
-) -> Result<bool, String> {
+/// Write the guide at `dst` as `template_path` renders. `false` (and `dst`
+/// untouched) when the payload ships no template, or when the template needs
+/// a value only the installer has. The rendered bytes depend on the template
+/// alone (#16398), so a guide installed from an older template, date line
+/// included, converges to this one.
+fn stage_guide(template_path: &Path, dst: &Path) -> Result<bool, String> {
     let Ok(template) = fs::read_to_string(template_path) else {
         return Ok(false);
-    };
-    let existing = match fs::read_to_string(dst) {
-        Ok(existing) => existing,
-        Err(e) => {
-            skipped.push(Skipped::unusable(rel, &e.to_string()));
-            return Ok(false);
-        }
     };
     let blocked = unreproducible_placeholders(&template);
     if !blocked.is_empty() {
@@ -654,18 +615,7 @@ fn stage_guide(
         );
         return Ok(false);
     }
-    let Some(date) = recorded_install_date(&existing) else {
-        skipped.push(Skipped {
-            path: rel.to_string(),
-            why: SkipReason::NoInstallDate,
-        });
-        return Ok(false);
-    };
-    let metadata = LoomMetadata {
-        install_date: date.to_string(),
-        ..LoomMetadata::default()
-    };
-    let rendered = render_dotloom_guide(&template, None, None, &metadata);
+    let rendered = render_dotloom_guide(&template, None, None, &LoomMetadata::default());
     fs::write(dst, rendered).map_err(|e| format!("write {}: {e}", dst.display()))?;
     Ok(true)
 }

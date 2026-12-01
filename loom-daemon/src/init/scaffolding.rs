@@ -788,6 +788,8 @@ fn merge_permissions(
 /// - Template variables: Substitutes variables in CLAUDE.md / AGENTS.md
 ///   - `{{REPO_OWNER}}`, `{{REPO_NAME}}`: Repository info from git remote
 ///   - `{{LOOM_VERSION}}`, `{{LOOM_COMMIT}}`, `{{INSTALL_DATE}}`: Loom installation metadata
+///     (the shipped templates name none of these, #16398; the full guide is
+///     installed byte for byte from `defaults/.loom/`)
 ///
 /// **AGENTS.md Handling** (issue #4479): identical mechanics to CLAUDE.md below
 /// (full guide in `.loom/AGENTS.md`, short pointer in root `AGENTS.md`), but with
@@ -863,15 +865,12 @@ pub fn setup_repository_scaffolding(
 
         // Substitute template variables in Loom content
         // --- Step 1: Write full guide to .loom/CLAUDE.md ---
-        // The template is authored with repo-root-relative link targets, but
-        // this copy is written one directory level deeper, at
-        // `.loom/CLAUDE.md` itself, so every such target needs re-basing
-        // (issue #5975) — see `localize_dotloom_doc_links` for the two
-        // shapes it rewrites. Only this destination needs the rewrite; the
-        // short pointer written to root CLAUDE.md below carries no such
-        // links. `render_dotloom_guide` does both, and is the rendering the
-        // daemon resync repeats (#10895).
-        let loom_claude_md_localized = render_dotloom_guide(
+        // `defaults/.loom/CLAUDE.md` is authored in its installed form: link
+        // targets relative to `.loom/` (issue #5975's resolution, authored
+        // rather than rewritten since #16398) and no placeholder, so the file
+        // written here is the template byte for byte. `render_dotloom_guide`
+        // is still the one rendering the daemon resync repeats (#10895).
+        let loom_claude_md_rendered = render_dotloom_guide(
             &loom_content,
             repo_owner.as_deref(),
             repo_name.as_deref(),
@@ -887,7 +886,7 @@ pub fn setup_repository_scaffolding(
         }
         let loom_claude_md_dst = loom_dir.join("CLAUDE.md");
         let loom_claude_md_existed = loom_claude_md_dst.exists();
-        fs::write(&loom_claude_md_dst, &loom_claude_md_localized)
+        fs::write(&loom_claude_md_dst, &loom_claude_md_rendered)
             .map_err(|e| format!("Failed to write .loom/CLAUDE.md: {e}"))?;
         if loom_claude_md_existed {
             report.updated.push(".loom/CLAUDE.md".to_string());
@@ -1054,12 +1053,10 @@ pub fn setup_repository_scaffolding(
         let agents_content = fs::read_to_string(&agents_md_src)
             .map_err(|e| format!("Failed to read AGENTS.md template: {e}"))?;
 
-        // Same rendering as .loom/CLAUDE.md above (issue #5975): the link
-        // re-basing is a no-op today since defaults/.loom/AGENTS.md has no
-        // `.loom/docs/...` link targets, but it keeps the two templates'
-        // write paths structurally consistent rather than relying on that
-        // staying true by convention.
-        let loom_agents_md_localized = render_dotloom_guide(
+        // Same rendering as .loom/CLAUDE.md above: no placeholder and link
+        // targets already relative to `.loom/` (#16398), so the template is
+        // installed byte for byte.
+        let loom_agents_md_rendered = render_dotloom_guide(
             &agents_content,
             repo_owner.as_deref(),
             repo_name.as_deref(),
@@ -1074,7 +1071,7 @@ pub fn setup_repository_scaffolding(
         }
         let loom_agents_md_dst = loom_dir.join("AGENTS.md");
         let loom_agents_md_existed = loom_agents_md_dst.exists();
-        fs::write(&loom_agents_md_dst, &loom_agents_md_localized)
+        fs::write(&loom_agents_md_dst, &loom_agents_md_rendered)
             .map_err(|e| format!("Failed to write .loom/AGENTS.md: {e}"))?;
         if loom_agents_md_existed {
             report.updated.push(".loom/AGENTS.md".to_string());
