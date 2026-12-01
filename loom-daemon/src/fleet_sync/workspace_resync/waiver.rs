@@ -7,7 +7,9 @@
 //! merge-gate paths, if any, are byte-copies of a published release's tag
 //! (#13982), the metadata at the head naming the same version, the tag
 //! existing, a complete file list, and every kept-set file byte-identical
-//! (blob SHA) to its `defaults/` counterpart at the tag. Every read that
+//! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
+//! `.claude/settings.json`, which has no counterpart and is proved instead to
+//! be exactly the installer's hook wiring (#16142). Every read that
 //! fails, and every surprise, is `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
@@ -19,6 +21,7 @@
 //! head. Anything else is [`Waived::Lane`] and the caller labels the PR
 //! `loom:review-requested`, as before.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// The kept set (#12528): paths no standing authorization may waive. Mirrors
@@ -94,6 +97,17 @@ pub const GATE: &[&str] = &[
 
 /// Tests that no merge path sources (#13486).
 const TESTS_DIR: &str = ".loom/scripts/tests/";
+
+/// The repo-owned hook wiring file (#16142): in the kept set, but with no
+/// single `defaults/` counterpart (the template is only composed into it), so
+/// a blob compare cannot vouch for it. The Loom proof shows its diff is the
+/// installer's own instead ([`settings_wiring`]).
+const SETTINGS: &str = ".claude/settings.json";
+
+/// The launcher every project-level Loom hook entry routes through
+/// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
+/// entry it launches is vouched for.
+const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
 
 /// Bash-style glob where `*` matches any run of characters (`/` included)
 /// and everything else is literal.
@@ -265,6 +279,8 @@ impl Kind {
 pub struct Pr {
     pub title: String,
     pub head_sha: String,
+    /// The base branch tip; empty when the forge did not report one.
+    pub base_sha: String,
     pub changed_files: usize,
 }
 
@@ -297,6 +313,12 @@ pub trait Source {
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there.
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
+    /// file there. `Err` on any other failure.
+    fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
+    /// not a file there. `Err` on any other failure.
+    fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
 }
 
 /// What the proof concluded.
@@ -388,6 +410,124 @@ fn classify(title: &str) -> Option<(Kind, &str)> {
     title_version(title)
         .map(|v| (Kind::Loom, v))
         .or_else(|| repo_skills_title_version(title).map(|v| (Kind::RepoSkills, v)))
+}
+
+/// The `defaults/hooks/` counterpart of a `.loom/hooks/<name>` script.
+fn defaults_hook(name: &str) -> String {
+    format!("defaults/hooks/{name}")
+}
+
+/// The settings.json carve-out (#16142). The file is repo-owned, so no blob
+/// compare can vouch for it; instead the head must be exactly what the
+/// installer writes into the base. The installer is
+/// `ensure_project_hook_wiring`, and `hook_wiring::wire` is its daemon-side
+/// copy (a drift test keeps them equal), so the proof recomputes the head
+/// from the base with it and compares the two as JSON. Only scripts present
+/// at the head and byte-identical to the tag's `defaults/hooks/` are wired
+/// into that expectation, so a resync that wires anything else, or carries
+/// any other difference — a repo-owned hook, a changed command, a permission
+/// entry, a hand-edited timeout — does not match. No command is matched by
+/// shape. An unreadable input or a parse failure is `Err` too: the caller
+/// holds the PR.
+fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
+    use crate::init::hook_wiring::{wire, Wired};
+    if base.is_empty() {
+        return Err(format!("{SETTINGS} unreadable at base"));
+    }
+    let at_base = src
+        .repo_text(SETTINGS, base)
+        .map_err(|e| format!("{SETTINGS} unreadable at base: {e}"))?;
+    let at_head = src
+        .repo_text(SETTINGS, head)
+        .map_err(|e| format!("{SETTINGS} unreadable at head: {e}"))?;
+    // A file the PR adds has no base; the installer seeds an empty object.
+    let base_text = at_base.unwrap_or_else(|| "{}".to_string());
+    let Some(head_text) = at_head else {
+        return Err(format!("{SETTINGS} unreadable at head"));
+    };
+    // Absent, an entry runs its script directly (checked below); present, the
+    // launcher every entry routes through must be the tag's.
+    if let Some(sha) = src
+        .repo_blob(LAUNCHER, head)
+        .map_err(|e| format!("{LAUNCHER} unreadable at head: {e}"))?
+    {
+        match src.upstream_blob(Kind::Loom, &defaults_hook("hook-wiring.sh"), tag) {
+            Ok(Some(up)) if !up.is_empty() && up == sha => {}
+            Ok(_) => return Err(format!("{LAUNCHER} differs from {tag}")),
+            Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
+        }
+    }
+    let verified = verified_scripts(src, head, tag)?;
+    let expected = match wire(&base_text, |name| verified.contains(name)) {
+        Wired::Unchanged => base_text,
+        Wired::Changed(text) => text,
+        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
+    };
+    let (Some(h), Some(e)) = (parse_object(&head_text), parse_object(&expected)) else {
+        return Err(format!("{SETTINGS} at head is not a JSON object"));
+    };
+    if canonical(&h) == canonical(&e) {
+        Ok(())
+    } else {
+        Err(format!("{SETTINGS} is not the installer's hook wiring"))
+    }
+}
+
+/// The hook scripts present at the head whose blob is the tag's
+/// `defaults/hooks/<name>`: the only ones the carve-out vouches for. An
+/// unreadable blob is `Err`; an absent one is simply not verified, as the
+/// installer never wires an absent script.
+fn verified_scripts(
+    src: &dyn Source,
+    head: &str,
+    tag: &str,
+) -> Result<BTreeSet<&'static str>, String> {
+    use crate::init::hook_wiring::HOOKS;
+    let mut verified = BTreeSet::new();
+    for (_, _, name, _) in HOOKS.iter().copied() {
+        if verified.contains(name) {
+            continue;
+        }
+        let path = format!(".loom/hooks/{name}");
+        let Some(sha) = src
+            .repo_blob(&path, head)
+            .map_err(|e| format!("{path} unreadable at head: {e}"))?
+        else {
+            continue;
+        };
+        match src.upstream_blob(Kind::Loom, &defaults_hook(name), tag) {
+            Ok(Some(up)) if !up.is_empty() && up == sha => {
+                verified.insert(name);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
+        }
+    }
+    Ok(verified)
+}
+
+/// `v` with every object's keys sorted, so two documents that differ only in
+/// key order compare equal; there it is not semantic. Arrays keep their order.
+fn canonical(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut pairs: Vec<(&String, &serde_json::Value)> = m.iter().collect();
+            pairs.sort_unstable_by_key(|(k, _)| *k);
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.clone(), canonical(v)))
+                .collect()
+        }
+        serde_json::Value::Array(a) => a.iter().map(canonical).collect(),
+        other => other.clone(),
+    }
+}
+
+/// `text` parsed, when it is a JSON object.
+fn parse_object(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text)
+        .ok()
+        .filter(serde_json::Value::is_object)
 }
 
 /// The proof, for PR `number`. Fails closed on every read error. Only the
@@ -499,6 +639,15 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         }
         if f.status != "added" && f.status != "modified" {
             return no(format!("{} is {}", f.filename, f.status));
+        }
+        // The one kept-set file with no `defaults/` counterpart is proved on
+        // its diff instead; the record pins the head blob that proof read.
+        if kind == Kind::Loom && f.filename == SETTINGS {
+            if let Err(why) = settings_wiring(src, &pr.head_sha, &pr.base_sha, &tag) {
+                return no(why);
+            }
+            record.push((f.filename.clone(), f.sha.clone()));
+            continue;
         }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
