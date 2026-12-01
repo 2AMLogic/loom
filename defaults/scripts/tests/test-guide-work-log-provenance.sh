@@ -265,6 +265,11 @@ WLH_FN="$(extract work_log_has_issue)"
 DOCS_WT="$(mktemp -d)"
 printf '%s\n' '- **Issue #7** (closed): [title redacted]' >"$DOCS_WT/WORK_LOG.md"
 eval "$WLH_FN"
+# The helper falls back to the monthly archives through $WORK_LOG_ARCHIVE_GLOB
+# (#16197), so carry guide.md's own definition rather than restating the pattern.
+WLH_GLOB="$(grep -m1 '^WORK_LOG_ARCHIVE_GLOB=' "$GUIDE_MD")"
+[[ -n "$WLH_GLOB" ]] || { echo "FATAL: WORK_LOG_ARCHIVE_GLOB not found in guide.md"; exit 1; }
+eval "$WLH_GLOB"
 work_log_has_issue 7 \
   && pass "a redacted row counts as recorded for its issue number" || fail "a redacted row was read as absent"
 work_log_has_issue 70 \
