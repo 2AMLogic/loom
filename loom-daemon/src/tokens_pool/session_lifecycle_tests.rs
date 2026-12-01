@@ -1042,6 +1042,7 @@ fn run_args_for(roots: &[PathBuf]) -> Vec<String> {
         roots,
         &[PathBuf::from("/home/u/loom-daemon/.loom/gh-config")],
         &[],
+        Some("2048m"),
     )
 }
 
@@ -1085,6 +1086,91 @@ fn host_session_run_args_restart_unless_stopped() {
         "exactly one restart policy: {args:?}"
     );
     assert!(at < args.len() - 1, "the policy precedes the image: {args:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #16274: a session container gets the same `--memory` cap as a
+// contained sweep worker, from the same rule — never a second sizing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn host_session_run_args_cap_memory_and_swap_from_the_hardened_preamble() {
+    // One value for both flags: `--memory-swap` equal to `--memory` is how
+    // docker denies a container swap, so the cap is its real ceiling.
+    let args = run_args_for(&[PathBuf::from("/home/u/GitHub/loom")]);
+    let at = args
+        .iter()
+        .position(|a| a == "--security-opt")
+        .expect("the hardened preamble is present");
+    assert_eq!(
+        args.iter()
+            .skip(at + 2)
+            .take(4)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["--memory", "2048m", "--memory-swap", "2048m"],
+        "the cap follows the preamble, before any mount: {args:?}"
+    );
+    assert_eq!(
+        args.iter().filter(|a| *a == "--memory").count(),
+        1,
+        "exactly one memory cap: {args:?}"
+    );
+    assert!(at + 4 < args.len() - 1, "the cap precedes the image: {args:?}");
+}
+
+#[test]
+fn host_session_run_args_without_a_memory_cap_emit_no_memory_flag() {
+    // `None` is the unbounded shape, and it emits neither flag — never a
+    // dangling `--memory`. Only a caller that resolved no value produces it;
+    // the production rule below always yields one.
+    let args =
+        host_session_run_args("c", "img", Path::new("/p"), Path::new("/ws"), &[], &[], &[], None);
+    assert!(!args.iter().any(|a| a == "--memory" || a == "--memory-swap"), "{args:?}");
+}
+
+#[test]
+#[serial]
+fn session_memory_limit_is_the_worker_containment_rule() {
+    // The rule behind `docker run --memory` for a contained sweep worker
+    // (`worker_spawn::containment::resolve_memory`): env override → config
+    // override → computed host share.
+    for key in [
+        "LOOM_SWEEP_CONTAINER_MEMORY",
+        "LOOM_SWEEP_INFLIGHT_SWEEPS",
+        "LOOM_SWEEP_CONTAINER_RESERVED_MEMORY_MB",
+    ] {
+        std::env::remove_var(key);
+    }
+    // The private defaults tier is off unless pointed at a file.
+    std::env::set_var("LOOM_CONFIG_DEFAULTS_FILE", "");
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".loom")).unwrap();
+
+    // Unconfigured: the worker rule's own answer, whatever the host — a
+    // session is always capped, by the same computation.
+    let computed = session_memory_limit(workspace.path()).expect("a session is always capped");
+    assert_eq!(
+        Some(computed),
+        crate::worker_spawn::containment::resolve_memory(&serde_json::json!({})),
+        "no second sizing rule"
+    );
+
+    // The existing config override applies to session containers.
+    std::fs::write(
+        workspace.path().join(".loom/config.json"),
+        r#"{"runtimes":{"containment":{"memory":"3g"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(session_memory_limit(workspace.path()).as_deref(), Some("3g"));
+
+    // The existing env override outranks it.
+    std::env::set_var("LOOM_SWEEP_CONTAINER_MEMORY", "7g");
+    assert_eq!(session_memory_limit(workspace.path()).as_deref(), Some("7g"));
+
+    std::env::remove_var("LOOM_SWEEP_CONTAINER_MEMORY");
+    std::env::remove_var("LOOM_CONFIG_DEFAULTS_FILE");
 }
 
 #[test]
@@ -1168,6 +1254,7 @@ fn host_session_run_args_mount_extra_read_only_and_label_them() {
         &[PathBuf::from("/home/u/GitHub/loom")],
         &[],
         &mounts,
+        Some("2048m"),
     );
     let joined = args.join(" ");
     assert!(joined.contains("type=bind,src=/opt/pdk,dst=/opt/pdk,readonly"), "{joined}");
@@ -1298,6 +1385,7 @@ fn gh_credential_dirs_mounts_only_daemon_owned_app_token_dirs() {
         std::slice::from_ref(&repo),
         &gh_credential_dirs(std::slice::from_ref(&repo), None),
         &[],
+        Some("2048m"),
     );
     let token = repo.join(".loom/gh-config").display().to_string();
     assert!(args.contains(&format!("{token}:{token}:ro")), "{args:?}");
@@ -1659,6 +1747,7 @@ fn host_session_run_args_preserve_exact_argument_order() {
         &[PathBuf::from("/home/u/GitHub/loom")],
         &[PathBuf::from("/home/u/loom-daemon/.loom/gh-config")],
         &extra,
+        Some("2048m"),
     );
     let expected_extra_label = format!(
         "loom.extra-mounts={}",
@@ -1677,6 +1766,10 @@ fn host_session_run_args_preserve_exact_argument_order() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/profiles/alice:/home/loom/.codex-profile",
             "--mount",
