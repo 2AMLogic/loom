@@ -99,6 +99,47 @@ fn draw_inputs_read_the_target_row_and_its_stage_label() {
     assert!(inputs[0].created_at.is_some());
 }
 
+/// #16248: an item's host-affinity constraint (#7456) is read off its own
+/// row — the issue's labels and body, or the PR's for a PR-only item — from
+/// the listing the gather already holds, so no forge read is added.
+#[test]
+fn draw_inputs_read_the_host_constraint_from_the_own_row() {
+    let rows = vec![
+        row(
+            4,
+            &["loom:issue"],
+            "## Task\n\n<!-- loom:requires-host=loom-worker-2 -->\n",
+            false,
+        ),
+        row(40, &["loom:changes-requested"], "Closes #4", true),
+        row(50, &["loom:host:loom-worker-1", "loom:review-requested"], "", true),
+        row(7, &["loom:issue"], "", false),
+    ];
+    let items = classify_rows(&rows, &IssueFacts::default());
+    let inputs = draw_inputs(items, &rows, |_, _| None);
+    let constraint = |issue: Option<u32>, pr: Option<u32>| {
+        inputs
+            .iter()
+            .find(|i| i.item.issue == issue && i.item.pr == pr)
+            .map(|i| i.host_constraint.clone())
+    };
+    assert_eq!(
+        constraint(Some(4), Some(40)),
+        Some(crate::host_affinity::host_constraint(
+            &["loom:issue"],
+            Some("<!-- loom:requires-host=loom-worker-2 -->")
+        ))
+    );
+    assert_eq!(
+        constraint(None, Some(50)),
+        Some(crate::host_affinity::host_constraint(
+            &["loom:host:loom-worker-1".to_string()],
+            None
+        ))
+    );
+    assert!(constraint(Some(7), None).is_some_and(|c| c.is_empty()));
+}
+
 #[test]
 fn the_ladder_and_the_red_fix_marker_are_read_from_bodies() {
     let ladder = "<!-- loom:reeval step=champion_merge rung=1 next=2026-10-20T00:00:00Z -->";
@@ -702,4 +743,57 @@ fn the_tracker_marker_must_be_its_own_line_outside_a_fence() {
     assert!(!has_tracker_marker(Some("```\n<!-- loom:tracker -->\n```")));
     assert!(!has_tracker_marker(Some("no marker here")));
     assert!(!has_tracker_marker(None));
+}
+
+/// #16162: the restore guard delegates to [`has_tracker_marker`] and its one
+/// line names the writer; a quoted, inline or fenced mention, a plain body
+/// and no marker at all still get the label, and an unreadable body fails
+/// open and says so.
+#[test]
+fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
+    let root = Path::new("/srv/loom-worker/hub");
+    let veto = |body: Option<&str>| {
+        let mut veto = None;
+        let lines = crate::test_log_capture::capture_logs(|| {
+            veto = Some(tracker_restore_veto(
+                "sweep_registry: restore_label_to_ready",
+                root,
+                16162,
+                body,
+            ));
+        });
+        (veto.unwrap(), lines)
+    };
+
+    let (suppressed, lines) = veto(Some("hub\n<!-- loom:tracker -->\n- [ ] #1"));
+    assert!(suppressed);
+    let line = &lines
+        .iter()
+        .find(|(level, _)| *level == log::Level::Info)
+        .expect("the suppression is logged")
+        .1;
+    assert!(line.contains("sweep_registry: restore_label_to_ready"), "{line}");
+    assert!(line.contains("#16162"), "{line}");
+    assert!(line.contains("hub"), "{line}");
+    assert!(line.contains("NOT re-adding `loom:issue`"), "{line}");
+
+    for body in [
+        "see <!-- loom:tracker --> inline",
+        "> <!-- loom:tracker -->",
+        "```\n<!-- loom:tracker -->\n```",
+        "no marker here",
+    ] {
+        let (suppressed, lines) = veto(Some(body));
+        assert!(!suppressed, "{body:?}");
+        assert!(lines.is_empty(), "{body:?}: {lines:?}");
+    }
+
+    let (suppressed, lines) = veto(None);
+    assert!(!suppressed);
+    assert!(
+        lines
+            .iter()
+            .any(|(level, line)| *level == log::Level::Warn && line.contains("fail-open, #16162")),
+        "{lines:?}"
+    );
 }
