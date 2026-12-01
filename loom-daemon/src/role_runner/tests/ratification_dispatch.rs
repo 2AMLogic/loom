@@ -381,7 +381,7 @@ fn tree_access_guidance_names_the_isolated_read_and_forbids_the_switch() {
         "git diff origin/main...<sha>",
         "`git checkout <branch>`",
         "`git switch`",
-        "`gh pr checkout`",
+        "`pr checkout`",
         "`git commit`",
     ] {
         assert!(note.contains(needle), "note lacks {needle}: {note}");

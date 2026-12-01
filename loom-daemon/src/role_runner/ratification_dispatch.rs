@@ -226,7 +226,7 @@ pub fn build_prompt(key: Key, instructions: &str, pr_ref: &str, public_only: boo
 pub fn tree_access_guidance() -> String {
     "Where you run (from Loom; where the instruction file differs, this wins). \
      This session starts in the workspace's primary checkout. Never move it: no \
-     `git checkout <branch>`, `git switch` or `gh pr checkout` there, and no \
+     `git checkout <branch>`, `git switch` or the `gh` CLI's `pr checkout` there, and no \
      `git commit` there; Loom's guard denies those in an agent session, and a \
      primary checkout left on a PR branch holds the whole workspace's sync. To \
      read the PR's tree, run `./.loom/scripts/pr-worktree.sh <PR number>` for an \
