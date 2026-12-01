@@ -894,7 +894,7 @@ gh pr view <PR_NUMBER> --json mergeStateStatus --jq '.mergeStateStatus'
 
 ### When Merge Conflicts Exist
 
-If the PR has merge conflicts (`mergeStateStatus` is `DIRTY`), **attempt the automated update first** before requesting changes — merge `origin/main` in (rebase only in rebase mode, #10771), push without force (rebase mode: pinned lease), and continue evaluation; on failure abort and apply `loom:merge-conflict` + `loom:changes-requested` (removing `loom:reviewing`) with the update-instructions comment. The full gated procedure — main-checkout-mutation prohibitions, version gate, rebase-guard, lease fences, push forms, and the fallback verdict: **[judge-merge-conflicts.md](../loom-judge-merge-conflicts/SKILL.md)** (load when DIRTY).
+If the PR has merge conflicts (`mergeStateStatus` is `DIRTY`), **attempt the automated update first** before requesting changes — merge `origin/main` in (rebase only in rebase mode, #10771), push without force (rebase mode: pinned lease), and continue evaluation; on failure abort and apply `loom:merge-conflict` + `loom:changes-requested` (removing `loom:reviewing`) with the update-instructions comment. Not on a resync PR (title begins `chore(loom): resync installed Loom to v` or `chore: resync installed Loom surfaces`): its guard skips the update and applies that fallback at once, for Doctor (#16226). The full gated procedure — main-checkout-mutation prohibitions, version gate, rebase-guard, lease fences, push forms, and the fallback verdict: **[judge-merge-conflicts.md](../loom-judge-merge-conflicts/SKILL.md)** (load when DIRTY).
 
 ### When CI is Pending
 
@@ -979,6 +979,26 @@ the checks, from a marker, or from the PR's stated intent. Champion re-derives
 the same checks independently from its own mirrored copy
 (`champion-docs-only-fast-path.md`; mirrored, not shared, pinned by
 `test-docs-only-fast-path.sh`).
+
+**Sibling absent (#16205).** When the load condition in the table above is
+met but the sibling is not found where that table points (this repo's
+installed tree — never a host-level command directory), the fail-closed rule
+above still holds, and the report must name the gap. Probe this repo's
+installed copy of this prompt for the pre-#15236 inlined definition,
+`docs_only_fast_path_plan_check() {`:
+
+- **Present** — the installed surfaces predate #15236: the checks are still
+  inlined here; only the sibling's location is new. Report "installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run `./.loom/scripts/resync-installed.sh`"
+  and continue with the full evaluation (steps 5-7b and the Evaluation
+  Focus Areas).
+- **Absent too** — a genuinely missing file: report
+  "`judge-docs-only-fast-path.md` isn't installed in this repo" and continue
+  with the full evaluation.
+
+Either way there is no fast path in this pass. Never run the inlined checks
+from a revision this repo did not install, and never write `ELIGIBLE` or a
+fast-path approval on the strength of the probe: it changes the reason text
+only.
 
 ## Evaluation Focus Areas
 

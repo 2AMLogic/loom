@@ -65,7 +65,7 @@ gh pr view <number> --json mergeStateStatus --jq '.mergeStateStatus'
 |--------|--------|
 | `CLEAN` | Continue to evaluation |
 | `BEHIND` | Continue to evaluation, no update push (see BEHIND below) |
-| `DIRTY` | Attempt automated rebase (see If DIRTY section below) |
+| `DIRTY` | Attempt automated rebase (see If DIRTY section below; never on a resync PR) |
 | `BLOCKED`/`UNSTABLE` | Continue to evaluation (CI issue, not branch issue) |
 
 ### If DIRTY: Attempt Automated Rebase
@@ -76,6 +76,13 @@ Doctor** — this reduces the Doctor→Judge→Merge cycle for simple conflicts.
 prints `rebase` (#10771): where the repo bars rebase, a rebase deletes other
 agents' merge commits and orphans reviewed heads. Merge mode never force-pushes;
 a rejected plain push means someone pushed — fall back, never force.
+
+**Never on a resync PR** (#16226): a title beginning `chore(loom): resync
+installed Loom to v` or `chore: resync installed Loom surfaces` gets no update
+even when the merge would succeed — this block's gates never compare the
+installed tree against the release the PR pins, so a clean merge is an
+unchecked one. The guard below takes it straight to the fallback for Doctor,
+whose push path runs the drift gate (#16126).
 
 **Both `gh pr edit` fallback writes below are verdict-label writes** — run the
 Verdict-Time CAS Recheck immediately before each (see above) and abort instead
@@ -95,6 +102,14 @@ continue in the selected worktree:
 if [ "$MERGE_STATE" = "DIRTY" ]; then
     [[ "${WORKTREE_PR:-}" == "$PR_NUMBER" && "$(pwd -P)" == "${WORKTREE_ABS:-}" ]] || exit 1
     GATE_OK=true
+    # Resync PR guard (#16226): before the automated update is attempted. A PR whose title begins either pattern Doctor's resync drift gate (#16126) keys on gets no update here, even when the merge below would succeed: this block's gates (workflow-lint, version, rebase-guard, lease) never compare the installed tree against the release the PR pins, and a clean three-way merge of two non-overlapping hunks in one installed file yields content that is neither side's. Fail closed: a title that cannot be read stops too, since a resync PR cannot be ruled out. Either way GATE_OK=false -- no merge, no push -- and the block takes its fallback below (changes-requested + loom:merge-conflict); Doctor's push path runs the drift gate.
+    RS_TITLE=$(gh pr view "$PR_NUMBER" --json title --jq .title) || RS_TITLE=
+    [ -n "$RS_TITLE" ] || { echo "Cannot read the PR title, so cannot rule out a resync PR - not updating. Routing to Doctor via the fallback below (changes-requested + loom:merge-conflict)." >&2; GATE_OK=false; }
+    case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync installed Loom surfaces"*)
+      echo "Resync PR ($RS_TITLE): a resync PR's installed files are DEFINED by the release it pins, and this block has no drift gate, so an automated merge is UNCHECKED even when it succeeds. Not updating. Routing to Doctor via the fallback below: changes-requested + loom:merge-conflict (#16226)." >&2
+      GATE_OK=false ;;
+    esac
+    # End resync PR guard (#16226)
     # Detached HEAD: skip the update, fall back to change request (below)
     BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null) || GATE_OK=false
     PUSH_LEASE_SHA=$(git rev-parse HEAD)  # pin BEFORE the update, never re-read (#9487)
@@ -154,6 +169,7 @@ fi
 | Detached HEAD after checkout | Skip the update, fall back to change request |
 | Update succeeds but CI may fail | Continue to evaluation - CI verification handles this |
 | Update would empty the PR or drop a hand-made merge resolution | `rebase-guard` blocks (#9282, was #8298); fall back to change request |
+| PR title begins a resync pattern (`chore(loom): resync installed Loom to v` / `chore: resync installed Loom surfaces`), or the title cannot be read | No update, no push: the resync PR guard sets `GATE_OK=false` before the merge/rebase, so the block goes straight to the change request; Doctor's push path runs the drift gate (#16226) |
 
 ### BEHIND: review as-is (#12063)
 
