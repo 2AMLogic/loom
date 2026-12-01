@@ -261,16 +261,17 @@ impl ModelPricing {
     /// [`Self::glm_gemini`]). An API LIST-price estimate: the zai profiles
     /// ride the flat-rate z.ai coding plan, so their derived cost is "what
     /// these tokens would have cost at list price", not money that changed
-    /// hands. Known upcoming changes NOT yet applied: `gemini-4-carbon` rises
-    /// 2026-12-01 to 0.004/0.0002/0.02 and `gemini-3.6-flash` (with the 3.5
-    /// route) 2027-01-01 to 0.0015/0.00015/0.0075.
+    /// hands. The `gemini-4-carbon` row was re-verified on **2026-12-01**
+    /// (#16208) at the rate its vendor page publishes as starting that date.
+    /// Known upcoming change NOT yet applied: `gemini-3.6-flash` (with the
+    /// 3.5 route) rises 2027-01-01 to 0.0015/0.00015/0.0075.
     ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
     /// | `glm-5.3` | 0.0014 | 0.0044 | 0.00026 | *(= input)* |
     /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
     /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
-    /// | `gemini-4-carbon` | 0.002 | 0.01 | 0.0001 | *(= input)* |
+    /// | `gemini-4-carbon` | 0.004 | 0.02 | 0.0002 | *(= input)* |
     /// | `gemini-4-neon` | 0.003 | 0.015 | 0.00015 | *(= input)* |
     ///
     /// # Matching
@@ -477,7 +478,7 @@ impl ModelPricing {
             return Some(Self::glm_gemini(0.000_75, 0.003_75, 0.000_075));
         }
         if ["gemini-4-carbon", "google/gemini-4-carbon"].contains(&m) {
-            return Some(Self::glm_gemini(0.002, 0.01, 0.000_1));
+            return Some(Self::glm_gemini(0.004, 0.02, 0.000_2));
         }
         if ["gemini-4-neon", "google/gemini-4-neon"].contains(&m) {
             return Some(Self::glm_gemini(0.003, 0.015, 0.000_15));
@@ -1009,14 +1010,16 @@ mod tests {
     fn glm_and_gemini_rows_carry_their_published_rates_on_both_cards() {
         let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
         // (id, input, output, cache_read, cache_write) USD per 1k tokens,
-        // verified 2026-11-21 against docs.z.ai and aistudio.google.com;
+        // verified 2026-11-21 against docs.z.ai and aistudio.google.com
+        // (gemini-4-carbon re-verified 2026-12-01, #16208, at the rate its
+        // published rise set for that date);
         // cache writes are the uncached input rate (no published write price).
         let expected: &[(&str, f64, f64, f64, f64)] = &[
             ("glm-5.3", 0.0014, 0.0044, 0.00026, 0.0014),
             ("glm-5.3-flash", 0.00015, 0.0005, 0.00003, 0.00015),
             ("gemini-3.5-flash", 0.00075, 0.00375, 0.000075, 0.00075),
             ("gemini-3.6-flash", 0.00075, 0.00375, 0.000075, 0.00075),
-            ("gemini-4-carbon", 0.002, 0.01, 0.0001, 0.002),
+            ("gemini-4-carbon", 0.004, 0.02, 0.0002, 0.004),
             ("gemini-4-neon", 0.003, 0.015, 0.00015, 0.003),
         ];
         for (id, input, output, read, write) in expected {
