@@ -1456,7 +1456,11 @@ mask_for_loop_list_items() {
             }
             i++
         }
-    }')
+    }') || parsed=""
+    # A masker awk that fails lands here with parsed empty and the input passes
+    # through unmasked (the fail-visible direction), instead of the ERR trap
+    # ending the hook with exit 0 and no decision -- the silent-allow path
+    # (#16267).
 
     if [[ -z "$parsed" ]]; then
         printf '%s' "$input"
@@ -1739,7 +1743,20 @@ emit_decision() {
 
 # GH_PR_MERGE_SCAN_TEXT: the shell-masked copy of $COMMAND (#5109, #5155, #5172,
 # #6464, #6866) the cargo-target-dir and secret-scan checks below still scan.
-GH_PR_MERGE_SCAN_TEXT=$(mask_data_flag_values "$(mask_command_positional_args "$(mask_for_loop_list_items "$(mask_var_assigned_heredoc_bodies "$(mask_cat_heredoc_bodies "$COMMAND")")")")")
+GH_PR_MERGE_SCAN_TEXT=$(mask_data_flag_values "$(mask_command_positional_args "$(mask_for_loop_list_items "$(mask_var_assigned_heredoc_bodies "$(mask_cat_heredoc_bodies "$COMMAND")")")")") || true
+
+# Fail closed on a masker that answered nothing (#16267). The five awk passes
+# above only ever blank data spans out of a copy of $COMMAND; none of them can
+# turn non-blank text into an empty string. So an empty result on a non-blank
+# command means an awk in the chain exited without its output -- a parse error
+# on an awk stricter than gawk (BSD awk ends the program at a newline in a -v
+# value or at a bare / inside a bracket expression, #16172), a kill, an OOM.
+# Every check that reads this text -- the merge-redirect fallback below, the
+# secret scan, the cargo target-dir scan -- would then see an empty command
+# and allow, which is the silent-allow direction. Deny, and name the cause.
+if [[ -z "$GH_PR_MERGE_SCAN_TEXT" && -n "${COMMAND//[[:space:]]/}" ]]; then
+    deny "BLOCKED [masker-failed]: the command-masking passes of this hook produced no output for a non-blank command, so the masked copy every later check reads is empty and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (exit without output); the command is denied rather than allowed unchecked (#16267)." "loom:masker-failed"
+fi
 
 # The merge check itself (#12236, slice 1 of #11113) asks the shared command
 # lexer what $COMMAND would EXECUTE: a heredoc body or quoted argument is data,

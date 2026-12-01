@@ -1880,6 +1880,29 @@ for _wf_fn in mask_command_positional_args mask_for_loop_list_items strip_litera
 done
 unset _wf_fn _wf_body _wf_walk_pat
 
+# --- Fail closed when a masker answers nothing (#16267) ----------------------
+# GH_PR_MERGE_SCAN_TEXT is five awk passes deep. An awk that exits without output
+# (a parse error on a stricter awk -- the #16172 class) leaves it empty, and every
+# check that reads it (the merge-redirect fallback, the secret scan, the cargo
+# target-dir scan) would then see an empty command and allow: the silent-allow
+# direction. The hook must deny instead and name the masker, in either engine
+# mode. COMMAND itself is read with jq, so only the maskers lose their awk here.
+# Every assert_allow row above is the negative test: with a working awk this
+# never fires.
+_wf_stub_dir=$(mktemp -d)
+printf '%s\n' '#!/bin/sh' 'exit 2' > "$_wf_stub_dir/awk"
+chmod +x "$_wf_stub_dir/awk"
+TOTAL=$((TOTAL + 1))
+_wf_masker_out=$(PATH="$_wf_stub_dir:$PATH" make_input 'gh pr merge 123' | PATH="$_wf_stub_dir:$PATH" "$GUARD" 2>&1) || true
+if echo "$_wf_masker_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && echo "$_wf_masker_out" | grep -q 'masker-failed'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
+    echo -e "       Got: $_wf_masker_out"
+fi
+rm -rf "$_wf_stub_dir"
+unset _wf_masker_out
+
 echo ""
 
 # =========================================================================
