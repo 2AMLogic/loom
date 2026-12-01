@@ -572,6 +572,97 @@ fn a_gate_file_one_byte_off_the_tag_takes_the_lane() {
     }
 }
 
+/// The six single-file surfaces `resync-installed.sh` copies one `sync_one`
+/// each (#16131): installed path and its `defaults/` source at the tag.
+const SINGLE_FILES: [(&str, &str); 6] = [
+    (".claude/README.md", "defaults/.claude/README.md"),
+    (".github/CONFIGURATION.md", "defaults/.github/CONFIGURATION.md"),
+    (".loom/README.md", "defaults/.loom-README.md"),
+    (".loom/biome.jsonc", "defaults/.loom/biome.jsonc"),
+    (".claude/biome.jsonc", "defaults/.claude/biome.jsonc"),
+    (".loom/pricing.json", "defaults/pricing.json"),
+];
+
+/// `Fake::ok()` plus the six single-file surfaces, byte-identical to the tag.
+/// The kept-set file stays: a waiver needs one to waive.
+fn single_file_pr() -> Fake {
+    let mut f = Fake::ok();
+    for (i, (installed, up)) in SINGLE_FILES.iter().enumerate() {
+        let sha = format!("s{}", i + 1);
+        f.files
+            .as_mut()
+            .expect("files")
+            .push(file(installed, &sha, "modified"));
+        f.upstream.push(((*up).to_string(), sha));
+    }
+    f.changed = f.files.as_ref().expect("files").len();
+    f
+}
+
+#[test]
+fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
+    let f = single_file_pr();
+    let mut record = vec![
+        (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+        (".loom/docs/readme.md".to_string(), "b2".to_string()),
+    ];
+    record.extend(
+        SINGLE_FILES
+            .iter()
+            .enumerate()
+            .map(|(i, (installed, _))| ((*installed).to_string(), format!("s{}", i + 1))),
+    );
+    let eligible = |record| Verdict::Eligible {
+        tag: "v1.2.3".to_string(),
+        head: HEAD.to_string(),
+        record,
+        gate_paths_included: false,
+    };
+    assert_eq!(evaluate_strict(&f, 1), eligible(record));
+    // The non-strict proof byte-checks only the kept set (#13668).
+    assert_eq!(
+        evaluate(&f, 1),
+        eligible(vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())])
+    );
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+}
+
+#[test]
+fn a_single_file_surface_one_byte_off_the_tag_holds_strict() {
+    for (installed, up) in SINGLE_FILES {
+        let mut f = single_file_pr();
+        f.upstream
+            .iter_mut()
+            .find(|(p, _)| p == up)
+            .expect("upstream entry")
+            .1
+            .push_str("-different");
+        let want = format!("differs from v1.2.3:{up}");
+        assert!(lane_reason(&f).contains(&want), "{installed}");
+        assert!(why(&evaluate_strict(&f, 1)).contains(&want), "{installed}");
+        // Champion's kept-set-only proof leaves an ordinary file to Judge.
+        assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }));
+    }
+}
+
+#[test]
+fn a_removed_or_renamed_single_file_surface_holds_strict() {
+    for status in ["removed", "renamed"] {
+        let mut f = single_file_pr();
+        let pricing = f
+            .files
+            .as_mut()
+            .expect("files")
+            .iter_mut()
+            .find(|x| x.filename == ".loom/pricing.json")
+            .expect("pricing.json in the list");
+        pricing.status = status.to_string();
+        assert_eq!(why(&evaluate_strict(&f, 1)), format!(".loom/pricing.json is {status}"));
+    }
+}
+
 #[test]
 fn gate_files_need_a_published_release_not_just_a_tag_ref() {
     let mut f = gate_pr();

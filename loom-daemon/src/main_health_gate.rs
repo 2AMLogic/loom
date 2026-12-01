@@ -1275,9 +1275,7 @@ const CI_PROBE_RUN_LIMIT: usize = 30;
 /// [`GATE_CI_CORROBORATION_ENV`]).
 #[must_use]
 pub fn ci_corroboration_enabled() -> bool {
-    std::env::var(GATE_CI_CORROBORATION_ENV).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    crate::env_flag::env_default_on(GATE_CI_CORROBORATION_ENV)
 }
 
 /// The forge's CI conclusion for one commit.
