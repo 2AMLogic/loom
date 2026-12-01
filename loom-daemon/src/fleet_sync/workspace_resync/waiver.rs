@@ -751,12 +751,25 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
 ) -> String {
+    let (scope, wiring) = if record.iter().any(|(p, _)| p == SETTINGS) {
+        (
+            format!("except `{SETTINGS}` "),
+            format!(
+                "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
+                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
+                 and comparing the head with it as JSON, not by blob compare. "
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
          (gate_paths_included={gate_paths_included}, files={}).\n\n\
-         Every changed file is byte-identical to its `defaults/` counterpart at the tag \
-         (blob SHA), and checks are green on this head. The daemon merges this resync PR itself \
-         through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.\n\n\
+         Every changed file {scope}is byte-identical to its `defaults/` counterpart at the tag \
+         (blob SHA), and checks are green on this head. {wiring}The daemon merges this resync PR \
+         itself through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of \
+         a tag.\n\n\
          ```\n{}```\n",
         record.len(),
         Verdict::record_lines(record)
