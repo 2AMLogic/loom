@@ -771,8 +771,8 @@ Codex profile's `.sandbox-seat-hold.json` onto a *cloned* view of that record
   (status `blocked`) and in the selector rejection detail.
 - A **role-runner tick** that ends `SANDBOX_UNAVAILABLE` arms the host-wide
   runtime hold above **and** holds the seat the tick ran on for the same
-  `LOOM_RUNTIME_SANDBOX_HOLD_SECS` window (#14500); it leaves account health
-  untouched.
+  `LOOM_RUNTIME_SANDBOX_HOLD_SECS` window (#14500); the persisted
+  `account-health.json` entry is untouched.
 - **Release**, on both paths: the hold ages out at its deadline, or clears as
   soon as a later dispatch on the same profile — a sweep step **or** a
   role-runner tick — records a `SUCCESS` terminal whose output shows at least
@@ -1715,7 +1715,8 @@ summary:
 - `unreadable sandbox hold on <names>` — a `.sandbox-seat-hold.json` that
   could not be read or parsed;
 - `<n>/<enabled> held(sandbox-unavailable: its last step ran no tool call;
-  re-tested when the hold ages out; #14455)` — a seat a sweep step held.
+  re-tested when the hold ages out; #14455)` — a seat a sweep step or a role-runner
+  tick held.
 
 The marker's `skipped=` field carries these reasons whole: a Codex pool skip is
 an `unavailable(…)` reason, which `SUMMARY_DETAIL_MAX` (160 characters) does not

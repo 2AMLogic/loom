@@ -2088,8 +2088,8 @@ Terminal policy is intentionally conservative:
   freshness, because nothing ran.
 - `SANDBOX_UNAVAILABLE` (#10003: the session exited 0 but its sandbox refused
   every tool call) writes nothing to `account-health.json` either, and records
-  no freshness — but on a **sweep step** it is no longer invisible to
-  selection (#14455). It writes `.sandbox-seat-hold.json` into the Codex
+  no freshness — but on a **sweep step** (#14455) or a **role-runner tick**
+  (#14500) it is no longer invisible to selection. It writes `.sandbox-seat-hold.json` into the Codex
   profile it ran on for `LOOM_RUNTIME_SANDBOX_HOLD_SECS` (default 1800; `0`
   disables), and every read of the pool overlays that deadline onto the
   **effective** health snapshot as `cooldown_until` with reason
@@ -2101,8 +2101,8 @@ Terminal policy is intentionally conservative:
   preserved while the deadline still applies. The hold is shared by every
   workspace using that profile and clears when a later dispatch on that same
   profile — a sweep step or a role-runner tick — records a `SUCCESS` with at
-  least one exec result that ran a command. A **role-runner tick** still arms
-  only the host-wide runtime hold and writes no seat hold (#14500). The full
+  least one exec result that ran a command. A **role-runner tick** also arms
+  the host-wide runtime hold; a sweep step arms only the seat hold. The full
   split is in
   [`runtime-adapters.md` § 3. Error classification](runtime-adapters.md#3-error-classification).
 
