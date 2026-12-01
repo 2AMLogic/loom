@@ -539,7 +539,8 @@ fn parse_run(args: &[&str]) -> Run {
                 run.labels.insert(k.into(), v.into());
                 i += 2;
             }
-            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" => i += 2,
+            "--tmpfs" | "--env" | "--network" | "--cap-add" | "--restart" | "--memory"
+            | "--memory-swap" => i += 2,
             "--entrypoint" => {
                 run.entrypoint = args[i + 1].into();
                 i += 2;
@@ -2858,6 +2859,35 @@ fn a_failed_replacement_restores_the_original_running_seat_before_returning() {
         assert_eq!(std::fs::read(env.dir.join("workspace.json")).unwrap(), record);
         assert!(env.config.profile.join("auth.json").is_file());
     }
+}
+
+/// The private-clone seat is the session container live on fleet hosts, and it
+/// lives for days: it is created with the same `--memory`/`--memory-swap` pair
+/// as every other session container (#16274), from the one containment rule.
+#[test]
+#[serial]
+fn the_private_clone_seat_is_created_with_the_session_memory_cap() {
+    let env = setup();
+    env.seed_volume();
+    docker::create(&env.config, IMAGE).unwrap();
+    let run = env
+        .engine()
+        .calls
+        .iter()
+        .find(|c| c[0] == "run" && !c.contains(&"--rm".to_owned()))
+        .cloned()
+        .unwrap();
+    let expected = super::super::session_lifecycle::session_memory_limit(&env.config.profile)
+        .expect("a session is always capped");
+    let at = run
+        .iter()
+        .position(|a| a == "--memory")
+        .expect("the seat carries a memory cap");
+    assert_eq!(run[at + 1], expected);
+    assert_eq!(run[at + 2], "--memory-swap", "swap pinned to the cap: {run:?}");
+    assert_eq!(run[at + 3], expected);
+    let image_at = run.iter().position(|a| a == IMAGE).unwrap();
+    assert!(at < image_at, "the cap precedes the image: {run:?}");
 }
 
 #[test]
