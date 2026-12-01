@@ -196,7 +196,7 @@ pub fn resolve_min_interval_secs(config: &ScratchReclaimConfig) -> u64 {
 #[must_use]
 pub fn resolve_dry_run(config: &ScratchReclaimConfig) -> bool {
     match std::env::var(SCRATCH_RECLAIM_DRY_RUN_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Ok(v) => !crate::env_flag::parse_falsy(&v),
         Err(std::env::VarError::NotPresent) => config.dry_run.unwrap_or(true),
         Err(std::env::VarError::NotUnicode(_)) => true,
     }
