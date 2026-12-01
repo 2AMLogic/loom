@@ -79,9 +79,23 @@ fi
 
 if [[ -n "$failed_job_id" ]]; then
     raw_log="$TMP_DIR/job.log"
-    if gh api "repos/${REPO}/actions/jobs/${failed_job_id}/logs" >"$raw_log" 2>/dev/null; then
-        # Strip CRLF and leading GitHub Actions UTC timestamps before matching.
-        sed -E 's/\r$//; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z[[:space:]]+//' "$raw_log" \
+    log_ok=0
+    # `gh api` refuses (exit 1, empty body) a log containing terminal escape
+    # sequences unless --allow-escape-sequences is passed. A gh that predates
+    # the flag rejects it as unknown; key the fallback on that text, not a
+    # version probe (same pattern as loom-daemon ci_telemetry get_document).
+    if gh api --allow-escape-sequences "repos/${REPO}/actions/jobs/${failed_job_id}/logs" \
+        >"$raw_log" 2>"$TMP_DIR/log.err"; then
+        log_ok=1
+    elif grep -qiE 'allow-escape-sequences' "$TMP_DIR/log.err" \
+        && grep -qiE 'unknown (flag|command)' "$TMP_DIR/log.err"; then
+        if gh api "repos/${REPO}/actions/jobs/${failed_job_id}/logs" >"$raw_log" 2>/dev/null; then
+            log_ok=1
+        fi
+    fi
+    if [[ "$log_ok" -eq 1 ]]; then
+        # Strip ANSI escapes, CRLF and leading GitHub Actions UTC timestamps before matching.
+        sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z[[:space:]]+//' "$raw_log" \
             >"$TMP_DIR/clean.log"
         last_error="$(grep -aE '(^|[[:space:]])ERROR:' "$TMP_DIR/clean.log" | tail -n 1 || true)"
         if [[ -z "$last_error" ]]; then
