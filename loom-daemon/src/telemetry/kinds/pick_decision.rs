@@ -709,8 +709,9 @@ pub enum PickQueuePath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PickQueueReadStatus {
-    /// The tick made no such read (the role has none, or the tick never
-    /// launched).
+    /// No such read was observed: the role has none, the tick never launched,
+    /// or the journal carrying the read's rows was missing or unreadable
+    /// (#16227; that case also leaves `decisions_observed` false).
     NotAttempted,
     /// The read succeeded and held no row of the queue's kind.
     Empty,

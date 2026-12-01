@@ -742,10 +742,13 @@ fn queue_read(path: PickQueuePath, error: Option<&str>) -> PickQueueRead {
 
 /// Why the record's `candidate_source` resolved to `none` (#16179), per read
 /// path in resolution order. The serving queue is read once at dispatch and
-/// journaled, so at `none` it either failed or was never made; a listing is
-/// only ever the agent's, and an unjournaled one was never read; the gate
-/// stash keeps every successful read, rows or not, so a stashed entry with no
-/// row is an empty read and no entry a read never made.
+/// journaled, so at `none` it either failed, was never made, or was journaled
+/// into a file that could not be read back — not told apart here from never
+/// made, so it reads `NotAttempted` (#16227); a listing is only ever the
+/// agent's, and one absent from a readable journal was never read (an
+/// unreadable journal cannot say); the gate stash keeps every successful read,
+/// rows or not, so a stashed entry with no row is an empty read and no entry
+/// a read never made.
 #[must_use]
 fn queue_unobserved(observed: &RoleObservation) -> PickQueueUnobserved {
     PickQueueUnobserved {
