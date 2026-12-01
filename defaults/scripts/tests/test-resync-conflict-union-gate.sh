@@ -16,8 +16,10 @@
 #
 # doctor.md carries a resync drift gate in each of its two push paths (the
 # step-9 "Pin the lease" block and the "PR Has Merge Conflicts" recipe), beside
-# the workflow-lint gate (#13896). Deliberately not a prose-existence
-# assertion: this suite
+# the workflow-lint gate (#13896). judge.md deliberately carries no such gate:
+# its "For Simple Conflicts (Judge Resolves)" recipe instead stops, first step,
+# on a resync title and routes the PR to Doctor (#16170). Deliberately not a
+# prose-existence assertion: this suite
 #   1. extracts the shipped gate from both paths, asserts the two copies are
 #      identical, that each sits after the workflow-lint gate and before the
 #      push of its own fence, that it parses as bash, and that the generated
@@ -29,7 +31,12 @@
 #        a .loom/resync-ignore pin         -> exit 0 (the pin is the repo's)
 #        a non-resync title                -> skipped: no release is fetched
 #        every "cannot run" shape          -> non-zero (fail closed)
-#   3. gives every run its own empty $TMPDIR and reads it back afterwards
+#   3. extracts judge.md's resync-title guard the same way (the first step of
+#      the simple-conflict recipe, mirrored in its skill twin) and RUNS it:
+#        either resync title               -> non-zero, routed to Doctor
+#        a non-resync title                -> exit 0 (the Simple path goes on)
+#        an unreadable title               -> non-zero (fail closed)
+#   4. gives every run its own empty $TMPDIR and reads it back afterwards
 #      (#16171: a run extracts a ~92 MB release tree and hands the dry-run a
 #      staging parent, and a shared worker's /tmp is never swept):
 #        every run, passed or aborted      -> that $TMPDIR is empty again
@@ -52,11 +59,13 @@ else
 fi
 DOCTOR_MD="$PROMPT_DIR/doctor.md"
 DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
+JUDGE_MD="$PROMPT_DIR/judge.md"
+JUDGE_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$DOCTOR_MD" "$DOCTOR_SKILL" "$RESYNC"; do
+for f in "$DOCTOR_MD" "$DOCTOR_SKILL" "$JUDGE_MD" "$JUDGE_SKILL" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
 command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not available"; exit 0; }
@@ -64,13 +73,15 @@ command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not available"; exit 0; }
 GATE_MARK='# Resync drift gate (#16126)'
 GATE_END='# End resync drift gate (#16126)'
 
-# nth_gate <file> <n> -- the <n>th gate block (1-based, in file order): its
-# marker line through its end marker, inclusive. Empty when there is none.
+# nth_gate <file> <n> [mark] [end] -- the <n>th gate block (1-based, in file
+# order): its marker line through its end marker, inclusive. Empty when there
+# is none. Defaults to the resync drift gate's markers; section 3 passes the
+# judge guard's.
 nth_gate() {
-    awk -v n="$2" '
-        index($0, "# Resync drift gate (#16126)") == 1 { ing = 1; k++ }
+    awk -v n="$2" -v m="${3:-# Resync drift gate (#16126)}" -v e="${4:-# End resync drift gate (#16126)}" '
+        index($0, m) == 1 { ing = 1; k++ }
         ing && k == n { print }
-        ing && index($0, "# End resync drift gate (#16126)") == 1 { ing = 0 }
+        ing && index($0, e) == 1 { ing = 0 }
     ' "$1"
 }
 
@@ -375,6 +386,106 @@ assert_eq 1 "$(gate no-script)" "the installed resync-installed.sh is missing ->
 assert_contains "$(err no-script)" "resync drift gate rc=127" "and reports the dry-run could not run"
 mv "$WORKDIR/keep-resync.sh" "$PR/.loom/scripts/resync-installed.sh"
 chmod +x "$PR/.loom/scripts/resync-installed.sh"
+
+# =====================================================================
+# 3. Judge's simple-conflict recipe: the resync-title guard, run
+# =====================================================================
+# judge.md has no drift gate and must not grow one: Doctor owns it. Its
+# "For Simple Conflicts (Judge Resolves)" recipe instead stops, first step, on
+# a resync title and routes the PR to Doctor (#16170). Same discipline as
+# above: the shipped guard is extracted and RUN, never retyped.
+echo "judge's simple-conflict recipe"
+JUDGE_MARK='# Resync PR guard (#16170)'
+JUDGE_END='# End resync PR guard (#16170)'
+assert_eq 0 "$(grep -cF -- "$GATE_MARK" "$JUDGE_MD")" "judge.md carries no resync drift gate of its own: Doctor owns the gate"
+assert_eq 1 "$(grep -cF -- "$JUDGE_MARK" "$JUDGE_MD")" "judge.md carries the resync-title guard exactly once"
+assert_eq 1 "$(grep -cF -- "$JUDGE_END" "$JUDGE_MD")" "and closes it with its end marker"
+JGATE="$(nth_gate "$JUDGE_MD" 1 "$JUDGE_MARK" "$JUDGE_END")"
+[[ -n "$JGATE" ]] || { echo "FATAL: could not extract the resync PR guard from judge.md" >&2; exit 1; }
+assert_contains "$JGATE" "$JUDGE_END" "the block runs marker to end marker"
+if ! bash -n <(printf '%s\n' "$JGATE"); then
+    echo "FATAL: the shipped guard is not valid bash" >&2
+    exit 1
+fi
+pass "the shipped guard parses as bash"
+case_line() { grep -F -- 'case "$RS_TITLE" in' <<<"$1"; }
+assert_eq "$(case_line "$GATE")" "$(case_line "$JGATE")" "the guard keys on exactly the two title patterns Doctor's gate does"
+
+# Placement: the one bash fence holding the guard is the simple-conflict
+# recipe (hand-resolve, commit, push), and the guard is its first line.
+JF="$(nth_fence_with "$JUDGE_MD" "$JUDGE_MARK" 1)"
+[[ -n "$JF" ]] || { echo "FATAL: the guard is not inside a bash fence" >&2; exit 1; }
+assert_eq "" "$(nth_fence_with "$JUDGE_MD" "$JUDGE_MARK" 2)" "and no second fence carries it"
+COMMIT="$(line_of "$JF" 'git commit --no-edit')"
+PUSH="$(line_of "$JF" 'git push')"
+assert_eq yes "$( [[ -n "$COMMIT" && -n "$PUSH" && "$COMMIT" -lt "$PUSH" ]] && echo yes || echo no )" \
+    "that fence is the simple-conflict recipe: hand-resolve, commit, push"
+assert_eq 1 "$(line_of "$JF" "$JUDGE_MARK")" "and the guard is its first step, before any hand-resolution"
+# shellcheck disable=SC2016  # the needle is the guard's literal text
+assert_contains "$JGATE" 'gh pr view "$PR_NUMBER" --json title --jq .title' "the guard reads the title (PR_NUMBER, set in the DIRTY block)"
+
+# The prose rule as well, in the conflict-types list: on the Complex side.
+RULES="$(awk '/^### Simple vs Complex Conflicts$/ { on = 1 } /^### For Simple Conflicts/ { exit } on' "$JUDGE_MD")"
+[[ -n "$RULES" ]] || { echo "FATAL: could not find the Simple vs Complex Conflicts rules in judge.md" >&2; exit 1; }
+SIMPLE="$(awk '/^\*\*Simple conflicts/ { on = 1 } on && /^$/ { exit } on' <<<"$RULES")"
+COMPLEX="$(awk '/^\*\*Complex conflicts/ { on = 1 } on && /^$/ { exit } on' <<<"$RULES")"
+[[ -n "$SIMPLE" && -n "$COMPLEX" ]] || { echo "FATAL: could not find the simple and complex lists" >&2; exit 1; }
+for needle in 'chore(loom): resync installed Loom to v' 'chore: resync installed Loom surfaces'; do
+    assert_contains "$COMPLEX" "$needle" "the complex list names the resync title pattern: $needle"
+    assert_not_contains "$SIMPLE" 'resync installed Loom' "and the simple list does not"
+done
+
+echo "the generated skill twin"
+assert_eq "$JGATE" "$(nth_gate "$JUDGE_SKILL" 1 "$JUDGE_MARK" "$JUDGE_END")" "loom-judge/SKILL.md carries the same guard"
+assert_eq 1 "$(grep -cF -- "$JUDGE_MARK" "$JUDGE_SKILL")" "exactly once"
+
+# jguard <label> -- run the SHIPPED judge guard with gh stubbed, as the recipe
+# does once the DIRTY block has set PR_NUMBER. Prints its exit code; output
+# lands in jguard-<label>.out/.err.
+jguard() {
+    : > "$STUB_GH_LOG"
+    # shellcheck disable=SC2034  # PR_NUMBER is read inside the eval'd guard
+    ( cd "$PR" && export PATH="$STUB_BIN:$PATH" && PR_NUMBER=9 && eval "$JGATE" ) >"$WORKDIR/jguard-$1.out" 2>"$WORKDIR/jguard-$1.err"
+    echo $?
+}
+jerr() { cat "$WORKDIR/jguard-$1.err"; }
+
+echo "a resync PR is never hand-resolved, under either resync title"
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+assert_eq 1 "$(jguard resync-daemon)" "daemon-form title: the guard stops the recipe"
+assert_contains "$(jerr resync-daemon)" "COMPLEX conflict" "and calls it what it is"
+assert_contains "$(jerr resync-daemon)" "Not hand-resolving" "and forbids the hand-resolution"
+assert_contains "$(jerr resync-daemon)" "loom:merge-conflict" "and names the DIRTY fallback that routes to Doctor"
+assert_eq "pr view 9 --json title --jq .title" "$(cat "$STUB_GH_LOG")" "having read only the title"
+export STUB_TITLE='chore: resync installed Loom surfaces'
+assert_eq 1 "$(jguard resync-versionless)" "versionless title: stopped too"
+assert_contains "$(jerr resync-versionless)" "loom:merge-conflict" "and routed to Doctor the same way"
+
+echo "a non-resync PR still takes the Simple path"
+export STUB_TITLE='feat: add a widget'
+assert_eq 0 "$(jguard nonresync)" "a non-resync title -> exit 0: the recipe carries on"
+assert_eq "" "$(jerr nonresync)" "and says nothing"
+N=0
+for t in 'chore(loom): Install Loom v0.20.59 orchestration framework' 'Bump Repo Skills 1.0.0 -> 2.0.0' \
+         'feat: resync installed Loom to v9.9.9'; do
+    N=$((N + 1)); export STUB_TITLE="$t"
+    assert_eq 0 "$(jguard "title-$N")" "not a Loom resync title: $t"
+done
+
+echo "fail closed: the title cannot be read"
+export STUB_PR_RC=1
+assert_eq 1 "$(jguard no-title)" "an unreadable title -> the guard stops (a resync PR cannot be ruled out)"
+assert_contains "$(jerr no-title)" "cannot rule out a resync PR" "and says so"
+unset STUB_PR_RC
+export STUB_TITLE='chore(loom): resync installed Loom to v0.20.59'
+assert_eq "" "$(grep -F 'tarball/' "$STUB_GH_LOG")" "no run fetched a release: Judge has no drift gate to run"
+
+echo "#16136's claim that no role but Doctor handles resync-PR conflict repair is not repeated as written"
+# shellcheck disable=SC2016  # the needle is the claim's literal text
+for f in "$JUDGE_MD" "$JUDGE_SKILL" "$DOCTOR_MD" "$DOCTOR_SKILL"; do
+    assert_not_contains "$(cat "$f")" 'neither role handles resync-PR conflict repair' \
+        "$f does not carry it"
+done
 
 # The dry-run never writes: across every run above, no commit was made, the
 # working trees stayed clean (a written .resync-in-progress marker or a synced
