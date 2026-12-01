@@ -423,6 +423,87 @@ assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the p
 assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
     "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
 
+# --- #16138: pcm_blank() + segment trim stay linear on single-line substitution bodies ---
+PC_BLANK_AWK=$(sed -n '/^    function pcm_blank(/,/^    }$/p' "$GUARD")
+assert_pcm_blank() {
+    local desc="$1" input="$2" from="$3" to="$4" expected="$5" got
+    got=$(awk -v s="$input" -v f="$from" -v e="$to" "$PC_BLANK_AWK"'
+        BEGIN { printf "%s", pcm_blank(s, f + 0, e + 0) }
+    ')
+    TOTAL=$((TOTAL + 1))
+    if [[ "$got" == "$expected" ]]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc (expected '$expected', got '$got')"
+    fi
+}
+assert_pcm_blank "pcm_blank: empty range (to < from) returns input unchanged" "abcdef" 4 2 "abcdef"
+assert_pcm_blank "pcm_blank: range of length 1 blanks that byte" "abcdef" 3 3 "ab def"
+assert_pcm_blank "pcm_blank: range at start of string" "abcdef" 1 3 "   def"
+assert_pcm_blank "pcm_blank: range at end of string" "abcdef" 4 6 "abc   "
+assert_pcm_blank "pcm_blank: whole string of non-power-of-two length" "abcdefg" 1 7 "       "
+
+_pc_40k=$(printf '%*s' 40960 '' | tr ' ' a)
+_pc_blank_40k=$(awk -v body="$_pc_40k" "$PC_BLANK_AWK"'
+    BEGIN {
+        s = "pre<" body ">suf"
+        r = pcm_blank(s, 5, 4 + length(body))
+        nonsp = r; gsub(/ /, "", nonsp)
+        printf "%d:%s", length(r), nonsp
+    }
+')
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_blank_40k" == "40968:pre<>suf" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: pcm_blank: 40 KB interior range preserves length and bounds"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: pcm_blank: 40 KB interior range (got '$_pc_blank_40k')"
+fi
+
+assert_deny_env "empty substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_REPO"
+assert_allow_env "empty substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    'echo "$()"; git commit -m z' "$PC_WT"
+assert_deny_env "1-byte substitution body before primary commit is denied (#16138)" "$AGENT" \
+    'echo "$(:)"; git commit -m z' "$PC_REPO"
+assert_deny_env "blank-padded and empty segments around substitution still deny primary commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_REPO"
+assert_allow_env "blank-padded and empty segments around substitution still allow worktree commit (#16138)" "$AGENT" \
+    "  ${PC_TAB}echo \"\$(echo hi)\" ${PC_TAB} ;   ${PC_TAB}  ;  git commit -m z  ${PC_TAB}" "$PC_WT"
+assert_deny_env "40 KB single-line substitution body before primary commit is denied (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_REPO"
+assert_allow_env "40 KB single-line substitution body before worktree commit is allowed (#16138)" "$AGENT" \
+    "echo \"\$(${_pc_40k})\"; git commit -m z" "$PC_WT"
+
+# Quadratic-cost regression check: 100 KB single-line substitution body took ~26s
+# pre-#16138 (O(n^2) in pcm_blank under mawk and in segment trailing-blank trim
+# under both gawk and mawk) vs ~0.35s linear. A 10s cap catches a quadratic
+# regression without flaking under CI load.
+_pc_100k=$(printf '%*s' 102400 '' | tr ' ' a)
+_pc_100k_out="$PC_REGISTRY_DIR/pcm-100k.out"
+rm -f "$_pc_100k_out"
+make_input "echo \"\$(${_pc_100k})\"; git commit -m z" "$PC_REPO" > "$PC_REGISTRY_DIR/pcm-100k.in"
+env LOOM_SWEEP_ID=step-builder-1-1 "$GUARD" < "$PC_REGISTRY_DIR/pcm-100k.in" > "$_pc_100k_out" 2>&1 &
+_pc_100k_pid=$!
+_pc_100k_timed_out=1
+for ((_pc_i = 0; _pc_i < 100; _pc_i++)); do
+    if ! kill -0 "$_pc_100k_pid" 2>/dev/null; then
+        _pc_100k_timed_out=0
+        break
+    fi
+    sleep 0.1
+done
+TOTAL=$((TOTAL + 1))
+if [[ "$_pc_100k_timed_out" -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == "deny"' < "$_pc_100k_out" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+else
+    pkill -P "$_pc_100k_pid" 2>/dev/null || true
+    kill "$_pc_100k_pid" 2>/dev/null || true
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: 100 KB single-line substitution body denies within 10s (#16138)"
+fi
+wait "$_pc_100k_pid" 2>/dev/null || true
+rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
+unset _pc_40k _pc_blank_40k _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
 assert_allow_env "git checkout \"<quoted pathspec>\" is allowed" "$AGENT" 'git checkout "*.md"' "$PC_REPO"

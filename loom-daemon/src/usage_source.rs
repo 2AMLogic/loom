@@ -892,7 +892,15 @@ mod tests {
 
         // Nothing on disk yet.
         assert_eq!(
-            native_close_usage(Some("agy"), tmp.path(), step_item, &step, window, &ids),
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                step_item,
+                &step,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
             Err(M::StoreUnreadable)
         );
         // The step's own log, read, with no counter decoded.
@@ -902,7 +910,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            native_close_usage(Some("agy"), tmp.path(), step_item, &step, window, &ids),
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                step_item,
+                &step,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
             Err(M::NoAttributableUsage)
         );
         assert_eq!(
@@ -913,7 +929,15 @@ mod tests {
         let role_log = logs.join("role-curator.log");
         std::fs::write(&role_log, "").unwrap();
         assert_eq!(
-            native_close_usage(Some("agy"), tmp.path(), None, &role_log, window, &ids),
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                None,
+                &role_log,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
             Err(M::NoAttributableUsage)
         );
         assert_eq!(
@@ -924,7 +948,15 @@ mod tests {
         let outside = tmp.path().join("settings.json");
         std::fs::write(&outside, "model alias \"a\" resolved to \"b\"\n").unwrap();
         assert_eq!(
-            native_close_usage(Some("agy"), tmp.path(), None, &outside, window, &ids),
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                None,
+                &outside,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
             Err(M::StoreUnreadable)
         );
         // The sweep-level reader agrees: unknown, never an empty row set.
