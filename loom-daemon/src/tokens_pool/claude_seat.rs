@@ -56,6 +56,12 @@ pub const CONTAINER_CLAUDE_HOME: &str = "/home/loom/.claude";
 /// An empty value disables seats.
 pub const SEAT_ROOT_ENV: &str = "LOOM_CLAUDE_SEAT_ROOT";
 
+/// Set by `session-exec claude-seat` on the in-container copy of the adapter,
+/// which receives its credential from the host and draws none of its own.
+/// Read by the launcher as one of the signs that a launch is already inside
+/// a seat, so the host-side Claude draw stands down (#15975).
+pub const ACTIVE_ENV: &str = "LOOM_CLAUDE_SEAT_ACTIVE";
+
 /// Container label naming the runtime a session container serves.
 pub const RUNTIME_LABEL: &str = "loom.session-runtime";
 /// The [`RUNTIME_LABEL`] value of a Claude seat.

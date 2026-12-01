@@ -1254,6 +1254,75 @@ pub fn select_token_for_class_and_role(
     Ok(selected)
 }
 
+/// The inputs of the one `tokens select` that draws a Claude launch's seat
+/// (#15975): `spawn-claude.sh`'s launch-time call and the launcher's own draw
+/// both build this, so the two cannot drift apart in what they ask for.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaunchSeatRequest<'a> {
+    /// Raw model alias or pinned ID this launch will run (`--model`, issue
+    /// #8058), narrowing the `.bad_tokens` skip to that model's class.
+    pub model: Option<&'a str>,
+    /// The spawning role (`LOOM_ROLE`), the prompt-cache affinity key's
+    /// second half (issue #8146).
+    pub role: Option<&'a str>,
+    /// `--pin-account` (issue #14981): the one Claude account a session
+    /// resume may run in; `None` selects as usual.
+    pub pin_account: Option<&'a str>,
+    /// `--auto-unpin`: clear a pinned allowlist first when every pinned
+    /// account has hit the failure-count threshold.
+    pub auto_unpin: bool,
+}
+
+/// Select the Claude seat a launch will run on, exactly as `tokens select`
+/// does for `spawn-claude.sh` (#15975): the launcher's own draw and the
+/// adapter's `tokens select` both come through here, so the two cannot drift
+/// apart in what they ask the pool for.
+///
+/// In the adapter's order:
+///
+/// - **`auto_unpin`** (#4228): when every account on the allowlist has reached
+///   the consecutive-failure threshold, the pin is cleared and the counters
+///   reset, so an operator pin cannot trap the spawner on a set of exhausted
+///   accounts. Its advisory is printed to stderr, never treated as a failure.
+/// - **Routine `.bad_tokens` hygiene** (#4643): best effort — a cleanup
+///   failure never blocks a spawn, and `is_bad` already ignores aged-out
+///   entries, so this only bounds the file.
+/// - **`pin_account`** (#14981) replaces the draw with one named account and
+///   fails closed when it cannot be used; it never falls back to another.
+/// - Otherwise two orthogonal narrowings in one call: `model` (#8058) narrows
+///   the `.bad_tokens` skip to one model class — `None` or an unrecognized
+///   model degrades to account-wide, never an error — and `role` (#8146) only
+///   ever *reorders* accounts the tiers already found eligible. Both `None`
+///   is bit-for-bit [`select_token`].
+///
+/// # Errors
+/// [`EmptyTokenPoolError`] when no account can be honoured — an empty pool,
+/// every account bad for the requested class, or a `pin_account` that cannot
+/// be used (never a fallback to another account).
+pub fn select_launch_seat(
+    workspace: &Path,
+    request: LaunchSeatRequest<'_>,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
+    if request.auto_unpin {
+        if let Some(msg) = super::maybe_auto_unpin(workspace) {
+            eprintln!("{msg}");
+        }
+    }
+    let _ = super::bad_tokens::cleanup_bad_tokens(
+        workspace,
+        super::bad_tokens::DEFAULT_CLEANUP_MAX_AGE_SECS,
+    );
+    match request.pin_account {
+        Some(pin) => {
+            let class = request
+                .model
+                .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
+            select_pinned_token(workspace, pin, class.as_deref())
+        }
+        None => select_token_for_model_and_role(workspace, None, request.model, request.role),
+    }
+}
+
 /// The 3-tier algorithm proper. Split out of
 /// [`select_token_for_class_and_role`] so the affinity record is written at
 /// exactly one place rather than at each of the five success returns below.

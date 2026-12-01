@@ -2267,6 +2267,13 @@ jobs:
       - name: spawn-claude ambient credential scrub (#10413)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-ambient-scrub.sh
+      # #15975: the launcher draws an unpinned Claude launch's seat and hands
+      # it to spawn-claude.sh as a pinned credential — the adapter must then
+      # never select a second time. Drives the real adapter with a real
+      # `loom-daemon` behind a shim, so it needs the binary this job downloads.
+      - name: spawn-claude pinned seat is the only draw (#15975)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-claude-pinned-seat.sh
       # #9979: spawn-codex.sh drops Codex's sandbox in a session container only
       # after `loom-daemon session-exec posture` has verified the container's
       # label AND HostConfig, so this suite needs the binary this job downloads.
