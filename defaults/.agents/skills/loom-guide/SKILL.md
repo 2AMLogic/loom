@@ -1559,8 +1559,11 @@ work_log_has_pr() {
 # so the next tick re-appended it as a duplicate. Either alternative must
 # start immediately after `$1`, which still rules out a longer recorded
 # number (asking for `1302` cannot match `#13021`) and keeps the title-text
-# protection above. This is the presence check update_work_log() uses
-# INSTEAD of a pure `.number > $last_issue` comparison — see the #5539
+# protection above. The title text is never part of the pattern, so the
+# withheld-title row `- **Issue #N** (closed): [title redacted]` (#16151)
+# counts as recorded exactly like a verbatim one — the issue is not
+# re-evaluated on the next tick. This is the presence check update_work_log()
+# uses INSTEAD of a pure `.number > $last_issue` comparison — see the #5539
 # comment at its call site for why issue-close order cannot be trusted as a
 # proxy for "already recorded" any more than PR-merge order could.
 work_log_has_issue() {
@@ -1798,22 +1801,45 @@ still a create (the file starts as preamble plus an empty current day), never
 a defer. See "WORK_PLAN.md vs a hand-written ROADMAP.md", rule 2.
 
 **Redact host identifiers, even quoting a title** — that is how 127 leaked
-into this public repo (#8589); the CI scrub job fails on the next one.
+into this public repo (#8589); the CI scrub job fails on the next one. When
+a closed issue's title cannot be published under that rule, **record the
+issue anyway, with its title withheld (#16151)** — never drop the row. A
+dropped row left the closure out of the history file, and every later tick
+re-discovered the issue, decided to omit it again, and reported the omission
+again: nothing recorded the decision, so it never ended. Put the issue's
+number in `WORK_LOG_WITHHELD_TITLES` (space-separated) in the shell that
+runs `update_work_log()`, and `compose_work_log_delta()` renders that issue
+as the one fixed row
+
+```
+- **Issue #N** (closed): [title redacted]
+```
+
+— its number and closed state, no text from the title. The provenance gate
+and Judge's docs-only fast path both accept exactly that literal for a real
+closed issue of `$GUIDE_REPO` (and refuse it for anything else), and the
+next tick's `work_log_has_issue` sees the row as recorded. Never write a
+paraphrase or a free-text description in place of the title, and never the
+withheld title itself: only the exact literal is mechanically verifiable.
+Whether a title is withheld stays this rule's call — nothing detects it for
+you; an unset or empty list renders every title verbatim.
 
 **Provenance gate (#13760).** Before anything is written, the tick composes the
 exact canonical lines it would publish (`compose_work_log_delta`, from the
 verified candidates only) and verifies every one against the pinned repo
 (`verify_work_log_provenance`): the number must exist in `$GUIDE_REPO`, with
 the matching kind (merged PR vs closed issue), under exactly the emitted
-title. A foreign listing, a missing item, a wrong kind, a mismatched title,
-or an unreadable lookup refuses the **whole** delta (fail closed, no partial
-writes) and names the offending entry on stderr — a Guide backfill once wrote
-another repository's merged history into a consumer repo's WORK_LOG.md
-(sg13g2-vco#311), and Judge's docs-only fast path approved the file-name shape
-without reading the content. Judge re-checks the same records independently
-from the PR diff (see `judge-docs-only-fast-path.md`, #13760); this gate
-stops the bad delta one step earlier, before the PR exists. Zero new entries
-skips the gate trivially (a no-op tick stays a no-op).
+title — or the one withheld-title literal above, for a closed issue listed in
+`WORK_LOG_WITHHELD_TITLES`. A foreign listing, a missing item, a wrong kind,
+a mismatched title, or an unreadable lookup refuses the **whole** delta (fail
+closed, no partial writes) and names the offending entry on stderr — a Guide
+backfill once wrote another repository's merged history into a consumer
+repo's WORK_LOG.md (sg13g2-vco#311), and Judge's docs-only fast path approved
+the file-name shape without reading the content. Judge re-checks the same
+records independently from the PR diff (see
+`judge-docs-only-fast-path.md`, #13760); this gate stops the bad delta one
+step earlier, before the PR exists. Zero new entries skips the gate trivially
+(a no-op tick stays a no-op).
 
 ```bash
 # #5454 BUG, DO NOT REINTRODUCE: this phase's OWN merged PRs must never count as
@@ -2095,10 +2121,28 @@ docs_maintenance_skipped() {
 # Grouping by date happens at write time; the gate needs only the lines
 # themselves. Entry format is the renderer's: `- **PR #N**: Title` and
 # `- **Issue #N** (closed): Title`.
+#
+# #16151 WITHHELD TITLES: $3 (optional) is a space-separated list of closed
+# issue numbers whose title must not be published (the #8589 redaction rule
+# in Step 2; update_work_log() passes $WORK_LOG_WITHHELD_TITLES). Each listed
+# issue is rendered as the ONE fixed row carrying the literal
+# `[title redacted]` in place of the title —
+# `- **Issue #N** (closed): [title redacted]` — never a paraphrase, so the
+# closure is still recorded (number and state, no text from the title)
+# instead of the whole row being dropped and re-decided every tick. PR rows
+# never take it. An absent or empty $3 renders every title verbatim.
+# REDACTION LOCKSTEP: the literal below is the ONLY text
+# verify_work_log_provenance() accepts in place of a closed issue's title,
+# and the same literal Judge's docs_only_fast_path_worklog_check()
+# (judge-docs-only-fast-path.md) accepts — change all three together.
 compose_work_log_delta() {
-  local prs="$1" issues="$2"
+  local prs="$1" issues="$2" withheld="${3:-}"
   printf '%s\n' "$prs" | jq -r '.[] | "- **PR #\(.number)**: \(.title)"'
-  printf '%s\n' "$issues" | jq -r '.[] | "- **Issue #\(.number)** (closed): \(.title)"'
+  printf '%s\n' "$issues" | jq -r --arg withheld " $withheld " '.[]
+    | . as $i
+    | if ($withheld | split(" ") | index($i.number | tostring)) != null
+      then "- **Issue #\($i.number)** (closed): [title redacted]"
+      else "- **Issue #\($i.number)** (closed): \($i.title)" end'
 }
 
 # #13760 PROVENANCE GATE, DO NOT REMOVE: a Guide backfill once wrote another
@@ -2119,10 +2163,24 @@ compose_work_log_delta() {
 # skipped. Zero entries passes (nothing to verify — a no-op tick).
 #
 # TITLE ESCAPING LOCKSTEP: the renderer emits titles verbatim from the
-# listing JSON's `.title`, so this gate compares verbatim too. If the renderer
-# ever applies additional escaping or redaction (e.g. the #8589 host-identifier
-# redaction), the SAME transformation must be applied here in the same change —
-# an unmirrored escaping fails closed and WORK_LOG.md stops updating.
+# listing JSON's `.title`, so this gate compares verbatim too. The ONE
+# exception is the withheld-title literal below (#16151). If the renderer
+# ever applies any other escaping or redaction, the SAME transformation must
+# be applied here in the same change — an unmirrored escaping fails closed
+# and WORK_LOG.md stops updating.
+#
+# WITHHELD TITLES (#16151): a closed issue whose title must not be published
+# (the #8589 host-identifier rule) is recorded by compose_work_log_delta()
+# as the one fixed row `- **Issue #N** (closed): [title redacted]` instead of
+# being dropped — a dropped row left the closure unrecorded and was
+# re-decided every tick. This gate accepts that literal IN PLACE OF the title
+# for an ISSUE record only, and only after the same number/kind/state checks
+# as a verbatim row: the number must be a real closed issue of $GUIDE_REPO.
+# Nothing else stands in for a title: the literal with any trailing text, a
+# paraphrase, or a free-text description is simply not the forge title and is
+# refused as a title mismatch, and a PR row carrying it is refused the same
+# way (PR titles are out of scope, #16151). No title text is present in the
+# row, so there is nothing of the withheld title to compare — or to leak.
 #
 # REPOSITORY METADATA CANNOT OVERRIDE THE TARGET BINDING: if an entry itself
 # names a repository (`owner/other#N` qualifier), that identity must be the
@@ -2184,6 +2242,13 @@ verify_work_log_provenance() {
         echo "provenance: #$num in $GUIDE_REPO is not closed but the entry records a closed issue: $line" >&2
         bad=1; continue
       fi
+    fi
+    # #16151: the withheld-title literal replaces a CLOSED ISSUE's title; the
+    # number/kind/state checks above already ran for this row, and no title
+    # text is present to compare. Anything else falls through to the verbatim
+    # comparison below.
+    if [ "$kind" = issue ] && [ "$rest" = '[title redacted]' ]; then
+      continue
     fi
     if [ "$rest" != "$got_title" ]; then
       echo "provenance: #$num title mismatch in $GUIDE_REPO (entry '$rest', forge '$got_title')" >&2
@@ -2429,12 +2494,14 @@ update_work_log() {
   # #13760 PROVENANCE GATE, DO NOT REMOVE: before anything can be written,
   # compose the exact canonical lines this tick would publish and verify every
   # reference against the pinned repo — the number exists there, the kind
-  # matches, the title matches — mirroring the same gate Judge applies
-  # independently to the resulting docs PR. Any foreign/missing/wrong-kind/
-  # mismatched/unreadable entry refuses the WHOLE delta (fail closed, no
-  # partial writes) and names it on stderr; write ONLY the verified lines.
+  # matches, the title matches (or the row is the withheld-title literal for
+  # a closed issue listed in $WORK_LOG_WITHHELD_TITLES, #16151) — mirroring
+  # the same gate Judge applies independently to the resulting docs PR. Any
+  # foreign/missing/wrong-kind/mismatched/unreadable entry refuses the WHOLE
+  # delta (fail closed, no partial writes) and names it on stderr; write ONLY
+  # the verified lines.
   local delta
-  delta="$(compose_work_log_delta "$new_prs" "$new_issues")"
+  delta="$(compose_work_log_delta "$new_prs" "$new_issues" "${WORK_LOG_WITHHELD_TITLES:-}")"
   if ! verify_work_log_provenance "$delta"; then
     echo "WORK_LOG.md NOT written: provenance check failed (fail closed) — see the provenance: lines above for the offending entries." >&2
     return 1
@@ -2447,11 +2514,14 @@ update_work_log() {
   # Format: ### YYYY-MM-DD
   #         - **PR #N**: Title
   #         - **Issue #N** (closed): Title
+  #         - **Issue #N** (closed): [title redacted]   (withheld title, #16151)
   #
   # Append ONLY the verified delta above — the exact lines
   # `compose_work_log_delta` produced and `verify_work_log_provenance` passed
   # — never hand-add a docs PR the filter above removed, and never "helpfully"
-  # log this tick's own PR.
+  # log this tick's own PR. A withheld-title row is written exactly as
+  # composed — the literal and nothing after it, never the title — and never
+  # dropped: the row IS the record of the closure.
   #
   # Write with the Edit/Write tool against the ABSOLUTE "$DOCS_WT/WORK_LOG.md"
   # path — a repo-relative `WORK_LOG.md` resolves to the main checkout and is
@@ -2460,7 +2530,8 @@ update_work_log() {
   # No side-car state to update: the newly-written entries themselves are
   # what the next tick reads back from WORK_LOG.md — PR filtering via the
   # `work_log_has_pr` presence check (#5516), issue filtering via the
-  # `work_log_has_issue` presence check (#5539). Excluded docs PRs are simply
+  # `work_log_has_issue` presence check (#5539), which a `[title redacted]`
+  # row satisfies like any other. Excluded docs PRs are simply
   # never written, so they are re-queried and re-filtered every tick no
   # matter how long they sit outside WORK_LOG.md — harmless either way.
 
@@ -2486,7 +2557,12 @@ eligible Guide pass. WORK_PLAN keeps its independent publication window.
 - **PR #1803**: Fix Rust clippy errors across loom-daemon and loom-api
 - **PR #1780**: Fix biome lint errors across quickstarts and src/lib
 - **Issue #1770** (closed): Stale heartbeat messages from previous phase
+- **Issue #1769** (closed): [title redacted]
 ```
+
+The last row is the withheld-title shape (#16151): the exact literal and
+nothing after it, written in place of a closed issue's title that must not be
+published — never instead of the row.
 
 ### Step 2b: Rotate WORK_LOG.md Into Archives (#12634)
 

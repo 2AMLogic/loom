@@ -664,6 +664,89 @@ OPEN_ISSUE_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
 +
 +- **Issue #11** (closed): Open thing'
 
+# Withheld-title rows (#16151): a closed issue whose title must not be
+# published is recorded as the ONE fixed literal
+# `- **Issue #N** (closed): [title redacted]` instead of being dropped. The
+# literal stands in for the TITLE only — number, kind and state are still
+# verified against the base repository — and nothing else is accepted in its
+# place: not a PR row, not the literal with trailing text, not a paraphrase.
+REDACTED_ISSUE_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,5 @@
++### 2026-11-19
++
++- **PR #5**: Add widget
++- **Issue #7** (closed): [title redacted]'
+
+REDACTED_ABSENT_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue #99** (closed): [title redacted]'
+
+REDACTED_OPEN_ISSUE_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue #11** (closed): [title redacted]'
+
+REDACTED_ISSUE_IS_PR_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue #5** (closed): [title redacted]'
+
+REDACTED_PR_ROW_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **PR #5**: [title redacted]'
+
+REDACTED_TRAILING_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue #7** (closed): [title redacted] (host identifier)'
+
+REDACTED_PARAPHRASE_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue #7** (closed): title withheld, see the issue'
+
+REDACTED_FOREIGN_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,4 @@
++### 2026-11-19
++
++- **Issue owner/other#7** (closed): [title redacted]'
+
+# One number recorded both verbatim and redacted: each record is verified on
+# its own (the verbatim row against the forge title, the redacted row against
+# the literal, both against number/kind/state) — neither is skipped (#14532).
+REDACTED_PAIR_DIFF='diff --git a/WORK_LOG.md b/WORK_LOG.md
+--- a/WORK_LOG.md
++++ b/WORK_LOG.md
+@@ -1,2 +1,5 @@
++### 2026-11-19
++
++- **Issue #7** (closed): Fix gizmo
++- **Issue #7** (closed): [title redacted]'
+
 # Realistic no-op diffs (#14532 review): WORK_PLAN.md's generated region
 # renders backlog bullets as `- **#N**: Title` and README prose carries
 # plain bold bullets — the same bold-bullet SHAPE as WORK_LOG records but in
@@ -810,6 +893,55 @@ out="$(WL_DIFF="$OPEN_ISSUE_DIFF" docs_only_fast_path_worklog_check 1)"
 assert_eq "NOT ELIGIBLE: WORK_LOG record #11 is not a closed issue in owner/mine: - **Issue #11** (closed): Open thing" "$out" \
     "an open issue recorded as a closed-issue record is not eligible"
 
+echo
+echo "--- withheld-title rows: the literal stands in for the title only (#16151) ---"
+
+# The one fixed literal is accepted for a real closed issue of the base
+# repository — and still verified there: one read, number + kind + state.
+: >"$WL_CALL_LOG"
+out="$(WL_DIFF="$REDACTED_ISSUE_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "ELIGIBLE" "$out" \
+    "a closed issue recorded with the [title redacted] literal is eligible"
+assert_eq "repos/owner/mine/issues/5
+repos/owner/mine/issues/7" "$(cat "$WL_CALL_LOG")" \
+    "the redacted row was still verified against the base repository (number, kind, state)"
+
+out="$(WL_DIFF="$REDACTED_PAIR_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "ELIGIBLE" "$out" \
+    "a verbatim row and a redacted row for one closed issue are each verified, not skipped"
+
+out="$(WL_DIFF="$REDACTED_ABSENT_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #99 does not exist in owner/mine, or the read failed — if the record does not exist this IS a content verdict (#13760); if the read failed it is an environment failure. Either way, do NOT treat this as a passed or waived #13760 content check" "$out" \
+    "the literal for a number absent from the base repository is not eligible"
+
+out="$(WL_DIFF="$REDACTED_OPEN_ISSUE_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #11 is not a closed issue in owner/mine: - **Issue #11** (closed): [title redacted]" "$out" \
+    "the literal for an open issue is not eligible (state is still checked)"
+
+out="$(WL_DIFF="$REDACTED_ISSUE_IS_PR_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #5 is not an issue in owner/mine: - **Issue #5** (closed): [title redacted]" "$out" \
+    "the literal recorded as an issue for a PR number is not eligible (kind is still checked)"
+
+out="$(WL_DIFF="$REDACTED_PR_ROW_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #5 title mismatch in owner/mine (record '[title redacted]', forge 'Add widget')" "$out" \
+    "a PR row carrying the literal is not eligible (PR rows never take it)"
+
+out="$(WL_DIFF="$REDACTED_TRAILING_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #7 title mismatch in owner/mine (record '[title redacted] (host identifier)', forge 'Fix gizmo')" "$out" \
+    "the literal with trailing text is not the literal — title mismatch"
+
+out="$(WL_DIFF="$REDACTED_PARAPHRASE_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #7 title mismatch in owner/mine (record 'title withheld, see the issue', forge 'Fix gizmo')" "$out" \
+    "a free-text description in place of the title is not eligible (not mechanically verifiable)"
+
+out="$(WL_DIFF="$REDACTED_FOREIGN_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record claims repository owner/other, not the base owner/mine: - **Issue owner/other#7** (closed): [title redacted]" "$out" \
+    "a foreign-repo-identified redacted row is refused before any read"
+
+out="$(FAIL_LOOKUP=1 WL_DIFF="$REDACTED_ISSUE_DIFF" docs_only_fast_path_worklog_check 1)"
+assert_eq "NOT ELIGIBLE: WORK_LOG record #5 does not exist in owner/mine, or the read failed — if the record does not exist this IS a content verdict (#13760); if the read failed it is an environment failure. Either way, do NOT treat this as a passed or waived #13760 content check" "$out" \
+    "an unreadable lookup fails closed with a redacted row in the diff too"
+
 # Reads that fail must not read as eligible — and must say ENVIRONMENT so a
 # tooling failure can never read as, or be waved through as, a content-check
 # outcome (#15048): the target and the diff.
@@ -856,6 +988,17 @@ assert_doc_contains "$JUDGE_MD" \
 assert_doc_contains "$JUDGE_MD" \
     "#13760" \
     "judge.md documents the #13760 record gate"
+# #16151: the record gate names the one withheld-title literal it accepts in
+# place of a closed issue's title — in the shipped function, in its header,
+# and in the Step 4 prose the Judge reads.
+assert_contains "$WL_FN" "'[title redacted]'" \
+    "judge.md's record gate accepts exactly the [title redacted] literal (#16151)"
+assert_doc_contains "$JUDGE_MD" \
+    '# WITHHELD TITLES (#16151)' \
+    "judge.md's record gate header documents the withheld-title rule (#16151)"
+assert_doc_contains "$JUDGE_MD" \
+    'The one substitute for a recorded title is the withheld-title literal' \
+    "judge.md Step 4 names the withheld-title literal as the only substitute for a title (#16151)"
 assert_doc_contains "$JUDGE_PROMPT_MD" \
     "and every WORK_LOG record the diff adds verifies against the base repository" \
     "judge.md Primary Queue step 4b states the record-verification condition"
