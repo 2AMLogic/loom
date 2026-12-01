@@ -588,6 +588,17 @@ assert_contains "$ADAPTER_TABLE" 'defaults/scripts/spawn-agy.sh' \
     "the Adapter status table has an agy row"
 
 echo ""
+echo "Testing the docs and the manifest say a bare agy launch journals no usage span (#16206)..."
+assert_doc_contains "$DOC" 'journals no `loom.runtime.usage` or `usage_missing` span' \
+    "runtime-adapters.md says a bare pooled agy launch journals no usage or usage_missing span"
+assert_doc_contains "$DOC" '`LOOM_RUNTIME_<ROLE>=agy`' \
+    "runtime-adapters.md names the pinned role tick as the agy launch that journals a span"
+assert_doc_contains "$AGY_MANIFEST" 'journals no `loom.runtime.usage` or `usage_missing` span' \
+    "the agy manifest note says a bare -p launch journals no usage or usage_missing span"
+assert_doc_contains "$AGY_MANIFEST" '`LOOM_RUNTIME_<ROLE>=agy`' \
+    "the agy manifest note names the pinned role tick as the launch that journals a span"
+
+echo ""
 echo "==================================="
 echo "Tests run: $TESTS_RUN, Passed: $TESTS_PASSED, Failed: $TESTS_FAILED, Skipped: ${TESTS_SKIPPED:-0}"
 if [[ $TESTS_FAILED -gt 0 ]]; then
