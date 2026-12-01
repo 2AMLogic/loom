@@ -67,7 +67,8 @@ pub struct ScopeMemoryRecord {
     /// `memory.events` `oom_kill`: processes OOM-killed inside the scope.
     pub oom_kills: u64,
     /// The peak reached the limit, or the scope hit it at all: the peak is the
-    /// cap, not the real need, and was not recorded in the peak history.
+    /// cap, not the real need. A peak clipped at the fixed backstop is not
+    /// recorded in the peak history (#16271); any other clipped peak is.
     pub clipped: bool,
     /// When the daemon saw the scope gone.
     pub observed_at: DateTime<Utc>,
@@ -86,6 +87,7 @@ mod tests {
             LimitSource::Config,
             LimitSource::History,
             LimitSource::Floor,
+            LimitSource::Backstop,
             LimitSource::None,
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());

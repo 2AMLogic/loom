@@ -2258,7 +2258,7 @@ a second resync at the same release writes nothing.
 | `.claude/settings.json` | missing project-level Loom hook entries are added (#13793) for each hook script under `.loom/hooks/`, from a table in `loom-daemon/src/init/hook_wiring.rs` that a test keeps equal to `scripts/install/provision-hooks.sh`. A hook counts as wired only when a command under the same event contains `.loom/hooks/<name>` (a Repo Skills path does not). Additive and idempotent: nothing is removed or reordered. A file that is not a JSON object, or whose `hooks` shape is unexpected, is left as it is and reported. Never listed in `installed_files` |
 | `.loom/CLAUDE.md`, `.loom/AGENTS.md` | re-rendered from the release's template with the install date the file already carries, so an unchanged template changes nothing. Only when the file exists and has an `**Installation Date**:` line |
 | files in `defaults/.loom-retired.list` | removed when present, whether or not `installed_files` lists them |
-| `installed_files` entries whose file is already gone and that the release no longer ships | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. A listed file gone from disk but still shipped is a copy gap the resync restores, and its entry stays; a pinned path, a marker-gated skill and a re-rendered guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
+| `installed_files` entries whose file is already gone and for which the resync staged nothing | dropped from the manifest (#16309), on the surfaces a resync records ownership of. This is the daemon's form of `resync-installed.sh`'s #14012 prune, which never runs when the script hands the run to `resync-payload` for want of a source tree. Eligibility is read off what the resync staged, not off what the release ships (#16336): a listed file gone from disk that the resync stages is a copy gap it restores, and its entry stays; an entry for a `.claude/README.md` or `.github/CONFIGURATION.md` the repo removed, or under a `.claude/agents/` directory it no longer has, is dropped, because no resync stages or recreates those (copied only when present), while an agent missing from a directory that is there is restored and kept. The shell prune keeps such an entry (it asks whether the `defaults/` source is gone). A pinned path, a marker-gated skill and a re-rendered guide are never pruned. The prune alone makes a run non-empty (the metadata is re-stamped; `--dry-run` names each entry and exits 2) |
 
 A path pinned in `.loom/resync-ignore` is never written or removed, in either
 form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
@@ -7709,18 +7709,18 @@ without parsing `loom.payload`. On a fleet host `secs_since_start` includes
 the startup jitter (up to the jitter window), up to one work-finder interval
 and the first tick's own run time, so several minutes is normal.
 
-### Per-agent scope MemoryMax (#11094, #12246)
+### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
 On a systemd host each agent's `--user` scope gets a `MemoryMax`, so an
 over-budget build is OOM-killed inside its own cgroup rather than by the
 kernel's global OOM killer. `spawn-claude.sh` asks `loom-daemon
 ram-scope-limit` for the value on every spawn; by default it is derived from
 the repo's observed memory peak (`~/.loom/ram-peaks.json`), and a repo with no
-history gets no limit.
+history gets the fixed backstop (#16271).
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `LOOM_SWEEP_MEMORY_MAX` (env) > `autonomous.agentMemoryMax` (any config tier) | `auto` | `"off"` disables the limit; `"auto"` derives it from history as `max(floor, peak * pct / 100)`; a positive integer (string or JSON number) is an explicit limit in MiB |
+| `LOOM_SWEEP_MEMORY_MAX` (env) > `autonomous.agentMemoryMax` (any config tier) | `auto` | `"off"` disables the limit; `"auto"` derives it from history as `max(floor, peak * pct / 100)` and falls back to the fixed backstop with no history; `"backstop"` is always the fixed backstop (40% of host RAM); a positive integer (string or JSON number) is an explicit limit in MiB |
 | `LOOM_SWEEP_MEMORY_MAX_PCT` (env) > `autonomous.agentMemoryMaxPct` | `200` | Multiple of the observed peak, in percent; values under 100 are ignored |
 | `LOOM_SWEEP_MEMORY_MAX_MIN_MB` (env) > `autonomous.agentMemoryMaxMinMb` | `4096` | Floor for a derived limit, MiB |
 
@@ -7734,6 +7734,24 @@ directly below the repo's own `.loom-local/local.json` (above the repo's
 fleet, project and `.loom/config.json` tiers and the machine tier). So a fleet
 turns the limit off everywhere with `"agentMemoryMax": "off"` in the machine
 tier, or on one host in that host's local tier.
+
+**The fixed backstop (#16271).** `"backstop"` is a ceiling, not a measurement:
+40% of host RAM, about 24 GiB on the fleet's 61 GiB hosts — room for a 13 GiB
+compile, while no single runaway can take the host — and scaled down on a
+smaller host (30 GiB → about 12 GiB; a host that needs a different ceiling
+gets an explicit MiB value in its local tier). It never reads the peak history
+and no observed peak can lower it, and a scope that runs into it is not folded
+into the history: its peak is the cap, not the build's need. `auto` uses it
+only while a repo has no history. A fleet that wants the backstop without the
+peak-learning limit sets `"agentMemoryMax": "backstop"` in the machine tier
+(one line); `"off"` is today's behaviour, and a per-host value goes in that
+host's local tier.
+
+Each scope also gets `MemorySwapMax=0` when systemd accepts it — probed on its
+own, so a host that rejects it keeps its CPU quota — and runs at
+`oom_score_adj` 200, above the daemon's own 100 (`OOMScoreAdjust=100` in its
+unit, the lowest a `--user` unit can hold), so a starved host kills an agent
+before the daemon that would relaunch it.
 
 The keys are live: every spawn runs a fresh `ram-scope-limit`, so a change
 applies to the next agent without a daemon restart. The subcommand prints one
@@ -14312,7 +14330,7 @@ seams):
 
 | Variable | Purpose |
 |----------|---------|
-| `LOOM_DAEMON_UPDATE_FETCH` | Exactly `1`/`true`/`yes` ⇒ force (`--fetch`); exactly `0`/`false`/`no` ⇒ off (`--no-fetch`); unset, or any other spelling (`off`, `FALSE`, ` 0 `) ⇒ auto. Whole-value and case-sensitive, as the shell's `[[ =~ ^(0\|false\|no)$ ]]` was. `--fetch`/`--no-fetch` on the argv win over it, and `--resolve-json` reads it through the same one parser as a real run (#16290) |
+| `LOOM_DAEMON_UPDATE_FETCH` | Exactly `1`/`true`/`yes` ⇒ force (`--fetch`); exactly `0`/`false`/`no` ⇒ off (`--no-fetch`); unset, or any other spelling (`off`, `FALSE`, ` 0 `), ⇒ auto. Whole-value and case-sensitive (the shell's `=~` tests, ported), and `--fetch` / `--no-fetch` on the command line win over the environment. **`0`, `false` and `no` — exactly those — are the spellings that behave identically in every lane that reads this variable; use `0` for a kill switch.** The daemon's auto-update tick and `loom-daemon release-resolve` accept a wider set: see the note below (#16334). `--resolve-json` reads it through the same one parser as a real run (#16290) |
 | `LOOM_DAEMON_UPDATE_GH_REPO` | Override the `owner/repo` slug used for release resolution. Highest priority in the daemon's resolution order (see [Which repo's releases are queried](#artifact-first-auto-update-ticks-7609)); this script itself otherwise parses its own `origin` remote |
 | `LOOM_DAEMON_UPDATE_TARGET` | Override the detected release target triple |
 | `LOOM_DAEMON_UPDATE_COSIGN_PUBKEY` | Path to the cosign public key used to verify a **key-signed** Linux `.sig` (one published without a `.pem`) |
@@ -14322,6 +14340,32 @@ seams):
 | `LOOM_DAEMON_UPDATE_APPROVED_WORKFLOW` | Optional, with required mode: pin the derived keyless identity to this workflow file (regex-escaped) instead of `[^@]+`; a workflow rename then needs an explicit policy update. Recorded in the evidence line as `configured_workflow`, with `configured_workflow_applied` true only when a keyless regexp actually enforced it (false for codesign, key mode and an exact-identity override) |
 | `LOOM_DAEMON_UPDATE_APPROVED_SOURCE_ANCHOR` | Optional, with required mode (#10473): a full 40-hex commit SHA; the release tag must resolve (via `gh api .../git/ref/tags/<tag>`, annotated tags peeled through `git/tags/<sha>`) to that commit or a descendant (`compare/<anchor>...<commit>` status `identical`/`ahead`). Refusal classes, all before the candidate is executed: **configuration error** (short/non-hex anchor — never a skip), **source assurance unavailable** (`gh`/API failure or unparsable answer — not worded as tampering), **not a descendant of approved source** (`behind`/`diverged`, including a rollback below the anchor), **tag movement** (same tag, different commit than this host adopted) and **asset replacement** (same tag, different asset sha256). Every required-mode success records `{tag -> commit, asset sha256}` in `~/.loom/daemon-update/release-adoption.json` (public facts only; each write holds an exclusive lock on `release-adoption.json.lock` and re-checks the tag's pin, so a conflicting pin a concurrent update persisted first is refused as tag movement / asset replacement, never overwritten) and adds `source_revision` (the resolved commit) / `source_anchor` / `source_check` (`identical` / `ahead` / `not_configured`) / `adoption_record` (`first_seen` / `matched`; an unwritable record refuses the artifact before it is executed) to the evidence line; unrun checks stay `null`. **Limits**: the commit half of the record is only populated when an anchor is set (the asset-digest half always is); the record lives on the recipient host, so it detects drift and ordinary replacement, not an attacker with write access to that host; provenance attestation and an approval boundary outside the recipient are not provided. Lower/replace the anchor (or remove a record entry) explicitly to accept an older release or a re-cut tag |
 | `LOOM_SIGNATURE_EVIDENCE_JOURNAL_PATH` | Override where the durable signature-evidence journal is written (default `<repo>/.loom/logs/signature-evidence.jsonl`, only when the checkout already has a `.loom/`). See [Signature evidence record](#signature-evidence-record-loom_signature_evidence-10474) |
+
+**`LOOM_DAEMON_UPDATE_FETCH` is read by two token sets (#16334).** In
+`daemon-update` it is a three-state precedence knob ported from the shell
+(`daemon_update::util::falsy`: whole-value, case-sensitive); in the daemon it is
+a default-on kill switch consolidated onto `env_flag::env_default_on` (#16223:
+`0`/`false`/`no`/`off`, trimmed, ASCII case-insensitive). Both sets are
+deliberate and unit-pinned, so the spelling is lane-sensitive:
+
+| Lane | Reader | `0`, `false`, `no` | `off`, `OFF`, `FALSE`, `No`, ` 0 `, ` Off ` |
+|---|---|---|---|
+| `loom-daemon daemon-update` | `util::falsy` — whole-value, case-sensitive | fetch off (`--no-fetch`) | **`auto` — the run still fetches** |
+| daemon auto-update tick (`auto_update::native_probe`) | `env_flag::env_default_on` | artifact path off; then a **fleet host** (one with a floor store) skips the tick (#10885: never rebuilds from source), any other host takes the source fallback — which runs `daemon-update` (the first row's `util::falsy` reader) with fetch off, so a source rebuild | artifact path off, then a **fleet host** skips the same way; any other host's source fallback re-enters `daemon-update`, which stays in **`auto` and still fetches** |
+| `loom-daemon release-resolve` | `env_flag::env_default_on` | `ok:false`, `artifact-fetch is disabled on this host …` | same |
+
+`off` is therefore **not a reliable cross-lane artifact-fetch kill switch**.
+`release-resolve` and the tick's own probe honour it, but on a non-fleet host the tick's source
+fallback is itself a `loom-daemon daemon-update` run (`loom-daemon-update.sh
+--no-restart`, environment inherited), and there `off` stays in `auto` and still
+fetches and provisions an artifact; on a fleet host the tick merely skips. A manual
+`daemon-update` fetches too. Use `LOOM_DAEMON_UPDATE_FETCH=0` (or `false` / `no`)
+when the intent is "off everywhere"; `--no-fetch` is per-invocation and reaches
+only `daemon-update` and `release-resolve`, never the tick.
+
+Historically (before #16290) `daemon-update --resolve-json` mixed the two readers
+and reported the fetch as disabled when either said so; it now uses the same
+parser as a real run.
 
 #### Signature evidence record (`LOOM_SIGNATURE_EVIDENCE`, #10474)
 
@@ -14686,6 +14730,17 @@ anything about whether a newer signed binary exists.
   is likewise not applied here: it exists because an unattended
   `cargo build --release` would compile uncommitted work into the running
   daemon, and a checksum-verified fetch reads nothing from the working tree.
+- **The tick's kill switch is `LOOM_DAEMON_UPDATE_FETCH`, read with the
+  default-on kill-switch set** (`env_flag::env_default_on`: `0`/`false`/`no`/`off`,
+  trimmed, ASCII case-insensitive — #16223). A value in that set turns the
+  artifact path off here; a fleet host then skips (#10885) and any other host
+  takes the source path, under `off`, `OFF` or ` 0 ` too — spellings at which
+  `loom-daemon daemon-update` (whole-value, case-sensitive `0`/`false`/`no`)
+  stays in `auto` and still fetches. That is a leak, not a contrast: on a
+  non-fleet host the tick's source fallback is itself a `daemon-update` run with
+  the environment inherited, so under `off` it re-enters `auto` and fetches. `0` is the
+  spelling that behaves identically in every lane; the per-lane table is under
+  [Artifact-based self-update](#artifact-based-self-update-epic-4990-phase-3-5020).
 - **Same-version convergence is attempted once, not every tick.** Provisioning
   can legitimately rewrite the installed bytes after a fetch (on macOS
   `provision-daemon.sh` ad-hoc-signs a binary that carries no

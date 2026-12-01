@@ -31,6 +31,7 @@
 //! |---|---|
 //! | `timeout-ceiling` | the reaper killed the step at its role timeout |
 //! | `cancelled` | an operator or the daemon cancelled the step |
+//! | `memory-ceiling` | the step exited 137 (a SIGKILL) behind a scope the kernel OOM-killed, or that touched its `MemoryMax` (#16273); the peak and the limit ride the close as `loom.scope.peak_bytes` / `.limit_bytes` |
 //! | `step-outcome-failed` | the session's `LOOM_STEP_OUTCOME` said `class=failed` |
 //! | `exit-<code>` | the step exited non-zero |
 //! | `no-pr` | a Builder step exited 0 with `class=noop`: no PR (#12500) |
