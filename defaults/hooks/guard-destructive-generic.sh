@@ -8708,16 +8708,20 @@ _extract_rm_targets_scan() {
             # matches none of these shapes.
             lead = 0   # number of subshells enclosing the command word
             fname = "" # function whose body this segment starts (its rm runs at CALL time)
+            # A regex LITERAL cannot carry a bare `/` even inside [...]: gawk and
+            # mawk forgive it, the one-true-awk (macOS) ends the literal there
+            # ("awk: nonterminated character class", exit 2) and this whole
+            # scanner answers nothing, so the rm targets go unguarded (#16172).
             while (1) {
-                if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
+                if (seg ~ /^[A-Za-z0-9_.\/+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\(\).*$/, "", fname)
-                    if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
-                    sub(/^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
+                    if (seg ~ /^[A-Za-z0-9_.\/+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
+                    sub(/^[A-Za-z0-9_.\/+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
-                else if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
+                else if (seg ~ /^function[ \t]+[A-Za-z0-9_.\/+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
                     fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*(\(\))?[ \t]*[\{(].*$/, "", fname)
-                    if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*\(/) lead++
-                    sub(/^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
+                    if (seg ~ /^function[ \t]+[A-Za-z0-9_.\/+@%,:?~-]+([ \t]*\(\))?[ \t]*\(/) lead++
+                    sub(/^function[ \t]+[A-Za-z0-9_.\/+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^\{[ \t]/)
                     sub(/^\{[ \t]+/, "", seg)

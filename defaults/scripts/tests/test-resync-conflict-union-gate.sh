@@ -480,7 +480,8 @@ done
 assert_eq "$HEAD_BEFORE" "$(git -C "$PR" rev-parse HEAD)" "no gate run committed anything"
 assert_eq "" "$(git -C "$CONS" status --short)" "the primary checkout is untouched"
 assert_eq "" "$(git -C "$PR" status --short)" "and so is the PR head's working tree"
-assert_eq 2 "$(git -C "$CONS" worktree list | wc -l)" "no staging worktree was left behind"
+# BSD `wc -l` (macOS) pads its count, so strip it before comparing (#16172).
+assert_eq 2 "$(git -C "$CONS" worktree list | wc -l | tr -d '[:space:]')" "no staging worktree was left behind"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"
