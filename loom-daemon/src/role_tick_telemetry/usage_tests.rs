@@ -159,3 +159,44 @@ fn missing_usage_is_journalled_once_under_the_tick_root_with_its_reason() {
     assert_eq!(span.attributes["loom.role"], "builder");
     assert_eq!(span.attributes["loom.runtime"], "opencode");
 }
+
+/// #16148: a role invocation's output is read once — the Codex banner
+/// (#14664), the OpenCode `sessionID`s, and whether a session started at all —
+/// all from the invocation's own lines: a later quoted header ends them.
+#[test]
+fn launch_output_reads_ids_and_evidence_from_the_invocations_own_lines() {
+    use crate::role_tick_telemetry::LaunchOutput;
+    use crate::usage_source::{NativeSessionIds, SessionEvidence};
+    const BANNER: &str = "11111111-2222-3333-4444-555555555555";
+    assert_eq!(LaunchOutput::read(None), LaunchOutput::default());
+
+    let output = format!(
+        "\n==== loom-daemon role_runner: curator ====\n{}\nsession id: {BANNER}\n{}\n",
+        r#"{"type":"message","sessionID":"ses_b"}"#, r#"{"type":"message","sessionID":"ses_a"}"#,
+    );
+    let read = LaunchOutput::read(Some(&output));
+    assert_eq!(read.codex_session_id.as_deref(), Some(BANNER));
+    assert_eq!(read.opencode_session_ids, vec!["ses_a", "ses_b"]);
+    assert_eq!(read.evidence, SessionEvidence::Named);
+    assert_eq!(
+        read.session_ids(),
+        NativeSessionIds {
+            opencode: vec!["ses_a".into(), "ses_b".into()],
+            codex: vec![BANNER.to_string()],
+        }
+    );
+
+    let quoted = format!(
+        "{output}quoted: ==== loom-daemon role_runner: other ====\n{}\n",
+        r#"{"type":"message","sessionID":"ses_z"}"#
+    );
+    assert_eq!(
+        LaunchOutput::read(Some(&quoted)).opencode_session_ids,
+        vec!["ses_a", "ses_b"],
+        "a quoted header's body is not this invocation's"
+    );
+
+    // Pre-launch notes only: no header, no opinion.
+    let notes = format!("session id: {BANNER}\n{}\n", r#"{"type":"server_connected"}"#);
+    assert_eq!(LaunchOutput::read(Some(&notes)), LaunchOutput::default());
+}

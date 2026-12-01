@@ -219,7 +219,7 @@ fn mixed_runtime_role_launch_is_admitted_and_pinned_before_spawn() {
     let session_id = |runner: &ScriptRoleInvocationRunner| {
         runner
             .resolved_launch()
-            .and_then(|launch| launch.codex_session_id)
+            .and_then(|launch| launch.output.codex_session_id)
     };
     assert_eq!(session_id(&runner).as_deref(), Some("11111111-2222-3333-4444-555555555555"));
 

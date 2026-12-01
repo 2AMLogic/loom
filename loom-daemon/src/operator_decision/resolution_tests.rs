@@ -42,6 +42,7 @@ fn res(c: &Current, option: &str, effect: Effect) -> Resolution {
         option: option.into(),
         option_digest: digest_option(o),
         effect,
+        via: None,
     }
 }
 
@@ -247,6 +248,145 @@ fn marker_round_trips_and_rejects_typos() {
     assert!(parse_marker(&format!("{m} ").replace(" -->", " extra=1 -->")).is_err());
     assert!(parse_marker(&m.replace("issue=7", "issue=0")).is_err());
     assert!(parse_marker(&format!("{m}\n{m}").replacen(" -->", " scope=x -->", 1)).is_err());
+}
+
+// --- #16032: `via=attended-session`, the attended-session record ---
+
+/// A session receipt as `resolve --attended-session` writes its marker: the
+/// terminal path's fields, then `via`, `round` and `question`.
+fn session_marker(tail: &str) -> String {
+    format!(
+        "{MARKER} v=1 repo=acme/widgets issue=7 decision={} scope={} option=keep \
+         option-digest={} effect=proceed{tail} -->",
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+    )
+}
+
+const SESSION_TAIL: &str = " via=attended-session round=20261126-r21 question=r21-od1";
+
+fn session_via() -> Via {
+    Via::AttendedSession {
+        round: "20261126-r21".into(),
+        question: "r21-od1".into(),
+    }
+}
+
+#[test]
+fn a_session_marker_with_via_round_and_question_parses() {
+    let r = parse_marker(&session_marker(SESSION_TAIL)).unwrap();
+    assert_eq!(r.via, Some(session_via()));
+    // Everything else about the record is the terminal path's.
+    let plain = parse_marker(&session_marker("")).unwrap();
+    assert_eq!(plain.via, None);
+    assert_eq!(
+        (r.repo, r.issue, r.decision, r.scope, r.option, r.option_digest, r.effect),
+        (
+            plain.repo,
+            plain.issue,
+            plain.decision,
+            plain.scope,
+            plain.option,
+            plain.option_digest,
+            plain.effect
+        )
+    );
+}
+
+#[test]
+fn a_session_marker_round_trips_and_names_the_round_in_its_text() {
+    let c = cur(&body("w"));
+    let mut r = res(&c, "keep", Effect::Proceed);
+    r.via = Some(session_via());
+    assert_eq!(parse_marker(&render_comment(&r, "x")).unwrap(), r);
+    let marker = render_marker(&r);
+    assert!(
+        marker.ends_with(
+            " effect=proceed via=attended-session round=20261126-r21 question=r21-od1 -->"
+        ),
+        "{marker}"
+    );
+    let text = render_comment(&r, "Option keep");
+    assert!(text.starts_with(&marker), "{text}");
+    assert!(
+        text.contains("round `20261126-r21`, question `r21-od1`"),
+        "the readable text carries the audit trail: {text}"
+    );
+    assert!(text.contains("not a typed confirmation"), "{text}");
+}
+
+#[test]
+fn a_terminal_marker_and_its_text_are_unchanged() {
+    // The typed terminal path and a `--confirmation` attestation write no
+    // `via=`, and their comment is what it was before #16032.
+    let c = cur(&body("w"));
+    let r = res(&c, "keep", Effect::Proceed);
+    assert_eq!(r.via, None);
+    let marker = render_marker(&r);
+    assert!(marker.ends_with(" effect=proceed -->"), "{marker}");
+    assert!(!marker.contains("via="), "{marker}");
+    let text = render_comment(&r, "Option keep");
+    assert!(
+        text.contains("effect `proceed`.\n\nBound to decision"),
+        "no session line is inserted: {text}"
+    );
+    assert!(!text.contains("attended session"), "{text}");
+    assert_eq!(parse_marker(&text).unwrap(), r);
+}
+
+#[test]
+fn via_without_both_ids_or_an_id_without_via_is_malformed() {
+    for tail in [
+        " via=attended-session",
+        " via=attended-session round=20261126-r21",
+        " via=attended-session question=r21-od1",
+        " round=20261126-r21",
+        " question=r21-od1",
+        " round=20261126-r21 question=r21-od1",
+        " via=terminal",
+        " via=attended-session round= question=r21-od1",
+        " via=attended-session round=20261126-r21 question=r21 od1",
+    ] {
+        assert!(parse_marker(&session_marker(tail)).is_err(), "{tail:?}");
+    }
+    for (via, round, question, want) in [
+        ("terminal", "a", "b", "via=terminal (want attended-session)"),
+        ("attended-session", "a b", "q", "round=a b is not a valid round id"),
+        ("attended-session", "r", "q=s", "question=q=s is not a valid question id"),
+    ] {
+        let err = Via::parse(via, round, question).unwrap_err();
+        assert!(err.contains(want), "{err}");
+    }
+}
+
+#[test]
+fn via_is_not_part_of_a_resolution_s_identity() {
+    // The same choice recorded from a terminal and again from a session is
+    // one effective receipt, not a conflict.
+    let c = cur(&body("w"));
+    let mut session = res(&c, "keep", Effect::Proceed);
+    session.via = Some(session_via());
+    let a = verify(&ev(
+        c,
+        vec![
+            comment(&res(&cur(&body("w")), "keep", Effect::Proceed), true),
+            comment(&session, true),
+        ],
+    ));
+    assert!(matches!(a.status, Status::Resolved(_)), "{:?}", a.status);
+    assert!(a.status.approves(), "{:?}", a.status);
+}
+
+#[test]
+fn a_session_receipt_from_a_non_operator_is_prose() {
+    // `via=` grants nothing: the forge's author verdict still decides.
+    let c = cur(&body("w"));
+    let mut session = res(&c, "keep", Effect::Proceed);
+    session.via = Some(session_via());
+    let a = verify(&ev(c, vec![comment(&session, false)]));
+    assert_eq!(a.status, Status::Pending);
+    assert_eq!(a.ignored_unauthorized, 1);
 }
 
 #[test]

@@ -59,7 +59,9 @@
 //! The hold is released by the forge, not by daemon state: the
 //! fingerprint-change pass ([`SweepRegistry::reconcile_noop_holds`]) removes
 //! `loom:blocked` and restores `loom:issue` once anything the fingerprint
-//! covers changes (a comment, a label, a linked PR, a dependency). Any change
+//! covers changes (a comment, a label, a linked PR, a dependency) — unless
+//! another hold vetoes the re-add (#11480) or the issue is a tracker, whose
+//! body marker makes it never work (#16162); then only the park goes. Any change
 //! to the fingerprint also restarts the streak, and a no-op arriving for an
 //! issue this daemon already held means someone removed the park and
 //! re-offered it — it starts a fresh streak at 1 rather than re-holding
@@ -510,7 +512,16 @@ impl SweepRegistry {
         }
         let other_hold = crate::work_finder::restore_veto(&snapshot.labels, ours);
         let claimed = snapshot.labels.iter().any(|l| l == "loom:building");
-        let restore = other_hold.is_none() && !claimed;
+        // #16162: last gate before `loom:issue` is restored — a tracker is
+        // never work; the guard's line names this writer.
+        let restore = other_hold.is_none()
+            && !claimed
+            && !crate::step_dispatch::gather::tracker_restore_veto(
+                "sweep_registry: no-op hold release",
+                &self.config.workspace_root,
+                issue,
+                Some(&snapshot.body),
+            );
         if let Err(cause) = self.lift_park_labels(issue, ours, restore) {
             log::warn!(
                 "sweep_registry: no-op hold for #{issue} saw changed inputs but could not lift                  {ours:?}; retrying next interval (#10156): {cause}"
@@ -821,6 +832,7 @@ impl SweepRegistry {
             comments,
             linked_pr,
             dependencies,
+            body,
         })
     }
 }

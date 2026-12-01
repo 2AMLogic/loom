@@ -456,8 +456,10 @@ impl Step<'_, '_> {
     /// The default branch refuses a direct push (a merge queue, no bypass
     /// actor): push the same commit to `chore/loom-resync-v<version>` (never
     /// forced) and open a PR for it (#12572). Idempotent: an open PR from that
-    /// branch is the answer, and nothing new is made. `Protected` when this
-    /// route fails too.
+    /// branch is the answer, and nothing new is made. A branch the remote
+    /// already retains proposes the resync only when it was built on the base
+    /// this pass read ([`Self::check_retained_head`], #16139). `Protected`
+    /// when this route fails too.
     fn open_pull_request(&self, new: &str, rule: String) -> Result<Done> {
         let failed = |why: String| Done::Protected(format!("{rule}; pull-request route: {why}"));
         let nwo = &self.candidate.nwo;
@@ -476,9 +478,14 @@ impl Step<'_, '_> {
             return Ok(Done::PrOpen(pr_number(pr), pr_url(pr), rule));
         }
         match git::push(self.worktree, self.root, &branch) {
-            // A branch left by an earlier try that opened no PR: the PR is
-            // what is missing, so open it.
-            Ok(git::Push::Accepted | git::Push::NonFastForward) => {}
+            Ok(git::Push::Accepted) => {}
+            // The remote kept its own head (never forced). Open the PR for it
+            // only if it was built on the base this pass read.
+            Ok(git::Push::NonFastForward) => {
+                if let Err(why) = self.check_retained_head(&branch) {
+                    return Ok(failed(why));
+                }
+            }
             Ok(git::Push::Protected(r)) => return Ok(failed(format!("pushing {branch}: {r}"))),
             Err(e) => return Ok(failed(format!("pushing {branch}: {e:#}"))),
         }
@@ -508,6 +515,26 @@ impl Step<'_, '_> {
         log::info!("workspace_resync: {nwo}: opened resync PR for {new}: {}", pr_url(&pr));
         let rule = self.land_pr(number, new, rule, true);
         Ok(Done::PrOpen(number, pr_url(&pr), rule))
+    }
+
+    /// After a non-fast-forward push to `branch`, which the remote retains as
+    /// it is: `Ok` when the head it retains contains the base this pass read,
+    /// so the PR an earlier try left unopened may be opened for it. `Err`
+    /// carries the note otherwise (#16139): a head from an earlier base
+    /// proposes a resync that conflicts with the default branch, and a head
+    /// that could not be read is not trusted.
+    fn check_retained_head(&self, branch: &str) -> std::result::Result<(), String> {
+        let head = git::fetch(self.root, branch).map_err(|e| format!("reading {branch}: {e:#}"))?;
+        match git::is_ancestor(self.root, self.commit, &head) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "{branch} is at {} and does not contain the current base {}; not opening a \
+                 pull request for it",
+                short(&head),
+                short(self.commit)
+            )),
+            Err(e) => Err(format!("reading {branch} at {}: {e:#}", short(&head))),
+        }
     }
 
     /// Land the resync PR on the waiver proof (#13487), or leave it to the

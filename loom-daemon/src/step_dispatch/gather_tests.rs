@@ -703,3 +703,56 @@ fn the_tracker_marker_must_be_its_own_line_outside_a_fence() {
     assert!(!has_tracker_marker(Some("no marker here")));
     assert!(!has_tracker_marker(None));
 }
+
+/// #16162: the restore guard delegates to [`has_tracker_marker`] and its one
+/// line names the writer; a quoted, inline or fenced mention, a plain body
+/// and no marker at all still get the label, and an unreadable body fails
+/// open and says so.
+#[test]
+fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
+    let root = Path::new("/srv/loom-worker/hub");
+    let veto = |body: Option<&str>| {
+        let mut veto = None;
+        let lines = crate::test_log_capture::capture_logs(|| {
+            veto = Some(tracker_restore_veto(
+                "sweep_registry: restore_label_to_ready",
+                root,
+                16162,
+                body,
+            ));
+        });
+        (veto.unwrap(), lines)
+    };
+
+    let (suppressed, lines) = veto(Some("hub\n<!-- loom:tracker -->\n- [ ] #1"));
+    assert!(suppressed);
+    let line = &lines
+        .iter()
+        .find(|(level, _)| *level == log::Level::Info)
+        .expect("the suppression is logged")
+        .1;
+    assert!(line.contains("sweep_registry: restore_label_to_ready"), "{line}");
+    assert!(line.contains("#16162"), "{line}");
+    assert!(line.contains("hub"), "{line}");
+    assert!(line.contains("NOT re-adding `loom:issue`"), "{line}");
+
+    for body in [
+        "see <!-- loom:tracker --> inline",
+        "> <!-- loom:tracker -->",
+        "```\n<!-- loom:tracker -->\n```",
+        "no marker here",
+    ] {
+        let (suppressed, lines) = veto(Some(body));
+        assert!(!suppressed, "{body:?}");
+        assert!(lines.is_empty(), "{body:?}: {lines:?}");
+    }
+
+    let (suppressed, lines) = veto(None);
+    assert!(!suppressed);
+    assert!(
+        lines
+            .iter()
+            .any(|(level, line)| *level == log::Level::Warn && line.contains("fail-open, #16162")),
+        "{lines:?}"
+    );
+}
