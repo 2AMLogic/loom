@@ -624,9 +624,7 @@ fn resolve_json_and_exit(a: &Args, repo_root: &Path, installed_bin: Option<&Path
         build_time_repo: build_time_repo(),
         installed_bin: installed_bin.map(Path::to_path_buf),
         fetch_disabled: a.fetch_mode == FetchMode::Off
-            || std::env::var("LOOM_DAEMON_UPDATE_FETCH")
-                .map(|v| matches!(v.trim(), "0" | "false" | "no" | "off"))
-                .unwrap_or(false),
+            || !crate::env_flag::env_default_on("LOOM_DAEMON_UPDATE_FETCH"),
         min_version: None,
     };
     let resolution = resolve(&inputs);

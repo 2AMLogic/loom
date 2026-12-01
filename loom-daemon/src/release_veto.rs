@@ -21,9 +21,7 @@ pub const OPEN_PR_VETO_ENV: &str = "LOOM_RELEASE_OPEN_PR_VETO";
 
 /// Whether the open-PR hold is on ([`OPEN_PR_VETO_ENV`], default on).
 pub(crate) fn open_pr_veto_enabled() -> bool {
-    std::env::var(OPEN_PR_VETO_ENV).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
+    crate::env_flag::env_default_on(OPEN_PR_VETO_ENV)
 }
 
 /// Telemetry name of the label read (an `issue.view-state` op).

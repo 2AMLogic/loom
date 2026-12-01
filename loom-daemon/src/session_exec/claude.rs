@@ -1,11 +1,11 @@
 //! Enter an adopted Claude seat with the credential selected on the host.
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-use super::{host, posture, HostArgs};
-use crate::tokens_pool::{account_registry, claude_seat as seat, paths, select, session_lifecycle};
+use super::{host, HostArgs};
+use crate::tokens_pool::{account_registry, claude_seat as seat, paths, select};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -115,55 +115,14 @@ impl host::Seat for ClaudeSeat<'_> {
     /// Bind both the log record and the exec to the same inspected instance.
     /// A container recreated under the same name cannot receive this launch.
     fn bind_launch(&self, args: &mut HostArgs, state: &Value) -> Result<()> {
-        let home = self.home;
-        let workspace = self.workspace;
-        let labels = &state["Config"]["Labels"];
-        ensure!(
-            labels[seat::RUNTIME_LABEL] == seat::RUNTIME
-                && labels[seat::CONTAINMENT_LABEL] == seat::CONTAINMENT
-                && labels[session_lifecycle::SESSION_POSTURE_LABEL]
-                    == session_lifecycle::SESSION_POSTURE,
-            "container {} is not a managed Claude seat",
-            args.container
-        );
-        let violations = posture::container_violations(state);
-        ensure!(violations.is_empty(), "Claude seat posture mismatch: {}", violations.join(", "));
-        let mounts = state["Mounts"]
-            .as_array()
-            .context("missing Claude seat mounts")?;
-        let registered_home = home.canonicalize()?;
-        let is_home = |m: &Value| m["Destination"] == seat::CONTAINER_CLAUDE_HOME;
-        ensure!(
-            mounts.iter().any(|m| is_home(m)
-                && m["Type"] == "bind"
-                && m["RW"] == true
-                && m["Source"].as_str().map(Path::new) == Some(&registered_home)),
-            "Claude seat does not mount its registered home"
-        );
-        seat::check_mount_sources(
-            home,
-            workspace,
-            mounts
-                .iter()
-                .filter(|m| !is_home(m))
-                .filter_map(|m| m["Source"].as_str().map(Path::new)),
-        )?;
-        if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
-            if !dir.is_empty() && posture::mounted(state, &dir) {
-                args.env.push("GH_CONFIG_DIR".into());
-            }
-        }
-        let (Some(id), Some(digest), Some(image)) =
-            (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
-        else {
-            bail!("Claude seat inspect has no container or image identity");
-        };
-        ensure!(
-            !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
-            "incomplete Claude seat launch identity"
-        );
-        eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={} container_id={id} image_digest={digest}", seat::CONTAINMENT);
-        args.container = id.to_owned();
-        Ok(())
+        host::bind_seat_launch(
+            args,
+            state,
+            "Claude",
+            seat::RUNTIME,
+            seat::CONTAINMENT,
+            &[(seat::CONTAINER_CLAUDE_HOME, self.home, "home")],
+            |others| seat::check_mount_sources(self.home, self.workspace, others.iter().copied()),
+        )
     }
 }

@@ -359,6 +359,56 @@ assert_allow "rmScope default (#15221, out-of-scope pin): then-opener rm still a
 assert_allow "rmScope default (#15221, out-of-scope pin): do-opener rm still allows today (#9323 family)" \
     'for d in a b; do rm -rf "$d"; done' "$REPO_ROOT"
 
+# ---- #16203: `&>` / `&>>` are REDIRECTIONS (combined stdout+stderr), not
+# ---- separators. qsplit() split on the `&` of `&>` and recorded a `&` op, so
+# ---- the operator test in scan_rm_line() dropped the cd link exactly as for a
+# ---- genuine background `&`: a relative rm after `&>/dev/null &&` was judged
+# ---- against the session cwd, while the same command with a plain `>` redirect
+# ---- denied. Both spellings (`&>`, `&>>`) are pinned for the subshell-bodied
+# ---- definition (the `&&` twin of the #15221 deny row above) and the
+# ---- plain-command shape. The brace-bodied `{ rm -f x; }` spelling is
+# ---- governed by #16191 / #15463 (the `;` before `}` drops the link on its
+# ---- own) and is deliberately not pinned here.
+assert_deny_reason_matches "#16203: function definition redirected with &> keeps the cd link to the call site" \
+    'cd /usr && finish() ( rm -f local-note ) &>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: function definition redirected with &>> keeps the cd link to the call site" \
+    'cd /usr && finish() ( rm -f local-note ) &>>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: plain command redirected with &> keeps the cd link to the next rm" \
+    'cd /usr && echo hi &>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: plain command redirected with &>> keeps the cd link to the next rm" \
+    'cd /usr && echo hi &>>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+# Controls that already deny and must keep denying: `&&>` is an AND-list
+# followed by a redirect-only command (the cd stays in the foreground shell),
+# and an rm written BEFORE its own `&>` redirect already resolves in the
+# cd'd directory.
+assert_deny_reason_matches "#16203 (control): &&> is an AND-list then a redirect-only command, not a combined redirect" \
+    'cd /usr && echo hi &&>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203 (control): rm written before its own &> redirect already denies" \
+    'cd /usr && rm -f local-note &>/dev/null && echo done' '/usr/local-note$' "$REPO_ROOT"
+# A genuine background `&` still splits: the cd'd list runs in a child shell,
+# so the following rm resolves in the session cwd and allows. Only an `&`
+# IMMEDIATELY followed by `>` is a redirection; a space (`& >`) or an fd-dup
+# (`2>&1`, whose `&` is followed by `1`) leaves the real background `&` live.
+assert_allow "#16203: bare background & still drops the cd link" \
+    'cd /usr && echo hi & rm -f local-note' "$REPO_ROOT"
+assert_allow '#16203: spaced `& >` is a background & then a redirect-only command, not &>' \
+    'cd /usr && echo hi & >/dev/null && rm -f local-note' "$REPO_ROOT"
+assert_allow "#16203: \`2>&1 &\` — the fd-dup & is not followed by >, the real background & still splits" \
+    'cd /usr && echo hi 2>&1 & rm -f local-note' "$REPO_ROOT"
+# The redirect now reaches rm_command_text() attached to the subshell close, so
+# that "redirection after )" test must know it: otherwise `)` leaks in as a
+# phantom operand, resolves under the cd'd directory and falsely denies an
+# ephemeral target (its `>` twin is the #15221 "redirection on the subshell
+# body" allow row above).
+assert_allow "#16203: &> after a subshell close is a redirection, not a phantom ) operand" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) &>/dev/null && finish' "$REPO_ROOT"
+assert_allow "#16203: &>> after a subshell close is a redirection, not a phantom ) operand" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) &>>/dev/null && finish' "$REPO_ROOT"
+assert_allow "#16203: &> directly attached to a subshell close is a redirection, not a phantom ) operand" \
+    'finish() (rm -f /tmp/x/foo)&>/dev/null; finish' "$REPO_ROOT"
+assert_deny_reason_matches "#16203 (control): an out-of-repo operand before an attached close and &> is still checked" \
+    'finish() (rm -f /opt/loom-fixture)&>/dev/null; finish' '/opt/loom-fixture$' "$REPO_ROOT"
+
 # ---- Same-command mktemp resolution (#6520) — a NARROW escape hatch inside
 # ---- the unresolved-var branch above: when the rm target variable is
 # ---- assigned earlier in the SAME command via the plain, default-rooted
