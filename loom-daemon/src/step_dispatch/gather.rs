@@ -236,6 +236,39 @@ pub fn has_tracker_marker(body: Option<&str>) -> bool {
     })
 }
 
+/// Whether the daemon writer `site` must NOT re-add `loom:issue` to `issue`
+/// in `root` (Issue #16162): a tracker is never work, so a restore that
+/// re-arms one buys a Builder draw and a Guide strip per pass, and the write
+/// on gf180-ldo#79 (2026-11-28) could not be attributed after the fact. So
+/// the one line this logs names the writer — site, issue, repo — and
+/// skipping the write is the suppression. A body the site could not read
+/// fails open: the write goes ahead, and that is logged too.
+#[must_use]
+pub(crate) fn tracker_restore_veto(
+    site: &str,
+    root: &Path,
+    issue: u32,
+    body: Option<&str>,
+) -> bool {
+    let Some(body) = body else {
+        log::warn!(
+            "{site}: the body of #{issue} in {} could not be read — re-adding `loom:issue` \
+             unchecked (fail-open, #16162)",
+            root.display()
+        );
+        return false;
+    };
+    if !has_tracker_marker(Some(body)) {
+        return false;
+    }
+    log::info!(
+        "{site}: NOT re-adding `loom:issue` to #{issue} in {} — the issue body carries the \
+         tracker marker, and a living tracker is never work (#16162)",
+        root.display()
+    );
+    true
+}
+
 /// A PR as the classifier reads it, from an issue-listing row alone: its
 /// body links it, its branch cannot (head unknown).
 #[must_use]
