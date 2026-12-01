@@ -274,6 +274,14 @@ pub struct NativeSessionIds {
     pub codex: Vec<String>,
 }
 
+impl NativeSessionIds {
+    /// Whether the region named no native session id at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.opencode.is_empty() && self.codex.is_empty()
+    }
+}
+
 /// Parse the native session ids a log region names (#14048). Pure: every
 /// unrecognized line is skipped, never guessed at. A JSON line contributes
 /// its `sessionID` when it carries a non-empty string one (OpenCode's
@@ -311,18 +319,72 @@ pub fn native_session_ids(log_region: &str) -> NativeSessionIds {
     ids
 }
 
+/// What a launch's own output says about whether a model session started
+/// (#16148).
+///
+/// The two reasons a native-store close gives for finding nothing looked
+/// alike: `no_session_id` covered both a run that never started a model
+/// session and one whose session ran but left no id to read by. The launch's
+/// own output tells them apart when it can be read:
+///
+/// - [`Named`](Self::Named): it names a native session id, so the by-id read
+///   gives exact evidence (`session_not_found`, `no_usage_tokens`, …);
+/// - [`StreamWithoutSession`](Self::StreamWithoutSession): it was read, the
+///   harness's event stream was legible, and no event named a session — the
+///   harness ran and started no model session;
+/// - [`Unknown`](Self::Unknown): no output, or none the classifier could
+///   read. A gap in Loom's own observation, never evidence about the launch —
+///   the same discipline `worker_spawn::launch_outcome` keeps for a toolless
+///   verdict, and for the same reason: a stream format this code cannot parse
+///   must degrade to "no opinion", not to "no session".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionEvidence {
+    /// The output names at least one native session id.
+    Named,
+    /// The output was read, its event stream was legible, and no event named
+    /// a session: no model session started.
+    StreamWithoutSession,
+    /// No output, or none legible: no opinion.
+    #[default]
+    Unknown,
+}
+
+impl SessionEvidence {
+    /// The evidence of one launch's own output (`None`: none was captured).
+    #[must_use]
+    pub fn of(output: Option<&str>) -> Self {
+        let Some(output) = output else {
+            return Self::Unknown;
+        };
+        let ids = native_session_ids(output);
+        if !ids.is_empty() {
+            return Self::Named;
+        }
+        if crate::worker_spawn::launch_outcome::classify_native_stream(output).events > 0 {
+            Self::StreamWithoutSession
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 /// The first Codex banner from the bytes this role invocation appended (#14664).
-/// The runner's own first header opens the slice. A later quoted header and
-/// its body cannot displace the launch banner. Pre-launch notes have no
-/// invocation header and contribute no session id.
+/// Pre-launch notes have no invocation header and contribute no session id.
 pub(crate) fn role_tick_codex_session_id(output: &str) -> Option<String> {
+    invocation_region(output).find_map(codex_session_banner)
+}
+
+/// The lines of one role invocation's own output: after the runner's first
+/// header, up to the next one — a later quoted header and its body cannot
+/// displace the launch's own lines. Empty when the output opens no header
+/// (pre-launch notes only).
+pub(crate) fn invocation_region(output: &str) -> impl Iterator<Item = &str> {
     const HEADER: &str = "==== loom-daemon role_runner:";
     output
         .lines()
         .skip_while(|line| !line.starts_with(HEADER))
         .skip(1)
         .take_while(|line| !line.contains(HEADER))
-        .find_map(codex_session_banner)
 }
 
 /// The token of a Codex `session id: <token>` banner **line** (#15023): the
@@ -619,6 +681,11 @@ pub fn step_tokens_by_model(
 /// Resolve native usage for one close with its missing reason. OpenCode's and
 /// Codex's (#14664) keyed lookups return rows and absence evidence from the
 /// same read.
+///
+/// `evidence` is what the run's own output says about a session
+/// ([`SessionEvidence`], #16148): when no id was captured and the directory +
+/// window read found nothing, a legible stream that named no session is
+/// `NoModelSession`, and anything else stays `NoSessionId`.
 pub(crate) fn native_close_usage(
     runtime: Option<&str>,
     root: &Path,
@@ -626,6 +693,7 @@ pub(crate) fn native_close_usage(
     log_path: &Path,
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     session_ids: &NativeSessionIds,
+    evidence: SessionEvidence,
 ) -> Result<Vec<ModelUsageTotals>, crate::observability::runtime_usage::missing::UsageMissing> {
     use crate::observability::runtime_usage::missing::UsageMissing;
     use crate::opencode_usage::IdLookup;
@@ -658,7 +726,13 @@ pub(crate) fn native_close_usage(
         None => role_tick_tokens_by_model(runtime, root, log_path, window, session_ids),
     };
     rows.ok_or(if opencode || codex {
-        UsageMissing::NoSessionId
+        // #16148: a run whose own legible stream named no session started
+        // none; only a run Loom could not read keeps the unknown.
+        if evidence == SessionEvidence::StreamWithoutSession {
+            UsageMissing::NoModelSession
+        } else {
+            UsageMissing::NoSessionId
+        }
     } else {
         UsageMissing::NoAttributableUsage
     })
@@ -717,11 +791,33 @@ mod tests {
         // Crate-wide `LOOM_OPENCODE_DB` lock (#15204), held for the whole pin.
         let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
         let close = |runtime, ids: &NativeSessionIds| {
-            native_close_usage(Some(runtime), tmp.path(), Some((42, false)), &db, None, ids)
+            native_close_usage(
+                Some(runtime),
+                tmp.path(),
+                Some((42, false)),
+                &db,
+                None,
+                ids,
+                SessionEvidence::Unknown,
+            )
         };
 
         // No session id in the log: nothing to look up, whatever the store holds.
         assert_eq!(close("opencode", &NativeSessionIds::default()), Err(M::NoSessionId));
+        // #16148: the same miss on a run whose own legible stream named no
+        // session is "no model session started", not an unknown.
+        assert_eq!(
+            native_close_usage(
+                Some("opencode"),
+                tmp.path(),
+                Some((42, false)),
+                &db,
+                None,
+                &NativeSessionIds::default(),
+                SessionEvidence::StreamWithoutSession,
+            ),
+            Err(M::NoModelSession)
+        );
 
         // The override names a store that does not exist: nothing is readable.
         assert_eq!(close("opencode", &ids("ses_a")), Err(M::StoreUnreadable));
@@ -845,7 +941,15 @@ mod tests {
         let window = Some((at("2026-09-21T01:00:00Z"), at("2026-09-21T03:00:00Z")));
         let log = tmp.path().join("role-guide.log");
         let close = |ids: &NativeSessionIds| {
-            native_close_usage(Some("codex"), tmp.path(), None, &log, window, ids)
+            native_close_usage(
+                Some("codex"),
+                tmp.path(),
+                None,
+                &log,
+                window,
+                ids,
+                SessionEvidence::Unknown,
+            )
         };
         let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let _guard =
@@ -865,7 +969,15 @@ mod tests {
         // The id-named rollout is attributed across the directory mismatch.
         let selected = ids("11111111-2222-3333-4444-555555555555");
         assert_eq!(
-            native_close_usage(Some("codex"), tmp.path(), Some((42, false)), &log, None, &selected),
+            native_close_usage(
+                Some("codex"),
+                tmp.path(),
+                Some((42, false)),
+                &log,
+                None,
+                &selected,
+                SessionEvidence::Unknown,
+            ),
             Err(M::NoWindow),
         );
         let rows = close(&selected).unwrap();
@@ -1122,6 +1234,44 @@ mod tests {
             expected
         );
         assert_eq!(native_session_ids(&format!("tokens used\nsession id: {ID}")), expected);
+    }
+
+    /// #16148: a launch's own output says whether a model session started —
+    /// but only when it can be read. A named id is `Named`; a legible event
+    /// stream naming none is `StreamWithoutSession`; no output, a blank one,
+    /// prose alone (a Codex adapter's banner-less output), or a stream this
+    /// code cannot parse is `Unknown`, never "no session".
+    #[test]
+    fn session_evidence_never_concludes_from_output_it_could_not_read() {
+        const ID: &str = "3f2a9c1e-77b2-4d0a-9c1e-2f6a8b4d5e01";
+        assert_eq!(SessionEvidence::of(None), SessionEvidence::Unknown);
+        assert_eq!(SessionEvidence::of(Some("")), SessionEvidence::Unknown);
+        assert_eq!(
+            SessionEvidence::of(Some("spawn-worker: runtime=codex (from role)\n")),
+            SessionEvidence::Unknown
+        );
+        assert_eq!(
+            SessionEvidence::of(Some(
+                "# LOOM_RUNTIME_RESOLVED runtime=opencode\nOpenAI Codex v0.160\nsession id: abc\n"
+            )),
+            SessionEvidence::Unknown,
+            "a too-short banner is not a session, and no legible event either"
+        );
+
+        let stream = concat!(
+            "# LOOM_LAUNCH {\"schema\":1,\"runtime\":\"opencode\"}\n",
+            "{\"type\":\"server_connected\",\"version\":\"2.0.10\"}\n",
+            "{\"type\":\"error\",\"error\":{\"message\":\"model not found\"}}\n",
+        );
+        assert_eq!(SessionEvidence::of(Some(stream)), SessionEvidence::StreamWithoutSession);
+
+        let named = format!("{stream}{}", r#"{"type":"message","sessionID":"ses_1"}"#);
+        assert_eq!(SessionEvidence::of(Some(&named)), SessionEvidence::Named);
+        assert_eq!(
+            SessionEvidence::of(Some(&format!("session id: {ID}\n"))),
+            SessionEvidence::Named,
+            "a Codex banner names a session"
+        );
     }
 
     #[test]

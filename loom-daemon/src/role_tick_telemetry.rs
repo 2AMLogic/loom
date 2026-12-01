@@ -221,8 +221,55 @@ pub struct ResolvedLaunch {
     /// The checkout the session's prompts are read from, as it stood
     /// immediately before the spawn (#11989).
     pub prompt: Option<prompt_tree::PromptTree>,
+    /// What the invocation's own output said about its model session (#14664,
+    /// #16148): the native session ids it named, and whether it started one.
+    pub(crate) output: LaunchOutput,
+}
+
+/// What a role invocation's own output said about its model session.
+///
+/// The runner hands back the bytes its child appended to the per-role log
+/// after the tick's own header; this is the one reading of them the telemetry
+/// close needs, so a Codex banner (#14664) and an OpenCode `sessionID`
+/// (#16148) are parsed once, here, and the evidence of a session at all is
+/// taken from the same lines. `Default` is "nothing was read".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOutput {
     /// The Codex banner captured from this invocation's own output.
-    pub(crate) codex_session_id: Option<String>,
+    pub codex_session_id: Option<String>,
+    /// The OpenCode `sessionID`s its event stream named.
+    pub opencode_session_ids: Vec<String>,
+    /// Whether a model session started, as far as the output shows.
+    pub evidence: crate::usage_source::SessionEvidence,
+}
+
+impl LaunchOutput {
+    /// Read the invocation's own output: `None` when the log was unreadable,
+    /// rotated, or nothing was appended.
+    #[must_use]
+    pub fn read(output: Option<&str>) -> Self {
+        let Some(output) = output else {
+            return Self::default();
+        };
+        let region = crate::usage_source::invocation_region(output)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            codex_session_id: crate::usage_source::role_tick_codex_session_id(output),
+            opencode_session_ids: crate::usage_source::native_session_ids(&region).opencode,
+            evidence: crate::usage_source::SessionEvidence::of(Some(&region)),
+        }
+    }
+
+    /// The native session ids the output names, in the shape the usage
+    /// readers key on.
+    #[must_use]
+    pub fn session_ids(&self) -> crate::usage_source::NativeSessionIds {
+        crate::usage_source::NativeSessionIds {
+            opencode: self.opencode_session_ids.clone(),
+            codex: self.codex_session_id.iter().cloned().collect(),
+        }
+    }
 }
 
 impl ResolvedLaunch {
@@ -235,7 +282,7 @@ impl ResolvedLaunch {
             effort: effort.to_string(),
             preference: None,
             prompt: None,
-            codex_session_id: None,
+            output: LaunchOutput::default(),
         }
     }
 
@@ -491,9 +538,10 @@ fn emit_tick(
     let prompt = resolved
         .as_ref()
         .and_then(|resolved| resolved.prompt.clone());
-    let codex_session_id = resolved
+    // #14664/#16148: what the launch's own output said, when it launched one.
+    let output = resolved
         .as_ref()
-        .and_then(|launch| launch.codex_session_id.clone());
+        .map_or_else(LaunchOutput::default, |resolved| resolved.output.clone());
     let preference = resolved.and_then(|resolved| resolved.preference);
     let role_draw = preference
         .as_ref()
@@ -536,7 +584,7 @@ fn emit_tick(
         trace,
         step_context,
         step_runtime,
-        codex_session_id,
+        output,
     );
 }
 
@@ -1027,7 +1075,7 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
 /// `append_outcome_telemetry_journal`: any failure is logged and swallowed,
 /// because a telemetry write must never change whether a role keeps ticking.
 pub fn emit(tick: &RoleTickTelemetry) {
-    emit_correlated(tick, None, None, None, None);
+    emit_correlated(tick, None, None, None, LaunchOutput::default());
 }
 
 fn emit_correlated(
@@ -1035,7 +1083,7 @@ fn emit_correlated(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     step_context: Option<&TraceContext>,
     step_runtime: Option<&str>,
-    codex_session_id: Option<String>,
+    output: LaunchOutput,
 ) {
     let (repo, visibility) = resolve_repo(&tick.root);
     // #14048: a step's launch facts live in ITS OWN per-item log
@@ -1116,14 +1164,18 @@ fn emit_correlated(
         .flatten();
     let source = crate::usage_source::UsageSource::for_runtime(usage_runtime_name.as_deref());
     // Steps retain their dispatch-region parser. Role ticks have a single
-    // Codex launch whose banner was captured by the runner (#14664).
-    let session_ids = match step_log.as_ref() {
-        Some((_, region)) => crate::usage_source::native_session_ids(region),
-        None if tick.step_log.is_none() => crate::usage_source::NativeSessionIds {
-            opencode: Vec::new(),
-            codex: codex_session_id.into_iter().collect(),
-        },
-        None => crate::usage_source::NativeSessionIds::default(),
+    // launch whose own output the runner read back (#14664's Codex banner,
+    // #16148's OpenCode ids and the evidence of a session at all).
+    let (session_ids, evidence) = match step_log.as_ref() {
+        Some((_, region)) => (
+            crate::usage_source::native_session_ids(region),
+            crate::usage_source::SessionEvidence::of(Some(region)),
+        ),
+        None if tick.step_log.is_none() => (output.session_ids(), output.evidence),
+        None => (
+            crate::usage_source::NativeSessionIds::default(),
+            crate::usage_source::SessionEvidence::Unknown,
+        ),
     };
     let no_step_log = tick.step_log.is_some() && step_log.is_none();
     let capture_usage = || {
@@ -1139,6 +1191,7 @@ fn emit_correlated(
                 log,
                 Some((tick.started_at, tick.ended_at)),
                 &session_ids,
+                evidence,
             ) {
                 // Native stores expose model totals, not Claude actions. No
                 // reader returns an empty row set (#15911), but a spawned run
