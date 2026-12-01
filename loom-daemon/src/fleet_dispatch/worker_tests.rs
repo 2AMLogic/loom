@@ -859,13 +859,8 @@ fn holds_fan_out_over_registered_roots_not_the_host_root() {
     assert_eq!(beats[0]["codex_holds"][0]["name"], "agent-3");
 
     let wait_for_hold = |root: &Path| {
-        for _ in 0..100 {
-            if held_record(root, "agent-9").is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("fleet hold did not reach {}", root.display());
+        wait_until(APPLY_LANDING_TIMEOUT, || held_record(root, "agent-9"))
+            .unwrap_or_else(|| panic!("fleet hold did not reach {}", root.display()));
     };
     wait_for_hold(ws_a.path());
     assert!(held_record(ws_b.path(), "agent-9").is_none());

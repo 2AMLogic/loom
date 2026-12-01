@@ -1139,6 +1139,89 @@ pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>>
     Ok(out)
 }
 
+/// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
+/// lives only in `.git`, so it survives a working-tree eviction but is lost
+/// with the clone: the seat pass preserves a stashed clone (#16145).
+pub(super) fn has_stash(repo: &Path) -> Result<bool> {
+    Ok(!git(repo, &["stash", "list"])?.trim().is_empty())
+}
+
+/// The prefix of the directory an in-progress whole-clone removal moved the
+/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
+/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
+/// ever looks at `.cloning-<slug>`.
+pub(super) const REMOVING_PREFIX: &str = ".removing-";
+
+/// Remove an additional clone whole, `.git` included, with its identity
+/// record (#16145). The caller has proven the clone idle and clean; this is
+/// the mechanics, ordered so no failure can strand the seat on a half-state:
+///
+/// 1. the clone is **renamed** out of its ready path into
+///    `work/.removing-<slug>` (atomic, same directory), so from here on
+///    `prepare` for this slug sees no clone and re-clones cleanly;
+/// 2. the identity record is removed (already absent is fine) — a record
+///    without a clone is re-cloned too, so this order is safe either way;
+/// 3. the renamed directory is deleted. If that fails, the leftover is
+///    outside every enumeration and the next pass finishes it through
+///    `sweep_abandoned_removals`.
+///
+/// Returns the bytes the whole clone held, measured before the rename.
+pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<u64> {
+    let bytes = crate::fs_util::dir_size_bytes(clone).unwrap_or(0);
+    let parent = clone.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
+    })?;
+    let name = clone.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
+    })?;
+    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
+    std::fs::rename(clone, &removing)?;
+    match std::fs::remove_file(record) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::remove_dir_all(&removing)?;
+    Ok(bytes)
+}
+
+/// Finish a whole-clone removal an earlier pass left behind (#16145): delete
+/// every `work/.removing-<slug>` directory under `work`. Such a directory is
+/// only ever written by `remove_idle_clone`, after the clone passed every
+/// idle and cleanliness gate, so its contents are garbage by construction. A
+/// symlink is never followed and never removed; a directory that still cannot
+/// be deleted is left for the next pass. Returns the bytes freed.
+pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
+    let mut freed = 0;
+    let Ok(entries) = std::fs::read_dir(work) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(REMOVING_PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => freed += bytes,
+            Err(error) => log::debug!(
+                "seat_reclaim: could not finish removing {}: {error}",
+                entry.path().display()
+            ),
+        }
+    }
+    freed
+}
+
 /// Evict `repo`'s checked-out working tree while keeping `.git` intact
 /// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
 /// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than

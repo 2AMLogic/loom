@@ -223,6 +223,7 @@ fn run_args_mount_the_seat_homes_set_xdg_and_never_a_credential() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     let joined = args.join("\n");
     assert!(
@@ -244,6 +245,12 @@ fn run_args_mount_the_seat_homes_set_xdg_and_never_a_credential() {
     assert!(joined.contains("loom.workspace=/ws"), "{joined}");
     assert!(joined.contains("--cap-drop\nALL"), "{joined}");
     assert!(joined.contains("no-new-privileges"), "{joined}");
+    // Issue #16274: the seat is memory-capped, swap denied, like every
+    // session container.
+    assert!(
+        joined.contains("no-new-privileges\n--memory\n2048m\n--memory-swap\n2048m"),
+        "{joined}"
+    );
     assert!(joined.contains("--restart\nunless-stopped"), "{joined}");
     // No pool, no token, no API key and no socket ever reaches the container
     // at create time: the seat starts empty and is logged into inside.
@@ -280,6 +287,7 @@ fn run_args_keep_the_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         std::slice::from_ref(&extra),
+        Some("2048m"),
     );
     assert_eq!(
         args,
@@ -294,6 +302,10 @@ fn run_args_keep_the_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/data:/home/loom/.loom-opencode-seat/data",
             "-v",
@@ -608,6 +620,26 @@ fn a_symlinked_config_directory_is_refused() {
     assert!(err.to_string().contains("aliases"), "{err}");
     let err = ensure_seat_dirs(seats.path(), "alice").unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_workspace, seats) = fixture();
+    // A world-readable directory aliased as alice's own seat directory, one
+    // level above the state directories the mount check would refuse.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(other.path(), seat_dir(seats.path(), "alice")).unwrap();
+    let err = ensure_seat_dirs(seats.path(), "alice").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    let mode = std::fs::metadata(other.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
 }
 
 #[test]

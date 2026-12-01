@@ -15,8 +15,8 @@ use anyhow::{bail, Context, Result};
 
 use super::session_image::ExtraMount;
 use super::session_lifecycle::{
-    is_session_managed, resolve_host_session_mounts, ContainerRunner, ContainerState,
-    ProcessContainerRunner, STOP_GRACE,
+    is_session_managed, resolve_host_session_mounts, session_memory_limit, ContainerRunner,
+    ContainerState, ProcessContainerRunner, STOP_GRACE,
 };
 
 /// Container label naming the runtime a session container serves. One label
@@ -85,18 +85,23 @@ pub fn is_seat(root: &Path, name: &str) -> bool {
 /// Create the seat's directory tree (owner-only) and return the mounted
 /// state directories, in `subdirs` order.
 ///
-/// `set_permissions` follows symlinks, so a state directory that is already
-/// one is refused: never chmod or mount an alias of another seat or a
-/// credential pool.
+/// `set_permissions` follows symlinks, so the seat's own directory and every
+/// state directory that is already one are refused: never chmod or mount an
+/// alias of another seat or a credential pool.
 ///
 /// # Errors
-/// A state directory is a symlink, or cannot be created or restricted.
+/// The seat directory or a state directory is a symlink, or cannot be created
+/// or restricted.
 pub fn ensure_seat_subdirs<const N: usize>(
     root: &Path,
     name: &str,
     subdirs: [&str; N],
 ) -> Result<[PathBuf; N]> {
-    let dirs: [PathBuf; N] = subdirs.map(|sub| seat_dir(root, name).join(sub));
+    let seat = seat_dir(root, name);
+    if std::fs::symlink_metadata(&seat).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("seat directory {} is a symlink; refusing to use it", seat.display());
+    }
+    let dirs: [PathBuf; N] = subdirs.map(|sub| seat.join(sub));
     for dir in &dirs {
         if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
             bail!("seat state directory {} is a symlink; refusing to use it", dir.display());
@@ -107,7 +112,7 @@ pub fn ensure_seat_subdirs<const N: usize>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for dir in std::iter::once(seat_dir(root, name)).chain(dirs.iter().cloned()) {
+        for dir in std::iter::once(seat).chain(dirs.iter().cloned()) {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .with_context(|| format!("failed to restrict {}", dir.display()))?;
         }
@@ -281,8 +286,8 @@ pub fn stop_container<R: ContainerRunner + ?Sized>(
 /// The real-`docker` create pipeline shared by every kind: resolve the host
 /// mounts, refuse any whose source would expose a pool or the seat-state tree
 /// (`check_mount_sources`), then run the kind's own `docker run` argv —
-/// `run_args` receives the resolved workspace roots and credential
-/// directories.
+/// `run_args` receives the resolved workspace roots, credential
+/// directories and the [`session_memory_limit`] cap.
 ///
 /// # Errors
 /// A mount root is refused, the workspace registry cannot narrow the mount, a
@@ -293,7 +298,7 @@ pub fn docker_create_seat(
     daemon_root: &Path,
     extra_mounts: &[ExtraMount],
     check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
-    run_args: impl FnOnce(&[PathBuf], &[PathBuf]) -> Vec<String>,
+    run_args: impl FnOnce(&[PathBuf], &[PathBuf], Option<&str>) -> Vec<String>,
 ) -> Result<()> {
     let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
     let sources: Vec<&Path> = mounts
@@ -304,6 +309,55 @@ pub fn docker_create_seat(
         .chain(extra_mounts.iter().map(|mount| mount.host.as_path()))
         .collect();
     check_mount_sources(&sources)?;
-    let args = run_args(&mounts.roots, &mounts.credentials);
+    // One sizing rule for every session container (#16274).
+    let memory = session_memory_limit(workspace);
+    let args = run_args(&mounts.roots, &mounts.credentials, memory.as_deref());
     ProcessContainerRunner::run_create(image, &args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        // A world-readable directory aliased as the seat's own directory.
+        let target = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(target.path(), seat_dir(root.path(), "alice")).unwrap();
+        let error = ensure_seat_subdirs(root.path(), "alice", ["home"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlink"), "{error}");
+        // `set_permissions` and `create_dir_all` follow symlinks: the aliased
+        // directory keeps its mode and gains no state directory.
+        let mode = std::fs::metadata(target.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_seat_directory_is_created_or_restricted_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        // A seat directory that does not exist yet (first provision) ...
+        let fresh = ensure_seat_subdirs(root.path(), "alice", ["home"]).unwrap();
+        // ... and one that already exists, world-readable.
+        let seat = seat_dir(root.path(), "bob");
+        std::fs::create_dir_all(&seat).unwrap();
+        std::fs::set_permissions(&seat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing = ensure_seat_subdirs(root.path(), "bob", ["home"]).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&seat_dir(root.path(), "alice")), 0o700);
+        assert_eq!(mode(&fresh[0]), 0o700);
+        assert_eq!(mode(&seat), 0o700);
+        assert_eq!(mode(&existing[0]), 0o700);
+    }
 }
