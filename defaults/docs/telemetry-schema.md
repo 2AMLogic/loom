@@ -4138,13 +4138,14 @@ The JSON body contains:
 - `limit_source`: where the limit came from, as `loom-daemon ram-scope-limit`
   decides it:
   - `env`: the explicit `LOOM_SWEEP_MEMORY_MAX` MiB value;
-  - `config`: reserved for the `autonomous.agentMemoryMax` config key (#12246),
-    not produced yet;
+  - `config`: the explicit `autonomous.agentMemoryMax` MiB value (#12246);
   - `floor`: a derived limit equal to the floor
     (`LOOM_SWEEP_MEMORY_MAX_MIN_MB`, default 4096 MiB);
   - `history`: derived from the repo's observed peak;
-  - `none`: no limit (disabled, no history, at or above host RAM, or rejected
-    by systemd).
+  - `backstop`: the fixed backstop, 40% of host RAM (#16271) — `backstop`
+    mode, or `auto` with no history for the repo;
+  - `none`: no limit (disabled, host RAM unknown, at or above host RAM, or
+    rejected by systemd).
   The daemon classifies from the applied `memory.max` and its own environment
   (which `spawn-claude.sh` inherits).
 - `peak_bytes`: the scope's `memory.peak`.
@@ -4156,7 +4157,10 @@ The JSON body contains:
   no limit it is always `false`: cgroup v2 `oom_kill` also counts kills by the
   global OOM killer, and such a scope's peak is genuine. The flag is a signal
   only. The peak history (`~/.loom/ram-peaks.json`) still records every peak,
-  clipped or not; how it should treat a clipped peak is #11094's to decide.
+  clipped or not, except one clipped at the fixed backstop (#16271), which is
+  not folded in; how it should treat any other clipped peak is #11094's to
+  decide. A watch on kills at the ceiling is `clipped` with
+  `limit_source = backstop`, by repo and role.
 - `observed_at`, and standard `loom` build provenance. A record whose
   provenance does not validate is not exported. Both OTLP timestamps are
   `observed_at`.
