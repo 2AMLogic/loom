@@ -12235,8 +12235,11 @@ stopping a host from continuing to draw on an exhausted token pool). Its two
 enumeration mechanisms:
 - **Linux systemd --user**: every active `loom-agent-*.scope` unit — the
   predictable per-spawn naming (`loom-agent-<pid>-<rand>.scope`, grouped under
-  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129,
-  replacing the opaque `run-r<hex>.scope` name systemd generates by default —
+  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129
+  (and, since #16272, every other launcher too — the Codex and tier-3 adapters
+  through `lib/agent-scope.sh`, the native-harness dispatcher for OpenCode /
+  Pi / Kimi — so this reaches their agents as well), replacing the opaque
+  `run-r<hex>.scope` name systemd generates by default —
   via `systemctl --user stop`.
 - **Every platform** (the *only* mechanism on launchd, which has no
   scope/unit construct): any process whose command line names a

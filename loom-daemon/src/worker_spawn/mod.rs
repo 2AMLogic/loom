@@ -2,6 +2,10 @@
 //! Unix exec keeps PID, signal semantics and streaming intact; the daemon remains
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
 pub mod cargo_debuginfo;
+// #16272: the per-launch `systemd-run --user --scope` wrap a native harness
+// (OpenCode, Pi, Kimi) runs in — the Rust counterpart of
+// `defaults/scripts/lib/agent-scope.sh`.
+mod agent_scope;
 mod claim_owned;
 pub mod containment;
 // `pub(crate)` rather than private since #8436: `runtime_preference::
@@ -1244,6 +1248,12 @@ fn run_preflight(
             ))
             .with_stage(LaunchStage::PromptModifier));
         }
+        // #16272: the per-launch containment scope — the native-harness
+        // counterpart of spawn-claude.sh's CPU_QUOTA_WRAP, so an OpenCode run
+        // that outgrows its memory dies in its own cgroup instead of the
+        // daemon's (#16270). Decided here, where the spawn log is at hand;
+        // applied where the Command is born.
+        let agent_scope = agent_scope::Scope::resolve(root);
         let mut command = harness
             .command(
                 &options,
@@ -1252,6 +1262,7 @@ fn run_preflight(
                 expanded.as_deref(),
                 root,
                 role.is_some() || prompt_role.is_some(),
+                agent_scope.prefix(),
             )
             .map_err(|e| e.or_stage(LaunchStage::LaunchPrep))?;
         if let Some(route) = &gateway {
@@ -1280,6 +1291,13 @@ fn run_preflight(
         }
         log = attach_log(&mut command, options.log.as_deref())
             .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
+        // Named before the launch record, so the log says up front whether
+        // the run that follows is contained.
+        if let Some(decision) = agent_scope.decision() {
+            writeln!(log, "{decision}").map_err(|e| {
+                LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+            })?;
+        }
         // `credentialAccount` is an account NAME, never key material (#8401).
         // `promptBytes` (#8506) is the expanded prompt's size, so an E2BIG-class
         // failure or a slow launch is diagnosable from the log alone.

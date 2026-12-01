@@ -2704,7 +2704,9 @@ scope parented to the user manager, not to `loom-daemon` — so it keeps running
 and drawing on the token pool with no forge-visible owner even after the
 daemon reports a clean stop (the 2026-08-13 `loom-worker-2` incident: role
 agents kept running after `systemctl --user stop loom-daemon` reported
-success).
+success). Since #16272 the Codex, tier-3 and native-harness (OpenCode / Pi /
+Kimi) launchers put their CLIs in the same `loom-agents.slice` scopes, so the
+same is true of them on a systemd host.
 
 If you are draining a host — for maintenance, cost, or an exhausted token
 pool — and actually need every Loom-spawned process gone, run:

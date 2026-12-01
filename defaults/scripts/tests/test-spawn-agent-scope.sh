@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# Tests the per-launch containment scope lib/agent-scope.sh puts the tier-3
+# launcher (spawn-generic.sh) and bare-metal Codex (spawn-codex.sh) in
+# (#16272): the systemd-run argv each one execs the CLI behind, and every
+# fallback. The Claude side of the same helper — the refactor that moved
+# spawn-claude.sh's own scope block into it — is covered where it always was:
+# test-spawn-claude.sh (quota, naming, three-way probe),
+# test-spawn-claude-memory-max.sh and test-spawn-claude-oom-policy.sh.
+#
+# Hermetic: stub systemd-run / systemctl / loom-daemon / codex under a temp
+# PATH, with LOOM_SYSTEMD_FORCE=1 taking the "systemd host" branch on any
+# platform (lib/systemd-user.sh's test seam). No real scope is ever made.
+# Pattern: test-spawn-claude-memory-max.sh.
+set -uo pipefail
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); echo "  ok: $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+
+WS="$T/ws"
+mkdir -p "$WS/.loom" "$T/bin"
+echo '{"runtimes": {"containment": {"enabled": false}}}' >"$WS/.loom/config.json"
+ln -s "$SCRIPTS_DIR" "$WS/.loom/scripts"
+
+SYSTEMD_RUN_LOG="$T/systemd-run.log"
+DAEMON_LOG="$T/daemon.log"
+
+# Stub systemd-run: records its argv, then either fails on request (a host
+# that rejects the probe / the slice) or execs its command like the real
+# `--scope` does — in place, same pid, same process group.
+cat >"$T/bin/systemd-run" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"$SYSTEMD_RUN_LOG"
+if [[ "\${STUB_REJECT_SLICE:-}" == "1" ]]; then
+    for a in "\$@"; do [[ "\$a" == --slice=* ]] && exit 1; done
+fi
+if [[ "\${STUB_FAIL_PROBES:-}" == "1" && "\${!#}" == "true" ]]; then exit 1; fi
+while [[ \$# -gt 0 && "\$1" != "--" ]]; do shift; done
+shift
+exec "\$@"
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
+# Stub daemon: answers ram-scope-limit per STUB_MEM_RC / STUB_MEM_OUT and
+# records its argv; every other subcommand succeeds silently.
+cat >"$T/bin/loom-daemon" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == "--version" ]]; then echo "loom-daemon 0.0.0-test"; exit 0; fi
+echo "\$*" >>"$DAEMON_LOG"
+if [[ "\$1" == ram-scope-limit ]]; then
+    [[ -n "\${STUB_MEM_OUT:-}" ]] && echo "\$STUB_MEM_OUT"
+    exit "\${STUB_MEM_RC:-0}"
+fi
+if [[ "\$1" == session-exec && "\$2" == posture ]]; then
+    echo "mode=container sandbox=danger-full-access gh=skip"
+fi
+exit 0
+STUB
+# Fake tier-3 CLI: proves it ran, and whether the unit name leaked to it.
+printf '#!/usr/bin/env bash\necho "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"\n' >"$T/bin/fake-cli"
+# Fake codex (test-spawn-codex-sandbox-noop.sh's): final message on stdout,
+# exit \$MOCK_RC.
+cat >"$T/bin/codex" <<'MOCK'
+#!/usr/bin/env bash
+cat >/dev/null
+echo "final message"
+exit "${MOCK_RC:-0}"
+MOCK
+chmod +x "$T/bin/"*
+
+SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE)
+reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$DAEMON_LOG"; }
+calls() { wc -l <"$SYSTEMD_RUN_LOG" | tr -d ' '; }
+last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
+
+# generic_headless / generic_interactive [ENV=VALUE ...] -> the launcher's
+# combined output. Drives spawn-generic.sh directly: spawn-generic-launch.sh
+# only resolves the manifest defaults ahead of it (test-spawn-generic-launch.sh).
+generic_headless() {
+    reset_logs
+    env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
+        LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
+        LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
+        "$SCRIPTS_DIR/spawn-generic.sh" -p hi 2>&1
+}
+generic_interactive() {
+    reset_logs
+    env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
+        LOOM_GENERIC_CLI_BIN=fake-cli LOOM_SWEEP_NICE=0 \
+        LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
+        "$SCRIPTS_DIR/spawn-generic.sh" --version 2>&1
+}
+
+echo "spawn-generic: per-launch containment scope (#16272)"
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
+FINAL="$(last_call)"
+if [[ "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* \
+        && "$FINAL" == *"--unit=loom-agent-"* && "$FINAL" != *"probe"* \
+        && "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- fake-cli --message hi" ]]; then
+    ok "headless: the CLI is exec'd behind systemd-run --user --scope, named, in loom-agents.slice, with MemoryMax + OOMPolicy=continue"
+else bad "headless wrap: $FINAL"; fi
+if [[ "$OUT" == *"fake-cli ran"* ]]; then ok "headless: the CLI still runs"; else bad "headless: the CLI still runs: $OUT"; fi
+if [[ "$(calls)" == "2" && "$(head -n1 "$SYSTEMD_RUN_LOG")" == *"--unit=loom-agent-probe-"*"-- true" ]]; then
+    ok "a throwaway probe scope (-- true) precedes the real one, under the loom-agent-probe- name"
+else bad "probe shape: $(cat "$SYSTEMD_RUN_LOG")"; fi
+if [[ "$OUT" == *"spawn-generic(aider): scope enforced via systemd --user scope unit=loom-agent-"* ]]; then
+    ok "the outcome is logged under the launcher's name"
+else bad "outcome log: $OUT"; fi
+if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
+    ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
+else bad "ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
+
+OUT="$(generic_interactive STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
+FINAL="$(last_call)"
+if [[ "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- fake-cli --version" && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "interactive: the pid-preserving exec is wrapped the same way"
+else bad "interactive wrap: $FINAL"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 LOOM_AGENT_SCOPE_UNIT=loom-agent-step-judge-7-abc.scope)"
+FINAL="$(last_call)"
+if [[ "$FINAL" == *"--unit=loom-agent-step-judge-7-abc.scope"* ]]; then
+    ok "LOOM_AGENT_SCOPE_UNIT names the unit (the daemon's per-step / resume naming)"
+else bad "LOOM_AGENT_SCOPE_UNIT: $FINAL"; fi
+if [[ "$OUT" == *"fake-cli ran scope-unit=unset"* ]]; then
+    ok "the unit name does not travel on to the CLI, so a nested spawn cannot collide with it"
+else bad "unit name leaked to the CLI: $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=3 LOOM_SYSTEMD_FORCE=1)"
+FINAL="$(last_call)"
+if [[ "$FINAL" != *MemoryMax* && "$FINAL" == *"OOMPolicy=continue"* && "$OUT" == *"rejected by systemd"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "exit 3 (limit rejected by systemd): scope kept, no MemoryMax, a warning"
+else bad "exit 3: $FINAL / $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=1 LOOM_SYSTEMD_FORCE=1)"
+if [[ "$(last_call)" != *MemoryMax* ]]; then ok "exit 1 (no limit): no MemoryMax, no warning"; else bad "exit 1: $(last_call)"; fi
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=2 LOOM_SYSTEMD_FORCE=1)"
+if [[ "$(last_call)" != *MemoryMax* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "any other exit (an older binary): no MemoryMax, the launch proceeds"
+else bad "unknown exit: $(last_call)"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_SLICE=1)"
+FINAL="$(last_call)"
+if [[ "$FINAL" != *"--unit="* && "$FINAL" != *"--slice="* && "$FINAL" == *"OOMPolicy=continue"* \
+        && "$FINAL" == *"MemoryMax=4096M"* && "$FINAL" == *"-- fake-cli --message hi" \
+        && "$OUT" == *"UNNAMED systemd --user scope"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "a host that rejects --unit=/--slice= keeps the scope (and its MemoryMax) unnamed, with a warning"
+else bad "unnamed fallback: $FINAL / $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 STUB_FAIL_PROBES=1)"
+if [[ "$(calls)" == "2" && "$OUT" == *"probe failed"* && "$OUT" == *"NO scope"* && "$OUT" == *"fake-cli ran scope-unit=unset"* ]]; then
+    ok "both probes failing: the CLI runs unwrapped (today's behaviour) with a warning, never a failed spawn"
+else bad "probe failure: calls=$(calls) $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0)"
+if [[ "$(calls)" == "0" && "$OUT" == *"no reachable systemd --user manager"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "no systemd --user manager (macOS, a bare SSH login): no probe, the CLI runs unwrapped, a warning"
+else bad "no manager: calls=$(calls) $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 LOOM_AGENT_SCOPE=0)"
+if [[ "$(calls)" == "0" && "$OUT" == *"agent scope disabled (LOOM_AGENT_SCOPE=0"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "LOOM_AGENT_SCOPE=0: the off switch — no scope, one info line"
+else bad "off switch: calls=$(calls) $OUT"; fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 LOOM_GENERIC_NO_EXEC=1)"
+if [[ "$(calls)" == "0" && "$OUT" == *"spawn-generic would-exec: fake-cli --message hi"* ]]; then
+    ok "the LOOM_GENERIC_NO_EXEC test hook still prints the bare CLI argv and makes no scope"
+else bad "NO_EXEC hook: calls=$(calls) $OUT"; fi
+
+# A staged copy without the helper (a partially resynced consumer repo):
+# the launcher must degrade loudly, not die, and not claim a scope.
+STAGE="$T/stage"
+mkdir -p "$STAGE/lib"
+cp "$SCRIPTS_DIR/spawn-generic.sh" "$STAGE/spawn-generic.sh"
+cp "$SCRIPTS_DIR/lib/classify-error.sh" "$STAGE/lib/classify-error.sh"
+OUT="$(cd "$STAGE" && env "${SCRUB[@]}" STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 \
+    LOOM_GENERIC_RUNTIME_NAME=aider LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message \
+    LOOM_SWEEP_NICE=0 PATH="$T/bin:$PATH" bash "$STAGE/spawn-generic.sh" -p hi 2>&1)"
+if [[ "$(calls)" == "0" && "$OUT" == *"lib/agent-scope.sh not found"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "a missing helper: a warning, the CLI runs unwrapped"
+else bad "missing helper: calls=$(calls) $OUT"; fi
+
+echo "spawn-codex: per-launch containment scope (#16272)"
+# codex_run <mock-rc> [ENV=VALUE ...] -> runs the launcher with stdout and
+# stderr captured to files, then sets SPAWN_RC / SPAWN_OUT / SPAWN_ERR (an
+# exit status cannot cross a command substitution, so nothing is echoed).
+codex_run() {
+    local rc="$1"; shift
+    reset_logs
+    # A fake HOME keeps a developer's real ~/.codex (an adopted profile, a
+    # login) out of the run; the LOOM_RESUME_* scrub keeps a daemon-dispatched
+    # caller's (#15140, #15188) out: a Builder running this suite from inside
+    # a step carries its own handle file, which a spawn must never write.
+    # LOOM_SPAWN_NO_EXPORT=1 keeps a case on the ambient-login path (the
+    # sibling suites' choice); the session-container case overrides it with
+    # an empty value, because it must go through LOOM_CODEX_HOME resolution.
+    env -u CODEX_HOME -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE -u LOOM_MODEL \
+        -u LOOM_CODEX_AUTH_MODE_CHECK -u LOOM_RUNTIME -u LOOM_RESUME_HANDLE_FILE \
+        -u LOOM_RESUME_SESSION_ID -u LOOM_RESUME_PROMPT "${SCRUB[@]}" \
+        LOOM_SPAWN_NO_EXPORT=1 "$@" \
+        LOOM_SWEEP_NICE=0 LOOM_WORKSPACE="$WS" HOME="$T/fake-home" \
+        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" MOCK_RC="$rc" \
+        PATH="$T/bin:$PATH" bash "$SCRIPTS_DIR/spawn-codex.sh" -p hi >"$T/codex.out" 2>"$T/codex.err"
+    SPAWN_RC=$?
+    SPAWN_OUT="$(cat "$T/codex.out")"
+    SPAWN_ERR="$(cat "$T/codex.err")"
+}
+
+codex_run 0 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+OUT="$SPAWN_OUT"
+ERR="$SPAWN_ERR"
+FINAL="$(last_call)"
+if [[ "$OUT" == *"final message"* && "$SPAWN_RC" == "0" ]]; then ok "headless bare-metal: codex ran, exit 0 passes through"; else bad "codex run: rc=$SPAWN_RC out=$OUT err=$ERR"; fi
+if [[ "$FINAL" == *"--unit=loom-agent-"* && "$FINAL" != *"probe"* && "$FINAL" == *"--slice=loom-agents.slice"* \
+        && "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* \
+        && "$FINAL" == *"-- codex "* ]]; then
+    ok "headless bare-metal: codex is exec'd behind the same scope argv"
+else bad "codex wrap: $FINAL"; fi
+if [[ "$ERR" == *"spawn-codex: scope enforced via systemd --user scope unit=loom-agent-"* ]]; then
+    ok "the outcome is logged under the launcher's name"
+else bad "codex outcome log: $ERR"; fi
+if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
+    ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
+else bad "codex ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
+
+# The wrap sits at the head of the fd-3 tee pipeline, so the spawn's exit
+# status must still be codex's own (PIPESTATUS[0]), not systemd-run's.
+codex_run 3 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+if [[ "$SPAWN_RC" == "3" ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
+
+codex_run 0
+if [[ "$(calls)" == "0" && "$SPAWN_OUT" == *"final message"* ]]; then
+    ok "no systemd --user manager: no probe, codex runs unwrapped (today's behaviour)"
+else bad "codex no manager: calls=$(calls) out=$SPAWN_OUT"; fi
+if [[ "$SPAWN_ERR" == *"no reachable systemd --user manager"* ]]; then ok "…with a warning"; else bad "codex no-manager warning: $SPAWN_ERR"; fi
+
+# The test hook is checked before the scope is built: no probe for an
+# argv-only run.
+reset_logs
+env -u CODEX_HOME -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE -u LOOM_RESUME_HANDLE_FILE \
+    -u LOOM_RESUME_SESSION_ID -u LOOM_RESUME_PROMPT "${SCRUB[@]}" LOOM_SYSTEMD_FORCE=1 \
+    LOOM_SWEEP_NICE=0 LOOM_SPAWN_NO_EXPORT=1 LOOM_WORKSPACE="$WS" HOME="$T/fake-home" LOOM_CODEX_NO_EXEC=1 \
+    LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
+    bash "$SCRIPTS_DIR/spawn-codex.sh" -p hi >"$T/codex.noexec" 2>&1
+if [[ "$(calls)" == "0" && "$(grep '^spawn-codex would-exec:' "$T/codex.noexec")" == "spawn-codex would-exec: codex exec "* ]]; then
+    ok "the LOOM_CODEX_NO_EXEC test hook still prints the bare codex argv and makes no scope"
+else bad "codex NO_EXEC hook: calls=$(calls) $(cat "$T/codex.noexec")"; fi
+
+# A session-container dispatch is not wrapped: the hardened container is the
+# boundary (#9979) and carries its own memory limit. The stub daemon answers
+# the posture probe and runs `session-exec host` itself, which is the
+# evidence the session path — not the bare-metal one — was taken.
+PROFILE="$T/profiles/acct"
+mkdir -p "$PROFILE"
+# The fixture test-spawn-codex-session-exec.sh uses: a profile the exact
+# sentinel `accounts session start` writes marks as adopted.
+printf '{"token":"stub"}\n' >"$PROFILE/auth.json"
+printf '{"hooks":{}}\n' >"$PROFILE/hooks.json"
+printf '' >"$PROFILE/config.toml"
+printf '{}\n' >"$PROFILE/loom-codex-hooks.json"
+printf '{"schema_version":1,"container_name":"loom-codex-session-acct","adopted_at_unix":0}\n' >"$PROFILE/.session-managed.json"
+codex_run 0 LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_HOME="$PROFILE" LOOM_SPAWN_NO_EXPORT=
+ERR="$SPAWN_ERR"
+if grep -q "^session-exec host " "$DAEMON_LOG" && [[ "$SPAWN_RC" == "0" ]]; then
+    if [[ "$(calls)" == "0" ]]; then
+        ok "a session-container dispatch (docker exec transport) makes no scope on a systemd host"
+    else
+        bad "session-exec made a scope: $(cat "$SYSTEMD_RUN_LOG")"
+    fi
+else
+    bad "session-exec fixture did not reach its dispatch: rc=$SPAWN_RC daemon=$(cat "$DAEMON_LOG") err=$ERR"
+fi
+
+echo "passed=$PASS failed=$FAIL"
+[[ $FAIL -eq 0 ]]
