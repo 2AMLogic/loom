@@ -174,6 +174,7 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     let joined = args.join("\n");
     assert!(joined.contains("/seats/alice/home:/home/loom/.claude"), "{joined}");
@@ -183,6 +184,12 @@ fn run_args_mount_only_the_seat_home_and_never_the_token() {
     assert!(joined.contains("loom.workspace=/ws"), "{joined}");
     assert!(joined.contains("--cap-drop\nALL"), "{joined}");
     assert!(joined.contains("no-new-privileges"), "{joined}");
+    // Issue #16274: the seat is memory-capped, swap denied, like every
+    // session container.
+    assert!(
+        joined.contains("no-new-privileges\n--memory\n2048m\n--memory-swap\n2048m"),
+        "{joined}"
+    );
     // The token and its pool never reach the container at create time.
     for forbidden in [
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -406,6 +413,29 @@ fn a_symlinked_home_directory_is_refused_before_any_chmod() {
     assert_eq!(mode & 0o777, 0o755);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_seat_directory_is_refused_before_any_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let (workspace, seats) = fixture(&["alice"]);
+    // A world-readable directory aliased as alice's own seat directory, one
+    // level above the state directory the mount check would refuse.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(other.path(), seat_dir(seats.path(), "alice")).unwrap();
+    let lifecycle = lifecycle(workspace.path(), seats.path(), None);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(lifecycle.runner.creates.lock().unwrap().is_empty());
+    assert!(!is_seat(seats.path(), "alice"));
+    let mode = std::fs::metadata(other.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_mount_over_the_effective_legacy_pool_is_refused() {
@@ -455,6 +485,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo"), PathBuf::from("/ws/other")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &[],
+        Some("2048m"),
     );
     assert_eq!(
         without_extra,
@@ -469,6 +500,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",
@@ -509,6 +544,7 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
         &[PathBuf::from("/ws/repo")],
         &[PathBuf::from("/ws/repo/.loom/gh-config")],
         &extra,
+        Some("2048m"),
     );
     let expected_extra_label =
         format!("loom.extra-mounts={}", session_image::extra_mounts_label_json(&extra));
@@ -525,6 +561,10 @@ fn claude_seat_run_args_preserve_exact_order_and_extra_mounts() {
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--memory",
+            "2048m",
+            "--memory-swap",
+            "2048m",
             "-v",
             "/seats/alice/home:/home/loom/.claude",
             "-e",

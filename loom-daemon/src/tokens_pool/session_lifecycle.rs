@@ -487,9 +487,29 @@ pub(super) struct SessionRuntimeSpec<'a> {
     pub(super) labels: &'a [(&'a str, &'a str)],
 }
 
+/// The `docker run --memory` value every session container is created with
+/// (issue #16274): the worker-containment rule —
+/// [`crate::worker_spawn::containment::resolve_memory`], explicit env →
+/// config → a computed host share — read against `workspace`'s effective
+/// config, so `runtimes.containment.memory` and `LOOM_SWEEP_CONTAINER_MEMORY`
+/// size a session exactly as they size a contained sweep worker. Never
+/// `None` in practice; there is no session-specific sizing rule.
+#[must_use]
+pub(crate) fn session_memory_limit(workspace: &Path) -> Option<String> {
+    crate::worker_spawn::containment::resolve_memory(
+        &crate::config_resolver::resolve_effective_config(workspace),
+    )
+}
+
 /// Shared `docker run` argv builder enforcing the `container-boundary-v1`
 /// posture across Codex and Claude host-mode session containers.
+///
+/// `memory` is the [`session_memory_limit`] the caller resolved: emitted as
+/// `--memory` and, with the same value, `--memory-swap`, which denies the
+/// container swap so the cap is its real ceiling (#16274). `None` leaves the
+/// container unbounded and emits neither flag.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hardened_session_run_args(
     container: &str,
     image: &str,
@@ -498,6 +518,7 @@ pub(super) fn hardened_session_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -511,6 +532,14 @@ pub(super) fn hardened_session_run_args(
         "--security-opt".into(),
         "no-new-privileges".into(),
     ];
+    if let Some(memory) = memory {
+        args.extend([
+            "--memory".into(),
+            memory.into(),
+            "--memory-swap".into(),
+            memory.into(),
+        ]);
+    }
     args.extend_from_slice(runtime.args);
     for root in roots {
         let root = root.display().to_string();
@@ -594,7 +623,10 @@ pub(super) fn hardened_session_run_args(
 /// readable by the model. No Docker socket, no host network or PID
 /// namespace, no added capability and no seccomp/AppArmor override is ever
 /// passed.
+///
+/// `memory` is the cap [`session_memory_limit`] resolved for the caller.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn host_session_run_args(
     container: &str,
     image: &str,
@@ -603,6 +635,7 @@ pub fn host_session_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
     let mut runtime_args = vec![
         "-v".into(),
@@ -627,6 +660,7 @@ pub fn host_session_run_args(
         roots,
         credentials,
         extra_mounts,
+        memory,
     )
 }
 
@@ -1077,6 +1111,7 @@ impl ContainerRunner for ProcessContainerRunner {
         extra_mounts: &[ExtraMount],
     ) -> Result<()> {
         let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
+        let memory = session_memory_limit(workspace);
         let args = host_session_run_args(
             container,
             image,
@@ -1085,6 +1120,7 @@ impl ContainerRunner for ProcessContainerRunner {
             &mounts.roots,
             &mounts.credentials,
             extra_mounts,
+            memory.as_deref(),
         );
         Self::run_create(image, &args)
     }

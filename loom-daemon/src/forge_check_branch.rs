@@ -36,7 +36,7 @@
 //! | `0` | Verified: `feature/issue-N` exists on `origin` | the branch's last-commit timestamp (`%cI`) when locally reachable, else the tip SHA | **`BRANCH_COLLISION`.** Hard-abort before push. Never create a suffix branch. |
 //! | [`EX_BRANCH_ABSENT`] (1) | Verified: no such branch on `origin` | empty | Safe to push. |
 //! | [`EX_USAGE`] (2) | `--branch` names an unsafe ref operand (also clap's own usage-error code) | empty | Fix the invocation. Not an absence. |
-//! | [`EX_CLOSED_PR_HEAD`] (6) | Only with `--closed-pr-head`: the branch exists, its tip is the head of a PR closed without merging, no open PR heads it, and the issue has no open linked PR | the closed PR's number | Not a competing PR (#10027); the caller decides whether to push a *different* branch. |
+//! | [`EX_CLOSED_PR_HEAD`] (6) | Only with `--closed-pr-head`: the branch exists and its tip is a dead PR's preserved head — of a PR **closed without merging** (#10027), or of a **merged** PR whose head is proven an ancestor of the default branch (#16198) — no open PR heads it, and the issue has no open linked PR | that PR's number | Not a competing PR. Closed head: the caller decides whether to push a *different* branch. Merged head: an ordinary fast-forward push to the branch is allowed. |
 //! | [`EX_PROBE_FAILED`] (5) | No verdict — `git ls-remote` itself failed (no network, no `origin` remote, no repo, a transport error) | empty | **Fail closed.** Not a verified absence; check by hand before pushing. |
 //!
 //! `0` is "found" rather than "all clear", mirroring `forge check-open-pr` and
@@ -71,6 +71,38 @@
 //! closed head — keeps the `0` collision answer, so the flag only ever turns
 //! a collision into a non-collision on positive evidence. Without the flag
 //! the command makes zero forge-API calls, exactly as before.
+//!
+//! # A merged PR's retained head is not a competing PR either (#16198)
+//!
+//! A Builder can come back to an open issue after its first PR merged — a
+//! partial increment, a reopened issue. When the repository retains the merged
+//! `feature/issue-N` (auto-delete-head-branches off), that branch still exists
+//! on `origin` with the merged PR's head as its tip, and the collision above
+//! fired again on the Builder's next ordinary push although the commit was
+//! already an ancestor of the default branch and no PR was open
+//! (klayout-tools#7986). The closed-unmerged exemption cannot cover it: in
+//! [`crate::worktree_cli::closed_pr_branch::decide`] a merged PR is `Proceed`,
+//! never `Refuse`.
+//!
+//! So `--closed-pr-head` also asks, on the same forge answer, whether the tip
+//! is exactly the head of a **merged** PR with **no open PR** heading the
+//! branch ([`merged_pr_head`]). A merged head alone is not enough: a squash or
+//! rebase merge leaves the PR head *off* the default branch, and a push over
+//! that tip would still need a force. The tip must additionally be proven an
+//! ancestor of `origin/<default branch>` by `git merge-base --is-ancestor`
+//! (`on_default_branch`) — a read spent only after a merged head matched —
+//! and the issue-keyed open-linked-PR leg must verify `NoneOpen`, exactly as
+//! for a closed head. Only then does the command exit [`EX_CLOSED_PR_HEAD`]
+//! (6) with the merged PR's number on stdout and a `MERGED_PR_HEAD:` diagnostic
+//! that, unlike the closed head's, allows an ordinary fast-forward push.
+//!
+//! Every inability to prove that shape keeps the `0` collision: a tip moved
+//! past the merged head, a tip not on the default branch, a commit or default
+//! branch not locally reachable (this command never fetches), a default branch
+//! that does not resolve, an open PR on the branch, an open linked PR on the
+//! issue, or a forge that could not be asked. A tip that heads both a
+//! closed-unmerged and a merged PR keeps the #10027 closed-head answer,
+//! unchanged.
 //!
 //! # No commit-date fetch
 //!
@@ -109,10 +141,14 @@ pub const EX_PROBE_FAILED: i32 = 5;
 pub const EX_USAGE: i32 = 2;
 
 /// Exit code (only with `--closed-pr-head`) for "the branch exists, but it is
-/// the preserved head of a PR closed without merging and no open PR heads it"
-/// (#10027). Distinct from `0` so a caller that never passes the flag can
-/// never see it, and from `3`/`4`/`5` so it collides with nothing else on the
-/// `forge` surface.
+/// the preserved head of a dead PR — closed without merging (#10027), or
+/// merged with its head proven on the default branch (#16198) — and no open
+/// PR heads it". One code for both shapes on purpose: a caller (the pre-push
+/// fence) only needs "not a competing PR", and the stdout PR number plus the
+/// `CLOSED_PR_HEAD:` / `MERGED_PR_HEAD:` stderr diagnostic tell them apart.
+/// Distinct from `0` so a caller that never passes the flag can never see it,
+/// and from `3`/`4`/`5` so it collides with nothing else on the `forge`
+/// surface.
 pub const EX_CLOSED_PR_HEAD: i32 = 6;
 
 /// The branch probed when no `--branch` is given: `feature/issue-<issue>`.
@@ -247,41 +283,200 @@ pub fn closed_pr_head(sha: &str, probe: &closed_pr_branch::Probe) -> Option<Stri
     }
 }
 
-/// The `--closed-pr-head` verdict for a branch that EXISTS (#10027). Pure.
+/// Decide whether an existing branch at `sha` is a merged PR's retained head,
+/// from an already-gathered forge answer. Pure, like [`closed_pr_head`].
+/// `Some(pr_number)` only when the tip is exactly the head of a PR the forge
+/// reports merged (`mergedAt` set) and no open PR heads the branch; every
+/// other shape (forge unavailable, no merged PR, a tip moved past the merged
+/// head, any open PR) is `None`, i.e. still a collision.
 ///
-/// Exits [`EX_CLOSED_PR_HEAD`] only when BOTH hold: `closed_pr` is
-/// `Some` (the tip is a closed-unmerged PR's head with no open PR on the
-/// branch — [`closed_pr_head`]) AND the issue-keyed open-linked-PR probe
-/// (`forge check-open-pr`'s own union) verified `NoneOpen`. An open linked PR
-/// on any other branch is a competing PR all the same, and an unanswered probe
-/// fails closed — both stay the `0` collision, with the reason appended.
+/// Ancestry is deliberately NOT this function's question. The tip being on the
+/// default branch is proven separately (`on_default_branch`) because only a
+/// match here justifies spending that `git` read (#16198).
+#[must_use]
+pub fn merged_pr_head(sha: &str, probe: &closed_pr_branch::Probe) -> Option<String> {
+    let closed_pr_branch::Probe::Answered(prs) = probe else {
+        return None;
+    };
+    if sha.is_empty() || prs.iter().any(closed_pr_branch::Pr::is_open) {
+        return None;
+    }
+    prs.iter()
+        .find(|p| p.merged && p.head_sha == sha)
+        .map(|p| p.number.clone())
+        .filter(|number| !number.is_empty())
+}
+
+/// Positive evidence that an existing branch's tip is a dead PR's preserved
+/// head — the shapes `--closed-pr-head` exempts from a collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreservedHead {
+    /// The tip is exactly the head of PR `pr`, closed without merging, and no
+    /// open PR heads the branch (#10027).
+    Closed {
+        /// The closed PR's number.
+        pr: String,
+    },
+    /// The tip is exactly the head of PR `pr`, merged, and no open PR heads
+    /// the branch (#16198). `on_default_branch` carries the ancestry answer:
+    /// `Some(true)` is the only value that exempts the branch.
+    Merged {
+        /// The merged PR's number.
+        pr: String,
+        /// Whether the tip is an ancestor of `origin/<default branch>`
+        /// (`on_default_branch`); `None` when that could not be answered.
+        on_default_branch: Option<bool>,
+    },
+}
+
+/// One existing tip against one forge answer, in precedence order: the
+/// closed-unmerged head first (#10027, exactly as before this existed), then a
+/// merged head (#16198). Pure. `ancestry` — the caller's `git merge-base`
+/// read — is invoked at most once, and only after a merged head matched, so no
+/// other shape spends it. `None` when neither shape is proven.
+#[must_use]
+pub fn preserved_head(
+    sha: &str,
+    probe: &closed_pr_branch::Probe,
+    ancestry: impl FnOnce() -> Option<bool>,
+) -> Option<PreservedHead> {
+    if let Some(pr) = closed_pr_head(sha, probe) {
+        return Some(PreservedHead::Closed { pr });
+    }
+    merged_pr_head(sha, probe).map(|pr| PreservedHead::Merged {
+        pr,
+        on_default_branch: ancestry(),
+    })
+}
+
+/// The merged-head verdict (#16198): the branch exists and its tip is the
+/// retained head of merged PR `pr_number`, proven an ancestor of the default
+/// branch, with no open PR heading it. Same exit code as
+/// [`closed_pr_head_verdict`] — the pre-push fence only needs "not a competing
+/// PR", so its `6` arm needs no second code — with wording of its own: this
+/// tip is dead history already on the default branch, so unlike a closed
+/// head's, an ordinary fast-forward push over it is allowed.
+#[must_use]
+pub fn merged_pr_head_verdict(branch: &str, sha: &str, pr_number: &str) -> Verdict {
+    Verdict {
+        code: EX_CLOSED_PR_HEAD,
+        stdout: pr_number.to_string(),
+        stderr: format!(
+            "MERGED_PR_HEAD: remote branch {branch} exists on origin (tip {sha}) but is the \
+             retained head of PR #{pr_number}, MERGED, an ancestor of the default branch, and no \
+             open PR heads it — it cannot produce a competing PR, so it is not a #9447 collision \
+             (#16198). An ordinary fast-forward push to {branch} is allowed; never force-push \
+             over it."
+        ),
+    }
+}
+
+/// `git merge-base --is-ancestor -- <sha> <base_ref>`: `Some(true)` /
+/// `Some(false)` only on git's own definite answer (exit 0 / 1). `None` when
+/// the question was not answered — a missing object, a `base_ref` that does
+/// not resolve locally, any other exit, or a `git` that could not run — and a
+/// `None` never loosens a verdict. The `--` keeps a tip that does not parse as
+/// a revision from being read as an option.
+fn is_ancestor_of(git_bin: &Path, root: &Path, sha: &str, base_ref: &str) -> Option<bool> {
+    let mut cmd = Command::new(git_bin);
+    cmd.arg("merge-base")
+        .arg("--is-ancestor")
+        .arg("--")
+        .arg(sha)
+        .arg(base_ref)
+        .current_dir(root);
+    let out = cmd.output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Is `sha` an ancestor of `origin/<default branch>` (#16198)? The default
+/// branch is resolved by `worktree_cli::default_branch::resolve` — the
+/// ladder `worktree.sh` itself uses (`LOOM_DEFAULT_BRANCH`, then
+/// `origin/HEAD`, …) — never hard-coded. `None` when the default branch does
+/// not resolve or [`is_ancestor_of`] could not answer: this command never
+/// fetches, so a tip or default branch that is not locally reachable is
+/// "unanswerable", which stays a collision.
+fn on_default_branch(git_bin: &Path, root: &Path, sha: &str) -> Option<bool> {
+    let default = crate::worktree_cli::default_branch::resolve(root)?;
+    is_ancestor_of(git_bin, root, sha, &format!("refs/remotes/origin/{default}"))
+}
+
+/// The `--closed-pr-head` verdict for a branch that EXISTS (#10027, #16198).
+/// Pure.
+///
+/// Exits [`EX_CLOSED_PR_HEAD`] only when BOTH hold: `head` is a proven
+/// preserved head ([`preserved_head`]) — closed-unmerged, or merged with its
+/// tip an ancestor of the default branch — AND the issue-keyed open-linked-PR
+/// probe (`forge check-open-pr`'s own union) verified `NoneOpen`. An open
+/// linked PR on any other branch is a competing PR all the same, and an
+/// unanswered probe fails closed — both stay the `0` collision, with the
+/// reason appended. A merged head whose tip is not proven on the default
+/// branch is a collision before the open-PR leg is even considered.
 #[must_use]
 pub fn existing_branch_verdict(
     issue: u32,
     branch: &str,
     probe: BranchProbe,
-    closed_pr: Option<&str>,
+    head: Option<PreservedHead>,
     linked: Option<OpenPrProbe>,
 ) -> Verdict {
     let sha = match &probe {
         BranchProbe::Exists { sha, .. } => sha.clone(),
         _ => return verdict_for(branch, probe),
     };
-    let note = match (closed_pr, linked) {
-        (Some(pr), Some(OpenPrProbe::NoneOpen)) => {
-            return closed_pr_head_verdict(branch, &sha, pr);
+    let Some(head) = head else {
+        let mut v = verdict_for(branch, probe);
+        v.stderr.push_str(
+            " It is not a closed-unmerged or merged PR's preserved head (no such PR, an open PR \
+             on it, a tip moved past the PR head, or the forge could not be asked).",
+        );
+        return v;
+    };
+    if let PreservedHead::Merged {
+        pr,
+        on_default_branch,
+    } = &head
+    {
+        let unproven = match on_default_branch {
+            Some(true) => None,
+            Some(false) => Some("it is NOT an ancestor of origin/<default branch>"),
+            None => Some(
+                "the ancestry check could not be answered: the commit or origin/<default branch> \
+                 is not locally reachable, or the default branch does not resolve",
+            ),
+        };
+        if let Some(why) = unproven {
+            let mut v = verdict_for(branch, probe);
+            v.stderr.push_str(&format!(
+                " It is the head of merged PR #{pr}, but {why} — a squash or rebase merge leaves \
+                 the PR head off the default branch, and an unanswerable check never loosens the \
+                 verdict (#16198)."
+            ));
+            return v;
         }
-        (Some(pr), Some(OpenPrProbe::Open(open))) => format!(
-            " It heads closed PR #{pr}, but issue #{issue} already has open linked PR #{open} \
-             — a competing PR."
+    }
+    let (kind, pr) = match &head {
+        PreservedHead::Closed { pr } => ("closed", pr),
+        PreservedHead::Merged { pr, .. } => ("merged", pr),
+    };
+    let note = match linked {
+        Some(OpenPrProbe::NoneOpen) => {
+            return match &head {
+                PreservedHead::Closed { pr } => closed_pr_head_verdict(branch, &sha, pr),
+                PreservedHead::Merged { pr, .. } => merged_pr_head_verdict(branch, &sha, pr),
+            };
+        }
+        Some(OpenPrProbe::Open(open)) => format!(
+            " It heads {kind} PR #{pr}, but issue #{issue} already has open linked PR #{open} — \
+             a competing PR."
         ),
-        (Some(pr), _) => format!(
-            " It heads closed PR #{pr}, but whether issue #{issue} has an open linked PR could \
+        Some(OpenPrProbe::ProbeFailed) | None => format!(
+            " It heads {kind} PR #{pr}, but whether issue #{issue} has an open linked PR could \
              not be verified — failing closed."
-        ),
-        (None, _) => String::from(
-            " It is not a closed-unmerged PR's preserved head (no such PR, an open PR on it, \
-             a tip moved past the closed head, or the forge could not be asked).",
         ),
     };
     let mut v = verdict_for(branch, probe);
@@ -377,7 +572,7 @@ pub struct CheckBranchArgs {
 
 /// Handle `loom-daemon forge check-branch <issue> [--branch NAME]
 /// [--closed-pr-head]`. Never returns (exits the process with the code from
-/// [`verdict_for`] / [`closed_pr_head_verdict`]).
+/// [`verdict_for`] / [`closed_pr_head_verdict`] / [`merged_pr_head_verdict`]).
 ///
 /// Resolution is cwd-scoped, like `forge check-open-pr` / `forge
 /// check-claim`: run it from inside the repository (a managed worktree
@@ -410,12 +605,21 @@ pub fn handle(args: CheckBranchArgs) -> Result<()> {
     let probe = probe_remote_branch(&git_bin, &root, &branch);
     let v = match &probe {
         BranchProbe::Exists { sha, .. } if closed_pr_head_check => {
-            // Only a proven closed head spends the issue-keyed open-PR read.
-            let closed = closed_pr_head(sha, &closed_pr_branch::forge_probe(&root, &branch));
-            let linked = closed
-                .as_ref()
-                .map(|_| crate::worktree_ops::gh::probe_open_linked_pr(&root, issue));
-            existing_branch_verdict(issue, &branch, probe.clone(), closed.as_deref(), linked)
+            let prs = closed_pr_branch::forge_probe(&root, &branch);
+            // The ancestry read is spent only on a proven merged head, and the
+            // issue-keyed open-PR read only on a proven preserved head.
+            let head = preserved_head(sha, &prs, || on_default_branch(&git_bin, &root, sha));
+            let exempt = matches!(
+                &head,
+                Some(PreservedHead::Closed { .. })
+                    | Some(PreservedHead::Merged {
+                        on_default_branch: Some(true),
+                        ..
+                    })
+            );
+            let linked =
+                exempt.then(|| crate::worktree_ops::gh::probe_open_linked_pr(&root, issue));
+            existing_branch_verdict(issue, &branch, probe.clone(), head, linked)
         }
         _ => verdict_for(&branch, probe.clone()),
     };
@@ -512,6 +716,9 @@ mod tests {
         assert_eq!(sorted.len(), 5, "{codes:?}");
         assert!(!codes.contains(&crate::forge_cmd::EX_FORGE_DECLINED), "{codes:?}");
         assert!(!codes.contains(&crate::forge_cmd::EX_FORGE_HEAD_MISMATCH), "{codes:?}");
+        // A merged head shares the closed head's code on purpose (#16198): the
+        // fence's `6` arm only needs "not a competing PR".
+        assert_eq!(merged_pr_head_verdict("feature/issue-1", "x", "7").code, EX_CLOSED_PR_HEAD);
     }
 
     // --- classify_ls_remote (pure) --------------------------------------------
@@ -618,6 +825,61 @@ esac"#,
         );
     }
 
+    // --- the ancestry read behind a merged head (#16198) -----------------------
+
+    #[test]
+    fn is_ancestor_of_maps_only_gits_own_two_definite_answers() {
+        let dir = tempdir().unwrap();
+        let yes = write_exec(dir.path(), "git-ancestor.sh", "exit 0");
+        assert_eq!(
+            is_ancestor_of(&yes, dir.path(), "aef1c2d", "refs/remotes/origin/main"),
+            Some(true)
+        );
+        let no = write_exec(dir.path(), "git-not-ancestor.sh", "exit 1");
+        assert_eq!(
+            is_ancestor_of(&no, dir.path(), "aef1c2d", "refs/remotes/origin/main"),
+            Some(false)
+        );
+        // A missing object, an unresolvable base ref, any other git failure, a
+        // git that cannot even be spawned: unanswerable — never "not an
+        // ancestor" (which would be a definite answer) and never "is one".
+        let err = write_exec(
+            dir.path(),
+            "git-err.sh",
+            "echo 'fatal: Not a valid object name aef1c2d' >&2\nexit 128",
+        );
+        assert_eq!(is_ancestor_of(&err, dir.path(), "aef1c2d", "refs/remotes/origin/main"), None);
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(
+            is_ancestor_of(&missing, dir.path(), "aef1c2d", "refs/remotes/origin/main"),
+            None
+        );
+    }
+
+    #[test]
+    fn is_ancestor_of_asks_git_for_exactly_two_revisions_behind_a_double_dash() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let git = write_exec(
+            dir.path(),
+            "git-log-args.sh",
+            &format!("printf '%s\\n' \"$@\" > '{}'\n", log.display()),
+        );
+        is_ancestor_of(&git, dir.path(), "aef1c2d", "refs/remotes/origin/main");
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                "aef1c2d",
+                "refs/remotes/origin/main"
+            ],
+            "{args}"
+        );
+    }
+
     // --- --branch (#10027) -----------------------------------------------------
 
     #[test]
@@ -718,7 +980,118 @@ esac"#,
         assert_eq!(closed_pr_head("aef1c2d", &closed_pr_branch::Probe::Unavailable), None);
     }
 
-    // --- existing_branch_verdict: the issue-keyed open-PR leg (#10027) ---------
+    // --- a merged PR's retained head (#16198) ----------------------------------
+
+    #[test]
+    fn a_merged_prs_retained_head_matches() {
+        let probe = closed_pr_branch::Probe::Answered(vec![pr("7900", "MERGED", "aef1c2d", true)]);
+        assert_eq!(merged_pr_head("aef1c2d", &probe), Some("7900".to_string()));
+    }
+
+    /// The tip equals a merged head, but a later open PR heads the branch too:
+    /// live work, so not a dead head.
+    #[test]
+    fn a_merged_head_with_an_open_pr_on_the_branch_is_not_a_match() {
+        let probe = closed_pr_branch::Probe::Answered(vec![
+            pr("7900", "MERGED", "aef1c2d", true),
+            pr("8000", "OPEN", "aef1c2d", false),
+        ]);
+        assert_eq!(merged_pr_head("aef1c2d", &probe), None);
+    }
+
+    #[test]
+    fn a_tip_moved_past_the_merged_head_is_not_a_match() {
+        let probe = closed_pr_branch::Probe::Answered(vec![pr("7900", "MERGED", "old0000", true)]);
+        assert_eq!(merged_pr_head("aef1c2d", &probe), None);
+    }
+
+    #[test]
+    fn a_closed_unmerged_or_missing_pr_is_not_a_merged_match() {
+        let closed = closed_pr_branch::Probe::Answered(vec![pr("721", "CLOSED", "aef1c2d", false)]);
+        assert_eq!(merged_pr_head("aef1c2d", &closed), None);
+        let none = closed_pr_branch::Probe::Answered(vec![]);
+        assert_eq!(merged_pr_head("aef1c2d", &none), None);
+    }
+
+    #[test]
+    fn an_unavailable_forge_is_not_a_merged_match() {
+        assert_eq!(merged_pr_head("aef1c2d", &closed_pr_branch::Probe::Unavailable), None);
+    }
+
+    fn merged(pr: &str, on_default_branch: Option<bool>) -> PreservedHead {
+        PreservedHead::Merged {
+            pr: pr.to_string(),
+            on_default_branch,
+        }
+    }
+
+    fn closed(pr: &str) -> PreservedHead {
+        PreservedHead::Closed { pr: pr.to_string() }
+    }
+
+    #[test]
+    fn preserved_head_asks_ancestry_once_only_for_a_merged_head() {
+        let merged_probe =
+            closed_pr_branch::Probe::Answered(vec![pr("7900", "MERGED", "aef1c2d", true)]);
+        let asked = std::cell::Cell::new(0u32);
+        let head = preserved_head("aef1c2d", &merged_probe, || {
+            asked.set(asked.get() + 1);
+            Some(true)
+        });
+        assert_eq!(head, Some(merged("7900", Some(true))));
+        assert_eq!(asked.get(), 1, "one ancestry read for a merged head");
+
+        // Neither a closed-unmerged head nor no head at all spends the read.
+        let closed_probe =
+            closed_pr_branch::Probe::Answered(vec![pr("721", "CLOSED", "aef1c2d", false)]);
+        asked.set(0);
+        assert_eq!(
+            preserved_head("aef1c2d", &closed_probe, || {
+                asked.set(asked.get() + 1);
+                Some(true)
+            }),
+            Some(closed("721"))
+        );
+        assert_eq!(
+            preserved_head("aef1c2d", &closed_pr_branch::Probe::Answered(vec![]), || {
+                asked.set(asked.get() + 1);
+                Some(true)
+            }),
+            None
+        );
+        assert_eq!(asked.get(), 0, "no ancestry read without a merged head");
+    }
+
+    /// Two PRs at the same tip, one closed-unmerged and one merged: the
+    /// pre-#16198 closed-head answer wins, byte for byte, and the ancestry
+    /// read is never spent.
+    #[test]
+    fn a_closed_unmerged_head_outranks_a_merged_one_at_the_same_tip() {
+        let probe = closed_pr_branch::Probe::Answered(vec![
+            pr("7900", "MERGED", "aef1c2d", true),
+            pr("721", "CLOSED", "aef1c2d", false),
+        ]);
+        assert_eq!(
+            preserved_head("aef1c2d", &probe, || panic!("ancestry must not be asked")),
+            Some(closed("721"))
+        );
+    }
+
+    #[test]
+    fn merged_pr_head_verdict_is_exit_six_with_its_own_diagnostic() {
+        let v = merged_pr_head_verdict("feature/issue-42", "aef1c2d", "7900");
+        assert_eq!(v.code, EX_CLOSED_PR_HEAD);
+        assert_eq!(v.stdout, "7900");
+        assert!(v.stderr.starts_with("MERGED_PR_HEAD:"), "{}", v.stderr);
+        assert!(v.stderr.contains("PR #7900"), "{}", v.stderr);
+        assert!(v.stderr.contains("MERGED,"), "{}", v.stderr);
+        assert!(v.stderr.contains("fast-forward push"), "{}", v.stderr);
+        assert!(!v.stderr.contains("BRANCH_COLLISION"), "{}", v.stderr);
+        assert!(!v.stderr.contains("CLOSED WITHOUT MERGING"), "{}", v.stderr);
+        assert!(!v.stderr.contains("different branch"), "{}", v.stderr);
+    }
+
+    // --- existing_branch_verdict: the issue-keyed open-PR leg (#10027, #16198) ---
 
     fn exists() -> BranchProbe {
         BranchProbe::Exists {
@@ -733,7 +1106,7 @@ esac"#,
             42,
             "feature/issue-42",
             exists(),
-            Some("721"),
+            Some(closed("721")),
             Some(OpenPrProbe::NoneOpen),
         );
         assert_eq!(v.code, EX_CLOSED_PR_HEAD);
@@ -746,7 +1119,7 @@ esac"#,
             42,
             "feature/issue-42",
             exists(),
-            Some("721"),
+            Some(closed("721")),
             Some(OpenPrProbe::Open(900)),
         );
         assert_eq!(v.code, 0);
@@ -757,7 +1130,13 @@ esac"#,
     #[test]
     fn closed_head_with_an_unanswered_open_pr_probe_fails_closed() {
         for linked in [Some(OpenPrProbe::ProbeFailed), None] {
-            let v = existing_branch_verdict(42, "feature/issue-42", exists(), Some("721"), linked);
+            let v = existing_branch_verdict(
+                42,
+                "feature/issue-42",
+                exists(),
+                Some(closed("721")),
+                linked,
+            );
             assert_eq!(v.code, 0, "{}", v.stderr);
             assert!(v.stderr.contains("failing closed"), "{}", v.stderr);
         }
@@ -777,20 +1156,102 @@ esac"#,
     }
 
     #[test]
+    fn merged_head_on_the_default_branch_with_no_open_linked_pr_is_exit_six() {
+        let v = existing_branch_verdict(
+            42,
+            "feature/issue-42",
+            exists(),
+            Some(merged("7900", Some(true))),
+            Some(OpenPrProbe::NoneOpen),
+        );
+        assert_eq!(v.code, EX_CLOSED_PR_HEAD);
+        assert_eq!(v.stdout, "7900");
+        assert!(v.stderr.contains("MERGED_PR_HEAD:"), "{}", v.stderr);
+    }
+
+    #[test]
+    fn merged_head_but_an_open_linked_pr_elsewhere_is_still_a_collision() {
+        let v = existing_branch_verdict(
+            42,
+            "feature/issue-42",
+            exists(),
+            Some(merged("7900", Some(true))),
+            Some(OpenPrProbe::Open(900)),
+        );
+        assert_eq!(v.code, 0);
+        assert!(v.stderr.contains("BRANCH_COLLISION"), "{}", v.stderr);
+        assert!(v.stderr.contains("It heads merged PR #7900"), "{}", v.stderr);
+        assert!(v.stderr.contains("open linked PR #900"), "{}", v.stderr);
+    }
+
+    #[test]
+    fn merged_head_with_an_unanswered_open_pr_probe_fails_closed() {
+        for linked in [Some(OpenPrProbe::ProbeFailed), None] {
+            let v = existing_branch_verdict(
+                42,
+                "feature/issue-42",
+                exists(),
+                Some(merged("7900", Some(true))),
+                linked,
+            );
+            assert_eq!(v.code, 0, "{}", v.stderr);
+            assert!(v.stderr.contains("failing closed"), "{}", v.stderr);
+        }
+    }
+
+    /// The squash/rebase-merge shape: a merged PR whose head never landed on
+    /// the default branch. Pushing over it would still need a force, so it
+    /// stays a collision even with a verified `NoneOpen`.
+    #[test]
+    fn a_merged_head_off_the_default_branch_stays_a_collision() {
+        let v = existing_branch_verdict(
+            42,
+            "feature/issue-42",
+            exists(),
+            Some(merged("7900", Some(false))),
+            Some(OpenPrProbe::NoneOpen),
+        );
+        assert_eq!(v.code, 0);
+        assert!(v.stderr.contains("BRANCH_COLLISION"), "{}", v.stderr);
+        assert!(v.stderr.contains("head of merged PR #7900"), "{}", v.stderr);
+        assert!(v.stderr.contains("NOT an ancestor"), "{}", v.stderr);
+        assert!(!v.stderr.contains("MERGED_PR_HEAD"), "{}", v.stderr);
+    }
+
+    #[test]
+    fn an_unanswerable_ancestry_check_stays_a_collision() {
+        let v = existing_branch_verdict(
+            42,
+            "feature/issue-42",
+            exists(),
+            Some(merged("7900", None)),
+            Some(OpenPrProbe::NoneOpen),
+        );
+        assert_eq!(v.code, 0);
+        assert!(v.stderr.contains("BRANCH_COLLISION"), "{}", v.stderr);
+        assert!(v.stderr.contains("could not be answered"), "{}", v.stderr);
+        assert!(!v.stderr.contains("MERGED_PR_HEAD"), "{}", v.stderr);
+    }
+
+    #[test]
     fn existing_branch_verdict_passes_absent_and_failed_through_unchanged() {
         assert_eq!(
             existing_branch_verdict(42, "b", BranchProbe::Absent, None, None),
             verdict_for("b", BranchProbe::Absent)
         );
-        assert_eq!(
-            existing_branch_verdict(
-                42,
-                "b",
-                BranchProbe::ProbeFailed,
-                Some("1"),
-                Some(OpenPrProbe::NoneOpen)
-            ),
-            verdict_for("b", BranchProbe::ProbeFailed)
-        );
+        // Even a proven head — closed, or merged and on the default branch —
+        // with a verified NoneOpen cannot turn a failed probe into an exemption.
+        for head in [closed("1"), merged("7900", Some(true))] {
+            assert_eq!(
+                existing_branch_verdict(
+                    42,
+                    "b",
+                    BranchProbe::ProbeFailed,
+                    Some(head),
+                    Some(OpenPrProbe::NoneOpen)
+                ),
+                verdict_for("b", BranchProbe::ProbeFailed)
+            );
+        }
     }
 }
