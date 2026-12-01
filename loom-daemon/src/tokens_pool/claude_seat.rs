@@ -31,7 +31,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde::Serialize;
 
 use super::account_registry::{
@@ -41,8 +41,8 @@ use super::seat::{self, SeatKind};
 pub use super::seat::{is_seat, seat_dir, CONTAINMENT_LABEL, RUNTIME_LABEL};
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
-    hardened_session_run_args, mark_session_managed, ContainerRunner, ContainerState,
-    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    hardened_session_run_args, mark_session_managed, ContainerRunner, SessionRuntimeSpec,
+    DEFAULT_SESSION_IMAGE,
 };
 
 /// Container-name prefix of a Claude seat: `loom-claude-session-<name>`,
@@ -72,6 +72,7 @@ const HOME_SUBDIR: &str = "home";
 /// Claude seat's host runs a Claude token pool, so a token-pool path that does
 /// not exist still shields.
 const KIND: SeatKind = SeatKind {
+    runtime: RUNTIME,
     label: "Claude",
     pool_noun: "the token pool",
     token_pools_must_exist: false,
@@ -277,34 +278,22 @@ impl<R: ContainerRunner> ClaudeSeatLifecycle<R> {
         let name = account.id.name.as_str();
         let container = container_name(name);
         let requested = workspace.map_or_else(|| self.workspace.clone(), Path::to_path_buf);
-        match self.runner.inspect(&container)? {
-            Some(state) if state.running => check_workspace_match(name, &state, &requested)?,
-            Some(state) if state.restarting => bail!(
-                "seat {name:?} ({container}) is restarting — Docker is backing off before \
-                 restarting a crashed container. Recreate it: `loom-daemon accounts session \
-                 stop {name} --provider claude --force`, then start it again"
-            ),
-            Some(state) => {
-                check_workspace_match(name, &state, &requested)?;
-                self.runner.start_existing(&container)?;
-            }
-            None => {
-                session_image::verify_configured_image(
-                    self.session_config.as_ref(),
-                    &self.image,
-                    &self.runner,
-                )?;
-                let home = ensure_seat_dirs(&self.seat_root, name)?;
-                self.runner.create_claude_seat(
-                    &container,
-                    &self.image,
-                    &home,
-                    &requested,
-                    &self.workspace,
-                    session_image::configured_extra_mounts(self.session_config.as_ref()),
-                )?;
-            }
-        }
+        seat::start_container(&self.runner, &KIND, name, &container, &requested, || {
+            session_image::verify_configured_image(
+                self.session_config.as_ref(),
+                &self.image,
+                &self.runner,
+            )?;
+            let home = ensure_seat_dirs(&self.seat_root, name)?;
+            self.runner.create_claude_seat(
+                &container,
+                &self.image,
+                &home,
+                &requested,
+                &self.workspace,
+                session_image::configured_extra_mounts(self.session_config.as_ref()),
+            )
+        })?;
         // Idempotent; also covers resuming a container whose state directory
         // was removed, so the marker below always has somewhere to land.
         ensure_seat_dirs(&self.seat_root, name)?;
@@ -363,33 +352,9 @@ impl<R: ContainerRunner> ClaudeSeatLifecycle<R> {
     pub fn stop(&self, name: &str, force: bool) -> Result<SeatStatus> {
         let account = find_claude_account(&self.workspace, name)?;
         let name = account.id.name.as_str();
-        let container = container_name(name);
-        if let Some(state) = self.runner.inspect(&container)? {
-            if !force && state.running && self.runner.has_active_exec(&container)? {
-                bail!(
-                    "seat {name:?} has an in-flight `docker exec` (an active Claude step); \
-                     refusing to stop it. Wait for it to finish, or pass --force"
-                );
-            }
-            self.runner.stop_and_remove(&container, STOP_GRACE)?;
-        }
+        seat::stop_container(&self.runner, &KIND, name, &container_name(name), force)?;
         self.status(name)
     }
-}
-
-fn check_workspace_match(name: &str, state: &ContainerState, requested: &Path) -> Result<()> {
-    if let Some(existing) = &state.workspace {
-        if existing != requested {
-            bail!(
-                "seat {name:?} is already running with workspace {} mounted; stop it first \
-                 (`loom-daemon accounts session stop {name} --provider claude`) before starting \
-                 it against a different workspace ({})",
-                existing.display(),
-                requested.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Create the seat's directory tree (owner-only) and return the mounted home.

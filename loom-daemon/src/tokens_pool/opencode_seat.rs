@@ -50,7 +50,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
 
 use super::account_registry::validate_name;
@@ -58,8 +58,8 @@ use super::seat::{self, SeatKind};
 pub use super::seat::{is_seat, seat_dir, CONTAINMENT_LABEL, RUNTIME_LABEL};
 use super::session_image::{self, ExtraMount, SessionImageConfig};
 use super::session_lifecycle::{
-    hardened_session_run_args, mark_session_managed, ContainerRunner, ContainerState,
-    SessionRuntimeSpec, DEFAULT_SESSION_IMAGE, STOP_GRACE,
+    hardened_session_run_args, mark_session_managed, ContainerRunner, SessionRuntimeSpec,
+    DEFAULT_SESSION_IMAGE,
 };
 
 /// Container-name prefix of an OpenCode seat: `loom-opencode-session-<name>`,
@@ -90,6 +90,17 @@ pub const RUNTIME: &str = "opencode";
 /// The [`CONTAINMENT_LABEL`] value of an OpenCode seat, distinct from the
 /// per-sweep `native-ephemeral` shape and from `claude-session`/`claude-ephemeral`.
 pub const CONTAINMENT: &str = "opencode-session";
+
+/// What the shared seat helpers need to know about an OpenCode seat (#16155):
+/// its host need not run a Claude token pool at all, so only a token-pool
+/// path that exists shields (the Claude seat's host does, so its check keeps
+/// the strict form).
+const KIND: SeatKind = SeatKind {
+    runtime: RUNTIME,
+    label: "OpenCode",
+    pool_noun: "a credential pool",
+    token_pools_must_exist: true,
+};
 
 /// Variables a seat owns at the container level (its XDG homes, the
 /// recursion and seat sentinels, auto-update off), or that name host state a
@@ -131,16 +142,6 @@ pub fn is_reserved_env(name: &str) -> bool {
 /// The adoption marker lives beside them, outside either mount.
 const DATA_SUBDIR: &str = "data";
 const CONFIG_SUBDIR: &str = "config";
-
-/// What the shared seat helpers need to know about an OpenCode seat (#16155):
-/// its host need not run a Claude token pool at all, so only a token-pool
-/// path that exists shields (the Claude seat's host does, so its check keeps
-/// the strict form).
-const KIND: SeatKind = SeatKind {
-    label: "OpenCode",
-    pool_noun: "a credential pool",
-    token_pools_must_exist: true,
-};
 
 /// The machine-level seat-state root: `$LOOM_OPENCODE_SEAT_ROOT`, else
 /// `~/.loom/opencode-seats`; `None` when explicitly disabled (empty override).
@@ -410,41 +411,26 @@ impl<R: ContainerRunner> OpenCodeSeatLifecycle<R> {
         let name = validate_seat_name(reference)?;
         let container = container_name(name);
         let requested = workspace.map_or_else(|| self.workspace.clone(), Path::to_path_buf);
-        match self.runner.inspect(&container)? {
-            // Checked before `running`: Docker reports `Running=true,
-            // Restarting=true` while it backs off a crashed container, and a
-            // runner is free to surface that pair as-is.
-            Some(state) if state.restarting => bail!(
-                "seat {name:?} ({container}) is restarting — Docker is backing off before \
-                 restarting a crashed container. Recreate it: `loom-daemon accounts session \
-                 stop {name} --provider opencode --force`, then start it again"
-            ),
-            Some(state) if state.running => check_workspace_match(name, &state, &requested)?,
-            Some(state) => {
-                check_workspace_match(name, &state, &requested)?;
-                self.runner.start_existing(&container)?;
-            }
-            None => {
-                session_image::verify_configured_image(
-                    self.session_config.as_ref(),
-                    &self.image,
-                    &self.runner,
-                )?;
-                verify_image_cli(&self.runner, &self.image)?;
-                let (data, config) = ensure_seat_dirs(&self.seat_root, name)?;
-                self.runner.create_opencode_seat(
-                    &container,
-                    &self.image,
-                    SeatHomes {
-                        data: &data,
-                        config: &config,
-                    },
-                    &requested,
-                    &self.workspace,
-                    session_image::configured_extra_mounts(self.session_config.as_ref()),
-                )?;
-            }
-        }
+        seat::start_container(&self.runner, &KIND, name, &container, &requested, || {
+            session_image::verify_configured_image(
+                self.session_config.as_ref(),
+                &self.image,
+                &self.runner,
+            )?;
+            verify_image_cli(&self.runner, &self.image)?;
+            let (data, config) = ensure_seat_dirs(&self.seat_root, name)?;
+            self.runner.create_opencode_seat(
+                &container,
+                &self.image,
+                SeatHomes {
+                    data: &data,
+                    config: &config,
+                },
+                &requested,
+                &self.workspace,
+                session_image::configured_extra_mounts(self.session_config.as_ref()),
+            )
+        })?;
         // Idempotent; also covers resuming a container whose state directory
         // was removed, so the marker below always has somewhere to land.
         ensure_seat_dirs(&self.seat_root, name)?;
@@ -528,33 +514,9 @@ impl<R: ContainerRunner> OpenCodeSeatLifecycle<R> {
     /// unset, or Docker fails.
     pub fn stop(&self, reference: &str, force: bool) -> Result<SeatStatus> {
         let name = validate_seat_name(reference)?;
-        let container = container_name(name);
-        if let Some(state) = self.runner.inspect(&container)? {
-            if !force && state.running && self.runner.has_active_exec(&container)? {
-                bail!(
-                    "seat {name:?} has an in-flight `docker exec` (an active OpenCode step); \
-                     refusing to stop it. Wait for it to finish, or pass --force"
-                );
-            }
-            self.runner.stop_and_remove(&container, STOP_GRACE)?;
-        }
+        seat::stop_container(&self.runner, &KIND, name, &container_name(name), force)?;
         self.status(name)
     }
-}
-
-fn check_workspace_match(name: &str, state: &ContainerState, requested: &Path) -> Result<()> {
-    if let Some(existing) = &state.workspace {
-        if existing != requested {
-            bail!(
-                "seat {name:?} is already running with workspace {} mounted; stop it first \
-                 (`loom-daemon accounts session stop {name} --provider opencode`) before starting \
-                 it against a different workspace ({})",
-                existing.display(),
-                requested.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Create the seat's directory tree (owner-only) and return the mounted

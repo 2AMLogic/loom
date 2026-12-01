@@ -1,4 +1,6 @@
+use super::super::session_lifecycle::ContainerState;
 use super::*;
+use anyhow::bail;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -292,6 +294,25 @@ fn a_different_workspace_than_the_running_seat_is_refused() {
         .seed("loom-claude-session-alice", true, Path::new("/elsewhere"));
     let error = lifecycle.start("alice", None).unwrap_err().to_string();
     assert!(error.contains("/elsewhere"), "{error}");
+}
+
+#[test]
+fn a_crash_looping_seat_is_never_reused() {
+    let (workspace, root) = fixture(&["alice"]);
+    let lifecycle = lifecycle(workspace.path(), root.path(), None);
+    lifecycle.start("alice", None).unwrap();
+    // Docker reports `Running=true, Restarting=true` while it backs off a
+    // crashed container, and a runner is free to surface that pair as-is.
+    let mut containers = lifecycle.runner.containers.lock().unwrap();
+    let state = containers.get_mut("loom-claude-session-alice").unwrap();
+    state.running = true;
+    state.restarting = true;
+    drop(containers);
+    let error = lifecycle.start("alice", None).unwrap_err().to_string();
+    assert!(error.contains("restarting"), "{error}");
+    assert!(error.contains("--provider claude --force"), "{error}");
+    assert!(lifecycle.runner.starts.lock().unwrap().is_empty());
+    assert_eq!(lifecycle.runner.creates.lock().unwrap().len(), 1);
 }
 
 #[test]

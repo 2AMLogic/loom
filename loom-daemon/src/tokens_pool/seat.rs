@@ -3,8 +3,11 @@
 //! ([`super::opencode_seat`], #14370). A kind keeps its own public surface —
 //! container-name prefix, mounted paths, `docker run` argv, lifecycle type —
 //! and delegates what every kind does the same way here, so a third kind
-//! (#16152) adds its own binding and never a third copy (issue #16155).
-//! What differs between kinds is data: a [`SeatKind`].
+//! (#16152) adds its own binding and never a third copy (issue #16155):
+//! resolving the seat-state root, laying out a seat's owner-only directories,
+//! refusing mounts that would expose a pool or another seat, and the
+//! inspect → reuse / resume / create → stop container lifecycle. What differs
+//! between kinds is data: a [`SeatKind`].
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +15,8 @@ use anyhow::{bail, Context, Result};
 
 use super::session_image::ExtraMount;
 use super::session_lifecycle::{
-    is_session_managed, resolve_host_session_mounts, ProcessContainerRunner,
+    is_session_managed, resolve_host_session_mounts, ContainerRunner, ContainerState,
+    ProcessContainerRunner, STOP_GRACE,
 };
 
 /// Container label naming the runtime a session container serves. One label
@@ -25,9 +29,13 @@ pub const RUNTIME_LABEL: &str = "loom.session-runtime";
 pub const CONTAINMENT_LABEL: &str = "loom.containment";
 
 /// What one seat kind supplies to the shared helpers: the words its refusals
-/// use, and how strictly its mount check shields token-pool paths.
+/// and recreate instructions use, and how strictly its mount check shields
+/// token-pool paths.
 #[derive(Debug, Clone, Copy)]
 pub struct SeatKind {
+    /// The runtime: the `--provider` value of every recreate instruction
+    /// (`claude`, `opencode`).
+    pub runtime: &'static str,
     /// How a refusal names the seat kind (`Claude`, `OpenCode`).
     pub label: &'static str,
     /// How a refusal names the pools a mount must never overlap (`the token
@@ -181,6 +189,93 @@ fn shielded_pools(workspace: &Path, kind: &SeatKind) -> Vec<PathBuf> {
         .chain(crate::api_keys_pool::paths::shared_api_keys_dir().filter(|path| path.exists()))
         .map(|path| normalize_path(&path))
         .collect()
+}
+
+/// The container half of a seat's `start`, shared by every kind: reuse a
+/// running seat, refuse one that is crash-looping or runs against another
+/// workspace, resume a stopped one, and only when no container exists run
+/// `create` — the kind's own image verification and create.
+///
+/// # Errors
+/// The container is crash-looping or runs against another workspace, Docker
+/// fails, or `create` does.
+pub fn start_container<R: ContainerRunner + ?Sized>(
+    runner: &R,
+    kind: &SeatKind,
+    name: &str,
+    container: &str,
+    requested: &Path,
+    create: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match runner.inspect(container)? {
+        // Checked before `running`: Docker reports `Running=true,
+        // Restarting=true` while it backs off a crashed container, and a
+        // runner is free to surface that pair as-is.
+        Some(state) if state.restarting => bail!(
+            "seat {name:?} ({container}) is restarting — Docker is backing off before \
+             restarting a crashed container. Recreate it: `loom-daemon accounts session \
+             stop {name} --provider {} --force`, then start it again",
+            kind.runtime
+        ),
+        Some(state) if state.running => check_workspace_match(kind, name, &state, requested)?,
+        Some(state) => {
+            check_workspace_match(kind, name, &state, requested)?;
+            runner.start_existing(container)?;
+        }
+        None => create()?,
+    }
+    Ok(())
+}
+
+/// Refuse a seat whose container was created against another workspace: a
+/// bind mount cannot change without recreating the container.
+fn check_workspace_match(
+    kind: &SeatKind,
+    name: &str,
+    state: &ContainerState,
+    requested: &Path,
+) -> Result<()> {
+    if let Some(existing) = &state.workspace {
+        if existing != requested {
+            bail!(
+                "seat {name:?} is already running with workspace {} mounted; stop it first \
+                 (`loom-daemon accounts session stop {name} --provider {}`) before starting \
+                 it against a different workspace ({})",
+                existing.display(),
+                kind.runtime,
+                requested.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The container half of a seat's `stop`, shared by every kind: `docker stop`
+/// then `rm`, refusing an in-flight `docker exec` unless `force` — the
+/// restart-safety contract never SIGKILLs active work. The seat stays
+/// registered and its state directories are kept: a later `start` resumes
+/// the same login.
+///
+/// # Errors
+/// An exec is in flight and `force` is unset, or Docker fails.
+pub fn stop_container<R: ContainerRunner + ?Sized>(
+    runner: &R,
+    kind: &SeatKind,
+    name: &str,
+    container: &str,
+    force: bool,
+) -> Result<()> {
+    if let Some(state) = runner.inspect(container)? {
+        if !force && state.running && runner.has_active_exec(container)? {
+            bail!(
+                "seat {name:?} has an in-flight `docker exec` (an active {} step); \
+                 refusing to stop it. Wait for it to finish, or pass --force",
+                kind.label
+            );
+        }
+        runner.stop_and_remove(container, STOP_GRACE)?;
+    }
+    Ok(())
 }
 
 /// The real-`docker` create pipeline shared by every kind: resolve the host
