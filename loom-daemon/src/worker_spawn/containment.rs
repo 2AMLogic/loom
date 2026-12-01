@@ -184,7 +184,13 @@ fn resolve_cpus(config: &Value) -> Option<String> {
 /// across in-flight sweeps exactly the way `lib/memory-budget.sh` does for the
 /// Claude path. Always applied: an unconfigured memory cap is the
 /// "one runaway sweep starves the host" gap #7430 exists to close.
-fn resolve_memory(config: &Value) -> Option<String> {
+///
+/// Also the rule every session container is created under (issue #16274):
+/// `crate::tokens_pool::session_lifecycle::session_memory_limit` calls it
+/// directly, so a long-lived Codex, Claude or OpenCode session gets the same
+/// cap and honours the same env/config overrides — there is no second sizing
+/// rule for sessions.
+pub(crate) fn resolve_memory(config: &Value) -> Option<String> {
     if let Some(explicit) = env_nonempty("LOOM_SWEEP_CONTAINER_MEMORY")
         .or_else(|| config_str(config, "/runtimes/containment/memory"))
     {
