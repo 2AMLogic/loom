@@ -118,6 +118,7 @@ paginate=0
 method=""
 jq_expr=""
 input_file=""
+allow_esc=0
 endpoint=""
 fields=()
 
@@ -125,6 +126,14 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --paginate)
             paginate=1
+            shift
+            ;;
+        --allow-escape-sequences)
+            if [[ -f "$state_dir/old_gh" ]]; then
+                echo "unknown flag: --allow-escape-sequences" >&2
+                exit 1
+            fi
+            allow_esc=1
             shift
             ;;
         -X | --method)
@@ -225,6 +234,11 @@ case "$method:$endpoint" in
             exit 1
         fi
         if [[ -f "$state_dir/job_${job_id}.log" ]]; then
+            # Real gh refuses a body with ESC bytes unless the flag is given.
+            if [[ "$allow_esc" -eq 0 ]] && grep -qa $'\033' "$state_dir/job_${job_id}.log"; then
+                echo "refusing to emit terminal escape sequences; use --allow-escape-sequences" >&2
+                exit 1
+            fi
             cat "$state_dir/job_${job_id}.log"
         fi
         ;;
@@ -450,6 +464,27 @@ assert_eq 0 "$rc" "T8: exits 0 even when job logs cannot be read"
 assert_eq 1 "$(wc -l <"$CASE_DIR/created_issues.jsonl" | tr -d ' ')" "T8: still opens tracking issue"
 t8_body="$(jq -r '.body' "$CASE_DIR/created_issues.jsonl")"
 assert_contains "$t8_body" "https://github.com/owner/repo/actions/runs/507" "T8: still includes run URL"
+
+echo ""
+
+# ---------------------------------------------------------------------------
+# T8b/T8c: log containing ESC bytes (gh refuses without the flag); old gh fallback
+# ---------------------------------------------------------------------------
+echo "T8b: escape-bearing log still yields the ERROR line, ANSI stripped"
+setup_case t8b
+printf '2026-11-30T23:07:12.4567890Z \033[31;1mERROR: the publisher refused the bump: HTTP 403\033[0m\n' >"$CASE_DIR/job_1002.log"
+rc=0; run_script push 508 >/dev/null 2>&1 || rc=$?
+assert_eq 0 "$rc" "T8b: exits 0"
+t8b_body="$(jq -r '.body' "$CASE_DIR/created_issues.jsonl")"
+assert_contains "$t8b_body" "ERROR: the publisher refused the bump: HTTP 403" "T8b: error line reaches the issue body"
+assert_eq 0 "$(printf '%s' "$t8b_body" | grep -ac $'\033' || true)" "T8b: body has no raw ESC"
+
+echo "T8c: old gh without the flag degrades safely (issue still filed)"
+setup_case t8c
+touch "$CASE_DIR/old_gh"
+rc=0; run_script push 509 >/dev/null 2>&1 || rc=$?
+assert_eq 0 "$rc" "T8c: exits 0"
+assert_eq 1 "$(wc -l <"$CASE_DIR/created_issues.jsonl" | tr -d ' ')" "T8c: still opens tracking issue"
 
 echo ""
 
