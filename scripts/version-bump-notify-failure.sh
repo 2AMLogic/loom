@@ -146,9 +146,9 @@ else
 
     jq -n \
         --arg title "$TITLE" \
-        --arg label "$TRACKING_LABEL" \
+        --arg tracking_label "$TRACKING_LABEL" \
         --arg body "$body" \
-        '{title: $title, labels: [$label], body: $body}' >"$payload"
+        '{title: $title, labels: [$tracking_label], body: $body}' >"$payload"
 
     new_number="$(gh api -X POST "repos/${REPO}/issues" --input "$payload" --jq '.number')"
     echo "Opened failure tracking issue #${new_number}"
