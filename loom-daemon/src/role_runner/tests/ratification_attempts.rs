@@ -150,6 +150,9 @@ fn counts_toward_cap_table() {
         (OutputMissing, None, true, Backoff::None),
         (VerdictInvalid, None, true, Backoff::None),
         (VerdictPlaceholder, None, true, Backoff::None),
+        // A review too long to post whole will likely come back the same way
+        // at the same head (#16143): counted, so the re-review loop is bounded.
+        (VerdictTooLong, None, true, Backoff::None),
         (PreLaunchFailed, Some(AttemptFailure::Pin), false, Backoff::Pin),
         (PreLaunchFailed, Some(AttemptFailure::PreLaunch), false, Backoff::Key),
         (InvocationFailed, Some(AttemptFailure::Rolled), false, Backoff::None),

@@ -18,11 +18,15 @@
 //!
 //! The account, terminal record and the sandbox hold's evidence — the
 //! refusal that arms a seat, the command that releases it — come from the
-//! same bounded tick section. The sweep path uses the same account and
-//! terminal-record parsers, and arms and releases the seat hold at its own
-//! seam the same way (`sweep_registry::provider_health_feedback`).
+//! same bounded tick section, read with the same parsers the sweep path uses;
+//! the validate-then-write core (including the per-seat sandbox hold,
+//! #14455/#14500) is that path's own —
+//! `sweep_registry::apply_codex_terminal_feedback` (#15824).
 
 use super::*;
+// Consumed by the sibling test module only (#15824 moved the validate-then-
+// write core, the production user, into `sweep_registry`).
+#[cfg(test)]
 use crate::tokens_pool::{self, AccountId, AccountProvider};
 
 /// After a role tick exits, feed its own retained log back into the health
@@ -87,97 +91,15 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     let Some(result) = sweep_registry::parse_terminal_result_in(region) else {
         return;
     };
-    if result.provider != AccountProvider::Codex
-        || result.account != expected_account
-        || exit_code.is_some_and(|code| code != result.exit_code)
-    {
-        log::warn!(
-            "role_runner: ignored mismatched Codex terminal feedback for role={}",
-            admission.role
-        );
-        return;
-    }
-    // #14121: a v3 terminal record names the pinned model the adapter dropped
-    // before exec (spawn-codex.sh's ChatGPT-plan guard). Surface it here so a
-    // configured-but-ignored model is visible in the daemon log without
-    // reading the adapter's own WARN lines.
-    if let Some(requested) = &result.requested_model {
-        log::warn!(
-            "role_runner: spawn-codex dropped the pinned model '{requested}' before exec (issue #14121); the step ran on the profile's default model"
-        );
-    }
-    // #14141: a v4 record names the effort and service tier the adapter
-    // actually applied; log them so a configured-but-ignored speed setting is
-    // visible next to the account-health outcome. Informational only.
-    if result.effort.is_some() || result.tier.is_some() {
-        log::info!(
-            "role_runner: spawn-codex applied effort={} tier={} for role={}",
-            result.effort.as_deref().unwrap_or("none"),
-            result.tier.as_deref().unwrap_or("none"),
-            admission.role
-        );
-    }
-    let id = AccountId {
-        provider: result.provider,
-        name: result.account,
-    };
-    // #8539: the provider's own reset horizon, when its refusal named one —
-    // the same gate the sweep path applies, from the one function that owns it.
-    let reset_at = tokens_pool::codex_reset::exhaustion_reset_horizon_in(region, result.category);
-    // #14455/#14500: a sandbox that ran nothing holds THIS seat, as a sweep's
-    // does — not the account's credentials. The host-wide hold `sandbox_noop`
-    // arms only routes the preference walk, which a Codex-pinned role never
-    // reaches, so without the seat hold its next tick could draw the same
-    // broken seat again. The next draw passes the seat over (in-process walk
-    // and the `tokens select` child alike, through the shared profile) until
-    // the hold ages out, a tick on it succeeds, or an operator restarts its
-    // session. `id` is the account the guards above verified, so a stale or
-    // mismatched record can never hold a seat this tick did not use.
-    if result.category == tokens_pool::TerminalClassification::SandboxUnavailable {
-        let secs = crate::runtime_preference::sandbox_hold::hold_secs();
-        let now = crate::script_helpers::now_epoch_secs();
-        match tokens_pool::sandbox_seat_hold::hold_seat(workspace_root, &id, secs, now) {
-            Ok(true) => log::warn!(
-                "role_runner: role={} ran no tool call on Codex seat {}: sandbox unavailable, \
-                 seat held {secs}s (#14455)",
-                admission.role,
-                id.name
-            ),
-            Ok(false) => {}
-            Err(error) => log::warn!(
-                "role_runner: failed to hold Codex seat {} after role={}'s sandbox refused every \
-                 command: {error} (#14455)",
-                id.name,
-                admission.role
-            ),
-        }
-    }
-    tokens_pool::sandbox_seat_hold::observe_terminal(workspace_root, &id, result.category, region);
-    // #9013 item 4: captured *before* the persist call — see
-    // `pool_marks::record_codex` for why the sticky `ReauthRequired` hold
-    // makes this ordering matter.
-    let already_reauth_required = tokens_pool::account_health(workspace_root, &id)
-        .ok()
-        .flatten()
-        .is_some_and(|health| health.reason == tokens_pool::HealthReason::ReauthRequired);
-    match tokens_pool::record_terminal_for_model_with_reset(
+    sweep_registry::apply_codex_terminal_feedback(
         workspace_root,
-        &id,
-        result.category,
-        result.model.as_deref(),
-        reset_at,
-        "spawn-codex:v1",
-    ) {
-        // #8931: the reason-classified mark, emitted only once persisted.
-        Ok(()) => crate::observability::ops::pool_marks::record_codex(
-            result.category,
-            already_reauth_required,
-        ),
-        Err(error) => log::warn!(
-            "role_runner: failed to persist Codex terminal feedback for role={}: {error}",
-            admission.role
-        ),
-    }
+        &result,
+        region,
+        &expected_account,
+        exit_code,
+        "role_runner",
+        &format!("role={}", admission.role),
+    );
 }
 
 /// The native-runtime half (#8424 item 1): ingest this tick's own region of

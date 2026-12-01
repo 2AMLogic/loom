@@ -401,6 +401,9 @@ fn every_exclusion_maps_to_a_skip_reason() {
     use crate::work_finder::step_item::PassReason as P;
     let map = PickSkipReason::from_exclusion;
     assert_eq!(map(Exclusion::PoolExhausted), PickSkipReason::Quota);
+    // #16248: a host-affinity skip is the `host_constraint` the retired
+    // finder's queue rows already carried.
+    assert_eq!(map(Exclusion::HostConstraint), PickSkipReason::HostConstraint);
     assert_eq!(map(Exclusion::BuildBackoff), PickSkipReason::Backoff);
     assert_eq!(map(Exclusion::Pass(P::Claimed)), PickSkipReason::InFlight);
     assert_eq!(map(Exclusion::Pass(P::Operator)), PickSkipReason::OperatorHold);

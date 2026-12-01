@@ -314,9 +314,15 @@ assert_doc_contains "$JUDGE_MD" \
 
 echo
 echo "--- Load gate (#15236): role prompts keep the decision point, the siblings hold the bodies ---"
+# A column-0 definition, not any mention: #16205's absent-sibling rule (pinned
+# at the end of this suite) names `docs_only_fast_path_plan_check() {` as the
+# needle to grep for in a pre-#15236 consumer's installed copy, so a
+# fixed-string lack here would reject the very rule that pin requires. Every
+# extraction helper in this suite anchors on `^fn() {`, so that is the shape
+# an inlined body has.
 for fn in docs_only_fast_path_check docs_only_fast_path_closing_check docs_only_fast_path_plan_check; do
-    assert_doc_lacks "$JUDGE_PROMPT_MD" "${fn}() {" "judge.md no longer carries ${fn}() inline"
-    assert_doc_lacks "$CHAMPION_PROMPT_MD" "${fn}() {" "champion-pr-merge.md no longer carries ${fn}() inline"
+    assert_no_grep "^${fn}\(\) \{" "$JUDGE_PROMPT_MD" "judge.md no longer defines ${fn}() inline"
+    assert_no_grep "^${fn}\(\) \{" "$CHAMPION_PROMPT_MD" "champion-pr-merge.md no longer defines ${fn}() inline"
 done
 assert_doc_lacks "$JUDGE_PROMPT_MD" "docs_only_fast_path_worklog_check() {" \
     "judge.md no longer carries docs_only_fast_path_worklog_check() inline"
@@ -1248,6 +1254,99 @@ assert_eq "$(plan_fn_block "$JUDGE_MD" | grep -v '^[[:space:]]*#')" \
 # above).
 assert_eq "$(plan_fn_block "$JUDGE_MD")" "$(plan_fn_block "$JUDGE_SKILL_MD")" \
     "judge-docs-only-fast-path.md and its SKILL.md ship a byte-identical plan-body gate (#15220)"
+
+echo
+echo "--- Absent sibling (#16205): a pre-#15236 consumer gets a version-aware reason, never ELIGIBLE ---"
+
+# The rule lives at the LOAD SITE (the role prompts), not in the sibling. A
+# Judge dispatched from a post-#15307 judge.md onto a consumer whose installed
+# tree still inlines the checks never reaches the sibling, so a reason placed
+# there (#15766's stale-Guide text) cannot be seen; the prompt must say what
+# an absent sibling means. Pin the probe needle, the version-aware reason with
+# its resync remedy, the plain wording kept for a genuinely missing file, and
+# the fail-closed continuation — in both prompts.
+ABSENT_SIBLING_REASON="installed surfaces predate #15236 (fast path still inlined in this repo's prompt)"
+ABSENT_SIBLING_RESYNC='./.loom/scripts/resync-installed.sh'
+
+absent_sibling_block() {
+    # The "**Sibling absent (#16205).**" paragraph through its closing line
+    # ("... only.") — the region the role prompts own.
+    awk '/^\*\*Sibling absent \(#16205\)\.\*\*/{p=1} p{print} p && /only\.$/{exit}' "$1"
+}
+
+# The region must exist before any block-scoped pin runs — otherwise the
+# `assert_not_contains` pins below pass vacuously on an empty string.
+JUDGE_ABSENT_BLOCK="$(absent_sibling_block "$JUDGE_PROMPT_MD")"
+CHAMPION_ABSENT_BLOCK="$(absent_sibling_block "$CHAMPION_PROMPT_MD")"
+[[ -n "$JUDGE_ABSENT_BLOCK" ]] || { echo "FATAL: judge.md carries no '**Sibling absent (#16205).**' rule"; exit 1; }
+[[ -n "$CHAMPION_ABSENT_BLOCK" ]] || { echo "FATAL: champion-pr-merge.md carries no '**Sibling absent (#16205).**' rule"; exit 1; }
+
+for prompt in "$JUDGE_PROMPT_MD" "$CHAMPION_PROMPT_MD"; do
+    name="$(basename "$prompt")"
+    assert_doc_contains "$prompt" 'docs_only_fast_path_plan_check() {' \
+        "$name absent-sibling rule names the pre-#15236 probe needle"
+    assert_doc_contains "$prompt" "$ABSENT_SIBLING_REASON" \
+        "$name absent-sibling rule reports the version skew by name"
+    assert_doc_contains "$prompt" "$ABSENT_SIBLING_RESYNC" \
+        "$name absent-sibling reason names the resync remedy"
+    assert_doc_contains "$prompt" 'genuinely missing file' \
+        "$name absent-sibling rule keeps the plain wording when nothing is inlined either"
+done
+
+# Reason and remedy as ONE quotable string on one line, per surface: prose
+# with a backticked path for Judge, a bash assignment (no backticks inside
+# the value) for Champion.
+assert_doc_contains "$JUDGE_PROMPT_MD" \
+    "$ABSENT_SIBLING_REASON; run \`$ABSENT_SIBLING_RESYNC\`" \
+    "judge.md states the version-aware reason and remedy as one quotable string"
+assert_doc_contains "$CHAMPION_PROMPT_MD" \
+    "FAST_PATH_RESULT=\"NOT ELIGIBLE: $ABSENT_SIBLING_REASON; run $ABSENT_SIBLING_RESYNC\"" \
+    "champion-pr-merge.md states the version-aware reason and remedy as one FAST_PATH_RESULT value"
+
+# The "absent too" branch keeps today's wording, scoped to the rule's region.
+assert_contains "$JUDGE_ABSENT_BLOCK" \
+    '`judge-docs-only-fast-path.md` isn'"'"'t installed in this repo' \
+    "judge.md absent-sibling rule keeps the not-installed wording for a genuinely missing sibling"
+assert_contains "$CHAMPION_ABSENT_BLOCK" 'keep the default' \
+    "champion-pr-merge.md absent-sibling rule keeps the fail-closed default for a genuinely missing sibling"
+
+# Each branch ends in the fail-closed continuation, never an approval.
+assert_doc_contains "$JUDGE_PROMPT_MD" 'and continue with the full evaluation' \
+    "judge.md absent-sibling branch ends in the full evaluation, never an approval"
+assert_doc_contains "$JUDGE_PROMPT_MD" 'there is no fast path in this pass' \
+    "judge.md absent-sibling branch states there is no fast path"
+assert_doc_contains "$CHAMPION_PROMPT_MD" 'fall through to the standing-authorization check below' \
+    "champion-pr-merge.md absent-sibling branch falls through, never approves"
+
+# No path from an absent sibling to ELIGIBLE: the probe changes the reason
+# text only, so the rule's region must never carry an ELIGIBLE assignment.
+assert_not_contains "$JUDGE_ABSENT_BLOCK" 'ELIGIBILITY="ELIGIBLE"' \
+    "judge.md absent-sibling rule never assigns ELIGIBILITY=ELIGIBLE"
+assert_not_contains "$CHAMPION_ABSENT_BLOCK" 'FAST_PATH_RESULT="ELIGIBLE"' \
+    "champion-pr-merge.md absent-sibling rule never assigns FAST_PATH_RESULT=ELIGIBLE"
+
+# The judge SKILL copy (Codex runtime) ships the same rule byte-identical —
+# the lockstep the gated sibling already keeps (#15048). Mirror of the
+# PROMPT_DIR probe above (#6725).
+if [[ -d "$SCRIPTS_DIR/../../.claude/commands/loom" ]]; then
+    JUDGE_SKILL_PROMPT_MD="$SCRIPTS_DIR/../../.agents/skills/loom-judge/SKILL.md"
+    CHAMPION_SKILL_PROMPT_MD="$SCRIPTS_DIR/../../.agents/skills/loom-champion/SKILL.md"
+else
+    JUDGE_SKILL_PROMPT_MD="$SCRIPTS_DIR/../.agents/skills/loom-judge/SKILL.md"
+    CHAMPION_SKILL_PROMPT_MD="$SCRIPTS_DIR/../.agents/skills/loom-champion/SKILL.md"
+fi
+assert_doc_contains "$JUDGE_SKILL_PROMPT_MD" "$ABSENT_SIBLING_REASON" \
+    "loom-judge/SKILL.md absent-sibling rule reports the version skew by name"
+assert_eq "$(absent_sibling_block "$JUDGE_PROMPT_MD")" "$(absent_sibling_block "$JUDGE_SKILL_PROMPT_MD")" \
+    "judge.md and loom-judge/SKILL.md ship a byte-identical absent-sibling rule (#16205)"
+
+# The champion SKILL carries no load-gate table today, so champion-pr-merge.md
+# is the rule's only Champion surface. Should it ever name the sibling, it
+# becomes a load site too and must carry the rule (forward-compatible mirror).
+if grep -qF 'champion-docs-only-fast-path' "$CHAMPION_SKILL_PROMPT_MD"; then
+    assert_doc_contains "$CHAMPION_SKILL_PROMPT_MD" "$ABSENT_SIBLING_REASON" \
+        "loom-champion/SKILL.md names the sibling, so it carries the absent-sibling rule too"
+fi
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"
