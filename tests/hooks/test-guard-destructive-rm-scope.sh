@@ -359,6 +359,63 @@ assert_allow "rmScope default (#15221, out-of-scope pin): then-opener rm still a
 assert_allow "rmScope default (#15221, out-of-scope pin): do-opener rm still allows today (#9323 family)" \
     'for d in a b; do rm -rf "$d"; done' "$REPO_ROOT"
 
+# ---- #15246: the function-definition header must also be recognised when
+# ---- the parens are spaced (`name ( ) {`, the spelling POSIX's own grammar
+# ---- uses) and when the name holds a char outside the old allowlist (`!`,
+# ---- `[`, `#`, `*`, `^`). The `\(\)` literal plus the name allowlist left
+# ---- these eight spellings invisible to the scan: an rm that is the only
+# ---- statement of such a body allowed where the identical top-level rm
+# ---- denied. The header patterns now take any separator-free name and `( )`
+# ---- with whitespace, so each row denies like its top-level twin. All eight
+# ---- are valid bash 5.2 and delete when run. (`probe=x()` / `probe<>()` are
+# ---- not valid bash and are deliberately not asserted.)
+assert_deny_reason_matches "rmScope default (#15246): spaced parens, name ( ) { rm … } denies unresolved-var" \
+    'probe ( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): wide-spaced parens, name (  ) { rm … } denies unresolved-var" \
+    'probe (  ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): function keyword + spaced parens denies unresolved-var" \
+    'function probe( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bang in bash function name probe!() denies unresolved-var" \
+    'probe!() { rm -f "$NOPE/.p"; }; probe!' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bracket in bash function name probe[1]() denies unresolved-var" \
+    'probe[1]() { rm -f "$NOPE/.p"; }; probe[1]' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): glob char in bash function name pro*be() denies unresolved-var" \
+    'pro*be() { rm -f "$NOPE/.p"; }; pro*be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): caret in bash function name pro^be() denies unresolved-var" \
+    'pro^be() { rm -f "$NOPE/.p"; }; pro^be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): hash inside bash function name probe#x() denies unresolved-var" \
+    'probe#x() { rm -f "$NOPE/.p"; }; probe#x' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# The stripped name is also the fn_tok[] key for the call-site replay
+# (#15221): a relative operand in these definitions resolves at the directory
+# of the CALL only when the header strip extracted the name itself.
+assert_deny_reason_matches "#15246: spaced-paren function called under /usr resolves its relative operand there" \
+    'cd /usr && finish ( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: function keyword + spaced parens, called under /usr resolves there" \
+    'cd /usr && function finish( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: bracketed bash name called under /usr resolves its relative operand there" \
+    'cd /usr && probe[1]() ( rm -f local-note ) && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the widened patterns still strip only OPENERS — a literal in-scope
+# target in the body allows, the same-command mktemp fast path (#6520) still
+# resolves, a word that merely contains rm stays invisible, and `((` is never
+# a header or a subshell opener.
+assert_allow "rmScope default (#15246): function-body rm on literal ephemeral path allows" \
+    'probe() { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): echo rm inside a function body stays invisible" \
+    'probe() { echo rm -f "$NOPE/x"; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): (( arithmetic )) is not a header or a subshell opener" \
+    'x=1; (( x++ )); rm -f /tmp/x/foo' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): spaced-paren function-body rm on literal ephemeral path allows" \
+    'probe ( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): non-allowlisted name function-body rm on literal ephemeral path allows" \
+    'probe[1]() { rm -f /tmp/x/foo; }; probe[1]' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): function keyword + spaced parens body rm on literal ephemeral path allows" \
+    'function probe( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow_env "rmScope repo (#15246): spaced-paren function-body rm on same-command mktemp -d var still allows (#6520)" \
+    "LOOM_RM_SCOPE=repo" 'D=$(mktemp -d); finish ( ) { rm -rf "$D"; }; finish' "$REPO_ROOT"
+# The opt-out stays byte-for-byte permissive for the newly visible shapes.
+assert_allow_env "rmScope off (#15246): spaced-paren function-body unresolved rm allowed (unresolved-var check does not apply)" \
+    "LOOM_RM_SCOPE=off" 'probe ( ) { rm -f "$NOPE/.p"; }; probe' "$REPO_ROOT"
+
 # ---- Same-command mktemp resolution (#6520) — a NARROW escape hatch inside
 # ---- the unresolved-var branch above: when the rm target variable is
 # ---- assigned earlier in the SAME command via the plain, default-rooted
