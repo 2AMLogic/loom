@@ -515,6 +515,7 @@ mod tests {
         assert_eq!(values(&d, "Restart"), ["always"]);
         assert_eq!(values(&d, "RestartSec"), ["5"]);
         assert_eq!(values(&d, "OOMPolicy"), ["continue"]);
+        assert_eq!(values(&d, "OOMScoreAdjust"), ["100"]);
         assert_eq!(values(&d, "RestartPreventExitStatus"), ["", "1 79 130 143 SIGTERM SIGINT"]);
         assert_eq!(values(&d, "SuccessExitStatus"), ["", "143 130"]);
     }
