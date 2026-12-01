@@ -1111,7 +1111,7 @@ case "$*" in
   api*--include*) printf 'HTTP/2.0 200 OK\r\n\r\n'
     echo '[{{"number":99,"state":"open","labels":[{{"name":"loom:building"}}],"updated_at":"{now}"}}]' ;;
   *"issues/99 --jq .state"*) echo open ;;
-  *"issues/99 --jq"*) echo '["loom:building","loom:frozen"]' ;;
+  *"issues/99 --jq"*) echo '{{"labels":["loom:building","loom:frozen"],"body":""}}' ;;
 esac
 exit 0
 "#,
@@ -1127,7 +1127,7 @@ exit 0
     assert_eq!((checked, reclaimed), (1, 0), "a frozen skip is not a reclaim");
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(!gh_calls.contains("issue edit"), "{gh_calls}");
-    assert!(gh_calls.contains("issues/99 --jq [(.labels"), "the veto read ran: {gh_calls}");
+    assert!(gh_calls.contains("issues/99 --jq {labels"), "the veto read ran: {gh_calls}");
     let after = sweep_journal::load(&journal_path);
     assert!(sweep_journal::find(&after, &repo_str, 99).is_some());
 }
