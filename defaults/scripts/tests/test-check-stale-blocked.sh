@@ -79,7 +79,7 @@ assert_contains "$SRC" "LOOM_SCRIPT_HELPER_MISSING_RC=0" \
 ISOLATED="$WORKDIR/iso"
 mkdir -p "$ISOLATED/scripts/lib"
 cp "$SCRIPT" "$ISOLATED/scripts/"
-cp "$HELPERS_DIR/lib/locate-daemon-bin.sh" "$ISOLATED/scripts/lib/"
+cp "$HELPERS_DIR/lib/locate-daemon-bin.sh" "$HELPERS_DIR/lib/repo-root.sh" "$ISOLATED/scripts/lib/"
 rc=0
 out="$(env -u LOOM_DAEMON_SELF_BIN -u LOOM_DAEMON_BIN -u CARGO_TARGET_DIR \
        LOOM_DAEMON_BIN_DIR="$ISOLATED/nowhere" \
