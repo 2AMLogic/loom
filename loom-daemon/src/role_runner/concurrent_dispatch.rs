@@ -485,7 +485,7 @@ pub fn forge_queue_probe() -> QueueProbe {
     Arc::new(|root, labels| {
         let gh_bin = gate_gh_bin();
         for label in labels {
-            let rows = crate::forge_listing::list_issues_cached_as(
+            let listed = crate::forge_listing::list_issues_cached_as(
                 QUEUE_GATE_CALLER,
                 &gh_bin,
                 Some(root),
@@ -493,7 +493,18 @@ pub fn forge_queue_probe() -> QueueProbe {
                 label,
                 "open",
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+            let rows = match listed {
+                Ok(rows) => rows,
+                Err(e) => {
+                    // #16179: the failed read is named on the tick's
+                    // `pick.decision`; the caller still dispatches (fail open).
+                    crate::observability::pick_decision::record_gate_listing_failure(
+                        root, label, &e,
+                    );
+                    return Err(e);
+                }
+            };
             // The ledger wants the whole listing (it counts PR rows itself).
             demand::record_listing(demand::global(), root, label, &rows);
             crate::observability::pick_decision::record_gate_listing(root, label, &rows);

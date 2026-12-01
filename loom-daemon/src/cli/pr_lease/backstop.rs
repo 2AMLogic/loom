@@ -254,7 +254,8 @@ pub(crate) fn release_fields(
 /// exemption: a pass the role runner killed at its timeout ceiling spent the
 /// whole ceiling, and is exactly the re-run the backstop exists to bound.
 /// A pass that never reached a review (`seat_busy`, a rejected launch, an
-/// exhausted provider; [`crate::pr_lease_reap::reason_never_reviewed`]) is
+/// exhausted provider, a sandbox that refused every tool call (#16163);
+/// [`crate::pr_lease_reap::reason_never_reviewed`]) is
 /// not recorded (#14951): a runtime fault is not a no-change review.
 pub(crate) fn reaped_release_fields(
     role: Role,
@@ -668,9 +669,15 @@ mod tests {
 
     #[test]
     fn a_pass_that_never_reached_a_review_does_not_stamp_a_judge_no_verdict() {
-        use crate::pr_lease_reap::{REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED};
+        use crate::pr_lease_reap::{
+            REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+        };
         let waiting = ["loom:review-requested", "loom:reviewing"];
-        for reason in [REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED] {
+        for reason in [
+            REASON_LAUNCH_REJECTED,
+            REASON_PROVIDER_EXHAUSTED,
+            REASON_SANDBOX_UNAVAILABLE,
+        ] {
             assert_eq!(
                 reaped_release_fields(Role::Judge, state(&waiting), reason, None),
                 "",
