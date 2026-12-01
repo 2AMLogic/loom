@@ -629,6 +629,24 @@ pub(crate) fn bundled_runtime_manifest(runtime: &str) -> Option<&'static str> {
         .map(|(_, contents)| *contents)
 }
 
+/// Where a repo's role file `<file>` (e.g. `my-role.md` or `my-role.json`) may
+/// live, best first: the consumer-owned `.loom-project/roles/`, then the
+/// Loom-managed `.loom/roles/` (issue #16396).
+///
+/// A custom role belongs in `.loom-project/roles/`: `.loom/roles/` is a
+/// directory a linked install (epic #16387) replaces with a read-only symlink
+/// that cannot hold it. The managed location stays second so a repo that has
+/// not moved its roles yet keeps resolving, and "both present" is
+/// deterministic — the consumer-owned file wins. The same order serves every
+/// reader of a role file (the definition, its `suggestedModel`, its
+/// `toolPolicy`), so a migrated role cannot lose one of them.
+pub fn role_file_candidates(root: &Path, file: &str) -> [PathBuf; 2] {
+    [
+        root.join(".loom-project").join("roles").join(file),
+        root.join(".loom").join("roles").join(file),
+    ]
+}
+
 pub(crate) fn roots(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let installed = root.join(".loom");
     let defaults = root.join("defaults");

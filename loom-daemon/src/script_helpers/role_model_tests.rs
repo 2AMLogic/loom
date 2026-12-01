@@ -116,7 +116,7 @@ fn absent_model_on_matching_terminal_falls_through() {
 }
 
 // ---------------------------------------------------------------------
-// Tier 3: .loom/roles/<role>.json suggestedModel
+// Tier 3: .loom-project/roles/<role>.json, else .loom/roles/<role>.json
 // ---------------------------------------------------------------------
 
 #[test]
@@ -128,6 +128,38 @@ fn suggested_model_is_read_from_the_roles_json() {
     let resolved = resolve_role_model(&json!({}), &dir, "builder", None);
     assert_eq!(resolved.model.as_deref(), Some("opus"));
     assert_eq!(resolved.source, SOURCE_SUGGESTED);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// #16396: a custom role's JSON lives in the consumer-owned
+/// `.loom-project/roles/`, where a linked install cannot reach it, and must
+/// still supply its `suggestedModel` — with no `.loom/roles/` copy at all.
+#[test]
+fn suggested_model_is_read_from_the_project_roles_json() {
+    let dir = std::env::temp_dir().join(format!("rrm-project-{}", std::process::id()));
+    let roles = dir.join(".loom-project").join("roles");
+    fs::create_dir_all(&roles).unwrap();
+    fs::write(roles.join("my-role.json"), r#"{"suggestedModel":"sonnet"}"#).unwrap();
+
+    let resolved = resolve_role_model(&json!({}), &dir, "my-role", None);
+    assert_eq!(resolved.model.as_deref(), Some("sonnet"));
+    assert_eq!(resolved.source, SOURCE_SUGGESTED);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Both locations present is deterministic: the consumer-owned file wins, so
+/// a role migrated out of `.loom/roles/` resolves the same after a stray
+/// legacy copy reappears on a resync.
+#[test]
+fn project_roles_json_wins_over_a_legacy_loom_roles_copy() {
+    let dir = std::env::temp_dir().join(format!("rrm-both-{}", std::process::id()));
+    write_role_json(&dir, "my-role", Some("opus"));
+    let project = dir.join(".loom-project").join("roles");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("my-role.json"), r#"{"suggestedModel":"sonnet"}"#).unwrap();
+
+    let resolved = resolve_role_model(&json!({}), &dir, "my-role", None);
+    assert_eq!(resolved.model.as_deref(), Some("sonnet"));
     fs::remove_dir_all(&dir).ok();
 }
 

@@ -1245,8 +1245,10 @@ Environment Variables:
   LOOM_PRESERVE_WORKTREE            Disable cleanup-on-merge for all worktrees
 
 Project-Specific Hooks:
-  Create .loom/hooks/post-worktree.sh to run custom setup after worktree creation.
-  This file is NOT overwritten by Loom upgrades.
+  Create .loom-project/hooks/post-worktree.sh to run custom setup after worktree
+  creation. This file is NOT overwritten by Loom upgrades. The older
+  .loom/hooks/post-worktree.sh location still works; when both exist the
+  .loom-project/ copy runs (#16396).
 
   Declaring a repo-owned file under .loom/hooks/: no manifest entry, naming
   convention, or sentinel is required. Every uninstall/reinstall path
@@ -1277,7 +1279,7 @@ Project-Specific Hooks:
       pr-*)    ;;  # \$3 is a PR number
     esac
 
-  Example hook (.loom/hooks/post-worktree.sh):
+  Example hook (.loom-project/hooks/post-worktree.sh):
     #!/bin/bash
     cd "\$1"
     pnpm install  # or: lake exe cache get, pip install -e ., etc.
@@ -2131,10 +2133,22 @@ if _try_worktree_add; then
 
     # Run project-specific post-worktree hook if it exists
     # This allows projects to add custom setup steps (e.g., pnpm install, lake exe cache get)
-    # The hook is stored in .loom/hooks/ which is NOT overwritten by Loom upgrades
+    # The hook lives in the consumer-owned .loom-project/hooks/ (#16396), a
+    # directory a linked install never replaces. The legacy .loom/hooks/ path
+    # is honoured second, so a repo that has not moved its hook yet keeps
+    # working; when both exist the .loom-project/ copy wins and the other is
+    # named, so a stray legacy copy can never take effect unannounced.
     # Note: MAIN_WORKSPACE_DIR is already set by the submodule section above
-    POST_WORKTREE_HOOK="$MAIN_WORKSPACE_DIR/.loom/hooks/post-worktree.sh"
-    if [[ -x "$POST_WORKTREE_HOOK" ]]; then
+    POST_WORKTREE_HOOK=""
+    if [[ -x "$MAIN_WORKSPACE_DIR/.loom-project/hooks/post-worktree.sh" ]]; then
+        POST_WORKTREE_HOOK="$MAIN_WORKSPACE_DIR/.loom-project/hooks/post-worktree.sh"
+        if [[ -e "$MAIN_WORKSPACE_DIR/.loom/hooks/post-worktree.sh" ]]; then
+            print_warning "Both .loom-project/hooks/post-worktree.sh and .loom/hooks/post-worktree.sh exist; running the .loom-project/ copy. Remove the .loom/hooks/ copy once you have confirmed which one is right."
+        fi
+    elif [[ -x "$MAIN_WORKSPACE_DIR/.loom/hooks/post-worktree.sh" ]]; then
+        POST_WORKTREE_HOOK="$MAIN_WORKSPACE_DIR/.loom/hooks/post-worktree.sh"
+    fi
+    if [[ -n "$POST_WORKTREE_HOOK" ]]; then
         if [[ "$JSON_OUTPUT" != "true" ]]; then
             print_info "Running project-specific post-worktree hook..."
         fi

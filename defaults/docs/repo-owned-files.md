@@ -1,13 +1,60 @@
 # Repo-owned files inside `.loom/`
 
 `.loom/` is a Loom-managed tree, but it is not *exclusively* Loom's. Some of it
-is an **extension point**: `.loom/hooks/post-worktree.sh`, for example, is a
-file Loom never ships and always invokes (`worktree.sh` runs it after creating
-a worktree), so a repo that wants per-worktree setup is *expected* to add its
-own file there.
+is an **extension point**: a `post-worktree.sh` hook, for example, is a file
+Loom never ships and always invokes (`worktree.sh` runs it after creating a
+worktree), so a repo that wants per-worktree setup is *expected* to add its
+own.
 
 This page states the ownership rule the installer applies, and how a repo
 declares "this file is mine" so an upgrade cannot delete it.
+
+## Where a repo's own hooks and roles live: `.loom-project/`
+
+Since #16396 the home for a file the **repo** owns is the consumer-owned
+`.loom-project/` at the repo root — the same tier as
+`.loom-project/project.json` — not `.loom/`:
+
+| File | Home |
+|---|---|
+| A hook the repo writes (`post-worktree.sh`, a customized copy of `defaults/hooks/guard-readonly-dirs.sh.template`) | `.loom-project/hooks/<name>` |
+| A custom role and its metadata | `.loom-project/roles/<name>.md` / `<name>.json` |
+
+`.loom/hooks/` and `.loom/roles/` are directories a linked install (epic
+#16387) replaces with symlinks into a read-only tree, which cannot hold them.
+Every reader resolves the new location **first** and the legacy `.loom/` one
+second, so a repo that has not moved a file yet keeps working and "both
+present" is deterministic — the `.loom-project/` copy wins and, for
+`post-worktree.sh`, the other is named. The readers: `worktree.sh` and
+`pr-worktree.sh` (the `post-worktree.sh` lookup), `hook-wiring.sh` (a hook
+Loom does not ship, as its last rung before the deny — a shipped guard is
+always found in `.loom/hooks/` or at machine level first, so a `.loom-project/`
+file can never stand in for one), and the role resolvers (the definition, its
+`suggestedModel`, its `toolPolicy`).
+
+**Migration is automatic and idempotent.** `loom-daemon init` and
+`resync-installed.sh` move a repo-owned file they find in `.loom/hooks/` or
+`.loom/roles/` — a top-level file with no `defaults/` counterpart — to
+`.loom-project/`, and name each move. A second run has nothing to do. Nothing
+is ever overwritten: an identical copy already at the new location means the
+legacy one is dropped; a *different* one means both stay and the standoff is
+reported for the repo to settle. A symlinked managed directory is skipped
+whole.
+
+Two kinds are deliberately **left in place and reported**, because something
+is wired to that exact path and the install does not rewrite wiring:
+
+- a file **pinned** in `.loom/resync-ignore` — a pin is a per-path contract,
+  and whatever names the file would break if it moved; move it yourself, update
+  what names it, and drop the pin;
+- a hook a `.claude/settings.json` command **names by path** (the
+  readonly-dirs template wires its copy that way) — moving it would leave a
+  command pointing at nothing, a guard that silently stops firing.
+
+`.loom-project/` is not a resync surface: a move shows up as the repo's own
+change to commit. Under `resync-installed.sh --output`, the staged recipe's
+`git add --` allowlist includes exactly the paths that run moved (both halves
+of each move), and nothing else under `.loom-project/` is ever staged for you.
 
 ## The rule
 

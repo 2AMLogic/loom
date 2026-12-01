@@ -33,7 +33,174 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The managed directories that double as consumer extension points, so the
+/// repo-owned files inside them get a consumer-owned home (issue #16396).
+///
+/// `.loom/hooks/` holds the `post-worktree.sh` extension point `worktree.sh`
+/// runs and a customized copy of `guard-readonly-dirs.sh.template`; `.loom/roles/`
+/// holds custom roles. Both are directories a linked install (epic #16387)
+/// replaces with a symlink into a read-only tree, which cannot hold them.
+pub(crate) const PROJECT_OWNED_DIRS: &[&str] = &["hooks", "roles"];
+
+/// The consumer-owned home for `dir`: `<workspace>/.loom-project/<dir>/`.
+pub(crate) fn project_owned_dir(workspace: &Path, dir: &str) -> PathBuf {
+    workspace.join(".loom-project").join(dir)
+}
+
+/// What [`migrate_repo_owned_to_project`] did with one repo-owned file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Migrated {
+    /// The consumer-owned location held no copy, so the file was moved there.
+    Moved,
+    /// The consumer-owned location already held the same bytes; the legacy
+    /// copy was dropped so one file, not two, answers the resolvers.
+    Deduplicated,
+    /// The consumer-owned location holds DIFFERENT bytes. Both were kept and
+    /// nothing was overwritten: which one is right is the repo's call.
+    Conflict,
+    /// Left where it is, because the repo pinned that exact path in
+    /// `.loom/resync-ignore`. A pin is a per-path contract — "never overwrite
+    /// or delete THIS path" — and whatever wires the file by that name would
+    /// break if it moved; moving it is the repo's decision, not the install's.
+    KeptPinned,
+    /// Left where it is, because a `.claude/settings*.json` hook command still
+    /// names that path (the readonly-dirs template wires its copy that way).
+    /// Moving the file would leave a command pointing at nothing — a guard
+    /// that silently stops firing, the #5971 failure in a new costume.
+    KeptReferenced,
+}
+
+/// One migrated file: the repo-relative `from` and `to` paths and the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Migration {
+    pub from: String,
+    pub to: String,
+    pub outcome: Migrated,
+}
+
+/// Move the repo-owned files out of [`PROJECT_OWNED_DIRS`] into
+/// `.loom-project/<dir>/` (issue #16396), returning what was done.
+///
+/// A file is repo-owned here exactly when the clean sweep would PRESERVE it:
+/// the current `defaults/` tree does not ship it, and the previous install's
+/// `installed_files` does not attribute it to Loom. A shipped path is Loom's
+/// and stays; a manifest-listed path is Loom's to retire. Of the repo-owned
+/// files, two kinds are also left in place and only reported — a PINNED one
+/// ([`Migrated::KeptPinned`]) and one a `.claude/settings*.json` command still
+/// names ([`Migrated::KeptReferenced`]) — because both are wired to that exact
+/// path by something the install does not rewrite. Only top-level regular
+/// files are considered; subdirectories and symlinks are left alone.
+///
+/// Idempotent, and never overwrites: with no copy at the target the file is
+/// moved; with an identical copy the legacy file is dropped; with a differing
+/// copy both stay. A managed directory that is itself a symlink is skipped
+/// whole, because a linked directory is read-only and holds no repo files.
+pub(crate) fn migrate_repo_owned_to_project(
+    workspace: &Path,
+    defaults: &Path,
+    ownership: &OwnershipBoundary,
+) -> Result<Vec<Migration>, String> {
+    let mut out = Vec::new();
+    for dir in PROJECT_OWNED_DIRS {
+        let legacy_dir = workspace.join(".loom").join(dir);
+        let Ok(meta) = fs::symlink_metadata(&legacy_dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&legacy_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?;
+        let mut files: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !super::is_transient_artifact(name))
+            .collect();
+        files.sort();
+
+        for name in files {
+            if defaults.join(dir).join(&name).is_file() {
+                continue;
+            }
+            let from_rel = format!(".loom/{dir}/{name}");
+            let from = legacy_dir.join(&name);
+            let to = project_owned_dir(workspace, dir).join(&name);
+            let to_rel = format!(".loom-project/{dir}/{name}");
+            let kept = match ownership.classify(&from_rel, false) {
+                Ownership::Loom => continue,
+                Ownership::DeclaredRepoOwned => Some(Migrated::KeptPinned),
+                Ownership::Unknown if named_in_claude_settings(workspace, &from_rel) => {
+                    Some(Migrated::KeptReferenced)
+                }
+                Ownership::Unknown => None,
+            };
+            if let Some(outcome) = kept {
+                out.push(Migration {
+                    from: from_rel,
+                    to: to_rel,
+                    outcome,
+                });
+                continue;
+            }
+
+            let outcome = if !to.is_file() {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+                }
+                relocate(&from, &to)
+                    .map_err(|e| format!("Failed to move {} to {}: {e}", from_rel, to_rel))?;
+                Migrated::Moved
+            } else if same_bytes(&from, &to) {
+                fs::remove_file(&from)
+                    .map_err(|e| format!("Failed to remove duplicate {}: {e}", from_rel))?;
+                Migrated::Deduplicated
+            } else {
+                Migrated::Conflict
+            };
+            out.push(Migration {
+                from: from_rel,
+                to: to_rel,
+                outcome,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `rename(2)` keeps the mode and mtime a `git mv` would; a copy is the
+/// fallback for a `.loom-project/` on another filesystem.
+fn relocate(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    match (fs::read(a), fs::read(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a Claude Code settings file in the workspace names `rel`
+/// (e.g. `.loom/hooks/guard-readonly-dirs.sh`). A hook command is a shell
+/// string, so the honest test is the substring — the same one `hook_wiring`'s
+/// `is_wired` applies. Unreadable or absent files name nothing.
+fn named_in_claude_settings(workspace: &Path, rel: &str) -> bool {
+    ["settings.json", "settings.local.json"]
+        .into_iter()
+        .filter_map(|file| fs::read_to_string(workspace.join(".claude").join(file)).ok())
+        .any(|text| text.contains(rel))
+}
 
 /// What the clean sweep is allowed to do with one destination file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +394,262 @@ mod tests {
         let tmp = workspace_with(Some("hooks/guard-destructive.sh\n"), None);
         let boundary = OwnershipBoundary::load(tmp.path());
         assert_eq!(boundary.classify(".loom/hooks/guard-destructive.sh", true), Ownership::Loom);
+    }
+
+    // ---- Migration to `.loom-project/` (issue #16396) ----
+
+    use super::{migrate_repo_owned_to_project, Migrated, Migration};
+
+    /// A workspace whose `defaults/` ships `hooks/guard.sh` and `roles/builder.md`
+    /// (and nothing else), so every other top-level file in those two managed
+    /// directories is repo-owned.
+    fn workspace_with_shipped() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let defaults = ws.join("defaults");
+        fs::create_dir_all(defaults.join("hooks")).unwrap();
+        fs::create_dir_all(defaults.join("roles")).unwrap();
+        fs::write(defaults.join("hooks").join("guard.sh"), "shipped guard").unwrap();
+        fs::write(defaults.join("roles").join("builder.md"), "shipped role").unwrap();
+        fs::create_dir_all(ws.join(".loom").join("hooks")).unwrap();
+        fs::create_dir_all(ws.join(".loom").join("roles")).unwrap();
+        (tmp, defaults)
+    }
+
+    fn put(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn body(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn migrate(ws: &Path, defaults: &Path) -> Vec<Migration> {
+        migrate_repo_owned_to_project(ws, defaults, &OwnershipBoundary::load(ws)).unwrap()
+    }
+
+    #[test]
+    fn migration_moves_unshipped_hooks_and_roles_and_leaves_shipped_ones() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/guard.sh"), "old shipped bytes");
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "repo hook");
+        put(&ws.join(".loom/roles/builder.md"), "old shipped role");
+        put(&ws.join(".loom/roles/my-role.md"), "custom role");
+        put(&ws.join(".loom/roles/my-role.json"), r#"{"suggestedModel":"opus"}"#);
+        fs::create_dir_all(ws.join(".loom/hooks/tests")).unwrap();
+        put(&ws.join(".loom/hooks/tests/keep.sh"), "shipped test tree is a directory");
+
+        let done = migrate(ws, &defaults);
+
+        let sorted = |v: Vec<Migration>| {
+            let mut v = v;
+            v.sort_by(|a, b| a.from.cmp(&b.from));
+            v
+        };
+        assert_eq!(
+            sorted(done),
+            vec![
+                Migration {
+                    from: ".loom/hooks/post-worktree.sh".into(),
+                    to: ".loom-project/hooks/post-worktree.sh".into(),
+                    outcome: Migrated::Moved
+                },
+                Migration {
+                    from: ".loom/roles/my-role.json".into(),
+                    to: ".loom-project/roles/my-role.json".into(),
+                    outcome: Migrated::Moved
+                },
+                Migration {
+                    from: ".loom/roles/my-role.md".into(),
+                    to: ".loom-project/roles/my-role.md".into(),
+                    outcome: Migrated::Moved
+                },
+            ]
+        );
+        // Moved, byte for byte, and gone from the managed directory.
+        assert_eq!(body(&ws.join(".loom-project/hooks/post-worktree.sh")), "repo hook");
+        assert!(!ws.join(".loom/hooks/post-worktree.sh").exists());
+        assert_eq!(body(&ws.join(".loom-project/roles/my-role.md")), "custom role");
+        assert!(!ws.join(".loom/roles/my-role.md").exists());
+        // A shipped file is Loom's: untouched, wherever it lives.
+        assert_eq!(body(&ws.join(".loom/hooks/guard.sh")), "old shipped bytes");
+        assert_eq!(body(&ws.join(".loom/roles/builder.md")), "old shipped role");
+        assert!(!ws.join(".loom-project/hooks/guard.sh").exists());
+        assert!(!ws.join(".loom-project/roles/builder.md").exists());
+        // Subdirectories are not the migration's to walk.
+        assert_eq!(body(&ws.join(".loom/hooks/tests/keep.sh")), "shipped test tree is a directory");
+    }
+
+    #[test]
+    fn migration_keeps_its_mode_and_is_idempotent() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let hook = ws.join(".loom/hooks/post-worktree.sh");
+        put(&hook, "#!/bin/bash\necho hi\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(migrate(ws, &defaults).len(), 1);
+        let moved = ws.join(".loom-project/hooks/post-worktree.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&moved).unwrap().permissions().mode() & 0o111,
+                0o111,
+                "a hook must still be executable where the resolvers now look"
+            );
+        }
+
+        // Second run: nothing left to move, nothing reported, nothing touched.
+        assert!(migrate(ws, &defaults).is_empty());
+        assert_eq!(body(&moved), "#!/bin/bash\necho hi\n");
+    }
+
+    #[test]
+    fn migration_skips_a_file_the_previous_manifest_attributes_to_loom() {
+        // A stale Loom file the clean sweep retires is not the repo's to keep.
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/old-loom-hook.sh"), "retired upstream");
+        put(
+            &ws.join(".loom/install-metadata.json"),
+            r#"{"installed_files": [".loom/hooks/old-loom-hook.sh"]}"#,
+        );
+        assert!(migrate(ws, &defaults).is_empty());
+        assert!(ws.join(".loom/hooks/old-loom-hook.sh").is_file());
+        assert!(!ws.join(".loom-project").exists());
+    }
+
+    #[test]
+    fn migration_drops_a_legacy_copy_that_duplicates_the_new_one() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "same");
+        put(&ws.join(".loom-project/hooks/post-worktree.sh"), "same");
+
+        let done = migrate(ws, &defaults);
+
+        assert_eq!(
+            done,
+            vec![Migration {
+                from: ".loom/hooks/post-worktree.sh".into(),
+                to: ".loom-project/hooks/post-worktree.sh".into(),
+                outcome: Migrated::Deduplicated
+            }]
+        );
+        assert!(!ws.join(".loom/hooks/post-worktree.sh").exists());
+        assert_eq!(body(&ws.join(".loom-project/hooks/post-worktree.sh")), "same");
+        assert!(migrate(ws, &defaults).is_empty(), "settled: a rerun has nothing to do");
+    }
+
+    #[test]
+    fn migration_never_overwrites_a_differing_file_and_reports_the_conflict() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "legacy edit");
+        put(&ws.join(".loom-project/hooks/post-worktree.sh"), "newer edit");
+
+        let done = migrate(ws, &defaults);
+
+        assert_eq!(
+            done,
+            vec![Migration {
+                from: ".loom/hooks/post-worktree.sh".into(),
+                to: ".loom-project/hooks/post-worktree.sh".into(),
+                outcome: Migrated::Conflict
+            }]
+        );
+        assert_eq!(body(&ws.join(".loom/hooks/post-worktree.sh")), "legacy edit");
+        assert_eq!(body(&ws.join(".loom-project/hooks/post-worktree.sh")), "newer edit");
+    }
+
+    #[test]
+    fn migration_leaves_a_pinned_file_where_it_is_and_says_so() {
+        // A pin is a per-path contract. A retired hook a repo pinned to keep
+        // its fork of, for instance, is wired to that path by name; moving it
+        // would break the wiring and leave the pin dead. Reported, not moved.
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/pinned.sh"), "fork");
+        put(&ws.join(".loom/resync-ignore"), "hooks/pinned.sh\n");
+
+        let done = migrate(ws, &defaults);
+
+        assert_eq!(
+            done,
+            vec![Migration {
+                from: ".loom/hooks/pinned.sh".into(),
+                to: ".loom-project/hooks/pinned.sh".into(),
+                outcome: Migrated::KeptPinned
+            }]
+        );
+        assert_eq!(body(&ws.join(".loom/hooks/pinned.sh")), "fork");
+        assert!(!ws.join(".loom-project/hooks").exists());
+    }
+
+    #[test]
+    fn migration_leaves_a_file_a_claude_settings_command_names_and_says_so() {
+        // The readonly-dirs template wires its copy by literal path. Move the
+        // file and that command points at nothing: a guard that silently
+        // stops firing. Only the file nothing names moves.
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/guard-readonly-dirs.sh"), "#!/bin/bash\n# customized\n");
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "nothing names this one");
+        let settings = r#"{"hooks":{"PreToolUse":[{"matcher":"Edit|Write","hooks":[
+        {"type":"command","command":".loom/hooks/guard-readonly-dirs.sh"}]}]}}"#;
+        put(&ws.join(".claude/settings.json"), settings);
+
+        let mut done = migrate(ws, &defaults);
+        done.sort_by(|a, b| a.from.cmp(&b.from));
+
+        assert_eq!(
+            done,
+            vec![
+                Migration {
+                    from: ".loom/hooks/guard-readonly-dirs.sh".into(),
+                    to: ".loom-project/hooks/guard-readonly-dirs.sh".into(),
+                    outcome: Migrated::KeptReferenced
+                },
+                Migration {
+                    from: ".loom/hooks/post-worktree.sh".into(),
+                    to: ".loom-project/hooks/post-worktree.sh".into(),
+                    outcome: Migrated::Moved
+                },
+            ]
+        );
+        assert_eq!(
+            body(&ws.join(".loom/hooks/guard-readonly-dirs.sh")),
+            "#!/bin/bash\n# customized\n"
+        );
+        assert!(!ws.join(".loom/hooks/post-worktree.sh").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_leaves_a_symlinked_managed_directory_alone() {
+        // Linked install mode (epic #16387): `.loom/hooks` is a symlink into a
+        // read-only tree. Nothing may be written into or removed from it.
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let install = tmp.path().join("link-root/hooks");
+        fs::create_dir_all(&install).unwrap();
+        put(&install.join("post-worktree.sh"), "not this repo's");
+        fs::remove_dir(ws.join(".loom/hooks")).unwrap();
+        std::os::unix::fs::symlink(&install, ws.join(".loom/hooks")).unwrap();
+        let before = fs::read_dir(&install).unwrap().count();
+
+        assert!(migrate(ws, &defaults).is_empty());
+
+        assert_eq!(fs::read_dir(&install).unwrap().count(), before);
+        assert!(install.join("post-worktree.sh").is_file());
+        assert!(!ws.join(".loom-project/hooks").exists());
     }
 
     // ---- Rust/shell `resync-ignore` parser parity (issue #6161, AC #3) ----

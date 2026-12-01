@@ -746,13 +746,16 @@ fn write_prev_manifest(workspace: &Path, installed: &[&str]) {
 }
 
 #[test]
-fn test_reinstall_preserves_unmanaged_hook_file() {
-    // Issue #5971 (the reported incident): a consumer repo's own
+fn test_reinstall_moves_unmanaged_hook_file_to_the_project_tier() {
+    // Issue #5971 was the incident: a consumer repo's own
     // `.loom/hooks/post-worktree.sh` — a documented extension point Loom
     // invokes from worktree.sh, and one that is DELIBERATELY excluded from
     // the installed-files manifest (scripts/install/manifest.sh, #4262) —
-    // was deleted by the reinstall clean sweep. The hook then silently
-    // stopped firing. It must survive, byte-for-byte, and be reported.
+    // was deleted by the reinstall clean sweep, so the hook silently stopped
+    // firing. #5971 made the sweep preserve it in place; #16396 moves it to
+    // the consumer-owned `.loom-project/hooks/`, which the resolvers read
+    // first and which a linked install never replaces. It must arrive
+    // byte-for-byte, be reported, and never count as a removal.
     let temp_dir = TempDir::new().unwrap();
     let workspace = temp_dir.path();
     let defaults = workspace.join("defaults");
@@ -776,30 +779,33 @@ fn test_reinstall_preserves_unmanaged_hook_file() {
         initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
             .expect("init should succeed");
 
-    // The repo-owned hook survives untouched.
+    // The repo-owned hook now lives in the consumer-owned tier, intact.
+    let moved = workspace
+        .join(".loom-project")
+        .join("hooks")
+        .join("post-worktree.sh");
     assert!(
-        hooks.join("post-worktree.sh").exists(),
-        "repo-owned hook must survive a reinstall"
+        !hooks.join("post-worktree.sh").exists(),
+        "the managed directory must no longer hold the repo's hook"
     );
     assert_eq!(
-        fs::read_to_string(hooks.join("post-worktree.sh")).unwrap(),
+        fs::read_to_string(&moved).unwrap(),
         repo_hook,
         "repo-owned hook content must be byte-for-byte unchanged"
     );
 
-    // …and the outcome is reported, not silent.
+    // …and the outcome is reported as a move, not a removal.
+    let entry = ".loom/hooks/post-worktree.sh -> .loom-project/hooks/post-worktree.sh";
     assert!(
-        report
-            .preserved_unmanaged
-            .contains(&".loom/hooks/post-worktree.sh".to_string()),
-        "preservation must be reported, got: {:?}",
-        report.preserved_unmanaged
+        report.migrated_repo_owned.iter().any(|e| e == entry),
+        "the move must be reported, got: {:?}",
+        report.migrated_repo_owned
     );
     assert!(
         !report
             .removed
             .contains(&".loom/hooks/post-worktree.sh".to_string()),
-        "repo-owned hook must not appear in the removal list"
+        "a moved file must not appear in the removal list"
     );
 
     // No regression: a Loom-shipped hook is still refreshed.
@@ -807,6 +813,54 @@ fn test_reinstall_preserves_unmanaged_hook_file() {
         fs::read_to_string(hooks.join("guard-destructive.sh")).unwrap(),
         "#!/bin/bash\n# guard v2"
     );
+
+    // Idempotent: a second init has nothing to move and leaves the file alone.
+    let second =
+        initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
+            .expect("second init should succeed");
+    assert!(second.migrated_repo_owned.is_empty(), "{:?}", second.migrated_repo_owned);
+    assert!(second.migration_conflicts.is_empty());
+    assert_eq!(fs::read_to_string(&moved).unwrap(), repo_hook);
+}
+
+#[test]
+fn test_reinstall_reports_a_migrated_hook_that_already_differs_in_the_project_tier() {
+    // #16396: both locations hold the hook and the bytes differ. Nothing is
+    // overwritten and nothing is deleted — which copy is right is the repo's
+    // call — and the standoff is reported rather than left to be discovered.
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path();
+    let defaults = workspace.join("defaults");
+
+    fs::create_dir(workspace.join(".git")).unwrap();
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("config.json"), "{}").unwrap();
+    write_prev_manifest(workspace, &[]);
+
+    let legacy = workspace
+        .join(".loom")
+        .join("hooks")
+        .join("post-worktree.sh");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "legacy edit").unwrap();
+    let kept = workspace
+        .join(".loom-project")
+        .join("hooks")
+        .join("post-worktree.sh");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, "newer edit").unwrap();
+
+    let report =
+        initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
+            .expect("init should succeed");
+
+    assert_eq!(
+        report.migration_conflicts,
+        vec![".loom/hooks/post-worktree.sh -> .loom-project/hooks/post-worktree.sh".to_string()]
+    );
+    assert!(report.migrated_repo_owned.is_empty());
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy edit");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "newer edit");
 }
 
 #[test]

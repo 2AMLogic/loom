@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# test-resync-migrate-project-owned.sh - resync-installed.sh moves a repo's
+# own hooks and roles out of the Loom-managed directories (#16396)
+#
+# THE FAILURE MODE THIS GUARDS AGAINST
+#
+# `.loom/hooks/` and `.loom/roles/` are Loom-managed, yet a repo keeps its own
+# files there: `post-worktree.sh` (run by worktree.sh), a customized copy of
+# guard-readonly-dirs.sh.template, a custom role. A linked install (epic
+# #16387) replaces both directories with read-only symlinks, which cannot hold
+# them. Their home is the consumer-owned `.loom-project/hooks|roles/`, which
+# every resolver reads first; resync moves them there so the layout is right
+# whether or not the repo is ever linked.
+#
+# The move must be safe on the fleet-wide updater path, so this suite pins:
+#   1. an unshipped hook and a custom role move; a shipped hook does not;
+#   2. a second run moves nothing (idempotent);
+#   3. an identical copy already at the new location -> the legacy one is
+#      dropped; a DIFFERENT one -> both kept, nothing overwritten, said aloud;
+#   4. --dry-run previews and writes nothing;
+#   5. a file Loom retired upstream is removed, not adopted as the repo's;
+#   6. a symlinked managed directory is left whole — nothing written into it;
+#   7. a PINNED file stays (a pin is a per-path contract), and its pin is
+#      still live;
+#   8. a file a `.claude/settings.json` command names by path stays (move it
+#      and a guard silently stops firing) — while the one beside it moves.
+#
+# Split out of test-resync-installed.sh rather than grown in place; the
+# fixture below is a trimmed copy of that file's make_fixture().
+#
+# Usage:
+#   ./.loom/scripts/tests/test-resync-migrate-project-owned.sh
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPERS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT="$HELPERS_DIR/resync-installed.sh"
+
+# shellcheck source=tests/lib/assert.sh
+source "$SCRIPT_DIR/lib/assert.sh"
+
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-project-owned.XXXXXX")"
+# shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
+cleanup() { rm -rf "$WORKDIR" 2>/dev/null || true; }
+trap cleanup EXIT
+
+export GIT_AUTHOR_NAME="test" GIT_AUTHOR_EMAIL="test@example.com"
+export GIT_COMMITTER_NAME="test" GIT_COMMITTER_EMAIL="test@example.com"
+# Keep the user-scope provisioning at the bottom of the script off this host.
+export LOOM_RESYNC_SKIP_USER_SCOPE=1
+
+# --- fixture builder ----------------------------------------------------------
+# defaults/ ships hooks/guard.sh and roles/builder.md, so any other top-level
+# file in .loom/hooks or .loom/roles is the repo's own.
+make_fixture() {
+    local repo="$WORKDIR/repo"
+    rm -rf "$repo"
+    mkdir -p "$repo/defaults/hooks" "$repo/defaults/roles" "$repo/defaults/scripts/lib" \
+             "$repo/.loom/hooks" "$repo/.loom/roles" "$repo/.loom/scripts/lib"
+    git -C "$repo" init -q
+
+    printf 'A\n' > "$repo/defaults/hooks/guard.sh"
+    printf 'shipped role\n' > "$repo/defaults/roles/builder.md"
+    printf 'S\n' > "$repo/defaults/scripts/foo.sh"
+    printf 'L\n' > "$repo/defaults/scripts/lib/bar.sh"
+    chmod +x "$repo/defaults/hooks/guard.sh" "$repo/defaults/scripts/foo.sh" \
+             "$repo/defaults/scripts/lib/bar.sh"
+
+    printf 'A\n' > "$repo/.loom/hooks/guard.sh"
+    printf 'shipped role\n' > "$repo/.loom/roles/builder.md"
+    printf 'S\n' > "$repo/.loom/scripts/foo.sh"
+
+    printf '{\n  "version": "9.9.9"\n}\n' > "$repo/package.json"
+    printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "loom_source": "%s",\n  "installed_files": []\n}\n' \
+        "$repo" > "$repo/.loom/install-metadata.json"
+
+    git -C "$repo" add -A >/dev/null 2>&1
+    git -C "$repo" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
+    echo "$repo"
+}
+
+run_resync() { (cd "$1" && bash "$SCRIPT" ${2:-} 2>&1); }
+
+echo "Test group 1: an unshipped hook and a custom role move; a shipped hook stays"
+REPO="$(make_fixture)"
+printf '#!/bin/bash\n# repo hook\n' > "$REPO/.loom/hooks/post-worktree.sh"
+chmod +x "$REPO/.loom/hooks/post-worktree.sh"
+printf 'custom role\n' > "$REPO/.loom/roles/my-role.md"
+printf '{"suggestedModel":"opus"}\n' > "$REPO/.loom/roles/my-role.json"
+OUT="$(run_resync "$REPO")"
+RC=$?
+if [[ $RC -eq 0 ]]; then
+    pass "resync exits 0 after migrating"
+else
+    fail "resync should exit 0 after migrating (got $RC); out=$OUT"
+fi
+if [[ -x "$REPO/.loom-project/hooks/post-worktree.sh" && ! -e "$REPO/.loom/hooks/post-worktree.sh" ]]; then
+    pass "the repo hook moved to .loom-project/hooks/ with its +x bit"
+else
+    fail "the repo hook did not move (new=$([[ -e "$REPO/.loom-project/hooks/post-worktree.sh" ]] && echo y || echo n) legacy=$([[ -e "$REPO/.loom/hooks/post-worktree.sh" ]] && echo y || echo n))"
+fi
+if [[ "$(cat "$REPO/.loom-project/hooks/post-worktree.sh")" == $'#!/bin/bash\n# repo hook' ]]; then
+    pass "the moved hook is byte-for-byte the same file"
+else
+    fail "the moved hook's content changed: $(cat "$REPO/.loom-project/hooks/post-worktree.sh")"
+fi
+if [[ -f "$REPO/.loom-project/roles/my-role.md" && -f "$REPO/.loom-project/roles/my-role.json" \
+      && ! -e "$REPO/.loom/roles/my-role.md" && ! -e "$REPO/.loom/roles/my-role.json" ]]; then
+    pass "the custom role (.md and .json) moved to .loom-project/roles/"
+else
+    fail "the custom role did not move"
+fi
+if [[ -f "$REPO/.loom/hooks/guard.sh" && ! -e "$REPO/.loom-project/hooks/guard.sh" ]]; then
+    pass "a hook Loom ships stays in .loom/hooks/"
+else
+    fail "a shipped hook was moved or removed"
+fi
+if [[ -f "$REPO/.loom/roles/builder.md" && ! -e "$REPO/.loom-project/roles/builder.md" ]]; then
+    pass "a role Loom ships stays in .loom/roles/"
+else
+    fail "a shipped role was moved or removed"
+fi
+if grep -q "moved     .loom/hooks/post-worktree.sh" <<<"$OUT" \
+    && grep -q "moved     .loom/roles/my-role.md" <<<"$OUT" \
+    && grep -q "moved     .loom/roles/my-role.json" <<<"$OUT"; then
+    pass "each move is reported, naming both paths"
+else
+    fail "the moves were not reported; out=$OUT"
+fi
+
+echo "Test group 2: a second run moves nothing (idempotent)"
+OUT2="$(run_resync "$REPO")"
+RC2=$?
+if [[ $RC2 -eq 0 ]] && ! grep -q "moved     " <<<"$OUT2"; then
+    pass "the second run reports no move and exits 0"
+else
+    fail "the second run moved something or failed (rc=$RC2); out=$OUT2"
+fi
+if [[ -x "$REPO/.loom-project/hooks/post-worktree.sh" && -f "$REPO/.loom-project/roles/my-role.md" \
+      && ! -e "$REPO/.loom/hooks/post-worktree.sh" ]]; then
+    pass "the layout after the second run is unchanged"
+else
+    fail "the second run changed the layout"
+fi
+if git -C "$REPO" status --porcelain | grep -q '^?? .loom-project/'; then
+    pass "the new location is left for the repo to commit (it is consumer-owned, not a resync surface)"
+else
+    fail "expected .loom-project/ to show up as the repo's own untracked change"
+fi
+
+echo "Test group 3: both locations present"
+# 3a: identical copies -> the legacy one is dropped, so one file answers.
+REPO3="$(make_fixture)"
+printf 'same\n' > "$REPO3/.loom/hooks/post-worktree.sh"
+mkdir -p "$REPO3/.loom-project/hooks"
+printf 'same\n' > "$REPO3/.loom-project/hooks/post-worktree.sh"
+OUT3="$(run_resync "$REPO3")"
+if [[ ! -e "$REPO3/.loom/hooks/post-worktree.sh" && "$(cat "$REPO3/.loom-project/hooks/post-worktree.sh")" == "same" ]] \
+    && grep -q "removed   .loom/hooks/post-worktree.sh .*identical copy" <<<"$OUT3"; then
+    pass "identical copies: the legacy one is dropped and reported"
+else
+    fail "identical copies: expected the legacy copy dropped (legacy=$([[ -e "$REPO3/.loom/hooks/post-worktree.sh" ]] && echo y || echo n)); out=$OUT3"
+fi
+# 3b: differing copies -> both kept, nothing overwritten, said aloud.
+REPO3B="$(make_fixture)"
+printf 'legacy edit\n' > "$REPO3B/.loom/hooks/post-worktree.sh"
+mkdir -p "$REPO3B/.loom-project/hooks"
+printf 'newer edit\n' > "$REPO3B/.loom-project/hooks/post-worktree.sh"
+OUT3B="$(run_resync "$REPO3B")"
+RC3B=$?
+if [[ "$(cat "$REPO3B/.loom/hooks/post-worktree.sh")" == "legacy edit" \
+      && "$(cat "$REPO3B/.loom-project/hooks/post-worktree.sh")" == "newer edit" ]]; then
+    pass "differing copies: both are kept, nothing overwritten"
+else
+    fail "differing copies: a copy was changed or removed"
+fi
+if grep -q "DIFFERENT file is already at .loom-project/hooks/post-worktree.sh" <<<"$OUT3B" \
+    && ! grep -q "moved     .loom/hooks/post-worktree.sh" <<<"$OUT3B"; then
+    pass "differing copies: the standoff is reported, not counted as a move"
+else
+    fail "differing copies: the standoff was not reported; out=$OUT3B"
+fi
+if [[ $RC3B -eq 0 ]]; then
+    pass "differing copies: the run still succeeds (the legacy copy still resolves)"
+else
+    fail "differing copies: expected exit 0, got $RC3B"
+fi
+
+echo "Test group 4: --dry-run previews the move and writes nothing"
+REPO4="$(make_fixture)"
+printf '#!/bin/bash\n# repo hook\n' > "$REPO4/.loom/hooks/post-worktree.sh"
+OUT4="$(run_resync "$REPO4" --dry-run)"
+RC4=$?
+if grep -q "would move    .loom/hooks/post-worktree.sh" <<<"$OUT4"; then
+    pass "--dry-run reports the move it would make"
+else
+    fail "--dry-run did not report the move; out=$OUT4"
+fi
+if [[ -f "$REPO4/.loom/hooks/post-worktree.sh" && ! -e "$REPO4/.loom-project" ]]; then
+    pass "--dry-run moved nothing"
+else
+    fail "--dry-run wrote to disk"
+fi
+if [[ $RC4 -eq 2 ]]; then
+    pass "--dry-run exits 2: there is a change to apply"
+else
+    fail "--dry-run expected exit 2 with a pending move, got $RC4"
+fi
+
+echo "Test group 5: a file Loom retired upstream is removed, not adopted"
+REPO5="$(make_fixture)"
+printf 'retired long ago\n' > "$REPO5/.loom/hooks/old-loom-hook.sh"
+printf '# hooks retired from defaults/\nhooks/old-loom-hook.sh\n' > "$REPO5/defaults/.loom-retired.list"
+OUT5="$(run_resync "$REPO5")"
+if [[ ! -e "$REPO5/.loom/hooks/old-loom-hook.sh" && ! -e "$REPO5/.loom-project/hooks/old-loom-hook.sh" ]] \
+    && grep -q "removed   hooks/old-loom-hook.sh" <<<"$OUT5"; then
+    pass "the retired hook is removed as retired, and never migrated"
+else
+    fail "the retired hook was migrated or left behind (legacy=$([[ -e "$REPO5/.loom/hooks/old-loom-hook.sh" ]] && echo y || echo n) new=$([[ -e "$REPO5/.loom-project/hooks/old-loom-hook.sh" ]] && echo y || echo n)); out=$OUT5"
+fi
+
+echo "Test group 6: a symlinked managed directory is left whole"
+REPO6="$(make_fixture)"
+LINK_TARGET="$WORKDIR/link-root/hooks"
+mkdir -p "$LINK_TARGET"
+printf "%s\n" "not this repo's" > "$LINK_TARGET/post-worktree.sh"
+rm -rf "$REPO6/.loom/hooks"
+ln -s "$LINK_TARGET" "$REPO6/.loom/hooks"
+OUT6="$(run_resync "$REPO6")"
+if [[ -L "$REPO6/.loom/hooks" && -f "$LINK_TARGET/post-worktree.sh" \
+      && "$(cat "$LINK_TARGET/post-worktree.sh")" == "not this repo's" \
+      && ! -e "$REPO6/.loom-project/hooks/post-worktree.sh" ]]; then
+    pass "the migration leaves the linked directory alone (nothing moved out, nothing created for it)"
+else
+    fail "the migration touched the linked directory"
+fi
+if ! grep -q "moved     .loom/hooks/" <<<"$OUT6"; then
+    pass "no hook move is reported for a linked directory"
+else
+    fail "a move was reported for a linked directory; out=$OUT6"
+fi
+
+echo "Test group 7: a pinned file stays — a pin is a per-path contract"
+# A retired hook the repo pinned to keep its fork of is wired to that path by
+# name; moving it would break the wiring and leave the pin dead.
+REPO7="$(make_fixture)"
+printf 'fork\n' > "$REPO7/.loom/hooks/pinned.sh"
+printf 'hooks/pinned.sh\n' > "$REPO7/.loom/resync-ignore"
+git -C "$REPO7" add .loom/hooks/pinned.sh .loom/resync-ignore >/dev/null 2>&1
+OUT7="$(run_resync "$REPO7")"
+if [[ -f "$REPO7/.loom/hooks/pinned.sh" && ! -e "$REPO7/.loom-project/hooks/pinned.sh" ]] \
+    && grep -q "skipped   .loom/hooks/pinned.sh .*pinned in .loom/resync-ignore" <<<"$OUT7" \
+    && ! grep -q "moved     .loom/hooks/pinned.sh" <<<"$OUT7"; then
+    pass "a pinned hook is left in place and named, not moved"
+else
+    fail "a pinned hook was moved or not named (legacy=$([[ -e "$REPO7/.loom/hooks/pinned.sh" ]] && echo y || echo n)); out=$OUT7"
+fi
+if ! grep -q "pin had no effect: 'hooks/pinned.sh'" <<<"$OUT7"; then
+    pass "the pin still counts as live (its file is still where the pin says)"
+else
+    fail "the pin on an unmoved file was reported dead; out=$OUT7"
+fi
+
+echo "Test group 8: a file a settings command names by path stays"
+# The readonly-dirs template wires its copy by literal path; move the file and
+# that command points at nothing — a guard that silently stops firing.
+REPO8="$(make_fixture)"
+printf '#!/bin/bash\n# customized\n' > "$REPO8/.loom/hooks/guard-readonly-dirs.sh"
+printf '#!/bin/bash\n# nothing names this\n' > "$REPO8/.loom/hooks/post-worktree.sh"
+mkdir -p "$REPO8/.claude"
+printf '{"hooks":{"PreToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":".loom/hooks/guard-readonly-dirs.sh"}]}]}}\n' \
+    > "$REPO8/.claude/settings.json"
+OUT8="$(run_resync "$REPO8")"
+if [[ -f "$REPO8/.loom/hooks/guard-readonly-dirs.sh" && ! -e "$REPO8/.loom-project/hooks/guard-readonly-dirs.sh" ]] \
+    && grep -q "skipped   .loom/hooks/guard-readonly-dirs.sh .*named by a command in .claude/settings.json" <<<"$OUT8"; then
+    pass "the hook a settings command names is left in place and named"
+else
+    fail "the hook a settings command names was moved or not named; out=$OUT8"
+fi
+if [[ -f "$REPO8/.loom-project/hooks/post-worktree.sh" && ! -e "$REPO8/.loom/hooks/post-worktree.sh" ]]; then
+    pass "the hook nothing names, beside it, still moves"
+else
+    fail "the unreferenced hook did not move"
+fi
+
+# --- summary -----------------------------------------------------------------
+echo ""
+echo "========================================"
+echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
+echo "========================================"
+if [[ $TESTS_FAILED -gt 0 ]]; then
+    echo -e "${RED}$TESTS_FAILED test(s) failed${NC}"
+    exit 1
+fi
+echo -e "${GREEN}All tests passed${NC}"
+exit 0

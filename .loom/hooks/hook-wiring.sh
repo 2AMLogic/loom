@@ -56,6 +56,11 @@
 #      either the user-scope wiring already runs it (then exit 0 quietly — it is
 #      covered, and firing here too would double-report every decision), or it
 #      does not, in which case run the machine-level copy and report.
+#   4b. Neither, but the repo keeps its own copy of this hook under
+#      `.loom-project/hooks/` (#16396) → run that. Last before the deny, so it
+#      only ever serves a hook Loom does not ship (e.g. a customized
+#      guard-readonly-dirs.sh): a shipped one was already found at rung 1, 3
+#      or 4.
 #   5. Nothing anywhere → the workspace expects a guard and has none:
 #      **PreToolUse → DENY** (see the decision note below); any other event →
 #      report loudly on stderr + log and allow, because those events have no
@@ -254,6 +259,28 @@ if [[ -r "$MACHINE_HOOK" ]]; then
     fi
     report "$HOOK is missing; falling back to the machine-level copy at $MACHINE_HOOK. The hook still applies, but this repo's install is incomplete. Repair: re-run scripts/install-loom.sh."
     LOOM_PROJECT_ROOT="$ROOT" exec bash "$MACHINE_HOOK"
+fi
+
+# ---------- rung 4b: a consumer-owned hook under .loom-project/hooks/ ----------
+#
+# The repo's OWN hook — a customized copy of guard-readonly-dirs.sh.template,
+# wired here by hand — lives in the consumer-owned `.loom-project/hooks/`
+# (#16396), because `.loom/hooks/` is a directory a linked install (epic
+# #16387) replaces with a read-only symlink that cannot hold it.
+#
+# Deliberately the LAST rung before the deny: every copy Loom owns — the
+# per-repo one, then the machine-level one — is tried first, so a file a repo
+# places here under the name of a shipped guard can only run when no Loom copy
+# of that guard exists anywhere, never in place of one.
+PROJECT_HOOK="$ROOT/.loom-project/hooks/$NAME"
+if [[ -x "$PROJECT_HOOK" ]]; then
+    exec "$PROJECT_HOOK"
+fi
+if [[ -r "$PROJECT_HOOK" ]]; then
+    # Not report(): a lost +x on the repo's own hook is not a broken LOOM
+    # install. Say only what the repo needs to make it executable.
+    echo "[loom] $PROJECT_HOOK is not executable; running it via 'bash'. Repair: chmod +x '$PROJECT_HOOK'." >&2
+    exec bash "$PROJECT_HOOK"
 fi
 
 # ---------- rung 5: nothing anywhere ----------

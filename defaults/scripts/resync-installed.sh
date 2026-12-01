@@ -37,8 +37,10 @@
 # It is idempotent (a no-op when already in sync), reports per-file
 # updated/created/removed/unchanged/skipped, only ever touches files that
 # either exist in the source tree or are explicitly declared retired (see
-# "RETIRED PAYLOAD FILES" below) — repo-specific files with no source
-# counterpart and no retirement entry are left alone — never clobbers a
+# "RETIRED PAYLOAD FILES" below) — a repo-specific file with no source
+# counterpart is never clobbered: under .loom/hooks/ or .loom/roles/ it is
+# moved, intact, to the consumer-owned .loom-project/ (#16396), and anywhere
+# else it is left alone — never clobbers a
 # symlinked install target, and supports --dry-run.
 #
 # Surfaces resynced (#4239 widened this from hooks+scripts to the full pure-copy
@@ -1351,6 +1353,16 @@ PLANNED_REMOVAL_PATHS=()
 # collect_resync_dirt() cannot tell its deletion from a stray it must never
 # commit (#6613) by looking at defaults/ alone -- it asks this list instead.
 RESYNC_REMOVED_PATHS=()
+# #16396: the repo-relative paths migrate_repo_owned_to_project() wrote this
+# run -- both halves of each move, the `.loom-project/<dir>/<file>` it created
+# and the `.loom/<dir>/<file>` it emptied. `.loom-project/` is NOT a resync
+# surface (the repo owns it), so collect_resync_dirt() would class the new
+# file as foreign dirt and print the do-not-widen warning instead of a recipe
+# that stages the move; and the emptied legacy path, having no defaults/
+# counterpart, would be taken for a retirement and left out. It asks this list
+# for both, so exactly this run's moves are staged and nothing else under
+# `.loom-project/` ever is.
+RESYNC_MIGRATED_PATHS=()
 # #4669: files that could not be staged/renamed into place. A non-empty list
 # means the refresh is PARTIAL and must be reported as such (exit 1), never
 # swallowed into a "success" summary.
@@ -2851,6 +2863,85 @@ refresh_labels_block
 # which the walks above already leave untouched by construction.
 remove_retired_files
 
+# ---------- migrate repo-owned hooks and roles to .loom-project/ (#16396) ----------
+#
+# `.loom/hooks/` and `.loom/roles/` are Loom-managed, but a repo may keep its
+# own files there: `post-worktree.sh` (which worktree.sh runs), a customized
+# copy of guard-readonly-dirs.sh.template, a custom role. A linked install
+# (epic #16387) replaces both directories with read-only symlinks, so those
+# files get a consumer-owned home instead: `.loom-project/hooks/` and
+# `.loom-project/roles/`, which every resolver reads FIRST. This step moves a
+# repo-owned file there, so the layout is right whether or not the repo is
+# ever linked. It runs after remove_retired_files, so a file Loom retired
+# upstream is already gone and cannot be mistaken for the repo's.
+#
+# Repo-owned means what the walks above already treat it as: a top-level
+# regular file with no source counterpart under $DEFAULTS_DIR. A shipped name
+# is Loom's and stays; a symlinked directory is skipped whole, because a link
+# is read-only and holds none. Two repo-owned kinds are also left in place,
+# and named, because something is wired to that exact path: a PINNED file (a
+# pin is a per-path contract, and whatever names the file would break if it
+# moved) and one a `.claude/settings*.json` command names by literal path (the
+# readonly-dirs template wires its copy that way; move it and a guard silently
+# stops firing — #5971 in a new costume).
+# Idempotent, and never overwrites: no copy at the new location -> move; the
+# same bytes already there -> drop the legacy copy; different bytes -> keep
+# both and say so. Best-effort by design: a file that cannot move stays where
+# it is and still resolves (the legacy path is the second lookup), so this
+# step never records a failure and never changes the run's exit status.
+migrate_repo_owned_to_project() {
+    local dir legacy name target rel settings
+    for dir in hooks roles; do
+        legacy="$WRITE_ROOT/.loom/$dir"
+        [[ -d "$legacy" && ! -L "$legacy" ]] || continue
+        while IFS= read -r -d '' name; do
+            name="${name##*/}"
+            [[ -f "$DEFAULTS_DIR/$dir/$name" ]] && continue
+            rel=".loom/$dir/$name"
+            target="$WRITE_ROOT/.loom-project/$dir/$name"
+            if is_ignored "$dir/$name"; then
+                note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore — left in place; its home is .loom-project/$dir/$name, move it by hand and drop the pin)${NC}"
+                continue
+            fi
+            for settings in "$WRITE_ROOT/.claude/settings.json" "$WRITE_ROOT/.claude/settings.local.json"; do
+                if [[ -f "$settings" ]] && grep -qF "$rel" "$settings" 2>/dev/null; then
+                    note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(named by a command in ${settings#"$WRITE_ROOT/"} — left in place; move it to .loom-project/$dir/$name by hand and update that command)${NC}"
+                    continue 2
+                fi
+            done
+            if [[ ! -e "$target" ]]; then
+                if [[ "$DRY_RUN" -eq 1 ]]; then
+                    printf '%b\n' "  ${BOLD}would move${NC}    $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
+                else
+                    mkdir -p "${target%/*}" 2>/dev/null
+                    if ! mv "$legacy/$name" "$target" 2>/dev/null; then
+                        warn "$rel: could not move it to .loom-project/$dir/$name; left in place, where it still resolves."
+                        continue
+                    fi
+                    printf '%b\n' "  ${GREEN}moved${NC}     $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"
+                    RESYNC_MIGRATED_PATHS+=("$rel" ".loom-project/$dir/$name")
+                fi
+            elif cmp -s "$legacy/$name" "$target" 2>/dev/null; then
+                if [[ "$DRY_RUN" -eq 1 ]]; then
+                    printf '%b\n' "  ${BOLD}would remove${NC} $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
+                elif rm -f "$legacy/$name" 2>/dev/null; then
+                    printf '%b\n' "  ${GREEN}removed${NC}   $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
+                    RESYNC_MIGRATED_PATHS+=("$rel")
+                else
+                    warn "$rel: identical to .loom-project/$dir/$name but could not be removed."
+                    continue
+                fi
+            else
+                warn "$rel: a DIFFERENT file is already at .loom-project/$dir/$name. Both were kept and .loom-project/ is the one that runs; delete the other once you have confirmed which is right."
+                continue
+            fi
+            N_UPDATED=$((N_UPDATED + 1))
+        done < <(find "$legacy" -maxdepth 1 -type f \
+                    ! -name '.DS_Store' ! -name '*.log' ! -name '*.sock' \
+                    -print0 2>/dev/null | sort -z)
+    done
+}
+migrate_repo_owned_to_project
 # ---------- install the deferred self-copy, now that every surface settled ----
 #
 # The scripts walk above records (rather than applies) a sync of the script this
@@ -4376,6 +4467,27 @@ _resync_removed_this_run() {
     return 1
 }
 
+# #16396: whether `path` (repo-relative) is one of this run's migration
+# outputs -- see RESYNC_MIGRATED_PATHS.
+_resync_migrated_this_run() {
+    local needle="$1" e
+    for e in ${RESYNC_MIGRATED_PATHS[@]+"${RESYNC_MIGRATED_PATHS[@]}"}; do
+        [[ "$e" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+# #16396: whether any of this run's migration outputs lies under the
+# directory prefix `dir/` (the collapsed form git reports an untracked
+# directory in).
+_resync_migrated_under() {
+    local dir="$1" e
+    for e in ${RESYNC_MIGRATED_PATHS[@]+"${RESYNC_MIGRATED_PATHS[@]}"}; do
+        [[ "$e" == "$dir"* ]] && return 0
+    done
+    return 1
+}
+
 collect_resync_dirt() {
     [[ "$RESYNC_DIRT_COLLECTED" -eq 1 ]] && return 0
     RESYNC_DIRT_COLLECTED=1
@@ -4407,6 +4519,31 @@ collect_resync_dirt() {
         # reads the FIRST `case` in this function as the managed-path list.)
         if [[ "${line:0:2}" == *R* || "${line:0:2}" == *C* ]]; then
             i=$((i + 1))
+        fi
+        # #16396: a path this run's migration wrote (either half of a move)
+        # is its own output, whatever directory it sits in -- checked before
+        # the pure-copy-surface branch, which would read the emptied legacy
+        # path as a retirement and leave the move half-committed.
+        if _resync_migrated_this_run "$path"; then
+            RESYNC_DIRT_PATHS+=("$path")
+            continue
+        fi
+        # Git reports an untracked DIRECTORY collapsed (`?? .loom-project/`).
+        # When this run's migration wrote under it, classify its files one by
+        # one: the recipe stages exactly the moved files, and anything else the
+        # repo keeps there stays the foreign dirt it always was. Staging the
+        # collapsed directory instead would sweep those in (#9141).
+        if [[ "${line:0:2}" == "??" && "$path" == */ ]] && _resync_migrated_under "$path"; then
+            local sub subpath
+            while IFS= read -r -d '' sub; do
+                subpath="${sub:3}"
+                if _resync_migrated_this_run "$subpath"; then
+                    RESYNC_DIRT_PATHS+=("$subpath")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+            done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -uall -- "$path" 2>/dev/null)
+            continue
         fi
         if _is_loom_pure_copy_surface_path "$path"; then
             # #6613 (mirrored from audit_untracked_loom_paths() above): a path
