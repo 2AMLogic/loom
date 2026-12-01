@@ -92,7 +92,7 @@ pub(super) fn detect(
 /// from the last occurrence of `tick_anchor` (written into the header line
 /// immediately before the spawn) onward. `None` when the anchor is absent, so
 /// a previous tick's events can never be read as this one's — the same
-/// `rfind` anchoring `sweep_registry::parse_terminal_result_after` uses.
+/// `rfind` anchoring `failure_sentinel::tick_region` uses.
 fn tick_region<'a>(contents: &'a str, tick_anchor: &str) -> Option<&'a str> {
     if tick_anchor.is_empty() {
         return None;

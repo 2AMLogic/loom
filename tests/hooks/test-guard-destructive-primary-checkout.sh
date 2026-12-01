@@ -11,6 +11,12 @@
 # cwd — while inert text (single-quoted, backslash-escaped, quoted-delimiter
 # heredoc body) and read-only captures stay allowed.
 #
+# #15523: a guarded command that does not start its segment (after a shell
+# keyword or a command launcher) is denied too, and a `cd` inside a heredoc
+# body, a `( ... )` group, a pipeline element, a backgrounded list or a
+# substitution -- also one that spans lines -- moves only the commands that
+# really run after it in that same shell environment.
+#
 # Usage: ./tests/hooks/test-guard-destructive-primary-checkout.sh
 
 set -euo pipefail
@@ -218,6 +224,204 @@ assert_deny_env "second heredoc is unquoted: its live substitution is denied" "$
     "cat <<'A' <<B${PC_NL}one${PC_NL}A${PC_NL}x=\$(git commit -m z)${PC_NL}B" "$PC_REPO"
 assert_allow_env "operator session substitution (no agent env) is untouched" "" \
     'x=$(git commit -m z)' "$PC_REPO"
+
+# --- #15523 gap 1: a guarded command that does not START its segment ---
+# The resolver judged a segment by its first word, so `then git commit -m z`
+# and `timeout 5 git commit -m z` were no record at all, and each of them
+# parks the primary checkout exactly as the bare form does. The command word
+# is looked for past the shell keywords and the command launchers -- with the
+# options those carry -- from the one list index_mutation_unisolated() skips
+# by (cmd_is_prefix). A process substitution runs its body like a command
+# substitution does. Every primary row has a worktree control.
+assert_deny_env "git commit after if/then in primary is denied" "$AGENT" \
+    "if true; then git commit -m z; fi" "$PC_REPO"
+assert_deny_env "git commit after else in primary is denied" "$AGENT" \
+    "if false; then echo n; else git commit -m z; fi" "$PC_REPO"
+assert_deny_env "git commit in a for loop body in primary is denied" "$AGENT" \
+    "for f in a; do git commit -m z; done" "$PC_REPO"
+assert_deny_env "git commit in a while loop body in primary is denied" "$AGENT" \
+    "while true; do git commit -m z; break; done" "$PC_REPO"
+assert_deny_env "negated git commit in primary is denied" "$AGENT" "! git commit -m z" "$PC_REPO"
+assert_deny_env "time git commit in primary is denied" "$AGENT" "time git commit -m z" "$PC_REPO"
+assert_deny_env "time -p git commit in primary is denied" "$AGENT" "time -p git commit -m z" "$PC_REPO"
+assert_deny_env "nohup git commit in primary is denied" "$AGENT" "nohup git commit -m z" "$PC_REPO"
+assert_deny_env "command git commit in primary is denied" "$AGENT" "command git commit -m z" "$PC_REPO"
+assert_deny_env "nice -n 10 git commit in primary is denied" "$AGENT" "nice -n 10 git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 git commit in primary is denied" "$AGENT" "timeout 5 git commit -m z" "$PC_REPO"
+assert_deny_env "timeout --signal=TERM 5s git commit in primary is denied" "$AGENT" \
+    "timeout --signal=TERM 5s git commit -m z" "$PC_REPO"
+assert_deny_env "env -u K V=1 git commit in primary is denied" "$AGENT" "env -u K V=1 git commit -m z" "$PC_REPO"
+assert_deny_env "sudo -u x git commit in primary is denied" "$AGENT" "sudo -u x git commit -m z" "$PC_REPO"
+assert_deny_env "sudo -E env A=1 git commit in primary is denied" "$AGENT" "sudo -E env A=1 git commit -m z" "$PC_REPO"
+assert_deny_env "xargs -I{} git commit in primary is denied" "$AGENT" "xargs -I{} git commit -m z <<< a" "$PC_REPO"
+assert_deny_env "time git switch <branch> in primary is denied" "$AGENT" "time git switch other" "$PC_REPO"
+assert_deny_env "nohup gh pr checkout in primary is denied" "$AGENT" "nohup gh pr checkout 7" "$PC_REPO"
+assert_deny_env "timeout 5 git -C <primary> commit from a worktree cwd is denied" "$AGENT" \
+    "timeout 5 git -C $PC_REPO commit -m z" "$PC_WT"
+assert_deny_env "git commit inside a process substitution in primary is denied" "$AGENT" \
+    "diff <(git commit -m z) f" "$PC_REPO"
+assert_deny_env "git commit inside an output process substitution in primary is denied" "$AGENT" \
+    "cat > >(git commit -m z)" "$PC_REPO"
+assert_deny_env "git commit in a process substitution that cd's to <primary> is denied" "$AGENT" \
+    "cd $PC_WT && diff <(cd $PC_REPO && git commit -m z) f" "$PC_WT"
+# The same shapes stay allowed inside a linked worktree.
+assert_allow_env "git commit after if/then inside a worktree is allowed" "$AGENT" \
+    "if true; then git commit -m z; fi" "$PC_WT"
+assert_allow_env "git commit in a for loop body inside a worktree is allowed" "$AGENT" \
+    "for f in a; do git commit -m z; done" "$PC_WT"
+assert_allow_env "git commit in a while loop body inside a worktree is allowed" "$AGENT" \
+    "while true; do git commit -m z; break; done" "$PC_WT"
+assert_allow_env "time git commit inside a worktree is allowed" "$AGENT" "time git commit -m z" "$PC_WT"
+assert_allow_env "nohup git commit inside a worktree is allowed" "$AGENT" "nohup git commit -m z" "$PC_WT"
+assert_allow_env "command git commit inside a worktree is allowed" "$AGENT" "command git commit -m z" "$PC_WT"
+assert_allow_env "nice -n 10 git commit inside a worktree is allowed" "$AGENT" "nice -n 10 git commit -m z" "$PC_WT"
+assert_allow_env "timeout 5 git commit inside a worktree is allowed" "$AGENT" "timeout 5 git commit -m z" "$PC_WT"
+assert_allow_env "xargs -I{} git commit inside a worktree is allowed" "$AGENT" \
+    "xargs -I{} git commit -m z <<< a" "$PC_WT"
+assert_allow_env "git commit inside a process substitution inside a worktree is allowed" "$AGENT" \
+    "diff <(git commit -m z) f" "$PC_WT"
+assert_allow_env "cd <worktree> && time git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && time git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> && timeout 5 git commit from the primary cwd is allowed" "$AGENT" \
+    "cd $PC_WT && timeout 5 git commit -m z" "$PC_REPO"
+# What precedes the command word is data when it is quoted, a launcher may
+# run something else, and an interpreter argument stays out of scope (#14973).
+assert_allow_env "double-quoted text naming a keyword before git commit is inert" "$AGENT" \
+    "echo \"then git commit -m z\"" "$PC_REPO"
+assert_allow_env "single-quoted text naming a launcher before git commit is inert" "$AGENT" \
+    "echo 'timeout 5 git commit -m z'" "$PC_REPO"
+assert_allow_env "double-quoted text naming a process substitution is inert" "$AGENT" \
+    "echo \"<(git commit -m z)\"" "$PC_REPO"
+assert_allow_env "an argument of a plain command does not become the command word" "$AGENT" \
+    "echo time git commit -m z" "$PC_REPO"
+assert_allow_env "xargs running another command is allowed" "$AGENT" \
+    "xargs -I{} echo git commit -m z <<< a" "$PC_REPO"
+assert_allow_env "read-only git behind a launcher is allowed" "$AGENT" "timeout 5 git status" "$PC_REPO"
+assert_allow_env "git commit help behind a launcher is allowed" "$AGENT" "timeout 5 git commit -h" "$PC_REPO"
+assert_allow_env "bash -c carrying git commit stays out of scope (#14973)" "$AGENT" \
+    "bash -c 'git commit -m z'" "$PC_REPO"
+
+# --- #15523 gap 2: a `cd` that is not a cd of the line ---
+# The cwd was one scalar threaded through every segment of every line, so a
+# `cd` written inside a heredoc body, a `( ... )` group or a pipeline element
+# moved the cwd of everything scanned after it: with a worktree named from
+# the primary, a false allow; with the two swapped, a false deny. The cwd now
+# belongs to a shell environment, and each of those is scanned in a scope of
+# its own that never hands its `cd` back.
+assert_deny_env "heredoc body: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "heredoc body: a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "heredoc body (dash form): a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat <<-'EOF'${PC_NL}${PC_TAB}cd $PC_WT${PC_NL}${PC_TAB}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_allow_env "heredoc body: a cd to <primary> does not move a later command (worktree)" "$AGENT" \
+    "cat <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}EOF${PC_NL}git commit -m z" "$PC_WT"
+assert_allow_env "quoted cat document: a cd to <primary> and a checkout example are inert" "$AGENT" \
+    "cat > $PC_WT/examples.md <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}git checkout nosuchref${PC_NL}EOF" "$PC_REPO"
+# The body of an interpreter-fed heredoc keeps a scope of its own: a cd in it
+# moves the lines of that body, and nothing after the delimiter.
+assert_allow_env "bash fed a heredoc: cd <worktree> then commit in the body is allowed" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_WT${PC_NL}git commit -m z${PC_NL}EOF" "$PC_REPO"
+assert_allow_env "bash fed an unquoted heredoc: cd <worktree> then commit in the body is allowed" "$AGENT" \
+    "bash <<EOF${PC_NL}cd $PC_WT${PC_NL}git commit -m z${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "bash fed a heredoc: its cd to <worktree> does not reach the line after the delimiter" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_WT${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "bash fed a heredoc: cd <primary> then commit in the body, from a worktree, is denied" "$AGENT" \
+    "bash <<'EOF'${PC_NL}cd $PC_REPO${PC_NL}git commit -m z${PC_NL}EOF" "$PC_WT"
+# `( ... )` is a subshell, also across physical lines; `{ ...; }` is not.
+assert_deny_env "( ) group: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "(cd $PC_WT && echo hi); x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "( ) group: a cd to <worktree> does not move a later command" "$AGENT" \
+    "(cd $PC_WT && echo hi); git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group before &&: its cd does not move the commit" "$AGENT" \
+    "(cd $PC_WT && echo hi) && git commit -m z" "$PC_REPO"
+assert_deny_env "( ) group in an if condition: its cd does not move the commit" "$AGENT" \
+    "if (cd $PC_WT); then git commit -m z; fi" "$PC_REPO"
+assert_deny_env "( ) group spanning lines: its cd does not reach the next line" "$AGENT" \
+    "(cd $PC_WT && echo hi);${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "nested ( ) group: its cd does not reach the outer group's next line" "$AGENT" \
+    "(${PC_NL}(cd $PC_WT && echo hi)${PC_NL}git commit -m z${PC_NL})" "$PC_REPO"
+assert_allow_env "( ) group: a cd inside it moves the rest of the group" "$AGENT" \
+    "(cd $PC_WT && echo hi && git commit -m z)" "$PC_REPO"
+assert_allow_env "( ) group spanning lines: its cd moves the group's next line" "$AGENT" \
+    "(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})" "$PC_REPO"
+assert_allow_env "( ) group: a cd to <primary> does not move a later substitution (worktree)" "$AGENT" \
+    "(cd $PC_REPO && echo hi); x=\$(git commit -m z)" "$PC_WT"
+assert_allow_env "( ) group: a cd to <primary> does not move a later bare command (worktree)" "$AGENT" \
+    "(cd $PC_REPO && echo hi); git commit -m z" "$PC_WT"
+assert_allow_env "{ } is the current shell: its cd still threads to the next command" "$AGENT" \
+    "{ cd $PC_WT; }; git commit -m z" "$PC_REPO"
+assert_allow_env "{ } group: cd <worktree> then a commit after || is allowed" "$AGENT" \
+    "{ cd $PC_WT && echo hi; } || git commit -m z" "$PC_REPO"
+assert_deny_env "{ } is the current shell: its cd to <primary> threads too (worktree)" "$AGENT" \
+    "{ cd $PC_REPO; }; git commit -m z" "$PC_WT"
+# A pipeline element runs in a subshell of its own.
+assert_deny_env "pipeline element: a cd to <worktree> does not move a later substitution" "$AGENT" \
+    "cd $PC_WT | cat; x=\$(git commit -m z)" "$PC_REPO"
+assert_deny_env "last pipeline element: a cd to <worktree> does not move a later command" "$AGENT" \
+    "cat | cd $PC_WT; git commit -m z" "$PC_REPO"
+assert_deny_env "pipeline element: a cd before && inside it does not move the commit" "$AGENT" \
+    "echo hi | cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "a cd before a pipeline still threads: its elements run in that cwd" "$AGENT" \
+    "cd $PC_WT && git commit -m z | cat" "$PC_REPO"
+assert_allow_env "pipeline element: a cd to <primary> does not move a later command (worktree)" "$AGENT" \
+    "cd $PC_REPO | cat; git commit -m z" "$PC_WT"
+# A backgrounded list is a child environment too.
+assert_deny_env "a backgrounded cd to <worktree> does not move the next command" "$AGENT" \
+    "cd $PC_WT & git commit -m z" "$PC_REPO"
+assert_deny_env "a backgrounded list: its cd does not move the command after &" "$AGENT" \
+    "cd $PC_WT && git commit & git commit -m z" "$PC_REPO"
+# A substitution body is recorded once, against the cwd of the body: the
+# segment scan no longer reads the body as commands of the line.
+assert_allow_env "cd <worktree> and commit inside a double-quoted substitution is allowed" "$AGENT" \
+    "echo \"\$(cd $PC_WT && git commit -m z)\"" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside an assignment substitution is allowed" "$AGENT" \
+    "x=\$(cd $PC_WT && git commit -m z)" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside a backtick substitution is allowed" "$AGENT" \
+    "echo \"\`cd $PC_WT && git commit -m z\`\"" "$PC_REPO"
+assert_deny_env "a cd to <worktree> and echo inside a substitution does not move the next command" "$AGENT" \
+    "echo \"\$(cd $PC_WT && echo hi)\"; git commit -m z" "$PC_REPO"
+assert_deny_env "a commit inside a cd <worktree> substitution does not cover a commit after it" "$AGENT" \
+    "echo \"\$(cd $PC_WT && git commit -m z)\"; git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> and commit inside a substitution after a cd to <primary> (worktree)" "$AGENT" \
+    "cd $PC_REPO && echo \"\$(cd $PC_WT && git commit -m z)\"" "$PC_WT"
+# A substitution that spans lines runs in a scope of its own.
+assert_allow_env "multi-line substitution: cd <worktree> on its first line moves the body" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})\"" "$PC_REPO"
+assert_deny_env "multi-line substitution: cd <primary> on its first line moves the body (worktree)" "$AGENT" \
+    "x=\"\$(cd $PC_REPO &&${PC_NL}git commit -m z${PC_NL})\"" "$PC_WT"
+assert_deny_env "multi-line substitution: its cd does not reach the command after it" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})\"; git commit -m z" "$PC_REPO"
+assert_deny_env "multi-line substitution: its cd to <worktree> does not move the next line" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}echo hi)\"${PC_NL}git commit -m z" "$PC_REPO"
+assert_deny_env "multi-line substitution: a commit after it runs in the cwd of the line" "$AGENT" \
+    "x=\"\$(cd $PC_WT &&${PC_NL}echo hi)\" && git commit -m z" "$PC_REPO"
+assert_allow_env "multi-line substitution: a commit after it runs in the cwd of the line (worktree)" "$AGENT" \
+    "x=\"\$(cd $PC_REPO &&${PC_NL}echo hi)\" && git commit -m z" "$PC_WT"
+assert_allow_env "a nested multi-line substitution keeps the cd of the inner body" "$AGENT" \
+    "x=\"\$(echo \"\$(cd $PC_WT &&${PC_NL}git commit -m z)\"${PC_NL})\"" "$PC_REPO"
+assert_allow_env "unquoted heredoc body: a multi-line substitution in it keeps its own cd" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(cd $PC_WT &&${PC_NL}git commit -m z${PC_NL})${PC_NL}EOF" "$PC_REPO"
+assert_deny_env "unquoted heredoc body: a substitution's cd does not reach the line after EOF" "$AGENT" \
+    "cat <<EOF${PC_NL}x=\$(cd $PC_WT && echo hi)${PC_NL}EOF${PC_NL}git commit -m z" "$PC_REPO"
+# A `cd` moves the tracked cwd only behind a keyword or a same-shell builtin:
+# behind a process launcher it is an external command and changes nothing.
+assert_allow_env "time cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "time cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "command cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "command cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "builtin cd <worktree> && git commit from the primary cwd is allowed" "$AGENT" \
+    "builtin cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_allow_env "cd <worktree> in a while condition moves the loop body" "$AGENT" \
+    "while cd $PC_WT; do git commit -m z; break; done" "$PC_REPO"
+assert_allow_env "an assignment before cd keeps the builtin" "$AGENT" \
+    "FOO=1 cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "sudo cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "sudo cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "env FOO=1 cd $PC_WT && git commit -m z" "$PC_REPO"
+assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
+    "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"

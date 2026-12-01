@@ -175,6 +175,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_invalid",
                 "verdict_placeholder",
                 "post_failed",
+                "verdict_too_long",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {

@@ -1979,7 +1979,7 @@ function has_live_subst(str,    i, c, bs) {
 # and k+1. Callers that ignore it are unaffected; parse_force_ops() reads it.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk) {
+function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2060,8 +2060,9 @@ function qsplit(s,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
-            if (!has_live_subst(inner)) {
-                # Inert quoted span: copy verbatim, separators inside are literal.
+            if (join_lines_only || !has_live_subst(inner)) {
+                # Joining lines preserves the entire span. During segmentation,
+                # only an inert span keeps its separators literal.
                 out = out substr(s, i, ci - i + 1)
                 i = ci + 1
                 continue
@@ -2180,6 +2181,9 @@ function qsplit(s,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs
             i += 2
             continue
         }
+        # The rm scanner first joins continued physical lines, then uses the
+        # operators from a separate qsplit call for each logical line.
+        if (join_lines_only) { out = out c; i++; continue }
         if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
         if (c == "&") {
             if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
@@ -2329,6 +2333,43 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 }
 '
 
+# =============================================================================
+# COMMAND-PREFIX WORDS (shared, #15523) — cmd_is_keyword() / cmd_is_launcher()
+# / cmd_is_prefix().
+#
+# Words that may PRECEDE the real command word of a segment without being it,
+# in two halves that matter to a cwd-tracking parser. Read by
+# index_mutation_unisolated() (which skips the bare word to find the command
+# word) and by resolve_primary_mutations() (which also skips the options and
+# operands a launcher carries), so the two parsers cannot drift:
+# `timeout 5 git read-tree` and `timeout 5 git commit` unwrap by one list.
+# Until #15523 the list lived only inside index_mutation_unisolated()'s awk
+# program and lacked `timeout`, which sql_ddl_exec_match() already unwrapped.
+#
+#   keyword   the shell's own grammar words, and `time` / `command` /
+#             `builtin`, which run what follows as a command of THIS shell --
+#             `time cd <dir>` changes the cwd of the line.
+#   launcher  words that run what follows as a CHILD PROCESS, carrying their
+#             own options and operands. A `cd` behind one of them is not the
+#             builtin (`sudo cd <dir>` execs an external cd, where one exists,
+#             and changes nothing), so a cwd-tracking parser must not thread
+#             it; `git` behind one runs exactly as a bare `git` does.
+# =============================================================================
+_CMDPREFIX_AWK='
+function cmd_is_keyword(b) {
+    return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
+            b == "elif" || b == "while" || b == "until" || b == "do" ||
+            b == "time" || b == "command" || b == "builtin")
+}
+function cmd_is_launcher(b) {
+    return (b == "exec" || b == "nohup" || b == "sudo" || b == "doas" ||
+            b == "env" || b == "stdbuf" || b == "nice" || b == "ionice" ||
+            b == "setsid" || b == "timeout" || b == "xargs")
+}
+function cmd_is_prefix(b) {
+    return (cmd_is_keyword(b) || cmd_is_launcher(b))
+}
+'
 # =============================================================================
 # SAME-COMMAND VARIABLE RESOLUTION (#4881, shared #6152) — resolve_var() /
 # record_assign() / varmap.
@@ -5139,18 +5180,28 @@ primary_checkout_document_only() {
 # segment: "<cwd>\x1f<subcmd>\x1f<args>" (gh segments carry the subcmd marker
 # "gh-pr-checkout"). Threads `cd <dir>` across segments (same as
 # resolve_stash_cwd) and a `git -C <dir>` global option (relative -C joins the
-# running cwd). Leading `(`/`{`, `sudo`, and `VAR=val` env prefixes are
-# stripped; only a segment that STARTS with `git` or `gh pr checkout` counts,
-# so quoted text mentioning `git commit` is inert.
+# running cwd). Only a segment whose COMMAND WORD is `git`, `gh pr checkout` or
+# `cd` counts, so quoted text mentioning `git commit` is inert. The command
+# word is looked for past what may PRECEDE it in its segment (#15523): `(`,
+# `{`, assignments, the shell keywords and command launchers cmd_is_prefix()
+# names (`if`, `then`, `do`, `!`, `time`, `nohup`, `command`, `nice`,
+# `timeout 5`, `xargs -I{}`, ...) together with the options and operands of
+# those launchers -- the list index_mutation_unisolated() skips with, not a
+# second copy of it. Until then the segment was judged by its first word, so
+# `then git commit -m z` and `timeout 5 git commit -m z` were allowed. A `cd`
+# moves the tracked cwd only behind a keyword or a same-shell builtin
+# (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
+# external command and changes nothing.
 #
-# COMMAND SUBSTITUTIONS (#15505). `$( ... )` and backquotes run their body as a
-# command, in a subshell that has the parent's cwd, wherever they sit: bare, in
-# double quotes, in an assignment, in an `if` condition. Before #15505 none of
-# those was a record, because a segment was judged only by its FIRST word
-# (`echo`, `x=$(git`, `if`, ...), so `x=$(git commit -m z)` parked the primary
-# checkout exactly as the bare form does and was allowed. Each segment now
-# also has its LIVE substitution bodies scanned as command text of their own
-# (pcm_bodies / pcm_text), recursively:
+# COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
+# process substitutions `<( ...)` / `>( ...)` run their body as a command, in
+# a subshell that has the parent's cwd, wherever they sit: bare, in double
+# quotes, in an assignment, in an `if` condition. Before #15505 none of those
+# was a record, because a segment was judged only by its FIRST word (`echo`,
+# `x=$(git`, `if`, ...), so `x=$(git commit -m z)` parked the primary checkout
+# exactly as the bare form does and was allowed. Each segment now also has its
+# LIVE substitution bodies scanned as command text of their own (pcm_bodies /
+# pcm_text), recursively:
 #
 #   - cwd. A body is scanned with the cwd in effect where it appears (after
 #     the `cd` segments before it), and a `cd` inside the body stays inside
@@ -5163,6 +5214,25 @@ primary_checkout_document_only() {
 #   - only `git commit|switch|checkout` and `gh pr checkout` make a record, so
 #     every read-only capture (`x=$(git rev-parse HEAD)`,
 #     `echo "$(git status)"`) is unaffected and needs no rule of its own.
+#
+# SUBSHELL SCOPES (#15523). The tracked cwd belongs to a shell ENVIRONMENT,
+# not to a line: a `cd` sticks only inside the environment that ran it. A
+# context (pcm_ctx*) is the state of one environment -- the cwd at each open
+# `( ... )` depth -- and each of the following runs in a child environment,
+# is scanned with a context of its own, and never hands its `cd` back:
+#   - a `( ... )` group, also one that spans physical lines. `{ ...; }` is
+#     the current shell, so a `cd` in it still threads;
+#   - a pipeline element (`cd X | cat`) and a backgrounded list (`cd X &`);
+#   - a heredoc body: its lines are scanned in a scope of their own, seeded
+#     with the cwd at the opener and dropped at the delimiter line, so a `cd`
+#     written in the body moves nothing that follows the heredoc;
+#   - a substitution body. The body is REMOVED from the text the segment scan
+#     sees, so a command inside it is recorded once, against the cwd of the
+#     body, and never a second time against the cwd of the line.
+# A substitution that is not closed on its opener line continues on the
+# following physical lines: the open frame keeps the context of its body
+# until the line that carries its closing delimiter, and the rest of that
+# line is read in the enclosing context.
 #
 # HEREDOC BODIES. The hook reads a command line by line, so it must know where
 # a heredoc body starts and ends -- otherwise `x=$(git commit -m z)` written
@@ -5182,7 +5252,7 @@ primary_checkout_document_only() {
 # heredoc openers.
 #
 # KNOWN LIMITATIONS (recorded, each with its direction and measured against
-# real bash -- 1-4 come with the substitution scan, 5-6 predate it):
+# real bash -- 1-4 come with the substitution scan):
 #   1. FAIL-OPEN. A `case` pattern paren inside a substitution
 #      (`$(case $x in a) git commit -m z;; esac)`) is read as the closing
 #      paren of the substitution, so the arm's command is not scanned as a
@@ -5197,20 +5267,23 @@ primary_checkout_document_only() {
 #      heredoc, so the body is scanned as ordinary lines. bash 5.2 ignores
 #      that quoting and expands the body anyway (measured), where the scan is
 #      right.
-#   5. Both directions, PRE-EXISTING line model -- unchanged here, and it
-#      binds substitution bodies exactly as it binds bare commands. A `cd`
-#      that is not a cd of the line -- inside a `( ... )` group, a pipeline
-#      element, the body of a heredoc with a quoted delimiter, or the first
-#      line of a substitution that spans LINES -- is taken as one, so it moves
-#      the cwd of everything scanned after it: from the primary, with a
-#      worktree named, a false allow; the other way round, a false deny. A
-#      substitution that spans lines also has its later lines scanned as lines
-#      of their own.
-#   6. Unchanged, out of scope here: a guarded command that does not START its
-#      segment (`then git commit`, `do git commit`, `time git commit`);
-#      (#14973) git/gh inside a child script or an interpreter argument
-#      (`bash -c '...'`); and a process substitution (`<(git commit -m z)`),
-#      which is a different construct from a command substitution.
+#   5. Both directions, the PER-LINE model, and only inside a substitution
+#      that spans lines. A quote, a line continuation or a `case` pattern
+#      that spans two lines of such a body is read from a fresh quote state
+#      on the second line, so a `cd` or a command after it can be bound to
+#      the wrong scope. The line itself, a `( ... )` group and a heredoc body
+#      keep their scope across lines (#15523); before it a `cd` inside any of
+#      them, in a pipeline element, or in the body of a heredoc moved the cwd
+#      of everything scanned after it (false allow from the primary with a
+#      worktree named, false deny the other way round).
+#   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
+#      an interpreter argument (`bash -c '...'`); a heredoc body still has its
+#      lines scanned as commands (#15487), so prose in it that begins with
+#      `git commit` denies; a command word that is neither a keyword nor a
+#      known launcher still hides what follows it in the same segment --
+#      `for f in a; do git commit` is seen because `do` is a keyword, the arm
+#      of a `case` and the body of a shell function are not; and the string
+#      operand of `env -S` is not split into the command it names.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -5221,7 +5294,7 @@ primary_checkout_document_only() {
 # assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
     printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
-        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK"'
+        "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
     # mode of the text being scanned:
@@ -5310,9 +5383,14 @@ resolve_primary_mutations() {
     # Every LIVE substitution body of s at the top level of s, in TEXT order,
     # with the heredoc openers of s interleaved at their positions:
     #   B[k, "k"]  "b" for a substitution body, "h" for a heredoc opener
-    #   B[k, "o"]  its position in s
-    #   B[k, "t"]  the body (all that is left of s when it is unterminated
-    #              there: it continues past a line break)
+    #   B[k, "o"]  the first character of its opener ("$", backquote, "<", ">")
+    #   B[k, "c"]  the character that closes it: ")" or a backquote
+    #   B[k, "p"]  the first character of its body
+    #   B[k, "e"]  the character that closes it, or one past the end of s when
+    #              it is unterminated there: it continues past a line break
+    #   B[k, "t"]  the body (all that is left of s when it is unterminated)
+    # A process substitution (`<( ... )`, `>( ... )`) runs its body exactly as
+    # a command substitution does, so it is collected with them (#15523).
     # pcm_close finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
@@ -5350,22 +5428,113 @@ resolve_primary_mutations() {
                 # nested in one is, and runs in the same cwd.
                 k0 = ne + 1
                 ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
-                for (j = k0; j <= ne; j++) B[j, "o"] += i + 2
+                for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
                 i = ac + 2
                 continue
             }
             kind = ""
             if (c == "$" && substr(s, i + 1, 1) == "(") { kind = ")"; pfrom = i + 2 }
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
+            else if (mode == 1 && st == "" && (substr(s, i, 2) == "<(" || substr(s, i, 2) == ">(")) { kind = ")"; pfrom = i + 2 }
             if (kind == "") { i++; continue }
             j = pcm_close(s, pfrom, kind)
             ne++
-            B[ne, "k"] = "b"; B[ne, "o"] = i
+            B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
+            B[ne, "e"] = (j == 0) ? n + 1 : j
             B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
             i = (j == 0) ? n + 1 : j + 1
         }
         if (top) PCM_ST = st
         return ne
+    }
+
+    # t with the characters from..to replaced by blanks. The segment scan
+    # must not see inside a substitution body: pcm_text scans the body as
+    # text of its own, in the scope it runs in.
+    function pcm_blank(t, from, to,    out, i) {
+        if (to < from) return t
+        out = substr(t, 1, from - 1)
+        for (i = from; i <= to; i++) out = out " "
+        return out substr(t, to + 1)
+    }
+
+    # A context is the state of one shell environment: the cwd at each open
+    # `( ... )` depth, depth 0 first, joined by \036.
+    function pcm_ctxdepth(ctx,    a) {
+        return (ctx == "" ? 0 : split(ctx, a, "\036") - 1)
+    }
+    # The cwd at depth d. A depth the context does not reach inherits its
+    # deepest cwd, as a subshell that opens inherits the cwd of its parent.
+    function pcm_ctxget(ctx, d,    n, a) {
+        n = split(ctx, a, "\036")
+        if (n == 0) return ""
+        if (d > n - 1) d = n - 1
+        return a[d + 1]
+    }
+    # The context after a command at depth d left its cwd at val: every level
+    # it opens on the way is inherited, every level deeper than d is gone.
+    function pcm_ctxput(ctx, d, val,    n, a, i, out) {
+        n = split(ctx, a, "\036")
+        if (n == 0) { n = 1; a[1] = "" }
+        if (d > n - 1) for (i = n; i <= d; i++) a[i + 1] = a[n]
+        a[d + 1] = val
+        out = a[1]
+        for (i = 2; i <= d + 1; i++) out = out "\036" a[i]
+        return out
+    }
+    # The context with every level deeper than d dropped: their parens closed.
+    function pcm_ctxcut(ctx, d,    n, a, i, out) {
+        n = split(ctx, a, "\036")
+        if (n == 0) return ctx
+        if (d < 0) d = 0
+        if (d >= n - 1) return ctx
+        out = a[1]
+        for (i = 2; i <= d + 1; i++) out = out "\036" a[i]
+        return out
+    }
+    # The context after a backgrounded list: what it was when the list
+    # started. A `( ... )` the list opened and has not closed yet stays open
+    # on top of that, with the cwd it inherits -- whatever ran inside the
+    # list ran in a child environment.
+    function pcm_ctxrestore(ctx, base,    n, nb, deepest, out) {
+        if (base == "") return ctx
+        n = pcm_ctxdepth(ctx); nb = pcm_ctxdepth(base)
+        deepest = pcm_ctxget(base, nb)
+        out = base
+        while (nb < n) { out = out "\036" deepest; nb++ }
+        return out
+    }
+
+    # The structural parentheses of t -- outside quotes and outside the
+    # substitutions pcm_bodies scans as bodies of their own -- into PCM_PO
+    # (opened) and PCM_PC (closed). A `(` opens in front of the command word
+    # of its segment and a `)` closes behind it; unquoted, neither can sit
+    # among the words of a simple command.
+    function pcm_parens(t, mode,    n, i, c, st, j) {
+        n = length(t); st = ""; PCM_PO = 0; PCM_PC = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(t, i, 1)
+            if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
+            if (mode != 2 && st == "A") {
+                if (c == "\\") { i += 2; continue }
+                if (c == SQ) st = ""
+                i++
+                continue
+            }
+            if (c == "\\") { i += 2; continue }
+            if (c == "`") { j = pcm_close(t, i + 1, "`"); if (j == 0) return; i = j; continue }
+            if (c == "$" && substr(t, i + 1, 2) == "((") { j = pcm_close(t, i + 3, ")"); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && substr(t, i + 1, 1) == "(") { j = pcm_close(t, i + 2, ")"); if (j == 0) return; i = j; continue }
+            if (mode != 2) {
+                if (st == DQ) { if (c == DQ) st = ""; continue }
+                if (c == SQ) { st = SQ; continue }
+                if (c == DQ) { st = DQ; continue }
+                if (c == "$" && substr(t, i + 1, 1) == SQ) { st = "A"; i += 2; continue }
+            }
+            if (mode != 2 && (c == "<" || c == ">") && substr(t, i + 1, 1) == "(") { j = pcm_close(t, i + 2, ")"); if (j == 0) return; i = j; continue }
+            if (c == "(") PCM_PO++
+            else if (c == ")") PCM_PC++
+        }
     }
 
     # Expand simple parameters only. Substituted bytes are data and never
@@ -5531,17 +5700,58 @@ resolve_primary_mutations() {
         return 1
     }
 
+    # The index of the command word in toks[1..m]: the first `git`, `gh` or
+    # `cd` past what may precede it. Skipped on the way: assignments, the
+    # shell keywords and the command launchers cmd_is_prefix() names, and
+    # after a launcher its options, the operands of those options and its own
+    # assignments (`timeout 5 git commit`, `xargs -I{} git commit`,
+    # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
+    # an option is the operand of that option unless it is the command itself.
+    # 0 when the words run out, or a word that is none of these comes first.
+    # PCM_EXT is set when a launcher was crossed: what follows runs as a
+    # child process, not as a builtin of this shell.
+    function pcm_cmdidx(toks, m,    j, b, prevflag, skipopts) {
+        j = 1; skipopts = 0; PCM_EXT = 0
+        while (j <= m) {
+            b = toks[j]
+            if (b == "git" || b == "gh" || b == "cd") return j
+            if (b ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+            if (cmd_is_prefix(b)) {
+                if (cmd_is_launcher(b)) PCM_EXT = 1
+                j++; skipopts = 1; prevflag = 0; continue
+            }
+            if (skipopts) {
+                # Only a lone short flag or a long flag without `=` may take
+                # the next word as its operand; `-I{}` and `--signal=TERM`
+                # carry theirs attached (`xargs -I{} echo git commit`).
+                if (b ~ /^-/) {
+                    prevflag = (b ~ /^-[A-Za-z]$/ || (b ~ /^--/ && index(b, "=") == 0))
+                    j++; continue
+                }
+                if (b ~ /^[0-9]+([.][0-9]+)?[smhd]?$/) { prevflag = 0; j++; continue }
+                if (prevflag) { prevflag = 0; j++; continue }
+            }
+            return 0
+        }
+        return 0
+    }
+
     # One command segment, starting in cwd: returns the cwd after it.
-    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg) {
+    function pcm_seg(seg, cwd,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci) {
         sub(/^[ \t(){]+/, "", seg)
-        sub(/^sudo[ \t]+/, "", seg)
-        while (seg ~ /^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/) sub(/^[A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+/, "", seg)
         if (seg == "") return cwd
         wseg = mask_ws(seg)
         m = split(wseg, toks, /[ \t]+/)
         if (m == 0) return cwd
         for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+        ci = pcm_cmdidx(toks, m)
+        if (ci == 0) return cwd
+        for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
+        m -= ci - 1
         if (toks[1] == "cd") {
+            # Behind a launcher this is not the builtin: it runs in a child
+            # process and the cwd of the line is whatever it was.
+            if (PCM_EXT) return cwd
             if (m >= 2 && toks[2] != "" && toks[2] != "-") {
                 cdarg = expand_cd_arg(toks[2], home)
                 cdclass = strip_cd_quoting(cdarg)
@@ -5560,7 +5770,6 @@ resolve_primary_mutations() {
                 printf "%s\037gh-pr-checkout\037\n", cwd
             return cwd
         }
-        if (toks[1] != "git") return cwd
         gcwd = cwd
         k = 2
         while (k <= m && toks[k] ~ /^-/) {
@@ -5591,6 +5800,7 @@ resolve_primary_mutations() {
     # its scan starts clean and gives the outer state back untouched (#15505).
     function pcm_enter(d,    name, c) {
         SV_simple[d] = simple_list; SV_prev[d] = previous_assignment; SV_op[d] = next_op
+        SV_lctx[d] = PCM_LCTX
         c = 0
         for (name in binding) { SV_name[d, ++c] = name; SV_val[d, c] = binding[name]; delete binding[name] }
         SV_n[d] = c
@@ -5601,20 +5811,47 @@ resolve_primary_mutations() {
         c = SV_n[d]
         for (j = 1; j <= c; j++) binding[SV_name[d, j]] = SV_val[d, j]
         simple_list = SV_simple[d]; previous_assignment = SV_prev[d]; next_op = SV_op[d]
+        PCM_LCTX = SV_lctx[d]
+    }
+
+    # A substitution whose body runs on past the end of its line. The lines
+    # that follow are read in frame f until its closing delimiter turns up:
+    # PCM_FK[f] that delimiter, PCM_FD[f] the depth of its scan, PCM_FCTX[f]
+    # the context of its body, PCM_FM[f] whether it sits in a heredoc body,
+    # PCM_FP[f] the frame it was opened in (0: none). PCM_CUR is the innermost
+    # open frame; frames are numbered once and never reused.
+    function pcm_open(f, kind, d, parent, mode) {
+        PCM_FK[f] = kind; PCM_FD[f] = d; PCM_FP[f] = parent
+        PCM_FM[f] = (parent ? PCM_FM[parent] : mode)
+        PCM_FCTX[f] = ""
+        PCM_CUR = f
     }
 
     # Scan s -- a line of command text, or a substitution body -- segment by
-    # segment; returns the cwd after the LAST segment.
+    # segment; returns the context after the LAST segment.
     #
-    # The LIVE substitution bodies of s are found on the RAW text, not on the
-    # segments: qsplit cuts a line at a separator inside a substitution too
-    # (`echo "$(cd X && git commit)"`), which would lose the cd of the body.
-    # Each body is scanned before the segment its opener sits in, in the cwd
-    # in effect for that segment (a subshell, so the cd of a body does not
+    # The LIVE substitution bodies of s are found on the RAW text and blanked
+    # out of the text the segments are cut from: qsplit cuts a line at a
+    # separator inside a substitution too (`echo "$(cd X && git commit)"`),
+    # and a body cut into the segments of the line would both lose the cd of the
+    # body and record its commands a second time, against the cwd of the
+    # line. Each body is scanned before the segment its opener sits in, in
+    # the cwd in effect for that segment (a subshell, so its context does not
     # come back out), and the heredoc openers are followed in the same text
-    # order.
-    function pcm_text(s, cwd, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words) {
-        n = split(qsplit(s), segs, "\n")
+    # order, seeded with that same cwd.
+    #
+    # The command of a segment runs at the depth of its `(`: the context is read
+    # one level deeper per paren the segment opens, written back there, and
+    # cut back by the parens it closes. A pipeline element or a backgrounded
+    # list is a child environment too: the cwd it leaves is not kept.
+    function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments) {
+        ne = 0
+        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+        t = s
+        for (k = 1; k <= ne; k++)
+            if (B[k, "k"] == "b") t = pcm_blank(t, B[k, "p"], B[k, "e"] - 1)
+        n = split(qsplit(t), segs, "\n")
         # qsplit_op is global and a nested scan below calls qsplit again.
         nops = qsplit_nops
         for (i = 1; i <= nops; i++) ops[i] = qsplit_op[i]
@@ -5622,43 +5859,99 @@ resolve_primary_mutations() {
         off = 1
         for (i = 1; i <= n; i++) {
             so[i] = off
+            pcm_parens(segs[i], mode); PO[i] = PCM_PO; PC[i] = PCM_PC
             if (segs[i] == "") continue
-            o = index(substr(s, off), segs[i])
+            o = index(substr(t, off), segs[i])
             if (o > 1) so[i] = off + o - 1
             off = so[i] + length(segs[i])
         }
-        ne = 0
-        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
         k = 1
         for (i = 1; i <= n; i++) {
-            hi = (i < n) ? so[i + 1] : length(s) + 1
-            while (k <= ne && B[k, "o"] < hi) {
-                if (B[k, "k"] == "h") pcm_heredoc(substr(s, B[k, "o"]))
-                else { pcm_enter(depth + 1); pcm_text(B[k, "t"], cwd, depth + 1, 1); pcm_leave(depth + 1) }
-                k++
-            }
+            hi = (i < n) ? so[i + 1] : length(t) + 1
             seg = segs[i]
             sub(/^[ \t]+/, "", seg); sub(/[ \t]+$/, "", seg)
             if (seg == "") continue
             # Keep a trailing operator across physical lines, including blanks.
             before = next_op
             next_op = (i <= nops ? ops[i] : ";")
+            # A new list starts after ; or &: a backgrounded list is a child
+            # environment, and when its & arrives the context goes back to this.
+            if (before == ";" || before == "&") PCM_LCTX = ctx
+            # The command runs one environment deeper per paren it opens.
+            d = pcm_ctxdepth(ctx) + PO[i]
+            cwd = pcm_ctxget(ctx, d)
+            while (k <= ne && B[k, "o"] < hi) {
+                if (B[k, "k"] == "h") {
+                    # The body runs in a shell of its own that starts here.
+                    hd0 = PCM_HDN
+                    pcm_heredoc(substr(s, B[k, "o"]))
+                    if (PCM_HDN > hd0) PCM_HDC[PCM_HDN] = cwd
+                } else {
+                    # Not closed on this line: the body goes on, in a frame
+                    # that keeps the context of the body (pushed first, so a
+                    # frame the scan of the body opens itself hangs under it).
+                    opened = (B[k, "e"] > length(s))
+                    f = 0
+                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
+                    pcm_enter(depth + 1)
+                    subctx = pcm_text(B[k, "t"], cwd, depth + 1, 1)
+                    pcm_leave(depth + 1)
+                    if (opened) PCM_FCTX[f] = subctx
+                }
+                k++
+            }
             inherit_bindings = previous_assignment && (before == ";" || before == "&&")
             if (!inherit_bindings) for (name in binding) delete binding[name]
+            # An assignment-only segment is no command (it changes no cwd), but
+            # its parens still open and close environments like those of any
+            # other segment do.
+            only_assignments = 0
             if (simple_list) {
                 m = split(mask_ws(seg), words, /[ \t]+/)
                 if (pcm_assignments(words, m)) {
                     # Only an unconditional assignment sequence can supply
                     # values past a statement boundary.
                     previous_assignment = (before == ";" || before == "&" || inherit_bindings)
-                    continue
-                }
-                simple_list = pcm_plain_command(words, m)
+                    only_assignments = 1
+                } else simple_list = pcm_plain_command(words, m)
             }
-            previous_assignment = 0
-            cwd = pcm_seg(seg, cwd)
+            nctx = cwd
+            if (!only_assignments) {
+                previous_assignment = 0
+                nctx = pcm_seg(seg, cwd)
+            }
+            ctx = pcm_ctxput(ctx, d, nctx)
+            # A pipeline element leaves its cwd where it found it.
+            if (before == "|" || next_op == "|") ctx = pcm_ctxput(ctx, d, cwd)
+            # A backgrounded list is a child environment of its own.
+            if (next_op == "&") ctx = pcm_ctxrestore(ctx, PCM_LCTX)
+            nd = d - PC[i]
+            ctx = pcm_ctxcut(ctx, (nd < 0 ? 0 : nd))
         }
-        return cwd
+        return ctx
+    }
+
+    # The line continues a substitution that is still open: its text up to
+    # the closing delimiter of the innermost open frame is the body of that
+    # frame. Returns what follows the delimiter, for the enclosing context.
+    function pcm_frame(line,    f, j, fmode) {
+        while (PCM_CUR > 0 && line != "") {
+            f = PCM_CUR
+            j = pcm_close(line, 1, PCM_FK[f])
+            # A frame inside an unquoted heredoc body holds shell code: live
+            # text, quotes and all. Any other frame may hold a heredoc of its
+            # own, whose body lines keep the mode of their delimiter.
+            fmode = 1
+            if (PCM_FM[f] != 2 && PCM_HDI <= PCM_HDN)
+                fmode = (PCM_HDQ[PCM_HDI] ? 0 : 2)
+            pcm_enter(PCM_FD[f])
+            PCM_FCTX[f] = pcm_text((j == 0 ? line : substr(line, 1, j - 1)), PCM_FCTX[f], PCM_FD[f], fmode)
+            pcm_leave(PCM_FD[f])
+            if (j == 0) return ""
+            PCM_CUR = PCM_FP[f]
+            line = substr(line, j + 1)
+        }
+        return line
     }
 
     BEGIN {
@@ -5667,26 +5960,42 @@ resolve_primary_mutations() {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
         PCM_MAXD = 8
-        curcwd = startcwd
+        TCTX = startcwd     # the context of the command text itself
+        PCM_LCTX = startcwd # the context at the start of the current list
         PCM_HDN = 0     # heredocs queued by the openers seen so far
         PCM_HDI = 1     # the queued heredoc whose body the next lines are
+        HCTX = ""       # the context inside that body
+        PCM_HDJ = 0     # the queued heredoc HCTX belongs to
+        PCM_FN = 0      # substitution frames ever opened
+        PCM_CUR = 0     # the innermost one still open; 0 = none
         PCM_ST = ""     # quote state at the end of the previous line
     }
     {
-        if (PCM_HDI <= PCM_HDN) {
-            # A heredoc body line. Body mode gates ONLY the substitution scan:
-            # the segments are scanned as they always were.
+        # The heredoc queue is textual: a line equal to the current delimiter
+        # ends that body whatever else the line is to a substitution still open.
+        inhdoc = (PCM_HDI <= PCM_HDN); wadhoc = 0
+        if (inhdoc) {
             hdline = $0
             if (PCM_HDD[PCM_HDI]) sub(/^\t+/, "", hdline)
             if (hdline == PCM_HDW[PCM_HDI]) {
-                if (++PCM_HDI > PCM_HDN) { PCM_HDN = 0; PCM_HDI = 1 }
-                curcwd = pcm_text($0, curcwd, 0, 0)
-                next
+                wadhoc = 1
+                if (++PCM_HDI > PCM_HDN) { PCM_HDN = 0; PCM_HDI = 1; PCM_HDJ = 0 }
             }
-            curcwd = pcm_text($0, curcwd, 0, (PCM_HDQ[PCM_HDI] ? 0 : 2))
+        }
+        # 1. Inside a substitution left open on an earlier line.
+        line = pcm_frame($0)
+        if (line == "") next
+        # 2. A heredoc body line: scanned in the scope of that body, which
+        #    the delimiter line ends. Body mode gates ONLY the substitution
+        #    scan: the segments are scanned as they always were.
+        if (inhdoc) {
+            if (wadhoc) next
+            if (PCM_HDI != PCM_HDJ) { HCTX = PCM_HDC[PCM_HDI]; PCM_HDJ = PCM_HDI }
+            HCTX = pcm_text(line, HCTX, 0, (PCM_HDQ[PCM_HDI] ? 0 : 2))
             next
         }
-        curcwd = pcm_text($0, curcwd, 0, 1)
+        # 3. Ordinary command text.
+        TCTX = pcm_text(line, TCTX, 0, 1)
     }'
 }
 
@@ -8285,6 +8594,9 @@ _extract_rm_targets_scan() {
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
         BAD = "$`*?[ \t" SQ DQ BS CDM UNRM RSM
+        # SPM stands in for whitespace INSIDE one rm operand so the caller word
+        # split keeps a quoted/escaped filename whole; the caller maps it back.
+        SPM = sprintf("%c", 28)
     }
     # True if `s` has a byte that makes a cd path non-literal (expansion, glob,
     # quote, escape, whitespace) or collides with an output mark.
@@ -8292,6 +8604,11 @@ _extract_rm_targets_scan() {
         for (q = 1; q <= length(BAD); q++)
             if (index(s, substr(BAD, q, 1)) > 0) return 1
         return 0
+    }
+    function push_cwd() {
+        sdepth++
+        st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
+        st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
     }
     # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
     function track_cd(   k, arg, cls, bad, wasbroken) {
@@ -8338,12 +8655,16 @@ _extract_rm_targets_scan() {
         }
         curcwd = curcwd "/" cls
     }
-    {
-        # A new input record is a newline boundary, i.e. a `;`: an earlier cd
-        # does not reliably move this record (#15169 review).
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        if (index(buf, BS "\n")) buf = qsplit(buf, 1)
+        nlines = split(buf, lines, "\n")
+        for (ln = 1; ln <= nlines; ln++) scan_rm_line(lines[ln])
+    }
+    function scan_rm_line(line) {
+        # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
-        $0 = qsplit($0)   # quote-aware segmentation (#3755)
-        n = split($0, segs, "\n")
+        n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
         # newline records none: when the counts disagree the operators cannot be
         # trusted, so every cd below fails closed.
@@ -8356,30 +8677,71 @@ _extract_rm_targets_scan() {
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
+            # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
+            # (#15221). qsplit() breaks only on ;/&/|, so `probe() { rm -f
+            # "$X/y"; }` keeps the rm mid-segment behind the definition
+            # header and the ^rm test below never fired: an rm that is the
+            # only statement of a function body (or that sits behind a
+            # leading { group / ( subshell opener in the same segment) was
+            # invisible to every rm-scope check, while the same rm after any
+            # earlier ; statement denied — the fail-open asymmetry #15221
+            # reports. Strip a leading `name [()] {` / `name [()] (` or
+            # `function name [()] {` header (bash function names allow `-`,
+            # `.`, `:`, `/` and other non-metacharacter word chars beyond POSIX
+            # `NAME`, e.g. `loom-daemon() { ... }`) and leading `{ `/`( `
+            # openers, mirroring the cd-tracker opener strip in
+            # extract_write_targets() (#12082) and the
+            # wt_write_tmp_cwd_loop_var_safe() strip (#11975) rather than
+            # inventing a parser. `((` (arithmetic) is never a subshell opener;
+            # `do`/`then`/`else`/`if` openers are deliberately NOT stripped
+            # (out of scope for #15221 — see the #9323/#9601 block comment at
+            # the loop-variable resolver). The strip runs BEFORE the sudo strip
+            # so `( sudo rm ... )` resolves too, and can only ADD rm targets,
+            # never remove one: it deletes shell structure preceding the
+            # command word only, and a segment whose first word already is `rm`
+            # matches none of these shapes.
+            lead = 0   # number of subshells enclosing the command word
+            fname = "" # function whose body this segment starts (its rm runs at CALL time)
+            while (1) {
+                if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) {
+                    fname = seg; sub(/[ \t]*\(\).*$/, "", fname)
+                    if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*\(/) lead++
+                    sub(/^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(][ \t]*/, "", seg)
+                }
+                else if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(]/) {
+                    fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*(\(\))?[ \t]*[\{(].*$/, "", fname)
+                    if (seg ~ /^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*\(/) lead++
+                    sub(/^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
+                }
+                else if (seg ~ /^\{[ \t]/)
+                    sub(/^\{[ \t]+/, "", seg)
+                else if (seg ~ /^\(/ && seg !~ /^\(\(/) {
+                    lead++
+                    sub(/^\([ \t]*/, "", seg)
+                }
+                else break
+            }
+            sub(/^[ \t]+/, "", seg)
             sudo = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
             # Grouping: `{ ` runs in the current shell (stripped); `(` and `$(`
             # open a subshell whose cd never leaks out, so save the state on
             # each open paren and restore it on each close (#12082 analogue).
-            # Quoted spans are blanked before counting.
+            # Consume quoted spans and escaped bytes together so literal parens
+            # cannot change the directory stack. A backslash pair is one literal.
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
             pq = segs[i]
-            gsub(/"[^"]*"/, "", pq)
-            gsub(/\047[^\047]*\047/, "", pq)
+            gsub(/\\.|"([^"\\]|\\.)*"|\047[^\047]*\047/, "", pq)
             popen = gsub(/\(/, "", pq)
             pclose = gsub(/\)/, "", pq)
             # A leading `(` encloses this segment, so the state is saved before
             # it; a `$(` later in the segment opens AFTER the segment own
             # command ran in the outer shell, so that save happens after it.
-            lead = (seg ~ /^\(/ && seg !~ /^\(\(/) ? 1 : 0
             npush = (popen - pclose > lead) ? popen - pclose : lead
             if (npush > popen) npush = popen
             npop = pclose - (popen - npush)
             if (lead > npush) lead = npush
-            if (lead) {
-                sdepth++
-                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
-            }
+            for (q = 0; q < lead; q++) push_cwd()
             while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
             if (!sudo && seg ~ /^cd([ \t]|$)/) {
                 m = split(seg, toks, /[ \t]+/)
@@ -8403,32 +8765,127 @@ _extract_rm_targets_scan() {
             else if (seg ~ /^rm([ \t]|$)/) {
                 emit_rm()
             }
-            for (q = lead; q < npush; q++) {
-                sdepth++
-                st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres; st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
+            else {
+                # A call to a function defined earlier in this command: its
+                # relative rm operands resolve in THIS directory, not the one
+                # in effect where the body was written.
+                wd = seg; sub(/[ \t].*$/, "", wd)
+                if (wd != "" && (wd in fn_tok)) replay_fn(wd)
             }
+            for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 sdepth--
             }
         }
     }
-    function emit_rm(   j, has_rf) {
-        m = split(seg, toks, /[ \t]+/)
-        has_rf = 0
-        for (j = 2; j <= m; j++)
-            if (toks[j] ~ /^-/ && toks[j] ~ /[rRfF]/) has_rf = 1
-        if (!has_rf) return
-        for (j = 2; j <= m; j++) {
-            if (toks[j] == "") continue
-            if (toks[j] ~ /^-/) continue
-            if (cdlink && !cdunres && curcwd ~ /^\//)
-                print mark CDM curcwd CDM toks[j]
-            else if (cdlink || index(toks[j], CDM) > 0 || index(toks[j], UNRM) > 0)
-                print mark UNRM (cdlink && cdunres && cdwhy != "" ? cdwhy : "c") toks[j]
-            else
-                print mark toks[j]
+    # The grouping openers have already been removed from s. Keep parens
+    # inside quoted/escaped filenames and balanced operand expressions.
+    function rm_command_text(s,   pos, c, quote, depth, args, tail, bdepth, prev, p) {
+        for (pos = 1; pos <= length(s); pos++) {
+            c = substr(s, pos, 1)
+            p = prev; prev = c
+            if (c == BS && quote != SQ) { pos++; prev = ""; continue }
+            if (quote != "") {
+                if (c == quote) quote = ""
+            } else if (c == SQ || c == DQ || c == "`") {
+                quote = c
+            } else if (c == "{" && p == "$") {
+                bdepth++
+            } else if (c == "}" && bdepth > 0) {
+                bdepth--
+            } else if (c == "(") {
+                depth++
+            } else if (c == ")") {
+                if (depth > 0) { depth--; continue }
+                args = substr(s, 1, pos - 1)
+                tail = substr(s, pos)
+                if (tail ~ /^[) \t]+$/) return args
+                # A redirection or comment can follow the subshell. Only
+                # discard that trailer when no unquoted ${...} is still open.
+                if (tail !~ /^[) \t]+(([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]|#)/) continue
+                # Only an unquoted, still-open ${...} could hide this paren;
+                # quoted text was skipped by the scan above.
+                if (bdepth == 0) return args
+            }
         }
+        return s
+    }
+    # Print one operand with the provenance prefix for the directory in effect.
+    function emit_tok(t) {
+        if (cdlink && !cdunres && curcwd ~ /^\//)
+            print mark CDM curcwd CDM t
+        else if (cdlink || index(t, CDM) > 0 || index(t, UNRM) > 0)
+            print mark UNRM (cdlink && cdunres && cdwhy != "" ? cdwhy : "c") t
+        else
+            print mark t
+    }
+    # Replay the operands of a function-body rm at a call site.
+    function replay_fn(name,   k, cnt, parts) {
+        cnt = split(fn_tok[name], parts, " ")
+        for (k = 1; k <= cnt; k++) emit_tok(parts[k])
+    }
+    # Split on unquoted whitespace so a quoted or escaped filename stays one
+    # word (spaces inside it become SPM); toks[1..m] as before.
+    function rm_words(s,   pos, c, w, q, inw, nc) {
+        m = 0; w = ""; q = ""; inw = 0
+        for (pos = 1; pos <= length(s); pos++) {
+            c = substr(s, pos, 1)
+            if (q == "" && (c == " " || c == "\t")) {
+                if (inw) { toks[++m] = w; w = ""; inw = 0 }
+                continue
+            }
+            inw = 1
+            if (c == BS && q != SQ) {
+                nc = substr(s, pos + 1, 1); pos++
+                if (nc == " " || nc == "\t") nc = SPM
+                w = w c nc
+                continue
+            }
+            if (q != "") {
+                if (c == q) q = ""
+                w = w ((c == " " || c == "\t") ? SPM : c)
+                continue
+            }
+            if (c == SQ || c == DQ) q = c
+            w = w c
+        }
+        if (inw) toks[++m] = w
+    }
+    function emit_rm(   j, has_rf, collide, t, rest, nt, tg, k, redir) {
+        if (sdepth && index(seg, ")")) seg = rm_command_text(seg)
+        collide = (index(seg, SPM) > 0)
+        rm_words(seg)
+        redir = "^([0-9]*|&|\\{[a-zA-Z_][a-zA-Z0-9_]*\\})(>>|>\\||>&|<&|<<<|<<|>|<)"
+        has_rf = 0; nt = 0
+        for (j = 2; j <= m; j++) {
+            t = toks[j]
+            if (t ~ /^&?[0-9]*[<>]/ || t ~ redir || t ~ /^&>/) {
+                # A redirection attached to the command is not an operand; a
+                # bare operator takes the following word with it.
+                rest = t; sub(redir, "", rest)
+                if (rest == "" || t ~ /^[0-9]*[<>]+$/) j++
+                continue
+            }
+            if (t ~ /^-/) { if (t ~ /[rRfF]/) has_rf = 1; continue }
+            if (t != "") tg[++nt] = t
+        }
+        if (!has_rf) return
+        for (k = 1; k <= nt; k++) {
+            t = tg[k]
+            if (collide) { print mark UNRM "c" t; continue }
+            if (fname != "") {
+                # Body of a function definition: judge the operand now against the
+                # session verdict (no directory guess) and again, with the
+                # directory in effect, at every call.
+                if (index(t, CDM) > 0 || index(t, UNRM) > 0) print mark UNRM "c" t
+                else print mark t
+                fn_tok[fname] = fn_tok[fname] " " t
+                continue
+            }
+            emit_tok(t)
+        }
+        if (fname != "" && !(fname in fn_tok)) fn_tok[fname] = ""
     }'
 }
 
@@ -10512,6 +10969,10 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
                 ;;
         esac
 
+        # Whitespace inside one quoted/escaped operand travels as 0x1C so the
+        # word split above keeps the filename whole; restore it.
+        target="${target//$'\034'/ }"
+
         # Skip empty targets
         [[ -z "$target" ]] && continue
 
@@ -12444,7 +12905,7 @@ done
 # Hot path: gated behind a `read-tree` substring test at the call site, so the
 # awk fork only happens for a command that mentions the phrase at all.
 # =============================================================================
-_INDEXMUT_AWK="$_HASLIVESUBST_AWK"'
+_INDEXMUT_AWK="$_HASLIVESUBST_AWK$_CMDPREFIX_AWK"'
 # Basename of a command word (so /usr/bin/git is still git).
 function im_base(w,   p, k) {
     p = w
@@ -12497,16 +12958,8 @@ function im_legacy(s) {
     if (s ~ /(^|[;&|(`]|[ \t\n])git[ \t]+read-tree/) IMHIT = 1
 }
 
-# Words that may PRECEDE the real command word without being it: shell
-# grammar keywords/openers and env-preserving launcher prefixes.
-function im_is_prefix(b) {
-    return (b == "{" || b == "!" || b == "if" || b == "then" || b == "else" ||
-            b == "elif" || b == "while" || b == "until" || b == "do" ||
-            b == "time" || b == "command" || b == "builtin" || b == "exec" ||
-            b == "nohup" || b == "sudo" || b == "doas" || b == "env" ||
-            b == "stdbuf" || b == "nice" || b == "ionice" || b == "setsid" ||
-            b == "xargs")
-}
+# cmd_is_prefix() (the shared _CMDPREFIX_AWK) names the words that may
+# PRECEDE the real command word without being it.
 
 # git GLOBAL options that consume the NEXT word as their value, so the
 # subcommand walk does not mistake the value for the subcommand. This is what
@@ -12765,7 +13218,7 @@ function im_cmdidx(tok, typ, lo, hi,   i, b) {
         if (typ[i] != "w") { i++; continue }
         if (im_assign_name(tok[i]) != "") { i++; continue }
         b = im_base(im_unquote(tok[i]))
-        if (b == "" || im_is_prefix(b)) { i++; continue }
+        if (b == "" || cmd_is_prefix(b)) { i++; continue }
         return i
     }
     return 0
@@ -12827,7 +13280,7 @@ function im_segments(tok, typ, n, depth,
                 i++; continue
             }
             b = im_base(im_unquote(tok[i]))
-            if (b == "" || im_is_prefix(b)) { i++; continue }
+            if (b == "" || cmd_is_prefix(b)) { i++; continue }
             break
         }
         if (i > hi) continue
@@ -13064,6 +13517,17 @@ primary_checkout_registry_protected() {
 # only by its first word. Single-quoted, backslash-escaped and quoted-heredoc
 # text stays inert, and read-only captures (`x=$(git rev-parse HEAD)`) are
 # unaffected. Scope and the recorded limits: that function's header.
+# Also denied (#15523): the same mutation behind a shell keyword or a command
+# launcher (`then git commit -m z`, `time git commit -m z`,
+# `timeout 5 git commit -m z`, `xargs -I{} git commit -m z`), inside a
+# process substitution (`diff <(git commit -m z) f`), and inside a command
+# substitution that spans lines. And the cwd a record carries is the one the
+# command really runs in: a `cd` inside a heredoc body, a `( ... )` group, a
+# pipeline element, a backgrounded list or a substitution moves only the
+# commands that follow it THERE, so `cat <<'EOF'` / `cd <worktree>` / `EOF` /
+# `git commit -m z` is denied again and the worktree-side forms stay allowed.
+# It used to be allowed: resolve_primary_mutations() judged a segment by its
+# first word and threaded one cwd through every line.
 # Also denied (#15003): `gh [global flags] pr checkout <N>` (the `-R
 # owner/repo` / `--repo owner/repo` / `--repo=…` / `-R…` forms before `pr`),
 # and a bare `git checkout -` (always the @{-1} previous-branch switch, even

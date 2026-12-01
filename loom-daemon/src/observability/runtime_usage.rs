@@ -229,7 +229,11 @@ pub fn journal_missing(
                 .map(String::as_str)
                 .or(runtime);
             let reason = reason.or_else(|| {
-                (runtime == Some("opencode")).then_some(missing::UsageMissing::NoAttributableUsage)
+                // #16152: `agy` joins `opencode` — its reader has no recorded
+                // counter shape yet, so a run it could not count says so
+                // instead of staying silent.
+                matches!(runtime, Some("opencode" | "agy"))
+                    .then_some(missing::UsageMissing::NoAttributableUsage)
             })?;
             Some(marker(&run.context, (run.started_at, run.ended_at), reason, runtime))
         })

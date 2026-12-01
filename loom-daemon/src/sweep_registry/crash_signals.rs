@@ -63,9 +63,39 @@ fn record_value(fields: &HashMap<&str, &str>, key: &str) -> Option<String> {
     }
 }
 
-/// Parse the adapter's terminal record from only the current dispatch region.
-/// Unknown fields, duplicate records, malformed identities, and unknown
-/// categories all fail closed: no account health is mutated.
+/// [`parse_terminal_result_in`] over everything from the **last** occurrence
+/// of `header_anchor` onward.
+///
+/// Test-only since #15491: that slice is unbounded at the end, so it also
+/// scans every later dispatch's or tick's records. Production reads a bounded
+/// region — `dispatch_terminal_result` on the sweep side,
+/// `role_runner::model_resolution::role_log_section` on the role side — and
+/// parses it with `parse_terminal_result_in`.
+#[cfg(test)]
+pub(crate) fn parse_terminal_result_after(
+    contents: &str,
+    header_anchor: &str,
+) -> Option<TerminalResult> {
+    parse_terminal_result_in(&contents[contents.rfind(header_anchor)?..])
+}
+
+/// Both sweep consumers use the same exact header and end boundary. Keep the
+/// section with the result so a reset horizon is read from the same dispatch.
+pub(crate) fn dispatch_terminal_result<'a>(
+    contents: &'a str,
+    sweep_id: &str,
+) -> Option<(TerminalResult, &'a str)> {
+    use crate::step_dispatch::outcome_ledger::{dispatch_section, DispatchSection};
+    let DispatchSection::Section(region) = dispatch_section(contents, sweep_id) else {
+        return None;
+    };
+    Some((parse_terminal_result_in(region)?, region))
+}
+
+/// Parse the adapter's terminal record from one dispatch's or tick's own
+/// region of a shared log. Unknown fields, duplicate records, malformed
+/// identities, and unknown categories all fail closed: no account health is
+/// mutated.
 ///
 /// Three versions are accepted (issues #8277, #14121):
 ///
@@ -90,26 +120,6 @@ fn record_value(fields: &HashMap<&str, &str>, key: &str) -> Option<String> {
 ///
 /// Any other arity or `v=` value fails closed like everything else this
 /// parser rejects.
-pub(crate) fn parse_terminal_result_after(
-    contents: &str,
-    header_anchor: &str,
-) -> Option<TerminalResult> {
-    parse_terminal_result_in(&contents[contents.rfind(header_anchor)?..])
-}
-
-/// Both sweep consumers use the same exact header and end boundary. Keep the
-/// section with the result so a reset horizon is read from the same dispatch.
-pub(crate) fn dispatch_terminal_result<'a>(
-    contents: &'a str,
-    sweep_id: &str,
-) -> Option<(TerminalResult, &'a str)> {
-    use crate::step_dispatch::outcome_ledger::{dispatch_section, DispatchSection};
-    let DispatchSection::Section(region) = dispatch_section(contents, sweep_id) else {
-        return None;
-    };
-    Some((parse_terminal_result_in(region)?, region))
-}
-
 pub(crate) fn parse_terminal_result_in(region: &str) -> Option<TerminalResult> {
     let records: Vec<_> = region
         .lines()

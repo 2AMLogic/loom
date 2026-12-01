@@ -934,3 +934,98 @@ fn a_sweep_marks_each_unmeasured_run_even_with_aggregate_usage() {
         }
     }
 }
+
+/// #16152: an `agy` run that closed with no usage of its own, inside a sweep
+/// that has aggregate rows and no sweep-level reason, is marked
+/// `no_attributable_usage` under its run span like an OpenCode run — never
+/// silent. A runtime outside that default keeps its silence, so the default
+/// is per-runtime and widened by exactly one.
+#[test]
+#[serial_test::serial]
+fn an_agy_run_with_no_reason_of_its_own_is_marked_rather_than_silent() {
+    let _enabled =
+        crate::env_test_support::EnvGuard::set(crate::observability::ENABLED_ENV, "true");
+    let _endpoint = crate::env_test_support::EnvGuard::set(
+        crate::observability::ENDPOINT_ENV,
+        "http://127.0.0.1:4318",
+    );
+    let _exporter =
+        crate::env_test_support::EnvGuard::set(crate::observability::EXPORTER_ENV, "otlp");
+    for (runtime, marked) in [("agy", true), ("kimi", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = TraceStore::new(root);
+        let exec = format!("sweep-{runtime}");
+        let saved = store.load_or_create(root, &exec).unwrap();
+        let journal = Journal::for_context(&store.path(root, &exec));
+        let start = Utc::now() - Duration::seconds(60);
+        let rows = [row(10, 1, 0, 0, 0)];
+        let mut runs = Vec::new();
+        for (role, offset) in [("builder", 0), ("doctor", 20)] {
+            let at = start + Duration::seconds(offset);
+            let attempt = saved.context.child();
+            let active = journal
+                .start(
+                    attempt.clone(),
+                    Some(&saved.context),
+                    SpanName::RoleAttempt,
+                    at,
+                    TraceAttributes::from([("loom.role".into(), role.into())]),
+                )
+                .unwrap();
+            let run = attempt.child();
+            let child = journal
+                .start(
+                    run.clone(),
+                    Some(&attempt),
+                    SpanName::RuntimeRun,
+                    at,
+                    TraceAttributes::from([("loom.runtime".into(), runtime.into())]),
+                )
+                .unwrap();
+            let end = at + Duration::seconds(10);
+            journal
+                .finish(&child, end, SpanStatus::Ok, TraceAttributes::new())
+                .unwrap();
+            journal
+                .finish(&active, end, SpanStatus::Ok, TraceAttributes::new())
+                .unwrap();
+            runs.push(run.span_id);
+        }
+        // The builder's attempt is measured; the doctor's is not.
+        record_phase_usage(
+            root,
+            &exec,
+            &[PhaseUsage {
+                role: "builder",
+                attempt: 1,
+                window: (start, start + Duration::seconds(10)),
+                rows: &rows,
+            }],
+            Some(runtime),
+        );
+        finish_sweep(root, &exec, Some(start), Some(rows.as_slice()), None, Some(runtime));
+        let finished = journal.completed().unwrap();
+        let missing: Vec<_> = finished
+            .iter()
+            .filter(|span| span.name == SpanName::RuntimeUsageMissing)
+            .collect();
+        if marked {
+            let [span] = missing.as_slice() else {
+                panic!("exactly one marker under the unmeasured run: {missing:?}")
+            };
+            assert_eq!(span.attributes["loom.usage.missing_reason"], "no_attributable_usage");
+            assert_eq!(span.attributes["loom.runtime"], "agy");
+            assert_eq!(span.parent_span_id.as_ref(), Some(&runs[1]));
+            assert!(
+                !span
+                    .attributes
+                    .keys()
+                    .any(|k| k.starts_with("loom.tokens.")),
+                "a marker carries no counter"
+            );
+        } else {
+            assert!(missing.is_empty(), "the default is per-runtime: {runtime} stays as it was");
+        }
+    }
+}

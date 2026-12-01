@@ -220,7 +220,7 @@ pub enum Commands {
     /// add-worker <ssh-host> --repo <repo>` takes a reachable, already-provisioned
     /// Ubuntu host to "daemon running, workspace registered, tokens ranked,
     /// dispatch verified" in one idempotent command, over ssh. Generic VM
-    /// provisioning stays in `repo:remote` — this consumes a reachable box + an
+    /// provisioning stays outside loom — this consumes a reachable box + an
     /// SSH alias, it never wrangles a cloud CLI. The bootstrap is an ordered,
     /// idempotent plan; `--dry-run` prints it without touching the host.
     Fleet {
@@ -1239,8 +1239,8 @@ pub enum FleetAction {
     /// anything is touched) and must be onboarded by hand — see the
     /// `fleet add-worker` section of the daemon reference.
     AddWorker {
-        /// SSH alias/host to reach the worker (from `repo:remote` or operator
-        /// supplied). Must be a Linux (Debian/Ubuntu) host.
+        /// SSH alias/host to reach the worker (operator supplied). Must be a
+        /// Linux (Debian/Ubuntu) host.
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1386,8 +1386,7 @@ pub enum FleetAction {
     /// fleet registry. Idempotent: a re-run against an already-bootstrapped
     /// host (at the same pins) reports every step already-satisfied.
     BootstrapSpice {
-        /// SSH alias/host to reach the runner (from `repo:remote` or
-        /// operator supplied).
+        /// SSH alias/host to reach the runner (operator supplied).
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1501,8 +1500,8 @@ pub enum FleetAction {
     /// module doc), workspace deregistration, and
     /// finally removing the worker from the fleet registry. Idempotent +
     /// resumable: an interrupted drain re-runs from its last completed phase.
-    /// Never calls a cloud CLI itself — prints the exact `repo:remote --down`
-    /// teardown command instead (epic #4340's boundary).
+    /// Never calls a cloud CLI itself — the final report names the host to
+    /// "terminate at your provider" instead (epic #4340's boundary).
     Drain {
         /// SSH alias/host to drain (must already be in the fleet registry;
         /// draining a host not in the registry is a clean no-op).

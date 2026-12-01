@@ -1492,6 +1492,40 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
     assert_eq!(ctx(dir.path(), doctor).claim(), EXIT_HELD);
 }
 
+/// #16163: a Judge whose seat's sandbox refused every tool call exited 0
+/// having reviewed nothing. Its lease is reaped as `sandbox_unavailable`,
+/// which writes no no-verdict record, so a peer host's Judge claims the same
+/// head at once — where the timed-out pass above (the control) holds every
+/// host off for an hour. The lease itself is released either way.
+#[test]
+fn a_sandbox_unavailable_judge_is_reaped_without_a_record_and_a_peer_claims_at_once() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    waiting_pr(dir.path());
+    let dead = on("host-a", "run-1");
+    let lease_file = dir.path().join("run-1.leases");
+    let mut claimant = ctx(dir.path(), dead.clone());
+    claimant.lease_file = Some(lease_file.clone());
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    assert_eq!(
+        crate::pr_lease_reap::parse_file(&fs::read_to_string(&lease_file).unwrap()),
+        vec![claimant.held()]
+    );
+    assert_eq!(
+        ctx(dir.path(), dead.clone()).reap(crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE),
+        EXIT_HELD
+    );
+    let patch = patched(dir.path());
+    assert!(
+        patch.contains(&format!("body={}", dead.released_marker())),
+        "the lease is released, its marker carrying no record: {patch}"
+    );
+    assert!(patch.contains("was reaped."), "{patch}");
+    assert!(!patch.contains("verdict=none"), "a sandbox refusal is no pass: {patch}");
+    // No record, no hold: a second host's Judge claims the same head at once.
+    assert_eq!(ctx(dir.path(), on("host-b", "run-2")).claim(), EXIT_HELD);
+}
+
 #[test]
 fn release_drops_the_lease_from_the_runs_list_and_a_verdict_is_never_recorded() {
     let dir = TempDir::new().unwrap();
