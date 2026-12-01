@@ -1857,6 +1857,29 @@ done
 
 [[ -n "$DLW_DIR" && "$DLW_DIR" != "/" && -d "$DLW_DIR" ]] && rm -rf "$DLW_DIR"
 
+# --- Source shape: no per-character substr() walk (#16267) ------------------
+# The one-true-awk makes every substr() walk the string (u8_char2byte from its
+# start, then u8_strlen over all of it -- upstream d322b2b 2022-05-31,
+# 56dbbc2 2023-10-28), so a substr-per-character walk is O(n^2) there: the
+# #15570 budget fixture above (a ~100 KB loop) took 76 s per masking pass on
+# one-true-awk 20251225 / 20260426 / 20261106, in every locale, and 0.04 s per
+# 40 KB on 20200816 (Apple awk's lineage, which predates the change). gawk
+# cannot see that by timing (its substr is O(1)), so what CI on gawk CAN see is
+# the shape: each walker indexes an array from split(s, C, "") and holds no
+# per-character substr(x, i, 1). Comment lines are skipped so prose may name
+# the idiom. Sister rows live in test-guard-destructive-primary-checkout.sh.
+_wf_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
+for _wf_fn in mask_command_positional_args mask_for_loop_list_items strip_literal_text mask_data_flag_values; do
+    _wf_body=$(awk -v f="$_wf_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_wf_body" ]] && ! printf '%s\n' "$_wf_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_wf_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_wf_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_wf_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+unset _wf_fn _wf_body _wf_walk_pat
+
 echo ""
 
 # =========================================================================
