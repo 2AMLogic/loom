@@ -2226,6 +2226,7 @@ a label.
 | `loom.codex_session.quota_resets_at` | `s` | `account`, `container`, `kind` ∈ `5h`, `7d` | Unix time at which that window resets; absent when the window reports none (an unused window has not started) |
 | `loom.codex_session.quota_observed_at` | `s` | `account`, `container` | Unix time of the reading behind the `quota_*` points: the probe time for a live reading, the rollout line's time for a local snapshot |
 | `loom.codex_session.reset_credits` | `{reset}` | `account`, `container` | unused limit resets (`rateLimitResetCredits.availableCount`) from the live reading; absent for an older Codex CLI or when no live reading was possible. Credit details are never read into a label |
+| `loom.codex_session.reset_credit_expires_at` | `s` | `account`, `container` | Unix time at which the seat's earliest `available` limit reset expires, from the same live reading as `reset_credits` (#16308); absent when no credit is `available`, none reports a usable `expiresAt`, or no live reading was possible. Only the `status` and `expiresAt` of a credit are read; `id`, `title` and `description` never leave the reply |
 
 The dwell names (#8856) are `loom.queue.oldest_wait`, `loom.queue.starved`,
 `loom.queue.starved.by_reason` and `loom.queue.dispatch_wait[.samples]`. They
