@@ -1519,7 +1519,7 @@ is red.
 # after `checkWorkflowSecrets: true`.
 PRIVILEGED_CONTENT_PATTERNS=(
   'secrets\.(?!GITHUB_TOKEN\b)' 'secrets:\s*inherit' '^\s*environment:'
-  ':\s*write\b' 'id-token' 'pull_request_target' 'workflow_run'
+  ':\s*write\b' 'id-token' 'pull_request_target' '\bworkflow_run\b'
   '^\s*release:' 'types:.*released' 'wrangler\s+deploy' 'npm\s+publish'
   'gh\s+release'
 )
@@ -1584,7 +1584,7 @@ ci_workflow_blast_eval() {
              or (test("^\\+.*\\bpermissions\\b"; "i") and (test("^\\+\\s*permissions:\\s*(\\{\\s*\\})?\\s*$") | not)))]
     | length' 2>/dev/null) || { WF_BLAST_REASON="workflow lines unparseable"; return 0; }
   [ "$PERM_HIT" = "0" ] || { WF_BLAST_REASON="a workflow line removes or changes permissions beyond a bare 'permissions:' header"; return 0; }
-  for rx in '\bsecrets\b' 'id-token' 'pull_request_target' 'workflow_run' \
+  for rx in '\bsecrets\b' 'id-token' 'pull_request_target' '\bworkflow_run\b' \
     'github\.token' 'github_token'; do
     printf '%s' "$LINES_JSON" | jq -e --arg rx "$rx" 'any(.[]; test($rx; "i"))' >/dev/null 2>&1
     rc=$?
