@@ -66,7 +66,7 @@ read-only mount inside containers is sufficient).
       runtimes/                         # consumer .loom/runtimes target (defaults/runtimes/)
       hooks/                            # consumer .loom/hooks target (defaults/hooks/, excl. tests/, example-context/, *.template)
       commands/
-        loom/                           # consumer .claude/commands/loom target (defaults/.claude/commands/loom/, excl. .loom-internal.list)
+        loom/                           # consumer .claude/commands/loom target (defaults/.claude/commands/loom/, minus defaults/.loom-internal.list entries)
       skills/                           # consumer .agents/skills/loom target (defaults/.agents/skills/)
       agents/                           # source defaults/.claude/agents/ (for link-time stubs & optional user-scope links)
       CLAUDE.md                         # consumer-independent operating guide (#16398)
@@ -143,7 +143,7 @@ In `layout_version: 1`, `install.sh --link[=<channel>] [--root <dir>] <consumer>
 | 4 | `.loom/runtimes` | `<link-root>/loom/<channel>/runtimes` | `defaults/runtimes/` | Per-runtime capability manifests. |
 | 5 | `.loom/bin` | `<link-root>/loom/<channel>/bin` | `defaults/.loom/bin/` | Agent-pool CLI wrapper (`loom`). |
 | 6 | `.loom/hooks` | `<link-root>/loom/<channel>/hooks` | `defaults/hooks/` (excl. `tests/`, `example-context/`, `*.template`) | Guard hooks and `hook-wiring.sh`. Requires #16396 (consumer hook files moved to `.loom-project/hooks/`) and #16394 (logs written to `<consumer>/.loom/logs/`). |
-| 7 | `.claude/commands/loom` | `<link-root>/loom/<channel>/commands/loom` | `defaults/.claude/commands/loom/` (excl. `.loom-internal.list`) | `/loom:*` slash commands. `.claude/commands/` stays a real directory so co-installed tools (e.g. `repo`) can link sibling namespaces. |
+| 7 | `.claude/commands/loom` | `<link-root>/loom/<channel>/commands/loom` | `defaults/.claude/commands/loom/` (excluding entries listed in `defaults/.loom-internal.list`) | `/loom:*` slash commands. `.claude/commands/` stays a real directory so co-installed tools (e.g. `repo`) can link sibling namespaces. |
 | 8 | `.agents/skills/loom` | `<link-root>/loom/<channel>/skills` | `defaults/.agents/skills/` | One parent directory link holding all `loom-<name>/SKILL.md` directories (26 skills as of `c8263ab50`). Codex CLI 0.172.0 discovers skills one level below a linked parent (`2AMLogic/repo#879`). `.agents/skills/` stays a real directory for sibling tools. |
 
 - **Spot-check invariant (`L3`):** in a freshly linked consumer,
@@ -338,8 +338,11 @@ releases.
 3. **Behavioral logic is already live-linked:** every `loom-<role>.md` file is
    a thin wrapper (~25 lines) delegating the actual role specification to
    `.loom/roles/<role>.md`, which *is* behind the `.loom/roles` directory
-   symlink. Adding/removing roles or changing `tools:` frontmatter is rare and
-   naturally coincides with a `layout_version` bump.
+   symlink. Adding/removing roles or changing `tools:` frontmatter is rare (in
+   the 60 days preceding 2026-12-01 there were zero role adds/removes and zero
+   `tools:` changes) and naturally coincides with a `layout_version` bump. The
+   drift that does occur is behavioral-prose edits to the stub bodies; see the
+   authoring invariant below.
 4. **Zero per-release fleet-sync churn:** because fleet-sync skips linked
    consumers whose `layout_version` matches (#16392), keeping these 10 stubs as
    link-time files produces no per-release resync PRs.
@@ -349,12 +352,23 @@ releases.
 
 **Authoring invariant:** keep behavioral rules, workflow changes, and CLI
 conventions in `defaults/roles/<role>.md` (live-linked), not in
-`defaults/.claude/agents/loom-*.md`. Over the 60 days preceding 2026-12-01,
-four commits edited prose inside `defaults/.claude/agents/`; under linked
-mode, edits to those stubs do not reach linked consumers until a
-`layout_version` bump or explicit `install.sh --link` re-run. Keeping the stubs
-strictly minimal (`name`, `description`, `tools`, and pointer to
-`.loom/roles/<role>.md`) eliminates that drift.
+`defaults/.claude/agents/loom-*.md`. Over the 60 days preceding 2026-12-01
+(measured at base `c8263ab50`), 10 commits edited behavioral prose in the
+bodies of `defaults/.claude/agents/` stubs (for example the `gh pr checks` →
+`loom-daemon forge wait-checks` CLI convention change in `loom-judge.md`,
+Champion's merge-safety criteria list, and the re-key onto the
+`loom:important` / `loom:very-important` labels). None of them added or
+removed a role or changed `tools:`. Under linked mode, edits to those stubs do
+not reach linked consumers until a `layout_version` bump or explicit
+`install.sh --link` re-run, so the drift class is behavioral-prose edits to the
+stub bodies, roughly monthly or more often. Keeping the stubs strictly minimal
+(`name`, `description`, `tools`, and pointer to `.loom/roles/<role>.md`)
+eliminates that drift, which makes the invariant load-bearing.
+
+**Current state:** the invariant is **not yet satisfied**. The shipped stubs
+still carry criteria lists and CLI conventions in their bodies. Trimming them to
+the minimal form is a prerequisite for #16396 and #16399; until then, linked
+consumers can run stale stub prose after a release.
 
 ### Alternatives rejected
 
