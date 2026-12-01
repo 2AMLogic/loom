@@ -172,6 +172,41 @@ fn tokens_by_model_reads_a_sweep_log_and_returns_none_when_it_finds_nothing() {
     assert_eq!(messages_in_log(&log, None), Some(Vec::new()));
 }
 
+/// #16164: since #11898 the daemon dispatches every role session as a step
+/// logging to `step-<role>-<item>.log` (`launch_record::step_log_path`), and
+/// `role_tick_telemetry` hands the usage reader that step log. A gate without
+/// the step shape refused the very file a step-dispatched Pi launch writes,
+/// so the step's close always reported `no_attributable_usage`.
+#[test]
+fn tokens_by_model_reads_the_step_log_a_step_dispatched_launch_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logs = logs_dir(tmp.path());
+    for step in ["step-builder-16164.log", "step-champion_promote-7.log"] {
+        let log = logs.join(step);
+        std::fs::write(&log, stream("s-1", "/w/loom", T0)).unwrap();
+        let Some(totals) = tokens_by_model(&log, None) else {
+            panic!("{}: the step log's usage was not attributable", log.display());
+        };
+        assert_eq!(totals.len(), 1, "{step}");
+        assert_eq!(totals[0].model, "zai-org/GLM-5.3", "{step}");
+        assert_eq!(totals[0].input, 1_500, "{step}");
+        assert_eq!(totals[0].output, 250, "{step}");
+        assert_eq!(totals[0].cache_read, 8_500, "{step}");
+        assert_eq!((totals[0].cache_write_5m, totals[0].cache_write_1h), (0, 300), "{step}");
+    }
+    // A step-shaped decoy holding the very same stream is refused before any open.
+    for decoy in [
+        "step-builder-x.log",
+        "step-builder-1.log.bak",
+        "step-..-1.log",
+    ] {
+        let log = logs.join(decoy);
+        std::fs::write(&log, stream("s-1", "/w/loom", T0)).unwrap();
+        assert_eq!(messages_in_log(&log, None), None, "{decoy}");
+        assert_eq!(tokens_by_model(&log, None), None, "{decoy}");
+    }
+}
+
 #[test]
 fn is_launch_log_path_refuses_pis_auth_store_and_every_decoy() {
     let logs = Path::new("/w/loom/.loom/logs");
@@ -179,6 +214,10 @@ fn is_launch_log_path_refuses_pis_auth_store_and_every_decoy() {
         "sweep-issue-8594.log",
         "role-curator.log",
         "role-judge_2.log",
+        // the log a step-dispatched launch writes (#11898, #16164)
+        "step-builder-16164.log",
+        "step-judge-7.log",
+        "step-champion_promote-7.log",
     ] {
         assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
     }
@@ -193,11 +232,23 @@ fn is_launch_log_path_refuses_pis_auth_store_and_every_decoy() {
         logs.join("sweep-issue-1.log.bak"),
         logs.join("role-.log"),
         logs.join("role-../../x.log"),
+        // step-shaped decoys: no item, empty item, empty role, non-digit item,
+        // a dotted role, a wrong extension
+        logs.join("step-builder.log"),
+        logs.join("step-builder-.log"),
+        logs.join("step--1.log"),
+        logs.join("step-builder-x.log"),
+        logs.join("step-..-1.log"),
+        logs.join("step-builder-1.log.bak"),
+        logs.join("step-builder-1.jsonl"),
         logs.join("daemon.log"),
         // right name, wrong directory
         PathBuf::from("/w/loom/logs/sweep-issue-1.log"),
         PathBuf::from("/w/loom/.loom/sweep-issue-1.log"),
         PathBuf::from("/home/u/.pi/agent/logs/role-x.log"),
+        PathBuf::from("/w/loom/logs/step-builder-1.log"),
+        PathBuf::from("/w/loom/.loom/step-builder-1.log"),
+        PathBuf::from("/home/u/.pi/agent/logs/step-builder-1.log"),
     ] {
         assert!(!is_launch_log_path(&refused), "{}", refused.display());
     }

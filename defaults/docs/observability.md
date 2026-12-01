@@ -1021,8 +1021,12 @@ override for a stopped daemon or an opted-out reconciler.
 **Uncovered `gh` callers (#10343, tracked in #10618).** Spend from `safehouse.rs`,
 `auto_update`/`release_resolve`, `credential_preflight`, `sweep-lease-renew.sh`,
 and `main_health_gate` bypasses the `invoke github` span, so it
-reads as shadow spend. The span-vs-`/rate_limit` hourly reconciliation is an
-operational check on a fleet host (shadow recipe above), not a CI check.
+reads as shadow spend. Since #16167 clean successful reads are also
+exported for only ~1 in 10 executions by design, so the span-vs-`/rate_limit`
+hourly reconciliation must scale span-derived read counts by 10 (or use the
+unsampled ledger, `forge calls --by caller|bucket`) before reading a gap as
+shadow spend. It is an operational check on a fleet host (shadow recipe
+above), not a CI check.
 
 **Long-running task liveness and self-update decisions (#10414).** Each
 long-running daemon loop beats a process-global liveness registry
