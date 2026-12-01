@@ -508,7 +508,14 @@ where
     let Some(role) = crate::pr_planning::PrRole::from_name(role) else {
         return;
     };
-    let Ok(rows) = fetch(role) else { return };
+    let rows = match fetch(role) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // #16179: a failed read is named on the tick's record, not silent.
+            crate::observability::pick_decision::record_serving_queue_failure(&e.to_string());
+            return;
+        }
+    };
     // The PATH the agent will receive: its own override, else the daemon's.
     let path_env = env_of("PATH").unwrap_or_else(|| std::env::var_os("PATH"));
     append_to(

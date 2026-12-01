@@ -202,6 +202,10 @@ pub(crate) fn fast_fail_window(insta_crash_secs: i64) -> std::time::Duration {
 ///   window is what proves the run never worked.
 /// - `provider_exhausted`: the exit-time provider feedback said the seat was
 ///   exhausted (#13966).
+/// - `sandbox_unavailable`: the step's own terminal record said its seat's
+///   sandbox refused every tool call (#14455), so it exited 0 having run
+///   nothing (#16163) — the evidence the ledger already charges the item
+///   nothing for ([`crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE`]).
 ///
 /// Pure.
 pub(crate) fn never_started_reason(
@@ -209,10 +213,13 @@ pub(crate) fn never_started_reason(
     line: Option<&StepOutcomeLine>,
     typed_rejection: bool,
     provider_exhausted: bool,
+    sandbox_unavailable: bool,
     ran_for: std::time::Duration,
     window: std::time::Duration,
 ) -> Option<&'static str> {
-    use crate::pr_lease_reap::{REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED};
+    use crate::pr_lease_reap::{
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+    };
     if !matches!(end, StepEnd::Exited(_)) {
         return None;
     }
@@ -222,6 +229,8 @@ pub(crate) fn never_started_reason(
         Some(REASON_LAUNCH_REJECTED)
     } else if provider_exhausted {
         Some(REASON_PROVIDER_EXHAUSTED)
+    } else if sandbox_unavailable {
+        Some(REASON_SANDBOX_UNAVAILABLE)
     } else {
         None
     }
@@ -711,11 +720,14 @@ impl SweepRegistry {
         let ran_for = (Utc::now() - started_at).to_std().unwrap_or_default();
         // #14951: a step that never reached the model reaps with its own
         // reason, so a Judge's reap writes no no-verdict record for it.
+        // #16163: so does a step whose sandbox refused every tool call — the
+        // same evidence the ledger and the captain release are keyed on.
         let never_started = never_started_reason(
             end,
             line.as_ref(),
             launch_rejection.is_some(),
             provider_exhausted,
+            sandbox_unavailable,
             ran_for,
             fast_fail_window(self.quarantine_config.insta_crash_secs),
         );
