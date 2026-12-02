@@ -303,7 +303,7 @@ fn pin_parses_from_the_leading_comment_block_and_renders_back() {
 fn pin_ignores_a_marker_after_the_first_line_of_code() {
     let text = format!("echo start\n{}\n", pin_line(SOURCE));
     let err = Pin::parse(&text).unwrap_err().to_string();
-    assert!(err.contains("no `loom:vendor-pin` line"), "{err}");
+    assert!(err.contains("no `loom-vendor-pin` line"), "{err}");
     // A quoted mention inside the header is not the pin either.
     let quoted = format!("# see `{}` docs\n", pin_line(SOURCE).trim_start_matches("# "));
     assert!(Pin::parse(&quoted).is_err());
@@ -740,7 +740,7 @@ fn check_fails_closed_without_a_pin_without_an_allowlist_or_on_a_bad_allowlist()
     let no_pin = Fixture::new(&vendored_body());
     let out = check(&no_pin.target(), SourceSpec::Fetch, &mut unreachable);
     assert_eq!(out.exit_code(), EXIT_COULD_NOT_RUN);
-    assert!(out.stderr().contains("no `loom:vendor-pin` line"), "{}", out.stderr());
+    assert!(out.stderr().contains("no `loom-vendor-pin` line"), "{}", out.stderr());
 
     let no_allowlist = Fixture::new(&vendored());
     let out = check(&no_allowlist.target(), SourceSpec::Fetch, &mut serving_source);

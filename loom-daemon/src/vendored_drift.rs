@@ -18,7 +18,7 @@
 //! line:
 //!
 //! ```text
-//! # loom:vendor-pin repo=2AMLogic/repo tag=v0.27.3 commit=<40 hex> path=hooks/repo/guard-destructive.sh sha256=<64 hex>
+//! # loom-vendor-pin repo=2AMLogic/repo tag=v0.27.3 commit=<40 hex> path=hooks/repo/guard-destructive.sh sha256=<64 hex>
 //! ```
 //!
 //! # What `check` does
@@ -77,7 +77,7 @@ pub const DEFAULT_VENDORED_PATH: &str = "defaults/hooks/guard-destructive-generi
 /// `.allowlist`.
 pub const ALLOWLIST_SUFFIX: &str = "allowlist";
 /// The marker that opens the pin line in the vendored file's header.
-pub const PIN_MARKER: &str = "loom:vendor-pin";
+pub const PIN_MARKER: &str = "loom-vendor-pin";
 /// Name of the unit holding the code outside every function.
 pub const TOPLEVEL: &str = "<toplevel>";
 

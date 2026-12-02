@@ -47,7 +47,7 @@ pub(crate) struct DriftArgs {
     repo_root: Option<PathBuf>,
 
     /// The vendored file. Its leading comment block carries the
-    /// `loom:vendor-pin` line.
+    /// `loom-vendor-pin` line.
     #[arg(long, value_name = "PATH", default_value = DEFAULT_VENDORED_PATH)]
     file: PathBuf,
 

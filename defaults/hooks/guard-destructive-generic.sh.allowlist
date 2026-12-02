@@ -19,7 +19,7 @@
 #   source-only    unit is in the pinned source only    (source)
 # `<toplevel>` is the code outside every function.
 #
-# loom:vendor-pin repo=2AMLogic/repo tag=v0.27.3 commit=96c5b0cc24c63a05ef07b97842ce469069957717 path=hooks/repo/guard-destructive.sh sha256=b277d63d0b48aba40e67ce8f7670a432537fc0e734a167cc3e3d7ec954b7271a
+# loom-vendor-pin repo=2AMLogic/repo tag=v0.27.3 commit=96c5b0cc24c63a05ef07b97842ce469069957717 path=hooks/repo/guard-destructive.sh sha256=b277d63d0b48aba40e67ce8f7670a432537fc0e734a167cc3e3d7ec954b7271a
 modified <toplevel> vendored=7536a15a509d7de724c9142bb30d5d9c2e575eb742793d18f70a3bb470160f21 source=952186716fd4ccde41b919c0bd73c1bf8d35cffc2e430ad777206c3be37a1922
 modified log_hook_error vendored=469c188018affe5839934315b55c8c1e3f1dc439a2a70c77ad867e8be6d33f72 source=2287c0373f0344750c7a97b6a1ea54a31f63bdd51eb1ab7be431cb12e4095b73
 modified log_guard_decision vendored=082ba0ccc8b2d284404fa6a4ec4b5ccb938cdbf446d503580f54d7fbe8ac4b5d source=f61d7201e7b199c35271083831848d7a33750fb6d1dab124aac904cb61d55038
