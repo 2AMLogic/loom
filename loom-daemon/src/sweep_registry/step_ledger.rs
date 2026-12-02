@@ -8,7 +8,7 @@
 //! | `Advance` | the item's local history and cooldowns are dropped; a Champion verdict also removes its step's forge ladder |
 //! | `Landed` | the same, plus the #11853 landed cooldown on the issue and a 24 h Builder cooldown on `(item, builder)` |
 //! | `Cooldown` | the window |
-//! | `FastFailLadder` (Builder steps only) | [`SweepRegistry::charge_fast_failure`] (the #11854 ladder and park), and the ladder's window mirrored onto `(item, step)` |
+//! | `FastFailLadder` (Builder steps only) | [`SweepRegistry::charge_fast_failure`] (the #11854 ladder and park), and the ladder's window mirrored onto `(item, step)`. A `memory_ceiling` failure (#16273) takes it however long it ran, under its class `memory-ceiling: MemoryMax=…, peak=…`, and the park comment names both |
 //! | `FastFailWindow` (every other step: PR steps, Curator, Champion promotion) | the ledger's own doubling window; **no** forge write: the park's release restores `loom:issue`, which is only right for an issue Builder was building (#11969) |
 //! | `ForgeLadder` | the next rung written to the item's body ([`reeval_ladder::record`]), its due time mirrored locally (capped at 24 h). When the write fails, that rung's window is held locally (persisted, restored on restart) and the run counts toward the repeat cap (#12516) |
 //! | `Redraw` | counted; a second in a row on the pair arms the ledger's doubling refusal cooldown, host-local (#11909, #11969) |

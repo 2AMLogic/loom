@@ -129,3 +129,10 @@ otlp = []
 # `tokio_unstable` is set via `--cfg` in `.cargo/config.toml` for the SIGUSR1
 # task dump (#12079); declare it so `-D warnings` does not trip unexpected_cfgs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[lints.clippy]
+# A guard created in a `match`/`if let` scrutinee lives to the end of the
+# `match`, so an arm that locks the same `std::sync::Mutex` again waits on
+# itself forever (hold_release.rs, #16431). `deny`, not `warn`, so a bare local
+# `cargo clippy` fails the same way CI's `-D warnings` does.
+significant_drop_in_scrutinee = "deny"

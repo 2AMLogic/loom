@@ -2,6 +2,8 @@
 //! turns a dispatched sweep's log tail / exit code into a verdict.
 
 use super::*;
+use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
+use crate::ram_peaks::ScopeMemory;
 
 /// Issue #3802: fallback `token_name` recorded when `spawn-claude.sh`'s
 /// account selection cannot be captured (e.g. the `LOOM_SPAWN_NO_EXPORT`
@@ -1079,6 +1081,23 @@ pub(crate) fn classify_crash(log_tail: &str, exit_code: Option<i32>) -> Option<S
     }
 }
 
+/// [`classify_crash`] for a dispatch that ran in an agent scope (#16273): a
+/// SIGKILL-shaped exit (`137`, the reaper's `128 + 9`) whose scope's memory
+/// facts say it ran into its ceiling ([`ScopeMemory::hit_ceiling`]) is
+/// `memory-ceiling`, ahead of every rung above — never `exit-137`. `memory`
+/// is the scope's facts at the end (`ram_peaks::scope_memory_at_end`);
+/// `None` for a run with no scope classifies exactly as [`classify_crash`].
+pub(crate) fn classify_crash_in_scope(
+    log_tail: &str,
+    exit_code: Option<i32>,
+    memory: Option<&ScopeMemory>,
+) -> Option<String> {
+    if exit_code == Some(137) && memory.is_some_and(ScopeMemory::hit_ceiling) {
+        return Some(MEMORY_CEILING_CLASS.to_string());
+    }
+    classify_crash(log_tail, exit_code)
+}
+
 // ============================================================================
 // Internal helpers
 // ============================================================================
@@ -1271,6 +1290,7 @@ pub(crate) fn current_process_group() -> Option<u32> {
 )]
 mod tests {
     use super::*;
+    use crate::ram_peaks::MemoryEvents;
     use crate::sweep_registry::test_support::*;
     use serial_test::serial;
     use std::os::unix::fs::PermissionsExt;
@@ -1372,6 +1392,49 @@ mod tests {
         // A clean/unknown exit with no signature carries no classification.
         assert_eq!(classify_crash("", Some(0)), None);
         assert_eq!(classify_crash("nothing notable", None), None);
+    }
+
+    /// #16273: the sweep crash classifier reads the scope's memory facts
+    /// first — a 137 behind a ceiling is `memory-ceiling`, never `exit-137` —
+    /// and a plain SIGKILL, or any other exit with a killed scope, keeps its
+    /// class.
+    #[test]
+    fn classify_crash_in_scope_names_a_kill_at_the_memory_ceiling() {
+        let killed = ScopeMemory {
+            peak_bytes: 8,
+            limit_bytes: Some(8),
+            events: MemoryEvents {
+                max: 2,
+                oom_kill: 1,
+            },
+        };
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), Some(&killed))
+                .as_deref(),
+            Some("memory-ceiling")
+        );
+        // Even an exhaustion-shaped tail does not outrank the kernel's kill.
+        assert_eq!(
+            classify_crash_in_scope("hit your weekly limit", Some(137), Some(&killed)).as_deref(),
+            Some("memory-ceiling")
+        );
+        let plain = ScopeMemory {
+            events: MemoryEvents::default(),
+            ..killed
+        };
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), Some(&plain))
+                .as_deref(),
+            Some("exit-137")
+        );
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), None).as_deref(),
+            Some("exit-137")
+        );
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(2), Some(&killed)).as_deref(),
+            Some("exit-2")
+        );
     }
 
     /// Issue #4389 (a recurrence of #4257): `classify_crash` gains a

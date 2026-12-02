@@ -353,6 +353,11 @@ pub enum Verdict {
         /// Whether a merge-gate path is among the byte-checked files
         /// (#13665, #13982).
         gate_paths_included: bool,
+        /// The kind whose install metadata (`kind.meta_path()`) the strict proof
+        /// admitted on the head naming the title's version, not on a blob
+        /// compare: it has no upstream counterpart, so it is never in
+        /// `record`. `None` when the PR left it alone.
+        meta_admitted: Option<Kind>,
     },
     NotEligible(String),
 }
@@ -727,6 +732,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // holds (#12945).
     let relax_gate = kind == Kind::Loom;
     let mut gate_paths_included = false;
+    let mut meta_admitted = None;
     let mut record = Vec::new();
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
@@ -775,6 +781,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             && prev == f.filename
             && (f.status == "added" || f.status == "modified")
         {
+            meta_admitted = Some(kind);
             continue;
         }
         if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
@@ -826,6 +833,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             head: pr.head_sha,
             record,
             gate_paths_included,
+            meta_admitted,
         },
         _ => no("head moved while reading"),
     }
@@ -886,18 +894,23 @@ pub trait Landing {
     fn merge(&self, number: u32, head: &str) -> Result<(), String>;
 }
 
-/// The waiver record posted as the merge comment.
+/// The waiver record posted as the merge comment. Each file the proof
+/// admitted without a blob compare — `.claude/settings.json` when it is in
+/// the record, the install metadata when `meta_admitted` names its kind — is
+/// excepted from the byte-identical claim, and one sentence says what vouched
+/// for it instead.
 #[must_use]
 pub fn record_comment(
     tag: &str,
     head: &str,
     record: &[(String, String)],
     gate_paths_included: bool,
+    meta_admitted: Option<Kind>,
 ) -> String {
     // The paths proved on their diff, not by blob compare (#16202, #16325):
     // each present one is carved out of the byte-identical claim and named
     // with how it was proved.
-    let proofs: Vec<(&str, String)> = [
+    let mut proofs: Vec<(&str, String)> = [
         (
             SETTINGS,
             format!(
@@ -926,6 +939,16 @@ pub fn record_comment(
     .into_iter()
     .filter(|(path, _)| record.iter().any(|(p, _)| p == path))
     .collect();
+    if let Some(kind) = meta_admitted {
+        let (path, key) = (kind.meta_path(), kind.meta_key());
+        proofs.push((
+            path,
+            format!(
+                "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
+                 equalling the title's version, not by blob compare. "
+            ),
+        ));
+    }
     let names: Vec<String> = proofs.iter().map(|(path, _)| format!("`{path}`")).collect();
     let scope = match names.as_slice() {
         [] => String::new(),
@@ -950,13 +973,14 @@ pub fn record_comment(
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, record, gate) = match prove(src, number, true) {
+    let (tag, head, record, gate, meta_admitted) = match prove(src, number, true) {
         Verdict::Eligible {
             tag,
             head,
             record,
             gate_paths_included,
-        } => (tag, head, record, gate_paths_included),
+            meta_admitted,
+        } => (tag, head, record, gate_paths_included, meta_admitted),
         Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
     };
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
@@ -977,7 +1001,8 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
         Ok(()) => {
             // Record only a merge that happened: a refusal retried every pass
             // must not accumulate "the daemon merges this" comments.
-            let _ = landing.comment(number, &record_comment(&tag, &head, &record, gate));
+            let _ =
+                landing.comment(number, &record_comment(&tag, &head, &record, gate, meta_admitted));
             let files = record.len();
             // The status line (and the caller's log line) carry the telemetry.
             let landed = format!(

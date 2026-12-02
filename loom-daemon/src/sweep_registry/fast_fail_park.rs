@@ -61,6 +61,7 @@
 //!   (`record_daemon_hold` answers `Frozen`, #11743).
 
 use super::*;
+use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
 use crate::telemetry::disposition::is_environmental_failure_class;
 use crate::telemetry::UNCLASSIFIED_CLASS;
 
@@ -70,6 +71,12 @@ use crate::telemetry::UNCLASSIFIED_CLASS;
 /// insta-crash window the ladder used to share with the quarantine. A slower
 /// death stays the mid-build (#3895) / review-stall (#3910) watchdogs' remit.
 pub const FAST_FAIL_WINDOW_SECS: i64 = 120;
+
+/// How `ScopeMemory::describe()` renders a scope with no `MemoryMax` (its
+/// `limit_bytes` is `None`), as it appears at the start of a
+/// `memory-ceiling` class's detail. Such a park has no ceiling to raise
+/// (#16359): the host's OOM killer took the attempt.
+const NO_MEMORY_MAX_DETAIL: &str = "MemoryMax=none";
 
 /// Whether a death `duration_sec` after dispatch with `exit_code` is a fast
 /// failure: inside the wider of [`FAST_FAIL_WINDOW_SECS`] and the configured
@@ -221,23 +228,53 @@ impl SweepRegistry {
     }
 
     /// The forge half of [`Self::park_fast_failure`]: the quarantine's park
-    /// writes, with a comment that names the failure class.
+    /// writes, with a comment that names the failure class. A
+    /// `memory-ceiling` class (#16273) carries the ceiling and the peak after
+    /// its name (`step_end::run_of`) and gets the body that explains them:
+    /// the attempt did real work, it did not fail fast. Only the remedy
+    /// sentence branches (#16359): a scope `describe()` renders as
+    /// `MemoryMax=none` has no ceiling to raise — the host's OOM killer took
+    /// the attempt — so that park points at setting a ceiling or easing the
+    /// host's memory pressure instead; any other detail, including an empty
+    /// or malformed one, keeps the capped wording.
     fn apply_fast_fail_park_label(&self, issue: u32, count: u32, class: &str) {
-        let body = format!(
-            "{marker}: this issue's sweep failed fast {count} times in a row across the fleet \
-             (failure class \
-             `{class}`) — each attempt ended within {secs}s of dispatch without doing any real \
-             work, so the dispatch backoff (#4485) parked it instead of retrying it around the \
-             clock (#11854). Once the cause is fixed, clear the park with `loom-daemon quarantine \
-             clear {issue}`, or wait for the {ttl}s TTL — both release the in-memory pause AND \
-             restore `loom:issue`.{lookup}{hold_note}{escalation}",
-            marker = QUARANTINE_COMMENT_MARKER,
-            secs = FAST_FAIL_WINDOW_SECS.max(self.quarantine_config.insta_crash_secs),
-            ttl = self.effective_quarantine_ttl(issue).as_secs(),
-            lookup = super::step_outcome_notice::attempt_lookup_note(),
-            hold_note = super::quarantine::no_progress_hold_note(issue),
-            escalation = self.quarantine_escalation_note(issue),
-        );
+        let lookup = super::step_outcome_notice::attempt_lookup_note();
+        let hold_note = super::quarantine::no_progress_hold_note(issue);
+        let escalation = self.quarantine_escalation_note(issue);
+        let ttl = self.effective_quarantine_ttl(issue).as_secs();
+        let marker = QUARANTINE_COMMENT_MARKER;
+        let body = match class
+            .strip_prefix(MEMORY_CEILING_CLASS)
+            .map(|detail| detail.trim_start_matches([':', ' ']))
+        {
+            Some(detail) => {
+                let remedy = if detail.starts_with(NO_MEMORY_MAX_DETAIL) {
+                    "This scope had no `MemoryMax`, so the host's OOM killer took the attempt, \
+                     not a scope ceiling: set a ceiling (`autonomous.agentMemoryMax`) or reduce \
+                     the host's memory pressure,"
+                } else {
+                    "Raise the ceiling (`LOOM_SWEEP_MEMORY_MAX`, or `autonomous.agentMemoryMax`)"
+                };
+                format!(
+                    "{marker}: this issue's Builder step was killed at its agent scope's memory \
+                     ceiling {count} times in a row ({detail}) — the same work in the same scope hits \
+                     the same `MemoryMax`, so the dispatch backoff (#4485) parked it instead of \
+                     retrying it into the same kill (#16273). {remedy} and clear the park \
+                     with `loom-daemon quarantine clear {issue}`, or wait for the {ttl}s TTL — both \
+                     release the in-memory pause AND restore `loom:issue`.{lookup}{hold_note}{escalation}",
+                )
+            }
+            None => format!(
+                "{marker}: this issue's sweep failed fast {count} times in a row across the fleet \
+                (failure class \
+                `{class}`) — each attempt ended within {secs}s of dispatch without doing any real \
+                work, so the dispatch backoff (#4485) parked it instead of retrying it around the \
+                clock (#11854). Once the cause is fixed, clear the park with `loom-daemon quarantine \
+                clear {issue}`, or wait for the {ttl}s TTL — both release the in-memory pause AND \
+                restore `loom:issue`.{lookup}{hold_note}{escalation}",
+                secs = FAST_FAIL_WINDOW_SECS.max(self.quarantine_config.insta_crash_secs),
+            ),
+        };
         self.write_quarantine_park(issue, &body);
     }
 
