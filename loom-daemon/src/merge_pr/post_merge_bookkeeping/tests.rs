@@ -374,8 +374,20 @@ esac"#
     (gh, log)
 }
 
+/// Keep the shell fixture active for the caller's whole run. The overlap
+/// test uses this same setup while a reconcile request is in flight.
+pub(in crate::merge_pr) fn with_shell_fixture<T>(
+    dir: &Path,
+    run: impl FnOnce(&SystemHost, &Path) -> T,
+) -> T {
+    let (gh, log) = logging_gh(dir, "gh-shell-verb");
+    let mut host = SystemHost::for_merge_pr(String::new());
+    host.gh_bin = gh;
+    run(&host, &log)
+}
+
 /// Everything the passes ask of the forge through the shared host.
-fn exercise(host: &SystemHost) {
+pub(in crate::merge_pr) fn exercise(host: &SystemHost) {
     // A failed read is the shell capture: the error body, then `{}`.
     assert_eq!(host.read_issue("o/r", "5"), "{\"message\":\"Not Found\"}\n{}");
     assert_eq!(host.issue_kind("o/r", "5"), "");
@@ -396,9 +408,18 @@ fn logged(log: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// A logged call without the `$PWD` the stub prefixed.
-fn argv(line: &str) -> &str {
-    line.split_once(' ').map_or(line, |(_, rest)| rest)
+/// The shared host issues the same six calls from each binding's own directory.
+pub(in crate::merge_pr) fn assert_bookkeeping_calls(log: &Path, cwd: &Path) {
+    let expected = [
+        "api repos/o/r/issues/5",
+        "api repos/o/r/issues/5",
+        "api repos/o/r/issues/6",
+        "api repos/o/r/pulls/9/commits --paginate",
+        "api repos/o/r/issues/6/timeline?per_page=100 --paginate",
+        "issue close 6 --repo o/r --reason completed --comment closed by the merge",
+    ]
+    .map(|args| format!("{} {args}", cwd.display()));
+    assert_eq!(logged(log), expected);
 }
 
 /// Both bindings run the same shared code, and each books it under its own
@@ -413,17 +434,14 @@ fn system_host_books_each_binding_under_its_own_operation_names() {
     use crate::gh_invocation::test_support::{calls, rows_after};
 
     let tmp = tempfile::tempdir().unwrap();
-    let (shell_gh, shell_log) = logging_gh(tmp.path(), "gh-shell-verb");
     let (obs_gh, obs_log) = logging_gh(tmp.path(), "gh-observation");
-    // Each binding runs its own stub, handed to the host — never published
-    // through `LOOM_GH_BIN` (#16482): the shell verb's executable is swapped
-    // on the constructed host, the observation binding takes its own.
-    let mut shell = SystemHost::for_merge_pr(String::new());
-    shell.gh_bin = shell_gh;
     let observation = SystemHost::for_merge_observation(&obs_gh, tmp.path());
     let rows = rows_after(|| {
-        exercise(&shell);
-        exercise(&observation);
+        with_shell_fixture(tmp.path(), |host, log| {
+            exercise(host);
+            exercise(&observation);
+            assert_bookkeeping_calls(log, &std::env::current_dir().unwrap());
+        });
     });
     for (op, n) in [
         ("post_merge.issue_read", 1),
@@ -442,30 +460,7 @@ fn system_host_books_each_binding_under_its_own_operation_names() {
 
     // The same argv from both bindings, each from its own working
     // directory: the shell verb's caller, never a workspace root.
-    let (shell, obs) = (logged(&shell_log), logged(&obs_log));
-    let expected = [
-        "api repos/o/r/issues/5",
-        "api repos/o/r/issues/5",
-        "api repos/o/r/issues/6",
-        "api repos/o/r/pulls/9/commits --paginate",
-        "api repos/o/r/issues/6/timeline?per_page=100 --paginate",
-        "issue close 6 --repo o/r --reason completed --comment closed by the merge",
-    ];
-    assert_eq!(shell.iter().map(|l| argv(l)).collect::<Vec<_>>(), expected);
-    assert_eq!(obs.iter().map(|l| argv(l)).collect::<Vec<_>>(), expected);
-    let cwd = std::env::current_dir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    assert!(
-        shell
-            .iter()
-            .all(|l| l.starts_with(&cwd.display().to_string())),
-        "{shell:?}"
-    );
-    assert!(
-        obs.iter()
-            .all(|l| l.starts_with(&root.display().to_string())),
-        "{obs:?}"
-    );
+    assert_bookkeeping_calls(&obs_log, &tmp.path().canonicalize().unwrap());
 }
 
 /// The two bindings carry their caller's invocation context (#15641): the

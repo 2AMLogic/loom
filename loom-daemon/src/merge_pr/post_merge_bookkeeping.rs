@@ -695,4 +695,4 @@ pub fn print_records_with(records: &[Record], done: &str) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::merge_pr) mod tests;

@@ -18,7 +18,7 @@ use crate::merge_pr::consolidate::{
     construct, mapping_body, remove_worktree, reservation_comment_body, reservation_marker,
     ComponentState,
 };
-use crate::merge_pr::post_merge_bookkeeping::{Host, SystemHost};
+use crate::merge_pr::post_merge_bookkeeping::tests as bookkeeping;
 use crate::proc_exec::ExecError;
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
@@ -213,12 +213,7 @@ impl Fixture {
     }
 
     fn try_run(&self) -> Result<ReconcileReport> {
-        self.try_run_with(&self.gh)
-    }
-
-    /// The same run through `gh`; the overlap test hands in a wrapped stub.
-    fn try_run_with(&self, gh: &Path) -> Result<ReconcileReport> {
-        reconcile_with("git", &self.repo, CANDIDATE, &gh.display().to_string())
+        reconcile_with("git", &self.repo, CANDIDATE, &self.gh.display().to_string())
     }
 
     fn run(&self) -> ReconcileReport {
@@ -512,63 +507,55 @@ fn an_unanswered_step6_read_is_unread_not_complete() {
     assert_eq!(f.state_of("issue-512.state"), "OPEN");
 }
 
-/// A wrapper for `stub` that first announces itself at `mine`, then waits —
-/// bounded, and loud when the peer never comes — for `peer` before exec'ing
-/// the stub, so two runs provably overlap rather than merely run at the same
-/// time (#16482).
-fn rendezvous(dir: &Path, name: &str, mine: &Path, peer: &Path, stub: &Path) -> PathBuf {
-    crate::gh_invocation::test_support::stub(
-        dir,
-        name,
-        &format!(
-            "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
-             [ -e '{}' ] || {{ echo 'rendezvous: the peer stub never ran' >&2; exit 1; }}\n\
-             exec '{}' \"$@\"",
-            mine.display(),
-            peer.display(),
-            peer.display(),
-            stub.display(),
-        ),
-    )
-}
-
-/// #16482: this fixture and the bookkeeping `SystemHost` each used to point
-/// the process-global `LOOM_GH_BIN` at its stub under a different serial
-/// lock, so the two overlapping in one libtest process could execute each
-/// other's stub. Each now pins its own program per call, so they overlap
-/// freely: a full reconcile run and the bookkeeping binding's calls run at
-/// once, each against its own stub, and the stubs wait for each other
-/// ([`rendezvous`]) so the overlap is forced, not scheduled. The observation
-/// binding stands in for the shell verb's — both go through the one
-/// `SystemHost` → `GhInvocation::program` seam, and it takes its own program.
+/// Hold the first reconcile request open, then install the accounting test's
+/// shell fixture and keep it alive through the rest of reconciliation. With
+/// the original global guards, subsequent reconcile calls go to the shell stub.
 #[test]
+#[serial]
 #[serial(loom_config_env)]
 fn an_overlapping_bookkeeping_run_and_reconcile_each_reach_their_own_stub() {
-    let a = Fixture::new();
-    a.seed(&[(10, &a.a), (12, &a.b)]);
-    let b = tempfile::tempdir().unwrap();
-    let b_log = b.path().join("bookkeeping.log");
-    let b_gh = crate::gh_invocation::test_support::stub(
-        b.path(),
-        "gh-bookkeeping",
-        &r#"printf '%s\n' "$*" >> "@LOG@""#.replace("@LOG@", &b_log.display().to_string()),
-    );
-    let w = tempfile::tempdir().unwrap();
-    let (a_started, b_started) = (w.path().join("a.started"), w.path().join("b.started"));
-    let a_gh = rendezvous(w.path(), "a-gh", &a_started, &b_started, &a.gh);
-    let b_gh = rendezvous(w.path(), "b-gh", &b_started, &a_started, &b_gh);
+    let mut fixture = Fixture::new();
+    fixture.seed(&[(10, &fixture.a), (12, &fixture.b)]);
+    let shell_dir = tempfile::tempdir().unwrap();
 
-    let host = SystemHost::for_merge_observation(&b_gh, b.path());
-    let bookkeeping = std::thread::spawn(move || {
-        host.read_issue("o/r", "5");
-        host.issue_kind("o/r", "5");
-        host.issue_kind("o/r", "6");
-        host.commit_messages("o/r", "9");
-        host.label_events("o/r", "6");
-        host.close_issue("o/r", "6", "closed by the merge");
+    // All reconcile calls run in the fixture repo. The first one signals the test,
+    // then waits for the shell fixture to finish its calls before continuing.
+    fixture.gh = crate::gh_invocation::test_support::stub(
+        fixture.gh.parent().unwrap(),
+        "wait-for-shell",
+        r#"if [ ! -f shell-ready ]; then
+  touch reconcile-started
+  i=0
+  while [ ! -f shell-ready ] && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -f shell-ready ] || { echo 'shell fixture never became ready' >&2; exit 1; }
+fi
+exec "${0%/*}/fake-gh.sh" "$@""#,
+    );
+    let report = std::thread::scope(|scope| {
+        let reconcile = scope.spawn(|| fixture.try_run());
+        let started = fixture.repo.join("reconcile-started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(!reconcile.is_finished(), "reconcile exited before its first request");
+            assert!(std::time::Instant::now() < deadline, "reconcile never reached its stub");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        bookkeeping::with_shell_fixture(shell_dir.path(), |host, log| {
+            let exported = std::env::var_os("LOOM_GH_BIN").map(PathBuf::from);
+            bookkeeping::exercise(host);
+            std::fs::write(fixture.repo.join("shell-ready"), "").unwrap();
+            let result = reconcile.join().unwrap();
+            bookkeeping::assert_bookkeeping_calls(log, &std::env::current_dir().unwrap());
+            assert!(
+                exported.is_none_or(|bin| bin != fixture.gh && !bin.starts_with(shell_dir.path())),
+                "an active fixture published its stub through LOOM_GH_BIN"
+            );
+            result.unwrap()
+        })
     });
-    let report = a.try_run_with(&a_gh).unwrap();
-    bookkeeping.join().unwrap();
 
     // The reconcile run reached its own stub end to end: every step landed.
     assert_eq!(
@@ -578,29 +565,14 @@ fn an_overlapping_bookkeeping_run_and_reconcile_each_reach_their_own_stub() {
     );
     assert_eq!(report.branch, BranchCleanup::Deleted, "{report:?}");
     assert!(report.complete(), "{report:?}");
-    assert_eq!(a.state_of("pr-10.state"), "CLOSED");
-    assert_eq!(a.state_of("issue-512.state"), "CLOSED");
+    assert_eq!(fixture.state_of("pr-10.state"), "CLOSED");
+    assert_eq!(fixture.state_of("issue-512.state"), "CLOSED");
     // ...and only its own: a bookkeeping call names `o/r`, no reconcile
     // call does.
     assert!(
-        !a.log().iter().any(|l| l.contains("o/r")),
+        !fixture.log().iter().any(|l| l.contains("o/r")),
         "a bookkeeping call reached the reconcile stub: {:?}",
-        a.log()
-    );
-    // The bookkeeping binding's stub saw exactly its calls (the bookkeeping
-    // test's own `expected`) and nothing of the reconcile run's.
-    let b_calls = std::fs::read_to_string(&b_log).unwrap_or_default();
-    assert_eq!(
-        b_calls.lines().collect::<Vec<_>>(),
-        [
-            "api repos/o/r/issues/5",
-            "api repos/o/r/issues/5",
-            "api repos/o/r/issues/6",
-            "api repos/o/r/pulls/9/commits --paginate",
-            "api repos/o/r/issues/6/timeline?per_page=100 --paginate",
-            "issue close 6 --repo o/r --reason completed --comment closed by the merge",
-        ],
-        "{b_calls}"
+        fixture.log()
     );
 }
 
