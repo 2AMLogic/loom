@@ -178,16 +178,14 @@ prompt_block() {
 sed 's/^> *//' "$CURATOR_MD" > "$scratch/unquoted"
 prompt_block "$scratch/unquoted" 'affected-files check --body-file' > "$scratch/check-paths"
 (
-    rc=missing
     # The sourced Curator block reads these entries and sets rc.
     # shellcheck disable=SC2034
     AFFECTED_ENTRIES=('- `README.md`' '- `docs/intro.md`' '- `docs/new.md` (new)')
     git() { [[ "$*" = 'fetch origin --quiet' ]]; }
     loom-daemon() { [[ "$1 $2 $3" = 'affected-files check --body-file' ]] || return 1; cat "$4"; return 11; }
     source "$scratch/check-paths"
-    echo "$rc"
 ) > "$scratch/classification"
-assert_eq $'## Affected Files\n- `README.md`\n- `docs/intro.md`\n- `docs/new.md` (new)\n11' "$(cat "$scratch/classification")" 'base checker receives inline and listed paths, new markers and its own exit code'
+assert_eq $'## Affected Files\n- `README.md`\n- `docs/intro.md`\n- `docs/new.md` (new)\nrc=11' "$(cat "$scratch/classification")" 'base checker receives inline and listed paths, new markers and its own exit code'
 
 prompt_block "$CURATOR_MD" 'reason=needs_reproduction' > "$scratch/defer"
 prompt_block "$wave" 'curator_route()' > "$scratch/route"
@@ -242,6 +240,9 @@ assert_eq unreadable "$(sweep_case '{}' '' curator-done 2>/dev/null)" 'unreadabl
 assert_eq $'ready\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$ready" '' '')" 'successful curation records a checkpoint and advances'
 assert_eq $'unreadable\nwrite 42 curator-done --task-id fixture' "$(CHECKPOINT_RC=1 sweep_case "$ready" '' '')" 'failed checkpoint write blocks approval'
 assert_eq ready "$(sweep_case "$approved" '' curator-done)" 'preapproved issue advances without replacing its checkpoint'
+assert_eq building "$(sweep_case "$building" '' curator-done)" 'mid-build restart preserves its checkpoint and skips approval'
+assert_eq building "$(sweep_case '{"state":"OPEN","labels":[{"name":"loom:curated"},{"name":"loom:building"}]}' '' curator-done)" 'curated milestone cannot reopen an active Builder claim'
+assert_eq building "$(sweep_case "$building" '' '')" 'an active Builder without a checkpoint is left in place'
 assert_eq resume "$(sweep_case "$building" '' builder-done)" 'built issue resumes its existing PR without another promotion'
 assert_eq deferred "$(sweep_case "$building" "$outcome" builder-done)" 'an explicit deferral suppresses even a resumed PR'
 

@@ -687,7 +687,7 @@ them into the one you are curating. Never absorb a sibling that has:
 
 > **Verify enumerations.** If the issue body lists specific callers, files, sites, or line numbers, treat the enumeration as a *starting point*, not authoritative. Run a comprehensive `git ls-files <pattern> | xargs grep -nE '<pattern>'` to verify completeness. Report any additions in your curator comment so the builder gets the correct scope.
 
-> **Verify against build base (origin/main).** You run in the user's working tree (uncommitted files visible); the Builder runs in a fresh worktree off `origin/main`. Before completion, collect every known implementation path from the issue, comments and your draft, including paths mentioned only in prose. Combine the existing section and inline paths into `AFFECTED_ENTRIES`, one Markdown bullet per path (for example, '- `docs/intro.md`'). Preserve intentional new-file markers. Use a private checklist so a short, ready issue can keep its original wording.
+> **Verify against build base (origin/main).** You run in the user's working tree (uncommitted files visible); the Builder runs in a fresh worktree off `origin/main`. Before completion, collect every known implementation path from the issue, comments and your draft, including paths mentioned only in prose. In the same shell call as the check below, combine the existing section and inline paths into `AFFECTED_ENTRIES`, one Markdown bullet per path (for example, '- `docs/intro.md`'). Preserve intentional new-file markers. Use a private checklist so a short, ready issue can keep its original wording.
 >
 > ```bash
 > BODY_FILE=$(mktemp) || exit 1
@@ -699,6 +699,7 @@ them into the one you are curating. Never absorb a sibling that has:
 >   rc=3
 > fi
 > rm -f "$BODY_FILE"
+> printf 'rc=%s\n' "$rc"
 > ```
 >
 > Branch on `rc` alone:

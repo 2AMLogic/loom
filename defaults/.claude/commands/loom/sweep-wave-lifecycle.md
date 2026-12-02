@@ -282,7 +282,7 @@ For each issue `N` in the wave, before any role skill is invoked:
 For each surviving issue `N` in the wave:
 
 - **Premise gate, BEFORE any Curator dispatch (#8396).** `./.loom/scripts/premise-check.sh --issue N` — `0` proceeds; anything else means **do not dispatch a Curator for this issue**. On `11`, file the ruling with `loom-daemon operator-decision apply N --input d.json` (ranked options whose whys name the disagreement axis; adds `loom:operator`); on `10`/`12`/`13`/`1`, drop it from the wave, with the reason. After enrichment a reversal is already scoped and Champion is the next place it can be caught (#7855). Contract: `.loom/docs/premise-gate.md`.
-- A `curator-done` or later checkpoint skips the Curator invocation. Otherwise invoke Curator for `N` only if it has neither `loom:curated` nor `loom:issue`. Load `.claude/commands/loom/curator.md`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
+- A `curator-done` or later checkpoint skips the Curator invocation. Otherwise invoke Curator for `N` only if it carries none of `loom:curated`, `loom:issue` or `loom:building`. Load `.claude/commands/loom/curator.md`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
 - Set `CURATOR_OUTCOME` to the final outcome line returned by this invocation, or empty when skipped or unavailable. In one shell call for this issue, pass its checkpoint phase, run ID and optional `CURATOR_MODEL`. Re-read the live issue even on resume and use the printed route (#16379).
 
 ```bash
@@ -291,11 +291,13 @@ curator_route() {
   issue=$(gh issue view "$N" --json state,labels) || { echo unreadable; return; }
   route=$(jq -er --arg phase "${CHECKPOINT_PHASE:-}" '
     [.labels[].name] as $labels |
+    (["builder-done","judge-rejected","judge-done","doctor-done"] | index($phase)) as $later |
     if .state == "CLOSED" then "closed"
     elif .state != "OPEN" then "unreadable"
     elif any($labels[]; . == "loom:blocked" or . == "loom:frozen" or startswith("loom:operator")) then "blocked"
+    elif ($labels | index("loom:building")) != null and $later == null then "building"
     elif ($labels | index("loom:triage")) != null then "deferred"
-    elif (["builder-done","judge-rejected","judge-done","doctor-done"] | index($phase)) != null then "resume"
+    elif $later != null then "resume"
     elif any($labels[]; . == "loom:curated" or . == "loom:issue") then "ready"
     else "deferred" end' <<< "$issue") || { echo unreadable; return; }
   if [[ ( "$route" = ready || "$route" = resume ) && "${CURATOR_OUTCOME:-}" = "LOOM_STEP_OUTCOME role=curator target=$N class=noop reason=needs_reproduction" ]]; then
@@ -315,7 +317,8 @@ printf '%s\n' "$CURATOR_ROUTE"
 ```
 
 - **closed** — delete the live checkpoint and end lease renewal. A Curator that just closed the issue contributes `closed (curator: <reason>)`; a closure discovered on resume is external. Skip steps 3–7.
-- **blocked** — record the hold, end renewal and skip steps 3–7.
+- **blocked** — record `blocked (curator parked: <reason>)` for a hold applied by this pass, end renewal and skip steps 3–7.
+- **building** — the Builder already holds the issue and has no completed build checkpoint yet. Leave its claim and checkpoint in place and skip promotion and dispatch for this candidate.
 - **deferred** or **unreadable** — retain the issue labels, end renewal and skip steps 3–7. Verified deferral clears a stale `curator-done` so a future sweep can retry. A failed read preserves the checkpoint.
 - **resume** — skip approval and use step 4’s checkpoint to locate the existing PR. The Builder may already have replaced `loom:issue` with `loom:building`.
 - **ready** — continue to step 3.
