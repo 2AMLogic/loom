@@ -29,8 +29,7 @@ use super::DOCKER_BIN_ENV;
 use crate::env_test_support::EnvGuard;
 use crate::sweep_registry::test_support::{fixture_registry, wait_for_condition};
 use crate::sweep_registry::BeginCancel;
-use crate::types::{SweepInfo, SweepKind, SweepState};
-use chrono::Utc;
+use crate::types::{SweepInfo, SweepKind};
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -97,25 +96,7 @@ fn invocations(dir: &Path) -> String {
 /// `pgid: None` plus no retained `Child` handle means `signal_sweep` degrades
 /// to single-PID delivery — it can never reach the test process's own group.
 fn entry(sweep_id: &str, issue: u32, pid: u32, log_path: PathBuf) -> SweepInfo {
-    SweepInfo {
-        pgid: None,
-        sweep_id: sweep_id.to_string(),
-        kind: SweepKind::Issue(issue),
-        pid,
-        token_name: "unknown".into(),
-        runtime: "unknown".into(),
-        runtime_source: None,
-        log_path,
-        idempotency_key: None,
-        started_at: Utc::now(),
-        state: SweepState::Running,
-        latest_phase: None,
-        pr_number: None,
-        model: None,
-        effort: None,
-        depends_on: None,
-        repo: None,
-    }
+    SweepInfo::test_fixture(sweep_id, SweepKind::Issue(issue), pid, log_path)
 }
 
 /// A stalled `docker ps` must not delay the host SIGTERM, must not hold the

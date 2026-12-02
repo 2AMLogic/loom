@@ -3,7 +3,6 @@
 //! (`discovery-cache.json`), and the per-host cycle lock (`poll.lock`).
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -132,20 +131,10 @@ fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
-/// Atomic JSON write: temp file + fsync + rename.
+/// Atomic JSON write through [`crate::fs_util::write_atomic`].
 fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut file = File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temporary, path)
+    crate::fs_util::write_atomic(path, text.as_bytes(), crate::fs_util::AtomicOpts::default())
 }
 
 #[must_use]

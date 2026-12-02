@@ -6,8 +6,7 @@
 //! PR, and the commit-status write that re-fails
 //! [`REQUIRED_CHECK_CONTEXT`] on each. [`GroupForge`] is that seam;
 //! [`GhLifecycleForge`] is the GitHub implementation, and
-//! [`revoke_for_transition_groups`] is what the Loom-owned transitions now call
-//! instead of the single-PR [`super::lifecycle::revoke_for_transition`].
+//! [`revoke_for_transition_groups`] is what the Loom-owned transitions call.
 //!
 //! Over-failing only ever withdraws authority, so every error path here
 //! leaves the PR *less* mergeable, never more. Direct mode returns before the
@@ -238,22 +237,15 @@ fn read_queue(fetch: &dyn Fn(Option<&str>) -> Result<serde_json::Value, String>)
     }
 }
 
-/// Read every page via `fetch` and build the groups from the complete queue.
-/// Discovery is all-or-nothing: a failed or unconfirmable later page is an
+/// Build the groups from one complete [`QueueRead`]. Discovery is
+/// all-or-nothing: a read that failed or could not confirm a later page is an
 /// error, never a shorter group list, because
 /// [`GroupRevocation::passed_checks_withdrawn`] reads an empty list as
 /// "nothing left to withdraw".
 ///
 /// # Errors
 ///
-/// A page that cannot be fetched or parsed, a cursor that repeats, or a queue
-/// deeper than [`MAX_PAGES`] pages.
-pub fn fetch_all_groups(
-    fetch: &dyn Fn(Option<&str>) -> Result<serde_json::Value, String>,
-) -> Result<Vec<MergeGroup>, String> {
-    groups_from_read(read_queue(fetch))
-}
-
+/// Whatever stopped the read.
 fn groups_from_read(read: QueueRead) -> Result<Vec<MergeGroup>, String> {
     match read.error {
         None => Ok(build_groups(read.entries)),
@@ -312,20 +304,6 @@ fn emit_observed(read: &QueueRead) {
             crate::telemetry::TelemetryRecord::MergeQueueObserved(record),
         );
     }
-}
-
-/// Decode a single-page [`GROUPS_QUERY`] response. Pure.
-///
-/// # Errors
-///
-/// As [`parse_page`], and a page that says more entries follow (use
-/// [`fetch_all_groups`] to read them).
-pub fn parse_groups(data: &serde_json::Value) -> Result<Vec<MergeGroup>, String> {
-    let (entries, next) = parse_page(data)?;
-    if next.is_some() {
-        return Err("merge queue has more pages; single-page parse is incomplete".to_string());
-    }
-    Ok(build_groups(entries))
 }
 
 impl GhLifecycleForge {
@@ -587,7 +565,7 @@ mod tests {
         let c2 = "2".repeat(40);
         let data = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             node(2, 20, Some(&c2)), node(1, 10, Some(&c1))]}}}}});
-        let g = parse_groups(&data).unwrap();
+        let g = groups_from_read(read_queue(&|_| Ok(data.clone()))).unwrap();
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].commit, c1);
         assert_eq!(g[0].members.iter().map(|m| m.pr).collect::<Vec<_>>(), [10]);
@@ -599,7 +577,7 @@ mod tests {
         let c2 = "2".repeat(40);
         let data = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             node(1, 10, None), node(2, 20, Some(&c2))]}}}}});
-        let g = parse_groups(&data).unwrap();
+        let g = groups_from_read(read_queue(&|_| Ok(data.clone()))).unwrap();
         assert_eq!(g.len(), 1);
         assert!(g[0].contains(10) && g[0].contains(20));
     }
@@ -607,12 +585,13 @@ mod tests {
     #[test]
     fn no_queue_is_no_groups_and_garbage_is_an_error() {
         let none = json!({"data": {"repository": {"mergeQueue": null}}});
-        assert!(parse_groups(&none).unwrap().is_empty());
-        assert!(parse_groups(&json!({"data": {}})).is_err());
-        assert!(parse_groups(&json!({"data": {"repository": {"mergeQueue": {}}}})).is_err());
+        let read = |v: serde_json::Value| groups_from_read(read_queue(&|_| Ok(v.clone())));
+        assert!(read(none).unwrap().is_empty());
+        assert!(read(json!({"data": {}})).is_err());
+        assert!(read(json!({"data": {"repository": {"mergeQueue": {}}}})).is_err());
         let bad = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             {"position": 1, "pullRequest": {}}]}}}}});
-        assert!(parse_groups(&bad).is_err());
+        assert!(read(bad).is_err());
     }
 
     fn page(nodes: &[serde_json::Value], next: Option<&str>) -> serde_json::Value {
@@ -627,14 +606,14 @@ mod tests {
         let p1 = page(&[node(1, 10, Some(&c1)), node(2, 20, Some(&c2))], Some("cur1"));
         let p2 = page(&[node(3, 30, Some(&c3))], None);
         let seen = std::cell::RefCell::new(Vec::new());
-        let g = fetch_all_groups(&|after| {
+        let g = groups_from_read(read_queue(&|after| {
             seen.borrow_mut().push(after.map(str::to_string));
             Ok(if after.is_none() {
                 p1.clone()
             } else {
                 p2.clone()
             })
-        })
+        }))
         .unwrap();
         assert_eq!(*seen.borrow(), [None, Some("cur1".to_string())]);
         assert_eq!(g.len(), 3);
@@ -646,30 +625,28 @@ mod tests {
     fn later_page_failure_is_an_error_not_a_shorter_group_list() {
         let c1 = "1".repeat(40);
         let p1 = page(&[node(1, 10, Some(&c1))], Some("cur1"));
-        let r = fetch_all_groups(&|after| match after {
+        let r = groups_from_read(read_queue(&|after| match after {
             None => Ok(p1.clone()),
             Some(_) => Err("boom".to_string()),
-        });
+        }));
         assert_eq!(r.unwrap_err(), "boom");
     }
 
     #[test]
     fn unconfirmable_or_runaway_pagination_is_an_error() {
         let c1 = "1".repeat(40);
-        // Single-page parse refuses a page that says more follow.
-        assert!(parse_groups(&page(&[node(1, 10, Some(&c1))], Some("c"))).is_err());
         // Missing pageInfo cannot confirm completeness.
         let no_info = json!({"data": {"repository": {"mergeQueue": {"entries": {
             "nodes": [node(1, 10, Some(&c1))]}}}}});
-        assert!(fetch_all_groups(&|_| Ok(no_info.clone())).is_err());
+        assert!(groups_from_read(read_queue(&|_| Ok(no_info.clone()))).is_err());
         // A cursor that never advances.
         let stuck = page(&[node(1, 10, Some(&c1))], Some("same"));
-        let e = fetch_all_groups(&|_| Ok(stuck.clone())).unwrap_err();
+        let e = groups_from_read(read_queue(&|_| Ok(stuck.clone()))).unwrap_err();
         assert!(e.contains("did not advance"), "{e}");
         // hasNextPage without a cursor.
         let nocur = json!({"data": {"repository": {"mergeQueue": {"entries": {
             "pageInfo": {"hasNextPage": true, "endCursor": null}, "nodes": []}}}}});
-        assert!(fetch_all_groups(&|_| Ok(nocur.clone())).is_err());
+        assert!(groups_from_read(read_queue(&|_| Ok(nocur.clone()))).is_err());
     }
 
     fn prov() -> crate::telemetry::provenance::Provenance {

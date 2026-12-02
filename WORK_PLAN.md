@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T12:12:30Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T13:35:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -140,7 +140,6 @@ Issues currently being built (`loom:building`).
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH
-- **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16473**: [ci-daily] Supply Chain
 - **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
@@ -148,7 +147,11 @@ Issues currently being built (`loom:building`).
 - **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup
 - **#16512**: Consolidate 10 remaining alerts, telemetry, observability, and native-tools atomic-write sites onto fs_util::write_atomic
-- **#16515**: Share remaining reclaim and tmpfs-warning cooldowns through host_wide_cooldown
+- **#16518**: Remove 9 superseded pub functions in loom-daemon kept alive only by tests
+- **#16519**: Share HTTP/1.1 request head, body, and chunked-framing parser between otlp/relay and egress_proxy
+- **#16520**: Reuse RoleRunnerConfig defaults in role-runner test fixtures
+- **#16521**: Remove dead config[doctor_cycles]/config[failure_class] seams in sweep_outcome_summary now the real fields exist
+- **#16523**: Consolidate 48 exhaustive SweepInfo test literals onto a cfg(test) fixture helper
 
 ## PRs Awaiting Review
 
@@ -158,7 +161,8 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16516**: feat: release plan-exhaustion holds from live seat readings and relay releases
+- **#16525**: refactor: route 10 remaining atomic-write sites through fs_util::write_atomic
+- **#16526**: test: reuse RoleRunnerConfig::default() in role_runner test fixtures
 
 ## Approved (Awaiting Merge)
 
@@ -343,7 +347,7 @@ Issues carrying `loom:curated`.
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH *(curated)*
 - **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)* *(held)*
-- **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)*
+- **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16469**: Port residual core fixes upstream and make source-coupled guard suites behavioural *(curated)* *(held)*
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)*
 - **#16473**: [ci-daily] Supply Chain *(curated)*
@@ -354,6 +358,7 @@ Issues carrying `loom:curated`.
 - **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)* *(held)*
 - **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)* *(held)*
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
+- **#16521**: Remove dead config[doctor_cycles]/config[failure_class] seams in sweep_outcome_summary now the real fields exist *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -365,6 +370,7 @@ Issues carrying `loom:curated`.
 - **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
 - **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
 - **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(hermit)* *(held)*
+- **#16527**: Share the workspace setup for Builder and Judge draw tests *(hermit)*
 
 ## Epics
 
@@ -384,11 +390,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 16 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 53 |
+| In Progress (`loom:building`) | 56 |
 | Held, no other bucket | 87 |
-| PRs awaiting review | 5 |
+| PRs awaiting review | 6 |
 | Approved PRs awaiting merge | 40 |
-| Curated | 145 |
-| Architect / Hermit proposals | 8 |
+| Curated | 146 |
+| Architect / Hermit proposals | 9 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
