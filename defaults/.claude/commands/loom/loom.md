@@ -24,7 +24,7 @@ A local daemon and a fleet daemon both support this operator surface. An operato
 
 When a daemon operation is requested, use `mcp__loom__list_sweeps` if available, or use `loom-daemon status` over the Unix socket. If MCP is missing, fails or hangs, try the bounded CLI before concluding the daemon is unreachable. A successful empty list means the daemon is reachable and idle.
 
-If neither surface reaches the daemon, report the result and stop the daemon operation. If the CLI is installed, `loom-daemon host status` can identify an intentional host opt-out. A `disabled by operator` host stays disabled. Starting or restarting a service is a separate operator action. Offer the in-session route when it meets the request. An unanswered dispatch is different from an unsuccessful status read. After a dispatch timeout, check the registry before considering a retry.
+If neither surface reaches the daemon, report the result and stop the daemon operation. If the CLI is installed, `loom-daemon host status` can identify an intentional host opt-out. A `disabled by operator` host stays disabled. The operator changes host participation with `loom-daemon host disable` and `loom-daemon host enable`. Starting or restarting a service is also an operator action. Offer the in-session route when it meets the request. An unanswered dispatch is different from an unsuccessful status read. After a dispatch timeout, check the registry before considering a retry.
 
 ## Observer / Dispatch Loop
 
