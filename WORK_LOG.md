@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **Issue #16515** (closed): Share remaining reclaim and tmpfs-warning cooldowns through host_wide_cooldown
+- **PR #16522**: refactor: move remaining reclaim cooldowns onto host_wide_cooldown
 - **Issue #16506** (closed): Share launchd domain resolution and bounded supervisor probes between daemon_install_state and restart_verify
 - **PR #16514**: refactor: share launchd domain resolution and bounded probes across restart_verify
 - **Issue #16453** (closed): Remove orphaned merge-pr stacked-reconcile and closed-by-merge CLI surfaces (~585 LOC)
