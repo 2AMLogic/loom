@@ -929,14 +929,14 @@ RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 PR_REF="refs/heads/$PR_BRANCH"
 LIVE_REF=$(git ls-remote --exit-code --refs "$PUSH_URL" "$PR_REF") || exit 1
 [[ "$LIVE_REF" = "$PUSH_LEASE_SHA"$'\t'"$PR_REF" ]] || exit 1
-PUSH_ARGS=()
-if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_ARGS=(--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"); fi
-git push --dry-run "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+PUSH_LEASE_ARG=--no-force
+if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_LEASE_ARG=--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"; fi
+git push --dry-run "$PUSH_LEASE_ARG" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
 PR_CURRENT=$(gh pr view "$N" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 [ "$PR_CURRENT" = "$PR_SNAPSHOT" ] || { echo "PR identity, head or base changed before push. Stop and recheck." >&2; exit 1; }
 loom-daemon lease pr fence "$N" --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 [[ $? =~ ^[02]$ ]] || exit 1  # lease lost: stand down
-git push "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+git push "$PUSH_LEASE_ARG" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
 { PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }  # own push: re-pin
 ```
 
@@ -1280,14 +1280,14 @@ RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 PR_REF="refs/heads/$PR_BRANCH"
 LIVE_REF=$(git ls-remote --exit-code --refs "$PUSH_URL" "$PR_REF") || exit 1
 [[ "$LIVE_REF" = "$PUSH_LEASE_SHA"$'\t'"$PR_REF" ]] || exit 1
-PUSH_ARGS=()
-if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_ARGS=(--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"); fi
-git push --dry-run "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+PUSH_LEASE_ARG=--no-force
+if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_LEASE_ARG=--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"; fi
+git push --dry-run "$PUSH_LEASE_ARG" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
 PR_CURRENT=$(gh pr view "$N" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 [ "$PR_CURRENT" = "$PR_SNAPSHOT" ] || { echo "PR identity, head or base changed before push. Stop and recheck." >&2; exit 1; }
 loom-daemon lease pr fence "$N" --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 [[ $? =~ ^[02]$ ]] || exit 1  # lease lost: stand down
-git push "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+git push "$PUSH_LEASE_ARG" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
 { PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }
 
 loom-daemon forge wait-checks "$N" --timeout 20
