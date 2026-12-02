@@ -12,7 +12,7 @@ api -f body=@path`) posts the literal string `@path`, not the file's contents.
 
 ## How to use this skill (progressive disclosure)
 
-Read the references reached by this invocation. Keep details with the phase that owns them. The Claude worker launch and wait procedure is conditional on a daemon-owned Builder or Doctor phase; its reference is `.loom/docs/runtime-adapters.md` under “Waiting for `worker run`”.
+Read the references reached by this invocation. Keep details with the phase that owns them. The Claude worker launch and wait procedure is conditional on a daemon-owned Builder or Doctor phase; use the bounded extract in `sweep-execution-model.md` for that procedure.
 
 ### Reference file map
 
@@ -50,7 +50,7 @@ over from here.
    rules. Mode B/C candidate resolution (and its GraphQL→REST fallback) is
    here too.
 2. **`sweep-backend-detection.md`** — establish the run identity and check peers (Steps 0a/0b), then resolve the backend and wave size. A backend decision alone never dispatches work.
-3. **When `--dry-run` is present, load `sweep-dry-run.md` and the read-only planning sections it needs, print the plan and exit.** This holds even when the resolved mechanism is the daemon and even with `--yes`. Do not send a dispatch, launch a Task, claim an item or advance the lifecycle. Clean up this run’s own local registry entry on exit.
+3. **When `--dry-run` is present, load `sweep-dry-run.md` and the applicable read-only wave partition, overlap and operator-gate procedures from `sweep-scheduling-signals.md`, print the plan and exit.** This holds even when the resolved mechanism is the daemon and even with `--yes`. Do not send a dispatch, launch a Task, claim an item or advance the lifecycle. Clean up this run’s own local registry entry on exit.
 4. **On an executing daemon path**, run the pre-dispatch advisories in `sweep-run-hygiene.md`, confirm when required, then follow the daemon dispatch and run-registry cleanup in `sweep-backend-detection.md`. Archive the transcript per `sweep-summary-output.md`. Exit after those handoffs.
 5. **On an executing in-session path**, load `sweep-execution-model.md` before role dispatch, `sweep-run-hygiene.md` for pre-wave checks and `sweep-scheduling-signals.md` for the applicable planning and confirmation gates.
 6. Run **`sweep-wave-lifecycle.md`** for Modes A/B or **`sweep-mode-c-lifecycle.md`** for Mode C. Finish with `sweep-summary-output.md` for transcript archival and the summary table.
