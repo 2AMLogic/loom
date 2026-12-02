@@ -207,7 +207,7 @@ pub fn native_launch_dbs(base: &Path) -> Vec<PathBuf> {
 /// store is still here when it wrote a log.
 #[must_use]
 pub fn native_launch_logs(base: &Path) -> Vec<PathBuf> {
-    launch_dirs(base, MAX_NATIVE_LAUNCH_ENTRIES)
+    let mut logs: Vec<PathBuf> = launch_dirs(base, MAX_NATIVE_LAUNCH_ENTRIES)
         .into_iter()
         .map(|launch| {
             launch
@@ -217,7 +217,11 @@ pub fn native_launch_logs(base: &Path) -> Vec<PathBuf> {
                 .join("opencode.log")
         })
         .filter(|log| log.is_file())
-        .collect()
+        .collect();
+    // `launch_dirs` yields raw `read_dir` order; sort so the sampler sees a
+    // stable, filesystem-independent order.
+    logs.sort();
+    logs
 }
 
 /// [`native_launch_dbs`] with the inspection bound injectable (tests).
