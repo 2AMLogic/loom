@@ -3,7 +3,7 @@
 //!
 //! 1. **In-process differential against the frozen retired shell**
 //!    (`tests/fixtures/merge-pr-merge-exec-retired.sh`) on one once-generated
-//!    corpus, pinning `LC_ALL=C` and `set -euo pipefail` on the shell side.
+//!    corpus in C and UTF-8 locales, with `set -euo pipefail` on the shell side.
 //!    Every side effect (`forge_merge_pr`, `forge_get_pr_nocache`, `sleep`),
 //!    every narrated line (`info`/`warning`/`success`/`error`/`error_head_moved`),
 //!    `merged_at` extraction, and exit code (`0`/`1`/`3`/`5`) must match byte
@@ -15,7 +15,8 @@
 //!    `3`, `5`, multi-line payload, sentinel-spoofing response).
 //! 3. **Version-skew matrix**: binary missing, binary lacking `merge-exec`
 //!    (exit 2), binary non-executable, pinned-but-unusable `LOOM_DAEMON_BIN`
-//!    (must not silently resolve off `PATH`), and muted exit-0 binary.
+//!    (must not silently resolve off `PATH`), and muted exit-0 binary. Interrupted or inconsistent results after dispatch
+//!    must stop after exactly one forge write.
 
 use std::cell::RefCell;
 use std::fs;
@@ -146,15 +147,15 @@ fn run_retired(sc: &Scenario, root: &Path, tag: &str) -> (i32, Vec<u8>, Vec<u8>)
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     let out = Command::new("bash")
-        .env("LC_ALL", "C")
         .args(["-c", RETIRED_DRIVER, "driver"])
         .arg(fixture_path())
         .arg(merge_pr_path())
         .arg(&d)
         .output()
         .expect("bash ran");
-    let ops = fs::read(d.join("ops.trace")).unwrap_or_default();
-    let out_trace = fs::read(d.join("out.trace")).unwrap_or_default();
+    let ops = fs::read(d.join("ops.trace")).unwrap();
+    let mut out_trace = fs::read(d.join("out.trace")).unwrap();
+    out_trace.extend_from_slice(&out.stderr);
     (out.status.code().unwrap_or(-1), ops, out_trace)
 }
 
@@ -268,19 +269,18 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
         }
     }
 
-    let rc = match result.outcome {
+    let rc = result.exit_code();
+    match result.outcome {
         Outcome::Merged { .. } => {
             if let Some(ts) = deferred_merged_at {
                 host.push_out_line(&format!("MERGED_AT\t{ts}"));
             }
             host.push_out_line("DONE");
-            0
         }
         Outcome::Failed { message } => {
             host.push_out_bytes(b"ERROR\t");
             host.push_out_bytes(&message);
             host.push_out_bytes(b"\n");
-            1
         }
         Outcome::HeadMoved {
             stale_sha,
@@ -290,14 +290,15 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
             host.push_out_bytes(format!("HEAD-MOVED\t{stale_sha}\t{current_sha}\t").as_bytes());
             host.push_out_bytes(&message);
             host.push_out_bytes(b"\n");
-            3
         }
+        Outcome::HelperError(err) => host.push_out_bytes(&err.message),
         Outcome::HeldRequiredCheck { warning } => {
-            host.push_out_line(&format!("warning\t{warning}"));
+            host.push_out_bytes(b"warning\t");
+            host.push_out_bytes(&warning);
+            host.push_out_bytes(b"\n");
             host.push_out_line(
                 "warning\tExiting 5: not merged this pass. Re-attempt on a later pass.",
             );
-            5
         }
     };
 
@@ -425,6 +426,31 @@ fn corpus() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "base_modified_unreadable_state",
+            merges: vec![fail(b"Base branch was modified"), ok()],
+            gets: vec!["upstream temporarily unavailable".into(), merged_json(None)],
+        },
+        Scenario {
+            name: "await_unreadable_state",
+            merges: vec![fail(b"Merge already in progress (HTTP 405)"), ok()],
+            gets: vec![unmerged_json(None), "[broken".into(), merged_json(None)],
+        },
+        Scenario {
+            name: "verify_unreadable_state",
+            merges: vec![ok()],
+            gets: vec!["not JSON".into(), merged_json(None)],
+        },
+        Scenario {
+            name: "verify_retry_unreadable_state",
+            merges: vec![ok()],
+            gets: vec![unmerged_json(None), "not JSON".into()],
+        },
+        Scenario {
+            name: "multibyte_required_check",
+            merges: vec![fail(format!("Required status check {}", "界".repeat(350)).as_bytes())],
+            gets: vec![unmerged_json(None)],
+        },
+        Scenario {
             name: "base_modified_exhausts_all_three_attempts",
             merges: vec![
                 fail(b"Base branch was modified"),
@@ -459,6 +485,36 @@ fn corpus() -> Vec<Scenario> {
 
 #[test]
 fn differential_corpus_matches_retired_shell_byte_for_byte() {
+    let locales = Command::new("locale").arg("-a").output().unwrap();
+    assert!(locales.status.success());
+    let available = String::from_utf8(locales.stdout).unwrap();
+    let utf8 = available.lines().find(|name| {
+        let name = name.to_ascii_lowercase();
+        name.ends_with("utf8") || name.ends_with("utf-8")
+    });
+    for locale in std::iter::once("C").chain(utf8) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "compare_corpus_in_current_locale",
+                "--nocapture",
+            ])
+            .env("LC_ALL", locale)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+            "{locale}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "run by the differential in isolated locale environments"]
+fn compare_corpus_in_current_locale() {
     let items = corpus();
     let tmp = tempfile::tempdir().unwrap();
     let mut compared = 0usize;
@@ -491,12 +547,25 @@ fn differential_corpus_matches_retired_shell_byte_for_byte() {
             String::from_utf8_lossy(&out_old),
             String::from_utf8_lossy(&out_new),
         );
-        match rc_new {
-            0 => n_merged += 1,
-            1 => n_failed += 1,
-            3 => n_head += 1,
-            5 => n_hold += 1,
-            other => panic!("unexpected exit code {other}"),
+        if sc.name.ends_with("unreadable_state") {
+            assert_eq!(
+                ops_new
+                    .split(|&b| b == b'\n')
+                    .filter(|op| op.starts_with(b"MERGE "))
+                    .count(),
+                1,
+                "{}",
+                sc.name
+            );
+            assert_ne!(rc_new, 0);
+        } else {
+            match rc_new {
+                0 => n_merged += 1,
+                1 => n_failed += 1,
+                3 => n_head += 1,
+                5 => n_hold += 1,
+                other => panic!("unexpected exit code {other}"),
+            }
         }
         compared += 1;
     }
@@ -527,13 +596,8 @@ awk '
   on { print }
   on && /^\}$/ { on=0 }
 ' "$mp" > "$repo_root/funcs.sh"
-awk '
-  /^_execute_merge_and_verify\(\) \{/ { on=1 }
-  on { print }
-  on && /^\}$/ { on=0 }
-' "$mp" >> "$repo_root/funcs.sh"
-
-grep -q '_execute_merge_and_verify()' "$repo_root/funcs.sh" || { echo "EXTRACTION FAILED" >&2; exit 99; }
+eval "$(grep '^_classify_merge_response()' "$mp")"
+eval "$(grep '^_mr_say()' "$mp")"
 # shellcheck source=/dev/null
 source "$repo_root/funcs.sh"
 
@@ -543,7 +607,7 @@ MERGE_PRECONDITION_SHA=aaaa1111bbbb2222cccc3333dddd4444eeee5555
 REPO_MERGE_METHOD=squash
 FORGE_TYPE=github
 GH=gh
-REPO_ROOT="$repo_root"
+export REPO_ROOT="$repo_root"
 _LOOM_FORGE_HELPERS_LIB_DIR="$(dirname "$helpers")"
 SCRIPT_DIR="$repo_root"
 MERGED_AT=""
@@ -559,9 +623,13 @@ else
 fi
 export TEST_MODE="$mode"
 
-# Real top-level call shape from merge-pr.sh:
-_MERGE_EXEC_HANDLED=false
-_execute_merge_and_verify
+source "$helpers"
+awk '/^_execute_merge_and_verify\(\) \{/ { on=1 }
+     on { print }
+     on && /^success "PR #\$PR_NUMBER merged successfully"$/ { last=1; next }
+     last && /^fi$/ { complete=1; exit }
+     END { if (!complete) exit 99 }' "$mp" > "$repo_root/merge-loop.sh"
+source "$repo_root/merge-loop.sh"
 if [[ "$_MERGE_EXEC_HANDLED" != "true" ]]; then
   echo "FALLBACK_ENTERED"
 fi
@@ -573,12 +641,14 @@ fn write_stub_forge_helpers(dir: &Path) -> PathBuf {
     let script = r#"
 forge_detect() { FORGE_TYPE="${LOOM_FORGE_TYPE:-github}"; }
 forge_merge_pr() {
+  echo merge >> "$REPO_ROOT/writes"
   case "${TEST_MODE:-ok}" in
     ok) return 0 ;;
     head_moved)
       echo "gh: Head branch was modified. (HTTP 409)"
       return 1
       ;;
+    bad_state) echo "Base branch was modified"; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
       return 1
@@ -600,6 +670,7 @@ forge_merge_pr() {
 forge_get_pr_nocache() {
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
+    bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     *) echo '{"merged":false}' ;;
   esac
@@ -763,6 +834,7 @@ fn live_wrapper_version_skew_matrix_falls_back_safely() {
     ];
 
     for (label, bin_override, path_override) in cases {
+        fs::write(tmp.path().join("writes"), "").unwrap();
         let out = Command::new("bash")
             .env("LC_ALL", "C")
             .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
@@ -789,9 +861,85 @@ fn live_wrapper_version_skew_matrix_falls_back_safely() {
             stdout.contains("WARNING:"),
             "skew case {label} must warn about the unavailable verb: stdout={stdout}\nstderr={stderr}"
         );
-        assert!(
-            !stdout.contains("SUCCESS: PR #42 merged successfully"),
-            "skew case {label} must not emit merged success from merge-exec: stdout={stdout}"
+        assert_eq!(
+            fs::read(tmp.path().join("writes")).unwrap(),
+            b"merge\n",
+            "skew case {label} must perform exactly one fallback merge"
         );
     }
+}
+
+#[test]
+fn live_wrapper_never_replays_an_uncertain_merge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = write_stub_forge_helpers(tmp.path());
+    let proxy = tmp.path().join("proxy");
+    fs::write(
+        &proxy,
+        r#"#!/usr/bin/env bash
+if [[ "$*" == *--help* ]]; then exec "$REAL_DAEMON" "$@"; fi
+"$REAL_DAEMON" "$@" >/dev/null
+rc=$?
+case "$BREAK_RESULT" in
+  muted) exit "$rc" ;;
+  mismatched) echo "LOOM-MERGE-EXEC DONE"; exit "$rc" ;;
+  interrupted) kill -KILL "$$" ;;
+  trailing) printf 'LOOM-MERGE-EXEC DONE\npartial failure\n'; exit "$rc" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+    for (fault, mode) in [
+        ("muted", "req_check"),
+        ("muted", "ok"),
+        ("mismatched", "req_check"),
+        ("interrupted", "req_check"),
+        ("trailing", "ok"),
+    ] {
+        fs::write(tmp.path().join("writes"), "").unwrap();
+        let out = Command::new("bash")
+            .env("REAL_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+            .env("BREAK_RESULT", fault)
+            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+            .arg(merge_pr_path())
+            .arg(&helpers)
+            .arg(tmp.path())
+            .arg(mode)
+            .arg(&proxy)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert_eq!(fs::read(tmp.path().join("writes")).unwrap(), b"merge\n", "{fault}");
+        assert_eq!(out.status.code(), Some(1), "{fault}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("outcome is unknown"),
+            "{fault}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn live_wrapper_preserves_the_failed_state_reads_status_and_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = write_stub_forge_helpers(tmp.path());
+    let expected = Command::new("bash")
+        .args([
+            "-c",
+            "echo 'upstream temporarily unavailable' | jq -r '.merged // false'",
+        ])
+        .output()
+        .unwrap();
+    assert!(!expected.status.success());
+    let out = Command::new("bash")
+        .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+        .arg(merge_pr_path())
+        .arg(&helpers)
+        .arg(tmp.path())
+        .args(["bad_state", env!("CARGO_BIN_EXE_loom-daemon"), "-"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), expected.status.code());
+    assert_eq!(out.stderr, expected.stderr);
+    assert_eq!(fs::read(tmp.path().join("writes")).unwrap(), b"merge\n");
 }

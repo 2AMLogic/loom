@@ -31,13 +31,13 @@
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
 //! | required status check hold (#12063) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
 //! Every pre-sentinel record is a fixed template we control (never echoing raw
 //! forge response bytes), so the first `LOOM-MERGE-EXEC ` line is unforgeable
 //! even when a forge error body contains the literal string
-//! `LOOM-MERGE-EXEC DONE`. Any exit without a matching sentinel means the verb
-//! did not run (missing/older binary); `merge-pr.sh` warns and falls back to
-//! the retired shell loop without breaking fleet rollout.
+//! `LOOM-MERGE-EXEC DONE`. The shell probes the verb before dispatch. After
+//! dispatch, an exit without a matching sentinel leaves the outcome unknown.
 //!
 //! # Pattern fidelity (`[Rr]equired status check`)
 //!
@@ -51,8 +51,9 @@
 //! - **Precedence**: evaluated after `HeadMismatch` and before `merge-route`
 //!   (`Await` / `Sync` / `Fail`), matching `merge-pr.sh` verbatim.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -154,7 +155,16 @@ pub enum Outcome {
         message: Vec<u8>,
     },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
-    HeldRequiredCheck { warning: String },
+    HeldRequiredCheck { warning: Vec<u8> },
+    /// The shell would have stopped on a helper error under `set -e`.
+    HelperError(HelperError),
+}
+
+/// Status and stderr of a failed merge-state read or diagnostic formatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperError {
+    pub code: i32,
+    pub message: Vec<u8>,
 }
 
 /// Records emitted before the terminal outcome plus the outcome itself.
@@ -171,6 +181,7 @@ impl ExecutionResult {
         match self.outcome {
             Outcome::Merged { .. } => 0,
             Outcome::Failed { .. } => 1,
+            Outcome::HelperError(ref err) => err.code,
             Outcome::HeadMoved { .. } => EXIT_HEAD_MOVED,
             Outcome::HeldRequiredCheck { .. } => EXIT_REQUIRED_CHECK_HOLD,
         }
@@ -214,8 +225,14 @@ impl ExecutionResult {
             Outcome::HeldRequiredCheck { warning } => {
                 out.extend_from_slice(SENTINEL_HOLD.as_bytes());
                 out.push(b'\n');
-                out.extend_from_slice(warning.as_bytes());
+                out.extend_from_slice(warning);
                 out.push(b'\n');
+            }
+            Outcome::HelperError(err) => {
+                out.extend_from_slice(
+                    format!("LOOM-MERGE-EXEC HELPER-ERROR|{}\n", err.code).as_bytes(),
+                );
+                out.extend_from_slice(&err.message);
             }
         }
         out
@@ -258,17 +275,80 @@ pub fn is_required_status_check_response(bytes: &[u8]) -> bool {
         .any(|w| (w[0] == b'R' || w[0] == b'r') && &w[1..] == TAIL)
 }
 
-/// Matches `jq -r '.merged // false'` compared against `"true"`.
-#[must_use]
-pub fn json_is_merged(raw: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return false;
-    };
-    match v.get("merged") {
-        Some(Value::Bool(true)) => true,
-        Some(Value::String(s)) => s == "true",
-        _ => false,
+impl From<io::Error> for HelperError {
+    fn from(err: io::Error) -> Self {
+        Self {
+            code: 1,
+            message: format!("Merge helper failed: {err}\n").into_bytes(),
+        }
     }
+}
+
+// Feed the read-only text filter over stdin. A filter can reject malformed
+// input before consuming it or fill its output pipe before finishing its read.
+fn run_filter(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, HelperError> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let output = std::thread::scope(|scope| -> io::Result<Output> {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output()?;
+        let written = writer.join().expect("stdin writer");
+        if output.status.success() {
+            written?;
+        }
+        Ok(output)
+    })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(HelperError {
+            code: output.status.code().unwrap_or(1),
+            message: output.stderr,
+        })
+    }
+}
+
+/// Read the usual single forge object in-process. For other input, let the
+/// installed jq interpret its stream and preserve its exact error/status.
+/// jq versions differ on the exit code for malformed JSON.
+pub fn json_is_merged(raw: &str) -> Result<bool, HelperError> {
+    if let Ok(Value::Object(obj)) = serde_json::from_str(raw) {
+        return Ok(match obj.get("merged") {
+            Some(Value::Bool(true)) => true,
+            Some(Value::String(s)) => s.trim_end_matches('\n') == "true",
+            _ => false,
+        });
+    }
+    let output = run_filter(
+        Command::new("jq").args(["-r", ".merged // false"]),
+        format!("{raw}\n").as_bytes(),
+    )?;
+    Ok(output.strip_suffix(b"\n") == Some(b"true"))
+}
+
+// Bash substrings count bytes in C and characters in a multibyte locale.
+// A C-locale cut can split a code point, so the wire payload stays bytes.
+fn hold_warning(pr: &str, response: &[u8]) -> Result<Vec<u8>, HelperError> {
+    let mut warning =
+        format!("Merge held: PR #{pr} has a required status check the forge has not accepted: ")
+            .into_bytes();
+    if response.len() <= 300 || response.is_ascii() {
+        warning.extend_from_slice(&response[..response.len().min(300)]);
+    } else {
+        let snippet = run_filter(
+            Command::new("bash").args([
+                "-c",
+                r#"IFS= read -r -d '' response || :; printf '%s' "${response:0:300}""#,
+            ]),
+            response,
+        )?;
+        warning.extend(snippet);
+    }
+    Ok(warning)
 }
 
 /// Matches `jq -r '.head.sha // empty'`.
@@ -308,6 +388,15 @@ fn to_route_kind(kind: response::MergeResponseKind) -> merge_route::Kind {
 #[must_use]
 pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
     let mut records = Vec::new();
+    let outcome = merge_and_verify(inputs, host, &mut records).unwrap_or_else(Outcome::HelperError);
+    ExecutionResult { records, outcome }
+}
+
+fn merge_and_verify(
+    inputs: &Inputs,
+    host: &dyn Host,
+    records: &mut Vec<Record>,
+) -> Result<Outcome, HelperError> {
     let mut delay = inputs.initial_delay_secs;
 
     for attempt in 1..=inputs.max_retries {
@@ -323,7 +412,7 @@ pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
 
         // Check if it merged despite error (race condition).
         let recheck_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-        if json_is_merged(&recheck_json) {
+        if json_is_merged(&recheck_json)? {
             records.push(rec("WARNING", "Merge reported error but PR is merged (race condition)"));
             break;
         }
@@ -337,31 +426,18 @@ pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
             let current_sha = json_head_sha(&chr_json);
             let mut message = format!("PR #{}: ", inputs.pr_number).into_bytes();
             message.extend_from_slice(&call.response);
-            return ExecutionResult {
-                records,
-                outcome: Outcome::HeadMoved {
-                    stale_sha: inputs.precondition_sha.clone(),
-                    current_sha,
-                    message,
-                },
-            };
+            return Ok(Outcome::HeadMoved {
+                stale_sha: inputs.precondition_sha.clone(),
+                current_sha,
+                message,
+            });
         }
 
         // Required status check hold (#12063 slice 2): exit 5, re-queue later.
         if is_required_status_check_response(&call.response) {
-            let snippet: String = String::from_utf8_lossy(&call.response)
-                .chars()
-                .take(300)
-                .collect();
-            return ExecutionResult {
-                records,
-                outcome: Outcome::HeldRequiredCheck {
-                    warning: format!(
-                        "Merge held: PR #{} has a required status check the forge has not accepted: {snippet}",
-                        inputs.pr_number
-                    ),
-                },
-            };
+            return Ok(Outcome::HeldRequiredCheck {
+                warning: hold_warning(&inputs.pr_number, &call.response)?,
+            });
         }
 
         // Remaining routes: HTTP 405 await, stale-base retry with backoff, or terminal refusal.
@@ -386,7 +462,7 @@ pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
                     host.sleep_secs(wait as u64);
                 }
                 let recheck_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-                if json_is_merged(&recheck_json) {
+                if json_is_merged(&recheck_json)? {
                     records.push(rec("SUCCESS", merged));
                     break;
                 }
@@ -404,32 +480,26 @@ pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
                 delay = next_delay;
             }
             Route::Fail { message } => {
-                return ExecutionResult {
-                    records,
-                    outcome: Outcome::Failed { message },
-                };
+                return Ok(Outcome::Failed { message });
             }
         }
     }
 
     // Verify merge (with one retry after 2s on transient API error, #3547).
     let mut verify_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-    if !json_is_merged(&verify_json) {
+    if !json_is_merged(&verify_json)? {
         if inputs.verify_retry_delay_secs > 0 {
             host.sleep_secs(inputs.verify_retry_delay_secs as u64);
         }
         verify_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-        if !json_is_merged(&verify_json) {
-            return ExecutionResult {
-                records,
-                outcome: Outcome::Failed {
-                    message: format!(
-                        "Merge API call returned but PR #{} is not merged",
-                        inputs.pr_number
-                    )
-                    .into_bytes(),
-                },
-            };
+        if !json_is_merged(&verify_json)? {
+            return Ok(Outcome::Failed {
+                message: format!(
+                    "Merge API call returned but PR #{} is not merged",
+                    inputs.pr_number
+                )
+                .into_bytes(),
+            });
         }
     }
 
@@ -438,10 +508,7 @@ pub fn execute(inputs: &Inputs, host: &dyn Host) -> ExecutionResult {
         records.push(rec("MERGED_AT", &merged_at));
     }
     records.push(rec("SUCCESS", format!("PR #{} merged successfully", inputs.pr_number)));
-    ExecutionResult {
-        records,
-        outcome: Outcome::Merged { merged_at },
-    }
+    Ok(Outcome::Merged { merged_at })
 }
 
 /// Live host delegating forge I/O to `lib/forge-helpers.sh` so GitHub's #6752
@@ -522,7 +589,7 @@ impl Host for SystemHost {
     }
 
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String {
-        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_get_pr_nocache "$@""#;
+        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_get_pr_nocache "$@" || echo '{}'"#;
         match self
             .helper_cmd(script, &[repo, pr_number, &self.gh_cmd])
             .stdout(Stdio::piped())

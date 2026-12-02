@@ -91,12 +91,12 @@ fn required_status_check_pattern_matches_exact_ascii_cases() {
 
 #[test]
 fn json_extractors_match_jq_semantics() {
-    assert!(json_is_merged(r#"{"merged":true}"#));
-    assert!(json_is_merged(r#"{"merged":"true"}"#));
-    assert!(!json_is_merged(r#"{"merged":false}"#));
-    assert!(!json_is_merged(r#"{"merged":null}"#));
-    assert!(!json_is_merged("{}"));
-    assert!(!json_is_merged("not json"));
+    assert!(json_is_merged(r#"{"merged":true}"#).unwrap());
+    assert!(json_is_merged(r#"{"merged":"true"}"#).unwrap());
+    assert!(!json_is_merged(r#"{"merged":false}"#).unwrap());
+    assert!(!json_is_merged(r#"{"merged":null}"#).unwrap());
+    assert!(!json_is_merged("{}").unwrap());
+    assert!(json_is_merged("not json").is_err());
 
     assert_eq!(json_head_sha(r#"{"head":{"sha":"deadbeef"}}"#), "deadbeef");
     assert_eq!(json_head_sha(r#"{"head":{}}"#), "");
@@ -203,8 +203,8 @@ fn required_status_check_holds_exit_5_and_truncates_at_300_chars() {
         panic!("expected HeldRequiredCheck");
     };
     let prefix = "Merge held: PR #42 has a required status check the forge has not accepted: ";
-    let tail = warning.strip_prefix(prefix).unwrap();
-    assert_eq!(tail.chars().count(), 300);
+    let tail = warning.strip_prefix(prefix.as_bytes()).unwrap();
+    assert_eq!(tail.len(), 300);
     let wire = String::from_utf8(res.render_wire()).unwrap();
     assert!(wire.starts_with("LOOM-MERGE-EXEC HOLD\n"));
 }

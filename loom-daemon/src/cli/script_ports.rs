@@ -965,7 +965,7 @@ pub(crate) enum MergePrCommand {
     /// (`merge_pr::response`), routes retries in-process (`merge_pr::merge_route`),
     /// and verifies `.merged` twice. Emits `LEVEL<TAB>msg` records ending in a
     /// `LOOM-MERGE-EXEC ` sentinel, exiting 0 (merged), 1 (failed), 3 (head
-    /// moved), or 5 (required check hold) — see `cli::merge_pr_merge_exec`.
+    /// moved), 5 (required check hold), or the status of a failed text helper.
     MergeExec(super::merge_pr_merge_exec::MergeExecArgs),
 
     /// The per-attempt route of the synchronous merge-retry loop (#8191

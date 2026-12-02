@@ -290,21 +290,23 @@ Design decisions a later slice should know about:
 - **Unforgeable terminal sentinels.** Every pre-sentinel record is a controlled
   single-line template (`INFO`, `WARNING`, `SUCCESS`, `MERGED_AT`), followed by
   one terminal sentinel (`LOOM-MERGE-EXEC DONE` exit 0, `FAIL` exit 1,
-  `HEAD-MOVED|<stale>|<current>` exit 3, or `HOLD` exit 5) and any multi-line
+  `HEAD-MOVED|<stale>|<current>` exit 3, `HOLD` exit 5, or
+  `HELPER-ERROR|<code>` with the helper’s exit code) and any multi-line
   payload verbatim. A forge response containing `LOOM-MERGE-EXEC DONE` can only
   appear inside a terminal payload and can never be mistaken for success.
 - **Rollout-safe fallback.** `merge-pr.sh`'s `_execute_merge_and_verify` runs at
   top level (active `set -euo pipefail`, never inside `$(...)` or `||`). A
-  missing/older/muted daemon (no valid sentinel+rc pair) warns and falls back to
-  the shell loop; any recognized sentinel (0/1/3/5) never falls back. The
-  fallback loop stays in place until rollout completes and the final stub slice
-  removes it together with the remaining source-text greps.
+  read-only `merge-pr merge-exec --help` probe selects the shell loop if the
+  verb is unavailable. After dispatch, an incomplete result stops the attempt
+  because the daemon may already have sent the merge request.
+- **Unreadable merge state.** A malformed PR response ends the attempt at
+  that read. The shell receives jq’s diagnostic and exit status, including
+  when a recheck fails after waiting for a concurrent merge.
+- **Required-check warnings.** The response prefix keeps its original bytes.
+  Bash’s active locale determines the 300-character boundary.
 
-Suite: `loom-daemon/tests/merge_pr_merge_exec_differential.rs` compares
-`merge_exec::execute` byte-for-byte against the frozen retired shell fixture
-(`tests/fixtures/merge-pr-merge-exec-retired.sh`, `LC_ALL=C`, `compared ==
-corpus.len()`) across all 19 scenarios, drives the real compiled binary through
-the live `_execute_merge_and_verify` wrapper for every outcome (`0`/`1`/`3`/`5`,
-multi-line failure, sentinel spoof), and exercises the full 5-case version-skew
-matrix. `merge_pr_merge_route_differential.rs` and all retained
-`test-merge-pr-*.sh` suites remain green unchanged.
+The differential suite compares the Rust driver with the frozen shell loop
+under C and UTF-8 locales, including exit codes, diagnostic bytes and forge
+calls. Its wrapper tests drive the compiled binary and count merge requests
+when the verb is unavailable or its result is lost or inconsistent. See
+`loom-daemon/tests/merge_pr_merge_exec_differential.rs`.

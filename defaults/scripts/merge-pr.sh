@@ -857,7 +857,7 @@ _check_loom_pr_label
 # build-stampede guard (#8252). The refusal named neither the version nor the
 # roll command. That is what these markers and the hint below fix.
 #
-# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — no recognized LOOM-MERGE-EXEC sentinel falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
+# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
 # requires-daemon: merge-pr-refs >= 0.19.170   closing-reference analysis (#8191, landed in #8199)
 # requires-daemon: forge optional   --merge-method validation (#8845); command -v probes first, and any non-0/1 exit (older daemon lacking the subcommand, or a Gitea decline) falls back to the unvalidated request with a warning
 # The `merge-pr >=` floor above covers the whole subcommand group, including
@@ -1449,14 +1449,17 @@ fi
 # in-process (`merge_pr::response`), routes retries in-process
 # (`merge_pr::merge_route`), handles #5579/#5714 head moves (exit 3) and #12063
 # required-status-check holds (exit 5), and runs the #3547 two-attempt
-# verification in one process. Fails OPEN onto the fallback shell loop below
-# during rollout when a binary predates `merge-exec` (no `LOOM-MERGE-EXEC `
-# sentinel); once a recognized outcome sentinel arrives, it never falls back.
+# verification in one process. Choose the fallback before the first write.
+# Once merge-exec starts, a lost result cannot establish whether the PR merged.
 _execute_merge_and_verify() {
   local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}"
   local base=(merge-pr merge-exec --repo "$REPO_NWO" --pr "$PR_NUMBER" --precondition-sha "$MERGE_PRECONDITION_SHA" --merge-method "$REPO_MERGE_METHOD" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --forge-type "${FORGE_TYPE:-github}" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")
   local out="" rc=0 nl=$'\n' seen=false sentinel="" payload="" payload_started=false line level text
-  local pre_lines=()
+  local pre_lines=() help valid=true
+  if ! help="$("$bin" merge-pr merge-exec --help 2>/dev/null)" || [[ "$help" != *" merge-pr merge-exec [OPTIONS]"* ]]; then
+    warning "PR #$PR_NUMBER: 'merge-pr merge-exec' unavailable on '$bin'; falling back to the shell merge loop. $(_mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
+    return 0
+  fi
   out="$("$bin" "${base[@]}" 2>/dev/null)" || rc=$?
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$seen" == "true" ]]; then
@@ -1470,25 +1473,23 @@ _execute_merge_and_verify() {
     fi
     case "$line" in
       "LOOM-MERGE-EXEC DONE") seen=true; sentinel="DONE" ;;
+      "LOOM-MERGE-EXEC HELPER-ERROR|$rc") seen=true; sentinel="HELPER-ERROR" ;;
       "LOOM-MERGE-EXEC FAIL") seen=true; sentinel="FAIL" ;;
       "LOOM-MERGE-EXEC HOLD") seen=true; sentinel="HOLD" ;;
       "LOOM-MERGE-EXEC HEAD-MOVED|"*) seen=true; sentinel="$line" ;;
-      *) pre_lines+=("$line") ;;
+      INFO$'\t'*|WARNING$'\t'*|SUCCESS$'\t'*|MERGED_AT$'\t'*) pre_lines+=("$line") ;;
+      *) valid=false ;;
     esac
   done <<<"$out"
 
-  local matched=false
-  if [[ "$seen" == "true" ]]; then
-    if [[ $rc -eq 0 && "$sentinel" == "DONE" ]]; then matched=true
-    elif [[ $rc -eq 1 && "$sentinel" == "FAIL" ]]; then matched=true
-    elif [[ $rc -eq 5 && "$sentinel" == "HOLD" ]]; then matched=true
-    elif [[ $rc -eq 3 && "$sentinel" == "LOOM-MERGE-EXEC HEAD-MOVED|"* ]]; then matched=true
-    fi
-  fi
-
-  if [[ "$matched" != "true" ]]; then
-    warning "PR #$PR_NUMBER: 'merge-pr merge-exec' did not run ('$bin' exited $rc without a recognized LOOM-MERGE-EXEC sentinel); falling back to the shell merge loop. $(! declare -F _mp_daemon_roll_hint >/dev/null || _mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
-    return 0
+  case "$rc:$sentinel" in
+    0:DONE) [[ "$payload_started" == false ]] || valid=false ;;
+    1:FAIL|5:HOLD|3:"LOOM-MERGE-EXEC HEAD-MOVED|"*) [[ -n "$payload" ]] || valid=false ;;
+    *:HELPER-ERROR) [[ "$rc" != 0 && -n "$payload" ]] || valid=false ;;
+    *) valid=false ;;
+  esac
+  if [[ "$valid" != true ]]; then
+    error "PR #$PR_NUMBER: merge outcome is unknown ('$bin merge-pr merge-exec' exited $rc without a matching result). Check the PR's merge state before another attempt."
   fi
 
   local entry
@@ -1506,6 +1507,9 @@ _execute_merge_and_verify() {
   if [[ "$sentinel" == "DONE" ]]; then
     _MERGE_EXEC_HANDLED=true
     return 0
+  elif [[ "$sentinel" == "HELPER-ERROR" ]]; then
+    printf '%s\n' "$payload" >&2
+    exit "$rc"
   elif [[ "$sentinel" == "FAIL" ]]; then
     error "$payload"
   elif [[ "$sentinel" == "HOLD" ]]; then

@@ -8,17 +8,12 @@
 //! retries in-process (`merge_pr::merge_route`), and verifies the merge via
 //! two uncached PR reads. Writes single-line `LEVEL\ttext` records followed by
 //! one terminal sentinel (`LOOM-MERGE-EXEC DONE` / `FAIL` / `HEAD-MOVED|…` /
-//! `HOLD`) and exits `0`, `1`, `3`, or `5` matching `merge-pr.sh`'s exit-code
-//! contract.
+//! `HOLD` / `HELPER-ERROR|<code>`). A helper error carries its diagnostic and
+//! exit code, preserving the shell's behavior on malformed PR JSON.
 //!
-//! # Fail direction
-//!
-//! OPEN onto the retired shell merge loop during fleet rollout: any exit
-//! without a recognized `LOOM-MERGE-EXEC ` sentinel (missing binary, older
-//! daemon lacking `merge-exec`, muted exit 0) tells `merge-pr.sh` the verb did
-//! not run, so the script warns and runs its fallback shell loop (which still
-//! enforces the fail-closed `classify-response` verb). Once a real outcome
-//! sentinel arrives, `merge-pr.sh` never falls back.
+//! The shell probes this verb with `--help` before choosing the executor.
+//! After dispatch it stops on an unknown outcome because the forge may have
+//! received the merge request.
 
 use std::io::Write;
 
