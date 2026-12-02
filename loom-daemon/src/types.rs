@@ -1106,6 +1106,43 @@ fn default_sweep_runtime() -> String {
     "unknown".to_string()
 }
 
+/// Test-only constructor filling every field a scenario does not exercise
+/// with the values unit-test fixtures used to repeat one by one (#16523).
+///
+/// `#[cfg(test)]`-only on purpose: `SweepInfo` deliberately has no production
+/// `Default` impl, so every production constructor and the exhaustive
+/// `sweep_info_schema_snapshot` test stay compiler-checked, while adding a
+/// new optional field costs exactly one edit here instead of one per fixture.
+#[cfg(test)]
+impl SweepInfo {
+    pub(crate) fn test_fixture(
+        sweep_id: impl Into<String>,
+        kind: SweepKind,
+        pid: u32,
+        log_path: PathBuf,
+    ) -> Self {
+        Self {
+            sweep_id: sweep_id.into(),
+            kind,
+            pid,
+            pgid: None,
+            token_name: "unknown".into(),
+            runtime: "unknown".into(),
+            runtime_source: None,
+            log_path,
+            idempotency_key: None,
+            started_at: Utc::now(),
+            state: SweepState::Running,
+            latest_phase: None,
+            pr_number: None,
+            model: None,
+            effort: None,
+            depends_on: None,
+            repo: None,
+        }
+    }
+}
+
 // ========================================================================
 // Autonomous Daemon Status Types (Issue #3891 — follow-up to #3813 Phase D)
 // ========================================================================
