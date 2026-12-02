@@ -60,7 +60,7 @@ For `/loom:loom help <topic>`, explain that topic using the source below. For no
 | `roles` | Use the installed role list and descriptions in `.claude/commands/loom/help.md` and the requested role's `.loom/roles/<role>.md`. |
 | `commands` | Read `.claude/commands/loom/help.md` for the installed slash-command catalog and its arguments. |
 | `workflow` | Explain proposal, curation, approval, build, review, repair and merge from `.loom/docs/label-state-machine.md`. Include the guards for the requested transition. |
-| `daemon` | Use the operator commands above and `.loom/docs/daemon-reference.md` for registry, capacity, account selection and configured autonomous features. |
+| `daemon` | Use the operator commands above and `.loom/docs/daemon-reference.md` for registry, capacity and configured autonomous features. For account selection options, show `loom-daemon tokens select --help`. |
 | `sweep` | Use `.claude/commands/loom/sweep.md` for accepted issue/PR forms, dry run, in-session operation and backend selection. |
 | `worktrees` | Use `.loom/roles/builder-worktree.md` for issue worktrees, existing claims and safe reuse. |
 | `labels` | Use `.loom/docs/label-state-machine.md` for definitions and the role responsible for each transition. |
