@@ -1421,11 +1421,18 @@ fn exportable(mut record: TelemetryRecord) -> TelemetryRecord {
 /// across every invocation of the role — its last marker is this launch's
 /// only when the launch wrote one, and a static-path launch writes none, so
 /// the whole log's was an earlier tick's (#16403).
+///
+/// The marker is matched anchored at the start of a line (leading whitespace
+/// tolerated), like the sibling readers in `sweep_registry/crash_signals.rs`:
+/// a transcript line that merely *quotes* the marker mid-line (an agent
+/// echoing it, a `grep` result) is not one the launch wrote, and must not bill
+/// the tick `api` (#16422).
 fn region_records_metered_backstop(region: &str) -> bool {
+    let marker = crate::runtime_preference::PREFERENCE_LOG_MARKER.trim_end();
     region
         .lines()
         .rev()
-        .find(|line| line.contains("LOOM_RUNTIME_PREFERENCE"))
+        .find(|line| line.trim_start().starts_with(marker))
         .is_some_and(|line| line.contains(" backstop="))
 }
 

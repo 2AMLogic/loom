@@ -149,6 +149,45 @@ fn a_backstop_marker_outside_the_invocations_region_is_not_metered() {
     );
 }
 
+/// Issue #16422: the marker is read anchored at the start of a line. A
+/// transcript line that merely quotes `LOOM_RUNTIME_PREFERENCE … backstop=`
+/// mid-line inside the invocation's own region is not a marker the launch
+/// wrote, so it does not bill the tick `api`; a real marker line still does,
+/// with or without leading whitespace, and a marker without a `backstop=`
+/// token is not metered.
+#[test]
+fn a_mid_line_echo_of_the_backstop_marker_is_not_metered() {
+    use crate::role_tick_telemetry::LaunchOutput;
+    let metered = |child_output: &str| {
+        LaunchOutput::read(Some(&own_invocation(child_output))).metered_backstop
+    };
+    let echo =
+        "agent: saw `# LOOM_RUNTIME_PREFERENCE order=claude tap=x backstop=1/4` in the log\n";
+    assert!(!metered(echo), "a mid-line echo is not a marker line");
+    assert!(
+        !metered(&format!("$ grep PREFERENCE log\nlog:{}", BACKSTOP_MARKER)),
+        "a prefixed (grep-style) copy is not a marker line"
+    );
+
+    assert!(metered(BACKSTOP_MARKER), "a column-0 marker line still bills api");
+    assert!(
+        metered(&format!("  {BACKSTOP_MARKER}")),
+        "a marker line with leading whitespace still matches"
+    );
+    assert!(
+        metered(&format!("{echo}{BACKSTOP_MARKER}")),
+        "a real marker after an echo still bills api"
+    );
+    assert!(
+        metered(&format!("{BACKSTOP_MARKER}{echo}")),
+        "a later echo is skipped, so the real marker before it is the one read"
+    );
+    assert!(
+        !metered("# LOOM_RUNTIME_PREFERENCE order=claude,codex tier=1 source=preference\n"),
+        "a marker line with no backstop= token is not metered"
+    );
+}
+
 #[test]
 fn a_plain_claude_tick_is_subscription_and_a_launch_record_wins() {
     let claude = crate::role_tick_telemetry::tick_llm_billing(None, None, None, false);
