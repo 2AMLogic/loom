@@ -2378,10 +2378,11 @@ the same fields and `retired_removed`.
 A **removal** lands on the strict proof only as a retirement the installer
 itself makes (#16535), and only for the Loom kind. `resync-installed.sh`'s
 `remove_retired_files` deletes a path when `defaults/.loom-retired.list` names
-it, so a `removed` file is admitted when all of these hold: the list **at the
-tag** names its path (`commands/loom/<f>` for `.claude/commands/loom/<f>`, the
-report-relative form); its `defaults/` counterpart is gone at the tag; and the
-PR **base** held a **regular file** there (git mode `100644` or `100755`, read
+it. The proof requires an entry in the list **at the tag** that resolves to
+the exact installed destination (for example,
+`commands/loom/<f>` maps to `.claude/commands/loom/<f>`). A complete Git tree
+listing at the tag must confirm the absence of its `defaults/` counterpart,
+and the PR **base** must have held a **regular file** at the destination (git mode `100644` or `100755`, read
 from the tree — the contents API follows a symlink and calls it a file).
 Everything else refuses, fail closed: a path the list does not name, a
 counterpart still at the tag, a list that is absent or unreadable at the tag, a
@@ -2394,8 +2395,9 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` holds, as every pinned path does. The merge
-comment lists each admitted removal as an exception to the byte-identical
+pinned in `.loom/resync-ignore` holds, as every pinned path does. A verified
+kept-set retirement can be the PR's only change. The merge comment lists
+each admitted removal as an exception to the byte-identical
 claim and says what proved it instead; a removal is never a `path: sha`
 record line, and `forge resync-waiver --strict` prints it as
 `RESYNC_WAIVER_REMOVED=<path>`. The non-strict (Champion) proof is unchanged:

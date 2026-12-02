@@ -159,21 +159,23 @@ impl Source for Gh<'_> {
     }
 
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
-        let got = self.json(
+        let v = self.json(
             "resync_waiver.upstream_blob",
             &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
-        );
-        // Absent is `None`, as the trait promises and the other reads already
-        // do: a retirement's counterpart is *expected* to be gone (#16535),
-        // and for an added or modified file the caller refuses it all the same.
-        let v = match got {
-            Ok(v) => v,
-            Err(e) if e.contains("404") || e.contains("Not Found") => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        )?;
         Ok((v["type"].as_str() == Some("file"))
             .then(|| v["sha"].as_str().map(str::to_string))
             .flatten())
+    }
+
+    fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String> {
+        tree_mode(path, tag, |tree| {
+            self.json(
+                "resync_waiver.upstream_exists",
+                &format!("repos/{}/git/trees/{tree}", kind.upstream()),
+            )
+        })
+        .map(|mode| mode.is_some())
     }
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
@@ -234,49 +236,58 @@ impl Source for Gh<'_> {
     /// commit's own tree is the root; each directory on the way down is one
     /// listing, so a removal costs `1 + depth` small reads.
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
-        let mut parts = path.split('/');
-        let name = parts
-            .next_back()
-            .filter(|n| !n.is_empty())
-            .ok_or("empty path")?;
-        let mut tree = sha.to_string();
-        for dir in parts {
-            let listing = self
-                .json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))?;
-            match tree_entry(&listing, dir)? {
-                Some(e) if e["type"] == "tree" => {
-                    tree = e["sha"]
-                        .as_str()
-                        .ok_or("tree entry without sha")?
-                        .to_string();
-                }
-                // A file or symlink where a directory was expected.
-                Some(_) => return Ok(None),
-                None => return Ok(None),
-            }
-        }
-        let listing =
-            self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))?;
-        match tree_entry(&listing, name)? {
-            None => Ok(None),
-            Some(e) => Ok(Some(
-                e["mode"]
-                    .as_str()
-                    .ok_or("tree entry without mode")?
-                    .to_string(),
-            )),
-        }
+        tree_mode(path, sha, |tree| {
+            self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))
+        })
     }
 }
 
-/// One entry of a `git/trees` listing by path; `None` when no entry has it.
-/// A listing without a `tree` array is `Err`: the proof must not read a
-/// malformed answer as absence.
-fn tree_entry<'a>(listing: &'a Value, path: &str) -> Result<Option<&'a Value>, String> {
-    let entries = listing["tree"]
-        .as_array()
-        .ok_or("tree listing without entries")?;
-    Ok(entries.iter().find(|e| e["path"] == path))
+/// Follow the tagged or base tree one directory at a time. Only a complete
+/// listing that omits the next path component proves absence. In particular,
+/// an HTTP 404 for the tree itself tells us nothing about its entries.
+fn tree_mode(
+    path: &str,
+    root: &str,
+    mut read_tree: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        truncated: bool,
+        tree: Vec<Entry>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        path: String,
+        mode: String,
+        #[serde(rename = "type")]
+        kind: String,
+        sha: String,
+    }
+
+    let mut tree = root.to_string();
+    let mut parts = path.split('/').peekable();
+    while let Some(name) = parts.next() {
+        if name.is_empty() {
+            return Err("empty tree path component".into());
+        }
+        let listing: Listing =
+            serde_json::from_value(read_tree(&tree)?).map_err(|e| e.to_string())?;
+        if listing.truncated {
+            return Err("incomplete git tree listing".into());
+        }
+        let Some(entry) = listing.tree.into_iter().find(|e| e.path == name) else {
+            return Ok(None);
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(entry.mode));
+        }
+        if entry.kind != "tree" || entry.sha.is_empty() {
+            return Err(format!("cannot traverse tree entry {name}"));
+        }
+        tree = entry.sha;
+    }
+    Err("empty tree path".into())
 }
 
 impl Landing for Gh<'_> {
@@ -475,5 +486,55 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             eprintln!("{why}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tree_mode;
+    use serde_json::json;
+
+    #[test]
+    fn release_tree_distinguishes_a_missing_path_from_any_present_entry() {
+        let root = json!({"truncated": false, "tree": [
+            {"path": "defaults", "type": "tree", "mode": "040000", "sha": "subtree"}
+        ]});
+        let payload = json!({"truncated": false, "tree": [
+            {"path": "scripts", "type": "tree", "mode": "040000", "sha": "scripts-tree"},
+            {"path": "file", "type": "blob", "mode": "100644", "sha": "blob"},
+            {"path": "link", "type": "blob", "mode": "120000", "sha": "symlink"},
+            {"path": "submodule", "type": "commit", "mode": "160000", "sha": "commit"}
+        ]});
+        for (path, expected) in [
+            ("defaults/absent", None),
+            ("missing/ancestor/leaf", None),
+            ("defaults/scripts", Some("040000")),
+            ("defaults/file", Some("100644")),
+            ("defaults/link", Some("120000")),
+            ("defaults/submodule", Some("160000")),
+        ] {
+            let mode = tree_mode(path, "v1.2.3", |tree| match tree {
+                "v1.2.3" => Ok(root.clone()),
+                "subtree" => Ok(payload.clone()),
+                _ => Err(format!("unexpected tree {tree}")),
+            })
+            .unwrap();
+            assert_eq!(mode.as_deref(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn incomplete_malformed_and_failed_tree_reads_cannot_prove_absence() {
+        for listing in [
+            json!([]),
+            json!({}),
+            json!({"tree": []}),
+            json!({"truncated": true, "tree": []}),
+            json!({"truncated": false, "tree": [{"path": "old", "mode": "100644", "sha": "blob"}]}),
+            json!({"truncated": false, "tree": [{"path": "old", "mode": "100644", "type": "blob"}]}),
+        ] {
+            assert!(tree_mode("old", "tag", |_| Ok(listing.clone())).is_err(), "{listing}");
+        }
+        assert!(tree_mode("old", "tag", |_| Err("HTTP 404".into())).is_err());
     }
 }

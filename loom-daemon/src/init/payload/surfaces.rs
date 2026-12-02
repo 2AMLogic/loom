@@ -712,6 +712,11 @@ pub(super) fn retired_entries(list: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty())
 }
 
+/// Exact installed paths eligible for the retired-payload sweep.
+pub(crate) fn retired_targets(list: &str) -> impl Iterator<Item = String> + '_ {
+    retired_entries(list).filter_map(retired_target)
+}
+
 /// The retired-payload sweep: remove from staging every path the release
 /// lists as retired, whether or not `installed_files` ever recorded it. The
 /// diff then reports it removed, unless it is pinned or a symlink (neither is
@@ -723,7 +728,7 @@ fn sweep_retired(defaults: &Path, stage: &Path, shipped: &BTreeSet<String>) -> R
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("read {RETIRED_LIST}: {e}")),
     };
-    for target in retired_entries(&list).filter_map(retired_target) {
+    for target in retired_targets(&list) {
         if shipped.contains(&target) {
             continue;
         }
