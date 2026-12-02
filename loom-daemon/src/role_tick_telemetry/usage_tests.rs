@@ -60,20 +60,30 @@ fn execution_usage_is_journalled_under_the_tick_root_in_the_tick_journal() {
     }
 }
 
+/// One invocation's own lines as the runner reads them back off the per-role
+/// log: the header, then what the child wrote after it.
+fn own_invocation(child_output: &str) -> String {
+    format!(
+        "\n==== loom-daemon role_runner: 2026-12-01T04:14:46Z ====\n{}claude\n{child_output}",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER,
+    )
+}
+
+/// The `# LOOM_RUNTIME_PREFERENCE` marker of a preference walk that fell
+/// through to a governed metered tap (#8555), as the child writes it into its
+/// launch's own lines.
+const BACKSTOP_MARKER: &str =
+    "# LOOM_RUNTIME_PREFERENCE order=claude,codex tier=2 tap=claude:cerebras source=preference backstop=1/4\n";
+
 #[test]
 fn a_metered_backstop_tick_is_api_billed_on_execution_usage() {
-    let tmp = tempfile::tempdir().unwrap();
-    let log = tmp.path().join("role-judge.log");
-    std::fs::write(
-        &log,
-        "# LOOM_RUNTIME_PREFERENCE order=claude,codex tier=2 tap=claude:cerebras source=preference backstop=1/4\n",
-    )
-    .unwrap();
+    use crate::role_tick_telemetry::LaunchOutput;
+    let output = LaunchOutput::read(Some(&own_invocation(BACKSTOP_MARKER)));
     let billing = crate::role_tick_telemetry::tick_llm_billing(
         None,
         None,
         Some("claude:quick-cerebras"),
-        &log,
+        output.metered_backstop,
     );
     assert_eq!(billing.billing, "api");
     assert_eq!(billing.credential_kind.as_deref(), Some("api-key"));
@@ -97,14 +107,54 @@ fn a_metered_backstop_tick_is_api_billed_on_execution_usage() {
     }
 }
 
+/// Issue #16403: the metered-backstop marker is read off the invocation's OWN
+/// region, which is all the reader is ever handed — the per-role log's earlier
+/// markers never reach it. A static-path launch writes no marker and is billed
+/// `subscription`/`oauth-pool`; the worked case of an earlier metered-backstop
+/// tick in the same log is `tests.rs`'s
+/// `a_claude_tick_after_a_metered_backstop_one_is_subscription_billed`.
 #[test]
-fn a_plain_claude_tick_is_subscription_and_a_launch_record_wins() {
-    let tmp = tempfile::tempdir().unwrap();
-    let log = tmp.path().join("missing.log");
-    let claude = crate::role_tick_telemetry::tick_llm_billing(None, None, None, &log);
+fn a_static_path_launch_writes_no_marker_and_is_subscription_billed() {
+    use crate::role_tick_telemetry::LaunchOutput;
+    let output = LaunchOutput::read(Some(&own_invocation("done\n")));
+    assert!(!output.metered_backstop, "a static-path launch writes no marker");
+    assert!(!LaunchOutput::read(None).metered_backstop, "nothing read, nothing metered");
+
+    let claude =
+        crate::role_tick_telemetry::tick_llm_billing(None, None, None, output.metered_backstop);
     assert_eq!(claude.billing, "subscription");
     assert_eq!(claude.credential_kind.as_deref(), Some("oauth-pool"));
-    let codex = crate::role_tick_telemetry::tick_llm_billing(None, Some("codex"), None, &log);
+    let unreadable = crate::role_tick_telemetry::tick_llm_billing(None, None, None, false);
+    assert_eq!(unreadable.billing, "subscription", "an unreadable log defaults to not metered");
+}
+
+/// Issue #16403 edge cases: no run header at all (pre-launch notes only) is
+/// not metered, and a marker under a LATER quoted header is not this
+/// invocation's — the region ends at the next header, like its session ids.
+#[test]
+fn a_backstop_marker_outside_the_invocations_region_is_not_metered() {
+    use crate::role_tick_telemetry::LaunchOutput;
+    let notes = format!("{}session id: 11111111-2222-3333-4444-555555555555\n", BACKSTOP_MARKER);
+    assert!(
+        !LaunchOutput::read(Some(&notes)).metered_backstop,
+        "no header, no invocation, no marker"
+    );
+    let quoted = format!(
+        "{}quoted: ==== loom-daemon role_runner: other ====\n{BACKSTOP_MARKER}",
+        own_invocation("done\n")
+    );
+    assert!(
+        !LaunchOutput::read(Some(&quoted)).metered_backstop,
+        "a later quoted header's marker belongs to that body, not this invocation"
+    );
+}
+
+#[test]
+fn a_plain_claude_tick_is_subscription_and_a_launch_record_wins() {
+    let claude = crate::role_tick_telemetry::tick_llm_billing(None, None, None, false);
+    assert_eq!(claude.billing, "subscription");
+    assert_eq!(claude.credential_kind.as_deref(), Some("oauth-pool"));
+    let codex = crate::role_tick_telemetry::tick_llm_billing(None, Some("codex"), None, false);
     assert_eq!(codex.credential_kind.as_deref(), Some("chatgpt-seat"));
     let record = crate::launch_record::RuntimeAttribution {
         runtime: "pi".into(),
@@ -114,7 +164,7 @@ fn a_plain_claude_tick_is_subscription_and_a_launch_record_wins() {
         llm_billing: Some("subscription".into()),
         llm_credential_kind: Some("api-key".into()),
     };
-    let zai = crate::role_tick_telemetry::tick_llm_billing(Some(&record), None, None, &log);
+    let zai = crate::role_tick_telemetry::tick_llm_billing(Some(&record), None, None, true);
     assert_eq!(zai.billing, "subscription");
     assert_eq!(zai.profile.as_deref(), Some("zai-flash"));
 }
