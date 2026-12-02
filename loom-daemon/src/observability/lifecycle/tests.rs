@@ -444,6 +444,40 @@ fn spawn_budget_attributes_require_integers_of_at_least_one() {
     assert!(!half.contains_key("loom.host.sweeps_in_flight"));
 }
 
+/// #15013's window at the registry's own child spawn (#16375). [`spawn_child`]
+/// runs `spawn_bin` — a `spawn-claude.sh` a sibling test thread may just have
+/// written — and under plain `cargo test` the kernel refuses to `exec` an
+/// inode that still has writers, which surfaced as a bare `command.spawn()`
+/// failing `ExecutableFileBusy`. Holding the script open for writing stands in
+/// for that sibling's copy of the write fd; the spawn must wait it out, not
+/// report the execution as `spawn_failed`.
+#[test]
+fn spawn_child_waits_out_a_fixture_still_open_for_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("spawn-me.sh");
+    crate::exec_test_support::write_executable(&script, "#!/bin/sh\nexit 0\n");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+    crate::exec_test_support::reset_refused_execs();
+
+    let spawned = spawn_child(&mut Command::new(&script), tmp.path(), "witness");
+    releaser.join().unwrap();
+
+    let mut child =
+        spawned.expect("a script a sibling is still writing must be waited for, not refused");
+    assert!(child.wait().unwrap().success());
+    assert!(
+        crate::exec_test_support::take_refused_execs() >= 1,
+        "the spawn was never refused, so no wait was exercised"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // #9420: loom.attempt.worked — the dwell-conditioning flag
 // ---------------------------------------------------------------------------
