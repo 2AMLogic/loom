@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **PR #16505**: fix: skip older resync pushes when a newer PR is open
+- **Issue #16501** (closed): Resync lane: a lagging host can open a lower-version resync PR while a higher-version one is already open, and nothing closes it
+- **PR #16499**: fix: prove installer hook wiring in the versionless resync review classifier
+- **Issue #16491** (closed): Recognize verified installer hook wiring in the versionless resync review proof
 - **Issue #16490** (closed): Consolidate the duplicate default-branch ladder and five local symbolic-ref probes
 - **PR #16498**: refactor: share one default-branch resolver and remote-HEAD probe
 - **Issue #16494** (closed): test-gh-cached.sh: noexec TMPDIR lets stubbed gh calls reach the real gh (writes real comments/workflow runs)
