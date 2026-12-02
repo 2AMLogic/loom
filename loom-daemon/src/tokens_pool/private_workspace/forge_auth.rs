@@ -306,10 +306,11 @@ pub(crate) enum WriterState {
     },
     /// A matched directory's sidecar proves its token expired, and no token
     /// was read from any fresher one — the state a launch refuses as
-    /// expired.
+    /// expired. Each directory carries its own credential, `None` only if
+    /// `hosts.yml` vanished between the lookup and the report.
     Expired {
-        passed_over: Vec<(PathBuf, Source)>,
-        credentials: Vec<crate::credential_preflight::PublishedCredential>,
+        passed_over:
+            Vec<(PathBuf, Source, Option<crate::credential_preflight::PublishedCredential>)>,
     },
     /// No directory matched the owner: no writer was published for it.
     None,
@@ -393,10 +394,10 @@ impl WriterView {
                         .map_or_else(|| "age and expiry unknown".to_owned(), |c| c.describe())
                 )
             }
-            WriterState::Expired { passed_over, .. } => {
+            WriterState::Expired { passed_over } => {
                 let named: Vec<String> = passed_over
                     .iter()
-                    .map(|(dir, _)| dir.display().to_string())
+                    .map(|(dir, _, _)| dir.display().to_string())
                     .collect();
                 format!(
                     "every published writer is expired ({}); no fresher one was found",
@@ -436,18 +437,13 @@ impl WriterView {
             object["source"] = json!(source.as_str());
             object["credential"] = credential.map_or(serde_json::Value::Null, credential_json);
         }
-        if let WriterState::Expired {
-            passed_over,
-            credentials,
-        } = &self.state
-        {
+        if let WriterState::Expired { passed_over } = &self.state {
             object["passedOver"] = json!(passed_over
                 .iter()
-                .zip(credentials)
-                .map(|((dir, source), credential)| json!({
+                .map(|(dir, source, credential)| json!({
                     "dir": dir.display().to_string(),
                     "source": source.as_str(),
-                    "credential": credential_json(credential),
+                    "credential": credential.as_ref().map_or(serde_json::Value::Null, credential_json),
                 }))
                 .collect::<Vec<_>>());
         }
@@ -538,14 +534,12 @@ pub(crate) fn writer_view(
         daemon_root,
     );
     let state = if auth.expired {
-        let credentials = auth
-            .expired_dirs
-            .iter()
-            .filter_map(|(dir, _)| creds::published_credential(dir, now))
-            .collect();
         WriterState::Expired {
-            passed_over: auth.expired_dirs.clone(),
-            credentials,
+            passed_over: auth
+                .expired_dirs
+                .iter()
+                .map(|(dir, source)| (dir.clone(), *source, creds::published_credential(dir, now)))
+                .collect(),
         }
     } else if let Some((dir, source)) = &auth.chosen {
         let credential = creds::published_credential(dir, now);
@@ -2008,6 +2002,66 @@ mod tests {
             view.to_json()["passedOver"][0]["source"],
             "the owner's App directory under the primary root"
         );
+
+        // Two expired candidates: each entry carries its own directory's
+        // credential, never its neighbour's (#15124). The workspace copy was
+        // published last, so it is passed over first.
+        let newer = owner_dir(seat.path(), "acme-14936", Some("2020-01-01T00:00:00Z"));
+        stamp_hosts_yml(&expired, published + minutes(10));
+        stamp_hosts_yml(&newer, published + minutes(20));
+        let view = writer_view(
+            seat.path(),
+            Some(repo),
+            &none,
+            &read,
+            Some(primary.path()),
+            &down,
+            published + minutes(30),
+        );
+        let WriterState::Expired { passed_over } = &view.state else {
+            panic!("every published writer expired: {:?}", view.state);
+        };
+        assert_eq!(passed_over.len(), 2, "{view:?}");
+        let json = view.to_json();
+        assert_eq!(json["passedOver"][0]["dir"], newer.display().to_string());
+        assert_eq!(
+            json["passedOver"][0]["source"],
+            "the owner's App directory under this workspace"
+        );
+        assert_eq!(json["passedOver"][0]["credential"]["ageSeconds"], 600);
+        assert_eq!(json["passedOver"][1]["dir"], expired.display().to_string());
+        assert_eq!(
+            json["passedOver"][1]["source"],
+            "the owner's App directory under the primary root"
+        );
+        assert_eq!(json["passedOver"][1]["credential"]["ageSeconds"], 1200);
+
+        // The first candidate's `hosts.yml` vanished between the lookup and
+        // the report (a concurrent refresh replacing the directory), so its
+        // credential is unreadable: the entry stays, paired with `null`, and
+        // the second entry keeps its own credential (#15124).
+        let kept =
+            crate::credential_preflight::published_credential(&expired, published + minutes(30))
+                .unwrap();
+        let view = WriterView {
+            repository: Some(repo.to_owned()),
+            owner: Some("acme-14936".to_owned()),
+            primary_root: Some(primary.path().to_path_buf()),
+            primary_root_source: "LOOM_MACHINE_CHECKOUT",
+            state: WriterState::Expired {
+                passed_over: vec![
+                    (newer.clone(), Source::WorkspaceOwner, None),
+                    (expired.clone(), Source::PrimaryOwner, Some(kept)),
+                ],
+            },
+        };
+        let json = view.to_json();
+        assert_eq!(json["passedOver"].as_array().map(Vec::len), Some(2), "{json}");
+        assert_eq!(json["passedOver"][0]["dir"], newer.display().to_string());
+        assert_eq!(json["passedOver"][0]["credential"], serde_json::Value::Null);
+        assert_eq!(json["passedOver"][1]["dir"], expired.display().to_string());
+        assert_eq!(json["passedOver"][1]["credential"]["ageSeconds"], 1200);
+        std::fs::remove_dir_all(&newer).unwrap();
 
         // No writer published: the owner and the root looked under are named.
         std::fs::remove_dir_all(&expired).unwrap();

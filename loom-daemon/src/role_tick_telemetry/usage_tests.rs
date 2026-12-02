@@ -200,3 +200,50 @@ fn launch_output_reads_ids_and_evidence_from_the_invocations_own_lines() {
     let notes = format!("session id: {BANNER}\n{}\n", r#"{"type":"server_connected"}"#);
     assert_eq!(LaunchOutput::read(Some(&notes)), LaunchOutput::default());
 }
+
+/// Issue #16307: the launch record and the resolved-runtime marker are read
+/// off the invocation's own lines too, by the same rule — so a Claude
+/// invocation's say `runtime=claude` and carry no record, and a later quoted
+/// header's record is not this invocation's.
+#[test]
+fn launch_output_reads_the_launch_record_and_marker_from_the_invocations_own_lines() {
+    use crate::launch_record::RuntimeAttribution;
+    use crate::role_tick_telemetry::LaunchOutput;
+    const HEADER: &str = "\n==== loom-daemon role_runner: champion ====\n";
+    const MARKER: &str = "# LOOM_RUNTIME_RESOLVED runtime=opencode\n";
+    const RECORD: &str = concat!(
+        "# LOOM_LAUNCH {\"schema\":1,\"runtime\":\"opencode\",\"provider\":\"zai\",",
+        "\"model\":\"glm-5.4\",\"profile\":\"zai-full\",\"llmBilling\":\"subscription\"}\n",
+    );
+    let opencode = RuntimeAttribution {
+        runtime: "opencode".into(),
+        provider: Some("zai".into()),
+        model: Some("glm-5.4".into()),
+        profile: Some("zai-full".into()),
+        llm_billing: Some("subscription".into()),
+        llm_credential_kind: None,
+    };
+
+    let native = LaunchOutput::read(Some(&format!("{HEADER}{MARKER}{RECORD}stream\n")));
+    assert_eq!(native.launch.as_ref(), Some(&opencode));
+    assert_eq!(native.resolved_runtime.as_deref(), Some("opencode"));
+
+    // A Claude invocation: its own marker, and no record to borrow.
+    let claude = LaunchOutput::read(Some(&format!(
+        "{HEADER}# LOOM_RUNTIME_RESOLVED runtime=claude\ndone\n"
+    )));
+    assert_eq!(claude.launch, None);
+    assert_eq!(claude.resolved_runtime.as_deref(), Some("claude"));
+
+    // A quoted later header and its record are not this invocation's.
+    let quoted = LaunchOutput::read(Some(&format!(
+        "{HEADER}# LOOM_RUNTIME_RESOLVED runtime=claude\n\
+         quoted: ==== loom-daemon role_runner: prior ====\n{MARKER}{RECORD}"
+    )));
+    assert_eq!(quoted.launch, None);
+    assert_eq!(quoted.resolved_runtime.as_deref(), Some("claude"));
+
+    // Nothing read: nothing claimed.
+    assert_eq!(LaunchOutput::read(None).launch, None);
+    assert_eq!(LaunchOutput::read(None).resolved_runtime, None);
+}
