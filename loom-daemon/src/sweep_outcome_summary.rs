@@ -22,20 +22,21 @@
 //! name (`real_failure_rate`, spawn deaths removed) precisely so the two can
 //! never be mistaken for each other.
 //!
-//! # Three fields this wants that the record does not carry yet
+//! # Two fields with a fallback, and one the record does not carry yet
 //!
-//! Each has a fallback and a single swap point, so the follow-up issues are
-//! one-line changes here:
+//! Each states its fallback in one place; only the third still has a swap
+//! point, so its follow-up issue is a one-line change here:
 //!
-//! * **`failure_class`** (#8056 item 1) — not on
-//!   [`crate::telemetry::SweepOutcomeRecord`] yet. [`failure_class`] reads the
-//!   forward-compatible `config["failure_class"]` key first, then falls back
-//!   to a `sweep_id` join against the sibling `sweep-outcomes.jsonl`
-//!   (`death_class` / `crash_classification`) and to the `< 60 s` heuristic.
-//! * **`doctor_cycles`** (#8056) — [`doctor_engaged`] reads
-//!   `config["doctor_cycles"]` first, then falls back to scanning
-//!   `phase_durations` for a `doctor` phase. The column is an approximation
-//!   until then and says so.
+//! * **`failure_class`** — [`failure_class`] reads the typed top-level
+//!   [`SweepOutcomeRecord::failure_class`] (#8056) first, then falls back to
+//!   a `sweep_id` join against the sibling `sweep-outcomes.jsonl`
+//!   (`death_class` / `crash_classification`) for a record that carries none,
+//!   and to the `< 60 s` heuristic.
+//! * **`doctor_cycles`** — [`doctor_engaged`] reads the typed top-level
+//!   [`SweepOutcomeRecord::doctor_cycles`] (#8056, re-sourced by #8222 from
+//!   the forge label timeline): a positive count is engaged; a zero count and
+//!   an unread timeline (`None`) are not. The sampled `phase_durations` are
+//!   no longer consulted, and the footer states the definition.
 //! * **`experiment_arm`** (#8055) — [`resolve_arm`] prefers an explicit
 //!   `config["experiment_arm"]`/`config["experiment_id"]` stamp, falls back to
 //!   the *inferred* `config["arm"]` (marked [`ArmSource::Inferred`] in every
@@ -114,16 +115,6 @@ pub const EXPLICIT_ARM_KEYS: &[&str] = &["experiment_arm", "experiment_id"];
 /// The config key carrying the **inferred** arm
 /// (`sweep_registry::outcome_journal` derives it from the dispatched model).
 pub const INFERRED_ARM_KEY: &str = "arm";
-
-/// Forward-compatible config key for #8056's `failure_class`. Read before the
-/// sibling-journal join so this command needs no change when the real field
-/// lands — only the one-line swap to `record.failure_class` in
-/// [`failure_class`].
-pub const FAILURE_CLASS_KEY: &str = "failure_class";
-
-/// Forward-compatible config key for #8056's `doctor_cycles`, read before the
-/// `phase_durations` scan in [`doctor_engaged`].
-pub const DOCTOR_CYCLES_KEY: &str = "doctor_cycles";
 
 /// The `unknown` bucket label. Records with no groupable value land here;
 /// nothing is ever dropped for want of a group.
@@ -321,8 +312,9 @@ pub fn collect_records(workspace_root: &Path) -> Vec<SummaryRecord> {
 }
 
 /// A `sweep_id` -> death/crash classification index built from the **sibling**
-/// `sweep-outcomes.jsonl` journal, which is where the class strings live until
-/// #8056 puts `failure_class` on the telemetry record itself.
+/// `sweep-outcomes.jsonl` journal — the fallback for a record whose top-level
+/// `failure_class` is missing or blank (a row written before #8056, or a
+/// terminal transition no classifier labelled).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnDeathIndex {
     classes: BTreeMap<String, Vec<String>>,
@@ -380,18 +372,17 @@ pub fn is_spawn_death_class(class: &str) -> bool {
 
 /// The record's failure class, once one is knowable.
 ///
-/// **Single swap point for #8056**: when `failure_class` becomes a real field
-/// on [`SweepOutcomeRecord`], the first branch becomes
-/// `record.failure_class.as_deref()` and everything else here is unchanged.
+/// The typed top-level [`SweepOutcomeRecord::failure_class`] (#8056) wins
+/// whenever it is nonblank; otherwise the classes come from the sibling
+/// journal through `index`.
 #[must_use]
 pub fn failure_class<'a>(
     record: &'a SweepOutcomeRecord,
     index: &'a SpawnDeathIndex,
 ) -> Vec<&'a str> {
     if let Some(class) = record
-        .config
-        .get(FAILURE_CLASS_KEY)
-        .map(String::as_str)
+        .failure_class
+        .as_deref()
         .filter(|c| !c.trim().is_empty())
     {
         return vec![class];
@@ -441,24 +432,16 @@ pub fn spawn_death_reason(
     None
 }
 
-/// Whether the sweep engaged the Doctor phase.
+/// Whether the sweep completed a Doctor cycle.
 ///
-/// **Single swap point for #8056's `doctor_cycles`**: the config key is read
-/// first, so this becomes `record.doctor_cycles > 0` in one line when the
-/// real field lands. Until then it is the `phase_durations` approximation the
-/// ask specifies — a sweep whose Doctor phase ran entirely inside one reaper
-/// sampling gap can be missed.
+/// Reads the certified top-level `doctor_cycles` (#8056, re-sourced by #8222
+/// from the forge label timeline), never the sampled `phase_durations`: a
+/// positive count is engaged, and both `Some(0)` and an unread timeline
+/// (`None`) are not. An omitted count stays unknown in the record; it is
+/// simply not counted as engaged.
 #[must_use]
 pub fn doctor_engaged(record: &SweepOutcomeRecord) -> bool {
-    if let Some(raw) = record.config.get(DOCTOR_CYCLES_KEY) {
-        if let Ok(cycles) = raw.trim().parse::<u64>() {
-            return cycles > 0;
-        }
-    }
-    record
-        .phase_durations
-        .iter()
-        .any(|p| p.phase.eq_ignore_ascii_case("doctor"))
+    record.doctor_cycles.is_some_and(|cycles| cycles > 0)
 }
 
 /// Cost-weight one record's `tokens_by_model` through [`RATE_CARD_ID`].
@@ -788,8 +771,9 @@ pub struct GroupRow {
     /// 75th-percentile `total_duration_sec` over successes only (nearest-rank).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p75_success_duration_sec: Option<i64>,
-    /// Fraction of the group's sweeps that engaged Doctor. Approximate until
-    /// #8056 — see [`doctor_engaged`].
+    /// Fraction of the group's sweeps that completed at least one Doctor
+    /// cycle (`doctor_cycles > 0`). A zero or unread count is not engaged —
+    /// see [`doctor_engaged`].
     pub doctor_phase_rate: f64,
     /// PRs opened by this group's sweeps (`pr_number` present).
     pub prs_opened: usize,
@@ -1418,8 +1402,9 @@ pub fn render_text(report: &SummaryReport) -> String {
     out.push('\n');
     out.push_str(&format!("Rate card: {}\n", report.rate_card.caveat));
     out.push_str(
-        "Doctor% is approximate: derived from sampled phase_durations until doctor_cycles lands \
-         (#8056).\n",
+        "Doctor% is the share of sweeps whose PR completed at least one Doctor cycle \
+         (`doctor_cycles > 0`); a sweep whose PR timeline was never read counts as not \
+         engaged.\n",
     );
     out.push_str(first_pass::FIRST_PASS_NOTE);
     for note in &report.notes {

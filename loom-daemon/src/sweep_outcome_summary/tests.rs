@@ -487,17 +487,93 @@ fn spawn_death_detection_covers_class_and_duration() {
     ));
 }
 
-/// The #8056 forward seam: a `failure_class` on the record wins over the
-/// sibling-journal join without any other change.
+/// A nonblank top-level `failure_class` wins over the sibling journal; a
+/// missing or blank one falls back to it. Every failure here lasts 900 s so
+/// the `< 60 s` heuristic cannot mask the classification.
 #[test]
-fn failure_class_config_seam_supersedes_the_sibling_join() {
-    let mut r = record("s1", "o/r", None, SweepResult::Failure, 1200);
-    r.config
-        .insert("failure_class".into(), "account-exhausted:model-limit".into());
+fn failure_class_reads_the_typed_field_before_the_sibling_join() {
+    let mut sibling = SpawnDeathIndex::default();
+    sibling.absorb(&[sweep_outcomes::OutcomeRecord {
+        timestamp: day(10),
+        repo: "o/r".into(),
+        issue: 1,
+        sweep_id: "s1".into(),
+        outcome: "exited".into(),
+        exit_code: None,
+        death_class: Some("preflight-token-selection-failed".into()),
+        crash_classification: None,
+        token_name: "acct".into(),
+        credential: None,
+        tap_usage: None,
+        tap_usage_all: Vec::new(),
+        phase_tap_usage: Vec::new(),
+        duration_sec: 900,
+    }]);
+
+    // A typed spawn-death class alone, with no sibling entry.
+    let mut typed = record("typed", "o/r", None, SweepResult::Failure, 900);
+    typed.failure_class = Some("account-exhausted:model-limit".into());
     assert_eq!(
-        spawn_death_reason(&r, &SpawnDeathIndex::default()),
+        spawn_death_reason(&typed, &SpawnDeathIndex::default()),
         Some(SpawnDeathReason::Class("account-exhausted:model-limit".into()))
     );
+
+    // A typed non-spawn class contradicts the sibling's spawn-death class:
+    // the typed class wins.
+    let mut conflicting = record("s1", "o/r", None, SweepResult::Failure, 900);
+    conflicting.failure_class = Some("execution-error".into());
+    assert_eq!(spawn_death_reason(&conflicting, &sibling), None);
+
+    // A missing or blank typed class falls back to the sibling join.
+    let missing = record("s1", "o/r", None, SweepResult::Failure, 900);
+    assert_eq!(
+        spawn_death_reason(&missing, &sibling),
+        Some(SpawnDeathReason::Class("preflight-token-selection-failed".into()))
+    );
+    for blank in ["", "   "] {
+        let mut blank_typed = record("s1", "o/r", None, SweepResult::Failure, 900);
+        blank_typed.failure_class = Some(blank.into());
+        assert_eq!(
+            spawn_death_reason(&blank_typed, &sibling),
+            Some(SpawnDeathReason::Class("preflight-token-selection-failed".into()))
+        );
+    }
+
+    // Eligibility and the duration heuristic are unchanged.
+    let mut succeeded = record("ok", "o/r", None, SweepResult::Success, 900);
+    succeeded.failure_class = Some("account-exhausted:model-limit".into());
+    assert_eq!(spawn_death_reason(&succeeded, &sibling), None);
+    let mut blocked = record("held", "o/r", None, SweepResult::Blocked, 900);
+    blocked.failure_class = Some("account-exhausted:model-limit".into());
+    assert_eq!(spawn_death_reason(&blocked, &sibling), None);
+    let mut short = record("short", "o/r", None, SweepResult::Failure, 12);
+    short.failure_class = Some("execution-error".into());
+    assert_eq!(
+        spawn_death_reason(&short, &SpawnDeathIndex::default()),
+        Some(SpawnDeathReason::TooShort(12))
+    );
+
+    // The same precedence drives the grouped report.
+    let report = summarize(
+        &[
+            entry(typed, day(10), "h1"),
+            entry(conflicting, day(10), "h1"),
+            entry(missing, day(10), "h1"),
+        ],
+        &sibling,
+        SummaryOptions {
+            exclude_spawn_deaths: true,
+            ..opts(GroupBy::Repo)
+        },
+        &mut NoneMerged,
+        vec!["/ws".into()],
+    );
+    assert_eq!(
+        report.spawn_deaths_excluded, 2,
+        "the typed spawn death and the sibling-joined death are both excluded"
+    );
+    assert_eq!(report.records_grouped, 1);
+    assert_eq!(report.rows[0].real_failures, 1, "the typed non-spawn class is a real failure");
 }
 
 /// AC3: exclusion is counted and reported, never silent — and the same
@@ -730,32 +806,40 @@ fn merges_per_weighted_token_and_lines_per_merged_pr() {
     assert!((row.merges_per_weighted_token.unwrap() - 2.0 / usd).abs() < 1e-9);
 }
 
+/// Doctor% reads the certified top-level `doctor_cycles`, never the sampled
+/// `phase_durations`: only a positive count is engaged whatever the samples
+/// say, and an omitted count (unread PR timeline) is not fabricated.
 #[test]
-fn doctor_rate_reads_phase_durations_and_the_cycles_seam() {
-    let mut phased = record("a", "o/r", None, SweepResult::Success, 600);
-    phased.phase_durations = vec![
-        PhaseDuration::new("builder", 300),
-        PhaseDuration::new("doctor", 120),
-    ];
-    assert!(doctor_engaged(&phased));
+fn doctor_rate_reads_the_typed_cycles_not_phase_samples() {
+    let mut engaged = record("engaged", "o/r", None, SweepResult::Success, 600);
+    engaged.doctor_cycles = Some(2);
+    let mut zero_with_sample = record("zero", "o/r", None, SweepResult::Success, 600);
+    zero_with_sample.doctor_cycles = Some(0);
+    zero_with_sample.phase_durations = vec![PhaseDuration::new("doctor", 120)];
+    let mut omitted_with_sample = record("omitted", "o/r", None, SweepResult::Success, 600);
+    omitted_with_sample.phase_durations = vec![PhaseDuration::new("doctor", 120)];
 
-    let clean = record("b", "o/r", None, SweepResult::Success, 600);
-    assert!(!doctor_engaged(&clean));
+    assert!(doctor_engaged(&engaged));
+    assert!(!doctor_engaged(&zero_with_sample));
+    assert!(!doctor_engaged(&omitted_with_sample));
 
-    let mut seam = record("c", "o/r", None, SweepResult::Success, 600);
-    seam.config.insert("doctor_cycles".into(), "2".into());
-    assert!(doctor_engaged(&seam));
-    seam.config.insert("doctor_cycles".into(), "0".into());
-    assert!(!doctor_engaged(&seam));
+    // Through the shipped JSONL reader, so the omitted count is a real absent
+    // key in the journal rather than a constructor's `None`.
+    let root = tempfile::tempdir().unwrap();
+    write_envelope(root.path(), day(10), "h1", &engaged);
+    write_envelope(root.path(), day(10), "h1", &zero_with_sample);
+    write_envelope(root.path(), day(10), "h1", &omitted_with_sample);
+    let report =
+        summarize_workspaces(&[root.path().to_path_buf()], opts(GroupBy::Repo), &mut NoneMerged);
+    assert_eq!(report.records_grouped, 3, "every sweep stays in the denominator");
+    assert!((report.rows[0].doctor_phase_rate - 1.0 / 3.0).abs() < 1e-9);
 
-    let report = summarize(
-        &[entry(phased, day(10), "h1"), entry(clean, day(10), "h1")],
-        &SpawnDeathIndex::default(),
-        opts(GroupBy::Repo),
-        &mut NoneMerged,
-        vec!["/ws".into()],
+    let text = render_text(&report);
+    assert!(
+        !text.contains("Doctor% is approximate"),
+        "the retired approximation footer must not render"
     );
-    assert!((report.rows[0].doctor_phase_rate - 0.5).abs() < 1e-9);
+    assert!(text.contains("completed at least one Doctor cycle"));
 }
 
 #[test]
@@ -968,7 +1052,8 @@ fn two_workspace_fixture_aggregates_across_both_journals() {
     write_envelope(b.path(), day(21), "host-1", &sonnet);
 
     // A spawn death in workspace B, classified only in the SIBLING
-    // journal — the fallback path this ships with until #8056.
+    // journal — the fallback for a record carrying no top-level
+    // `failure_class`.
     let mut dead = record("s-dead", "o/beta", Some("claude-sonnet-5"), SweepResult::Failure, 900);
     dead.config.insert("arm".into(), "B".into());
     write_envelope(b.path(), day(21), "host-1", &dead);
