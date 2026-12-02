@@ -186,10 +186,9 @@
 //! the asymmetric case-sensitivity is upstream behaviour the port preserves
 //! verbatim rather than an oversight it tidies.
 //!
-//! [`reconcile`] is [`stacked_children`]'s POST-merge other half (#3747 item 1):
-//! once the parent has merged, which of its still-open children may be handed to
-//! `reconcile-stack.sh` and which must be DEFERRED because a Builder still holds
-//! a `loom:building` claim on it. It is the only member of the family whose
+//! [`reconcile`] supplies the daemon's merged-stack pass with the decision
+//! to replay a child or defer it while a Builder holds the claim (#3747).
+//! It is the only member of the family whose
 //! wrong answer force-pushes over somebody's uncommitted work, and the retired
 //! shell reached the force-push answer through three stacked `|| true` layers
 //! that each turn a failed lookup into the empty string — indistinguishable from
