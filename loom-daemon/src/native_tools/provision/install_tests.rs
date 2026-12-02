@@ -191,3 +191,26 @@ fn a_seat_installs_offline_without_seeding() {
     assert_eq!(env(&command, OFFLINE_ENV), Some(OsStr::new("true")));
     assert!(!state.directory.join("config/opencode").exists());
 }
+
+/// The installer-only npm config must not reach a worker's own `loom_bash`
+/// child: a warm tree's `offline` would fail its `npm install` (`ENOTCACHED`).
+#[test]
+fn scrub_removes_every_variable_configure_sets() {
+    let mut child = Command::new("bash");
+    for (key, value) in NPM_ENV {
+        child.env(key, *value);
+    }
+    child.env(OFFLINE_ENV, "true");
+    scrub(&mut child);
+    for (key, _) in NPM_ENV {
+        assert_eq!(env(&child, key), None);
+    }
+    assert_eq!(env(&child, OFFLINE_ENV), None);
+    // Removal is explicit (`Some(key, None)`), so an inherited value is dropped too.
+    let removed = |key: &str| {
+        child
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new(key) && v.is_none())
+    };
+    assert!(NPM_ENV.iter().all(|(key, _)| removed(key)) && removed(OFFLINE_ENV));
+}

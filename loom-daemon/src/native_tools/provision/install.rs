@@ -78,6 +78,20 @@ pub(super) const NPM_ENV: &[(&str, &str)] = &[
 /// `ENOTCACHED` and leave the plugin unloaded.
 pub(super) const OFFLINE_ENV: &str = "npm_config_offline";
 
+/// Drop every variable [`configure`] sets, from a child that is the worker's
+/// own and not the launcher's installer (`loom_bash`).
+///
+/// The launch environment is inherited by everything OpenCode spawns. These
+/// settings are for its in-process installer only: left in place, a warm
+/// tree's `npm_config_offline=true` would make a worker's own `npm install`
+/// fail with `ENOTCACHED`. Sourced from the constants so the two cannot drift.
+pub fn scrub(command: &mut Command) {
+    for (key, _) in NPM_ENV {
+        command.env_remove(key);
+    }
+    command.env_remove(OFFLINE_ENV);
+}
+
 /// Point the guarded child's installer away from the registry when the
 /// binding tree at `config_dir` is already installed at `pin`.
 ///
