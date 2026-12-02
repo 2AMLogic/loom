@@ -1456,7 +1456,7 @@ _execute_merge_and_verify() {
   local base=(merge-pr merge-exec --repo "$REPO_NWO" --pr "$PR_NUMBER" --precondition-sha "$MERGE_PRECONDITION_SHA" --merge-method "$REPO_MERGE_METHOD" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --forge-type "${FORGE_TYPE:-github}" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")
   local out="" rc=0 nl=$'\n' seen=false sentinel="" payload="" payload_started=false line level text
   local pre_lines=() help valid=true
-  if ! help="$("$bin" merge-pr merge-exec --help 2>/dev/null)" || [[ "$help" != *" merge-pr merge-exec [OPTIONS]"* ]]; then
+  if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+merge-exec([[:blank:]]|$)' <<<"$help"; then
     warning "PR #$PR_NUMBER: 'merge-pr merge-exec' unavailable on '$bin'; falling back to the shell merge loop. $(_mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
     return 0
   fi

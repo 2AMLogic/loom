@@ -11,7 +11,7 @@
 //! `HOLD` / `HELPER-ERROR|<code>`). A helper error carries its diagnostic and
 //! exit code, preserving the shell's behavior on malformed PR JSON.
 //!
-//! The shell probes this verb with `--help` before choosing the executor.
+//! The shell checks for this verb in `merge-pr --help` before choosing the executor.
 //! After dispatch it stops on an unknown outcome because the forge may have
 //! received the merge request.
 

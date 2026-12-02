@@ -296,8 +296,8 @@ Design decisions a later slice should know about:
   appear inside a terminal payload and can never be mistaken for success.
 - **Rollout-safe fallback.** `merge-pr.sh`'s `_execute_merge_and_verify` runs at
   top level (active `set -euo pipefail`, never inside `$(...)` or `||`). A
-  read-only `merge-pr merge-exec --help` probe selects the shell loop if the
-  verb is unavailable. After dispatch, an incomplete result stops the attempt
+  read-only `merge-pr --help` probe selects the shell loop if the daemon’s
+  command list omits `merge-exec`. After dispatch, an incomplete result stops the attempt
   because the daemon may already have sent the merge request.
 - **Unreadable merge state.** A malformed PR response ends the attempt at
   that read. The shell receives jq’s diagnostic and exit status, including

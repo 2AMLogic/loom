@@ -797,6 +797,18 @@ fn live_wrapper_version_skew_matrix_falls_back_safely() {
     };
 
     let stale = mk_bin("stale-daemon", "#!/usr/bin/env bash\nexit 2\n", 0o755);
+    let older = mk_bin(
+        "older-daemon",
+        r#"#!/usr/bin/env bash
+if [[ "$*" == "merge-pr --help" ]]; then
+  printf 'Commands:\n  merge-route  Route a response for merge-exec\n'
+  exit 0
+fi
+echo "unexpected dispatch" >> "$REPO_ROOT/writes"
+exit 2
+"#,
+        0o755,
+    );
     let nonexec = mk_bin("nonexec-daemon", "#!/usr/bin/env bash\nexit 0\n", 0o644);
     let muted = mk_bin("muted-daemon", "#!/usr/bin/env bash\nexit 0\n", 0o755);
 
@@ -816,6 +828,11 @@ fn live_wrapper_version_skew_matrix_falls_back_safely() {
 
     let cases: Vec<(&str, String, String)> = vec![
         ("missing_on_path", "UNSET".to_string(), empty_path),
+        (
+            "verb_absent_from_command_list",
+            older.to_string_lossy().into_owned(),
+            "-".into(),
+        ),
         ("stale_exit_2", stale.to_string_lossy().into_owned(), "-".to_string()),
         ("non_executable", nonexec.to_string_lossy().into_owned(), "-".to_string()),
         (
