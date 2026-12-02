@@ -415,7 +415,7 @@ with that marker so the next pass can see you are alive. The script prints the
 marker for the live claim, so you never hand-assemble it:
 
 ```bash
-gh pr comment $N --body "Judge: still running the test suite (step 7) — review in progress.
+gh pr comment $N --body "Judge: running scoped checks (step 7) — review in progress.
 $(./.loom/scripts/claim-staleness.sh marker --number "$N" --label loom:reviewing)"
 ```
 
@@ -584,14 +584,14 @@ REVIEW_HEAD_SHA=$(gh pr view $N --json headRefOid --jq '.headRefOid')
 **Standing down** (claim lost or raced):
 
 ```bash
-gh pr comment $N --body "Standing down: re-checked labels immediately before writing my verdict and found <loom:reviewing removed | loom:pr or loom:changes-requested already present> — another Judge's verdict raced mine. Discarding my review; not writing any label."
+gh pr comment $N --body "Standing down: re-checked labels immediately before writing my verdict and found <loom:reviewing removed | loom:pr or loom:changes-requested already present> — another Judge's verdict raced mine. Discarding my review; not writing any label. <!-- loom:judge-note -->"
 ```
 
 **Standing down** (tree moved — do NOT stamp a verdict marker on this note; it
 is not a verdict):
 
 ```bash
-gh pr comment $N --body "Standing down: the PR head moved from \`$REVIEW_HEAD_SHA\` to \`$VERDICT_SHA\` while I was reviewing. A review verdict is a statement about a specific tree, so I am discarding mine rather than labelling a tree I did not evaluate. Leaving the PR on \`loom:review-requested\` for a fresh pass."
+gh pr comment $N --body "Standing down: the PR head moved from \`$REVIEW_HEAD_SHA\` to \`$VERDICT_SHA\` while I was reviewing. A review verdict is a statement about a specific tree, so I am discarding mine rather than labelling a tree I did not evaluate. Leaving the PR on \`loom:review-requested\` for a fresh pass. <!-- loom:judge-note -->"
 gh pr edit $N --remove-label "loom:reviewing"
 ```
 
@@ -1442,9 +1442,7 @@ Issue #1441: a Judge approved on local-test green while CI was still failing, co
 ## Formal Review & Inline Thread Reconciliation (REQUIRED Before Approval, #7647)
 
 Issue comments are not the whole review record. A PR carries **three**
-independent feedback surfaces, and Loom's own approval convention (a
-`gh pr comment` + label, never `gh pr review --approve`) lives on only one of
-them. The gate below covers formal reviews, inline threads, **and** the
+independent feedback surfaces, and Loom’s `post-verdict.sh` approval comment lives on one of them. The gate below covers formal reviews, inline threads, **and** the
 `changes-requested` verdicts posted as comments on surface 1 (#12475):
 
 | Surface | Endpoint | What Loom writes there |
