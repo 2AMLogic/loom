@@ -3383,6 +3383,41 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
     drop(busy);
 }
 
+/// Give the fixture's disposable workspace what a role draw reads: a Git
+/// origin, the shipped manifest for `role` plus both runtime manifests,
+/// executable launcher stubs, and a first-attempt draw table weighted
+/// `codex` 1000 : `claude` 1.
+fn install_role_draw_fixture(env: &Env, role: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = env.workspace.path();
+    crate::test_git_helpers::run(root, &["init", "-q"]);
+    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("defaults");
+    for file in [
+        format!("roles/{role}.json"),
+        "runtimes/codex.json".to_owned(),
+        "runtimes/claude.json".to_owned(),
+    ] {
+        let dest = root.join(".loom").join(&file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(shipped.join(&file), dest).unwrap();
+    }
+    for runtime in ["codex", "claude"] {
+        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    save(
+        &root.join(".loom/config.json"),
+        &json!({"runtimes":{"roleDraw":{role:{"1":{"codex":1000,"claude":1}}}}}),
+    )
+    .unwrap();
+}
+
 #[test]
 #[serial]
 fn concurrent_judge_draws_share_one_idle_seat() {
@@ -3415,34 +3450,8 @@ fn concurrent_judge_draws_share_one_idle_seat() {
     env.seed_container(CONTAINER_ID, true);
     env.seed_volume();
     let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    install_role_draw_fixture(&env, "judge");
     let (_tokens_dir, _tokens) = token_pool();
-
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
 
     let draw = |owner: String| {
         let mut preparer =
@@ -3756,34 +3765,7 @@ fn builder_draw_env(env: &Env, trusted: bool) -> Seat {
         std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
     }
     let bob = seed_seat(env, "bob", OTHER_ID, trusted);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/builder.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"builder":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "builder");
     bob
 }
 
@@ -4304,34 +4286,7 @@ fn judge_draw_env(env: &Env) {
     .unwrap();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
-    let root = env.workspace.path();
-    crate::test_git_helpers::run(root, &["init", "-q"]);
-    crate::test_git_helpers::run(root, &["remote", "add", "origin", &env.config.repository]);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("defaults");
-    for file in [
-        "roles/judge.json",
-        "runtimes/codex.json",
-        "runtimes/claude.json",
-    ] {
-        let dest = root.join(".loom").join(file);
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(shipped.join(file), dest).unwrap();
-    }
-    for runtime in ["codex", "claude"] {
-        let dest = root.join(format!(".loom/scripts/spawn-{runtime}.sh"));
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::write(&dest, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    save(
-        &root.join(".loom/config.json"),
-        &json!({"runtimes":{"roleDraw":{"judge":{"1":{"codex":1000,"claude":1}}}}}),
-    )
-    .unwrap();
+    install_role_draw_fixture(env, "judge");
 }
 
 /// One Judge draw over [`judge_draw_env`]'s table, reporting the runtime it
