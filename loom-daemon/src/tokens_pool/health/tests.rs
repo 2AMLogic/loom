@@ -2189,7 +2189,7 @@ fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
         assert_eq!(entry.reason, HealthReason::SessionLimit);
         assert!(!entry.is_eligible_at(1599));
         assert!(entry.is_eligible_at(1600));
-        assert_eq!(live_codex_holds(&root, 1010).unwrap(), [session.clone()]);
+        assert_eq!(live_codex_holds(&root, 1010).as_deref(), Some(std::slice::from_ref(&session)));
     }
 }
 
