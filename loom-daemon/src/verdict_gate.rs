@@ -52,6 +52,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use pulldown_cmark::{Event, Parser, Tag};
 use serde_json::Value;
 
 use crate::claim_reconciliation::VerdictKind;
@@ -607,19 +608,6 @@ fn issue_label(repo: Option<&str>, number: u64) -> String {
     }
 }
 
-/// Whether `slug` is one `owner/repo`: two non-empty runs of the characters a
-/// GitHub login and a repository name are made of, around exactly one slash.
-#[must_use]
-pub fn is_repo_slug(slug: &str) -> bool {
-    let part = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    };
-    let mut parts = slug.split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(r), None) if part(o) && part(r))
-}
-
 /// One `--issue-body-sha` value: `N=HASH`, an issue in the PR's own
 /// repository, or `OWNER/REPO#N=HASH`, one in another repository (#16539), so
 /// a Judge that read the body through `gh api repos/OWNER/REPO/issues/N`
@@ -632,7 +620,7 @@ pub fn parse_issue_body_sha(arg: &str) -> Result<(IssueRef, String), String> {
         // No `#` at all: the bare `N`. A leading one (`#N`) is the same key.
         None => (None, key),
         Some(("", n)) => (None, n.trim_start_matches('#')),
-        Some((slug, n)) if is_repo_slug(slug) => (Some(slug.to_string()), n),
+        Some((slug, n)) if crate::forge_slug::valid_slug(slug) => (Some(slug.to_string()), n),
         Some(_) => return Err(bad()),
     };
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -654,11 +642,36 @@ pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
     ) else {
         return Vec::new();
     };
+    // Match the original source so skipping an example cannot join prose on
+    // its two sides into a new declaration. Both iterators are in source order.
+    let mut code = Parser::new(pr_body)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
+        })
+        .peekable();
     let mut out: Vec<IssueRef> = re
         .captures_iter(pr_body)
         .filter_map(|c| {
+            let declaration = c.get(0)?;
+            while code
+                .peek()
+                .is_some_and(|range| range.end <= declaration.start())
+            {
+                code.next();
+            }
+            if code
+                .peek()
+                .is_some_and(|range| range.start < declaration.end())
+            {
+                return None;
+            }
+            let repo = c.get(1).map(|m| m.as_str());
+            if repo.is_some_and(|slug| !crate::forge_slug::valid_slug(slug)) {
+                return None;
+            }
             Some(IssueRef {
-                repo: c.get(1).map(|m| m.as_str().to_string()),
+                repo: repo.map(str::to_owned),
                 number: c[2].parse().ok()?,
             })
         })

@@ -573,7 +573,17 @@ printf '{"body":"%s"}' "$LOCAL_BODY" > "$STUB_DIR/issue-42.json"
 reads() { grep -cxF "$1" "$STUB_DIR/rest.log" 2>/dev/null || true; }
 edits_for() { grep -cxF "$1" "$STUB_DIR/edits-queries.log" 2>/dev/null || true; }
 
-echo '{"body":"Tracked as owner/upstream#42 (child of owner/upstream#7)\n\nPart of owner/upstream#42"}' > "$STUB_DIR/issue-16539.json"
+jq -Rs '{body: .}' > "$STUB_DIR/issue-16539.json" <<'PR_BODY'
+Tracked as owner/upstream#42 (child of owner/upstream#7)
+
+Example: `Part of owner/upstream#8` beside the real Part of owner/upstream#42.
+
+~~~text
+Closes owner/upstream#9
+~~~
+
+Part of owner/-repo#42
+PR_BODY
 state "[]" loom:review-requested loom:reviewing
 pv 16539 approved "$HEAD" --body "Approved: covered by the new tests." --review-started "$PAST_T"
 check "foreign-only link, no hash: exit 0" 0 "$RC"
@@ -584,7 +594,11 @@ check "foreign edits asked for its own owner, repository and number" 1 "$(edits_
 check "the consumer's own issue 42 is not read for a foreign-only link" 0 "$(reads "repos/owner/repo/issues/42")"
 check "an incidental 'Tracked as' / 'child of' mention is not a link" 0 "$(edits_for "owner/upstream#7")"
 check "nothing is read upstream for the incidental mention" 0 "$(reads "repos/owner/upstream/issues/7")"
+check "inline example causes no issue read" 0 "$(reads "repos/owner/upstream/issues/8")"
+check "fenced example causes no issue read" 0 "$(reads "repos/owner/upstream/issues/9")"
+check "link with malformed slug causes no issue read" 0 "$(reads "repos/owner/-repo/issues/42")"
 
+cp "$STUB_DIR/issue-16539.json" "$STUB_DIR/issue-16540.json"
 state "[]" loom:review-requested loom:reviewing
 pv 16540 approved "$HEAD" --body "Approved: covered by the new tests." --review-started "$PAST_T" --issue-body-sha "owner/upstream#42=$FOREIGN_HASH"
 check "foreign link with its matching qualified hash: exit 0" 0 "$RC"
@@ -628,12 +642,14 @@ check "hash-only qualified reference: posted" 16544 "$POSTED"
 check "hash-only qualified reference read upstream's body" 1 "$(reads "repos/owner/upstream/issues/42")"
 check "hash-only qualified reference read upstream's comments" 1 "$(reads "repos/owner/upstream/issues/42/comments")"
 
-for bad in "owner#42=$FOREIGN_HASH" "owner/example-org/tool#42=$FOREIGN_HASH" "owner/upstream#x=$FOREIGN_HASH" "owner/upstream#42"; do
+for bad in "-owner/repo#42=$FOREIGN_HASH" "owner/..#42=$FOREIGN_HASH" "owner#42=$FOREIGN_HASH" "owner/example-org/tool#42=$FOREIGN_HASH" "owner/upstream#x=$FOREIGN_HASH" "owner/upstream#42"; do
   state "[]" loom:review-requested loom:reviewing
   pv 16545 approved "$HEAD" --body "Approved: covered by the new tests." --review-started "$PAST_T" --issue-body-sha "$bad"
   check "malformed qualified key '$bad': exit 7" 7 "$RC"
   contains "malformed qualified key '$bad': names both accepted forms" "$OUT" "must be N=HASH or OWNER/REPO#N=HASH"
   check "malformed qualified key '$bad': nothing posted" "" "$POSTED"
+  lacks "malformed qualified key '$bad': no linked issue read" "$(cat "$STUB_DIR/rest.log" 2>/dev/null)" "/issues/42"
+  check "malformed qualified key '$bad': no issue edit query" "" "$(cat "$STUB_DIR/edits-queries.log" 2>/dev/null)"
 done
 
 # Bare keys keep their local meaning: the consumer's issue 42, nothing upstream.

@@ -1011,6 +1011,47 @@ fn qualified_links_name_another_repository() {
 }
 
 #[test]
+fn issue_links_in_markdown_code_are_examples() {
+    let body = r#"`Part of owner/upstream#1` beside a real Part of owner/upstream#42.
+
+```text
+Closes owner/upstream#2
+```
+
+~~~~
+```
+Fixes owner/upstream#3
+~~~~
+
+A multiline ``span with a literal ` and
+Closes owner/upstream#4``.
+
+> Closes #5
+"#;
+    assert_eq!(
+        closing_issues(body),
+        vec![
+            IssueRef {
+                repo: None,
+                number: 5
+            },
+            IssueRef {
+                repo: Some("owner/upstream".to_string()),
+                number: 42,
+            },
+        ]
+    );
+}
+
+#[test]
+fn invalid_repository_names_do_not_identify_linked_issues() {
+    for slug in ["-owner/repo", ".owner/repo", "owner/-repo", "owner/.."] {
+        assert!(closing_issues(&format!("Part of {slug}#42")).is_empty(), "{slug}");
+        assert!(parse_issue_body_sha(&format!("{slug}#42=h")).is_err(), "{slug}");
+    }
+}
+
+#[test]
 fn issue_body_sha_keys_are_bare_or_qualified() {
     let local = |number: u64| IssueRef { repo: None, number };
     let foreign = |repo: &str, number: u64| IssueRef {
@@ -1062,14 +1103,6 @@ fn issue_body_sha_keys_are_bare_or_qualified() {
             .0
             .in_pr_repo("owner/repo"),
         foreign("org/other", 5)
-    );
-    assert!(is_repo_slug("a/b") && is_repo_slug("2AMLogic/loom") && is_repo_slug("a.b-c_d/e.f"));
-    assert!(
-        !is_repo_slug("a")
-            && !is_repo_slug("a/b/c")
-            && !is_repo_slug("a/")
-            && !is_repo_slug("a b/c")
-            && !is_repo_slug("")
     );
 }
 
