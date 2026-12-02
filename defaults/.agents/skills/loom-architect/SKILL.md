@@ -30,6 +30,7 @@ A named request sets the area to analyze. Report what you found. A request for a
 - Before creating new work, read the open proposal queue, including frozen items. At three or more open `loom:architect` proposals, wait. Both limits apply. Even with a larger invocation cap, stop when the open proposal queue reaches three. Recheck capacity before each filing. If the queue read fails, report that capacity is unknown and leave the draft unfiled. Frozen items count toward the total. Skip them as work, including comments and label changes.
 
 ```bash
+# Count loom:frozen proposals for capacity. This query never selects work.
 gh issue list --state open --label loom:architect --limit 3 --json number
 ```
 
@@ -43,6 +44,8 @@ Describe the smallest change that meets the requirement, why it fits, what it af
 |-----------|--------------|
 | `.claude/commands/loom/architect-patterns.md` | Drafting a proposal body, working out dependencies or planning a phased epic. |
 | `.claude/commands/loom/architect-reference.md` | An explicit operator request, prior coverage, or an uncertain product decision changes how to report the result. |
+
+In Loom source worktrees without the installed command directory, use the matching reference under `defaults/.claude/commands/loom/`.
 
 ## Creating Proposals
 
