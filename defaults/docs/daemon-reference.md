@@ -1961,7 +1961,9 @@ workspace's default branch (never the working tree) and classifies it:
   commit. Otherwise it is `skipped`, and the reason names what is wrong: a link
   that is a real directory (partially linked), missing, dangling or outside the
   channel, or a `layout_version` the channel no longer has. Nothing is written
-  over it either way; `install.sh --link` repairs it.
+  over it either way; `install.sh --link` repairs it. Its marker holds no
+  dispatch; a checkout whose links dangle on this host is still held
+  `link-root-missing` (#16408, see "Dispatch holds").
 - **An empty payload diff is `W0`, whatever the stamp says.** A resync that
   changes no installed file writes nothing, so a daemon-only release makes no
   claim and no commit, and a stamp that is old or lacks `requires_daemon` over
@@ -2007,7 +2009,7 @@ cannot work with this daemon. The checkout copy is
 | behind only the floor, `requires_daemon` at or below the running daemon (`W3`) | not held; still resynced first | | no |
 | too old by its stamp, files equal to the payload (`W0`) | not held | | no |
 | installed by a newer daemon, `requires_daemon` at or below this one (`repo-ahead`) | not held | | no |
-| a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it | not held, intact or not | | no |
+| a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it. Its links are judged first (`link-root-missing`, above) | not held by its metadata, layout intact or not | | no |
 | compatible, or a resync owed (no `requires_daemon`) | not held | | no |
 | could not be read this pass | the previous verdict stands | | as before |
 

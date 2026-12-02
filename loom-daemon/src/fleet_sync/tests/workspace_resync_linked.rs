@@ -208,6 +208,31 @@ fn a_linked_consumer_with_a_stale_copy_stamp_in_its_marker_is_not_held() {
     assert!(holds.demand().is_none());
 }
 
+/// #16408 still holds a linked checkout whose link root is missing on this
+/// host: its links are judged before its marker, so a linked consumer's
+/// clear (its files are the host's) never hides a host with nothing behind
+/// them. The pass itself still writes nothing over it.
+#[test]
+fn a_linked_consumer_whose_link_root_is_missing_on_this_host_is_still_held() {
+    let fx = Fixture::new(STALE);
+    fx.push_from_seed("switch to linked mode", |seed| link(&fx, seed, 1, &[]));
+    // The host loses its link root: every committed link dangles.
+    fs::remove_dir_all(fx.tmp.path().canonicalize().unwrap().join("link-root")).unwrap();
+    let commits = fx.origin_commits();
+    let host = Host::new(&fx, "host-a");
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::Skipped, "{report:?}");
+    assert!(reason(report).contains("dangles"), "{}", reason(report));
+    assert_eq!(fx.origin_commits(), commits, "no resync commit");
+
+    let mut holds = Holds::default();
+    let seen = hold_pass(&host, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Hold(HoldKind::LinkRootMissing)));
+    assert_eq!(holds.holds().len(), 1, "held on the checkout copy");
+    assert!(holds.demand().is_none(), "and no roll demand");
+}
+
 /// A partially linked consumer, one root left as the copy it was, is not
 /// resynced either way: skipped, naming that root, and never overwritten.
 /// The copied root is not a W3/W4 copy either, so nothing is held.

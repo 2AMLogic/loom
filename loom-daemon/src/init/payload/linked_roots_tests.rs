@@ -253,11 +253,11 @@ fn linked_marker(root: &Path, layout: &str, links: &[&str]) -> String {
 
 #[test]
 fn a_linked_consumer_is_recognised_by_its_mode_alone() {
-    let raw = linked_marker(Path::new("/opt/agent-tools"), "1", &[".loom/scripts", ".loom/roles"]);
+    let raw = linked_marker(Path::new("/opt/2amlogic"), "1", &[".loom/scripts", ".loom/roles"]);
     assert_eq!(
         LinkedInstall::from_metadata(&raw),
         Some(LinkedInstall {
-            link_root: "/opt/agent-tools".to_string(),
+            link_root: "/opt/2amlogic".to_string(),
             channel: "stable".to_string(),
             layout_version: Some(1),
             links: vec![".loom/scripts".to_string(), ".loom/roles".to_string()],

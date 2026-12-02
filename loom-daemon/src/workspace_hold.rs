@@ -46,7 +46,7 @@
 //! | too old by its stamp, files equal the payload | none (W0) | no |
 //! | installed by a newer daemon, `requires_daemon` at or below this one | none | no |
 //! | compatible, or a resync owed | none | no |
-//! | a linked consumer: its files are the host's, not this payload's (#16389) | none | no |
+//! | a linked consumer: its files are the host's, not this payload's (#16389), and its links resolve on this host | none | no |
 //! | could not be read this pass | the previous verdict | as before |
 //!
 //! # The ratchet guard
