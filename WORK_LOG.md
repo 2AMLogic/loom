@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **Issue #16490** (closed): Consolidate the duplicate default-branch ladder and five local symbolic-ref probes
+- **PR #16498**: refactor: share one default-branch resolver and remote-HEAD probe
+- **Issue #16494** (closed): test-gh-cached.sh: noexec TMPDIR lets stubbed gh calls reach the real gh (writes real comments/workflow runs)
 - **Issue #16484** (closed): Prevent gh-cached tests from invoking the installed GitHub CLI on noexec storage
 - **PR #16485**: Keep gh-cached tests from calling the installed GitHub CLI
 - **Issue #16480** (closed): Shipped test test-builder-tracker-marker-skip.sh fails in an installed repo: DOCS has no installed-copy fallback (ROLE_DIR does)
