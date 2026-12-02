@@ -53,7 +53,7 @@ JUDGE_MD="$PROMPT_DIR/judge-docs-only-fast-path.md"
 CHAMPION_MD="$PROMPT_DIR/champion-docs-only-fast-path.md"
 JUDGE_PROMPT_MD="$PROMPT_DIR/judge.md"
 CHAMPION_PROMPT_MD="$PROMPT_DIR/champion-pr-merge.md"
-GUIDE_MD="$PROMPT_DIR/guide.md"
+GUIDE_MD="$PROMPT_DIR/guide-documents.md"
 
 # shellcheck source=lib/assert.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
@@ -401,9 +401,9 @@ echo "--- Doc pins: docs-PR body keyword safety (#14176) ---"
 # Mirror of the PROMPT_DIR probe above (#6725): installed layout keeps
 # .agents/skills at the repo root, source-tree layout under defaults/.
 if [[ -d "$SCRIPTS_DIR/../../.claude/commands/loom" ]]; then
-    GUIDE_SKILL_MD="$SCRIPTS_DIR/../../.agents/skills/loom-guide/SKILL.md"
+    GUIDE_SKILL_MD="$SCRIPTS_DIR/../../.agents/skills/loom-guide-documents/SKILL.md"
 else
-    GUIDE_SKILL_MD="$SCRIPTS_DIR/../.agents/skills/loom-guide/SKILL.md"
+    GUIDE_SKILL_MD="$SCRIPTS_DIR/../.agents/skills/loom-guide-documents/SKILL.md"
 fi
 
 heredoc_free_of_closing_keyword() { # file description

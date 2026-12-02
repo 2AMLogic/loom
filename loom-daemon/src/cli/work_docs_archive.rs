@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{Duration, NaiveDate};
 
 /// Smallest accepted `--older-than-days`. Guide's candidate lookback is 30
-/// days (`update_work_log()` in `guide.md`); rotating anything inside it would
+/// days (`update_work_log()` in `guide-documents.md`); rotating anything inside it would
 /// make Guide's presence checks re-append the moved entries.
 pub(crate) const MIN_OLDER_THAN_DAYS: i64 = 45;
 const DEFAULT_OLDER_THAN_DAYS: i64 = 60;
