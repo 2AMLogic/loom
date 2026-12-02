@@ -68,6 +68,8 @@ use serde::{Deserialize, Serialize};
 use super::account_registry::{AccountDescriptor, AccountId, AccountProvider};
 use super::locking::MkdirLock;
 
+mod release_store;
+
 const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EXHAUSTED_COOLDOWN_SECS: u64 = 5 * 60 * 60;
 /// How far ahead a caller-supplied exhaustion horizon may be before it is
@@ -194,6 +196,15 @@ pub enum HealthReason {
     SandboxHoldUnreadable,
 }
 
+/// A timed restriction that can coexist with a different account-wide reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TimedHold {
+    reason: HealthReason,
+    until: u64,
+    learned_at: u64,
+    provenance: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountHealth {
@@ -240,6 +251,9 @@ pub struct AccountHealth {
     /// evidence can be superseded by this reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_released_at: Option<u64>,
+    /// Independent Codex restrictions behind the longest account-wide deadline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) overlapping_holds: Vec<TimedHold>,
 }
 
 impl AccountHealth {
@@ -250,8 +264,44 @@ impl AccountHealth {
         }
     }
 
-    /// Merge a timed observation without shortening a live cooldown or refreshing
-    /// its evidence with an unrelated record's update time.
+    fn primary_hold(&self) -> Option<TimedHold> {
+        Some(TimedHold {
+            reason: self.reason,
+            until: self.cooldown_until?,
+            learned_at: self.updated_at,
+            provenance: self.signal_provenance.clone(),
+        })
+    }
+
+    fn set_primary_hold(&mut self, hold: TimedHold) {
+        self.cooldown_until = Some(hold.until);
+        self.reason = hold.reason;
+        self.updated_at = hold.learned_at;
+        self.signal_provenance = hold.provenance;
+    }
+
+    /// Keep the longer hold visible to existing readers. Preserve other live
+    /// reasons so lifting plan exhaustion can reveal the next restriction.
+    fn insert_timed_hold(&mut self, hold: TimedHold, prefer_new_on_tie: bool, now: u64) {
+        self.overlapping_holds
+            .retain(|h| h.until > now && h.reason != hold.reason);
+        if let Some(primary) = self
+            .primary_hold()
+            .filter(|h| h.reason != hold.reason && h.until > now)
+        {
+            if hold.until < primary.until || (hold.until == primary.until && !prefer_new_on_tie) {
+                if self.provider == AccountProvider::Codex {
+                    self.overlapping_holds.push(hold);
+                }
+                return;
+            }
+            if self.provider == AccountProvider::Codex {
+                self.overlapping_holds.push(primary);
+            }
+        }
+        self.set_primary_hold(hold);
+    }
+
     fn apply_timed_hold(
         &mut self,
         reason: HealthReason,
@@ -260,40 +310,81 @@ impl AccountHealth {
         provenance: &str,
         now: u64,
     ) -> bool {
-        let observed_at = observed_at.map(|at| at.min(now));
+        let observed_at = hold_observation(observed_at, now);
         let learned = observed_at.unwrap_or(now);
         if self.reason == HealthReason::ReauthRequired
             || self.last_success.is_some_and(|at| at > learned)
             || (reason == HealthReason::PlanExhausted
-                && self.quota_released_at.is_some_and(|at| at > learned))
+                && observed_at
+                    .is_some_and(|at| self.quota_released_at.is_some_and(|released| released > at)))
         {
             return false;
         }
-
-        let mut deadline = until;
-        let mut evidence = learned;
-        if let Some(held) = self.cooldown_until.filter(|held| *held > now) {
-            if self.reason == reason {
-                deadline = held.max(until);
-                // Legacy reports without a timestamp can establish or extend a
-                // hold. Replaying one gives no fresh confirmation.
-                evidence = if until > held {
-                    self.updated_at.max(learned)
-                } else {
-                    self.updated_at.max(observed_at.unwrap_or(0))
-                };
-                if (deadline, evidence) == (held, self.updated_at) {
-                    return false;
-                }
-            } else if (until, observed_at) <= (held, Some(self.updated_at)) {
+        let prior = self
+            .primary_hold()
+            .into_iter()
+            .chain(self.overlapping_holds.iter().cloned())
+            .find(|h| h.reason == reason && h.until > now);
+        let mut hold = TimedHold {
+            reason,
+            until,
+            learned_at: learned,
+            provenance: provenance.to_string(),
+        };
+        if let Some(prior) = prior {
+            hold.until = until.max(prior.until);
+            // An undated legacy report may extend a deadline. Replaying it
+            // supplies no new evidence about the hold's age.
+            hold.learned_at = prior.learned_at.max(if until > prior.until {
+                learned
+            } else {
+                observed_at.unwrap_or(0)
+            });
+            if (hold.until, hold.learned_at) == (prior.until, prior.learned_at) {
                 return false;
             }
         }
+        let prefer_new = observed_at.is_some_and(|at| at > self.updated_at);
+        self.insert_timed_hold(hold, prefer_new, now);
+        true
+    }
 
-        self.reason = reason;
-        self.cooldown_until = Some(deadline);
-        self.updated_at = evidence;
-        self.signal_provenance = provenance.to_string();
+    fn plan_hold_predates(&self, observed_at: u64) -> bool {
+        (self.reason == HealthReason::PlanExhausted
+            && self.cooldown_until.is_some()
+            && self.updated_at < observed_at)
+            || self
+                .overlapping_holds
+                .iter()
+                .any(|h| h.reason == HealthReason::PlanExhausted && h.learned_at < observed_at)
+    }
+
+    fn longest_overlap(&self) -> Option<usize> {
+        self.overlapping_holds
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, h)| (h.until, h.learned_at))
+            .map(|(i, _)| i)
+    }
+
+    fn release_plan_hold(&mut self, observed_at: u64, provenance: &str, now: u64) -> bool {
+        if !self.plan_hold_predates(observed_at) {
+            return false;
+        }
+        self.overlapping_holds
+            .retain(|h| h.reason != HealthReason::PlanExhausted && h.until > now);
+        if self.reason == HealthReason::PlanExhausted {
+            if let Some(i) = self.longest_overlap() {
+                let surviving = self.overlapping_holds.swap_remove(i);
+                self.set_primary_hold(surviving);
+            } else {
+                self.reason = HealthReason::Healthy;
+                self.cooldown_until = None;
+                self.updated_at = now;
+                self.signal_provenance = provenance.to_string();
+            }
+        }
+        self.quota_released_at = self.quota_released_at.max(Some(observed_at));
         true
     }
 
@@ -746,10 +837,12 @@ pub fn record_terminal_for_class_with_reset_at(
                 last_probe: None,
                 class_cooldowns: HashMap::new(),
                 quota_released_at: None,
+                overlapping_holds: Vec::new(),
             },
             |index| state.accounts.remove(index),
         );
         let mut entry = entry;
+        let previous = entry.primary_hold();
         // Class credit feedback can update class_cooldowns without confirming
         // the live account-wide hold that this record publishes.
         let only_class = classification == TerminalClassification::ModelCreditsExhausted
@@ -852,6 +945,28 @@ pub fn record_terminal_for_class_with_reset_at(
             | TerminalClassification::SessionMountStale
             | TerminalClassification::HooksUntrusted => unreachable!(),
         }
+        if entry.provider == AccountProvider::Codex {
+            entry
+                .overlapping_holds
+                .retain(|h| h.reason != entry.reason && h.until > now);
+            if let Some(new) = entry.primary_hold() {
+                if let Some(previous) = previous.filter(|h| h.reason != new.reason && h.until > now)
+                {
+                    entry.overlapping_holds.push(previous);
+                }
+                // A local terminal can replace even a same-reason deadline
+                // with a shorter one. Keep the longest remaining restriction visible.
+                if let Some(i) = entry
+                    .longest_overlap()
+                    .filter(|&i| entry.overlapping_holds[i].until > new.until)
+                {
+                    let longer = std::mem::replace(&mut entry.overlapping_holds[i], new);
+                    entry.set_primary_hold(longer);
+                }
+            } else {
+                entry.overlapping_holds.clear();
+            }
+        }
         state.accounts.push(entry);
         state
             .accounts
@@ -921,6 +1036,7 @@ pub fn record_probe_at(
                 last_probe: None,
                 class_cooldowns: HashMap::new(),
                 quota_released_at: None,
+                overlapping_holds: Vec::new(),
             },
             |index| state.accounts.remove(index),
         );
@@ -928,6 +1044,7 @@ pub fn record_probe_at(
         let effect = match outcome {
             ProbeOutcome::NotLoggedIn if entry.reason != HealthReason::ReauthRequired => {
                 entry.reason = HealthReason::ReauthRequired;
+                entry.overlapping_holds.clear();
                 // Same shape as the reactive TOKEN_EXPIRED arm: a reauth hold
                 // is sticky, never a timed cooldown, so it cannot lapse back
                 // into selection just because time passed.
@@ -1036,6 +1153,7 @@ pub fn record_availability_at(
                 last_probe: None,
                 class_cooldowns: HashMap::new(),
                 quota_released_at: None,
+                overlapping_holds: Vec::new(),
             },
             |index| state.accounts.remove(index),
         );
@@ -1045,6 +1163,12 @@ pub fn record_availability_at(
         } else {
             match outcome {
                 AvailabilityOutcome::Exhausted { until, observed_at } => {
+                    if id.provider == AccountProvider::Codex {
+                        let saved =
+                            release_store::read_or_warn(&release_store::directory(workspace));
+                        entry.quota_released_at =
+                            entry.quota_released_at.max(saved.get(&id.name).copied());
+                    }
                     let previous = (entry.reason, entry.cooldown_until);
                     entry.apply_timed_hold(
                         HealthReason::PlanExhausted,
@@ -1059,22 +1183,17 @@ pub fn record_availability_at(
                         AvailabilityEffect::Unchanged
                     }
                 }
-                AvailabilityOutcome::Available { observed_at } => {
-                    let observed_at = observed_at.min(now);
+                AvailabilityOutcome::Available { observed_at }
+                    if observed_at <= now.saturating_add(RELEASE_SKEW_SECS) =>
+                {
                     entry.quota_released_at = entry.quota_released_at.max(Some(observed_at));
-                    if entry.reason == HealthReason::PlanExhausted
-                        && entry.cooldown_until.is_some()
-                        && observed_at > entry.updated_at
-                    {
-                        entry.reason = HealthReason::Healthy;
-                        entry.cooldown_until = None;
-                        entry.updated_at = now;
-                        entry.signal_provenance = provenance.to_string();
+                    if entry.release_plan_hold(observed_at, provenance, now) {
                         AvailabilityEffect::ClearedExhaustionHold
                     } else {
                         AvailabilityEffect::Unchanged
                     }
                 }
+                AvailabilityOutcome::Available { .. } => AvailabilityEffect::Unchanged,
             }
         };
         state.accounts.push(entry);
@@ -1150,6 +1269,18 @@ pub struct CodexAccountHold {
     /// Absent from an old peer ⇒ the receiver falls back to `now`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_at: Option<u64>,
+}
+
+// Keep comparable clocks through relay, retaining the receipt-time fallback
+// for implausibly future observations from older peers.
+fn hold_observation(at: Option<u64>, now: u64) -> Option<u64> {
+    at.map(|at| {
+        if at <= now.saturating_add(RELEASE_SKEW_SECS) {
+            at
+        } else {
+            now
+        }
+    })
 }
 
 /// The wire text of a reason a heartbeat may carry: the **timed,
@@ -1241,18 +1372,23 @@ pub fn live_codex_holds(workspace: &Path, now: u64) -> Option<Vec<CodexAccountHo
         .accounts
         .into_iter()
         .filter(|entry| entry.provider == AccountProvider::Codex)
-        .filter_map(|entry| {
-            let reason = timed_reason_wire(entry.reason)?;
-            let cooldown_until = entry.cooldown_until.filter(|until| *until > now)?;
-            Some(CodexAccountHold {
-                name: entry.name,
-                reason: reason.to_string(),
-                cooldown_until,
-                learned_at: Some(entry.updated_at),
-            })
+        .flat_map(|entry| {
+            let primary = entry.primary_hold();
+            primary
+                .into_iter()
+                .chain(entry.overlapping_holds)
+                .filter_map(move |hold| {
+                    let reason = timed_reason_wire(hold.reason)?;
+                    (hold.until > now).then(|| CodexAccountHold {
+                        name: entry.name.clone(),
+                        reason: reason.to_owned(),
+                        cooldown_until: hold.until,
+                        learned_at: Some(hold.learned_at),
+                    })
+                })
         })
         .collect();
-    holds.sort_by(|a, b| a.name.cmp(&b.name));
+    holds.sort_by(|a, b| (&a.name, &a.reason).cmp(&(&b.name, &b.reason)));
     (!holds.is_empty()).then_some(holds)
 }
 
@@ -1274,22 +1410,31 @@ pub fn codex_health_roots(fallback: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The union of [`live_codex_holds`] over `roots` (#15091): per account the
+/// The union of [`live_codex_holds`] over `roots` (#15091): per account and reason the
 /// later deadline wins, name-sorted; `None` when no root has a live hold.
 #[must_use]
 pub fn live_codex_holds_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexAccountHold>> {
-    let mut merged: std::collections::BTreeMap<String, CodexAccountHold> =
-        std::collections::BTreeMap::new();
-    for root in roots {
-        for hold in live_codex_holds(root, now).into_iter().flatten() {
-            let next = match merged.remove(&hold.name) {
-                Some(current) => current.relayed(hold),
-                None => hold,
-            };
-            merged.insert(next.name.clone(), next);
-        }
+    merge_reported_holds(
+        roots
+            .iter()
+            .flat_map(|root| live_codex_holds(root, now).unwrap_or_default()),
+    )
+}
+
+/// Reduce reports independently per account and reason in both heartbeat directions.
+pub(crate) fn merge_reported_holds(
+    holds: impl IntoIterator<Item = CodexAccountHold>,
+) -> Option<Vec<CodexAccountHold>> {
+    let mut merged: BTreeMap<_, CodexAccountHold> = BTreeMap::new();
+    for hold in holds {
+        let key = (hold.name.clone(), hold.reason.clone());
+        let next = match merged.remove(&key) {
+            Some(current) => current.relayed(hold),
+            None => hold,
+        };
+        merged.insert(key, next);
     }
-    (!merged.is_empty()).then(|| merged.into_values().collect())
+    (!merged.is_empty()).then(|| merged.into_values().take(MAX_FLEET_HOLDS).collect())
 }
 
 /// [`merge_codex_holds`] into every root of `roots`; returns the total applied.
@@ -1336,17 +1481,27 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
         }
         let _lock = MkdirLock::acquire(&lock_path(workspace)).map_err(anyhow::Error::msg)?;
         let mut state = read_state(workspace)?;
+        let releases = release_store::read_or_warn(&release_store::directory(workspace));
         let mut applied = 0;
         for hold in valid.iter().take(MAX_FLEET_HOLDS) {
             let Some(reason) = timed_reason_of(&hold.reason) else {
                 continue;
             };
+            let observation = hold_observation(hold.learned_at, now);
+            if reason == HealthReason::PlanExhausted
+                && observation.is_some_and(|at| {
+                    releases
+                        .get(&hold.name)
+                        .is_some_and(|&released| at < released)
+                })
+            {
+                continue;
+            }
             let id = AccountId {
                 provider: AccountProvider::Codex,
                 name: hold.name.clone(),
             };
-            // When the fact was learned, never in the future.
-            let learned = hold.learned_at.map_or(now, |at| at.min(now));
+            let learned = observation.unwrap_or(now);
             match state.accounts.iter().position(|entry| entry.id() == id) {
                 None => {
                     state.accounts.push(AccountHealth {
@@ -1360,7 +1515,8 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
                         last_success: None,
                         last_probe: None,
                         class_cooldowns: HashMap::new(),
-                        quota_released_at: None,
+                        quota_released_at: releases.get(&id.name).copied(),
+                        overlapping_holds: Vec::new(),
                     });
                     applied += 1;
                 }
@@ -1369,7 +1525,7 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
                     if entry.apply_timed_hold(
                         reason,
                         hold.cooldown_until,
-                        hold.learned_at,
+                        observation,
                         FLEET_HOLD_PROVENANCE,
                         now,
                     ) {
@@ -1468,94 +1624,133 @@ impl CodexQuotaRelease {
     }
 }
 
-/// `holds` without the plan-exhaustion holds that `releases` supersede
-/// (#16472), so a hold learned before a release is never re-armed by replay.
-#[must_use]
-pub fn holds_not_superseded(
-    holds: &[CodexAccountHold],
-    releases: &[CodexQuotaRelease],
-) -> Vec<CodexAccountHold> {
-    holds
-        .iter()
-        .filter(|hold| !releases.iter().any(|release| release.supersedes(hold)))
-        .cloned()
-        .collect()
-}
-
 /// This workspace's release evidence, as a heartbeat reports it upward
 /// (#16472): every Codex record whose newest observed headroom is recent
 /// enough to carry, name-sorted. `None` when unreadable or nothing qualifies,
 /// which omits the field exactly as an old worker would.
 #[must_use]
 pub fn live_codex_releases(workspace: &Path, now: u64) -> Option<Vec<CodexQuotaRelease>> {
-    let state = read_state(workspace).ok()?;
-    let mut releases: Vec<CodexQuotaRelease> = state
-        .accounts
-        .into_iter()
-        .filter(|entry| entry.provider == AccountProvider::Codex)
-        .filter_map(|entry| {
-            Some(CodexQuotaRelease {
-                name: entry.name,
-                observed_at: entry.quota_released_at?,
-            })
-        })
-        .filter(|release| release.is_carriable(now))
-        .collect();
-    releases.sort_by(|a, b| a.name.cmp(&b.name));
-    (!releases.is_empty()).then_some(releases)
+    live_codex_releases_across(&[workspace.to_path_buf()], now)
 }
 
-/// The union of [`live_codex_releases`] over `roots`: per account the newest
-/// observation wins, name-sorted; `None` when no root has evidence.
+/// Union manual ranking observations in workspace rows with the host's durable
+/// watch and heartbeat observations. Read the shared file once per report.
 #[must_use]
 pub fn live_codex_releases_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexQuotaRelease>> {
-    let mut merged: std::collections::BTreeMap<String, CodexQuotaRelease> =
-        std::collections::BTreeMap::new();
+    let mut newest = release_store::Observations::new();
+    let mut stores = HashSet::new();
     for root in roots {
-        for release in live_codex_releases(root, now).into_iter().flatten() {
-            let next = match merged.remove(&release.name) {
-                Some(current) => current.relayed(release),
-                None => release,
-            };
-            merged.insert(next.name.clone(), next);
+        let dir = release_store::directory(root);
+        if stores.insert(dir.clone()) {
+            for (name, observed_at) in release_store::read_or_warn(&dir) {
+                release_store::record(&mut newest, name, observed_at);
+            }
+        }
+        if let Ok(state) = read_state(root) {
+            for entry in state
+                .accounts
+                .into_iter()
+                .filter(|e| e.provider == AccountProvider::Codex)
+            {
+                if let Some(observed_at) = entry.quota_released_at {
+                    release_store::record(&mut newest, entry.name, observed_at);
+                }
+            }
         }
     }
-    (!merged.is_empty()).then(|| merged.into_values().collect())
+    let live: Vec<_> = newest
+        .into_iter()
+        .map(|(name, observed_at)| CodexQuotaRelease { name, observed_at })
+        .filter(|r| r.is_carriable(now))
+        .take(MAX_FLEET_HOLDS)
+        .collect();
+    (!live.is_empty()).then_some(live)
 }
 
-/// [`apply_codex_releases`] to every root of `roots`; returns the number of
-/// holds cleared in total.
+/// Record one batch of evidence per host and reconcile actual plan holds in
+/// its registered roots. A duplicate still retries any previously failed clear.
 pub fn apply_codex_releases_across(
     roots: &[PathBuf],
     releases: &[CodexQuotaRelease],
     provenance: &str,
     now: u64,
 ) -> usize {
-    roots
+    let mut newest = release_store::Observations::new();
+    for release in releases
         .iter()
-        .map(|root| apply_codex_releases(root, releases, provenance, now))
-        .sum()
+        .filter(|r| r.is_carriable(now))
+        .take(MAX_FLEET_HOLDS)
+    {
+        release_store::record(&mut newest, release.name.clone(), release.observed_at);
+    }
+    if newest.is_empty() || provenance.is_empty() {
+        return 0;
+    }
+    let mut stores = HashMap::new();
+    let mut cleared = 0;
+    for root in roots {
+        let dir = release_store::directory(root);
+        let saved = stores.entry(dir).or_insert_with_key(|dir| {
+            release_store::remember(dir, &newest, now)
+                .inspect_err(|error| {
+                    log::warn!(
+                        "could not record Codex release evidence in {}: {error}",
+                        dir.display()
+                    );
+                })
+                .is_ok()
+        });
+        if *saved {
+            match clear_workspace_holds(root, &newest, provenance, now) {
+                Ok(count) => cleared += count,
+                Err(error) => {
+                    log::warn!("could not apply Codex release to {}: {error}", root.display())
+                }
+            }
+        }
+    }
+    cleared
 }
 
-/// Whether `release` lifts `entry`'s hold: a live plan-exhaustion cooldown
-/// whose evidence is strictly older than the measurement. Nothing else is a
-/// quota fact (#16472).
-fn release_lifts(entry: &AccountHealth, observed_at: u64) -> bool {
-    entry.provider == AccountProvider::Codex
-        && entry.reason == HealthReason::PlanExhausted
-        && entry.cooldown_until.is_some()
-        && observed_at > entry.updated_at
-}
-
-/// Whether `observed_at` is newer than the release evidence a Codex record
-/// already keeps (#16472); a duplicate or older reading needs no write. Only a
-/// healthy or plan-exhausted record keeps it: other restrictions stay untouched.
-fn release_advances(entry: &AccountHealth, observed_at: u64) -> bool {
-    entry.provider == AccountProvider::Codex
-        && matches!(entry.reason, HealthReason::Healthy | HealthReason::PlanExhausted)
-        && entry
-            .quota_released_at
-            .is_none_or(|have| observed_at > have)
+fn clear_workspace_holds(
+    workspace: &Path,
+    releases: &release_store::Observations,
+    provenance: &str,
+    now: u64,
+) -> Result<usize> {
+    let matching = |entry: &AccountHealth| {
+        if entry.provider != AccountProvider::Codex {
+            return None;
+        }
+        releases
+            .get(&entry.name)
+            .copied()
+            .filter(|&at| entry.plan_hold_predates(at))
+    };
+    // A hold writer that acquired the lock before the observation was saved
+    // may still commit older evidence. Wait for it before deciding to skip.
+    let lock = lock_path(workspace);
+    if !lock.exists()
+        && !read_state(workspace)?
+            .accounts
+            .iter()
+            .any(|e| matching(e).is_some())
+    {
+        return Ok(0);
+    }
+    let _lock = MkdirLock::acquire(&lock).map_err(anyhow::Error::msg)?;
+    let mut state = read_state(workspace)?;
+    let mut cleared = 0;
+    for entry in &mut state.accounts {
+        if let Some(at) = matching(entry) {
+            entry.release_plan_hold(at, provenance, now);
+            cleared += 1;
+        }
+    }
+    if cleared > 0 {
+        write_state(workspace, &state)?;
+    }
+    Ok(cleared)
 }
 
 /// Apply release evidence to this workspace's health, returning how many
@@ -1580,72 +1775,7 @@ pub fn apply_codex_releases(
     provenance: &str,
     now: u64,
 ) -> usize {
-    let valid: Vec<&CodexQuotaRelease> = releases
-        .iter()
-        .filter(|release| release.is_carriable(now))
-        .take(MAX_FLEET_HOLDS)
-        .collect();
-    if valid.is_empty() || provenance.is_empty() {
-        return 0;
-    }
-    let needed = |state: &HealthFile| {
-        state.accounts.iter().any(|entry| {
-            valid.iter().any(|release| {
-                release.name == entry.name
-                    && (release_lifts(entry, release.observed_at.min(now))
-                        || release_advances(entry, release.observed_at.min(now)))
-            })
-        })
-    };
-    let result = (|| -> Result<usize> {
-        // The common pass finds nothing to release: no lock, no write.
-        if !needed(&read_state(workspace)?) {
-            return Ok(0);
-        }
-        let _lock = MkdirLock::acquire(&lock_path(workspace)).map_err(anyhow::Error::msg)?;
-        let mut state = read_state(workspace)?;
-        let mut cleared = 0;
-        let mut dirty = false;
-        for entry in &mut state.accounts {
-            let Some(observed_at) = valid
-                .iter()
-                .filter(|release| release.name == entry.name)
-                .map(|release| release.observed_at.min(now))
-                .max()
-            else {
-                continue;
-            };
-            if !release_lifts(entry, observed_at) {
-                // Keep the newest observation even with no hold to clear, so
-                // a delayed older exhaustion cannot re-arm the account later
-                // (#16472). Only a strictly newer reading writes.
-                if release_advances(entry, observed_at) {
-                    entry.quota_released_at = Some(observed_at);
-                    dirty = true;
-                }
-                continue;
-            }
-            dirty = true;
-            entry.reason = HealthReason::Healthy;
-            entry.cooldown_until = None;
-            entry.updated_at = now;
-            entry.signal_provenance = provenance.to_string();
-            entry.quota_released_at = entry.quota_released_at.max(Some(observed_at));
-            cleared += 1;
-        }
-        if dirty {
-            write_state(workspace, &state)?;
-        }
-        Ok(cleared)
-    })();
-    result.unwrap_or_else(|error| {
-        log::warn!(
-            "tokens_pool: could not apply codex quota releases to {}: {error}; keeping local \
-             evidence",
-            state_path(workspace).display()
-        );
-        0
-    })
+    apply_codex_releases_across(&[workspace.to_path_buf()], releases, provenance, now)
 }
 
 pub fn account_health(workspace: &Path, id: &AccountId) -> Result<Option<AccountHealth>> {

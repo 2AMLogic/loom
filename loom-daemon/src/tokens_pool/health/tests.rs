@@ -1777,12 +1777,15 @@ fn the_merge_never_shortens_a_local_hold() {
     );
     assert_eq!(
         merge_codex_holds(tmp.path(), &[remote_hold("a", "transient_failure", 5000)], 200),
-        0,
-        "an equal remote hold is ignored"
+        1,
+        "the independent restriction is retained behind the local hold"
     );
     let entry = held_entry(tmp.path(), "a").unwrap();
     assert_eq!(entry.cooldown_until, Some(5000));
-    assert_eq!(entry.signal_provenance, "adapter_v1", "nothing was rewritten");
+    assert_eq!(
+        entry.signal_provenance, "adapter_v1",
+        "the primary hold keeps its own provenance"
+    );
 
     // Strictly later wins wholesale: the deadline extends and the record
     // names the fact that carries the later deadline.
@@ -2113,15 +2116,6 @@ fn release_evidence_ages_out_and_supersedes_only_older_plan_holds() {
     let other = remote_hold("b", "plan_exhausted", 5000);
     assert!(!evidence.supersedes(&other));
 
-    let kept = holds_not_superseded(
-        &[
-            held("plan_exhausted", Some(100)),
-            held("plan_exhausted", Some(200)),
-            other.clone(),
-        ],
-        std::slice::from_ref(&evidence),
-    );
-    assert_eq!(kept.len(), 2);
     assert_eq!(evidence.clone().relayed(release("a", 90)), evidence);
     assert_eq!(evidence.relayed(release("a", 160)), release("a", 160));
 }
@@ -2158,7 +2152,7 @@ fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
     assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
     // Healthy now: the later reading is recorded without clearing anything.
     assert_eq!(apply_codex_releases(root.path(), &[release("a", 190)], "watch", 201), 0);
-    assert_eq!(held_entry(root.path(), "a").unwrap().quota_released_at, Some(190));
+    assert_eq!(live_codex_releases(root.path(), 201), Some(vec![release("a", 190)]));
     // The delayed exhaustion (learned at 170) is older than the newest reading.
     assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 170)], 202), 0);
     assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(202));
@@ -2168,4 +2162,113 @@ fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
         assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 203), 0);
     }
     assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
+}
+
+#[test]
+fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("seat", 1600, 990)
+    };
+    let plan = learned_hold("seat", 5000, 1000);
+    merge_codex_holds(a.path(), std::slice::from_ref(&session), 1000);
+    merge_codex_holds(b.path(), std::slice::from_ref(&plan), 1000);
+    let report = live_codex_holds_across(&roots, 1000).unwrap();
+    assert_eq!(report, [plan, session.clone()]);
+    merge_codex_holds_across(&roots, &report, 1000);
+    for root in &roots {
+        assert_eq!(live_codex_holds(root, 1000).unwrap(), report);
+        assert_eq!(held_entry(root, "seat").unwrap().cooldown_until, Some(5000));
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in roots {
+        let entry = held_entry(&root, "seat").unwrap();
+        assert_eq!(entry.reason, HealthReason::SessionLimit);
+        assert!(!entry.is_eligible_at(1599));
+        assert!(entry.is_eligible_at(1600));
+        assert_eq!(live_codex_holds(&root, 1010).unwrap(), [session.clone()]);
+    }
+}
+
+#[test]
+fn skewed_release_rejects_a_later_delivery_even_in_a_new_workspace() {
+    let existing = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    local_exhaustion(existing.path(), "seat", 5000);
+    let roots = [existing.path().to_owned(), fresh.path().to_owned()];
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "peer", 1000), 1);
+    assert!(held_entry(fresh.path(), "seat").is_none());
+    for root in &roots {
+        assert_eq!(live_codex_releases(root, 1001), Some(vec![release("seat", 1010)]));
+        assert_eq!(merge_codex_holds(root, &[learned_hold("seat", 5000, 1005)], 1012), 0);
+        let apply_snapshot = |at| {
+            record_availability_at(
+                root,
+                &codex_id("seat"),
+                AvailabilityOutcome::Exhausted {
+                    until: 5000,
+                    observed_at: at,
+                },
+                "ranking",
+                1012,
+            )
+            .unwrap()
+        };
+        assert_eq!(apply_snapshot(1005), AvailabilityEffect::Unchanged);
+        assert!(held_entry(root, "seat").unwrap().is_eligible_at(1012));
+        assert_eq!(apply_snapshot(1011), AvailabilityEffect::MarkedExhausted);
+        assert!(!held_entry(root, "seat").unwrap().is_eligible_at(1012));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn fresh_watch_readings_keep_healthy_files_untouched_and_advance_replay_protection() {
+    let host = tempfile::tempdir().unwrap();
+    let _env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        host.path(),
+    );
+
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    for root in &roots {
+        local_exhaustion(root, "seat", 5000);
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in &roots {
+        fs::File::options()
+            .write(true)
+            .open(state_path(root))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    for at in [1070, 1130] {
+        assert_eq!(apply_codex_releases_across(&roots, &[release("seat", at)], "watch", at), 0);
+        for root in &roots {
+            assert_eq!(
+                fs::metadata(state_path(root)).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH
+            );
+        }
+    }
+    let ledger = host.path().join(".loom/codex-quota-releases.json");
+    fs::File::options()
+        .write(true)
+        .open(&ledger)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1130)], "watch", 1131), 0);
+    assert_eq!(fs::metadata(&ledger).unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    for root in &roots {
+        assert!(!root.join(".loom/codex-quota-releases.json").exists());
+    }
+    assert_eq!(live_codex_releases_across(&roots, 1131), Some(vec![release("seat", 1130)]));
+    assert_eq!(merge_codex_holds_across(&roots, &[learned_hold("seat", 5000, 1100)], 1131), 0);
 }

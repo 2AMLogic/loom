@@ -789,7 +789,8 @@ fn a_release_on_the_heartbeat_answer_lifts_the_workers_hold() {
                     ],
                     "codex_releases": [
                         {"name": "agent-9", "observed_at": learned + 300},
-                        {"name": "agent-10", "observed_at": learned + 300}
+                        {"name": "agent-10", "observed_at": learned + 300},
+                        {"name": "agent-11", "observed_at": until + 300}
                     ]
                 }),
             )

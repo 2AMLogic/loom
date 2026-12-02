@@ -1750,7 +1750,8 @@ fn a_plan_release_leaves_a_separate_session_restriction_published() {
     let session = json!({"name": "agent-9", "reason": "session_limit",
         "cooldown_until": at(base, 600), "learned_at": at(base, -5)});
     beat(&s, A, &hb_with(A, Some(json!([plan])), None));
-    beat(&s, B, &hb_with(B, Some(json!([session.clone()])), None));
+    let overlap = beat(&s, B, &hb_with(B, Some(json!([session.clone()])), None));
+    assert_eq!(overlap["codex_holds"].as_array().unwrap().len(), 2);
     beat(
         &s,
         A,

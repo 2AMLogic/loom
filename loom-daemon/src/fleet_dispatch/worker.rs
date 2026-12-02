@@ -816,9 +816,8 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
                         let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
                         let releases = resp.codex_releases.as_deref().unwrap_or_default();
-                        // Releases first, so a hold they supersede is neither
-                        // cleared and re-armed nor merged into a workspace that
-                        // has no record of the release (#16472).
+                        // The merge reads accepted release evidence under the
+                        // workspace lock, including evidence from earlier replies.
                         crate::tokens_pool::health::apply_codex_releases_across(
                             &roots,
                             releases,
@@ -827,9 +826,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         );
                         if let Some(holds) = &resp.codex_holds {
                             crate::tokens_pool::health::merge_codex_holds_across(
-                                &roots,
-                                &crate::tokens_pool::health::holds_not_superseded(holds, releases),
-                                now,
+                                &roots, holds, now,
                             );
                         }
                     }

@@ -161,7 +161,7 @@ pub struct Server<I: Identity> {
     /// still republishes what workers report.
     codex_health: Option<PathBuf>,
     /// The fleet's Codex holds as workers reported them (#15091): account
-    /// name → the latest-deadline hold. Merged with the captain's own at
+    /// name and reason → the latest-deadline hold. Merged with the captain's own at
     /// publish; an earlier report never shortens a later one, and entries
     /// decay by their own deadlines (pruned on ingest and publish).
     fleet_codex_holds: Mutex<
@@ -405,10 +405,6 @@ impl<I: Identity> Server<I> {
         let live = |hold: &crate::tokens_pool::health::CodexAccountHold| {
             !releases.iter().any(|release| release.supersedes(hold))
         };
-        let mut merged: std::collections::BTreeMap<
-            String,
-            crate::tokens_pool::health::CodexAccountHold,
-        > = std::collections::BTreeMap::new();
         let mut candidates: Vec<crate::tokens_pool::health::CodexAccountHold> = Vec::new();
         if let Some(workspace) = &self.codex_health {
             let roots = crate::tokens_pool::health::codex_health_roots(workspace);
@@ -426,18 +422,7 @@ impl<I: Identity> Server<I> {
             fleet.retain(|_, hold| hold.cooldown_until > now);
             candidates.extend(fleet.values().cloned());
         }
-        // A plan hold the captain knows was released since is dropped before
-        // the per-account winner is chosen (#16472), so it neither re-arms a
-        // peer nor hides the restriction that survives it.
-        for hold in candidates.into_iter().filter(live) {
-            let name = hold.name.clone();
-            let next = match merged.remove(&name) {
-                Some(current) => current.relayed(hold),
-                None => hold,
-            };
-            merged.insert(name, next);
-        }
-        (!merged.is_empty()).then(|| merged.into_values().collect())
+        crate::tokens_pool::health::merge_reported_holds(candidates.into_iter().filter(live))
     }
 
     /// The plan-headroom observations to publish (#16472); `None` when there
