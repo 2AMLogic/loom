@@ -76,11 +76,10 @@ printf '%s\n' '(any(.labels[].name; . == "loom:frozen") | not) and (any(.labels[
 EOF
 chmod +x "$TMP/.loom/scripts/skip-labels.sh"
 
-# The finding-work section's bash blocks, one file each: 1-3 are the listings,
-# 4 is the claim probe (not run here).
+# Extract the three listing commands from the finding-work section.
 awk -v d="$TMP" '
     /^### How to Find Work/ { in_sec = 1 }
-    /^### Priority Guidelines/ { in_sec = 0 }
+    in_sec && /^## / { exit }
     in_sec && /^```bash/ { in_blk = 1; n++; f = sprintf("%s/step-%d.sh", d, n); next }
     in_sec && in_blk && /^```$/ { in_blk = 0; close(f); next }
     in_sec && in_blk { print > f }
