@@ -27,6 +27,11 @@
 //!   `link-root-missing` naming the path. Copy mode has no payload symlink,
 //!   so it is never held this way.
 //!
+//! A linked consumer (#16389) is clear on both copies once its links have
+//! resolved: its files are the host's own, this daemon never resyncs it
+//! (#16392), and so no W3/W4 hold on it could ever clear. One that stood from
+//! before it was linked clears on the next pass.
+//!
 //! A copy that could not be read this pass is [`Verdict::Unknown`], which
 //! keeps whatever the last pass found.
 //!
@@ -45,6 +50,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::{git, Env, LazyPayload, Memory, NotCurrent, WState, WorkspaceReport};
+use crate::init::payload::linked_roots::LinkedInstall;
 use crate::init::payload::{gate_metadata, materialize_with, ResyncRefusal};
 use crate::install_compat::{
     Compat, DaemonCompat, InstallMeta, Version, INSTALL_METADATA_PATH, SUPPORTS_INSTALLED,
@@ -400,6 +406,15 @@ fn checkout(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Finding::clear(),
         Err(_) => return Finding::unknown(),
     };
+    // A linked consumer (#16389, #16392) is never resynced, so no hold on it
+    // could clear through a resync, and its files are the host's own, not
+    // this payload's to judge. Not held, whatever a stale stamp in the file
+    // says; a hold from before it was linked clears here. Its links were
+    // judged first (#16408), so a checkout whose link root is missing on
+    // this host is held before the marker is read.
+    if LinkedInstall::from_metadata(&raw).is_some() {
+        return Finding::clear();
+    }
     let daemon = judge.daemon();
     // A half-applied resync is held whatever its versions say: the stamp is
     // written last, so it still names the old release (#11109).

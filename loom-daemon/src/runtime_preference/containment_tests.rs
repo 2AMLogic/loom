@@ -4,14 +4,34 @@
 //! proof-producing preparer itself (Docker validation, lease, in-container
 //! policy) is exercised by `tests/private_workspace_docker.rs`.
 use super::*;
+use crate::env_test_support::EnvGuard;
 use crate::runtime_admission::{AdmissionContext, ContainmentProof};
 use std::fs;
+
+const GUARDED_ENV: [&str; 14] = [
+    "LOOM_RUNTIME",
+    "LOOM_RUNTIME_BUILDER",
+    "LOOM_RUNTIME_JUDGE",
+    "LOOM_RUNTIME_SWEEP_LIFECYCLE",
+    "LOOM_CODEX_PROFILE_ROOT",
+    "LOOM_CODEX_PROFILE",
+    "LOOM_CODEX_HOME",
+    "CODEX_HOME",
+    "LOOM_SPAWN_NO_EXPORT",
+    "LOOM_CODEX_NO_EXEC",
+    ceiling::MAX_CONCURRENT_ENV,
+    // #11400: the opencode backstop's credential comes from the zai
+    // seat `workspace` provisions, never the launching shell.
+    "ZAI_API_KEY",
+    "LOOM_NATIVE_AUTH_FILE",
+    crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV,
+];
 
 /// The third field holds the crate-wide `LOOM_CODEX_PROFILE_ROOT` lock (#9964);
 /// the fourth the crate-wide `LOOM_CODEX_HOME` lock (#15174), acquired before
 /// it and released after (see `codex_home_env`'s documented lock order).
 struct Env(
-    Vec<(&'static str, Option<String>)>,
+    #[allow(dead_code)] EnvGuard,
     tempfile::TempDir,
     crate::tokens_pool::profile_root_env::ProfileRootLock,
     crate::tokens_pool::codex_home_env::CodexHomeLock,
@@ -20,44 +40,13 @@ impl Env {
     fn new() -> Self {
         let codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let lock = crate::tokens_pool::profile_root_env::lock();
-        let keys = [
-            "LOOM_RUNTIME",
-            "LOOM_RUNTIME_BUILDER",
-            "LOOM_RUNTIME_JUDGE",
-            "LOOM_RUNTIME_SWEEP_LIFECYCLE",
-            "LOOM_CODEX_PROFILE_ROOT",
-            "LOOM_CODEX_PROFILE",
-            "LOOM_CODEX_HOME",
-            "CODEX_HOME",
-            "LOOM_SPAWN_NO_EXPORT",
-            "LOOM_CODEX_NO_EXEC",
-            ceiling::MAX_CONCURRENT_ENV,
-            // #11400: the opencode backstop's credential comes from the zai
-            // seat `workspace` provisions, never the launching shell.
-            "ZAI_API_KEY",
-            "LOOM_NATIVE_AUTH_FILE",
-            crate::api_keys_pool::paths::SHARED_API_KEYS_DIR_ENV,
-        ];
-        let prior = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
-        for key in keys {
-            std::env::remove_var(key);
-        }
         let profiles = tempfile::tempdir().unwrap();
-        std::env::set_var("LOOM_CODEX_PROFILE_ROOT", profiles.path());
-        Self(prior, profiles, lock, codex_home_lock)
+        let env = EnvGuard::clear(&GUARDED_ENV)
+            .and_set("LOOM_CODEX_PROFILE_ROOT", Some(profiles.path().as_os_str()));
+        Self(env, profiles, lock, codex_home_lock)
     }
     fn provision_codex_seat(&self) {
         fs::create_dir_all(self.1.path().join("seat")).unwrap();
-    }
-}
-impl Drop for Env {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
     }
 }
 
