@@ -8,6 +8,7 @@ use crate::tokens_pool::account_scope::{
 use anyhow::{anyhow, Result};
 
 use super::accounts_session::handle_session_command;
+use super::accounts_session_seat as seat;
 use super::tokens::resolve_tokens_workspace;
 use crate::cli::AccountsAction;
 
@@ -135,14 +136,10 @@ pub(crate) fn handle_accounts_command(action: AccountsAction, workspace: &str) -
     // never touches the Codex registry below (#14371). `--provider opencode`
     // lists registered OpenCode seats the same way (#14370).
     if let AccountsAction::List { provider, json } = &action {
-        if super::accounts_session_opencode::is_opencode(provider) {
-            let registry = resolve_registry(workspace)?;
-            return super::accounts_session_opencode::list(registry.workspace.clone(), *json);
-        }
-        if super::accounts_session_claude::is_claude(provider)? {
+        if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(provider)? {
             // Same workspace resolution as `accounts session status --provider claude`.
             let registry = resolve_registry(workspace)?;
-            return super::accounts_session_claude::list(registry.workspace.clone(), *json);
+            return seat::list(seat_provider, registry.workspace.clone(), *json);
         }
     }
 
