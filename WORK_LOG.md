@@ -19,6 +19,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **Issue #16506** (closed): Share launchd domain resolution and bounded supervisor probes between daemon_install_state and restart_verify
+- **PR #16514**: refactor: share launchd domain resolution and bounded probes across restart_verify
+- **Issue #16453** (closed): Remove orphaned merge-pr stacked-reconcile and closed-by-merge CLI surfaces (~585 LOC)
+- **PR #16509**: refactor: remove orphaned merge-pr stacked-reconcile and closed-by-merge verbs
+- **Issue #16503** (closed): Reuse the token_pool fixture in eleven private-workspace recovery tests
+- **PR #16511**: test: reuse token_pool fixture in private-workspace recover tests
 - **PR #16505**: fix: skip older resync pushes when a newer PR is open
 - **Issue #16501** (closed): Resync lane: a lagging host can open a lower-version resync PR while a higher-version one is already open, and nothing closes it
 - **PR #16499**: fix: prove installer hook wiring in the versionless resync review classifier
