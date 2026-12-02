@@ -3539,7 +3539,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -3594,8 +3594,16 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
         # below applies a dedicated write-marker scan for this kind instead of
         # handing the raw body to the shell-syntax scanner.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
-            return "structured"
+        #
+        # A structured token does NOT end the scan: a LATER segment may be the
+        # shell that actually owns the heredoc (`python3 -c pass; bash <<EOF`,
+        # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the
+        # line wins over structured, so remember it and keep walking; it is
+        # returned only if no segment resolves to a shell/unresolvable word.
+        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) {
+            seen_structured = 1
+            continue
+        }
         # (3) Fail CLOSED on a command word that resolves to no name at all --
         # a variable / command substitution, or an empty word. See the
         # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
@@ -3605,6 +3613,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         if (base == "" || base ~ /[$`]/)
             return "unresolvable"
     }
+    if (seen_structured) return "structured"
     return ""
 }
 # Boolean wrapper over interpreter_opener_kind(), carrying the shell_only

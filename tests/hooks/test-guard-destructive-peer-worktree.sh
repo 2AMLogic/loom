@@ -221,6 +221,36 @@ assert_deny_env "scoping: a SHELL-kind heredoc writing into the main checkout st
 echo x > $PEER_REPO/src/shellheredoc.txt
 EOF" "$PEER_REPO"
 
+echo ""
+echo -e "${YELLOW}--- multi-segment opener: a structured token must not shadow the shell that owns the heredoc (#4178) ---${NC}"
+# =========================================================================
+# interpreter_opener_kind() resolves the WHOLE line: shell/unresolvable in ANY
+# segment wins over a structured token in an earlier one.
+assert_deny_env "multi-segment: 'python3 -c pass; bash <<EOF' still denies a main-checkout write (#4178)" \
+    "$PEER_PIN" "python3 -c 'pass'; bash <<'EOF'
+echo x > $PEER_REPO/src/multiseg1.txt
+EOF" "$PEER_REPO"
+assert_deny_env "multi-segment: 'cat <<EOF | python3 | bash' still denies (#4178)" \
+    "$PEER_PIN" "cat <<'EOF' | python3 | bash
+echo x > $PEER_REPO/src/multiseg2.txt
+EOF" "$PEER_REPO"
+assert_deny_env "multi-segment: 'python3 -m json.tool /dev/null && bash <<EOF' still denies (#4178)" \
+    "$PEER_PIN" "python3 -m json.tool /dev/null && bash <<'EOF'
+echo x > $PEER_REPO/src/multiseg3.txt
+EOF" "$PEER_REPO"
+assert_deny_env "multi-segment: unquoted delimiter 'python3 -c pass; bash <<EOF' still denies (#4178)" \
+    "$PEER_PIN" "python3 -c 'pass'; bash <<EOF
+echo x > $PEER_REPO/src/multiseg4.txt
+EOF" "$PEER_REPO"
+assert_deny_env "multi-segment: structured before UNRESOLVABLE ('python3 -c pass; \$SHELL <<EOF') still denies (#4178)" \
+    "$PEER_PIN" "python3 -c 'pass'; \$SHELL <<'EOF'
+echo x > $PEER_REPO/src/multiseg5.txt
+EOF" "$PEER_REPO"
+assert_allow_env "multi-segment control: 'python3 -c pass; cat <<EOF' (no shell) with inert data allows" \
+    "$PEER_PIN" "python3 -c 'pass'; cat <<'EOF'
+echo x > $PEER_REPO/src/multiseg6.txt
+EOF" "$PEER_REPO"
+
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true
 rm -rf "$PEER_EXT_BASE" "$PEER_REPO"
