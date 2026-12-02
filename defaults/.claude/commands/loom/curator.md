@@ -604,8 +604,17 @@ An issue whose body has `<!-- loom:tracker -->` alone on a line (outside a code 
 ### The premise gate runs BEFORE enrichment (#8396)
 
 ```bash
-./.loom/scripts/premise-check.sh --issue <number>   # 0 ⇒ enrich as usual
+./.loom/scripts/premise-check.sh --issue <number>
 ```
+
+On exit `0`, enrich as usual with one exception. If `RESOLUTION=approved`
+and the current body still contains the fenced `decision` block, post **all
+substantive enrichment in a Curator comment**, including missing sections.
+The approval binds the title and proposal. Preserve both, the premise record
+and the answered block. Only update standalone estimate and points markers
+in the body as needed, then run normal curation completion. A material
+change to the approved scope requires re-publishing the decision with
+`loom-daemon operator-decision apply` for a new ruling.
 
 Non-zero means **do not enrich yet** — enrichment is what made #7855 expensive.
 Fail closed: `1` (the gate could not run) is handled as `10`, never as `0`.
@@ -1099,7 +1108,8 @@ Estimates never change approval, consolidation, dependencies or readiness.
 
 ## Where to Add Enhancements
 
-**Use a hybrid approach** based on issue quality:
+If the premise gate above requires a comment, use it regardless of issue
+quality. Otherwise choose based on the original description:
 
 ### When to Use Comments (Preserve Original)
 
