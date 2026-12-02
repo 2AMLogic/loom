@@ -336,19 +336,38 @@ fn park_memory_ceiling_streak(issue: u32, detail: &str) -> String {
 /// `MemoryMax=none`) has no ceiling to raise — the host's OOM killer took the
 /// attempt — so the park says that and points at a ceiling or the host's
 /// memory pressure instead, never "Raise the ceiling".
+///
+/// #16413: the whole explanation follows the remedy onto that branch. The
+/// same comment must not open by saying the step was killed at a scope
+/// `MemoryMax` it never had, nor that the work "hits the same `MemoryMax`".
 #[test]
 fn the_park_comment_of_an_uncapped_memory_ceiling_streak_does_not_say_raise_the_ceiling() {
     let log = park_memory_ceiling_streak(54, "MemoryMax=none, peak=4294967296");
     assert!(log.contains("--add-label loom:blocked"), "{log}");
     assert!(
-        log.contains("killed at its agent scope's memory ceiling 3 times in a row (MemoryMax=none, peak=4294967296)"),
-        "the detail is still named: {log}"
+        log.contains(
+            "was killed (its agent scope had no memory ceiling, so the host's OOM killer took it) \
+             3 times in a row (MemoryMax=none, peak=4294967296)"
+        ),
+        "the uncapped opening names the real killer, and the detail is still named: {log}"
+    );
+    assert!(
+        log.contains("the same work on the same host runs into the same memory pressure"),
+        "the uncapped explanation blames the host, not a `MemoryMax`: {log}"
     );
     assert!(log.contains("no `MemoryMax`"), "the uncapped remedy: {log}");
     assert!(log.contains("OOM killer"), "the real cause is named: {log}");
     assert!(
         log.contains("(`autonomous.agentMemoryMax`) or reduce the host's memory pressure"),
         "the remedy names a ceiling or the host's pressure: {log}"
+    );
+    assert!(
+        !log.contains("hits the same `MemoryMax`"),
+        "the scope had no `MemoryMax` to hit: {log}"
+    );
+    assert!(
+        !log.contains("memory ceiling 3 times in a row"),
+        "the host's OOM killer took the attempt, not a scope ceiling: {log}"
     );
     assert!(!log.contains("Raise the ceiling"), "nothing to raise: {log}");
     assert!(!log.contains("LOOM_SWEEP_MEMORY_MAX"), "nothing to raise: {log}");
@@ -359,11 +378,18 @@ fn the_park_comment_of_an_uncapped_memory_ceiling_streak_does_not_say_raise_the_
         log.contains("`loom-daemon quarantine clear 54`"),
         "the clear instruction survives the swap: {log}"
     );
+    assert!(
+        log.contains(
+            "or wait for the 3600s TTL — both release the in-memory pause AND restore `loom:issue`"
+        ),
+        "the TTL release survives the swap: {log}"
+    );
 }
 
 /// #16359: the uncapped branch keys on the detail `describe()` renders, so a
 /// bare class, an empty detail or a malformed one falls back to the capped
-/// wording rather than claiming the scope had no `MemoryMax`.
+/// wording rather than claiming the scope had no `MemoryMax`. #16413: that
+/// includes the opening and explanatory clauses, not only the remedy.
 #[test]
 fn a_memory_ceiling_park_with_an_empty_or_malformed_detail_keeps_the_capped_wording() {
     for detail in ["", "   ", "peak=4294967296", "MemoryMax", "MemoryMax="] {
@@ -374,8 +400,17 @@ fn a_memory_ceiling_park_with_an_empty_or_malformed_detail_keeps_the_capped_word
             ),
             "detail {detail:?}: {log}"
         );
+        assert!(
+            log.contains("was killed at its agent scope's memory ceiling 3 times in a row ("),
+            "detail {detail:?}: the capped opening stays: {log}"
+        );
+        assert!(
+            log.contains("the same work in the same scope hits the same `MemoryMax`"),
+            "detail {detail:?}: the capped explanation stays: {log}"
+        );
         assert!(!log.contains("no `MemoryMax`"), "detail {detail:?}: {log}");
         assert!(!log.contains("OOM killer"), "detail {detail:?}: {log}");
+        assert!(!log.contains("runs into the same memory pressure"), "detail {detail:?}: {log}");
     }
 }
 

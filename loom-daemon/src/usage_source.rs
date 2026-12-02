@@ -507,8 +507,9 @@ pub fn sweep_tokens_by_model(
             &crate::launch_record::sweep_log_path(workspace_root, issue),
             window,
         ),
-        // No window: the reader decodes no counter yet, so there is nothing
-        // to select this dispatch's records out of (#16152).
+        // No window: the stream's events carry no timestamp to select a
+        // dispatch's records by, and a sweep log is one sweep — every launch
+        // in it is summed (#16152).
         UsageSource::AgyLaunchStream => {
             crate::agy_usage::close(&crate::launch_record::sweep_log_path(workspace_root, issue))
                 .ok()
@@ -682,6 +683,13 @@ pub fn role_tick_tokens_by_model(
     {
         return None;
     }
+    // #16152: a per-role log is append-only across every tick, and an `agy`
+    // stream carries no timestamp to window by — so the tick reads its own
+    // invocation of the log, the last one, and never an earlier tick's usage
+    // too.
+    if UsageSource::for_runtime(runtime) == UsageSource::AgyLaunchStream {
+        return crate::agy_usage::close_last_invocation(log_path).ok();
+    }
     native_tokens_by_model(runtime, &role_tick_directories(root), log_path, window, session_ids)
 }
 
@@ -790,9 +798,15 @@ pub(crate) fn native_close_usage(
     // #16152: an `agy` close reads its own log and names the miss itself —
     // a refused or unreadable log is `StoreUnreadable`, a read one that
     // decoded no counter is `NoAttributableUsage` — so the run is never
-    // silent and never reads as a measured zero.
+    // silent and never reads as a measured zero. A role tick (`step_item` is
+    // `None`) reads only its own invocation of the append-only per-role log,
+    // the last one; a step reads its own log whole.
     if UsageSource::for_runtime(runtime) == UsageSource::AgyLaunchStream {
-        return crate::agy_usage::close(log_path);
+        return if step_item.is_none() {
+            crate::agy_usage::close_last_invocation(log_path)
+        } else {
+            crate::agy_usage::close(log_path)
+        };
     }
     let rows = match step_item {
         Some(item) => step_tokens_by_model(runtime, root, item, log_path, window, session_ids),
@@ -1025,10 +1039,8 @@ mod tests {
 
     /// #16152: an `agy` close is never silent. A step whose own log is
     /// missing, refused or unreadable says `store_unreadable`; one whose log
-    /// was read but decoded no counter — the only kind there is until a
-    /// capture records the `result` event's shape — says
-    /// `no_attributable_usage`. Neither is a measured zero, and no path
-    /// returns a row.
+    /// was read but decoded no counter — a log with no `result` event in it —
+    /// says `no_attributable_usage`. Neither is a measured zero.
     #[test]
     fn an_agy_close_says_why_it_found_nothing() {
         use crate::observability::runtime_usage::missing::UsageMissing as M;
@@ -1122,6 +1134,87 @@ mod tests {
                 &[(at("2026-11-27T00:00:00Z"), at("2026-11-27T00:30:00Z"))]
             ),
             vec![None]
+        );
+    }
+
+    /// #16152: the recorded `agy` stream, in a log, is a row through every
+    /// reader — a step's own log, a sweep's, and a role tick's, which reads
+    /// its own invocation of the append-only per-role log and no earlier
+    /// tick's.
+    #[test]
+    fn an_agy_log_holding_the_recorded_stream_is_counted_through_every_reader() {
+        const STREAM: &str =
+            include_str!("../tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl");
+        let row = ModelUsageTotals {
+            model: "gemini-4-neon".to_string(),
+            speed: "standard".to_string(),
+            service_tier: "standard".to_string(),
+            input: 11_850,
+            cache_read: 7_502,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 237,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join(".loom").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let ids = NativeSessionIds::default();
+        let window = Some((at("2026-12-02T02:12:00Z"), at("2026-12-02T02:13:00Z")));
+        let launch = format!("# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{STREAM}");
+
+        // A step's own log, whole.
+        let step = logs.join("step-builder-16152.log");
+        std::fs::write(&step, &launch).unwrap();
+        assert_eq!(
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                Some((16152, false)),
+                &step,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
+            Ok(vec![row.clone()])
+        );
+        assert_eq!(
+            step_tokens_by_model(Some("agy"), tmp.path(), (16152, false), &step, window, &ids),
+            Some(vec![row.clone()])
+        );
+
+        // A sweep's log: every launch in it.
+        std::fs::write(logs.join("sweep-issue-16152.log"), &launch).unwrap();
+        assert_eq!(
+            sweep_tokens_by_model(Some("agy"), tmp.path(), 16152, None),
+            Some(vec![row.clone()])
+        );
+
+        // A role tick: the per-role log holds an earlier tick's launch too,
+        // and only its last invocation — this tick's — is read.
+        let role_log = logs.join("role-guide.log");
+        std::fs::write(
+            &role_log,
+            format!(
+                "\n==== loom-daemon role_runner: role-guide-1-1 role=guide ====\n{launch}\
+                 \n==== loom-daemon role_runner: role-guide-1-2 role=guide ====\n{launch}"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            native_close_usage(
+                Some("agy"),
+                tmp.path(),
+                None,
+                &role_log,
+                window,
+                &ids,
+                SessionEvidence::Unknown,
+            ),
+            Ok(vec![row.clone()])
+        );
+        assert_eq!(
+            role_tick_tokens_by_model(Some("agy"), tmp.path(), &role_log, window, &ids),
+            Some(vec![row])
         );
     }
 
