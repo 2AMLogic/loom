@@ -168,6 +168,36 @@ fn a_judge_steps_claim_is_held_elsewhere_only_when_another_sweep_holds_the_lease
     assert!(!reg.step_lease_held_elsewhere(21, StepRole::Judge, "anyone", Utc::now()));
 }
 
+/// #16540: the roll's strict read keeps its own check beside the shared row
+/// decode. A line the decode drops, or a marker the CLI's reader rejects,
+/// makes the whole read `None` even beside a valid lease, while the lenient
+/// read keeps every row that decodes.
+#[test]
+fn the_roll_strict_read_rejects_a_malformed_row_beside_a_valid_lease() {
+    use crate::sweep_registry::test_support::fixture_registry_with_lease_gh;
+    let valid = role_lease_row(5, "step-judge-22-1");
+    for (bad, lenient) in [
+        ("not json", 1),
+        (
+            r#"{"id":9,"updated_at":"yesterday","body":"<!-- loom:pr-lease role=judge host=h sweep=s -->"}"#,
+            1,
+        ),
+        (
+            r#"{"id":9,"updated_at":"2026-10-14T10:00:00Z","body":"<!-- loom:pr-lease role=builder host=h sweep=s -->"}"#,
+            2,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let listing = format!("{valid}\n{bad}\n");
+        let reg = fixture_registry_with_lease_gh(dir.path(), &listing, 0);
+        assert!(reg.read_roll_role_lease_rows(22).is_none(), "{listing}");
+        assert_eq!(reg.read_role_lease_rows(22).map(|rows| rows.len()), Some(lenient), "{listing}");
+    }
+    let dir = tempdir().unwrap();
+    let reg = fixture_registry_with_lease_gh(dir.path(), &format!("{valid}\n"), 0);
+    assert_eq!(reg.read_roll_role_lease_rows(22).map(|rows| rows.len()), Some(1));
+}
+
 /// A registry whose fake `gh` serves `lease_rows` for comment reads and
 /// appends every other call's arguments to the returned write log.
 fn registry_logging_writes(dir: &std::path::Path, lease_rows: &str) -> (SweepRegistry, PathBuf) {
