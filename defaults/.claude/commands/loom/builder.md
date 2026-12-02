@@ -633,7 +633,7 @@ For a live acceptance criterion, run the requested check in its real environment
 
 ### MANDATORY: Derive Titles From Your Diff, Not the Issue
 
-Read the staged diff before naming the commit or PR. Describe the change with its own conventional prefix. Omit literal skip-CI markers from titles and bodies because they suppress the checks required for review.
+Read the staged diff before naming the commit or PR. Describe the change with its own conventional prefix. Never write a skip-CI marker in a commit or PR title or body. It suppresses required checks and `create-pr.sh` refuses it (#11389).
 
 ### Commit Conventions: DCO / sign-off
 
