@@ -74,9 +74,8 @@ lease; worktree left untouched.` and stop — no snapshot, reset or checkout.
 worktree as occupied; a clean one may proceed.
 
 Run the selection below in Bash from the primary checkout. Set `PR_NUMBER`
-to the PR number and `PR_REPO` to the checkout's origin repository
-(`OWNER/REPO`, or `HOST/OWNER/REPO` on GitHub Enterprise). Use the same
-repository for subsequent Forge reads. A failed read, invalid head ref or
+to the claimed PR number. Resolve its base repository from the primary
+checkout's origin and retain `PR_REPO` for subsequent forge reads. A failed read, invalid head ref or
 repository identity, or cross-repository flag that contradicts that identity
 stops selection before any worktree or checkout action.
 
@@ -88,6 +87,8 @@ helper reports a collision or otherwise fails.
 # PR worktree selection
 unset WORKTREE_PR WORKTREE_ABS ISSUE_NUM WORKTREE_PATH
 [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || exit 1
+ORIGIN_URL=$(git remote get-url origin) || exit 1
+PR_REPO=$(gh repo view "$ORIGIN_URL" --json url --jq '.url | sub("^https?://"; "")') || exit 1
 [[ "$PR_REPO" =~ ^([[:alnum:].-]+/)?[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || exit 1
 BASE_OWNER="${PR_REPO%/*}"
 BASE_REPO="${BASE_OWNER##*/}/${PR_REPO##*/}"
@@ -853,7 +854,7 @@ dispatched for is still unaddressed:
 gh pr view $N --comments          # is the Judge's blocking comment already answered?
 loom-daemon forge wait-checks $N --timeout 20   # failing ones now GREEN/NONE?
 gh pr view $N --json labels --jq '.labels[].name'   # is it back on loom:review-requested / loom:pr?
-git fetch origin && git log --oneline "$CLAIM_HEAD_SHA..origin/$(git branch --show-current)"
+git fetch --no-tags origin "refs/pull/$N/head" && [ "$(git rev-parse FETCH_HEAD)" = "$CURRENT_HEAD_SHA" ] && git log --oneline "$CLAIM_HEAD_SHA..FETCH_HEAD"
 ```
 
 | Finding | Action |
@@ -889,7 +890,7 @@ their head in, or stand down), never force.
 Use `N` from the claim. The forge must still show that open PR at the pinned
 head on the checked-out branch. Fetch its named base from `origin` and use the
 verified commit for the update, workflow lint and discard guard. The same PR
-snapshot must still hold immediately before the push fence.
+snapshot must still hold immediately before the push fence. Resolve the head repository on that forge and verify its branch and write access. If any check or the push fails, stop before handback and report the refusal.
 
 ```bash
 BRANCH=$(git branch --show-current)
@@ -899,11 +900,16 @@ PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-$CLAIM_HEAD_SHA}"
 [ -n "$PUSH_LEASE_SHA" ] || { echo "No pin: STOP. Do not push or re-read the head." >&2; exit 1; }
 # git accepts ANY full-SHA pin, even unfetched: "Verify the pin" must have run first.
 [ "${PUSH_LEASE_OK:-}" = "$PUSH_LEASE_SHA" ] || { echo "Pin unverified: STOP." >&2; exit 1; }
-PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid
-PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid] | @tsv'
-PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
-IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA <<< "$PR_SNAPSHOT" || exit 1
-[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
+PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid,url,headRepository
+PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid, ((.url | split("/")[2]) + "/" + (.headRepository.nameWithOwner // ""))] | @tsv'
+PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
+IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
+[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
+# Resolve the forge's head repository using its configured transport, including for forks.
+PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
+case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
+PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+[ -n "$PUSH_URL" ] && [ "$PUSH_URL" != null ] || exit 1
 # Base check (#15878, #15913): `branch-update apply` fetches the PR's base, requires the recorded base (`baseRefOid`, which lags the live tip on a mergeable PR) to be an ancestor of the fetched tip, and merges or rebases onto that tip — one verb, so the check is never re-typed away. Exit 3: refused, nothing touched — stop and recheck (its stderr names the base). Exit 1: conflict — resolve, add, `--continue` / `git commit --no-edit`, resume here.
 if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE=(--mode merge --message "Merge origin/$PR_BASE into $BRANCH (Doctor: update before push)"); fi; BASE_TIP=$(loom-daemon branch-update apply --base "$PR_BASE" --base-sha "$PR_BASE_SHA" "${BU_UPDATE[@]}") || exit 1
 # Workflow-lint gate (#13896): the update above — and any conflict resolution in it — can textually union two copies of one setup block, leaving a touched workflow with a duplicate step id or a duplicate mapping key. GitHub rejects such a file at validation with zero jobs, so its gate vanishes and every rollup reads green. Lint every workflow the resolved result touched BEFORE pushing; a defect — or the lint being unable to run (a stale loom-daemon without the subcommand exits non-zero) — blocks the push and any "conflict resolved" claim. Fail closed: never treat silence as a pass.
@@ -935,12 +941,18 @@ fi
 RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 [ "$RG" = 0 ] && exit 1
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
-PR_CURRENT=$(gh pr view "$N" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
+PR_REF="refs/heads/$PR_BRANCH"
+LIVE_REF=$(git ls-remote --exit-code --refs "$PUSH_URL" "$PR_REF") || exit 1
+[[ "$LIVE_REF" = "$PUSH_LEASE_SHA"$'\t'"$PR_REF" ]] || exit 1
+PUSH_ARGS=()
+if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_ARGS=(--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"); fi
+git push --dry-run "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+PR_CURRENT=$(gh pr view "$N" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 [ "$PR_CURRENT" = "$PR_SNAPSHOT" ] || { echo "PR identity, head or base changed before push. Stop and recheck." >&2; exit 1; }
 loom-daemon lease pr fence "$N" --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 [[ $? =~ ^[02]$ ]] || exit 1  # lease lost: stand down
-if [ "$BRANCH_UPDATE" = rebase ]; then git push --force-with-lease="$BRANCH:$PUSH_LEASE_SHA"; else git push origin "HEAD:$BRANCH"; fi &&
-  { PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }  # own push: re-pin
+git push "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+{ PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }  # own push: re-pin
 ```
 
 Never hand-bump `VERSION` & co. here (#7743; `bef3e07a`, #7341): if the gate fires, stop and report on the PR.
@@ -1232,11 +1244,16 @@ BRANCH=$(git branch --show-current)
 [ "${PUSH_LEASE_OK:-}" = "$PUSH_LEASE_SHA" ] || { git merge-base --is-ancestor "$PUSH_LEASE_SHA" HEAD && PUSH_LEASE_OK=$PUSH_LEASE_SHA; } || { echo "Pin not in HEAD: STOP." >&2; exit 1; }
 BRANCH_UPDATE=$(loom-daemon branch-update strategy) || BRANCH_UPDATE=merge  # #10771; unknown = merge
 
-PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid
-PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid] | @tsv'
-PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
-IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA <<< "$PR_SNAPSHOT" || exit 1
-[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
+PR_FIELDS=number,state,headRefName,headRefOid,baseRefName,baseRefOid,url,headRepository
+PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOid, ((.url | split("/")[2]) + "/" + (.headRepository.nameWithOwner // ""))] | @tsv'
+PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
+IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
+[ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
+# Resolve the forge's head repository using its configured transport, including for forks.
+PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
+case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
+PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+[ -n "$PUSH_URL" ] && [ "$PUSH_URL" != null ] || exit 1
 # Base check (#15878, #15913): as in "Pin the lease" — `branch-update apply` fetches the PR's base, requires the recorded base to be an ancestor of the fetched tip, and merges or rebases onto that tip, the check inside the verb. Exit 3: refused, nothing touched — stop and recheck (its stderr names the base).
 if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE=(--mode merge --message "Merge origin/$PR_BASE into $BRANCH (Doctor: resolve conflicts)"); fi; BASE_TIP=$(loom-daemon branch-update apply --base "$PR_BASE" --base-sha "$PR_BASE_SHA" "${BU_UPDATE[@]}") || exit 1
 # Conflict: resolve each file, `git add` it, then `git commit --no-edit` (merge) or `git rebase --continue`.
@@ -1275,12 +1292,18 @@ RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
 
 # Merge: plain push (rejected: Head-SHA Recheck, never force). Rebase: PINNED lease.
-PR_CURRENT=$(gh pr view "$N" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
+PR_REF="refs/heads/$PR_BRANCH"
+LIVE_REF=$(git ls-remote --exit-code --refs "$PUSH_URL" "$PR_REF") || exit 1
+[[ "$LIVE_REF" = "$PUSH_LEASE_SHA"$'\t'"$PR_REF" ]] || exit 1
+PUSH_ARGS=()
+if [ "$BRANCH_UPDATE" = rebase ]; then PUSH_ARGS=(--force-with-lease="$PR_REF:$PUSH_LEASE_SHA"); fi
+git push --dry-run "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+PR_CURRENT=$(gh pr view "$N" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 [ "$PR_CURRENT" = "$PR_SNAPSHOT" ] || { echo "PR identity, head or base changed before push. Stop and recheck." >&2; exit 1; }
 loom-daemon lease pr fence "$N" --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 [[ $? =~ ^[02]$ ]] || exit 1  # lease lost: stand down
-if [ "$BRANCH_UPDATE" = rebase ]; then git push --force-with-lease="$BRANCH:$PUSH_LEASE_SHA"; else git push origin "HEAD:$BRANCH"; fi &&
-  { PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }
+git push "${PUSH_ARGS[@]}" -- "$PUSH_URL" "HEAD:$PR_REF" || exit 1
+{ PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }
 
 loom-daemon forge wait-checks "$N" --timeout 20
 ```
