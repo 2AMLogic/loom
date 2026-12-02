@@ -637,6 +637,7 @@ A user who names a PR can authorize Doctor work outside the normal queue. Follow
    - Update tests or documentation
 8. **Verify what the fix touched** (#11690: CI is the test gate): it compiles, plus the tests for the code you changed and the failing ones from step 6. Never the full suite or `buildGate.command`; remote CI (step 10) is the verdict.
 9. **Commit and push**: Push your fixes to the PR branch
+   - Never write a skip-CI marker in a commit or PR title or body. It suppresses required checks and `create-pr.sh` refuses it (#11389).
    - **Pre-push head-SHA recheck (MANDATORY)**: before the push, re-compare the PR's `headRefOid` against the `CLAIM_HEAD_SHA` you captured in step 2 — see "Pre-Push Head-SHA Recheck" below. If the head moved, another agent pushed while you were working; re-verify the blocker is still unaddressed and stand down rather than duplicating (or clobbering) their fix.
    - **Then run "Pin the lease" below, top to bottom**: update from the PR's verified base (mandatory, #7668), then push (#9487). Use a merge unless `loom-daemon branch-update strategy` says rebase (#10771). On a conflict resolve in place (`git add`, then `git commit --no-edit` or `git rebase --continue`) and run the block again from its top: the update verb then finds the branch current, and the block carries on through the workflow-lint gate — and, on a resync PR, the resync drift gate (#16126) — to the push.
    - **Lease fence (MANDATORY)**: its `lease pr fence` runs right before the push.
