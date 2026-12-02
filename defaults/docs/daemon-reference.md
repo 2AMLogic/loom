@@ -3219,9 +3219,13 @@ tokens are never candidates for the writer, so they cannot admit a job that
 pushes. A valid token in the process environment, an owner-matched writer
 under the primary root (with or without a copy in the managed checkout), and
 a sidecar-less directory (expiry unknown, which is not expiry) are admitted
-as before. A launch with no push of its own — Judge, Curator — keeps its
-earlier rule and is refused only for the expired state; a repository not on
-the GitHub host is never refused here.
+as before. Only a launch whose job is a push — Builder, Doctor, and the sweep
+that hosts them — needs the writer. Judge and Guide do push in some lanes (a
+branch update or conflict resolution, a docs PR branch), but those pushes are
+conditional and most of their launches only read; like Curator, which has no
+push of its own, they keep the earlier rule and are refused only for the
+expired state, failing at push time if a pushing lane is reached. A repository
+not on the GitHub host is never refused here.
 
 The refusal reaches the dispatch walk's report (`<seat> failed: …` inside
 `no eligible seat could be prepared`), so the draw falls through to a runtime
