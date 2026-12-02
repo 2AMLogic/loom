@@ -312,6 +312,8 @@ impl TickSnapshot {
                 },
             );
         }
+        // audited (#16431): the arm only returns; the fallback lock is retaken after this expression
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(served) = self.lock(&self.fallback).paced(key, now) {
             return served;
         }
