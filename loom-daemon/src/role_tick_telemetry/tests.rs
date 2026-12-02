@@ -648,12 +648,61 @@ fn launch_line(runtime: &str, provider: &str, profile: &str) -> String {
     )
 }
 
-/// Write `<root>/.loom/logs/role-<role>.log` with `body` — the file
-/// `resolve_runtime_attribution` reads back.
+/// One invocation's own lines, as the runner reads them back off the per-role
+/// log: the header, the marker every runtime writes, and — `launch` — the
+/// record only a native harness writes (`None` for a legacy adapter such as
+/// Claude). `output` is what the child printed after them.
+fn invocation(runtime: &str, launch: Option<&str>, output: &str) -> String {
+    format!(
+        "\n==== loom-daemon role_runner: 2026-12-01T04:14:46Z ====\n\
+         spawn-worker: runtime={runtime} (from config)\n\
+         {}{runtime}\n{}{output}",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER,
+        launch.unwrap_or_default(),
+    )
+}
+
+/// Write `<root>/.loom/logs/role-<role>.log` with `body` — the append-only
+/// per-role log every invocation of the role lands in.
 fn write_role_log(root: &Path, role: &str, body: &str) {
     let logs_dir = root.join(".loom").join("logs");
     fs::create_dir_all(&logs_dir).unwrap();
     fs::write(crate::role_runner::role_log_path(&logs_dir, role), body).unwrap();
+}
+
+/// A `ResolvedLaunch` whose output is `output` — the shape the runner hands
+/// the emit after reading the invocation's own lines back (#13502).
+fn launched(output: &str) -> ResolvedLaunch {
+    let mut launch = ResolvedLaunch::new("", "");
+    launch.output = LaunchOutput::read(Some(output));
+    launch
+}
+
+/// Stage an OpenCode session store holding one session at `directory`,
+/// created now, with `model` and non-zero tokens — the shape of a concurrent
+/// OpenCode session in the same workspace (Issue #16307).
+fn stage_opencode_session(dir: &Path, id: &str, model: &str, directory: &Path) -> PathBuf {
+    let db = dir.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (
+             id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+             tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+             tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES (?1, ?2, 116868, 40, 0, 10, 2, ?3, ?4)",
+        rusqlite::params![
+            id,
+            serde_json::json!({"id": model, "providerID": "zai"}).to_string(),
+            directory.to_string_lossy().into_owned(),
+            Utc::now().timestamp_millis(),
+        ],
+    )
+    .unwrap();
+    db
 }
 
 #[test]
@@ -663,7 +712,10 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(&root).unwrap();
-    write_role_log(&root, "judge", &launch_line("pi", "zai-coding-plan", "zai-flash"));
+    // A Pi launch's own lines: the record is read off the invocation's region,
+    // which is all the tick has of its own in the append-only per-role log.
+    let record = launch_line("pi", "zai-coding-plan", "zai-flash");
+    write_role_log(&root, "judge", &invocation("pi", Some(&record), ""));
 
     let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", &role_head("judge"));
     emit_for_tick(
@@ -671,7 +723,7 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
         "judge",
         Utc::now(),
         &RoleTickOutcome::Success,
-        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(launched(&invocation("pi", Some(&record), ""))),
     );
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
 
@@ -679,6 +731,219 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
     assert_eq!(records[0].runtime.as_deref(), Some("pi"));
     assert_eq!(records[0].provider.as_deref(), Some("zai-coding-plan"));
     assert_eq!(records[0].profile.as_deref(), Some("zai-flash"));
+}
+
+/// Issue #16307 AC2: a Claude invocation that follows native ones in the
+/// per-role log has no launch record of its own, and must not be attributed
+/// the last native tick's — neither on the record's `runtime`/`provider`/
+/// `profile`, nor on the usage span's runtime and profile. Before this the
+/// whole-log "last record" read made every such Champion tick an
+/// `opencode / gemini-carbon` one.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_after_native_ones_carries_no_launch_record_but_its_own() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let stale = launch_line("opencode", "zai", "gemini-carbon");
+    // Several earlier invocations of the role, the last of them native.
+    let mut log = invocation("opencode", Some(&launch_line("pi", "zai", "zai-full")), "");
+    log.push_str(&invocation("opencode", Some(&stale), ""));
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-after-native")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-after-native".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime, None, "a Claude launch writes no record; none is borrowed");
+    assert_eq!(records[0].provider, None);
+    assert_eq!(records[0].profile, None, "the earlier native tick's profile is not this tick's");
+
+    let spans = Journal::for_context(&store.path(&root, "role-champion-after-native"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage);
+    assert_eq!(span.attributes["loom.model"], "claude-sonnet-5");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(
+        span.attributes.get("llm.provider.profile"),
+        None,
+        "the earlier native tick's profile is not this tick's"
+    );
+}
+
+/// Issue #16307 AC1, the stale-record half: a Claude Champion tick with a
+/// concurrent OpenCode session at the same workspace root and window. Before
+/// this the tick inherited the last native tick's `opencode` launch record,
+/// read the host-wide store by directory + window, and published the
+/// neighbour's `glm-5.4` under a `gemini-carbon` profile as its own usage —
+/// the worked case of the issue.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_never_carries_a_concurrent_opencode_sessions_model() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let mut log =
+        invocation("opencode", Some(&launch_line("opencode", "zai", "gemini-carbon")), "");
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+    // The Hermit tick next door: an OpenCode session opened at the same root,
+    // still live inside this tick's window.
+    let db = stage_opencode_session(dir.path(), "ses_hermit", "glm-5.4", &root);
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-neighbour")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-neighbour".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    // The usage span first — it is the artifact the issue reports: a
+    // claude/sonnet run whose usage said `opencode / glm-5.4 / gemini-carbon`.
+    let spans = Journal::for_context(&store.path(&root, "role-champion-neighbour"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["loom.model"], "claude-sonnet-5", "never the neighbour's model");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(span.attributes.get("llm.provider.profile"), None);
+    assert_ne!(span.attributes["loom.tokens.input"], "116868", "the neighbour's tokens");
+
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime, None);
+    assert_eq!(records[0].profile, None);
+    let rows = records[0]
+        .tokens_by_model
+        .as_ref()
+        .expect("the tick's own Claude usage");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].model, "claude-sonnet-5", "never the neighbour's model");
+}
+
+/// Issue #16307 AC1, the no-id half: an OpenCode tick whose own output names
+/// no session id is not read through the directory + window key — the store
+/// is host-wide and the key is not the tick's. The concurrent session at the
+/// same root stays off the tick's usage span, which reports the miss instead.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn an_opencode_tick_without_its_own_session_id_reports_the_miss_not_a_neighbours() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // The tick ran opencode on `zai-full`, but its stream named no session:
+    // plain text, legible as neither ids nor events.
+    let own = invocation(
+        "opencode",
+        Some(&launch_line("opencode", "zai", "zai-full")),
+        "resuming…\nno turns\n",
+    );
+    write_role_log(&root, "guide", &own);
+    let db = stage_opencode_session(dir.path(), "ses_champion", "gemini-4-neon", &root);
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "guide", "");
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store.load_or_create(&root, "role-guide-no-id").unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "guide",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-guide-no-id".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime.as_deref(), Some("opencode"));
+    assert_eq!(records[0].profile.as_deref(), Some("zai-full"));
+    assert_eq!(records[0].tokens_by_model, None, "unknown, never the neighbour's row");
+
+    let spans = Journal::for_context(&store.path(&root, "role-guide-no-id"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsageMissing, "{span:?}");
+    assert_eq!(span.attributes["loom.usage.missing_reason"], "no_session_id");
+    assert_eq!(span.attributes["loom.runtime"], "opencode");
 }
 
 #[test]
@@ -721,9 +986,9 @@ fn a_pre_spawn_skip_never_borrows_a_previous_ticks_runtime_attribution() {
 }
 
 /// AC: an `opencode`-runtime tick's `tokens_by_model` comes from the
-/// OpenCode session-store database, filtered by this workspace's directory
-/// and the tick's own window — not from (in this test, absent) Claude
-/// transcripts.
+/// OpenCode session-store database — not from (in this test, absent) Claude
+/// transcripts. The key is the session id the tick's own output names
+/// (#16148); a tick that named none is not read at all (Issue #16307).
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(opencode_db_env, codex_home_env)]
@@ -731,8 +996,6 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(&root).unwrap();
-    write_role_log(&root, "judge", &launch_line("opencode", "friendli", "glm-flash"));
-
     let db_dir = tempdir().unwrap();
     let db_path = db_dir.path().join("opencode.db");
     {
@@ -748,7 +1011,7 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
         conn.execute(
             "INSERT INTO session VALUES (?1, ?2, 500, 40, 0, 10, 2, ?3, ?4)",
             rusqlite::params![
-                "ses_none",
+                "ses_tick",
                 serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "friendli"}).to_string(),
                 root.to_string_lossy().into_owned(),
                 Utc::now().timestamp_millis(),
@@ -760,13 +1023,18 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
     // `step_completion` writers coordinate via this mutex, not the named key.
     let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db_path);
 
+    let own = invocation(
+        "opencode",
+        Some(&launch_line("opencode", "friendli", "glm-flash")),
+        &format!("{}\n", r#"{"type":"message","sessionID":"ses_tick"}"#),
+    );
     let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", &role_head("judge"));
     emit_for_tick(
         &root,
         "judge",
         Utc::now() - chrono::Duration::seconds(30),
         &RoleTickOutcome::Success,
-        Some(ResolvedLaunch::new("zai-org/GLM-5.3", "")),
+        Some(launched(&own)),
     );
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
 
@@ -1579,8 +1847,12 @@ fn spawned_claude_tick_with_empty_scan_or_no_transcripts_journals_usage_missing(
 /// names are the by-id key, so a session the directory + window read can never
 /// see (another directory — the shape of the reported 7% gap) is still read;
 /// and the same output says whether a model session started at all: a legible
-/// stream that named none is `no_model_session`, while an unread output keeps
-/// the unknown `no_session_id`.
+/// stream that named none is `no_model_session`, while output that names no
+/// id and cannot be read as a stream keeps the unknown `no_session_id`.
+///
+/// Issue #16307: the launch facts come from that same output. The role log
+/// below holds an `opencode` launch record throughout — a tick that read no
+/// output of its own must not borrow it.
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(opencode_db_env, codex_home_env)]
@@ -1616,21 +1888,18 @@ fn an_opencode_tick_keys_its_close_on_its_own_output() {
         .unwrap();
     }
     let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
-    let _tick_journal = crate::env_test_support::EnvGuard::set(
-        crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV,
-        dir.path().join("ticks.jsonl"),
-    );
+    // No Claude transcript of the role's own: the transcript-sourced read an
+    // unread output degrades to finds nothing attributable.
+    let (_tick_journal, _env) = stage_tick_env(dir.path(), &root, "curator", "");
     let store = TraceStore::new(&root);
     let emit = |exec: &str, output: Option<&str>| {
         let saved = store.load_or_create(&root, exec).unwrap();
-        let mut launch = ResolvedLaunch::new("", "");
-        launch.output = LaunchOutput::read(output);
         emit_for_tick_correlated(
             &root,
             "curator",
             started,
             &RoleTickOutcome::Success,
-            Some(launch),
+            Some(launched(output.unwrap_or_default())),
             Some(RoleTrace {
                 context: saved.context.clone(),
                 execution: exec.to_string(),
@@ -1668,11 +1937,14 @@ fn an_opencode_tick_keys_its_close_on_its_own_output() {
     assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_model_session");
     assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
 
-    // No output read: no opinion, and the unknown keeps its old name.
+    // No output read: the launch is unknown, and the per-role log's own
+    // `opencode` record — an earlier invocation's — is not borrowed. The
+    // transcript-sourced default finds nothing attributable, and says so.
     let spans = emit("role-curator-unread", None);
     assert_eq!(spans.len(), 1, "{spans:?}");
     assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
-    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_session_id");
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_attributable_usage");
+    assert_ne!(spans[0].attributes["loom.runtime"], "opencode");
 }
 
 /// #15911: a reader's own reason is never replaced; the unnamed cases are

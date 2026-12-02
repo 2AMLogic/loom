@@ -3361,8 +3361,15 @@ struct IdleTickRunner {
     /// Whether `invoke` lands a Claude transcript, as a session does during
     /// the tick — stamped inside `invoke`, so it falls in the tick's window.
     transcript: bool,
+    /// The lines this invocation's "child" appends to the role log: the
+    /// runner's header and the launcher's markers, as a real launch writes
+    /// them. `invoke` reads them back the way `ScriptRoleInvocationRunner`
+    /// does (#13502), so the launch facts are the invocation's own (#16307) —
+    /// never the log's last marker from an earlier tick.
+    launch_output: Option<String>,
     outcome: RoleTickOutcome,
     trace: Option<crate::observability::lifecycle::RoleTrace>,
+    last_output: Option<String>,
 }
 
 impl IdleTickRunner {
@@ -3371,8 +3378,10 @@ impl IdleTickRunner {
             root: root.to_path_buf(),
             launched: true,
             transcript,
+            launch_output: None,
             outcome: RoleTickOutcome::Success,
             trace: None,
+            last_output: None,
         }
     }
 
@@ -3381,15 +3390,35 @@ impl IdleTickRunner {
             root: root.to_path_buf(),
             launched: false,
             transcript: false,
+            launch_output: None,
             outcome: RoleTickOutcome::Failure("spawn-bin unresolved: spawn-claude.sh".to_string()),
             trace: None,
+            last_output: None,
         }
     }
+
+    /// Have this runner's launch append `bytes` to the role log, as a child
+    /// writing its resolved-runtime marker and launch record would.
+    fn with_launch_output(mut self, bytes: &str) -> Self {
+        self.launch_output = Some(bytes.to_string());
+        self
+    }
+}
+
+/// The bytes appended to `log` after `start`, lossily decoded — the real
+/// runner's read-back (`invocation::read_log_since`), in miniature.
+fn appended_since(log: &Path, start: u64) -> Option<String> {
+    let bytes = fs::read(log).ok()?;
+    let start = usize::try_from(start).ok()?;
+    (bytes.len() > start).then(|| String::from_utf8_lossy(&bytes[start..]).into_owned())
 }
 
 impl RoleInvocationRunner for IdleTickRunner {
     fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
         use crate::observability::runtime_usage::join::{open_keyed_at, JoinKey};
+        let log = role_log_path(&self.root.join(".loom").join("logs"), role);
+        let log_start = fs::metadata(&log).map_or(0, |m| m.len());
+        self.last_output = None;
         if self.transcript {
             let projects = crate::transcript_tokens::claude_projects_dir()
                 .expect("CLAUDE_CONFIG_DIR names the staged projects dir");
@@ -3417,13 +3446,30 @@ impl RoleInvocationRunner for IdleTickRunner {
                 judge: None,
             });
         }
+        // The "child" writes its launch lines; the runner reads back what the
+        // invocation appended, exactly as the real one does after the child
+        // exits (#13502).
+        if let Some(bytes) = &self.launch_output {
+            use std::io::Write as _;
+            if let Some(dir) = log.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+                let _ = f.write_all(bytes.as_bytes());
+            }
+        }
+        self.last_output = appended_since(&log, log_start);
         self.outcome.clone()
     }
 
     fn resolved_launch(&self) -> Option<crate::role_tick_telemetry::ResolvedLaunch> {
-        self.trace
-            .as_ref()
-            .map(|_| crate::role_tick_telemetry::ResolvedLaunch::new("claude-sonnet-5", "high"))
+        self.trace.as_ref().map(|_| {
+            let mut launch =
+                crate::role_tick_telemetry::ResolvedLaunch::new("claude-sonnet-5", "high");
+            launch.output =
+                crate::role_tick_telemetry::LaunchOutput::read(self.last_output.as_deref());
+            launch
+        })
     }
 
     fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
@@ -3564,8 +3610,9 @@ fn test_idle_invocation_emits_hermit_tick_outcome_and_usage_span() {
 /// #15910: the other half of the gap — `loom.runtime.usage_missing`, the
 /// record #14566 added so an unreadable usage read stays countable, never
 /// fired for hermit either. An idle hermit tick on a native-store runtime
-/// whose store holds nothing for it journals that span under the tick root,
-/// naming the reason.
+/// journals that span under the tick root, naming the reason: an OpenCode
+/// launch whose own output names no session id is `no_session_id` — its store
+/// is not even opened (#16307), so nothing it holds can be the tick's.
 #[test]
 #[serial]
 #[serial(opencode_db_env, codex_home_env)]
@@ -3577,14 +3624,21 @@ fn test_idle_invocation_emits_hermit_usage_missing_span() {
     // No store to read: pinned to a path that is not a file, so the host's
     // own OpenCode databases are never consulted.
     let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(dir.path().join("absent.db"));
+    // An earlier invocation's marker stays in the append-only role log; the
+    // tick's runtime is named by its OWN launch's lines, which the runner
+    // reads back (#16307) — never by the log's last marker.
     let logs = root.join(".loom").join("logs");
     fs::create_dir_all(&logs).unwrap();
     fs::write(
         role_log_path(&logs, "hermit"),
-        format!("{}opencode\n", crate::launch_record::RUNTIME_RESOLVED_MARKER),
+        format!("{}codex\n", crate::launch_record::RUNTIME_RESOLVED_MARKER),
     )
     .unwrap();
-    let mut runner = IdleTickRunner::launched(&root, false);
+    let mut runner = IdleTickRunner::launched(&root, false).with_launch_output(&format!(
+        "\n==== loom-daemon role_runner: hermit ====\n\
+         spawn-worker: runtime=opencode (from config)\n{}opencode\n",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER
+    ));
 
     run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
 
