@@ -19,6 +19,17 @@
 # DO NOT hand-edit generic pattern behavior here — send fixes upstream to
 # Repo Skills so the canonical copy (and every consumer of it) benefits. Loom
 # re-vendors this file from the upstream canonical guard at release time.
+#
+# PINNED SOURCE (ownership decision #16455: Repo Skills owns the guard, Loom
+# vendors a pinned copy by tag + full commit SHA + sha256). CI reads the
+# `loom:vendor-pin` line below with `loom-daemon vendored-drift check`, fetches
+# the source at exactly that commit, and fails on any difference from it that
+# guard-destructive-generic.sh.allowlist (beside this file) does not list with
+# the sha256 of both sides (#16457). After a deliberate edit to this file, or a
+# pin bump, run `loom-daemon vendored-drift write-allowlist` and review the
+# allowlist diff; the pin line itself changes only with a re-vendor.
+#
+# loom:vendor-pin repo=2AMLogic/repo tag=v0.27.3 commit=96c5b0cc24c63a05ef07b97842ce469069957717 path=hooks/repo/guard-destructive.sh sha256=b277d63d0b48aba40e67ce8f7670a432537fc0e734a167cc3e3d7ec954b7271a
 # ============================================================================
 #
 # Claude Code PreToolUse hook that intercepts Bash commands before execution.

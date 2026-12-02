@@ -947,6 +947,23 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/check-hooks-defaults-parity.sh
 
+      # component: Vendored Guard Drift Check
+      # Always runs; needs the daemon binary (above) and the network. The
+      # vendored guard-destructive-generic.sh records the Repo Skills commit it
+      # was taken from (tag + full SHA + sha256) in its header; this fetches
+      # that commit, refuses it unless the sha256 matches, and fails on any
+      # difference from it that the reviewed allowlist beside the file
+      # (guard-destructive-generic.sh.allowlist) does not pin by the sha256 of
+      # both sides. Until #16457 the two lineages drifted for months unnoticed
+      # (#16442: more than 17,000 differing lines, measured by hand). It sits
+      # beside the parity check above because it is the other drift on the same
+      # file: the vendored copy against its source, not the installed copy
+      # against `defaults/`. Fails closed — an unreachable pin or a sha256
+      # mismatch is red, never a skip.
+      - name: Check the vendored guard-destructive-generic.sh against its pinned Repo Skills source (#16457)
+        if: ${{ !cancelled() }}
+        run: ./target/debug/loom-daemon vendored-drift check --repo-root .
+
       # component: Vendored Private-Reference Scrub
       # Cheap structural check; always runs. Everything under defaults/ is
       # copy-installed into every consumer repo's .loom/ + .claude/ tree, so a

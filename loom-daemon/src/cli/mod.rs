@@ -226,6 +226,7 @@ pub(crate) mod transcript_archive_cli;
 pub(crate) mod transcript_ingest_cli;
 pub(crate) mod usage_report_cli;
 mod usage_window;
+mod vendored_drift;
 pub mod watch;
 mod watchdog;
 mod work_docs_archive;

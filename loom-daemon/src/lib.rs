@@ -507,6 +507,7 @@ pub mod tools_mode;
 pub mod transcript_tokens;
 pub mod types;
 pub mod usage_source;
+pub mod vendored_drift;
 /// Is a verdict comment body a rationale at all? (`forge verdict-body-check`, #9258)
 pub mod verdict_body;
 pub mod verdict_equivalence;
