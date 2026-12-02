@@ -111,6 +111,15 @@ fn the_other_refusals() {
         (ResyncRefusal::NotInstalled, Verdict::Clear),
         (ResyncRefusal::LoomSourceRepo, Verdict::Clear),
         (ResyncRefusal::NotAReleaseBuild, Verdict::Clear),
+        // A linked consumer is never resynced (#16392), intact or not: a
+        // hold on it is one no resync would clear.
+        (
+            ResyncRefusal::Linked {
+                layout: Some(1),
+                problems: Vec::new(),
+            },
+            Verdict::Clear,
+        ),
         (
             ResyncRefusal::PendingAheadOfDaemon {
                 pending: v("0.19.950"),

@@ -128,6 +128,7 @@ use serde::{Deserialize, Serialize};
 use super::Mode;
 use crate::fleet_store::resync_claim::ClaimForge;
 use crate::forge_merge_queue::gh_lifecycle::Landed;
+use crate::init::payload::linked_roots::LinkedInstall;
 use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal};
 use crate::install_compat::{Compat, DaemonCompat, InstallMeta, Version, SUPPORTS_INSTALLED};
 
@@ -1057,7 +1058,16 @@ fn evaluate(
         report.installed = meta.loom_version;
         report.requires_daemon = meta.requires_daemon;
     }
-    let compat = match gate_metadata(&raw, &daemon(env)) {
+    let gated = gate_metadata(&raw, &daemon(env));
+    // A linked consumer (#16389, #16392). The pure gate read its marker; its
+    // links are `commit`'s, which only this caller can see.
+    let gated = match gated {
+        Err(refusal @ ResyncRefusal::Linked { .. }) => {
+            Err(linked_refusal(&refusal, root, commit, &raw)?)
+        }
+        other => other,
+    };
+    let compat = match gated {
         Ok(compat) => compat,
         Err(ResyncRefusal::UnreadableMetadata(e)) => {
             return Err(anyhow!("install metadata on origin/{branch} is unreadable: {e}"));
@@ -1098,6 +1108,39 @@ fn daemon(env: &Env<'_>) -> DaemonCompat {
     }
 }
 
+/// [`ResyncRefusal::Linked`] with the default branch's links looked at: the
+/// gate's refusal, with what `commit` records at each link
+/// ([`LinkedInstall::drift`]) in place of the marker's own problems. Any
+/// other refusal is passed through.
+fn linked_refusal(
+    gate: &ResyncRefusal,
+    root: &Path,
+    commit: &str,
+    raw: &str,
+) -> Result<ResyncRefusal> {
+    let ResyncRefusal::Linked { layout, .. } = gate else {
+        return Ok(gate.clone());
+    };
+    let Some(linked) = LinkedInstall::from_metadata(raw) else {
+        return Ok(gate.clone());
+    };
+    let problems = linked.drift(&|rel| {
+        git::link_seen(root, commit, rel).map_err(|e| std::io::Error::other(e.to_string()))
+    });
+    if !problems.is_empty() {
+        log::warn!(
+            "workspace_resync: {}: its linked install on {commit} is not intact, so it is not \
+             resynced (a copy-mode resync would overwrite it): {}",
+            root.display(),
+            problems.join("; ")
+        );
+    }
+    Ok(ResyncRefusal::Linked {
+        layout: *layout,
+        problems,
+    })
+}
+
 /// The state and reason for a workspace the gate refuses.
 fn refused(refusal: &ResyncRefusal) -> (WState, Option<String>) {
     match refusal {
@@ -1112,6 +1155,12 @@ fn refused(refusal: &ResyncRefusal) -> (WState, Option<String>) {
         ResyncRefusal::PendingAheadOfDaemon { .. } => {
             (WState::RepoAhead, Some(refusal.to_string()))
         }
+        // A linked consumer is never resynced (#16392): current while its
+        // layout is intact, and left alone, saying what is wrong, when not.
+        ResyncRefusal::Linked { problems, .. } if problems.is_empty() => {
+            (WState::W0, Some(refusal.to_string()))
+        }
+        ResyncRefusal::Linked { .. } => (WState::Skipped, Some(refusal.to_string())),
         other => (WState::Unknown, Some(other.to_string())),
     }
 }

@@ -946,6 +946,201 @@ fn an_opencode_tick_without_its_own_session_id_reports_the_miss_not_a_neighbours
     assert_eq!(span.attributes["loom.runtime"], "opencode");
 }
 
+/// The `# LOOM_RUNTIME_PREFERENCE` marker a preference walk that fell through
+/// to a governed metered tap leaves in its launch's own lines (#8555), in the
+/// shape `runtime_preference::Decision::marker_line` renders.
+const BACKSTOP_MARKER: &str =
+    "# LOOM_RUNTIME_PREFERENCE order=claude,codex tier=2 tap=claude:cerebras source=preference backstop=1/4\n";
+
+/// Issue #16403: a Claude tick on the static path writes no preference marker
+/// of its own, so its billing must not be read off the last one in the whole
+/// per-role log — that one is an earlier tick's. Before this the whole-log
+/// read stamped every such tick after a metered-backstop one `api`/`api-key`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_after_a_metered_backstop_one_is_subscription_billed() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // Earlier ticks of the role, mixed, in the append-only per-role log: the
+    // last marker in it is a metered backstop's, which the whole-log read
+    // took as every later tick's.
+    let mut log = invocation("claude", None, BACKSTOP_MARKER);
+    log.push_str(&invocation("claude", None, "done\n"));
+    log.push_str(&invocation("claude", None, BACKSTOP_MARKER));
+    // This tick: the static path, no marker of its own.
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-after-backstop")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-after-backstop".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+    assert_eq!(records.len(), 1);
+
+    let spans = Journal::for_context(&store.path(&root, "role-champion-after-backstop"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(
+        span.attributes["llm.billing"], "subscription",
+        "the earlier tick's backstop marker is not this tick's"
+    );
+    assert_eq!(span.attributes["llm.credential.kind"], "oauth-pool");
+    assert_eq!(span.attributes.get("llm.provider.profile"), None);
+}
+
+/// Issue #16403, the other half: a tick whose OWN invocation wrote the
+/// `backstop=` marker really did fall through to a metered tap, and is still
+/// `api`/`api-key` once the read is bounded to its own lines.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_tick_whose_own_invocation_recorded_a_backstop_marker_is_api_billed() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let own = invocation("claude", None, BACKSTOP_MARKER);
+    write_role_log(&root, "judge", &own);
+
+    let mut transcript = role_head("judge");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let _env = stage_tick_env(dir.path(), &root, "judge", &transcript).1;
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-judge-own-backstop")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-judge-own-backstop".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+
+    let spans = Journal::for_context(&store.path(&root, "role-judge-own-backstop"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["llm.billing"], "api");
+    assert_eq!(span.attributes["llm.credential.kind"], "api-key");
+}
+
+/// Issue #16403, the step half (#14048): a step is billed off ITS OWN dispatch
+/// region, never the per-role log — where the decoy here is a role tick of the
+/// same role that fell through to a metered backstop. Before this the step
+/// inherited that tick's `backstop=` marker and was stamped `api`/`api-key`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_step_is_billed_off_its_own_dispatch_region_not_the_per_role_log() {
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // The decoy: a builder ROLE TICK that hit the backstop, in role-builder.log.
+    write_role_log(&root, "builder", &invocation("claude", None, BACKSTOP_MARKER));
+
+    let mut transcript = role_head("builder")
+        .replace("<command-args></command-args>", "<command-args>42</command-args>");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 120, 34)));
+    let _env = stage_tick_env(dir.path(), &root, "builder", &transcript).1;
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let usage_span = |sweep_id: &str, body: &str| {
+        let saved = store.load_or_create(&root, sweep_id).unwrap();
+        let log = write_step_log(dir.path(), sweep_id, body);
+        emit_for_step(
+            &root,
+            "builder",
+            started,
+            &RoleTickOutcome::Success,
+            Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+            StepTelemetry {
+                runtime: None,
+                trace_context: Some(&saved.context),
+                failure: None,
+                sweep_id,
+                step_outcome: None,
+                item: (42, false),
+                stage: "builder",
+                log_path: &log,
+            },
+        );
+        Journal::for_context(&store.path(&root, sweep_id))
+            .completed()
+            .unwrap()
+            .into_iter()
+            .find(|span| span.name == SpanName::RuntimeUsage)
+            .expect("the step's Claude usage span")
+    };
+
+    // A step whose own dispatch wrote no marker: subscription, whatever the
+    // per-role log's last marker says.
+    let plain = usage_span("step-builder-42-6", "");
+    assert_eq!(
+        plain.attributes["llm.billing"], "subscription",
+        "the role tick's backstop marker is not this step's"
+    );
+    assert_eq!(plain.attributes["llm.credential.kind"], "oauth-pool");
+
+    // A step whose own dispatch region holds the marker: api.
+    let metered = usage_span("step-builder-42-7", BACKSTOP_MARKER);
+    assert_eq!(metered.attributes["llm.billing"], "api");
+    assert_eq!(metered.attributes["llm.credential.kind"], "api-key");
+}
+
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(opencode_db_env, codex_home_env)]

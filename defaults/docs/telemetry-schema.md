@@ -181,7 +181,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 |---|---|---|
 | [`sweep.outcome`](#sweepoutcome) | log, native + OTLP | `sweep_registry/outcome_journal.rs`, `observability/collector.rs`, `sweep_registry/prless_retry/durable.rs`, `observability/backfill.rs` |
 | [`sweep.started`](#sweepstarted) / [`sweep.phase`](#sweepphase) / [`sweep.completed`](#sweepcompleted) / [`sweep.identity`](#sweepidentity) | log, native + OTLP | `observability/collector.rs` (+ `collector/identity.rs`), `observability/queue.rs`, `observability/shutdown.rs`, `observability/backfill.rs`; `sweep.started` carries the dispatch facts (`model`, `effort`, `effort_source`, `model_source`, `runtime`, `attempt_index`, `trigger`, `previous_sweep_id`, #11280; `dispatch_origin`, #11444) from `sweep_registry/start_facts.rs` |
-| Phase spans (`trace.span`: `loom.phase`, `loom.role_attempt`) | span, OTLP only | `observability/lifecycle.rs` → `observability/otlp/traces.rs`; see [`tracing.md`](tracing.md#owned-lifecycle-instrumentation). A role tick's `loom.role_attempt` root also carries `loom.role_draw.pick`, `.attempt`, `.table_attempt`, `.layer` and optional `.model` when a `roleDraw` table decided the tick (`observability/lifecycle/role_draw.rs`, [role-draw.md](role-draw.md)); it also carries `loom.runtime`, `loom.engine` and, for a session-container run, `loom.session.container` and `loom.session.image_digest` (`observability/lifecycle/role_runtime.rs`, [observability.md](observability.md)). A step-dispatched attempt (`loom.timing_source=terminal_observed`) carries the step's `loom.result` and the launch's `loom.runtime` / `loom.engine` on both spans when the step's end was observed (#14407), and `exit_unobserved` with no runtime when it was not (kill, orphan recovery, host loss, roll-stopped, no observed status and no outcome line) |
+| Phase spans (`trace.span`: `loom.phase`, `loom.role_attempt`) | span, OTLP only | `observability/lifecycle.rs` → `observability/otlp/traces.rs`; see [`tracing.md`](tracing.md#owned-lifecycle-instrumentation). A role tick's `loom.role_attempt` root also carries `loom.role_draw.pick`, `.attempt`, `.table_attempt`, `.layer` and optional `.model` when a `roleDraw` table decided the tick (`observability/lifecycle/role_draw.rs`, [role-draw.md](role-draw.md)); it also carries `loom.runtime`, `loom.engine` and, for a session-container run, `loom.session.container` and `loom.session.image_digest` (`observability/lifecycle/role_runtime.rs`, [observability.md](observability.md)). A step-dispatched attempt (`loom.timing_source=terminal_observed`) carries the step's `loom.result` and the launch's `loom.runtime` / `loom.engine` on both spans when the step's end was observed (#14407), and `exit_unobserved` with no runtime when it was not (kill, orphan recovery, host loss, roll-stopped, no observed status and no outcome line); the attempt carries `loom.model` (#16148) on either close |
 | [`pick.decision`](#pickdecision) | log, OTLP only | `observability/pick_decision.rs` (from `role_tick_telemetry.rs` and `work_finder/tick_summary.rs`) |
 | `loom.queue.issues`, `loom.queue.listing_failed_repos`, `loom.queue.listing_incomplete_repos`, `loom.queue.seen` ([`metric.points`](#metricpoints)) | metric | `observability/ops/queue.rs` |
 | `loom.queue.oldest_wait`, `loom.queue.starved[.by_reason]`, `loom.queue.dispatch_wait[.samples]` ([`metric.points`](#metricpoints)) | metric | `observability/ops/dwell.rs` |
@@ -2201,6 +2201,9 @@ subscriptions are not counted.
 | `loom.daemon.ipc.latency` | `s` | `kind` | a delta counter: summed latency of the requests answered |
 | `loom.daemon.ipc.requests` | `{request}` | `kind` | a delta counter: requests answered (with `latency`, gives the mean) |
 | `loom.daemon.ipc.status_builds` | `{build}` | `outcome` | a delta counter: `DaemonStatus` builds finished (#10861) |
+| `loom.native.opencode_bootstrap_bucket` | `{bootstrap}` | `le` | a delta counter, cumulative: OpenCode bootstraps that reached `init` within `le` s (`1`, `5`, `20`, `60`, `+inf`) (#16377) |
+| `loom.native.opencode_bootstrap_seconds` | `s` | — | a delta counter: their summed `bootstrapping`→`init` time (with `+inf`, the mean) |
+| `loom.native.opencode_bootstrap_seconds_max` | `s` | — | the slowest `bootstrapping`→`init` of the interval |
 
 Concurrent `DaemonStatus` requests for the same section set share one build
 (Issue #10861), so the three `kind` series are **per request**, not per
@@ -2213,6 +2216,32 @@ coalescing ratio. `outcome` is `ok`, `panic` (every waiting request got an
 error frame) or `join_error` (the build task did not complete); an outcome
 not seen in the interval emits no point. The section set is deliberately not
 a label.
+
+OpenCode start path (Issue #16377, `observability/ops/bootstrap.rs`).
+Every OpenCode start logs `bootstrapping` and then `init`; the wait between
+them is where the guard plugin's install sat, and a stalled npm registry held
+it for minutes. The daemon reads the new bytes of every `opencode.log` it can
+see (beside each store `opencode-usage` reads — the XDG default, every
+`~/.loom/opt/opencode-<ver>/`, and the most recently written per-launch
+directories under the native-tools base), pairs the two lines by their `run`
+id, and exports every 60 s on its own ticker. Each file is read once however
+often the daemon restarts: a byte offset per file, a file first seen over
+1 MiB treated as history (read from its end), a small file only if written
+since the daemon started, and a file that shrank read again from the start.
+A `bootstrapping` whose `init` never comes is not a duration and is never
+counted. An interval with no completed bootstrap emits no point; a bootstrap
+over 20 s is also logged at WARN.
+
+| Metric | Unit | Labels | Meaning |
+|---|---|---|---|
+| `loom.native.opencode_bootstrap_bucket` | `{bootstrap}` | `le` | cumulative: bootstraps reaching `init` within `le` s |
+| `loom.native.opencode_bootstrap_seconds` | `s` | — | summed duration of the interval's bootstraps |
+| `loom.native.opencode_bootstrap_seconds_max` | `s` | — | the slowest bootstrap of the interval |
+
+The fix this makes visible (`guardrail-parity-native.md` § "OpenCode start
+path") moved the warm guarded start from a median of ~5 s with a p99 in the
+tens of seconds to ~0.2 s: `bucket{le="1"} / bucket{le="+inf"}` is the share
+of starts that no longer touch the registry.
 
 | Metric | Unit | Labels | Meaning |
 |---|---|---|---|

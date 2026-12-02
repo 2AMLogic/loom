@@ -8,7 +8,11 @@ use crate::workspace_hold::{
 };
 
 /// A pass by `host`, then what it tells the hold, folded into `holds`.
-fn hold_pass(host: &Host<'_>, floor: Option<&str>, holds: &mut Holds) -> Vec<Observation> {
+pub(super) fn hold_pass(
+    host: &Host<'_>,
+    floor: Option<&str>,
+    holds: &mut Holds,
+) -> Vec<Observation> {
     hold_pass_in(host, Mode::Write, floor, holds).1
 }
 
@@ -43,7 +47,7 @@ fn hold_pass_in(
     (pass, seen)
 }
 
-fn verdicts(seen: &[Observation]) -> (Verdict, Verdict) {
+pub(super) fn verdicts(seen: &[Observation]) -> (Verdict, Verdict) {
     assert_eq!(seen.len(), 1);
     (seen[0].default_branch.verdict, seen[0].checkout.verdict)
 }
