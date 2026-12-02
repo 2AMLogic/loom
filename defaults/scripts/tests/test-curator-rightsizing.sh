@@ -153,6 +153,16 @@ CLAIMING="$(awk '/^## Claiming Work/{f=1;next} /^## /{f=0} f' "$CURATOR_MD")"
 expect "general claim recipe defers to the kind probe" "$CLAIMING" "kind probe (Argument Handling)"
 
 echo ""
+echo "Test group 7: guarded Curator completion (#16565)"
+for prompt in "$CURATOR_MD" "$CURATOR_SKILL" "$REPO_ROOT/defaults/.claude/agents/loom-curator.md"; do
+    expect "completion uses the daemon in $prompt" "$(cat "$prompt")" "loom-daemon curation-complete"
+    if grep -En -- '(labels\[\]=|--(add-)?label[ =]+)["'\'']?loom:curated' "$prompt"; then
+        fail "direct curated label write in $prompt"
+    else
+        pass "no direct curated label write in $prompt"
+    fi
+done
+
 echo "================================"
 echo "Tests run:    $TESTS_RUN"
 echo -e "Tests passed: ${GREEN}${TESTS_PASSED}${NC}"
