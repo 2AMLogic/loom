@@ -774,6 +774,19 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
     Ok((report, effects))
 }
 
+/// The time (Unix seconds) `snapshot` measured plan headroom, or `None` when
+/// it measured none at `now`: no live window, or a window at its ceiling. The
+/// one derivation of "headroom that may release a hold" shared by the
+/// ranking tick's feedback and the session watch's live seat reading
+/// (#16472), so the two can never disagree about what a release needs.
+#[must_use]
+pub fn headroom_observed_at(snapshot: &UsageSnapshot, now: DateTime<Utc>) -> Option<u64> {
+    if snapshot.constraint_at(now).is_some() || !snapshot.has_headroom_at(now) {
+        return None;
+    }
+    u64::try_from(snapshot.observed_at.timestamp()).ok()
+}
+
 /// Feed each account's *measured* availability into the account-health state
 /// selection already filters on (issue #8407 AC3).
 ///
@@ -811,8 +824,10 @@ fn apply_health_feedback(
                 }
                 AvailabilityOutcome::Exhausted { until, observed_at }
             }
-            None if snapshot.has_headroom_at(now) => AvailabilityOutcome::Available { observed_at },
-            None => continue,
+            None => match headroom_observed_at(snapshot, now) {
+                Some(observed_at) => AvailabilityOutcome::Available { observed_at },
+                None => continue,
+            },
         };
         let effect = health::record_availability_at(
             workspace,

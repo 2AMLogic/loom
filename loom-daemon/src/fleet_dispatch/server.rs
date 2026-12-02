@@ -166,6 +166,12 @@ pub struct Server<I: Identity> {
     /// decay by their own deadlines (pruned on ingest and publish).
     fleet_codex_holds:
         Mutex<std::collections::BTreeMap<String, crate::tokens_pool::health::CodexAccountHold>>,
+    /// The fleet's plan-headroom observations as workers reported them
+    /// (#16472): account name → the newest original observation time. Applied
+    /// to the captain's own workspaces once, supersedes older plan holds in
+    /// `fleet_codex_holds`, and republished on every answer until it ages out.
+    fleet_codex_releases:
+        Mutex<std::collections::BTreeMap<String, crate::tokens_pool::health::CodexQuotaRelease>>,
     /// Runs the captain's token-pool probe on demand (#13943, part 3 of
     /// #13893): one `tokens refresh --fleet` request probes now instead of
     /// at the next `tokenRankingRefresh` tick. `None` on a server built
@@ -219,6 +225,7 @@ impl<I: Identity> Server<I> {
             last_probe_cycle: Mutex::new(None),
             codex_health: None,
             fleet_codex_holds: Mutex::new(std::collections::BTreeMap::new()),
+            fleet_codex_releases: Mutex::new(std::collections::BTreeMap::new()),
             token_refresh: None,
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
         }
@@ -252,10 +259,12 @@ impl<I: Identity> Server<I> {
     /// pruned. A worker that reports an account *without* a hold clears
     /// nothing — absence is "not learned here", never "recovered".
     fn ingest_codex_holds(&self, hb: &HeartbeatRequest) {
+        self.ingest_codex_releases(hb);
         let Some(reported) = &hb.codex_holds else {
             return;
         };
         let now = wall_epoch_now();
+        let releases = self.known_codex_releases(now);
         let mut holds = self
             .fleet_codex_holds
             .lock()
@@ -265,7 +274,7 @@ impl<I: Identity> Server<I> {
             .iter()
             .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
         {
-            if !hold.is_carriable(now) {
+            if !hold.is_carriable(now) || releases.iter().any(|r| r.supersedes(hold)) {
                 continue;
             }
             if let Some(current) = holds.remove(&hold.name) {
@@ -274,6 +283,97 @@ impl<I: Identity> Server<I> {
                 holds.insert(hold.name.clone(), hold.clone());
             }
         }
+    }
+
+    /// Take a worker's reported plan-headroom observations into the fleet
+    /// aggregate (#16472): the newest observation per account wins, aged-out
+    /// entries are pruned, and the aggregate is bounded. An observation the
+    /// aggregate has not yet seen is applied to the captain's own workspaces
+    /// (they are not a worker, so nothing else delivers it), and drops the
+    /// plan holds it supersedes. Absence in a report clears nothing.
+    fn ingest_codex_releases(&self, hb: &HeartbeatRequest) {
+        let Some(reported) = &hb.codex_releases else {
+            return;
+        };
+        let now = wall_epoch_now();
+        let mut fresh: Vec<crate::tokens_pool::health::CodexQuotaRelease> = Vec::new();
+        {
+            let mut known = self
+                .fleet_codex_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.retain(|_, release| release.is_carriable(now));
+            for release in reported
+                .iter()
+                .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
+            {
+                if !release.is_carriable(now) {
+                    continue;
+                }
+                let newer = known
+                    .get(&release.name)
+                    .is_none_or(|have| release.observed_at > have.observed_at);
+                if !newer {
+                    continue;
+                }
+                if known.len() >= crate::tokens_pool::health::MAX_FLEET_HOLDS
+                    && !known.contains_key(&release.name)
+                {
+                    continue;
+                }
+                known.insert(release.name.clone(), release.clone());
+                fresh.push(release.clone());
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        self.fleet_codex_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, hold| !fresh.iter().any(|release| release.supersedes(hold)));
+        if let Some(workspace) = &self.codex_health {
+            let roots = crate::tokens_pool::health::codex_health_roots(workspace);
+            crate::tokens_pool::health::apply_codex_releases_across(
+                &roots,
+                &fresh,
+                crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
+                now,
+            );
+        }
+    }
+
+    /// Every plan-headroom observation the captain knows at `now`: its own
+    /// workspaces' (a release from its session watch or a manual
+    /// `accounts check --live --ranking`) merged with the fleet aggregate,
+    /// newest per account, name-sorted (#16472).
+    fn known_codex_releases(&self, now: u64) -> Vec<crate::tokens_pool::health::CodexQuotaRelease> {
+        let mut merged: std::collections::BTreeMap<
+            String,
+            crate::tokens_pool::health::CodexQuotaRelease,
+        > = std::collections::BTreeMap::new();
+        if let Some(workspace) = &self.codex_health {
+            let roots = crate::tokens_pool::health::codex_health_roots(workspace);
+            for release in crate::tokens_pool::health::live_codex_releases_across(&roots, now)
+                .into_iter()
+                .flatten()
+            {
+                merged.insert(release.name.clone(), release);
+            }
+        }
+        let mut fleet = self
+            .fleet_codex_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fleet.retain(|_, release| release.is_carriable(now));
+        for (name, release) in fleet.iter() {
+            let next = match merged.remove(name) {
+                Some(current) => current.relayed(release.clone()),
+                None => release.clone(),
+            };
+            merged.insert(name.clone(), next);
+        }
+        merged.into_values().collect()
     }
 
     /// The Codex holds to publish (#15091): the captain's own live holds
@@ -306,7 +406,20 @@ impl<I: Identity> Server<I> {
             };
             merged.insert(name.clone(), next);
         }
+        // A plan hold the captain knows was released since is not republished
+        // (#16472), so a peer without a record of the release never re-arms it.
+        let releases = self.known_codex_releases(now);
+        merged.retain(|_, hold| !releases.iter().any(|release| release.supersedes(hold)));
         (!merged.is_empty()).then(|| merged.into_values().collect())
+    }
+
+    /// The plan-headroom observations to publish (#16472); `None` when there
+    /// are none, which omits the field exactly as an old captain would.
+    fn codex_releases_snapshot(
+        &self,
+    ) -> Option<Vec<crate::tokens_pool::health::CodexQuotaRelease>> {
+        let releases = self.known_codex_releases(wall_epoch_now());
+        (!releases.is_empty()).then_some(releases)
     }
 
     /// Answer `POST /v1/tokens-refresh` by running `probe` on demand
@@ -632,6 +745,7 @@ impl<I: Identity> Server<I> {
             grace,
             token_probe: self.token_probe_snapshot(),
             codex_holds: self.codex_holds_snapshot(),
+            codex_releases: self.codex_releases_snapshot(),
         }))
     }
 

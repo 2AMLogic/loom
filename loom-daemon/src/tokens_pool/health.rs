@@ -1396,6 +1396,236 @@ pub fn merge_codex_holds(workspace: &Path, holds: &[CodexAccountHold], now: u64)
     })
 }
 
+// -----------------------------------------------------------------
+// #16472: quota-release evidence (a live headroom reading that lifts a
+// plan-exhaustion hold) rides the heartbeat the way a hold does
+// -----------------------------------------------------------------
+
+/// The `signal_provenance` a hold released by the session watch's live seat
+/// reading records (#16472).
+pub const SESSION_WATCH_RELEASE_PROVENANCE: &str = "codex-session-watch";
+
+/// How long release evidence stays worth carrying, in seconds (#16472). A hold
+/// lasts at most [`MAX_EXHAUSTION_RESET_HORIZON_SECS`], but a peer learns of
+/// the release within a heartbeat, so a day bounds the wire and the captain's
+/// aggregate without ever outliving a delivery.
+pub const RELEASE_EVIDENCE_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// How far ahead of the receiver's clock a release's observation may sit
+/// (#16472): ordinary clock skew, never a way to supersede later holds.
+const RELEASE_SKEW_SECS: u64 = 300;
+
+/// One observation of plan headroom as it rides the fleet-dispatch heartbeat
+/// (#16472): an account and the time the measurement was *taken* (not when
+/// it was relayed). Optional on both heartbeat directions, so a peer that
+/// sends none continues to report holds normally, and an unknown peer's
+/// payload without it reads as "no evidence".
+///
+/// Evidence, never a command: a receiver clears a plan-exhaustion hold only
+/// when `observed_at` is strictly newer than the hold's own evidence, exactly
+/// the rule [`record_availability_at`] applies to a local reading. It cannot
+/// lift reauthentication, transient, session or model-class restrictions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexQuotaRelease {
+    /// Account name (the health record's `name`).
+    pub name: String,
+    /// When the headroom was measured, Unix epoch seconds.
+    pub observed_at: u64,
+}
+
+impl CodexQuotaRelease {
+    /// Whether the wire may carry this and a merge may apply it at `now`: a
+    /// sane name, a real timestamp no further ahead than clock skew, and not
+    /// older than [`RELEASE_EVIDENCE_TTL_SECS`].
+    #[must_use]
+    pub fn is_carriable(&self, now: u64) -> bool {
+        !self.name.is_empty()
+            && self.name.len() <= MAX_FLEET_HOLD_NAME_LEN
+            && self.observed_at > 0
+            && self.observed_at <= now.saturating_add(RELEASE_SKEW_SECS)
+            && now.saturating_sub(self.observed_at) <= RELEASE_EVIDENCE_TTL_SECS
+    }
+
+    /// Whether this evidence post-dates `hold`, so the hold must not be
+    /// carried or applied: a dated plan-exhaustion hold learned strictly before
+    /// the measurement. An undated hold, another reason's hold, or an equal
+    /// time is preserved.
+    #[must_use]
+    pub fn supersedes(&self, hold: &CodexAccountHold) -> bool {
+        hold.name == self.name
+            && hold.reason == "plan_exhausted"
+            && hold.learned_at.is_some_and(|at| at < self.observed_at)
+    }
+
+    /// The later observation of two reports of the same account.
+    #[must_use]
+    pub fn relayed(self, other: Self) -> Self {
+        if other.observed_at > self.observed_at {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// `holds` without the plan-exhaustion holds that `releases` supersede
+/// (#16472), so a hold learned before a release is never re-armed by replay.
+#[must_use]
+pub fn holds_not_superseded(
+    holds: &[CodexAccountHold],
+    releases: &[CodexQuotaRelease],
+) -> Vec<CodexAccountHold> {
+    holds
+        .iter()
+        .filter(|hold| !releases.iter().any(|release| release.supersedes(hold)))
+        .cloned()
+        .collect()
+}
+
+/// This workspace's release evidence, as a heartbeat reports it upward
+/// (#16472): every Codex record whose newest observed headroom is recent
+/// enough to carry, name-sorted. `None` when unreadable or nothing qualifies,
+/// which omits the field exactly as an old worker would.
+#[must_use]
+pub fn live_codex_releases(workspace: &Path, now: u64) -> Option<Vec<CodexQuotaRelease>> {
+    let state = read_state(workspace).ok()?;
+    let mut releases: Vec<CodexQuotaRelease> = state
+        .accounts
+        .into_iter()
+        .filter(|entry| entry.provider == AccountProvider::Codex)
+        .filter_map(|entry| {
+            Some(CodexQuotaRelease {
+                name: entry.name,
+                observed_at: entry.quota_released_at?,
+            })
+        })
+        .filter(|release| release.is_carriable(now))
+        .collect();
+    releases.sort_by(|a, b| a.name.cmp(&b.name));
+    (!releases.is_empty()).then_some(releases)
+}
+
+/// The union of [`live_codex_releases`] over `roots`: per account the newest
+/// observation wins, name-sorted; `None` when no root has evidence.
+#[must_use]
+pub fn live_codex_releases_across(roots: &[PathBuf], now: u64) -> Option<Vec<CodexQuotaRelease>> {
+    let mut merged: std::collections::BTreeMap<String, CodexQuotaRelease> =
+        std::collections::BTreeMap::new();
+    for root in roots {
+        for release in live_codex_releases(root, now).into_iter().flatten() {
+            let next = match merged.remove(&release.name) {
+                Some(current) => current.relayed(release),
+                None => release,
+            };
+            merged.insert(next.name.clone(), next);
+        }
+    }
+    (!merged.is_empty()).then(|| merged.into_values().collect())
+}
+
+/// [`apply_codex_releases`] to every root of `roots`; returns the number of
+/// holds cleared in total.
+pub fn apply_codex_releases_across(
+    roots: &[PathBuf],
+    releases: &[CodexQuotaRelease],
+    provenance: &str,
+    now: u64,
+) -> usize {
+    roots
+        .iter()
+        .map(|root| apply_codex_releases(root, releases, provenance, now))
+        .sum()
+}
+
+/// Whether `release` lifts `entry`'s hold: a live plan-exhaustion cooldown
+/// whose evidence is strictly older than the measurement. Nothing else is a
+/// quota fact (#16472).
+fn release_lifts(entry: &AccountHealth, observed_at: u64) -> bool {
+    entry.provider == AccountProvider::Codex
+        && entry.reason == HealthReason::PlanExhausted
+        && entry.cooldown_until.is_some()
+        && observed_at > entry.updated_at
+}
+
+/// Apply release evidence to this workspace's health, returning how many
+/// plan-exhaustion holds it cleared (#16472).
+///
+/// The evidence is the same fact [`record_availability_at`] acts on, learned
+/// elsewhere (the session watch's live seat reading, another workspace or
+/// host): a hold clears only when the measurement is **strictly newer** than
+/// the hold's evidence. Equal or older evidence, `ReauthRequired`, transient,
+/// session and class-scoped holds, and a record with no hold are untouched.
+/// A cleared record keeps the observation as `quota_released_at`, so a dated
+/// exhaustion learned before it cannot re-arm the hold while a genuinely newer
+/// one can.
+///
+/// The state file is rewritten only when a hold clears: the watch calls this
+/// every pass, and most passes have nothing to release. Repeating the same
+/// evidence is a no-op. Failures never propagate; the next pass or heartbeat
+/// retries.
+pub fn apply_codex_releases(
+    workspace: &Path,
+    releases: &[CodexQuotaRelease],
+    provenance: &str,
+    now: u64,
+) -> usize {
+    let valid: Vec<&CodexQuotaRelease> = releases
+        .iter()
+        .filter(|release| release.is_carriable(now))
+        .take(MAX_FLEET_HOLDS)
+        .collect();
+    if valid.is_empty() || provenance.is_empty() {
+        return 0;
+    }
+    let needed = |state: &HealthFile| {
+        state.accounts.iter().any(|entry| {
+            valid.iter().any(|release| {
+                release.name == entry.name && release_lifts(entry, release.observed_at.min(now))
+            })
+        })
+    };
+    let result = (|| -> Result<usize> {
+        // The common pass finds nothing to release: no lock, no write.
+        if !needed(&read_state(workspace)?) {
+            return Ok(0);
+        }
+        let _lock = MkdirLock::acquire(&lock_path(workspace)).map_err(anyhow::Error::msg)?;
+        let mut state = read_state(workspace)?;
+        let mut cleared = 0;
+        for entry in &mut state.accounts {
+            let Some(observed_at) = valid
+                .iter()
+                .filter(|release| release.name == entry.name)
+                .map(|release| release.observed_at.min(now))
+                .max()
+            else {
+                continue;
+            };
+            if !release_lifts(entry, observed_at) {
+                continue;
+            }
+            entry.reason = HealthReason::Healthy;
+            entry.cooldown_until = None;
+            entry.updated_at = now;
+            entry.signal_provenance = provenance.to_string();
+            entry.quota_released_at = entry.quota_released_at.max(Some(observed_at));
+            cleared += 1;
+        }
+        if cleared > 0 {
+            write_state(workspace, &state)?;
+        }
+        Ok(cleared)
+    })();
+    result.unwrap_or_else(|error| {
+        log::warn!(
+            "tokens_pool: could not apply codex quota releases to {}: {error}; keeping local \
+             evidence",
+            state_path(workspace).display()
+        );
+        0
+    })
+}
+
 pub fn account_health(workspace: &Path, id: &AccountId) -> Result<Option<AccountHealth>> {
     Ok(read_state(workspace)?
         .accounts
