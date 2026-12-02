@@ -567,8 +567,7 @@ fi
 # ISSUE_BODY_ARGS is the per-issue argument list captured at review start.
 ./.loom/scripts/post-verdict.sh "$PR_NUMBER" approved "$VERDICT_SHA" \
     --review-started "$REVIEW_STARTED" "${ISSUE_BODY_ARGS[@]}" \
-    --body "$(cat <<EOF
-✅ **Approved (Docs-Only Fast Path)**
+    --body "✅ **Approved (Docs-Only Fast Path)**
 
 The full Git comparison of the pinned review commits matched the allowlist
 {WORK_LOG.md, WORK_PLAN.md, README.md}: $FILES
@@ -583,9 +582,7 @@ non-new, #13760).
 A diff confined to this exact set needs no full code evaluation (no lint,
 type-check, tests, or functional review apply). All CI checks pass.
 
-<!-- loom:docs-fast-path-evaluation -->
-EOF
-)"
+<!-- loom:docs-fast-path-evaluation -->"
 ```
 
 `post-verdict.sh` applies and verifies the approval transition itself (`loom:pr`

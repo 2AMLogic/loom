@@ -1167,7 +1167,7 @@ deleted file mode 100644
 
 # Default fixture: the diff touches WORK_PLAN.md and genuinely changes the
 # region, and the PR body carries the machine receipt for exactly that render.
-REVIEW_DIFF="$PP_PLAN_DIFF"
+export REVIEW_DIFF="$PP_PLAN_DIFF"
 PP_BODY="### Changes
 
 - **WORK_PLAN check**: written (render-hash $(pp_plan_hash "$PP_REGION_HEAD"), 2026-11-24T12:00:00Z)
@@ -1328,7 +1328,7 @@ assert_eq "NOT ELIGIBLE: ENVIRONMENT: PR diff read failed (gh error, not a PR-co
 out="$(PP_URL_RC=1 docs_only_fast_path_plan_check 1)"
 assert_eq "NOT ELIGIBLE: ENVIRONMENT: base repository read failed (gh error, not a PR-content verdict) — take the normal review flow; do NOT treat this as a passed or waived #15220 content check" "$out" \
     "a failed PR URL read is flagged as an environment failure"
-out="$(REVIEW_HEAD_SHA= docs_only_fast_path_plan_check 1)"
+out="$(REVIEW_HEAD_SHA='' docs_only_fast_path_plan_check 1)"
 assert_eq "NOT ELIGIBLE: ENVIRONMENT: PR ref-SHA read failed (gh error, not a PR-content verdict) — take the normal review flow; do NOT treat this as a passed or waived #15220 content check" "$out" \
     "a failed ref-SHA read is flagged as an environment failure"
 out="$(PP_BODY_RC=1 docs_only_fast_path_plan_check 1)"
@@ -1557,7 +1557,8 @@ EOF
 docs_publication_case() {
     local start="$1" finish="$2" base="$3" expected="$4" writes="$5" scenario="$6" rc=0
     : >"$DOCS_CASE/writes"
-    (cd "$DOCS_CASE" && BASE="$(git rev-parse fixture-base)" START="$start" FINAL_HEAD="$finish" FINAL_BASE="$base" bash review) >/dev/null 2>&1 || rc=$?
+    (cd "$DOCS_CASE" && BASE="$(git rev-parse fixture-base)" START="$start" FINAL_HEAD="$finish" FINAL_BASE="$base" bash review) >"$DOCS_CASE/run.log" 2>&1 || rc=$?
+    [[ "$rc" = "$expected" ]] || cat "$DOCS_CASE/run.log" >&2
     assert_eq "$expected" "$rc" "$scenario returns the expected status"
     assert_eq "$writes" "$(cat "$DOCS_CASE/writes")" "$scenario produces the expected verdict writes"
 }
