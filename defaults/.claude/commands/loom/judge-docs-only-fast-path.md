@@ -540,11 +540,24 @@ diff can still fail a structural CI job (`agents-md-sync`, `dangling-links`,
 path filter. Apply the same When CI Fails / When CI is Pending handling as
 the normal flow — this fast path shortcuts code review, not CI verification.
 
-**3. Approve with fast-path audit trail** (run the Verdict-Time CAS Recheck
-immediately before the `gh pr edit` below):
+**3. Approve with fast-path audit trail.** Run the Verdict-Time CAS Recheck
+(`judge.md`) immediately before the command below; it yields `$VERDICT_SHA` and
+aborts the write if your claim was lost, another verdict landed or the head
+moved. Pass the Stale-Read Gate (#12614) arguments Primary Queue step 4
+captured before step 4b loaded this file: `$REVIEW_STARTED`, and one
+`--issue-body-sha "N=$ISSUE_HASH_N"` for **every** issue the PR references.
+An empty closing-issue set does not mean there is no issue to hash: eligibility
+step 3 reads only closing references, while the gate also tracks `Part of #N`
+and `Contributes to #N`. A README-only PR that says `Part of #42` must pass
+`--issue-body-sha "42=$ISSUE_HASH_42"`, so an operator edit to #42 made during
+the review refuses the approval. Omit the argument only when step 4 found no
+referenced issue at all.
 
 ```bash
-./.loom/scripts/post-verdict.sh <PR_NUMBER> approved "$VERDICT_SHA" --body "$(cat <<EOF
+# ISSUE_BODY_ARGS is the per-issue argument list captured at review start.
+./.loom/scripts/post-verdict.sh <PR_NUMBER> approved "$VERDICT_SHA" \
+    --review-started "$REVIEW_STARTED" "${ISSUE_BODY_ARGS[@]}" \
+    --body "$(cat <<EOF
 ✅ **Approved (Docs-Only Fast Path)**
 
 This PR's entire changed-file list was verified — via the paginated files
@@ -563,9 +576,18 @@ type-check, tests, or functional review apply). All CI checks pass.
 
 <!-- loom:docs-fast-path-evaluation -->
 EOF
-)" && \
-  gh pr edit <PR_NUMBER> --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:pr"
+)"
 ```
+
+`post-verdict.sh` applies and verifies the approval transition itself (`loom:pr`
+on; `loom:changes-requested`, `loom:ci-failure`, `loom:reviewing` and
+`loom:review-requested` off). Do not follow it with a label edit. A non-zero
+exit other than 8 means nothing approving was posted: 5 or 6 is the CI gate
+("When CI is Pending" / "When CI Fails"), 3 is the formal-review gate, 7 is the
+verdict or stale-read gate, 10 means you no longer hold the Judge lease (stand
+down, do not retry). Exit 8 means the comment is posted but the labels did not
+hold: run the repair command it prints, never the approval again.
+`post-verdict.sh --help` lists every code.
 
 ## Why This Fast Path Is Safe
 
