@@ -37,12 +37,17 @@
 //!   memo, which is the same one every `sweep.outcome` already pays.
 //! - **Runtime-dispatched token source (Issue #8507).** The Claude-transcript
 //!   scan above is the DEFAULT source, used whenever this tick's own
-//!   `# LOOM_LAUNCH` record (read back off its per-role log — see
-//!   [`resolve_runtime_attribution`]) is absent or names anything but
-//!   `"opencode"`. An `opencode` launch instead sources `tokens_by_model`
-//!   from [`crate::opencode_usage`], filtered by this workspace's directory
-//!   and the tick's own window; `actions` has no OpenCode-native source
-//!   today, so an opencode tick **omits** `actions` entirely — unmeasured, not
+//!   `# LOOM_LAUNCH` record — read back off the bytes the tick appended after
+//!   its own header, never the whole per-role log (Issue #16307, see
+//!   [`LaunchOutput`]) — is absent or names anything but a native store. An
+//!   `opencode` launch instead sources `tokens_by_model` from
+//!   [`crate::opencode_usage`], keyed on the session ids the tick's own
+//!   output names (#16148); a tick that named none is **not** read by
+//!   workspace directory + window, because the store is host-wide and a
+//!   concurrent OpenCode session at the same root would land its model on this
+//!   tick's usage span — it reports `no_session_id` instead (Issue #16307).
+//!   `actions` has no OpenCode-native source today, so an opencode tick
+//!   **omits** `actions` entirely — unmeasured, not
 //!   an observed zero (a zeroed tally would be indistinguishable from a
 //!   genuinely quiet Claude tick; deriving the real per-command counts from
 //!   OpenCode's event stream is tracked follow-up work).
@@ -226,13 +231,27 @@ pub struct ResolvedLaunch {
     pub(crate) output: LaunchOutput,
 }
 
-/// What a role invocation's own output said about its model session.
+/// What a role invocation's own output said about its model session and its
+/// launch.
 ///
 /// The runner hands back the bytes its child appended to the per-role log
 /// after the tick's own header; this is the one reading of them the telemetry
-/// close needs, so a Codex banner (#14664) and an OpenCode `sessionID`
-/// (#16148) are parsed once, here, and the evidence of a session at all is
-/// taken from the same lines. `Default` is "nothing was read".
+/// close needs, so a Codex banner (#14664), an OpenCode `sessionID` (#16148),
+/// the launch record and the resolved-runtime marker (Issue #16307) are
+/// parsed once, here, and the evidence of a session at all is taken from the
+/// same lines. `Default` is "nothing was read".
+///
+/// The launch facts come from here, not from the per-role log, because that
+/// log is append-only across every invocation of the role: "the last
+/// `# LOOM_LAUNCH` record in the file" is this tick's only when the tick wrote
+/// one. A Claude or Codex tick writes none (legacy adapters), and used to
+/// inherit the last native tick's — `runtime=opencode`, its profile — and
+/// then read the host-wide OpenCode store by workspace directory and window,
+/// landing a concurrent OpenCode session's model on the tick's usage span (the
+/// Champion "on GLM" artifact, Issue #16307). The invocation's own lines are
+/// the only region that cannot hold another invocation's record: a Claude
+/// tick's say `runtime=claude` and carry no launch record, so its attribution
+/// is absent, as it always should have been.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchOutput {
     /// The Codex banner captured from this invocation's own output.
@@ -241,6 +260,14 @@ pub struct LaunchOutput {
     pub opencode_session_ids: Vec<String>,
     /// Whether a model session started, as far as the output shows.
     pub evidence: crate::usage_source::SessionEvidence,
+    /// The invocation's own `# LOOM_LAUNCH` record (Issue #16307): `Some`
+    /// exactly when this invocation is a native-harness launch. A legacy
+    /// adapter (Claude, Codex) writes none, and an earlier invocation's is
+    /// never borrowed.
+    pub(crate) launch: Option<crate::launch_record::RuntimeAttribution>,
+    /// The runtime the invocation's own `# LOOM_RUNTIME_RESOLVED` marker
+    /// named (Issue #16307) — written by every runtime, native or legacy.
+    pub(crate) resolved_runtime: Option<String>,
 }
 
 impl LaunchOutput {
@@ -258,6 +285,8 @@ impl LaunchOutput {
             codex_session_id: crate::usage_source::role_tick_codex_session_id(output),
             opencode_session_ids: crate::usage_source::native_session_ids(&region).opencode,
             evidence: crate::usage_source::SessionEvidence::of(Some(&region)),
+            launch: crate::launch_record::last_launch_runtime(&region),
+            resolved_runtime: crate::launch_record::last_resolved_runtime(&region),
         }
     }
 
@@ -1003,28 +1032,6 @@ pub fn build_record(
     }
 }
 
-/// This tick's own runtime/provider/profile (Issue #8507), read off the
-/// per-role log's last `# LOOM_LAUNCH` record — the role-tick counterpart of
-/// `sweep_registry::outcome_journal::resolve_runtime_attribution`.
-///
-/// Uses [`crate::launch_record::last_launch_runtime`] (no anchor) rather than
-/// the anchored `..._after` a sweep uses: a role tick has no `sweep_id=`-shaped
-/// anchor to scope by, but `role_runner`'s per-`(root, role)` run guard makes
-/// two concurrent ticks of the same role impossible, so the log's last record
-/// at the moment this reads it — right after the tick's own child exited —
-/// cannot belong to any other tick. `None` for a Claude/legacy-adapter spawn
-/// (writes no launch record), an unreadable/rotated log, or a tick that never
-/// spawned at all (the caller gates this on [`RoleTickResult::spawned`]).
-fn resolve_runtime_attribution(
-    root: &Path,
-    role: &str,
-) -> Option<crate::launch_record::RuntimeAttribution> {
-    let logs_dir = root.join(".loom").join("logs");
-    let log_path = crate::role_runner::role_log_path(&logs_dir, role);
-    let contents = std::fs::read_to_string(log_path).ok()?;
-    crate::launch_record::last_launch_runtime(&contents)
-}
-
 /// Copy a resolved [`crate::launch_record::RuntimeAttribution`] onto an
 /// already-built record (Issue #8507). Split out of [`build_record`] so that
 /// function stays filesystem-free and independently testable — see its doc
@@ -1123,8 +1130,7 @@ fn emit_correlated(
     // Issue #8507: the tick's own runtime/provider/profile, read once and
     // reused both for the record's top-level fields (below, via
     // `apply_runtime_attribution`) and to pick the token-usage SOURCE for a
-    // non-Claude runtime — never looked up on a tick that did not spawn (see
-    // `resolve_runtime_attribution`'s doc comment).
+    // non-Claude runtime — never looked up on a tick that did not spawn.
     let runtime_attribution = tick
         .result
         .spawned()
@@ -1139,7 +1145,13 @@ fn emit_correlated(
             // A step whose own log is unreadable stays ABSENT (AC2): the
             // per-role log belongs to a different launch.
             None if tick.step_log.is_some() => None,
-            None => resolve_runtime_attribution(&tick.root, &tick.role),
+            // Issue #16307: a role tick's record is its OWN invocation's — the
+            // one `LaunchOutput` read back off the bytes the tick appended
+            // after its header — never the per-role log's last record. That
+            // log is append-only across the role's every invocation, and a
+            // Claude/Codex tick (a legacy adapter, no record of its own) used
+            // to inherit the last native tick's `runtime=opencode` and profile.
+            None => output.launch.clone(),
         })
         .flatten();
     // Issue #8594: a legacy-adapter runtime that keeps a usage store of its own
@@ -1149,7 +1161,8 @@ fn emit_correlated(
     // record's own `runtime`/`provider`/`profile` fields are unaffected either
     // way (they stay launch-record-sourced, via `apply_runtime_attribution`).
     // #14048: a step reads the marker out of its own log's dispatch region,
-    // never the per-role log.
+    // never the per-role log. #16307: so does a role tick — out of its own
+    // invocation's lines, for the same reason its launch record does.
     let role_log =
         crate::role_runner::role_log_path(&tick.root.join(".loom").join("logs"), &tick.role);
     let usage_runtime_name = tick
@@ -1163,9 +1176,9 @@ fn emit_correlated(
             .or_else(|| step_runtime.map(str::to_owned)),
             // A step never reads the role runner's log.
             None if tick.step_log.is_some() => step_runtime.map(str::to_owned),
-            None => crate::usage_source::role_tick_usage_runtime(
+            None => crate::usage_source::resolved_usage_runtime(
                 runtime_attribution.as_ref().map(|r| r.runtime.as_str()),
-                &role_log,
+                output.resolved_runtime.clone(),
             ),
         })
         .flatten();
