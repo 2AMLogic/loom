@@ -23,7 +23,6 @@ struct Fake {
     changed: usize,
     upstream: Vec<(String, String)>,
     release: Result<bool, String>,
-    ignore: Result<Vec<String>, String>,
     /// `(path, sha, text)` in the PR's repo; a pair not listed is absent.
     texts: Vec<(String, String, Option<String>)>,
     /// `(path, sha)` at the head; a path not listed is absent.
@@ -48,6 +47,11 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 }
 
 impl Fake {
+    fn set_pin_file(&mut self, text: &str) {
+        self.texts
+            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
+    }
+
     /// A resync with one kept-set file (`.loom/hooks/guard-x.sh`) and one
     /// ordinary file, both byte-identical to the tag.
     fn ok() -> Self {
@@ -63,7 +67,6 @@ impl Fake {
             ]),
             changed: 2,
             release: Ok(true),
-            ignore: Ok(Vec::new()),
             upstream: vec![
                 ("defaults/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 ("defaults/docs/readme.md".to_string(), "b2".to_string()),
@@ -104,9 +107,6 @@ impl Source for Fake {
     }
     fn release_published(&self, _: Kind, _: &str) -> Result<bool, String> {
         self.release.clone()
-    }
-    fn resync_ignore(&self, _: &str) -> Result<Vec<String>, String> {
-        self.ignore.clone()
     }
     fn upstream_blob(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
@@ -1312,15 +1312,16 @@ fn a_resync_ignore_pin_or_an_unreadable_pin_file_takes_the_lane() {
         "agents/skills/loom-judge/SKILL.md",
     ] {
         let mut f = gate_pr();
-        f.ignore = Ok(vec![pin.to_string()]);
+        f.set_pin_file(pin);
         assert!(lane_reason(&f).contains("pinned in .loom/resync-ignore"), "{pin}");
     }
     let mut f = gate_pr();
-    f.ignore = Err("HTTP 502".to_string());
+    f.fail_reads
+        .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into()));
     assert!(lane_reason(&f).contains("resync-ignore unreadable"));
     // An unrelated pin does not block.
     let mut f = gate_pr();
-    f.ignore = Ok(vec!["hooks/post-worktree.sh".to_string()]);
+    f.set_pin_file("hooks/post-worktree.sh");
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
 }
@@ -1525,6 +1526,19 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
 }
 
 #[test]
+fn an_annotated_pin_blocks_an_otherwise_eligible_retirement() {
+    for pin in ["commands/loom/loom-iteration.md", RETIRED] {
+        let mut f = retired_removal_pr();
+        f.set_pin_file(&format!("  # local overrides\n\n  {pin}  # maintained here\n"));
+        assert_eq!(
+            evaluate_strict(&f, 1),
+            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore")),
+            "{pin}"
+        );
+    }
+}
+
+#[test]
 fn a_single_retirement_is_sufficient_only_for_a_kept_set_file() {
     let path = ".loom/scripts/urgent-flip-guard.sh";
     let mut f = Fake::ok();
@@ -1721,7 +1735,7 @@ fn a_rename_is_never_a_retirement_and_a_pin_or_another_kind_keeps_the_hold() {
     // The installer honors a pin before it removes (#5981), so the proof
     // refuses the deletion as it refuses any pinned path.
     let mut f = retired_removal_pr();
-    f.ignore = Ok(vec!["commands/loom/loom-iteration.md".to_string()]);
+    f.set_pin_file("commands/loom/loom-iteration.md");
     assert!(lane_reason(&f).contains("pinned in .loom/resync-ignore"));
     // The Repo Skills kind admits no removal.
     let mut f = repo_skills();

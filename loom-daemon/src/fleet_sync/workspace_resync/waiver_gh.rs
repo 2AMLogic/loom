@@ -134,30 +134,6 @@ impl Source for Gh<'_> {
         Ok(v["tag_name"].as_str() == Some(tag) && v["draft"].as_bool() == Some(false))
     }
 
-    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
-        let got = self.gh(
-            "resync_waiver.resync_ignore",
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/.loom/resync-ignore?ref={sha}", self.nwo),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_string)
-                .collect()),
-            // No pin file is the common case; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
         let v = self.json(
             "resync_waiver.upstream_blob",
@@ -179,8 +155,13 @@ impl Source for Gh<'_> {
     }
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let op = if path == crate::resync_pin::IGNORE_FILE {
+            "resync_waiver.resync_ignore"
+        } else {
+            "resync_waiver.repo_text"
+        };
         let got = self.gh(
-            "resync_waiver.repo_text",
+            op,
             AccessIntent::Read,
             &[
                 "api",

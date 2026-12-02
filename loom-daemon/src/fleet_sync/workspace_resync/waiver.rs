@@ -322,7 +322,14 @@ pub trait Source {
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo
     /// (empty when the file does not exist). `Err` on any other failure.
-    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String>;
+    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
+        let text = self
+            .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
+            .unwrap_or_default();
+        Ok(crate::resync_pin::pin_entries(&text)
+            .map(str::to_owned)
+            .collect())
+    }
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there.
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
