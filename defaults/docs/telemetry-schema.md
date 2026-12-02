@@ -2201,6 +2201,9 @@ subscriptions are not counted.
 | `loom.daemon.ipc.latency` | `s` | `kind` | a delta counter: summed latency of the requests answered |
 | `loom.daemon.ipc.requests` | `{request}` | `kind` | a delta counter: requests answered (with `latency`, gives the mean) |
 | `loom.daemon.ipc.status_builds` | `{build}` | `outcome` | a delta counter: `DaemonStatus` builds finished (#10861) |
+| `loom.native.opencode_bootstrap_bucket` | `{bootstrap}` | `le` | a delta counter, cumulative: OpenCode bootstraps that reached `init` within `le` s (`1`, `5`, `20`, `60`, `+inf`) (#16377) |
+| `loom.native.opencode_bootstrap_seconds` | `s` | — | a delta counter: their summed `bootstrapping`→`init` time (with `+inf`, the mean) |
+| `loom.native.opencode_bootstrap_seconds_max` | `s` | — | the slowest `bootstrapping`→`init` of the interval |
 
 Concurrent `DaemonStatus` requests for the same section set share one build
 (Issue #10861), so the three `kind` series are **per request**, not per
@@ -2213,6 +2216,32 @@ coalescing ratio. `outcome` is `ok`, `panic` (every waiting request got an
 error frame) or `join_error` (the build task did not complete); an outcome
 not seen in the interval emits no point. The section set is deliberately not
 a label.
+
+OpenCode start path (Issue #16377, `observability/ops/bootstrap.rs`).
+Every OpenCode start logs `bootstrapping` and then `init`; the wait between
+them is where the guard plugin's install sat, and a stalled npm registry held
+it for minutes. The daemon reads the new bytes of every `opencode.log` it can
+see (beside each store `opencode-usage` reads — the XDG default, every
+`~/.loom/opt/opencode-<ver>/`, and the most recently written per-launch
+directories under the native-tools base), pairs the two lines by their `run`
+id, and exports every 60 s on its own ticker. Each file is read once however
+often the daemon restarts: a byte offset per file, a file first seen over
+1 MiB treated as history (read from its end), a small file only if written
+since the daemon started, and a file that shrank read again from the start.
+A `bootstrapping` whose `init` never comes is not a duration and is never
+counted. An interval with no completed bootstrap emits no point; a bootstrap
+over 20 s is also logged at WARN.
+
+| Metric | Unit | Labels | Meaning |
+|---|---|---|---|
+| `loom.native.opencode_bootstrap_bucket` | `{bootstrap}` | `le` | cumulative: bootstraps reaching `init` within `le` s |
+| `loom.native.opencode_bootstrap_seconds` | `s` | — | summed duration of the interval's bootstraps |
+| `loom.native.opencode_bootstrap_seconds_max` | `s` | — | the slowest bootstrap of the interval |
+
+The fix this makes visible (`guardrail-parity-native.md` § "OpenCode start
+path") moved the warm guarded start from a median of ~5 s with a p99 in the
+tens of seconds to ~0.2 s: `bucket{le="1"} / bucket{le="+inf"}` is the share
+of starts that no longer touch the registry.
 
 | Metric | Unit | Labels | Meaning |
 |---|---|---|---|

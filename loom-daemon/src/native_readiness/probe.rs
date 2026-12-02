@@ -584,7 +584,10 @@ fn elapsed_millis(started: Instant) -> u64 {
 #[must_use]
 pub fn provision_bindings(state: &IsolatedState) -> Observation {
     let started = Instant::now();
-    match crate::native_tools::provision::write_opencode_bindings(&state.config_dir) {
+    let manifest = crate::native_tools::provision::plugin_manifest(
+        crate::native_tools::provision::OPENCODE_PLUGIN_VERSION,
+    );
+    match crate::native_tools::provision::write_opencode_bindings(&state.config_dir, &manifest) {
         Ok(()) => Observation::Measured {
             millis: elapsed_millis(started),
         },
