@@ -163,6 +163,88 @@ for prompt in "$CURATOR_MD" "$CURATOR_SKILL" "$REPO_ROOT/defaults/.claude/agents
     fi
 done
 
+# Exercise the instructions Curator and the attended sweep actually run.
+scratch=$(mktemp -d) || exit 1
+trap 'rm -rf "$scratch"' EXIT
+wave="$REPO_ROOT/defaults/.claude/commands/loom/sweep-wave-lifecycle.md"
+prompt_block() {
+    awk -v marker="$2" '
+        /^```bash$/ { active=1; body=""; found=0; next }
+        active && /^```$/ { if (found) { printf "%s", body; exit } active=0 }
+        active { body=body $0 "\n"; if (index($0, marker)) found=1 }
+    ' "$1"
+}
+# Feed the private checker block mixed inline and section paths without editing the issue.
+sed 's/^> *//' "$CURATOR_MD" > "$scratch/unquoted"
+prompt_block "$scratch/unquoted" 'affected-files check --body-file' > "$scratch/check-paths"
+(
+    rc=missing
+    # The sourced Curator block reads these entries and sets rc.
+    # shellcheck disable=SC2034
+    AFFECTED_ENTRIES=('- `README.md`' '- `docs/intro.md`' '- `docs/new.md` (new)')
+    git() { [[ "$*" = 'fetch origin --quiet' ]]; }
+    loom-daemon() { [[ "$1 $2 $3" = 'affected-files check --body-file' ]] || return 1; cat "$4"; return 11; }
+    source "$scratch/check-paths"
+    echo "$rc"
+) > "$scratch/classification"
+assert_eq $'## Affected Files\n- `README.md`\n- `docs/intro.md`\n- `docs/new.md` (new)\n11' "$(cat "$scratch/classification")" 'base checker receives inline and listed paths, new markers and its own exit code'
+
+prompt_block "$CURATOR_MD" 'reason=needs_reproduction' > "$scratch/defer"
+prompt_block "$wave" 'curator_route()' > "$scratch/route"
+mkdir -p "$scratch/.loom/scripts"
+cat > "$scratch/.loom/scripts/sweep-checkpoint.sh" <<'EOF'
+#!/bin/sh
+echo "$*" >> writes
+exit "${CHECKPOINT_RC:-0}"
+EOF
+chmod +x "$scratch/.loom/scripts/sweep-checkpoint.sh"
+defer_case() (
+    cd "$scratch" || exit 1
+    : > writes
+    gh() {
+        case "$*" in
+            'api repos/{owner}/{repo}/issues/42/labels -f labels[]=loom:triage') echo triage >> writes ;;
+            'api -X DELETE repos/{owner}/{repo}/issues/42/labels/loom%3Acurating') echo release-claim >> writes ;;
+            *) echo "unexpected forge call: $*" >> writes; return 1 ;;
+        esac
+    }
+    loom-daemon() { [[ "$*" = 'lease pr release 42 --role curator' ]] && echo release-lease >> writes && return "$LEASE_RC"; }
+    export N=42 CURATOR_LEASE_HELD_SELF="$1" LEASE_RC="$2"
+    source ./defer
+)
+outcome=$(defer_case 1 0)
+assert_eq $'triage\nrelease-lease\nrelease-claim' "$(cat "$scratch/writes")" 'deferred Curator retains triage and releases its owned lease and claim'
+assert_eq 'LOOM_STEP_OUTCOME role=curator target=42 class=noop reason=needs_reproduction' "$outcome" 'deferred Curator emits a targeted no-op'
+defer_case 0 0 > /dev/null
+assert_eq $'triage\nrelease-claim' "$(cat "$scratch/writes")" 'standalone Curator releases only its label'
+if defer_case 1 1 > "$scratch/outcome"; then fail 'cleanup failure must refuse'; else pass 'cleanup failure refuses'; fi
+assert_eq '' "$(cat "$scratch/outcome")" 'failed cleanup cannot emit a successful no-op'
+assert_eq $'triage\nrelease-lease' "$(cat "$scratch/writes")" 'failed lease release preserves the claim for retry'
+sweep_case() (
+    cd "$scratch" || exit 1
+    : > writes
+    export N=42 ISSUE="$1" CURATOR_OUTCOME="$2" CHECKPOINT_PHASE="$3" RUN_ID=fixture
+    gh() { [[ "$*" = 'issue view 42 --json state,labels' ]] && printf '%s\n' "$ISSUE"; }
+    source ./route
+    cat writes
+)
+ready='{"state":"OPEN","labels":[{"name":"loom:curated"}]}'
+approved='{"state":"OPEN","labels":[{"name":"loom:issue"}]}'
+building='{"state":"OPEN","labels":[{"name":"loom:building"}]}'
+triage='{"state":"OPEN","labels":[{"name":"loom:triage"}]}'
+assert_eq deferred "$(sweep_case "$triage" "$outcome" '')" 'missing reproduction defers without writing a checkpoint'
+assert_eq deferred "$(sweep_case "$ready" "$outcome" '')" 'targeted deferral wins over a completion label'
+assert_eq $'deferred\ndelete 42' "$(sweep_case "$triage" '' curator-done)" 'stale curation is cleared for a later retry'
+assert_eq deferred "$(sweep_case '{"state":"OPEN","labels":[]}' '' '')" 'no returned outcome and no completion label defer'
+assert_eq closed "$(sweep_case '{"state":"CLOSED","labels":[{"name":"loom:curated"}]}' '' '')" 'closed issue stops before approval'
+assert_eq blocked "$(sweep_case '{"state":"OPEN","labels":[{"name":"loom:issue"},{"name":"loom:blocked"}]}' '' '')" 'a hold wins over approval'
+assert_eq unreadable "$(sweep_case '{}' '' curator-done 2>/dev/null)" 'unreadable issue preserves its checkpoint and stops'
+assert_eq $'ready\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$ready" '' '')" 'successful curation records a checkpoint and advances'
+assert_eq $'unreadable\nwrite 42 curator-done --task-id fixture' "$(CHECKPOINT_RC=1 sweep_case "$ready" '' '')" 'failed checkpoint write blocks approval'
+assert_eq ready "$(sweep_case "$approved" '' curator-done)" 'preapproved issue advances without replacing its checkpoint'
+assert_eq resume "$(sweep_case "$building" '' builder-done)" 'built issue resumes its existing PR without another promotion'
+assert_eq deferred "$(sweep_case "$building" "$outcome" builder-done)" 'an explicit deferral suppresses even a resumed PR'
+
 echo "================================"
 echo "Tests run:    $TESTS_RUN"
 echo -e "Tests passed: ${GREEN}${TESTS_PASSED}${NC}"

@@ -282,25 +282,43 @@ For each issue `N` in the wave, before any role skill is invoked:
 For each surviving issue `N` in the wave:
 
 - **Premise gate, BEFORE any Curator dispatch (#8396).** `./.loom/scripts/premise-check.sh --issue N` — `0` proceeds; anything else means **do not dispatch a Curator for this issue**. On `11`, file the ruling with `loom-daemon operator-decision apply N --input d.json` (ranked options whose whys name the disagreement axis; adds `loom:operator`); on `10`/`12`/`13`/`1`, drop it from the wave, with the reason. After enrichment a reversal is already scoped and Champion is the next place it can be caught (#7855). Contract: `.loom/docs/premise-gate.md`.
-- **Checkpoint skip.** If `CHECKPOINT_PHASE` is one of `curator-done`, `builder-done`, `judge-rejected`, `judge-done`, `doctor-done`, skip the curator phase entirely (it already completed in a prior sweep run). Do NOT re-invoke the curator skill: re-curating churns an issue that is already mid-lifecycle.
-- Otherwise (no checkpoint, or `CHECKPOINT_PHASE` is empty): if the issue does not already have `loom:curated` or `loom:issue`, run the curator skill on it.
-  - Load and follow `.claude/commands/loom/curator.md` for issue `N`.
-  - Expected exit state: issue has `loom:curated`.
-- If the issue already has `loom:curated` or `loom:issue`, skip the curator skill but still write the checkpoint below (so later runs skip the redundant label probe).
-- **On successful completion** (curator ran, or was skipped as already-curated), write the checkpoint:
-  ```bash
-  # Append --model <resolved> when you passed a model param to the curator subagent (#3482).
-  ./.loom/scripts/sweep-checkpoint.sh write N curator-done --task-id "$RUN_ID"
-  ```
+- A `curator-done` or later checkpoint skips the Curator invocation. Otherwise invoke Curator for `N` only if it has neither `loom:curated` nor `loom:issue`. Load `.claude/commands/loom/curator.md`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
+- Set `CURATOR_OUTCOME` to the final outcome line returned by this invocation, or empty when skipped or unavailable. In one shell call for this issue, pass its checkpoint phase, run ID and optional `CURATOR_MODEL`. Re-read the live issue even on resume and use the printed route (#16379).
 
-Curator runs sequentially per-issue within wave setup — it is cheap and gains nothing from parallelism. **Await each Curator's completion explicitly** (a bounded, non-blocking `TaskOutput` poll, #6168): the harness may launch it async regardless of `run_in_background`, so sequencing depends on the await, never the flag (#3822).
+```bash
+curator_route() {
+  local issue route
+  issue=$(gh issue view "$N" --json state,labels) || { echo unreadable; return; }
+  route=$(jq -er --arg phase "${CHECKPOINT_PHASE:-}" '
+    [.labels[].name] as $labels |
+    if .state == "CLOSED" then "closed"
+    elif .state != "OPEN" then "unreadable"
+    elif any($labels[]; . == "loom:blocked" or . == "loom:frozen" or startswith("loom:operator")) then "blocked"
+    elif ($labels | index("loom:triage")) != null then "deferred"
+    elif (["builder-done","judge-rejected","judge-done","doctor-done"] | index($phase)) != null then "resume"
+    elif any($labels[]; . == "loom:curated" or . == "loom:issue") then "ready"
+    else "deferred" end' <<< "$issue") || { echo unreadable; return; }
+  if [[ ( "$route" = ready || "$route" = resume ) && "${CURATOR_OUTCOME:-}" = "LOOM_STEP_OUTCOME role=curator target=$N class=noop reason=needs_reproduction" ]]; then
+    route=deferred
+  fi
+  echo "$route"
+}
+CURATOR_ROUTE=$(curator_route)
+if [[ "$CURATOR_ROUTE" = ready && -z "${CHECKPOINT_PHASE:-}" ]]; then
+  checkpoint_args=(write "$N" curator-done --task-id "$RUN_ID")
+  if [[ -n "${CURATOR_MODEL:-}" ]]; then checkpoint_args+=(--model "$CURATOR_MODEL"); fi
+  ./.loom/scripts/sweep-checkpoint.sh "${checkpoint_args[@]}" >&2 || CURATOR_ROUTE=unreadable
+elif [[ "$CURATOR_ROUTE" = deferred && "${CHECKPOINT_PHASE:-}" = curator-done ]]; then
+  ./.loom/scripts/sweep-checkpoint.sh delete "$N" >&2 || CURATOR_ROUTE=unreadable
+fi
+printf '%s\n' "$CURATOR_ROUTE"
+```
 
-**After the Curator returns, re-read `N` before promoting it (#16379).** A Curator has standing authority to close a low-value issue or park it (`curator.md` → "Issues Are Suggestions" and "Decomposing Oversized Issues"), and under the raised follow-up bar that is the *expected* outcome for a role-filed edge case or remainder — not a failure. One uncached `gh issue view N --json state,labels` decides the branch:
-
-- **`CLOSED`** → record `N` as `closed (curator: <one-line reason quoted from its rationale comment>)`, delete any live checkpoint (`./.loom/scripts/sweep-checkpoint.sh delete N`), end its lease renewal (step 1b's `release` line), and skip steps 3–7 for `N`. It does **not** consume a Builder slot. This is a sweep-driven terminal outcome — the Curator this sweep dispatched closed it — so it is neither `completed externally` nor `skipped` in the summary.
-- **Open, carrying `loom:blocked` or `loom:operator`** → record `blocked (curator parked: <reason>)`, end its lease renewal, skip steps 3–7 for `N`.
-- **Open with `loom:curated`** → continue to step 3.
-- Anything else open and unheld proceeds to step 3 exactly as before.
+- **closed** — delete the live checkpoint and end lease renewal. A Curator that just closed the issue contributes `closed (curator: <reason>)`; a closure discovered on resume is external. Skip steps 3–7.
+- **blocked** — record the hold, end renewal and skip steps 3–7.
+- **deferred** or **unreadable** — retain the issue labels, end renewal and skip steps 3–7. Verified deferral clears a stale `curator-done` so a future sweep can retry. A failed read preserves the checkpoint.
+- **resume** — skip approval and use step 4’s checkpoint to locate the existing PR. The Builder may already have replaced `loom:issue` with `loom:building`.
+- **ready** — continue to step 3.
 
 Decomposition children a Curator files for an oversized candidate are **not** swept by this run: they were created during the run, and the candidate set is frozen ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)). Append each child it filed to `FILED_THIS_RUN` as `curator=#M`; a candidate it closed or parked files nothing.
 
@@ -310,7 +328,7 @@ Decomposition children a Curator files for an oversized candidate are **not** sw
 
 Each issue must reach `loom:issue` before the Builder can claim it. This promotion is authorized — see `.loom/roles/curator.md` § "Who promotes `loom:curated` → `loom:issue`" for the full rule. In short: the orchestrator only ever promotes an issue that is already a member of *this sweep's own resolved candidate set*, so the promotion executes an approval already given one step earlier in this same run (the operator named or confirmed the issue, or the daemon dispatch that started this sweep did) — it is not independent agent judgment, and it is not the Curator acting.
 
-**A candidate the Curator closed or parked in step 2 never reaches this gate (#16379).** If step 2's re-read recorded `closed (curator …)` or `blocked (curator parked …)` for `N`, `N` is already skipped for the wave: a closed issue cannot be promoted, and a held one must not be. Promotion is also confined to the **frozen candidate set** — never an issue created during this run ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)), however relevant it looks.
+Only an issue routed `ready` in step 2 reaches this gate. Promotion is also confined to the **frozen candidate set** — never an issue created during this run ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)), however relevant it looks.
 
 - If the issue already has `loom:issue`, proceed.
 - Otherwise, promote it (add-only — matches Champion promotion):
