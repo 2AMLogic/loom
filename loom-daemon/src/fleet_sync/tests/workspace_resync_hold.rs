@@ -595,3 +595,185 @@ fn a_maintain_only_workspace_is_still_resynced() {
 
     set_maintain_only_for_test(&host.root, None);
 }
+
+// ----------------------------------------------------------------------------
+// #16408: a linked consumer whose link root is missing on this host
+// ----------------------------------------------------------------------------
+
+/// Make `host`'s checkout a linked consumer (#16387): `rel`, a real payload
+/// directory, becomes a symlink to `target`.
+fn link(host: &Host<'_>, rel: &str, target: &Path) {
+    let path = host.root.join(rel);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(target, &path).unwrap();
+}
+
+fn current() -> Seed {
+    Seed {
+        version: RUNNING,
+        current: true,
+        ..STALE
+    }
+}
+
+/// The host has no link root: the consumer's committed link dangles, the
+/// checkout copy is held with the root named, and the hold clears on the
+/// next pass after the root exists. No roll demand, and the default branch,
+/// which has no host-path copy, is not held.
+#[test]
+fn a_linked_checkout_whose_link_root_is_missing_is_held_and_names_it() {
+    let fx = Fixture::new(current());
+    let host = Host::new(&fx, "host-a");
+    let mut holds = Holds::default();
+    assert_eq!(verdicts(&hold_pass(&host, None, &mut holds)), (Verdict::Clear, Verdict::Clear));
+
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
+    let target = root.join("loom/stable/scripts");
+    link(&host, ".loom/scripts", &target);
+    host.advance(INTERVAL);
+    let seen = hold_pass(&host, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Hold(HoldKind::LinkRootMissing)));
+    let hold = holds.holds().into_values().next().unwrap();
+    assert_eq!((hold.kind, hold.copy), (HoldKind::LinkRootMissing, HeldCopy::Checkout));
+    assert_eq!(holds.demand(), None, "never a roll demand");
+    let detail = &seen[0].checkout.detail;
+    assert!(
+        detail.contains(&format!(
+            ".loom/scripts is a symlink to {}, and {} does not exist on this host",
+            target.display(),
+            root.display()
+        )),
+        "{detail}"
+    );
+
+    // The root is provisioned: the next pass clears it.
+    fs::create_dir_all(&target).unwrap();
+    host.advance(INTERVAL);
+    assert_eq!(verdicts(&hold_pass(&host, None, &mut holds)), (Verdict::Clear, Verdict::Clear));
+    assert!(holds.holds().is_empty());
+}
+
+/// The root exists but the version directory the link points at does not:
+/// the hold names the version directory, not the root.
+#[test]
+fn a_link_into_a_missing_version_dir_under_an_existing_root_names_the_version_dir() {
+    let fx = Fixture::new(current());
+    let host = Host::new(&fx, "host-a");
+    let mut holds = Holds::default();
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
+    let version = root.join("loom/versions/0.19.900");
+    fs::create_dir_all(root.join("loom/versions")).unwrap();
+    link(&host, ".loom/roles", &version.join("roles"));
+
+    let seen = hold_pass(&host, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Hold(HoldKind::LinkRootMissing)));
+    let detail = &seen[0].checkout.detail;
+    assert!(
+        detail.contains(&format!("{} does not exist on this host", version.display())),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains(&format!("{} does not exist", root.display())),
+        "the root exists: {detail}"
+    );
+}
+
+/// The layout the consumer links through: `<root>/loom/<channel>` is itself
+/// a symlink to `versions/<v>`. With that version gone, the hold names the
+/// channel pointer and what it points at.
+#[test]
+fn a_link_through_a_dangling_channel_pointer_names_the_pointer_and_its_target() {
+    let fx = Fixture::new(current());
+    let host = Host::new(&fx, "host-a");
+    let mut holds = Holds::default();
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
+    fs::create_dir_all(root.join("loom")).unwrap();
+    std::os::unix::fs::symlink("versions/0.19.900", root.join("loom/stable")).unwrap();
+    link(&host, ".loom/scripts", &root.join("loom/stable/scripts"));
+
+    let seen = hold_pass(&host, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Hold(HoldKind::LinkRootMissing)));
+    let detail = &seen[0].checkout.detail;
+    assert!(
+        detail.contains(&format!(
+            "{} (a symlink to versions/0.19.900) does not resolve on this host",
+            root.join("loom/stable").display()
+        )),
+        "{detail}"
+    );
+}
+
+/// Copy mode: every payload path is a real directory, and a host with no
+/// link root holds nothing. The default install is unaffected.
+#[test]
+fn a_copy_mode_checkout_is_never_held_by_the_link_rule() {
+    use crate::fleet_sync::workspace_resync::hold::{dangling_link, LINKED_PATHS};
+    let fx = Fixture::new(current());
+    let host = Host::new(&fx, "host-a");
+    let mut holds = Holds::default();
+    for rel in LINKED_PATHS {
+        let linked = host
+            .root
+            .join(rel)
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        assert!(!linked, "{rel} is a real path in copy mode");
+    }
+    assert_eq!(verdicts(&hold_pass(&host, None, &mut holds)), (Verdict::Clear, Verdict::Clear));
+    assert!(holds.holds().is_empty());
+    assert!(dangling_link(&host.root).is_none());
+}
+
+/// Edges of the judgement itself. A loop is as absent as a missing root and
+/// is held; a relative target through `..` names the missing root; a link
+/// that resolves, directly or through another link, holds nothing; and a
+/// plain or absent path is not this rule's business.
+#[test]
+fn dangling_link_judges_loops_relative_targets_and_resolving_links() {
+    use crate::fleet_sync::workspace_resync::hold::dangling_link;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let loom = root.join(".loom");
+    fs::create_dir_all(&loom).unwrap();
+    let symlink = |target: &Path, at: &Path| std::os::unix::fs::symlink(target, at).unwrap();
+
+    assert!(dangling_link(&root).is_none(), "nothing installed");
+    fs::create_dir_all(loom.join("scripts")).unwrap();
+    assert!(dangling_link(&root).is_none(), "a real directory");
+
+    fs::remove_dir_all(loom.join("scripts")).unwrap();
+    symlink(Path::new("../2amlogic/loom/stable/scripts"), &loom.join("scripts"));
+    let detail = dangling_link(&root).unwrap();
+    assert!(
+        detail.contains("../2amlogic/loom/stable/scripts")
+            && detail.contains(&format!(
+                "{} does not exist on this host",
+                root.join("2amlogic").display()
+            )),
+        "{detail}"
+    );
+
+    fs::remove_file(loom.join("scripts")).unwrap();
+    symlink(Path::new("roles"), &loom.join("scripts"));
+    symlink(Path::new("scripts"), &loom.join("roles"));
+    let detail = dangling_link(&root).unwrap();
+    assert!(
+        detail.contains(".loom/scripts is a symlink to roles")
+            && detail.contains("does not resolve on this host"),
+        "{detail}"
+    );
+
+    fs::remove_file(loom.join("scripts")).unwrap();
+    fs::remove_file(loom.join("roles")).unwrap();
+    let link_root = root.join("2amlogic/loom");
+    fs::create_dir_all(link_root.join("versions/1/scripts")).unwrap();
+    symlink(Path::new("versions/1"), &link_root.join("stable"));
+    symlink(&link_root.join("stable/scripts"), &loom.join("scripts"));
+    assert!(dangling_link(&root).is_none(), "resolves through the channel pointer");
+}
