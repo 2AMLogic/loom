@@ -2025,7 +2025,7 @@ cannot work with this daemon. The checkout copy is
   own `W3`/`W4` holds.
 - **A linked consumer whose link root is missing is held (#16408).** The
   linked install mode (#16387) installs the payload once per machine under a
-  link root (`/opt/agent-tools` by default) and has a consumer commit
+  link root (`/opt/2amlogic` by default) and has a consumer commit
   directory symlinks into it: `.loom/scripts`, `.loom/roles`, `.loom/docs`,
   `.loom/runtimes`, `.loom/bin`, `.loom/hooks`, `.claude/commands/loom` and
   `.agents/skills/loom`. Those links are only as good as the host's root. On
@@ -2036,7 +2036,7 @@ cannot work with this daemon. The checkout copy is
   cause `link_root_missing`, on every path in the table under "Where it is
   enforced". The refusal names the missing path: the link, what it points
   at, and the first path on the way there that does not exist, so a missing
-  root (`/opt/agent-tools does not exist`) and a missing version directory
+  root (`/opt/2amlogic does not exist`) and a missing version directory
   (`…/versions/0.20.68 does not exist`) read differently. A symlink loop or
   an unresolvable link counts as missing. It is judged on the checkout only
   (a host path has no default-branch copy), it asks for no roll and no

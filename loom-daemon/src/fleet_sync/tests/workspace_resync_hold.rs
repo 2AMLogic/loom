@@ -633,7 +633,7 @@ fn a_linked_checkout_whose_link_root_is_missing_is_held_and_names_it() {
     let mut holds = Holds::default();
     assert_eq!(verdicts(&hold_pass(&host, None, &mut holds)), (Verdict::Clear, Verdict::Clear));
 
-    let root = fx.tmp.path().canonicalize().unwrap().join("agent-tools");
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
     let target = root.join("loom/stable/scripts");
     link(&host, ".loom/scripts", &target);
     host.advance(INTERVAL);
@@ -666,7 +666,7 @@ fn a_link_into_a_missing_version_dir_under_an_existing_root_names_the_version_di
     let fx = Fixture::new(current());
     let host = Host::new(&fx, "host-a");
     let mut holds = Holds::default();
-    let root = fx.tmp.path().canonicalize().unwrap().join("agent-tools");
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
     let version = root.join("loom/versions/0.19.900");
     fs::create_dir_all(root.join("loom/versions")).unwrap();
     link(&host, ".loom/roles", &version.join("roles"));
@@ -692,7 +692,7 @@ fn a_link_through_a_dangling_channel_pointer_names_the_pointer_and_its_target() 
     let fx = Fixture::new(current());
     let host = Host::new(&fx, "host-a");
     let mut holds = Holds::default();
-    let root = fx.tmp.path().canonicalize().unwrap().join("agent-tools");
+    let root = fx.tmp.path().canonicalize().unwrap().join("2amlogic");
     fs::create_dir_all(root.join("loom")).unwrap();
     std::os::unix::fs::symlink("versions/0.19.900", root.join("loom/stable")).unwrap();
     link(&host, ".loom/scripts", &root.join("loom/stable/scripts"));
@@ -748,13 +748,13 @@ fn dangling_link_judges_loops_relative_targets_and_resolving_links() {
     assert!(dangling_link(&root).is_none(), "a real directory");
 
     fs::remove_dir_all(loom.join("scripts")).unwrap();
-    symlink(Path::new("../agent-tools/loom/stable/scripts"), &loom.join("scripts"));
+    symlink(Path::new("../2amlogic/loom/stable/scripts"), &loom.join("scripts"));
     let detail = dangling_link(&root).unwrap();
     assert!(
-        detail.contains("../agent-tools/loom/stable/scripts")
+        detail.contains("../2amlogic/loom/stable/scripts")
             && detail.contains(&format!(
                 "{} does not exist on this host",
-                root.join("agent-tools").display()
+                root.join("2amlogic").display()
             )),
         "{detail}"
     );
@@ -771,7 +771,7 @@ fn dangling_link_judges_loops_relative_targets_and_resolving_links() {
 
     fs::remove_file(loom.join("scripts")).unwrap();
     fs::remove_file(loom.join("roles")).unwrap();
-    let link_root = root.join("agent-tools/loom");
+    let link_root = root.join("2amlogic/loom");
     fs::create_dir_all(link_root.join("versions/1/scripts")).unwrap();
     symlink(Path::new("versions/1"), &link_root.join("stable"));
     symlink(&link_root.join("stable/scripts"), &loom.join("scripts"));

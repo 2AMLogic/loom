@@ -647,8 +647,8 @@ fn the_work_finder_cause_tokens_round_trip() {
 fn a_missing_link_root_outranks_the_version_holds_and_keeps_their_demand() {
     let missing = || {
         Finding::link_root_missing(
-            ".loom/scripts is a symlink to /opt/agent-tools/loom/stable/scripts, and \
-             /opt/agent-tools does not exist on this host"
+            ".loom/scripts is a symlink to /opt/2amlogic/loom/stable/scripts, and \
+             /opt/2amlogic does not exist on this host"
                 .into(),
         )
     };
@@ -660,7 +660,7 @@ fn a_missing_link_root_outranks_the_version_holds_and_keeps_their_demand() {
     assert_eq!((hold.kind, hold.copy), (HoldKind::LinkRootMissing, HeldCopy::Checkout));
     assert!(hold
         .detail
-        .contains("/opt/agent-tools does not exist on this host"));
+        .contains("/opt/2amlogic does not exist on this host"));
     assert_eq!(
         holds.demand().map(|d| d.version),
         Some("0.19.950".to_string()),
@@ -707,8 +707,8 @@ fn a_missing_link_root_refusal_names_the_path_and_the_remedy() {
     let dir = tempfile::tempdir().unwrap();
     let mut missing = hold(HoldKind::LinkRootMissing);
     missing.copy = HeldCopy::Checkout;
-    missing.detail = ".loom/scripts is a symlink to /opt/agent-tools/loom/stable/scripts, and \
-         /opt/agent-tools does not exist on this host"
+    missing.detail = ".loom/scripts is a symlink to /opt/2amlogic/loom/stable/scripts, and \
+         /opt/2amlogic does not exist on this host"
         .into();
     assert_eq!(missing.describe(), "link-root-missing, checkout copy");
     set_for_test(dir.path(), Some(missing));
@@ -717,7 +717,7 @@ fn a_missing_link_root_refusal_names_the_path_and_the_remedy() {
     assert_eq!(err.kind, HoldKind::LinkRootMissing);
     let text = err.to_string();
     assert!(text.contains("link-root-missing"), "{text}");
-    assert!(text.contains("/opt/agent-tools does not exist on this host"), "{text}");
+    assert!(text.contains("/opt/2amlogic does not exist on this host"), "{text}");
     assert!(text.contains("once that path exists on this host"), "{text}");
     assert!(text.contains("`force` does not override"), "{text}");
     assert!(refuse_role_start(dir.path(), "champion"), "the idle edge is refused too");
@@ -747,7 +747,11 @@ async fn the_work_finder_holds_only_the_held_root_and_names_the_cause() {
     assert!(held[0]);
     assert_eq!(causes[0], Some(HaltCause::DaemonTooOld));
     assert!(!probes.contains(&roots[0]), "no recovery probe into a held workspace");
-    let hold_causes = [HaltCause::DaemonTooOld, HaltCause::InstallIncompatible];
+    let hold_causes = [
+        HaltCause::DaemonTooOld,
+        HaltCause::InstallIncompatible,
+        HaltCause::LinkRootMissing,
+    ];
     assert!(causes[1].is_none_or(|c| !hold_causes.contains(&c)), "{:?}", causes[1]);
 
     set_for_test(held_dir.path(), Some(hold(HoldKind::InstallIncompatible)));
