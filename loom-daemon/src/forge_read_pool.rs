@@ -27,8 +27,8 @@
 //! matching (claims, leases, "already commented" checks, Judge/Champion author
 //! checks), auto-merge arming, and the audit trail. The measured drain is
 //! almost entirely reads. So this module is consulted **only** on read paths,
-//! and [`crate::forge_identity::route_read`] is deliberately not reachable
-//! from any write call site — one write identity survives.
+//! and the [`crate::forge_identity`] read-routing entry point is deliberately
+//! not reachable from any write call site — one write identity survives.
 //!
 //! # Absent ⇒ nothing changes
 //!
