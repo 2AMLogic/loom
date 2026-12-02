@@ -35,6 +35,15 @@ use crate::step_dispatch::gather_budget::millis;
 /// How many times its budget a tick may run before it is reported stalled.
 pub(super) const STALL_FACTOR: u32 = 3;
 
+/// Time a tick may spend before the #12074 read deadline's clock starts, on top
+/// of its [`STALL_FACTOR`] times budget. The age clock starts at the top of the
+/// tick body but the budget's only after the awaited, unbounded pre-dispatch
+/// work (`eager_reclaim::tick`'s reclaim pass, the CPU sample), so a healthy
+/// tick on a disk-pressured host can spend minutes there (a 530 s reclaim pass
+/// is this repo's own fixture, `tick_line.rs`). Without the allowance such a
+/// tick is reported as a deadlock it is not.
+pub(super) const PRE_SPAN_ALLOWANCE: Duration = Duration::from_secs(900);
+
 /// How often the watchdog thread wakes to look at the in-flight tick.
 pub(super) const CHECK_EVERY: Duration = Duration::from_secs(10);
 
@@ -52,6 +61,8 @@ pub(super) struct Stall {
     pub(super) budget: Duration,
     /// The multiple of `budget` the age had outlived.
     pub(super) factor: u32,
+    /// The pre-dispatch allowance added to that multiple.
+    pub(super) allowance: Duration,
 }
 
 /// The origin [`TickWatch`] records starts against: `Instant` has no atomic
@@ -78,6 +89,8 @@ pub(super) struct TickWatch {
     started_ms: AtomicU64,
     /// The in-flight tick's budget, in millis.
     budget_ms: AtomicU64,
+    /// The in-flight tick's pre-dispatch allowance, in millis.
+    allowance_ms: AtomicU64,
 }
 
 impl TickWatch {
@@ -86,13 +99,16 @@ impl TickWatch {
         Self::default()
     }
 
-    /// Record tick `tick` as started with `budget`; the returned guard marks it
+    /// Record tick `tick` as started with `budget`, plus `allowance` for the
+    /// work before the budget's own clock starts; the returned guard marks it
     /// complete when it drops, on every exit from the tick body.
     #[must_use = "dropping the guard at once records the tick as complete"]
-    pub(super) fn begin(&self, tick: u64, budget: Duration) -> TickGuard<'_> {
+    pub(super) fn begin(&self, tick: u64, budget: Duration, allowance: Duration) -> TickGuard<'_> {
         self.started_ms
             .store(since_epoch(Instant::now()), Ordering::Relaxed);
         self.budget_ms.store(millis(budget), Ordering::Relaxed);
+        self.allowance_ms
+            .store(millis(allowance), Ordering::Relaxed);
         self.state.store((tick << 1) | 1, Ordering::Release);
         TickGuard { watch: self, tick }
     }
@@ -102,7 +118,7 @@ impl TickWatch {
     }
 
     /// The in-flight tick at `now`, when it has outlived `factor` times its
-    /// budget. A stalled tick never holds anything this reads.
+    /// budget plus its allowance. A stalled tick never holds anything this reads.
     pub(super) fn stalled(&self, now: Instant, factor: u32) -> Option<Stall> {
         let state = self.state.load(Ordering::Acquire);
         if state & 1 == 0 {
@@ -110,16 +126,19 @@ impl TickWatch {
         }
         let started_ms = self.started_ms.load(Ordering::Relaxed);
         let budget_ms = self.budget_ms.load(Ordering::Relaxed);
+        let allowance_ms = self.allowance_ms.load(Ordering::Relaxed);
         if self.state.load(Ordering::Acquire) != state {
             return None;
         }
         let age = Duration::from_millis(since_epoch(now).saturating_sub(started_ms));
         let budget = Duration::from_millis(budget_ms);
-        (age > budget.saturating_mul(factor)).then_some(Stall {
+        let allowance = Duration::from_millis(allowance_ms);
+        (age > budget.saturating_mul(factor).saturating_add(allowance)).then_some(Stall {
             tick: state >> 1,
             age,
             budget,
             factor,
+            allowance,
         })
     }
 }
@@ -232,7 +251,7 @@ mod tests {
             });
         });
         // The simulated blocked tick: started, never completed.
-        let _stuck = watch.begin(7, Duration::from_millis(20));
+        let _stuck = watch.begin(7, Duration::from_millis(20), Duration::ZERO);
         let line = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the watchdog must report a tick that never completes");
@@ -243,7 +262,7 @@ mod tests {
     fn a_slow_tick_that_finishes_in_time_is_not_reported() {
         let watch = TickWatch::new();
         let t0 = Instant::now();
-        let tick = watch.begin(3, BUDGET);
+        let tick = watch.begin(3, BUDGET, Duration::ZERO);
         let mut watchdog = Watchdog::new(RELOG_EVERY);
         assert_eq!(watchdog.check(&watch, t0 + BUDGET * 2), None);
         drop(tick);
@@ -251,10 +270,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_slow_in_its_pre_dispatch_phase_then_completing_is_not_reported() {
+        // The shape of the false positive: reclaim runs well past 3x budget
+        // before the deadline's clock even starts, then the tick completes.
+        let watch = TickWatch::new();
+        let t0 = Instant::now();
+        let tick = watch.begin(9, BUDGET, PRE_SPAN_ALLOWANCE);
+        let mut watchdog = Watchdog::new(RELOG_EVERY);
+        assert_eq!(watchdog.check(&watch, t0 + BUDGET * 4 + Duration::from_secs(530)), None);
+        drop(tick);
+        assert_eq!(watchdog.check(&watch, t0 + BUDGET * 50), None);
+    }
+
+    #[test]
+    fn a_tick_past_its_budget_multiple_and_allowance_is_reported() {
+        let watch = TickWatch::new();
+        let t0 = Instant::now();
+        let _stuck = watch.begin(10, BUDGET, PRE_SPAN_ALLOWANCE);
+        let mut watchdog = Watchdog::new(RELOG_EVERY);
+        let stall = watchdog
+            .check(&watch, t0 + BUDGET * 3 + PRE_SPAN_ALLOWANCE + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(stall.allowance, PRE_SPAN_ALLOWANCE);
+    }
+
+    #[test]
     fn a_tick_past_the_multiple_of_its_budget_is_reported_with_its_age() {
         let watch = TickWatch::new();
         let t0 = Instant::now();
-        let _stuck = watch.begin(17, BUDGET * 9);
+        let _stuck = watch.begin(17, BUDGET * 9, Duration::ZERO);
         let mut watchdog = Watchdog::new(RELOG_EVERY);
         assert_eq!(watchdog.check(&watch, t0 + BUDGET * 18), None);
         let stall = watchdog.check(&watch, t0 + BUDGET * 36).unwrap();
@@ -268,7 +312,7 @@ mod tests {
     fn a_stalled_tick_is_reported_again_at_most_once_per_interval() {
         let watch = TickWatch::new();
         let t0 = Instant::now();
-        let _stuck = watch.begin(5, BUDGET);
+        let _stuck = watch.begin(5, BUDGET, Duration::ZERO);
         let mut watchdog = Watchdog::new(RELOG_EVERY);
         let first = watchdog.check(&watch, t0 + BUDGET * 4).unwrap();
         assert_eq!(watchdog.check(&watch, t0 + BUDGET * 4 + RELOG_EVERY / 2), None);
@@ -283,11 +327,11 @@ mod tests {
     fn a_new_tick_is_reported_on_its_first_sight() {
         let watch = TickWatch::new();
         let t0 = Instant::now();
-        let first = watch.begin(1, BUDGET);
+        let first = watch.begin(1, BUDGET, Duration::ZERO);
         let mut watchdog = Watchdog::new(RELOG_EVERY);
         assert!(watchdog.check(&watch, t0 + BUDGET * 4).is_some());
         drop(first);
-        let _second = watch.begin(2, BUDGET);
+        let _second = watch.begin(2, BUDGET, Duration::ZERO);
         let stalled_at = Instant::now() + BUDGET * 4;
         let stall = watchdog
             .check(&watch, stalled_at)
@@ -302,6 +346,7 @@ mod tests {
             age: Duration::from_secs(540),
             budget: Duration::from_secs(90),
             factor: STALL_FACTOR,
+            allowance: PRE_SPAN_ALLOWANCE,
         };
         let line = tick_line::stall_line("host-a", Uuid::nil(), &stall);
         let logs = crate::test_log_capture::capture_logs(|| report_error(line));
@@ -311,7 +356,7 @@ mod tests {
             logs[0].1.starts_with(
                 "work_finder: tick 17 stalled host_id=\"host-a\" \
                  process_instance_id=00000000-0000-0000-0000-000000000000 age_s=540 deadline_s=90 \
-                 (3x the tick deadline, #16434)"
+                 (3x the tick deadline + 900s pre-dispatch allowance, #16434)"
             ),
             "{}",
             logs[0].1

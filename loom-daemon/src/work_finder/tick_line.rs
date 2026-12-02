@@ -130,7 +130,7 @@ impl TickTiming<'_> {
 pub(super) fn stall_line(host_id: &str, process_id: Uuid, stall: &Stall) -> String {
     format!(
         "work_finder: tick {} stalled host_id={:?} process_instance_id={} age_s={} deadline_s={} \
-         ({}x the tick deadline, #16434) — started but not complete: blocked on a call the #12074 \
+         ({}x the tick deadline + {}s pre-dispatch allowance, #16434) — started but not complete: blocked on a call the #12074 \
          deadline cannot interrupt (#16431); no later tick runs until it returns. Report only: the \
          daemon is not exited, as a restart's safety for in-flight sweeps is unverified",
         stall.tick,
@@ -139,6 +139,7 @@ pub(super) fn stall_line(host_id: &str, process_id: Uuid, stall: &Stall) -> Stri
         stall.age.as_secs(),
         stall.budget.as_secs(),
         stall.factor,
+        stall.allowance.as_secs(),
     )
 }
 

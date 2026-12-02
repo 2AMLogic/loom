@@ -1856,7 +1856,7 @@ pub fn spawn_multi_work_finder_task(
             let began = Instant::now();
             let (number, tick_budget) =
                 crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
-            let _tick = watch.begin(number, tick_budget);
+            let _tick = watch.begin(number, tick_budget, tick_watchdog::PRE_SPAN_ALLOWANCE);
             let timing = tick_line::TickTiming {
                 number,
                 host_id: &host_id,
