@@ -2,12 +2,13 @@
 //! orchestration against a stub `gh` (state kept in files, every call logged)
 //! and a real git repository for the ancestry proof.
 //!
-//! The stub is installed as `LOOM_GH_BIN`: `reconcile` spawns `gh` only
-//! through the `gh_invocation` facade (#9985), which resolves the program
-//! itself and takes no per-call override. Every test that runs it is therefore
-//! `#[serial(loom_config_env)]` — the crate's one writer group for
-//! `LOOM_GH_BIN` (#8465/#8480) — and holds the variable only while the stub
-//! actually runs ([`StubGh`]).
+//! The stub is handed to `reconcile_with`, which pins it to every call with
+//! `GhInvocation::program` (#9985); nothing here writes `LOOM_GH_BIN`
+//! (#16482), so a sibling fixture in the same libtest process can neither
+//! resolve this stub nor restore the variable out from under it. The tests
+//! stay `#[serial(loom_config_env)]` for what they still do: the facade
+//! READS the process environment (`LOOM_REPO`, the per-root `GH_CONFIG_DIR`),
+//! and a read must not race another test's `set_var` (#4385, #8170).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -17,32 +18,11 @@ use crate::merge_pr::consolidate::{
     construct, mapping_body, remove_worktree, reservation_comment_body, reservation_marker,
     ComponentState,
 };
+use crate::merge_pr::post_merge_bookkeeping::{Host, SystemHost};
 use crate::proc_exec::ExecError;
 use serial_test::serial;
-use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-
-/// `LOOM_GH_BIN` pointed at the stub while alive; the prior value is restored
-/// on drop, so a panicking assertion cannot leak the stub into a later test.
-struct StubGh(Option<OsString>);
-
-impl StubGh {
-    fn install(gh: &Path) -> Self {
-        let prior = std::env::var_os("LOOM_GH_BIN");
-        std::env::set_var("LOOM_GH_BIN", gh);
-        Self(prior)
-    }
-}
-
-impl Drop for StubGh {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(v) => std::env::set_var("LOOM_GH_BIN", v),
-            None => std::env::remove_var("LOOM_GH_BIN"),
-        }
-    }
-}
 
 const CANDIDATE: u32 = 99;
 const ATTEMPT: &str = "cons-ab12cd34";
@@ -153,28 +133,24 @@ impl Fixture {
         // write fd was open holds it until its exec, and Linux refuses to
         // exec the script meanwhile. Wait that out here, so the run under test
         // never sees "Text file busy". The probe's log line is cleared. It
-        // spawns through the facade too (#9985), which keeps the spawn error's
-        // `io::ErrorKind`.
-        {
-            let _stub = StubGh::install(&gh);
-            for _ in 0..100 {
-                let probe = GhInvocation::new(
-                    Operation::new("test.probe"),
-                    AccessIntent::Read,
-                    GhTarget::None,
-                    std::time::Duration::from_secs(10),
-                )
-                .parent(ParentContext::Missing)
-                .args(["--probe"])
-                .execute();
-                match probe {
-                    Err(ExecError::Spawn(e))
-                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    _ => break,
+        // spawns through the facade too (#9985), pinned to the stub with
+        // `program`, which keeps the spawn error's `io::ErrorKind`.
+        for _ in 0..100 {
+            let probe = GhInvocation::new(
+                Operation::new("test.probe"),
+                AccessIntent::Read,
+                GhTarget::None,
+                std::time::Duration::from_secs(10),
+            )
+            .program(&gh)
+            .parent(ParentContext::Missing)
+            .args(["--probe"])
+            .execute();
+            match probe {
+                Err(ExecError::Spawn(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                _ => break,
             }
         }
         let _ = std::fs::remove_file(state.join("log"));
@@ -237,8 +213,12 @@ impl Fixture {
     }
 
     fn try_run(&self) -> Result<ReconcileReport> {
-        let _stub = StubGh::install(&self.gh);
-        reconcile("git", &self.repo, CANDIDATE)
+        self.try_run_with(&self.gh)
+    }
+
+    /// The same run through `gh`; the overlap test hands in a wrapped stub.
+    fn try_run_with(&self, gh: &Path) -> Result<ReconcileReport> {
+        reconcile_with("git", &self.repo, CANDIDATE, &gh.display().to_string())
     }
 
     fn run(&self) -> ReconcileReport {
@@ -530,6 +510,98 @@ fn an_unanswered_step6_read_is_unread_not_complete() {
     assert!(!report.complete(), "{report:?}");
     assert_eq!(f.state_of("issue-510.state"), "OPEN");
     assert_eq!(f.state_of("issue-512.state"), "OPEN");
+}
+
+/// A wrapper for `stub` that first announces itself at `mine`, then waits —
+/// bounded, and loud when the peer never comes — for `peer` before exec'ing
+/// the stub, so two runs provably overlap rather than merely run at the same
+/// time (#16482).
+fn rendezvous(dir: &Path, name: &str, mine: &Path, peer: &Path, stub: &Path) -> PathBuf {
+    crate::gh_invocation::test_support::stub(
+        dir,
+        name,
+        &format!(
+            "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
+             [ -e '{}' ] || {{ echo 'rendezvous: the peer stub never ran' >&2; exit 1; }}\n\
+             exec '{}' \"$@\"",
+            mine.display(),
+            peer.display(),
+            peer.display(),
+            stub.display(),
+        ),
+    )
+}
+
+/// #16482: this fixture and the bookkeeping `SystemHost` each used to point
+/// the process-global `LOOM_GH_BIN` at its stub under a different serial
+/// lock, so the two overlapping in one libtest process could execute each
+/// other's stub. Each now pins its own program per call, so they overlap
+/// freely: a full reconcile run and the bookkeeping binding's calls run at
+/// once, each against its own stub, and the stubs wait for each other
+/// ([`rendezvous`]) so the overlap is forced, not scheduled. The observation
+/// binding stands in for the shell verb's — both go through the one
+/// `SystemHost` → `GhInvocation::program` seam, and it takes its own program.
+#[test]
+#[serial(loom_config_env)]
+fn an_overlapping_bookkeeping_run_and_reconcile_each_reach_their_own_stub() {
+    let a = Fixture::new();
+    a.seed(&[(10, &a.a), (12, &a.b)]);
+    let b = tempfile::tempdir().unwrap();
+    let b_log = b.path().join("bookkeeping.log");
+    let b_gh = crate::gh_invocation::test_support::stub(
+        b.path(),
+        "gh-bookkeeping",
+        &r#"printf '%s\n' "$*" >> "@LOG@""#.replace("@LOG@", &b_log.display().to_string()),
+    );
+    let w = tempfile::tempdir().unwrap();
+    let (a_started, b_started) = (w.path().join("a.started"), w.path().join("b.started"));
+    let a_gh = rendezvous(w.path(), "a-gh", &a_started, &b_started, &a.gh);
+    let b_gh = rendezvous(w.path(), "b-gh", &b_started, &a_started, &b_gh);
+
+    let host = SystemHost::for_merge_observation(&b_gh, b.path());
+    let bookkeeping = std::thread::spawn(move || {
+        host.read_issue("o/r", "5");
+        host.issue_kind("o/r", "5");
+        host.issue_kind("o/r", "6");
+        host.commit_messages("o/r", "9");
+        host.label_events("o/r", "6");
+        host.close_issue("o/r", "6", "closed by the merge");
+    });
+    let report = a.try_run_with(&a_gh).unwrap();
+    bookkeeping.join().unwrap();
+
+    // The reconcile run reached its own stub end to end: every step landed.
+    assert_eq!(
+        (report.statuses, report.closed_prs, report.closed_issues),
+        (2, 2, 2),
+        "{report:?}"
+    );
+    assert_eq!(report.branch, BranchCleanup::Deleted, "{report:?}");
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(a.state_of("pr-10.state"), "CLOSED");
+    assert_eq!(a.state_of("issue-512.state"), "CLOSED");
+    // ...and only its own: a bookkeeping call names `o/r`, no reconcile
+    // call does.
+    assert!(
+        !a.log().iter().any(|l| l.contains("o/r")),
+        "a bookkeeping call reached the reconcile stub: {:?}",
+        a.log()
+    );
+    // The bookkeeping binding's stub saw exactly its calls (the bookkeeping
+    // test's own `expected`) and nothing of the reconcile run's.
+    let b_calls = std::fs::read_to_string(&b_log).unwrap_or_default();
+    assert_eq!(
+        b_calls.lines().collect::<Vec<_>>(),
+        [
+            "api repos/o/r/issues/5",
+            "api repos/o/r/issues/5",
+            "api repos/o/r/issues/6",
+            "api repos/o/r/pulls/9/commits --paginate",
+            "api repos/o/r/issues/6/timeline?per_page=100 --paginate",
+            "issue close 6 --repo o/r --reason completed --comment closed by the merge",
+        ],
+        "{b_calls}"
+    );
 }
 
 #[test]

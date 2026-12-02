@@ -405,22 +405,26 @@ fn argv(line: &str) -> &str {
 /// caller's operation names — the shell verb's `post_merge.*` rows and the
 /// observation pass's `merged_obs.*` rows are the attribution each always
 /// had (#15641).
+// Still in the unkeyed serial group: `for_merge_pr` resolves `LOOM_GH_BIN`
+// (production) and the test below writes it. This one no longer does.
 #[test]
 #[serial_test::serial]
 fn system_host_books_each_binding_under_its_own_operation_names() {
-    use crate::gh_invocation::resolver::test_stub::GhBinGuard;
     use crate::gh_invocation::test_support::{calls, rows_after};
 
     let tmp = tempfile::tempdir().unwrap();
     let (shell_gh, shell_log) = logging_gh(tmp.path(), "gh-shell-verb");
     let (obs_gh, obs_log) = logging_gh(tmp.path(), "gh-observation");
-    let rows = {
-        let _shell_gh_bin = GhBinGuard::set(&shell_gh);
-        rows_after(|| {
-            exercise(&SystemHost::for_merge_pr(String::new()));
-            exercise(&SystemHost::for_merge_observation(&obs_gh, tmp.path()));
-        })
-    };
+    // Each binding runs its own stub, handed to the host — never published
+    // through `LOOM_GH_BIN` (#16482): the shell verb's executable is swapped
+    // on the constructed host, the observation binding takes its own.
+    let mut shell = SystemHost::for_merge_pr(String::new());
+    shell.gh_bin = shell_gh;
+    let observation = SystemHost::for_merge_observation(&obs_gh, tmp.path());
+    let rows = rows_after(|| {
+        exercise(&shell);
+        exercise(&observation);
+    });
     for (op, n) in [
         ("post_merge.issue_read", 1),
         ("post_merge.issue_kind", 2),
