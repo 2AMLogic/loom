@@ -960,6 +960,14 @@ pub(crate) enum MergePrCommand {
     /// see `cli::merge_pr_pr_state`.
     PrState(super::merge_pr_pr_state::PrStateArgs),
 
+    /// The synchronous merge-retry loop and post-merge verification (#8191
+    /// slice): executes `forge_merge_pr`, classifies failures in-process
+    /// (`merge_pr::response`), routes retries in-process (`merge_pr::merge_route`),
+    /// and verifies `.merged` twice. Emits `LEVEL<TAB>msg` records ending in a
+    /// `LOOM-MERGE-EXEC ` sentinel, exiting 0 (merged), 1 (failed), 3 (head
+    /// moved), or 5 (required check hold) — see `cli::merge_pr_merge_exec`.
+    MergeExec(super::merge_pr_merge_exec::MergeExecArgs),
+
     /// The per-attempt route of the synchronous merge-retry loop (#8191
     /// slice): stdin is the failed merge's response; prints `LOOM-MERGE-ROUTE
     /// AWAIT|SYNC|FAIL` plus its narration, exit 0. The shell routes on the
@@ -1022,6 +1030,7 @@ impl MergePrCommand {
             MergePrCommand::RemoveGate(args) => args.run(),
             MergePrCommand::DiscoveredWorktree(args) => args.run(),
             MergePrCommand::PrState(args) => args.run(),
+            MergePrCommand::MergeExec(args) => args.run(),
             MergePrCommand::MergeRoute(args) => args.run(),
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),

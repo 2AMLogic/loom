@@ -108,8 +108,11 @@ is `Part of #8191`; only the last closes it.
    strip landed as `merge-pr post-merge-bookkeeping`. Still shell: the
    cleared-blocker notify (already a one-line call to its own verb) and the
    stacked-child reconcile/retarget.
-3. **Merge loop** (wait-for-checks, head sync + #8164 retry, merge retry,
-   response classification). The one forge-merge call site.
+3. **Merge loop** — **DONE** (see "Slice 5 status" below): the `--auto` wait
+   loop and branch self-sync were retired by #12287; the surviving merge-retry
+   loop, in-process response classification/routing, head-moved (exit 3) and
+   required-status-check (exit 5) handling, and two-attempt post-merge
+   verification landed as `merge-pr merge-exec`.
 4. **Pre-merge guard sequence** (the ordered gates, `--dry-run` rendering,
    exit 1/5/7/8 mapping).
 5. **Front end** (arg parsing, forge/`gh` resolution, PR fetch,
@@ -267,3 +270,41 @@ Suite: `test-merge-pr-stale-mergeable.sh` behavioural cases (a)-(f) run unchange
 against the real wrapper and verb; the canned `.mergeable` sequence is now served
 by a fake `gh` on `PATH` instead of a shell-function stub. Two source-text greps
 are retired under the three-part test with named successors.
+
+## Slice 5 status: merge execution loop (`merge-pr merge-exec`)
+
+What moved: the surviving synchronous merge-retry loop and two-attempt
+post-merge verification (`MAX_MERGE_RETRIES=3` through `PR #$PR_NUMBER merged
+successfully`; the `--auto` wait loop and branch self-sync were retired by
+#12287) into `loom-daemon/src/merge_pr/merge_exec.rs`, calling
+`response::classify` and `merge_route::decide` in-process over a pluggable
+`Host` trait (`SystemHost` bridges `forge_merge_pr` and `forge_get_pr_nocache`
+through `lib/forge-helpers.sh` so GitHub's #6752 permission ladder / #9548
+write-scope vet, `gh-cached --no-cache` #3547, and Gitea stay in one place).
+
+Design decisions a later slice should know about:
+
+- **Callable in-process driver (`merge_exec::execute`).** Accepts `&Inputs` and
+  `&dyn Host` and returns `ExecutionResult { records, outcome }`, ready for
+  the full Rust orchestrator and `loom-tools` session-mode driver (#14463).
+- **Unforgeable terminal sentinels.** Every pre-sentinel record is a controlled
+  single-line template (`INFO`, `WARNING`, `SUCCESS`, `MERGED_AT`), followed by
+  one terminal sentinel (`LOOM-MERGE-EXEC DONE` exit 0, `FAIL` exit 1,
+  `HEAD-MOVED|<stale>|<current>` exit 3, or `HOLD` exit 5) and any multi-line
+  payload verbatim. A forge response containing `LOOM-MERGE-EXEC DONE` can only
+  appear inside a terminal payload and can never be mistaken for success.
+- **Rollout-safe fallback.** `merge-pr.sh`'s `_execute_merge_and_verify` runs at
+  top level (active `set -euo pipefail`, never inside `$(...)` or `||`). A
+  missing/older/muted daemon (no valid sentinel+rc pair) warns and falls back to
+  the shell loop; any recognized sentinel (0/1/3/5) never falls back. The
+  fallback loop stays in place until rollout completes and the final stub slice
+  removes it together with the remaining source-text greps.
+
+Suite: `loom-daemon/tests/merge_pr_merge_exec_differential.rs` compares
+`merge_exec::execute` byte-for-byte against the frozen retired shell fixture
+(`tests/fixtures/merge-pr-merge-exec-retired.sh`, `LC_ALL=C`, `compared ==
+corpus.len()`) across all 19 scenarios, drives the real compiled binary through
+the live `_execute_merge_and_verify` wrapper for every outcome (`0`/`1`/`3`/`5`,
+multi-line failure, sentinel spoof), and exercises the full 5-case version-skew
+matrix. `merge_pr_merge_route_differential.rs` and all retained
+`test-merge-pr-*.sh` suites remain green unchanged.
