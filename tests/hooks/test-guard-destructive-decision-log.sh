@@ -114,13 +114,19 @@ DL_DIR="$(mktemp -d)"
 DL_LOG="$DL_DIR/guard-decisions.log"
 
 # dl_assert <description> <status: 0=pass> [detail-on-fail]
+#
+# Every record fetch below tolerates a MISSING log file (`|| true`): under
+# `set -e` a bare `tail -1` on a file the guard never wrote killed the suite
+# before print_summary (rc 1, no FAIL line), hiding the very assertion it was
+# about to report (#16469 -- the first shape a guard without a logged decision
+# takes against this suite).
 
 # (a) A deny-triggering command writes a JSONL record with decision=deny,
 # tier=catastrophic, and non-empty pattern + command, when the toggle is on.
 rm -f "$DL_LOG"
 make_input "rm -rf /" "$REPO_ROOT" | \
     env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
-_dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null)"
+_dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null || true)"
 if [[ -f "$DL_LOG" ]] && \
    [[ "$(printf '%s' "$_dl_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]] && \
    [[ "$(printf '%s' "$_dl_rec" | jq -r '.tier' 2>/dev/null)" == "catastrophic" ]] && \
@@ -136,7 +142,7 @@ fi
 rm -f "$DL_LOG"
 make_input "git clean -fd" "$REPO_ROOT" | \
     env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
-_dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null)"
+_dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null || true)"
 if [[ -f "$DL_LOG" ]] && \
    [[ "$(printf '%s' "$_dl_rec" | jq -r '.decision' 2>/dev/null)" == "ask" ]] && \
    [[ "$(printf '%s' "$_dl_rec" | jq -r '.tier' 2>/dev/null)" == "ask" ]]; then
@@ -152,7 +158,7 @@ for _dl_retier in "aws iam delete-access-key --access-key-id AKIA --user-name bo
     rm -f "$DL_LOG"
     make_input "$_dl_retier" "$REPO_ROOT" | \
         env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
-    _dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null)"
+    _dl_rec="$(tail -1 "$DL_LOG" 2>/dev/null || true)"
     if [[ -f "$DL_LOG" ]] && \
        [[ "$(printf '%s' "$_dl_rec" | jq -r '.decision' 2>/dev/null)" == "ask" ]] && \
        [[ "$(printf '%s' "$_dl_rec" | jq -r '.tier' 2>/dev/null)" == "ask" ]]; then
@@ -207,7 +213,7 @@ fi
 rm -f "$DL_LOG"
 make_input 'git commit -m "leak sk-ant-SEKRIT-value" && git push --force origin main' "$REPO_ROOT" | \
     env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
-_dl_cmd="$(tail -1 "$DL_LOG" 2>/dev/null | jq -r '.command' 2>/dev/null)"
+_dl_cmd="$(tail -1 "$DL_LOG" 2>/dev/null | jq -r '.command' 2>/dev/null || true)"
 if [[ -f "$DL_LOG" ]] && ! grep -q "SEKRIT" "$DL_LOG" && [[ -n "$_dl_cmd" ]]; then
     dl_assert "deny with a secret -m value logs a REDACTED command (secret absent)" 0
 else
