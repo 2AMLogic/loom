@@ -1128,8 +1128,31 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// `path` is a symlink that must not be written through (#16390): it dangles,
+/// loops, or resolves outside the repository that holds it. A link resolving
+/// to a path **inside** the same repo (`.claude/commands ->
+/// ../.agents/commands`, #11426) is a supported layout: writing through it
+/// lands in the consumer's own tree, so it is not "linked out". The repo is the
+/// nearest ancestor holding `.git`; with none found the link counts as linked
+/// out (the safe answer).
+pub(crate) fn is_linked_out(path: &Path) -> bool {
+    if !is_symlink(path) {
+        return false;
+    }
+    let Ok(real) = fs::canonicalize(path) else {
+        return true;
+    };
+    let Some(parent) = path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
+        return true;
+    };
+    let Some(root) = parent.ancestors().find(|a| a.join(".git").exists()) else {
+        return true;
+    };
+    !(real.starts_with(root) && !real.starts_with(root.join(".git")))
+}
+
 /// The first component from `root` down to `path` (inclusive) that is a
-/// symlink, or `None` when none is. `root` and everything above it are never
+/// link-out symlink ([`is_linked_out`]), or `None` when none is. `root` and everything above it are never
 /// consulted: a workspace reached through, say, a `/tmp` symlink is not a
 /// linked install. `path` not lying under `root` yields `None`.
 pub(crate) fn first_symlink_under(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
@@ -1137,7 +1160,7 @@ pub(crate) fn first_symlink_under(root: &Path, path: &Path) -> Option<std::path:
     let mut cur = root.to_path_buf();
     rel.components().find_map(|component| {
         cur.push(component);
-        is_symlink(&cur).then_some(cur.clone())
+        is_linked_out(&cur).then_some(cur.clone())
     })
 }
 
@@ -1184,7 +1207,7 @@ fn sync_managed_dir(
     let src = defaults.join(dir_name);
     let dst = loom_path.join(dir_name);
     let report_prefix = format!(".loom/{dir_name}");
-    if is_symlink(&dst) {
+    if is_linked_out(&dst) {
         record_linked(report, report_prefix);
         return Ok(());
     }
@@ -1227,7 +1250,7 @@ fn find_missing_files(src: &Path, dst: &Path) -> Vec<String> {
 fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<String>) {
     // A linked directory (#16390) is skipped by the copy on purpose, so its
     // absence of payload is not a missing file — a dangling link included.
-    if is_symlink(dst) {
+    if is_linked_out(dst) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(src) else {
@@ -1265,7 +1288,7 @@ fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<Str
 /// `set_permissions` through a link would flip mode bits inside the linked
 /// host install.
 fn make_shell_scripts_executable(dir: &Path) {
-    if is_symlink(dir) {
+    if is_linked_out(dir) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {

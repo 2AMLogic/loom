@@ -1890,6 +1890,25 @@ trap 'cleanup_on_exit; exit 129' HUP
 # `hooks/tests/`) is reported once rather than once per surface.
 LINKED_REPORTED=" "
 
+# symlink_resolves_in_repo <link>
+#   Returns 0 when the symlink <link> is a live directory link whose physical
+#   target lies inside $WRITE_ROOT (and not inside .git). That is the in-repo
+#   layout #11426 supports (`.claude/commands -> ../.agents/commands`): a write
+#   through it lands in the consumer's own tree, so it is NOT a linked install.
+#   Dangling links, loops, file links and links leaving the repo return 1.
+symlink_resolves_in_repo() {
+    local real root
+    [[ -d "$1" ]] || return 1
+    real="$(abs_path "$1")" || return 1
+    root="$(abs_path "$WRITE_ROOT")" || return 1
+    [[ -n "$real" && -n "$root" ]] || return 1
+    case "$real" in
+        "$root"/.git|"$root"/.git/*) return 1 ;;
+        "$root"/*) return 0 ;;
+    esac
+    return 1
+}
+
 # symlink_ancestor_under_write_root <path>
 #   Prints the first path component of <path>, walking up from <path> to
 #   $WRITE_ROOT (exclusive — the write root itself and everything above it are
@@ -1899,7 +1918,7 @@ LINKED_REPORTED=" "
 symlink_ancestor_under_write_root() {
     local cur="$1"
     while [[ -n "$cur" && "$cur" != "$WRITE_ROOT" && "$cur" == "$WRITE_ROOT"/* ]]; do
-        if [[ -L "$cur" ]]; then
+        if [[ -L "$cur" ]] && ! symlink_resolves_in_repo "$cur"; then
             printf '%s\n' "$cur"
             return 0
         fi

@@ -196,9 +196,7 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                         println!("  > {dir}");
                     }
                     println!("\n  These directories are symlinks. Loom does not clean, copy");
-                    println!(
-                        "     or remove anything through them; update the link target instead."
-                    );
+                    println!("  or remove anything through them; update the link target instead.");
                 }
                 // Issue #5971: a file inside a managed .loom/ directory that
                 // Loom cannot attribute to itself is preserved, never silently

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::repo_owned::{Ownership, OwnershipBoundary};
 use super::templates::{substitute_template_variables, LoomMetadata};
-use super::{is_symlink, record_linked, InitReport};
+use super::{is_linked_out, record_linked, InitReport};
 
 /// Template context for verification
 ///
@@ -110,7 +110,7 @@ pub fn clean_managed_dir(
     ownership: &OwnershipBoundary,
     report: &mut InitReport,
 ) -> io::Result<()> {
-    if !dst.exists() || is_symlink(dst) {
+    if !dst.exists() || is_linked_out(dst) {
         return Ok(());
     }
 
@@ -208,7 +208,7 @@ fn sync_dir_with_report(
     preserve_custom: bool,
     skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
-    if is_symlink(dst) {
+    if is_linked_out(dst) {
         record_linked(report, prefix);
         return Ok(());
     }
@@ -297,7 +297,7 @@ pub fn verify_copied_files(
     report: &mut InitReport,
     template_ctx: Option<&TemplateContext>,
 ) {
-    if !src.exists() || !dst.exists() || is_symlink(dst) {
+    if !src.exists() || !dst.exists() || is_linked_out(dst) {
         return;
     }
 

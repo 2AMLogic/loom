@@ -2746,3 +2746,28 @@ fn test_sync_managed_dir_skips_symlinked_destination() {
     assert_eq!(tree_fingerprint(&host), before, "the link target must be byte-identical");
     assert!(loom.join("roles").is_symlink());
 }
+
+/// An in-repo symlinked managed dir (`.loom/roles -> ../.agents-real/roles`,
+/// the #11426 shape) is written through: it lands in the consumer's own tree,
+/// so it must not be reported as linked or left stale.
+#[cfg(unix)]
+#[test]
+fn test_sync_managed_dir_writes_through_in_repo_symlink() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    let loom = workspace.join(".loom");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    write_files(&defaults, &[("roles/builder.md", "fresh\n")]);
+    write_files(&workspace, &[("real/roles/builder.md", "stale\n")]);
+    fs::create_dir_all(&loom).unwrap();
+    std::os::unix::fs::symlink("../real/roles", loom.join("roles")).unwrap();
+    let ownership = OwnershipBoundary::load(&workspace);
+
+    let mut report = InitReport::default();
+    sync_managed_dir(&defaults, &loom, "roles", false, &ownership, &mut report).unwrap();
+
+    assert!(report.linked.is_empty(), "in-repo link is not linked out: {report:?}");
+    assert_eq!(fs::read_to_string(workspace.join("real/roles/builder.md")).unwrap(), "fresh\n");
+    assert!(loom.join("roles").is_symlink());
+}

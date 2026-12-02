@@ -30,6 +30,8 @@
 #   (4) a symlinked ANCESTOR (`.claude/commands`) and a linked `hooks/tests`
 #   (5) a single skill directory linked under a real `.agents/skills` is left
 #       alone — neither rewritten nor retired
+#   (7) an IN-REPO symlinked ancestor (`.claude/commands -> ../.agents/commands`,
+#       #11426) is resynced at its real path, not skipped
 #   (6) copy mode is unchanged: a real directory holding a stale file is
 #       still updated, and nothing is reported as linked
 #
@@ -358,6 +360,32 @@ if [[ "$OUT" == *"updated"*"scripts/foo.sh"* && "$OUT" != *"(linked -> "* ]]; th
     pass "(6) the update is reported and nothing is reported as linked"
 else
     fail "(6) unexpected report; out=$OUT"
+fi
+
+# --- (7) an IN-REPO symlinked ancestor is still resynced (#11426) ------------
+echo ""
+echo "Test group 7: an in-repo symlinked ancestor is written through, not skipped"
+REPO7="$(make_consumer_fixture inrepo)"
+mkdir -p "$REPO7/.agents/commands/loom"
+printf 'STALE x\n' > "$REPO7/.agents/commands/loom/x.md"
+mkdir -p "$REPO7/.claude"
+ln -s ../.agents/commands "$REPO7/.claude/commands"
+commit_fixture "$REPO7"
+run "$REPO7"
+if [[ $RC -eq 0 && "$(cat "$REPO7/.agents/commands/loom/x.md")" == "cmd" ]]; then
+    pass "(7) the real in-repo path behind the link was updated"
+else
+    fail "(7) the in-repo linked payload stayed stale (rc=$RC); out=$OUT"
+fi
+if [[ "$OUT" != *"skipped   .claude/commands"* ]]; then
+    pass "(7) the in-repo link is not reported as skipped"
+else
+    fail "(7) the in-repo link was reported as skipped; out=$OUT"
+fi
+if [[ -L "$REPO7/.claude/commands" ]]; then
+    pass "(7) the link itself is left alone"
+else
+    fail "(7) the link was replaced"
 fi
 
 echo ""

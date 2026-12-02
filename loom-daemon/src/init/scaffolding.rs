@@ -14,7 +14,7 @@ use super::file_ops::{
 };
 use super::git::extract_repo_info;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
-use super::{first_symlink_under, is_symlink, record_linked, InitReport};
+use super::{first_symlink_under, is_linked_out, record_linked, InitReport};
 
 /// Name of the skip-list file under `defaults/` that lists Loom-internal
 /// paths the installer must not ship to consumer repositories.
@@ -1234,7 +1234,7 @@ pub fn setup_repository_scaffolding(
         // instead of using the overwritten copy. A symlinked `.claude` (#16390)
         // was skipped by the copy above and recorded as linked, so the merge —
         // which would write through the link — is skipped with it.
-        if let Some(existing) = existing_settings.filter(|_| !is_symlink(&claude_dst)) {
+        if let Some(existing) = existing_settings.filter(|_| !is_linked_out(&claude_dst)) {
             let settings_path = claude_dst.join("settings.json");
             let loom_defaults = read_existing_settings(&settings_path);
             if let Some(loom) = loom_defaults {
@@ -1393,7 +1393,7 @@ pub(super) fn install_agent_skills_where(
     // Linked install mode (#16390): a symlinked `.agents` or `.agents/skills`
     // is the shared host install's, never ours to generate into.
     for linked_root in [".agents", ".agents/skills"] {
-        if is_symlink(&workspace_path.join(linked_root)) {
+        if is_linked_out(&workspace_path.join(linked_root)) {
             record_linked(report, linked_root);
             return Ok(());
         }
