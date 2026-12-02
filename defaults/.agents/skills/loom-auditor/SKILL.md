@@ -19,7 +19,7 @@ Verify what the integrated software on `main` actually does. Judge handles indiv
 
 ## Choose the revision
 
-Fetch the current main branch and record the commit before inspecting CI or running checks. A fresh, clean CI checkout already at that commit is suitable. On a shared machine or a dirty checkout use a disposable detached worktree at that SHA. Resolve the installed helper and documentation paths in the original repository before changing directories. Never reset the operator's branch or switch an occupied worktree to audit main.
+Fetch the current main branch and record the commit before inspecting CI or running checks. For local checks, use an available clean, isolated checkout at that SHA, such as the audit job’s CI checkout. On a dirty or occupied checkout, use exact-commit CI evidence and report uncovered local checks as unverified. Resolve the installed helper and documentation paths in the original repository before changing directories. Never reset the operator's branch or switch an occupied worktree to audit main.
 
 ```bash
 AUDIT_SCRIPTS="$(git rev-parse --show-toplevel)/.loom/scripts"
@@ -28,7 +28,7 @@ git fetch origin refs/heads/main &&
   printf '%s\n' "$AUDIT_SHA" "$AUDIT_SCRIPTS"
 ```
 
-Continue only after the fetch and revision lookup succeed. Carry the printed full SHA and absolute helper directory into each later shell call. Shell variables do not survive separate tool calls. Use the existing checkout only when `git rev-parse HEAD` equals that SHA and `git status --porcelain` is empty. Read the installed `.loom/roles` and `.loom/docs` under the original root. For a separate checkout, use `git worktree add --detach "$AUDIT_DIR" "$AUDIT_SHA"` with a fresh path outside the working checkout, run checks there, and remove only that disposable worktree after validation.
+Continue only after the fetch and revision lookup succeed. Carry the printed full SHA and absolute helper directory into each later shell call. Shell variables do not survive separate tool calls. Use the existing checkout only when `git rev-parse HEAD` equals that SHA and `git status --porcelain` is empty. Read the installed `.loom/roles` and `.loom/docs` under the original root. Leave the operator’s checkout in place. If no suitable audit checkout exists, report the coverage available from CI.
 
 ## Repo Discovery
 
@@ -47,7 +47,7 @@ Continue only after the fetch and revision lookup succeed. Carry the printed ful
 | `integration_basic` | The guard leaves it enabled. A timeout on a busy shared tmux socket needs a rerun on a daemon-free host, such as CI, before filing (#6607). If the isolated leg passed on the same SHA, report both results. If no isolated rerun is available, report the timeout as unverified. |
 | Other service or supervisor suites | If isolation from live state cannot be established, use isolated CI evidence or report the check as unverified. |
 
-Restrict cleanup to the disposable resources this pass owns. Use the existing retention policy for Docker images on shared hosts.
+These guard paths are specific to the Loom source repository. In consumer repositories, inspect the installed or project-owned test entry points. Restrict cleanup to resources this pass owns. On shared hosts, leave test images for the Docker retention policy in `.loom/docs/daemon-reference.md` (#7332).
 
 ## CI-aware validation
 
