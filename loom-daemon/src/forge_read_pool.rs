@@ -27,8 +27,8 @@
 //! matching (claims, leases, "already commented" checks, Judge/Champion author
 //! checks), auto-merge arming, and the audit trail. The measured drain is
 //! almost entirely reads. So this module is consulted **only** on read paths,
-//! and [`select_for_repo`] is deliberately not reachable from any write call
-//! site — one write identity survives.
+//! and [`crate::forge_identity::route_read`] is deliberately not reachable
+//! from any write call site — one write identity survives.
 //!
 //! # Absent ⇒ nothing changes
 //!
@@ -217,34 +217,6 @@ pub fn split_index(owner_repo: &str, affinity_key: &str, len: usize) -> Option<u
 #[must_use]
 pub fn spill_index(owner_repo: &str, affinity_key: &str, len: usize) -> Option<usize> {
     keyed_index(b"loom-read-pool/spill/v1:", owner_repo, affinity_key, len)
-}
-
-/// Pick the member that should serve reads for `owner_repo`, skipping any
-/// member currently withdrawn.
-///
-/// Walks forward from the hashed index so the fallback order is itself
-/// deterministic: two hosts that both see the same member withdrawn land on the
-/// same replacement. Returns `None` when the pool is empty **or every member is
-/// withdrawn** — the caller then falls back to the primary/pinned App, and it is
-/// that fallback, not this function, that lets the rate-limit breaker trip only
-/// once nothing is left.
-#[must_use]
-pub fn select_for_repo<'a>(pool: &'a [PoolMember], owner_repo: &str) -> Option<&'a PoolMember> {
-    select_for_repo_at(pool, owner_repo, SystemTime::now())
-}
-
-/// [`select_for_repo`] with an injected clock, so the withdrawal behaviour is
-/// testable without sleeping.
-#[must_use]
-pub fn select_for_repo_at<'a>(
-    pool: &'a [PoolMember],
-    owner_repo: &str,
-    now: SystemTime,
-) -> Option<&'a PoolMember> {
-    let start = assignment_index(owner_repo, pool.len())?;
-    walk_order(start, pool.len())
-        .map(|i| &pool[i])
-        .find(|member| !is_withdrawn_at(&member.app_id, now))
 }
 
 /// The one deterministic walk every reader choice uses (W4-B): `start`,
@@ -595,18 +567,8 @@ pub fn gh_config_dir_for_owner_app(workspace_root: &Path, owner: &str, app_id: &
 mod tests {
     use super::*;
 
-    fn pool(ids: &[&str]) -> Vec<PoolMember> {
-        ids.iter()
-            .map(|id| PoolMember {
-                app_id: (*id).to_string(),
-                private_key_path: PathBuf::from(format!("/keys/{id}.pem")),
-            })
-            .collect()
-    }
-
     #[test]
     fn an_empty_pool_selects_nothing() {
-        assert_eq!(select_for_repo(&[], "2AMLogic/2am"), None);
         assert_eq!(assignment_index("2AMLogic/2am", 0), None);
     }
 
@@ -708,28 +670,6 @@ mod tests {
     // to itself. A shared "clear the map" helper would be the obvious
     // alternative and is the wrong one: it makes each test's correctness
     // depend on no sibling running concurrently.
-
-    #[test]
-    fn a_withdrawn_member_is_skipped_deterministically() {
-        let members = pool(&["skip-a", "skip-b", "skip-c"]);
-        let repo = "2AMLogic/2am";
-        let chosen = select_for_repo(&members, repo).unwrap().app_id.clone();
-
-        withdraw(&chosen);
-        let replacement = select_for_repo(&members, repo).unwrap();
-        assert_ne!(replacement.app_id, chosen);
-        // Deterministic fallback: the same replacement every time, so two
-        // hosts seeing the same withdrawal agree.
-        assert_eq!(select_for_repo(&members, repo).unwrap().app_id, replacement.app_id);
-    }
-
-    #[test]
-    fn every_member_withdrawn_selects_nothing() {
-        let members = pool(&["all-a", "all-b"]);
-        withdraw("all-a");
-        withdraw("all-b");
-        assert_eq!(select_for_repo(&members, "2AMLogic/2am"), None);
-    }
 
     #[test]
     fn a_withdrawal_expires() {

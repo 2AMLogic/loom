@@ -486,7 +486,6 @@ fn direct_mode_makes_no_forge_call_anywhere() {
     let (gh, ev) = (Gh::new(), MemoryEventSink::default());
     let c = ctx(&gh, &ev, MergeMode::Direct, t0());
     assert_eq!(reconcile_pr(&c, PR), Reconciled::Direct);
-    assert!(revoke_for_transition(&c, PR, "stale-verdict").is_none());
     assert!(sweep(&c).unwrap().is_empty());
     let called = Cell::new(false);
     let r = handoff(&c, PR, SHA1, &|| {
@@ -595,10 +594,11 @@ fn loom_transition_revokes_before_and_survives_a_failed_dequeue() {
     hand(&gh, &ev).unwrap();
     gh.dequeue_fails.set(true);
     let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::minutes(1));
-    let rev = revoke_for_transition(&c, PR, "stale-verdict").unwrap();
-    assert!(rev.dequeue.is_err());
+    let groups = Groups::new(Ok(vec![]));
+    let rev = revoke_for_transition_groups(&c, &groups, PR, "stale-verdict").unwrap();
+    assert!(rev.revocation.dequeue.is_err());
     assert!(rev.safe_to_transition(), "grant revoke confirmed");
-    assert!(transition_line(&rev).contains("dequeue not confirmed"));
+    assert!(group_transition_line(&rev).contains("dequeue not confirmed"));
     // Still queued (dequeue failed), and still cannot merge.
     assert!(gh.queued.borrow().is_some());
     assert!(!gh.github_merge());
@@ -609,8 +609,9 @@ fn duplicate_revocation_events_post_and_record_once() {
     let (gh, ev) = (Gh::new(), MemoryEventSink::default());
     hand(&gh, &ev).unwrap();
     let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::minutes(1));
+    let groups = Groups::new(Ok(vec![]));
     for _ in 0..3 {
-        assert!(revoke_for_transition(&c, PR, "stale-verdict")
+        assert!(revoke_for_transition_groups(&c, &groups, PR, "stale-verdict")
             .unwrap()
             .safe_to_transition());
     }
@@ -632,8 +633,9 @@ fn outage_blocks_the_merge_and_reconcile_fails_closed() {
     assert_eq!(render_reconciled(PR, &r).code, 3);
     // A Loom transition during the outage cannot confirm the revoke, but the
     // dequeue still lands, so the transition may proceed.
-    let rev = revoke_for_transition(&c, PR, "stale-verdict").unwrap();
-    assert!(rev.grant_revoked.is_err());
+    let groups = Groups::new(Ok(vec![]));
+    let rev = revoke_for_transition_groups(&c, &groups, PR, "stale-verdict").unwrap();
+    assert!(rev.revocation.grant_revoked.is_err());
     assert!(rev.safe_to_transition());
     assert!(gh.queued.borrow().is_none());
 }
@@ -913,7 +915,8 @@ fn known_gap_merge_after_revocation_is_flagged_in_telemetry() {
     gh.run_check(); // passes
     gh.dequeue_fails.set(true);
     let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::minutes(1));
-    let _ = revoke_for_transition(&c, PR, "stale-verdict");
+    let groups = Groups::new(Ok(vec![]));
+    let _ = revoke_for_transition_groups(&c, &groups, PR, "stale-verdict");
     assert!(gh.try_merge(), "pass-to-merge window: GitHub merges anyway");
     let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::minutes(2));
     assert!(matches!(
