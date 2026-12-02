@@ -1,6 +1,7 @@
 //! The multi-workspace loop's `work_finder: tick` INFO line, split out of the
 //! size-frozen `work_finder.rs`.
 
+use super::tick_watchdog::Stall;
 use super::TickReport;
 use crate::eager_reclaim::EagerReclaimReport;
 use crate::step_dispatch::gather_budget::millis;
@@ -121,6 +122,24 @@ impl TickTiming<'_> {
             millis(ended.saturating_duration_since(self.began)),
         )
     }
+}
+
+/// The watchdog's ERROR line for a tick that started and never completed
+/// (#16434). It names the tick and its age so an operator can pair it with the
+/// tick's `start` line.
+pub(super) fn stall_line(host_id: &str, process_id: Uuid, stall: &Stall) -> String {
+    format!(
+        "work_finder: tick {} stalled host_id={:?} process_instance_id={} age_s={} deadline_s={} \
+         ({}x the tick deadline, #16434) — started but not complete: blocked on a call the #12074 \
+         deadline cannot interrupt (#16431); no later tick runs until it returns. Report only: the \
+         daemon is not exited, as a restart's safety for in-flight sweeps is unverified",
+        stall.tick,
+        host_id,
+        process_id,
+        stall.age.as_secs(),
+        stall.budget.as_secs(),
+        stall.factor,
+    )
 }
 
 /// The tick-level figures the line reports beside `report`'s counters.
