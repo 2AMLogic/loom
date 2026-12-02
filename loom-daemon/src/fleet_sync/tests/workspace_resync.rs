@@ -1502,6 +1502,8 @@ mod dogfood;
 mod head_check;
 #[path = "workspace_resync_hold.rs"]
 mod hold_pass;
+#[path = "workspace_resync_linked.rs"]
+mod linked;
 #[path = "workspace_resync_online.rs"]
 mod online;
 #[path = "workspace_resync_supersede.rs"]
