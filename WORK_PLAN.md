@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T09:42:38Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T12:12:30Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -48,6 +48,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16479**: fix: override ws to ^8.23.0 in webapp quickstart to clear npm audit *(held: champion critical-file hold)*
 - **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip *(held: champion merge-risk hold)*
 - **#16489**: fix: port the primary-checkout guard and four suites to BSD userland *(held: champion merge-risk hold)*
+- **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes *(held: champion merge-risk hold)*
+- **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login *(held: champion merge-risk hold)*
+- **#16508**: fix: verify dispatcher identity before deferring merge cleanup *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -74,16 +77,13 @@ _None._
 - **#16276**: OpenCode Builder processes grew to 17 and 26 GiB within minutes on loom-crew-1 (2026-12-01): find the cause; shared opencode.db is 10 to 21 GB *(held)*
 - **#16371**: A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
-- **#16453**: Remove orphaned merge-pr stacked-reconcile and closed-by-merge CLI surfaces (~585 LOC)
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#16453**: Remove orphaned merge-pr stacked-reconcile and closed-by-merge CLI surfaces (~585 LOC)
-- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
-- **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -141,15 +141,14 @@ Issues currently being built (`loom:building`).
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH
 - **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills
+- **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16473**: [ci-daily] Supply Chain
 - **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping)
 - **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
-- **#16490**: Consolidate the duplicate default-branch ladder and five local symbolic-ref probes
-- **#16491**: Recognize verified installer hook wiring in the versionless resync review proof
-- **#16495**: Carry rm operand and call-site directory scope into the Repo Skills guard
-- **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks
-- **#16497**: Explain safe stash recovery in main and linked worktrees
+- **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup
+- **#16512**: Consolidate 10 remaining alerts, telemetry, observability, and native-tools atomic-write sites onto fs_util::write_atomic
+- **#16515**: Share remaining reclaim and tmpfs-warning cooldowns through host_wide_cooldown
 
 ## PRs Awaiting Review
 
@@ -159,10 +158,7 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes
-- **#16498**: refactor: share one default-branch resolver and remote-HEAD probe
-- **#16499**: fix: prove installer hook wiring in the versionless resync review classifier
-- **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login
+- **#16516**: feat: release plan-exhaustion holds from live seat readings and relay releases
 
 ## Approved (Awaiting Merge)
 
@@ -205,6 +201,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16479**: fix: override ws to ^8.23.0 in webapp quickstart to clear npm audit — closes #16473 *(held: champion critical-file hold)*
 - **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip — closes #16144 *(held: champion merge-risk hold)*
 - **#16489**: fix: port the primary-checkout guard and four suites to BSD userland *(held: champion merge-risk hold)*
+- **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes — closes #16482 *(held: champion merge-risk hold)*
+- **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login — closes #16486 *(held: champion merge-risk hold)*
+- **#16508**: fix: verify dispatcher identity before deferring merge cleanup — closes #16507 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -340,11 +339,10 @@ Issues carrying `loom:curated`.
 - **#16410**: Confirm #16307's fix on the fleet: Champion loom.runtime.usage rows with runtime=opencode + glm-* should be 0 over 7 days *(curated)* *(held)*
 - **#16412**: Champion treats the read-only `.workflow_runs[]` API field as a privileged workflow trigger *(curated)*
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to *(curated)*
-- **#16453**: Remove orphaned merge-pr stacked-reconcile and closed-by-merge CLI surfaces (~585 LOC) *(curated)*
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source *(curated)*
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH *(curated)*
 - **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
-- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)*
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)*
 - **#16469**: Port residual core fixes upstream and make source-coupled guard suites behavioural *(curated)* *(held)*
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)*
@@ -352,11 +350,10 @@ Issues carrying `loom:curated`.
 - **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
 - **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping) *(curated)*
 - **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator) *(curated)*
-- **#16490**: Consolidate the duplicate default-branch ladder and five local symbolic-ref probes *(curated)*
-- **#16491**: Recognize verified installer hook wiring in the versionless resync review proof *(curated)*
-- **#16495**: Carry rm operand and call-site directory scope into the Repo Skills guard *(curated)*
-- **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)*
-- **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)*
+- **#16495**: Carry rm operand and call-site directory scope into the Repo Skills guard *(curated)* *(held)*
+- **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)* *(held)*
+- **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)* *(held)*
+- **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -367,6 +364,7 @@ Issues carrying `loom:curated`.
 - **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC) *(hermit)* *(held)*
 - **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
 - **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
+- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(hermit)* *(held)*
 
 ## Epics
 
@@ -382,15 +380,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 36 |
+| Operator merge-risk holds | 39 |
 | Very important | 0 |
-| Important | 17 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
-| In Progress (`loom:building`) | 54 |
+| Important | 16 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 53 |
 | Held, no other bucket | 87 |
-| PRs awaiting review | 8 |
-| Approved PRs awaiting merge | 37 |
-| Curated | 147 |
-| Architect / Hermit proposals | 7 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 40 |
+| Curated | 145 |
+| Architect / Hermit proposals | 8 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

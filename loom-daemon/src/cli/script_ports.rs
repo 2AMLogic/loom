@@ -894,13 +894,6 @@ pub(crate) enum MergePrCommand {
     /// decision — see `cli::merge_pr_closed_building`.
     ClosedBuilding(super::merge_pr_closed_building::ClosedBuildingArgs),
 
-    /// Did THIS PR's merge close `--issue` (#8942)? The gate in front of
-    /// Champion Step 4's negated-reference reopen. Facts on stdin (the
-    /// `--print-query` GraphQL response and/or REST issue + pull objects);
-    /// exit 0 = yes, 1 = no, 3 = could not answer, each with one
-    /// `LOOM-CLOSED-BY-MERGE` line — see `cli::merge_pr_closed_by_merge`.
-    ClosedByMerge(super::merge_pr_closed_by_merge::ClosedByMergeArgs),
-
     /// The post-merge stacked-child reconcile PLAN (#3747 item 1): the
     /// parent-branch gate, the `[{number, headRefName}]` children-rollup parse
     /// (on stdin) and each child's derived issue number. Prints
@@ -988,12 +981,6 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
-
-    /// The whole post-merge stacked-child reconcile pass (#8191 slice 3): plan,
-    /// per-child route, deferral comment or `reconcile-stack.sh`. Snapshot on
-    /// stdin; `LEVEL<TAB>message` records ended by `LOOM-STACKED-RECONCILE DONE`
-    /// — see `cli::merge_pr_stacked_reconcile`.
-    StackedReconcile(super::merge_pr_stacked_reconcile::StackedReconcileArgs),
 }
 
 impl MergePrCommand {
@@ -1028,7 +1015,6 @@ impl MergePrCommand {
             MergePrCommand::PartialComment(args) => args.run(),
             MergePrCommand::ClassifyResponse(args) => args.run(),
             MergePrCommand::ClosedBuilding(args) => args.run(),
-            MergePrCommand::ClosedByMerge(args) => args.run(),
             MergePrCommand::ReconcilePlan(args) => args.run(),
             MergePrCommand::ReconcileChild(args) => args.run(),
             MergePrCommand::RetargetChildren(args) => args.run(),
@@ -1040,7 +1026,6 @@ impl MergePrCommand {
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
-            MergePrCommand::StackedReconcile(args) => args.run(),
         }
     }
 }
