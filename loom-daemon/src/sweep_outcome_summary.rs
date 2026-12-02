@@ -1243,8 +1243,9 @@ pub fn summarize(
     }
     if index.is_empty() {
         notes.push(
-            "no sibling sweep-outcomes.jsonl classifications were found: spawn-death detection \
-             fell back to the total_duration_sec < 60 heuristic alone."
+            "no sibling sweep-outcomes.jsonl classifications were found: the sibling fallback is \
+             unavailable, so spawn-death detection used each record's own typed failure_class \
+             and the total_duration_sec < 60 duration rule."
                 .to_string(),
         );
     }
@@ -1402,9 +1403,9 @@ pub fn render_text(report: &SummaryReport) -> String {
     out.push('\n');
     out.push_str(&format!("Rate card: {}\n", report.rate_card.caveat));
     out.push_str(
-        "Doctor% is the share of sweeps whose PR completed at least one Doctor cycle \
-         (`doctor_cycles > 0`); a sweep whose PR timeline was never read counts as not \
-         engaged.\n",
+        "Doctor% is the share of grouped sweeps with a positive recorded `doctor_cycles`; \
+         sweeps with a zero or missing count stay in the denominator. Older rows record a \
+         sampled Doctor-phase count, current rows the PR timeline count.\n",
     );
     out.push_str(first_pass::FIRST_PASS_NOTE);
     for note in &report.notes {

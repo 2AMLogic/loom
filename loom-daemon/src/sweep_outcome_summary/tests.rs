@@ -839,7 +839,8 @@ fn doctor_rate_reads_the_typed_cycles_not_phase_samples() {
         !text.contains("Doctor% is approximate"),
         "the retired approximation footer must not render"
     );
-    assert!(text.contains("completed at least one Doctor cycle"));
+    assert!(text.contains("positive recorded `doctor_cycles`"));
+    assert!(text.contains("stay in the denominator"));
 }
 
 #[test]

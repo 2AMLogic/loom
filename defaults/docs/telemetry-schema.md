@@ -4858,8 +4858,9 @@ Four properties worth knowing before reading the numbers:
 `--exclude-spawn-deaths` drops runs that died before doing any work: a
 classified `preflight-token-selection-failed` / `account-exhausted:*` (the
 record's own top-level `failure_class` first, otherwise joined by `sweep_id`
-to the sibling `sweep-outcomes.jsonl`), or — with no class available — a
-sub-60-second non-success. The number dropped is always reported, never
+to the sibling `sweep-outcomes.jsonl`), or — for any failure or cancellation
+whose class did not match (including one with no class available) — a
+sub-60-second duration. The number dropped is always reported, never
 silently applied.
 
 The merged-PR join (`pr_number` -> `gh pr view --json mergedAt`) is cached at
