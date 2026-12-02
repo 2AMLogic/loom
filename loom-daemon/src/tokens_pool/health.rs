@@ -507,7 +507,7 @@ fn state_path(workspace: &Path) -> PathBuf {
     workspace.join(".loom").join("account-health.json")
 }
 
-fn lock_path(workspace: &Path) -> PathBuf {
+pub(crate) fn lock_path(workspace: &Path) -> PathBuf {
     workspace.join(".loom").join("account-health.lock")
 }
 
@@ -1547,6 +1547,17 @@ fn release_lifts(entry: &AccountHealth, observed_at: u64) -> bool {
         && observed_at > entry.updated_at
 }
 
+/// Whether `observed_at` is newer than the release evidence a Codex record
+/// already keeps (#16472); a duplicate or older reading needs no write. Only a
+/// healthy or plan-exhausted record keeps it: other restrictions stay untouched.
+fn release_advances(entry: &AccountHealth, observed_at: u64) -> bool {
+    entry.provider == AccountProvider::Codex
+        && matches!(entry.reason, HealthReason::Healthy | HealthReason::PlanExhausted)
+        && entry
+            .quota_released_at
+            .is_none_or(|have| observed_at > have)
+}
+
 /// Apply release evidence to this workspace's health, returning how many
 /// plan-exhaustion holds it cleared (#16472).
 ///
@@ -1580,7 +1591,9 @@ pub fn apply_codex_releases(
     let needed = |state: &HealthFile| {
         state.accounts.iter().any(|entry| {
             valid.iter().any(|release| {
-                release.name == entry.name && release_lifts(entry, release.observed_at.min(now))
+                release.name == entry.name
+                    && (release_lifts(entry, release.observed_at.min(now))
+                        || release_advances(entry, release.observed_at.min(now)))
             })
         })
     };
@@ -1592,6 +1605,7 @@ pub fn apply_codex_releases(
         let _lock = MkdirLock::acquire(&lock_path(workspace)).map_err(anyhow::Error::msg)?;
         let mut state = read_state(workspace)?;
         let mut cleared = 0;
+        let mut dirty = false;
         for entry in &mut state.accounts {
             let Some(observed_at) = valid
                 .iter()
@@ -1602,8 +1616,16 @@ pub fn apply_codex_releases(
                 continue;
             };
             if !release_lifts(entry, observed_at) {
+                // Keep the newest observation even with no hold to clear, so
+                // a delayed older exhaustion cannot re-arm the account later
+                // (#16472). Only a strictly newer reading writes.
+                if release_advances(entry, observed_at) {
+                    entry.quota_released_at = Some(observed_at);
+                    dirty = true;
+                }
                 continue;
             }
+            dirty = true;
             entry.reason = HealthReason::Healthy;
             entry.cooldown_until = None;
             entry.updated_at = now;
@@ -1611,7 +1633,7 @@ pub fn apply_codex_releases(
             entry.quota_released_at = entry.quota_released_at.max(Some(observed_at));
             cleared += 1;
         }
-        if cleared > 0 {
+        if dirty {
             write_state(workspace, &state)?;
         }
         Ok(cleared)

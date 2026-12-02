@@ -164,8 +164,9 @@ pub struct Server<I: Identity> {
     /// name → the latest-deadline hold. Merged with the captain's own at
     /// publish; an earlier report never shortens a later one, and entries
     /// decay by their own deadlines (pruned on ingest and publish).
-    fleet_codex_holds:
-        Mutex<std::collections::BTreeMap<String, crate::tokens_pool::health::CodexAccountHold>>,
+    fleet_codex_holds: Mutex<
+        std::collections::BTreeMap<(String, String), crate::tokens_pool::health::CodexAccountHold>,
+    >,
     /// The fleet's plan-headroom observations as workers reported them
     /// (#16472): account name → the newest original observation time. Applied
     /// to the captain's own workspaces once, supersedes older plan holds in
@@ -260,6 +261,7 @@ impl<I: Identity> Server<I> {
     /// nothing — absence is "not learned here", never "recovered".
     fn ingest_codex_holds(&self, hb: &HeartbeatRequest) {
         self.ingest_codex_releases(hb);
+        self.reconcile_codex_releases();
         let Some(reported) = &hb.codex_holds else {
             return;
         };
@@ -277,10 +279,13 @@ impl<I: Identity> Server<I> {
             if !hold.is_carriable(now) || releases.iter().any(|r| r.supersedes(hold)) {
                 continue;
             }
-            if let Some(current) = holds.remove(&hold.name) {
-                holds.insert(hold.name.clone(), current.relayed(hold.clone()));
+            // One entry per account and reason: a plan hold's release must
+            // not take a separate session restriction down with it (#16472).
+            let key = (hold.name.clone(), hold.reason.clone());
+            if let Some(current) = holds.remove(&key) {
+                holds.insert(key, current.relayed(hold.clone()));
             } else if holds.len() < crate::tokens_pool::health::MAX_FLEET_HOLDS {
-                holds.insert(hold.name.clone(), hold.clone());
+                holds.insert(key, hold.clone());
             }
         }
     }
@@ -332,15 +337,29 @@ impl<I: Identity> Server<I> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, hold| !fresh.iter().any(|release| release.supersedes(hold)));
-        if let Some(workspace) = &self.codex_health {
-            let roots = crate::tokens_pool::health::codex_health_roots(workspace);
-            crate::tokens_pool::health::apply_codex_releases_across(
-                &roots,
-                &fresh,
-                crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
-                now,
-            );
+    }
+
+    /// Apply every observation the captain knows to each of its own
+    /// workspaces (#16472). Run on every heartbeat, not only when a peer
+    /// supplies something new: the captain's roots must not stay held behind
+    /// evidence it is itself publishing, including after a failed write. A
+    /// root with nothing to release is read, never written.
+    fn reconcile_codex_releases(&self) {
+        let Some(workspace) = &self.codex_health else {
+            return;
+        };
+        let now = wall_epoch_now();
+        let releases = self.known_codex_releases(now);
+        if releases.is_empty() {
+            return;
         }
+        let roots = crate::tokens_pool::health::codex_health_roots(workspace);
+        crate::tokens_pool::health::apply_codex_releases_across(
+            &roots,
+            &releases,
+            crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
+            now,
+        );
     }
 
     /// Every plan-headroom observation the captain knows at `now`: its own
@@ -382,34 +401,42 @@ impl<I: Identity> Server<I> {
     /// omitted, the exact body an old captain sent.
     fn codex_holds_snapshot(&self) -> Option<Vec<crate::tokens_pool::health::CodexAccountHold>> {
         let now = wall_epoch_now();
+        let releases = self.known_codex_releases(now);
+        let live = |hold: &crate::tokens_pool::health::CodexAccountHold| {
+            !releases.iter().any(|release| release.supersedes(hold))
+        };
         let mut merged: std::collections::BTreeMap<
             String,
             crate::tokens_pool::health::CodexAccountHold,
         > = std::collections::BTreeMap::new();
+        let mut candidates: Vec<crate::tokens_pool::health::CodexAccountHold> = Vec::new();
         if let Some(workspace) = &self.codex_health {
             let roots = crate::tokens_pool::health::codex_health_roots(workspace);
-            if let Some(own) = crate::tokens_pool::health::live_codex_holds_across(&roots, now) {
-                for hold in own {
-                    merged.insert(hold.name.clone(), hold);
-                }
-            }
+            candidates.extend(
+                crate::tokens_pool::health::live_codex_holds_across(&roots, now)
+                    .into_iter()
+                    .flatten(),
+            );
         }
-        let mut fleet = self
-            .fleet_codex_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fleet.retain(|_, hold| hold.cooldown_until > now);
-        for (name, hold) in fleet.iter() {
-            let next = match merged.remove(name) {
-                Some(current) => current.relayed(hold.clone()),
-                None => hold.clone(),
+        {
+            let mut fleet = self
+                .fleet_codex_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fleet.retain(|_, hold| hold.cooldown_until > now);
+            candidates.extend(fleet.values().cloned());
+        }
+        // A plan hold the captain knows was released since is dropped before
+        // the per-account winner is chosen (#16472), so it neither re-arms a
+        // peer nor hides the restriction that survives it.
+        for hold in candidates.into_iter().filter(live) {
+            let name = hold.name.clone();
+            let next = match merged.remove(&name) {
+                Some(current) => current.relayed(hold),
+                None => hold,
             };
-            merged.insert(name.clone(), next);
+            merged.insert(name, next);
         }
-        // A plan hold the captain knows was released since is not republished
-        // (#16472), so a peer without a record of the release never re-arms it.
-        let releases = self.known_codex_releases(now);
-        merged.retain(|_, hold| !releases.iter().any(|release| release.supersedes(hold)));
         (!merged.is_empty()).then(|| merged.into_values().collect())
     }
 

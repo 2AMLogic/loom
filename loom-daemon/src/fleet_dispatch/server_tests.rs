@@ -1660,6 +1660,111 @@ fn the_captain_applies_and_publishes_releases_in_its_own_workspaces() {
     );
 }
 
+/// A captain with two registered workspaces holding the same plan hold: a
+/// release it learns in one (a manual ranking run) lifts the sibling on ordinary
+/// heartbeats that carry nothing new, and a worker release whose first
+/// application failed (workspace locked) is reapplied on the next heartbeat
+/// (#16472 review).
+#[test]
+#[serial_test::serial]
+fn the_captain_reconciles_its_own_roots_against_what_it_publishes() {
+    use crate::tokens_pool::health::{account_health, record_availability_at, AvailabilityOutcome};
+    let base = ahead(0);
+    let (one, two, reg_dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let reg_file = reg_dir.path().join("workspaces.json");
+    let mut registry = crate::workspace_registry::WorkspaceRegistry::default();
+    registry.add(one.path(), None).unwrap();
+    registry.add(two.path(), None).unwrap();
+    registry.save(&reg_file).unwrap();
+    let _registry = super::super::test_server::RegistryEnv::set(&reg_file);
+    for root in [one.path(), two.path()] {
+        for name in ["own", "from-worker"] {
+            crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+                root,
+                &codex_agent(name),
+                crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+                None,
+                Some(at(base, 90_000)),
+                "adapter_v1",
+                at(base, -600),
+            )
+            .unwrap();
+        }
+    }
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(identity("node-a"), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_codex_health(one.path().to_path_buf()),
+    );
+    clock.set(91);
+    let eligible = |root: &std::path::Path, name: &str| {
+        account_health(root, &codex_agent(name))
+            .unwrap()
+            .unwrap()
+            .is_eligible_at(base)
+    };
+    // The manual run lifts the first root only.
+    record_availability_at(
+        one.path(),
+        &codex_agent("own"),
+        AvailabilityOutcome::Available {
+            observed_at: at(base, -30),
+        },
+        "quota",
+        at(base, -20),
+    )
+    .unwrap();
+    assert!(eligible(one.path(), "own") && !eligible(two.path(), "own"));
+    // Two ordinary worker heartbeats, no evidence in either.
+    beat(&s, A, &hb_body(A, json!([]), 1));
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert!(eligible(two.path(), "own"), "the sibling follows what the captain publishes");
+    assert!(answer["codex_releases"].to_string().contains("own"));
+
+    // A worker release arrives while a workspace is locked: the write fails, the
+    // evidence stays in the aggregate, and the next heartbeat applies it.
+    let release = json!([{"name": "from-worker", "observed_at": at(base, -60)}]);
+    let lock = crate::tokens_pool::health::lock_path(two.path());
+    std::fs::create_dir_all(&lock).unwrap();
+    beat(&s, A, &hb_with(A, None, Some(release.clone())));
+    std::fs::remove_dir_all(&lock).unwrap();
+    beat(&s, A, &hb_with(A, None, Some(release)));
+    for root in [one.path(), two.path()] {
+        assert!(eligible(root, "from-worker"));
+    }
+}
+
+/// Releasing a plan hold keeps a separate, shorter session restriction on the
+/// same account in the published answer: A's long plan hold, B's live session
+/// limit, then A's newer plan release; the next heartbeat still sees the session hold (#16472
+/// review).
+#[test]
+fn a_plan_release_leaves_a_separate_session_restriction_published() {
+    let base = ahead(0);
+    let s = open_server("node-a");
+    let plan = plan_hold("agent-9", at(base, 90_000), at(base, -600));
+    let session = json!({"name": "agent-9", "reason": "session_limit",
+        "cooldown_until": at(base, 600), "learned_at": at(base, -5)});
+    beat(&s, A, &hb_with(A, Some(json!([plan])), None));
+    beat(&s, B, &hb_with(B, Some(json!([session.clone()])), None));
+    beat(
+        &s,
+        A,
+        &hb_with(A, None, Some(json!([{"name": "agent-9", "observed_at": at(base, -60)}]))),
+    );
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    let holds = answer["codex_holds"]
+        .as_array()
+        .expect("the session hold survives");
+    assert_eq!(holds.len(), 1, "{answer}");
+    assert_eq!(holds[0]["reason"], json!("session_limit"));
+    assert_eq!(holds[0]["cooldown_until"], session["cooldown_until"]);
+}
+
 /// An old worker's heartbeat (no release field) and an old captain's answer
 /// (none either) read as before (#16472 AC4).
 #[test]

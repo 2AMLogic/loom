@@ -2147,3 +2147,25 @@ fn old_records_and_stale_evidence_report_no_release() {
     assert_eq!(live_codex_releases(root.path(), 200), Some(vec![release("a", 150)]));
     assert!(live_codex_releases(root.path(), 150 + RELEASE_EVIDENCE_TTL_SECS + 1).is_none());
 }
+
+/// A newer release delivered while the account is already healthy is kept, so
+/// a delayed exhaustion learned between the two readings cannot re-arm it; a
+/// duplicate still needs no write (#16472 review).
+#[test]
+fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000); // learned at 100
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    // Healthy now: the later reading is recorded without clearing anything.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 190)], "watch", 201), 0);
+    assert_eq!(held_entry(root.path(), "a").unwrap().quota_released_at, Some(190));
+    // The delayed exhaustion (learned at 170) is older than the newest reading.
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 170)], 202), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(202));
+    // Older and duplicate evidence changes nothing and writes nothing.
+    let before = std::fs::read(state_path(root.path())).unwrap();
+    for observed in [150, 190] {
+        assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 203), 0);
+    }
+    assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
+}
