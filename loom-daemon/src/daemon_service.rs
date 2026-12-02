@@ -21,7 +21,6 @@ use loom_daemon::daemon_startup_reconciliation;
 use loom_daemon::epic_supervisor;
 use loom_daemon::event_bus::EventBus;
 use loom_daemon::extract_configured_terminal_ids;
-use loom_daemon::health_monitor;
 use loom_daemon::hyperparams;
 use loom_daemon::idle_exit;
 use loom_daemon::install_self_check;
@@ -281,14 +280,6 @@ pub(crate) async fn run_daemon() -> Result<()> {
     loom_daemon::terminal_restore::restore_and_clean_at_startup(&mut tm, configured_ids.as_ref())?;
 
     let tm = Arc::new(Mutex::new(tm));
-
-    // Start health monitoring (enabled by default)
-    if let Some(interval) = health_monitor::check_env_enabled() {
-        let (_health_handle, _health_state) = health_monitor::start_tmux_health_monitor(interval);
-        log::info!("tmux health monitoring enabled (interval: {interval}s)");
-        // Note: health_handle is dropped here, but the thread keeps running
-        // health_state could be stored for querying crash status if needed
-    }
 
     // Initialize the sweep registry (Issue #3452 — Phase A of #3449).
     // The registry tracks `/loom:sweep` children dispatched via the
