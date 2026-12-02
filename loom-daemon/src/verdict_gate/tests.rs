@@ -562,6 +562,7 @@ fn human(id: u64, at: &str) -> Value {
 
 fn issue(number: u64, reviewed: &str, now_body: &str, comments: Vec<Value>) -> IssueSnapshot {
     IssueSnapshot {
+        repo: None,
         number,
         expected_body_sha: Some(body_sha(reviewed)),
         body: Some(now_body.to_string()),
@@ -804,6 +805,7 @@ fn human_issue_comment_after_start_refuses() {
 #[test]
 fn unread_linked_issue_fails_closed_on_approval() {
     let unread = [IssueSnapshot {
+        repo: None,
         number: 3,
         expected_body_sha: None,
         body: None,
@@ -887,6 +889,7 @@ fn replays_the_12512_timeline() {
     assert_eq!(started, Some(dispatch));
     let pr_comments = [human(77, "2026-10-16T21:04:32Z")];
     let iss = [IssueSnapshot {
+        repo: None,
         number: 12509,
         expected_body_sha: None,
         body: Some("new".into()),
@@ -930,12 +933,296 @@ fn unread_edit_history_fails_closed() {
 
 #[test]
 fn closing_issues_parses_keywords() {
-    assert_eq!(closing_issues("Closes #12\nfixes: #3, Resolved #12"), vec![3, 12]);
+    assert_eq!(
+        closing_issues("Closes #12\nfixes: #3, Resolved #12"),
+        vec![
+            IssueRef {
+                repo: None,
+                number: 3
+            },
+            IssueRef {
+                repo: None,
+                number: 12
+            }
+        ]
+    );
     assert!(closing_issues("see #5").is_empty());
 }
 
 #[test]
 fn part_of_and_contributes_to_are_linked_like_closes() {
-    assert_eq!(closing_issues("Part of #5"), vec![5]);
-    assert_eq!(closing_issues("part   of #99, Contributes to #7\nCloses #5"), vec![5, 7, 99]);
+    let r = |number: u64| IssueRef { repo: None, number };
+    assert_eq!(closing_issues("Part of #5"), vec![r(5)]);
+    assert_eq!(
+        closing_issues("part   of #99, Contributes to #7\nCloses #5"),
+        vec![r(5), r(7), r(99)]
+    );
+}
+
+/// #16539: a link may name another repository's issue, `OWNER/REPO#N`.
+#[test]
+fn qualified_links_name_another_repository() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    // The 2AMLogic/repo#888 body: the qualified link is the tracked issue.
+    let body = "Tracked as 2AMLogic/loom#16495 (child of 2AMLogic/loom#16466; ...)\n\nPart of 2AMLogic/loom#16495";
+    assert_eq!(closing_issues(body), vec![foreign("2AMLogic/loom", 16495)]);
+    // Every closing / contribution phrase takes the qualified form.
+    assert_eq!(closing_issues("Closes org/repo#12"), vec![foreign("org/repo", 12)]);
+    assert_eq!(
+        closing_issues("fixes: org/repo.name_1-x#3"),
+        vec![foreign("org/repo.name_1-x", 3)]
+    );
+    assert_eq!(closing_issues("Resolves ORG/REPO#7"), vec![foreign("ORG/REPO", 7)]);
+    assert_eq!(closing_issues("Contributes to org/repo#9"), vec![foreign("org/repo", 9)]);
+    // Bare and qualified links are different targets even at one number, in
+    // the PR's repository and out of it; the PR's own sorts first.
+    assert_eq!(
+        closing_issues("Part of #42 and Part of org/other#42"),
+        vec![local(42), foreign("org/other", 42)]
+    );
+    // Duplicates collapse by repository, case-insensitive as GitHub is, and
+    // number; the first spelling is the one kept.
+    assert_eq!(
+        closing_issues("Part of Org/Repo#5, part of org/repo#5\nCloses #5, Part of #5"),
+        vec![local(5), foreign("Org/Repo", 5)]
+    );
+    assert_eq!(
+        closing_issues("Part of org/a#3, Part of org/b#3, Part of org/a#1"),
+        vec![
+            foreign("org/a", 1),
+            foreign("org/a", 3),
+            foreign("org/b", 3)
+        ]
+    );
+    // A mention outside the recognized vocabulary is not a link, qualified or not;
+    // neither is a URL or a second target the keyword does not reach.
+    assert!(closing_issues("Tracked as org/repo#12").is_empty());
+    assert!(closing_issues("See https://github.com/org/repo/issues/12").is_empty());
+    assert_eq!(closing_issues("Closes org/repo#12, org/repo#13"), vec![foreign("org/repo", 12)]);
+    // Nothing after the keyword's whitespace but a repository-less number: the
+    // bare form keeps its meaning, a stray slash does not become a repository.
+    assert_eq!(closing_issues("Closes #12"), vec![local(12)]);
+    assert!(closing_issues("Closes /repo#12").is_empty());
+    assert!(closing_issues("Closes org/#12").is_empty());
+}
+
+#[test]
+fn issue_body_sha_keys_are_bare_or_qualified() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    let ok = |arg: &str| parse_issue_body_sha(arg).map(|(r, h)| (r, h.to_string()));
+    assert_eq!(ok("16495=abc"), Ok((local(16495), "abc".to_string())));
+    assert_eq!(ok("#16495=abc"), Ok((local(16495), "abc".to_string())));
+    assert_eq!(ok(" 7 = ABC "), Ok((local(7), "ABC".to_string())));
+    assert_eq!(
+        ok("2AMLogic/loom#16495=70394961b4b5e32a"),
+        Ok((foreign("2AMLogic/loom", 16495), "70394961b4b5e32a".to_string()))
+    );
+    assert_eq!(
+        ok("org/repo.name_1-x#3=h"),
+        Ok((foreign("org/repo.name_1-x", 3), "h".to_string()))
+    );
+    // A qualified key is exactly one repository slug and an issue number. The
+    // hash itself is not validated here: one that matches nothing refuses.
+    for bad in [
+        "2AMLogic/loom#16495",
+        "a/b/c#5=h",
+        "a#5=h",
+        "/b#5=h",
+        "a/#5=h",
+        "a/b#x=h",
+        "a/b#h",
+        "a b/c#5=h",
+        "=h",
+        "",
+        "a/b#-5=h",
+        "a b#5=h",
+        "a/b/#5=h",
+    ] {
+        let err = parse_issue_body_sha(bad).expect_err(bad);
+        assert!(
+            err.contains("must be N=HASH or OWNER/REPO#N=HASH")
+                && err.contains(&format!("{bad:?}")),
+            "{bad:?}: {err}"
+        );
+    }
+    // A qualified reference to the PR's own repository is the bare form.
+    let r = parse_issue_body_sha("Owner/Repo#5=h").unwrap().0;
+    assert_eq!(r.in_pr_repo("owner/repo"), local(5));
+    assert_eq!(
+        parse_issue_body_sha("org/other#5=h")
+            .unwrap()
+            .0
+            .in_pr_repo("owner/repo"),
+        foreign("org/other", 5)
+    );
+    assert!(is_repo_slug("a/b") && is_repo_slug("2AMLogic/loom") && is_repo_slug("a.b-c_d/e.f"));
+    assert!(
+        !is_repo_slug("a")
+            && !is_repo_slug("a/b/c")
+            && !is_repo_slug("a/")
+            && !is_repo_slug("a b/c")
+            && !is_repo_slug("")
+    );
+}
+
+/// #16539: one snapshot per (repository, number), whichever way it was named.
+#[test]
+fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    let sha = |arg: &str| parse_issue_body_sha(arg).unwrap();
+    let pr_repo = "2AMLogic/repo";
+
+    // The live shape: a foreign-only link, no hash — still a target.
+    let body = "Tracked as 2AMLogic/loom#16495\n\nPart of 2AMLogic/loom#16495";
+    assert_eq!(
+        linked_targets(body, &[], pr_repo),
+        vec![(foreign("2AMLogic/loom", 16495), None)]
+    );
+    // The same with the qualified hash the Judge read: one snapshot, hash attached.
+    let hashes = [sha("2AMLogic/loom#16495=abc")];
+    assert_eq!(
+        linked_targets(body, &hashes, pr_repo),
+        vec![(foreign("2AMLogic/loom", 16495), Some("abc".to_string()))]
+    );
+    // Local and foreign issue 42 are two independent targets; a bare hash key
+    // resolves to the local one.
+    let hashes = [sha("42=local-hash")];
+    let targets = linked_targets("Part of #42\nPart of org/upstream#42", &hashes, pr_repo);
+    assert_eq!(
+        targets,
+        vec![
+            (local(42), Some("local-hash".to_string())),
+            (foreign("org/upstream", 42), None)
+        ]
+    );
+    // A hash-only reference still names a target, with nothing else linked.
+    assert_eq!(
+        linked_targets("no links here", &[sha("org/upstream#42=abc")], pr_repo),
+        vec![(foreign("org/upstream", 42), Some("abc".to_string()))]
+    );
+    assert_eq!(
+        linked_targets("", &[sha("42=abc")], pr_repo),
+        vec![(local(42), Some("abc".to_string()))]
+    );
+    // The same target in a link and a flag — bare or self-qualified, any case —
+    // is one snapshot, and the flag's hash rides on it.
+    let body = "Closes #5\nPart of 2AMLogic/Repo#5\nContributes to 2amlogic/REPO#5";
+    for key in [
+        "5=abc",
+        "#5=abc",
+        "2AMLogic/Repo#5=abc",
+        "2amlogic/repo#5=abc",
+    ] {
+        assert_eq!(
+            linked_targets(body, &[sha(key)], pr_repo),
+            vec![(local(5), Some("abc".to_string()))],
+            "{key}"
+        );
+    }
+    // A repository that merely looks like the PR's is another one.
+    assert_eq!(
+        linked_targets("Part of 2AMLogic/repo-x#5", &[], pr_repo),
+        vec![(foreign("2AMLogic/repo-x", 5), None)]
+    );
+    assert_eq!(linked_targets(body, &[], pr_repo), vec![(local(5), None)]);
+    let hashes = [sha("org/upstream#5=u"), sha("ORG/Upstream#5=u")];
+    assert_eq!(
+        linked_targets("Part of #5\nPart of org/upstream#5", &hashes, pr_repo),
+        vec![
+            (local(5), None),
+            (foreign("org/upstream", 5), Some("u".to_string()))
+        ]
+    );
+    assert!(linked_targets("", &[], pr_repo).is_empty());
+}
+
+/// #16539: an issue in another repository is refused by name, repository
+/// included, and a local one keeps its bare `#N` wording.
+#[test]
+fn a_foreign_issue_is_refused_by_repository_and_number() {
+    let foreign = || IssueSnapshot {
+        repo: Some("2AMLogic/loom".to_string()),
+        number: 16495,
+        expected_body_sha: None,
+        body: Some("the reviewed design".to_string()),
+        comments: Some(vec![]),
+        edits: Some(vec![]),
+    };
+    let name = "2AMLogic/loom#16495";
+    // Unreadable body: fail closed, naming the repository.
+    let mut iss = foreign();
+    iss.body = None;
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body, edit history or comments could not be read"))),
+        "{d:?}"
+    );
+    // Unreadable edit history, in the other repository alone.
+    let mut iss = foreign();
+    iss.edits = None;
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body, edit history"))),
+        "{d:?}"
+    );
+    // A hash the body no longer matches: the recipe names that repository.
+    let mut iss = foreign();
+    iss.expected_body_sha = Some(body_sha("the design as reviewed"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body changed"))
+            && m.contains("api repos/2AMLogic/loom/issues/16495 --jq .body")),
+        "{d:?}"
+    );
+    // A matching hash and a clean review proceed.
+    let mut iss = foreign();
+    iss.expected_body_sha = Some(body_sha("the reviewed design"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(matches!(d, Decision::Proceed(_)), "{d:?}");
+    // A human edit after the start, named by repository and number.
+    let mut iss = foreign();
+    iss.edits = Some(vec![BodyEdit {
+        at: "2026-10-06T13:05:00Z".parse().unwrap(),
+        editor: "operator".into(),
+        bot: false,
+    }]);
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body was edited by operator"))),
+        "{d:?}"
+    );
+    // An unacknowledged trusted human comment on the foreign issue.
+    let mut iss = foreign();
+    iss.comments = Some(vec![human(4242, "2026-10-06T13:05:00Z")]);
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("a human comment landed on issue {name}"))),
+        "{d:?}"
+    );
+    // A clean local issue beside it is not what refused, and alone reads as
+    // the bare `#N` it always did.
+    let iss = [issue(16495, "b", "b", vec![]), foreign()];
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&iss));
+    assert!(matches!(d, Decision::Proceed(_)), "{d:?}");
+    let mut local = issue(16495, "old", "new", vec![]);
+    local.expected_body_sha = Some(body_sha("old"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[local]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains("issue #16495's body changed")
+            && m.contains("api repos/OWNER/REPO/issues/16495 --jq .body")
+            && !m.contains("loom#")),
+        "{d:?}"
+    );
 }

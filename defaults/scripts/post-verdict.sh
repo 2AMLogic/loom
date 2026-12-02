@@ -128,7 +128,7 @@
 #   post-verdict.sh <pr-number> <approved|changes-requested> <sha> \
 #       (--body TEXT | --body-file PATH) [--reviews-reconciled TEXT] \
 #       [--overrules-prior TEXT] [--review-started RFC3339] \
-#       [--issue-body-sha N=HASH]... [--acknowledged-comment ID]...
+#       [--issue-body-sha N=HASH|OWNER/REPO#N=HASH]... [--acknowledged-comment ID]...
 #
 #   PATH may be "-" to read the body from stdin.
 #
@@ -170,6 +170,11 @@
 #
 #   --issue-body-sha N=HASH   (repeatable) Issue N's body as you reviewed it:
 #       `printf %s "$(gh api repos/OWNER/REPO/issues/N --jq .body)" | sha256sum | cut -d' ' -f1`.
+#       A bare N is an issue in the PR's own repository. `OWNER/REPO#N=HASH`
+#       names an issue in ANOTHER repository (#16539) — the one a
+#       `Part of OWNER/REPO#N` link tracks the work in; the gate reads that
+#       link there on its own, so hash the body under its qualified key and
+#       pass the whole assignment as one double-quoted argument.
 #
 # Output: whatever `gh pr comment` prints on success (the comment URL) —
 # unchanged, so a caller parsing that output needs no change.

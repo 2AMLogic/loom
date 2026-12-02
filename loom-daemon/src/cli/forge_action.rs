@@ -969,8 +969,12 @@ pub(crate) enum ForgeAction {
         /// approval is refused.
         #[arg(long)]
         review_started: Option<String>,
-        /// `N=HASH` (repeatable): issue N's body as the Judge reviewed it,
-        /// sha256 of the body without trailing newlines (#12614).
+        /// `N=HASH` or `OWNER/REPO#N=HASH` (repeatable): issue N's body as the
+        /// Judge reviewed it, sha256 of the body without trailing newlines
+        /// (#12614). A bare N is in the PR's own repository; the qualified
+        /// form names an issue another repository tracks the work in, which
+        /// a `Part of OWNER/REPO#N` link in the PR body may also name
+        /// (#16539).
         #[arg(long = "issue-body-sha")]
         issue_body_sha: Vec<String>,
         /// Comment id (repeatable) the Judge re-read and confirmed is
