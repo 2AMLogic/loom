@@ -101,9 +101,7 @@ if [[ "${1:-}" == "api" ]]; then
       [[ -f "$D/issue-$n-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
       [[ -f "$D/issue-$n.json" ]] && { cat "$D/issue-$n.json"; exit 0; }
       echo '{"body":""}'; exit 0 ;;
-    # #16539: an issue in ANOTHER repository, which the PR body links as
-    # `OWNER/REPO#N` (the 2AMLogic/repo#888 shape: the work is tracked in
-    # owner/upstream, and the consumer has no issue of that number).
+    # #16539: a PR linking owner/upstream#42 reads the issue from owner/upstream.
     "GET repos/owner/upstream/issues/"*/comments)
       [[ -f "$D/foreign-comments-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
       if [[ -f "$D/foreign-comments.json" ]]; then cat "$D/foreign-comments.json"; else echo '[]'; fi; exit 0 ;;
@@ -564,9 +562,8 @@ check "unreadable PR/issue state fails closed: exit 7" 7 "$RC"
 rm -f "$STUB_DIR/issue-50-read-fail"
 
 echo "== #16539: a linked issue in ANOTHER repository is checked there =="
-# The 2AMLogic/repo#888 shape: the work is tracked in another repository's issue
-# (`Part of owner/upstream#42`) while the consumer has its own issue 42 with a
-# DIFFERENT body, so which repository was read is observable from the hashes.
+# The PR links owner/upstream#42. The consumer's issue 42 has a different body,
+# so its hash identifies a read from the wrong repository.
 FOREIGN_BODY="the design as tracked upstream"
 FOREIGN_HASH="$(printf %s "$FOREIGN_BODY" | sha256sum | cut -d' ' -f1)"
 LOCAL_BODY="the consumer's own design"
@@ -579,7 +576,7 @@ edits_for() { grep -cxF "$1" "$STUB_DIR/edits-queries.log" 2>/dev/null || true; 
 echo '{"body":"Tracked as owner/upstream#42 (child of owner/upstream#7)\n\nPart of owner/upstream#42"}' > "$STUB_DIR/issue-16539.json"
 state "[]" loom:review-requested loom:reviewing
 pv 16539 approved "$HEAD" --body "Approved: covered by the new tests." --review-started "$PAST_T"
-check "foreign-only link, no hash: exit 0 (the consumer has no issue 16495 to 404 on)" 0 "$RC"
+check "foreign-only link, no hash: exit 0" 0 "$RC"
 check "foreign-only link: posted" 16539 "$POSTED"
 check "foreign body read through its own REST path" 1 "$(reads "repos/owner/upstream/issues/42")"
 check "foreign comments read through its own REST path" 1 "$(reads "repos/owner/upstream/issues/42/comments")"
@@ -631,7 +628,7 @@ check "hash-only qualified reference: posted" 16544 "$POSTED"
 check "hash-only qualified reference read upstream's body" 1 "$(reads "repos/owner/upstream/issues/42")"
 check "hash-only qualified reference read upstream's comments" 1 "$(reads "repos/owner/upstream/issues/42/comments")"
 
-for bad in "owner#42=$FOREIGN_HASH" "owner/upstream/other#42=$FOREIGN_HASH" "owner/upstream#x=$FOREIGN_HASH" "owner/upstream#42"; do
+for bad in "owner#42=$FOREIGN_HASH" "owner/example-org/tool#42=$FOREIGN_HASH" "owner/upstream#x=$FOREIGN_HASH" "owner/upstream#42"; do
   state "[]" loom:review-requested loom:reviewing
   pv 16545 approved "$HEAD" --body "Approved: covered by the new tests." --review-started "$PAST_T" --issue-body-sha "$bad"
   check "malformed qualified key '$bad': exit 7" 7 "$RC"

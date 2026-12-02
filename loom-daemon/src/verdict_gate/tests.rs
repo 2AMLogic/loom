@@ -967,7 +967,7 @@ fn qualified_links_name_another_repository() {
         repo: Some(repo.to_string()),
         number,
     };
-    // The 2AMLogic/repo#888 body: the qualified link is the tracked issue.
+    // Only the explicit "Part of" link identifies the tracked issue.
     let body = "Tracked as 2AMLogic/loom#16495 (child of 2AMLogic/loom#16466; ...)\n\nPart of 2AMLogic/loom#16495";
     assert_eq!(closing_issues(body), vec![foreign("2AMLogic/loom", 16495)]);
     // Every closing / contribution phrase takes the qualified form.
@@ -1082,7 +1082,7 @@ fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
         number,
     };
     let sha = |arg: &str| parse_issue_body_sha(arg).unwrap();
-    let pr_repo = "2AMLogic/repo";
+    let pr_repo = "owner/repo";
 
     // The live shape: a foreign-only link, no hash — still a target.
     let body = "Tracked as 2AMLogic/loom#16495\n\nPart of 2AMLogic/loom#16495";
@@ -1118,13 +1118,8 @@ fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
     );
     // The same target in a link and a flag — bare or self-qualified, any case —
     // is one snapshot, and the flag's hash rides on it.
-    let body = "Closes #5\nPart of 2AMLogic/Repo#5\nContributes to 2amlogic/REPO#5";
-    for key in [
-        "5=abc",
-        "#5=abc",
-        "2AMLogic/Repo#5=abc",
-        "2amlogic/repo#5=abc",
-    ] {
+    let body = "Closes #5\nPart of Owner/Repo#5\nContributes to owner/REPO#5";
+    for key in ["5=abc", "#5=abc", "Owner/Repo#5=abc", "owner/repo#5=abc"] {
         assert_eq!(
             linked_targets(body, &[sha(key)], pr_repo),
             vec![(local(5), Some("abc".to_string()))],
@@ -1133,8 +1128,8 @@ fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
     }
     // A repository that merely looks like the PR's is another one.
     assert_eq!(
-        linked_targets("Part of 2AMLogic/repo-x#5", &[], pr_repo),
-        vec![(foreign("2AMLogic/repo-x", 5), None)]
+        linked_targets("Part of owner/repo-x#5", &[], pr_repo),
+        vec![(foreign("owner/repo-x", 5), None)]
     );
     assert_eq!(linked_targets(body, &[], pr_repo), vec![(local(5), None)]);
     let hashes = [sha("org/upstream#5=u"), sha("ORG/Upstream#5=u")];
