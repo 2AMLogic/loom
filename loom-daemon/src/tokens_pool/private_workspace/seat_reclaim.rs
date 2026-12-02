@@ -1715,17 +1715,17 @@ pub(crate) fn schedule_with_for_test(
 }
 
 /// Whether the host-wide cooldown suppresses a pass at `now`. Pure: the
-/// decision the report's `skipped` reason is built from.
+/// decision the report's `skipped` reason is built from. The window and its
+/// wording are the shared [`crate::host_wide_cooldown::deferred_reason`]; the
+/// `last_run_at` it is handed stays under the [`WalkState`] lock, so the
+/// single-flight admission and the cooldown recording stay one step.
 #[must_use]
 pub fn cooldown_skip(
     last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     min_interval_secs: u64,
 ) -> Option<String> {
-    let last = last?;
-    let since = (now - last).num_seconds();
-    (since >= 0 && since < i64::try_from(min_interval_secs).unwrap_or(i64::MAX))
-        .then(|| format!("a pass ran {since}s ago (cooldown {min_interval_secs}s)"))
+    crate::host_wide_cooldown::deferred_reason(last, now, min_interval_secs)
 }
 
 #[cfg(test)]
