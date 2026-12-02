@@ -231,12 +231,15 @@ impl SweepRegistry {
     /// writes, with a comment that names the failure class. A
     /// `memory-ceiling` class (#16273) carries the ceiling and the peak after
     /// its name (`step_end::run_of`) and gets the body that explains them:
-    /// the attempt did real work, it did not fail fast. Only the remedy
-    /// sentence branches (#16359): a scope `describe()` renders as
-    /// `MemoryMax=none` has no ceiling to raise — the host's OOM killer took
-    /// the attempt — so that park points at setting a ceiling or easing the
-    /// host's memory pressure instead; any other detail, including an empty
-    /// or malformed one, keeps the capped wording.
+    /// the attempt did real work, it did not fail fast. The remedy sentence
+    /// branches (#16359): a scope `describe()` renders as `MemoryMax=none`
+    /// has no ceiling to raise — the host's OOM killer took the attempt — so
+    /// that park points at setting a ceiling or easing the host's memory
+    /// pressure instead. The uncapped path branches the opening and
+    /// explanatory clauses as well (#16413), so the comment never says the
+    /// step was killed at a scope ceiling nor that the work hits a `MemoryMax`
+    /// the scope did not have; any other detail, including an empty or
+    /// malformed one, keeps the capped wording.
     fn apply_fast_fail_park_label(&self, issue: u32, count: u32, class: &str) {
         let lookup = super::step_outcome_notice::attempt_lookup_note();
         let hold_note = super::quarantine::no_progress_hold_note(issue);
@@ -248,17 +251,26 @@ impl SweepRegistry {
             .map(|detail| detail.trim_start_matches([':', ' ']))
         {
             Some(detail) => {
-                let remedy = if detail.starts_with(NO_MEMORY_MAX_DETAIL) {
-                    "This scope had no `MemoryMax`, so the host's OOM killer took the attempt, \
-                     not a scope ceiling: set a ceiling (`autonomous.agentMemoryMax`) or reduce \
-                     the host's memory pressure,"
+                let uncapped = detail.starts_with(NO_MEMORY_MAX_DETAIL);
+                let (killed, why, remedy) = if uncapped {
+                    (
+                        "was killed (its agent scope had no memory ceiling, so the host's \
+                         OOM killer took it)",
+                        "the same work on the same host runs into the same memory pressure",
+                        "This scope had no `MemoryMax`, so the host's OOM killer took the attempt, \
+                         not a scope ceiling: set a ceiling (`autonomous.agentMemoryMax`) or reduce \
+                         the host's memory pressure,",
+                    )
                 } else {
-                    "Raise the ceiling (`LOOM_SWEEP_MEMORY_MAX`, or `autonomous.agentMemoryMax`)"
+                    (
+                        "was killed at its agent scope's memory ceiling",
+                        "the same work in the same scope hits the same `MemoryMax`",
+                        "Raise the ceiling (`LOOM_SWEEP_MEMORY_MAX`, or `autonomous.agentMemoryMax`)",
+                    )
                 };
                 format!(
-                    "{marker}: this issue's Builder step was killed at its agent scope's memory \
-                     ceiling {count} times in a row ({detail}) — the same work in the same scope hits \
-                     the same `MemoryMax`, so the dispatch backoff (#4485) parked it instead of \
+                    "{marker}: this issue's Builder step {killed} {count} times in a row \
+                     ({detail}) — {why}, so the dispatch backoff (#4485) parked it instead of \
                      retrying it into the same kill (#16273). {remedy} and clear the park \
                      with `loom-daemon quarantine clear {issue}`, or wait for the {ttl}s TTL — both \
                      release the in-memory pause AND restore `loom:issue`.{lookup}{hold_note}{escalation}",
