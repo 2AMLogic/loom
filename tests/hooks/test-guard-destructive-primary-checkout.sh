@@ -116,6 +116,37 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: deny names worktree.sh and the toggle: $PC_OUT"
 fi
 
+# --- #16475: the scanner feeds awk the shell's newline-separated keyword and
+# builtin list. BSD awk (macOS) refuses a newline in a `-v` value, so that list
+# must not travel by `-v`: an awk with exactly that refusal has to see the deny.
+mkdir -p "$PC_REGISTRY_DIR/strict-awk"
+PC_REAL_AWK="$(command -v awk)"
+cat >"$PC_REGISTRY_DIR/strict-awk/awk" <<EOF
+#!/usr/bin/env bash
+want=0
+for arg in "\$@"; do
+    if [[ "\$want" -eq 1 || "\$arg" == -v*=* ]]; then
+        val="\${arg#*=}"
+        if [[ "\$val" == *\$'\n'* ]]; then
+            echo "awk: newline in string \${val}... at source line 1" >&2
+            exit 2
+        fi
+    fi
+    want=0
+    [[ "\$arg" == -v ]] && want=1
+done
+exec "$PC_REAL_AWK" "\$@"
+EOF
+chmod +x "$PC_REGISTRY_DIR/strict-awk/awk"
+TOTAL=$((TOTAL + 1))
+PC_OUT=$(make_input "git commit -m x" "$PC_REPO" \
+    | env "$AGENT" "PATH=$PC_REGISTRY_DIR/strict-awk:$PATH" "$GUARD" 2>&1) || true
+if echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS): $PC_OUT"
+fi
+
 # --- DENY (#15505): the mutation inside a LIVE command substitution ---
 # `$( ... )` and backticks run their body as a command, in a subshell that has
 # the parent's cwd, wherever they sit. Single-quoted literals below need no

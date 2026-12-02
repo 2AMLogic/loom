@@ -5313,7 +5313,10 @@ primary_checkout_document_only() {
 # Decode words once while their quotes are available. Consecutive literal
 # assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
+    # #16475: the newline-separated keyword/builtin list travels in the
+    # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
+    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
+        awk -v startcwd="$2" -v home="$HOME" \
         "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
@@ -5994,6 +5997,7 @@ resolve_primary_mutations() {
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
+        shell_words = ENVIRON["PCM_SHELL_WORDS"]
         PCM_MAXD = 8
         TCTX = startcwd     # the context of the command text itself
         PCM_LCTX = startcwd # the context at the start of the current list
