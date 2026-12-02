@@ -904,6 +904,8 @@ fn prune_stale_pulls(disk_dir: Option<&Path>, now: SystemTime) {
 /// The `(etag, body)` pair to present for `key`: the hot layer, else a
 /// read-through of the disk entry (promoted into memory).
 fn cached_entry(key: &str, disk: Option<&Path>) -> Option<CacheEntry> {
+    // audited (#16431): the arm only returns; the cache is re-locked after this expression
+    #[allow(clippy::significant_drop_in_scrutinee)]
     if let Some(entry) = cache().lock().ok()?.get(key).cloned() {
         return Some(entry);
     }
