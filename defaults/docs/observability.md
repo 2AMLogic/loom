@@ -812,7 +812,9 @@ A `workspace_halted` row names its cause on `loom.queue.halt_cause` (#9673):
 the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`,
 `gate_pending`, `token_pool`, `preflight_advisory`, `drain`,
 `write_scope` (#9548), `ci_billing`, `install_incompatible`, `daemon_too_old`,
-`maintain_only`, `weight_zero` (`breaker` and `disk_reservation` were removed
+`maintain_only`, `weight_zero`, `link_root_missing` (#16408: the checkout is
+a linked install whose link root is missing on this host) (`breaker` and
+`disk_reservation` were removed
 by #12406) — so
 "which hold is this repo under" is filterable straight from the span, no
 join needed. The attribute is absent on a cause-less legacy row (a

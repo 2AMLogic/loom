@@ -377,20 +377,13 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::Instant as StdInstant;
+
+    use crate::exec_test_support::write_executable;
 
     fn write_config(root: &Path, contents: &str) {
         fs::create_dir_all(root.join(".loom")).unwrap();
         fs::write(root.join(".loom").join("config.json"), contents).unwrap();
-    }
-
-    fn write_executable_script(path: &Path, body: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
     }
 
     /// Hermetic against ambient `LOOM_AUTONOMY_MARKER` (#6538): a real
@@ -555,11 +548,11 @@ mod tests {
     #[test]
     fn test_resolve_heal_script_prefers_installed_over_source() {
         let tmp = tempfile::tempdir().unwrap();
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
             "#!/bin/sh\nexit 0\n",
         );
-        write_executable_script(
+        write_executable(
             &tmp.path().join("defaults/scripts/cli/loom-daemon-start.sh"),
             "#!/bin/sh\nexit 1\n",
         );
@@ -572,7 +565,7 @@ mod tests {
     #[test]
     fn test_resolve_heal_script_falls_back_to_source() {
         let tmp = tempfile::tempdir().unwrap();
-        write_executable_script(
+        write_executable(
             &tmp.path().join("defaults/scripts/cli/loom-daemon-start.sh"),
             "#!/bin/sh\nexit 0\n",
         );
@@ -628,7 +621,7 @@ mod tests {
         let socket = tmp.path().join("loom-daemon.sock");
         std::env::set_var("LOOM_SOCKET_PATH", &socket);
         fs::write(tmp.path().join("autonomy-desired"), "started_at=x\n").unwrap();
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
             "#!/bin/sh\n[ \"$1\" = \"--heal-watchdog-only\" ] || exit 9\nexit 0\n",
         );
@@ -645,7 +638,7 @@ mod tests {
         let socket = tmp.path().join("loom-daemon.sock");
         std::env::set_var("LOOM_SOCKET_PATH", &socket);
         fs::write(tmp.path().join("autonomy-desired"), "started_at=x\n").unwrap();
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
             "#!/bin/sh\necho boom >&2\nexit 3\n",
         );
@@ -666,9 +659,9 @@ mod tests {
         std::env::set_var("LOOM_SOCKET_PATH", &socket);
         fs::write(tmp.path().join("autonomy-desired"), "started_at=x\n").unwrap();
         let pidfile = tmp.path().join("grandchild.pid");
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
-            &format!(
+            format!(
                 "#!/bin/sh\n/bin/sleep 120 & echo $! > '{}'\nexec /bin/sleep 120\n",
                 pidfile.display()
             ),
@@ -726,9 +719,9 @@ mod tests {
         let socket = tmp.path().join("loom-daemon.sock");
         std::env::set_var("LOOM_SOCKET_PATH", &socket);
         let sentinel = tmp.path().join("ran.sentinel");
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
-            &format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
         );
         let outcome = run_pass(tmp.path(), Duration::from_secs(5));
         std::env::remove_var("LOOM_SOCKET_PATH");
@@ -749,9 +742,9 @@ mod tests {
         std::env::set_var("LOOM_SOCKET_PATH", &socket);
         fs::write(tmp.path().join("autonomy-desired"), "started_at=x\n").unwrap();
         let sentinel = tmp.path().join("ran.sentinel");
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
-            &format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
         );
 
         let handle = spawn_watchdog_provisioning_guard_task(
@@ -778,9 +771,9 @@ mod tests {
         crate::host_optout::write_at(&crate::host_optout::disabled_path(&marker), "r", "w")
             .unwrap();
         let ran = tmp.path().join("ran");
-        write_executable_script(
+        write_executable(
             &tmp.path().join(".loom/scripts/cli/loom-daemon-start.sh"),
-            &format!("#!/bin/sh\ntouch {}\n", ran.display()),
+            format!("#!/bin/sh\ntouch {}\n", ran.display()),
         );
         let out = run_pass_with_marker(tmp.path(), Duration::from_secs(5), &marker);
         assert!(matches!(out, HealPassOutcome::HostDisabled));

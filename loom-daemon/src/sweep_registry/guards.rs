@@ -1184,6 +1184,8 @@ impl SweepRegistry {
             crate::forge_repo_facts::Lookup::Unavailable
             | crate::forge_repo_facts::Lookup::Legacy => {}
         }
+        // audited (#16431): the arm only returns; the gh call runs after the guard drops
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(cached) = self
             .owner_repo_cache
             .lock()
