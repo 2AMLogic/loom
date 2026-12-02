@@ -124,6 +124,11 @@ impl TickTiming<'_> {
     }
 }
 
+/// The token that distinguishes the watchdog's stall line from every other
+/// `work_finder:` line. Those all mean the loop is alive; this one means it is
+/// not, so `health`'s log-corroboration probe must skip it (#16434).
+pub const STALL_LINE_MARKER: &str = " stalled host_id=";
+
 /// The watchdog's ERROR line for a tick that started and never completed
 /// (#16434). It names the tick and its age so an operator can pair it with the
 /// tick's `start` line.
@@ -223,6 +228,19 @@ pub fn log(report: &TickReport, t: &TickLine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stall_line_carries_the_marker_health_skips() {
+        let stall = super::super::tick_watchdog::Stall {
+            tick: 17,
+            age: std::time::Duration::from_secs(1200),
+            budget: std::time::Duration::from_secs(90),
+            factor: 3,
+            allowance: std::time::Duration::from_secs(900),
+        };
+        let line = stall_line("host-a", Uuid::nil(), &stall);
+        assert!(line.contains(STALL_LINE_MARKER), "{line}");
+    }
 
     #[test]
     fn the_tick_line_names_the_cap() {

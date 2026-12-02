@@ -155,6 +155,7 @@ mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
+pub use tick_line::STALL_LINE_MARKER;
 mod tick_report;
 mod tick_summary;
 mod tick_watchdog;
