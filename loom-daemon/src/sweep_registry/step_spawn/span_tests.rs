@@ -6,7 +6,7 @@
 use super::*;
 use crate::observability::lifecycle::roll_interruption::{note_stopped, RollDisposition};
 use crate::sweep_registry::test_support::fixture_registry;
-use crate::sweep_registry::{SweepInfo, SweepKind, SweepState};
+use crate::sweep_registry::{SweepInfo, SweepKind};
 use crate::telemetry::trace::{
     journal::Journal, store::TraceStore, SpanName, SpanRecord, SpanStatus,
 };
@@ -170,23 +170,14 @@ fn insert_step(reg: &mut SweepRegistry, item: u32, role: StepRole, pid: u32) -> 
     reg.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Step { item, role },
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_step_log_path(item, role),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
             model: Some("opus".into()),
             effort: Some("high".into()),
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Step { item, role },
+                pid,
+                reg.compute_step_log_path(item, role),
+            )
         },
     );
     sweep_id

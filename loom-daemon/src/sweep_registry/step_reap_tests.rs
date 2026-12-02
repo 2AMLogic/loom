@@ -13,25 +13,12 @@ fn insert_step(reg: &mut SweepRegistry, item: u32, role: StepRole, pid: u32) -> 
     let sweep_id = format!("step-{role}-{item}-1");
     reg.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Step { item, role },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Step { item, role },
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_step_log_path(item, role),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-        },
+            reg.compute_step_log_path(item, role),
+        ),
     );
     sweep_id
 }
