@@ -30,8 +30,12 @@ struct Fake {
     blobs: Vec<(String, String)>,
     /// `(path, sha)` whose text or blob read fails.
     fail_reads: Vec<(String, String)>,
-    /// Upstream paths whose blob read fails.
+    /// Upstream paths whose blob or text read fails.
     upstream_fail: Vec<String>,
+    /// `(path, text)` of a file at the tag upstream; a path not listed is absent.
+    upstream_texts: Vec<(String, String)>,
+    /// `(path, sha, mode)` of a tree entry in the PR's repo; a pair not listed is absent.
+    modes: Vec<(String, String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -68,6 +72,8 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
+            upstream_texts: Vec::new(),
+            modes: Vec::new(),
         }
     }
 }
@@ -132,6 +138,26 @@ impl Source for Fake {
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
     }
+    fn upstream_text(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .upstream_texts
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone()))
+    }
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .modes
+            .iter()
+            .find(|(p, s, _)| p == path && s == sha)
+            .map(|(_, _, m)| m.clone()))
+    }
 }
 
 fn why(v: &Verdict) -> &str {
@@ -158,6 +184,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
 }
@@ -238,6 +265,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     // One byte of difference still holds.
@@ -280,6 +308,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     let mut f = repo_skills();
@@ -424,6 +453,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     let fx = Fx::new(Checks::Green, Ok(()));
@@ -452,7 +482,7 @@ fn prose(comment: &str) -> &str {
 fn the_record_comment_without_settings_json_keeps_its_wording() {
     let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
     assert_eq!(
-        record_comment("v1.2.3", HEAD, &record, false, None),
+        record_comment("v1.2.3", HEAD, &record, false, None, &[]),
         "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
          (gate_paths_included=false, files=1).\n\n\
          Every changed file is byte-identical to its `defaults/` counterpart at the tag \
@@ -478,12 +508,12 @@ fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_cop
         vec![settings.clone()],
     ] {
         assert_eq!(
-            prose(&record_comment("v1.2.3", HEAD, &record, false, None)),
+            prose(&record_comment("v1.2.3", HEAD, &record, false, None, &[])),
             expected,
             "{record:?}"
         );
     }
-    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false, None);
+    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false, None, &[]);
     assert!(comment.contains("files=2).\n\n"), "{comment}");
     assert!(
         comment.ends_with("```\n.claude/settings.json: s1\n.loom/hooks/guard-x.sh: b1\n```\n"),
@@ -509,7 +539,7 @@ fn the_record_comment_names_the_install_metadata_as_admitted_on_its_version_not_
              by blob compare. The daemon merges this resync PR itself through `merge-pr.sh`; no \
              Judge or Champion decision applies to a byte-copy of a tag."
         );
-        let comment = record_comment("v1.2.3", HEAD, &record, false, Some(kind));
+        let comment = record_comment("v1.2.3", HEAD, &record, false, Some(kind), &[]);
         assert_eq!(prose(&comment), expected, "{kind:?}");
         // Never blob-compared, so never in the record.
         assert!(comment.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"), "{comment}");
@@ -532,7 +562,7 @@ fn the_record_comment_lists_settings_json_and_the_install_metadata_together() {
                     version, not by blob compare. The daemon merges this resync PR itself through \
                     `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.";
     assert_eq!(
-        prose(&record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom))),
+        prose(&record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom), &[])),
         expected
     );
 }
@@ -881,6 +911,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
             ],
             gate_paths_included: false,
             meta_admitted: Some(Kind::Loom),
+            retired_removed: Vec::new(),
         }
     );
     // Champion's non-strict proof skips it as an ordinary file, not on the
@@ -981,7 +1012,10 @@ fn a_resync_that_left_the_install_metadata_alone_gets_an_unscoped_record_comment
         (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
         (".loom/docs/readme.md".to_string(), "b2".to_string()),
     ];
-    assert_eq!(fx.comments.borrow()[0], record_comment("v1.2.3", HEAD, &record, false, None));
+    assert_eq!(
+        fx.comments.borrow()[0],
+        record_comment("v1.2.3", HEAD, &record, false, None, &[])
+    );
 }
 
 /// The exact file list of 2AMLogic/fasterhenry#253 (a real
@@ -1092,6 +1126,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
             ],
             gate_paths_included: true,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
 }
@@ -1165,6 +1200,7 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
         record,
         gate_paths_included: false,
         meta_admitted: None,
+        retired_removed: Vec::new(),
     };
     assert_eq!(evaluate_strict(&f, 1), eligible(record));
     // The non-strict proof byte-checks only the kept set (#13668).
@@ -1207,8 +1243,44 @@ fn a_removed_or_renamed_single_file_surface_holds_strict() {
             .find(|x| x.filename == ".loom/pricing.json")
             .expect("pricing.json in the list");
         pricing.status = status.to_string();
-        assert_eq!(why(&evaluate_strict(&f, 1)), format!(".loom/pricing.json is {status}"));
+        // A rename holds on its status, and a removal holds too: nothing
+        // retires the file, the tag's list being absent (#16535).
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            if status == "removed" {
+                format!("{RETIRED_LIST} is absent at v1.2.3")
+            } else {
+                format!(".loom/pricing.json is {status}")
+            }
+        );
     }
+    // Listed at the tag, a surface is held by its differently named source
+    // while that is still under `defaults/`, and admitted once it is gone and
+    // the base held a regular file: the counterpart check goes through the
+    // same map as the byte compare.
+    let readme = ".loom/README.md";
+    let mut f = single_file_pr();
+    f.files
+        .as_mut()
+        .expect("files")
+        .retain(|x| x.filename != readme);
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(readme, "r0", "removed"));
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), format!("{readme}\n"))];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{readme} is removed but defaults/.loom-README.md still exists at v1.2.3")
+    );
+    f.upstream.retain(|(p, _)| p != "defaults/.loom-README.md");
+    f.modes = vec![(readme.to_string(), BASE.to_string(), "100644".to_string())];
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, record, .. }
+            if retired_removed == vec![readme.to_string()]
+                && !record.iter().any(|(p, _)| p == readme)
+    ));
 }
 
 #[test]
@@ -1269,7 +1341,9 @@ fn gate_renames_unmapped_and_outside_files_still_take_the_lane() {
         file(".agents/skills/loom-judge/SKILL.md", "g3", "modified"),
     ]);
     f.changed = 3;
-    assert!(lane_reason(&f).contains("is removed"));
+    // Strict: a removed gate path is refused as such, never as a retirement
+    // (#16535); the non-strict proof holds it on its status as before.
+    assert!(lane_reason(&f).contains(".loom/roles/judge.md is a removed merge-gate path"));
     assert!(why(&evaluate(&f, 1)).contains("is removed"));
     let mut f = gate_pr();
     f.files = Ok(vec![
@@ -1367,6 +1441,330 @@ fn a_refused_merge_keeps_a_loom_pr_the_daemon_did_not_add() {
     fx.present = vec!["loom:pr".to_string()];
     assert_eq!(land(&Fake::ok(), &fx, 1).word(), "handed-to-lane");
     assert!(fx.labels.borrow().is_empty(), "{:?}", fx.labels.borrow());
+}
+
+/// A retirement `defaults/.loom-retired.list` names: `commands/loom/<f>` is
+/// how the installer reports `.claude/commands/loom/<f>` (#3372 retired this
+/// one), the form the proof matches a removed installed path against.
+const RETIRED: &str = ".claude/commands/loom/loom-iteration.md";
+const RETIRED_UP: &str = "defaults/.claude/commands/loom/loom-iteration.md";
+
+/// The tag's `defaults/.loom-retired.list`: the command above and the Judge
+/// fan-out scaffold #12709 retired (a `judge` name under `scripts/experiments/`
+/// and a `judge` test under `scripts/tests/`), none of it under `defaults/`
+/// at the tag.
+const RETIRED_AT_TAG: &str = "commands/loom/loom-iteration.md\n\
+     scripts/experiments/judge-fanout-corpus-runner.sh\n\
+     scripts/tests/test-judge-fanout-experiment.sh\n";
+
+/// A strict Loom resync with the kept-set file, an ordinary file, and the
+/// retirement of `RETIRED`: named at the tag, gone from `defaults/` there, a
+/// regular file at the PR base.
+fn retired_removal_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(RETIRED, "r0", "removed"));
+    f.changed = 3;
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), RETIRED_AT_TAG.to_string())];
+    f.modes = vec![(RETIRED.to_string(), BASE.to_string(), "100644".to_string())];
+    f
+}
+
+#[test]
+fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byte_copy() {
+    let f = retired_removal_pr();
+    let record = vec![
+        (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+        (".loom/docs/readme.md".to_string(), "b2".to_string()),
+    ];
+    let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
+        tag: "v1.2.3".to_string(),
+        head: HEAD.to_string(),
+        record: record.clone(),
+        gate_paths_included: false,
+        meta_admitted: None,
+        retired_removed,
+    };
+    assert_eq!(evaluate_strict(&f, 1), eligible(vec![RETIRED.to_string()]));
+    // The non-strict proof skips a non-kept-set removal as an ordinary file
+    // and admits nothing: the field is the strict proof's alone, and its
+    // record is the kept-set file alone, as ever.
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+            gate_paths_included: false,
+            meta_admitted: None,
+            retired_removed: Vec::new(),
+        }
+    );
+    // The daemon lands it, and the record comment excepts the removal from
+    // the byte-identical claim instead of vouching for it.
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comments = fx.comments.borrow();
+    assert!(comments[0].contains(
+        "Every changed file except `.claude/commands/loom/loom-iteration.md` is byte-identical"
+    ));
+    assert!(comments[0].contains(
+        "`.claude/commands/loom/loom-iteration.md` is a removal, not a byte-copy: \
+         `defaults/.loom-retired.list` at the tag names it, it has no `defaults/` counterpart \
+         there, and the PR base held a regular file at that path, so it is exactly what \
+         `resync-installed.sh` removes."
+    ));
+    assert!(comments[0].contains("files=2)"), "{}", comments[0]);
+    assert!(!comments[0].contains("loom-iteration.md: "), "{}", comments[0]);
+}
+
+#[test]
+fn a_retired_judge_test_lands_but_a_retired_judge_gate_removal_keeps_the_human_hold() {
+    // `.loom/scripts/tests/` decides nothing at merge time (#13486), so the
+    // retired `judge` test is an ordinary removal, executable at the base.
+    let test = ".loom/scripts/tests/test-judge-fanout-experiment.sh";
+    let mut f = retired_removal_pr();
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(test, "r1", "removed"));
+    f.changed = 4;
+    f.modes
+        .push((test.to_string(), BASE.to_string(), "100755".to_string()));
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { gate_paths_included: false, retired_removed, .. }
+            if retired_removed == vec![RETIRED.to_string(), test.to_string()]
+    ));
+    // The retired `scripts/experiments/judge-*` scaffold matches `*judge*`
+    // outside it: a gate cannot vouch for its own removal (#12945), so it is
+    // refused although the list names it and nothing is upstream.
+    let gate = ".loom/scripts/experiments/judge-fanout-corpus-runner.sh";
+    let mut g = retired_removal_pr();
+    g.files
+        .as_mut()
+        .expect("files")
+        .push(file(gate, "r2", "removed"));
+    g.changed = 4;
+    g.modes
+        .push((gate.to_string(), BASE.to_string(), "100644".to_string()));
+    assert_eq!(why(&evaluate_strict(&g, 1)), format!("{gate} is a removed merge-gate path"));
+    assert!(lane_reason(&g).contains("is a removed merge-gate path"));
+}
+
+#[test]
+fn a_removal_the_retired_list_does_not_name_or_cannot_be_read_holds() {
+    // Unlisted: a hand deletion.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2] = file(".loom/scripts/other.sh", "r0", "removed");
+    f.modes = vec![(".loom/scripts/other.sh".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(".loom/scripts/other.sh is removed but not named in {RETIRED_LIST} at v1.2.3")
+    );
+    assert!(lane_reason(&f).contains("not named in"));
+    // Unreadable at the tag.
+    let mut f = retired_removal_pr();
+    f.upstream_fail.push(RETIRED_LIST.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_LIST} unreadable at v1.2.3: HTTP 502")
+    );
+    // Absent at the tag: nothing is retired, so nothing is admitted.
+    let mut f = retired_removal_pr();
+    f.upstream_texts.clear();
+    assert_eq!(why(&evaluate_strict(&f, 1)), format!("{RETIRED_LIST} is absent at v1.2.3"));
+    // A resync with no removal never reads the list.
+    let mut f = Fake::ok();
+    f.upstream_fail.push(RETIRED_LIST.to_string());
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::Eligible { .. }));
+}
+
+#[test]
+fn a_removal_whose_counterpart_is_still_at_the_tag_or_unreadable_holds() {
+    let mut f = retired_removal_pr();
+    f.upstream.push((RETIRED_UP.to_string(), "r9".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but {RETIRED_UP} still exists at v1.2.3")
+    );
+    let mut f = retired_removal_pr();
+    f.upstream_fail.push(RETIRED_UP.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_UP} unreadable at v1.2.3: HTTP 502")
+    );
+    // A path with no `defaults/` mapping is not one the installer retires,
+    // whatever the list says: it would not have been removed.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2] = file(".claude/settings.json", "r0", "removed");
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), ".claude/settings.json\n".to_string())];
+    f.modes = vec![(".claude/settings.json".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        ".claude/settings.json is removed but is not a mapped payload path"
+    );
+}
+
+#[test]
+fn a_removal_whose_base_file_is_not_verifiably_regular_holds() {
+    // The installer skips a symlink (`[[ -L "$dst" ]]`), keeping a consumer's
+    // link to a retired file: a PR deleting one is a hand removal. A
+    // submodule and a directory are not files it removes either.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_removal_pr();
+        f.modes[0].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{RETIRED} is removed but the PR base has mode {mode}, not a regular file")
+        );
+    }
+    let mut f = retired_removal_pr();
+    f.modes[0].2 = "120000".to_string();
+    assert!(lane_reason(&f).contains("mode 120000, not a regular file"));
+    // Absent at the base, unreadable at the base, and no base reported.
+    let mut f = retired_removal_pr();
+    f.modes.clear();
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but absent at the PR base")
+    );
+    let mut f = retired_removal_pr();
+    f.fail_reads.push((RETIRED.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} unreadable at the PR base: HTTP 502")
+    );
+    let mut f = retired_removal_pr();
+    f.base = String::new();
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but the PR base is unreadable")
+    );
+}
+
+#[test]
+fn a_rename_is_never_a_retirement_and_a_pin_or_another_kind_keeps_the_hold() {
+    // A retired removal beside a renamed file: the rename holds the PR.
+    let mut f = retired_removal_pr();
+    let mut renamed = file(".loom/docs/new.md", "r1", "renamed");
+    renamed.previous_filename = Some(".loom/docs/old.md".to_string());
+    f.files.as_mut().expect("files").push(renamed);
+    f.changed = 4;
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/docs/new.md is renamed");
+    // A removed path that still reports a previous filename is a rename.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2].previous_filename =
+        Some(".claude/commands/loom/old.md".to_string());
+    assert_eq!(why(&evaluate_strict(&f, 1)), format!("{RETIRED} is renamed"));
+    // The installer honors a pin before it removes (#5981), so the proof
+    // refuses the deletion as it refuses any pinned path.
+    let mut f = retired_removal_pr();
+    f.ignore = Ok(vec!["commands/loom/loom-iteration.md".to_string()]);
+    assert!(lane_reason(&f).contains("pinned in .loom/resync-ignore"));
+    // The Repo Skills kind admits no removal.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".claude/skills/repo/hooks/guard-y.sh",
+        "r1",
+        "removed",
+    )]);
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".claude/skills/repo/hooks/guard-y.sh is removed");
+    // A kept-set file removed while its counterpart is still at the tag is
+    // no retirement; gone from the tag and retired-listed, it is admitted
+    // like any other (the tag is the review point, r7-q33) and stays out of
+    // the record; the non-strict proof still holds it as before.
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(".loom/hooks/guard-x.sh", "b1", "removed"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), "hooks/guard-x.sh\n".to_string())];
+    f.modes = vec![(".loom/hooks/guard-x.sh".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        ".loom/hooks/guard-x.sh is removed but defaults/hooks/guard-x.sh still exists at v1.2.3"
+    );
+    f.upstream.retain(|(p, _)| p != "defaults/hooks/guard-x.sh");
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, record, .. }
+            if retired_removed == vec![".loom/hooks/guard-x.sh".to_string()]
+                && record == vec![(".loom/docs/readme.md".to_string(), "b2".to_string())]
+    ));
+    assert_eq!(why(&evaluate(&f, 1)), ".loom/hooks/guard-x.sh is removed");
+}
+
+#[test]
+fn the_record_comment_names_retired_removals_as_removals_not_blob_copies() {
+    let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
+    let removed = vec![
+        ".loom/scripts/a.sh".to_string(),
+        ".loom/scripts/b.sh".to_string(),
+        RETIRED.to_string(),
+    ];
+    let comment = record_comment("v1.2.3", HEAD, &record, false, None, &removed);
+    assert!(
+        comment.starts_with(
+            "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
+         (gate_paths_included=false, files=1).\n\n\
+         Every changed file except `.loom/scripts/a.sh`, `.loom/scripts/b.sh` and \
+         `.claude/commands/loom/loom-iteration.md` is byte-identical to its `defaults/` \
+         counterpart at the tag (blob SHA), and checks are green on this head. \
+         `.loom/scripts/a.sh`, `.loom/scripts/b.sh` and `.claude/commands/loom/loom-iteration.md` \
+         are removals, not byte-copies: `defaults/.loom-retired.list` at the tag names each, none \
+         has a `defaults/` counterpart there, and the PR base held a regular file at each path, \
+         so each is exactly what `resync-installed.sh` removes. The daemon merges"
+        ),
+        "{comment}"
+    );
+    // Beside the install metadata every exception is listed once, and the
+    // record itself still carries only blob copies.
+    let both = record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom), &removed[..1]);
+    assert!(both.contains(
+        "except `.loom/install-metadata.json` and `.loom/scripts/a.sh` is byte-identical"
+    ));
+    assert!(both.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"));
+}
+
+/// The real `defaults/.loom-retired.list` parses as the installer reads it
+/// and names the retirements of #16535, so the fixture above is made of real
+/// entries; and the proof matches an installed path against the
+/// report-relative entry the way `resync_pr_scope`'s `_resync_hit` does.
+#[test]
+fn the_real_retired_list_names_the_issue_retirements_in_the_form_the_proof_matches() {
+    let entries = retired_entries(include_str!("../../../../defaults/.loom-retired.list"));
+    assert!(!entries.is_empty());
+    assert!(entries
+        .iter()
+        .all(|e| !e.is_empty() && !e.contains('#') && e.as_str() == e.trim()));
+    for (rel, installed) in [
+        ("commands/loom/loom-iteration.md", ".claude/commands/loom/loom-iteration.md"),
+        (
+            "scripts/experiments/judge-fanout-corpus-runner.sh",
+            ".loom/scripts/experiments/judge-fanout-corpus-runner.sh",
+        ),
+        (
+            "scripts/tests/test-judge-fanout-experiment.sh",
+            ".loom/scripts/tests/test-judge-fanout-experiment.sh",
+        ),
+    ] {
+        assert!(entries.iter().any(|e| e == rel), "{rel}");
+        assert!(listed(&entries, installed), "{installed}");
+        // A mapped payload path: the proof can ask whether a `defaults/`
+        // counterpart is still at the tag.
+        assert!(strict_upstream_path(installed).is_some(), "{installed}");
+    }
+    assert!(!listed(&entries, ".claude/commands/loom/sweep.md"));
+    assert!(!listed(&entries, ".loom/scripts/tests/test-judge-fanout-experiment.sh.bak"));
+    // Comments, surrounding whitespace, blank lines and a leading "./" go the
+    // way `remove_retired_files` strips them.
+    assert_eq!(
+        retired_entries("# c\n  a/b.sh  # why\n./c.md\n\n"),
+        vec!["a/b.sh".to_string(), "c.md".to_string()]
+    );
 }
 
 /// `KEPT_SET` is a copy of Champion's hardcoded `KEPT_SET_PATTERNS` (still

@@ -159,10 +159,18 @@ impl Source for Gh<'_> {
     }
 
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
-        let v = self.json(
+        let got = self.json(
             "resync_waiver.upstream_blob",
             &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
-        )?;
+        );
+        // Absent is `None`, as the trait promises and the other reads already
+        // do: a retirement's counterpart is *expected* to be gone (#16535),
+        // and for an added or modified file the caller refuses it all the same.
+        let v = match got {
+            Ok(v) => v,
+            Err(e) if e.contains("404") || e.contains("Not Found") => return Ok(None),
+            Err(e) => return Err(e),
+        };
         Ok((v["type"].as_str() == Some("file"))
             .then(|| v["sha"].as_str().map(str::to_string))
             .flatten())
@@ -200,6 +208,75 @@ impl Source for Gh<'_> {
             Err(e) => Err(e),
         }
     }
+
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.upstream_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent is a list with nothing retired; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read from `git/trees`, never from `contents`: the latter follows a
+    /// symlink and reports it as a `file` (`.loom/docs/*.md` in this very
+    /// repo), which is the one case this read exists to tell apart. The
+    /// commit's own tree is the root; each directory on the way down is one
+    /// listing, so a removal costs `1 + depth` small reads.
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let mut parts = path.split('/');
+        let name = parts
+            .next_back()
+            .filter(|n| !n.is_empty())
+            .ok_or("empty path")?;
+        let mut tree = sha.to_string();
+        for dir in parts {
+            let listing = self
+                .json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))?;
+            match tree_entry(&listing, dir)? {
+                Some(e) if e["type"] == "tree" => {
+                    tree = e["sha"]
+                        .as_str()
+                        .ok_or("tree entry without sha")?
+                        .to_string();
+                }
+                // A file or symlink where a directory was expected.
+                Some(_) => return Ok(None),
+                None => return Ok(None),
+            }
+        }
+        let listing =
+            self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))?;
+        match tree_entry(&listing, name)? {
+            None => Ok(None),
+            Some(e) => Ok(Some(
+                e["mode"]
+                    .as_str()
+                    .ok_or("tree entry without mode")?
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+/// One entry of a `git/trees` listing by path; `None` when no entry has it.
+/// A listing without a `tree` array is `Err`: the proof must not read a
+/// malformed answer as absence.
+fn tree_entry<'a>(listing: &'a Value, path: &str) -> Result<Option<&'a Value>, String> {
+    let entries = listing["tree"]
+        .as_array()
+        .ok_or("tree listing without entries")?;
+    Ok(entries.iter().find(|e| e["path"] == path))
 }
 
 impl Landing for Gh<'_> {
@@ -332,7 +409,9 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 /// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
 /// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
-/// comment or merge is written.
+/// comment or merge is written. A removal the strict proof admits
+/// (#16535) is printed as `RESYNC_WAIVER_REMOVED=<path>`, never as a record
+/// line: it is byte-identical to nothing.
 pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
     let root = std::env::current_dir().unwrap_or_default();
     let nwo = match repo {
@@ -377,6 +456,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             tag,
             record,
             gate_paths_included,
+            retired_removed,
             ..
         } => {
             println!("RESYNC_WAIVER=ELIGIBLE");
@@ -384,6 +464,9 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             println!("RESYNC_WAIVER_GATE_PATHS_INCLUDED={gate_paths_included}");
             for (path, sha) in record {
                 println!("RESYNC_WAIVER_RECORD={path}: {sha}");
+            }
+            for path in retired_removed {
+                println!("RESYNC_WAIVER_REMOVED={path}");
             }
             0
         }
