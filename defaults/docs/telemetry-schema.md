@@ -2597,7 +2597,11 @@ native-harness launch uses its model profile's optional `billing` field
 (`subscription` | `api` | `local`, e.g. `zai-flash` is the flat-rate z.ai
 coding plan) and, when absent, treats a profile that reads a provider
 credential as metered (`api`/`api-key`) and a credential-less one as
-`unknown`. An LLM-gateway route is always `api`/`api-key`. Usage spans copy
+`unknown`. An LLM-gateway route (#9473) is a routing change, not a billing
+class: the declaration above is read first, so a profile that declares
+`subscription` stays `subscription`/`api-key` through the gateway (#16194,
+reversing #10749's "always `api`/`api-key`"), and only an undeclared or
+non-`subscription` profile falls back to `api`/`api-key`. Usage spans copy
 the class from the launch's `loom.runtime.run` span (role ticks: from the
 launch record's `llmBilling`/`llmCredentialKind`, else the runtime), and only
 when that launch is established — otherwise they say `unknown`:
@@ -2618,7 +2622,9 @@ Count `unknown` separately — never as `api` nor as `subscription`. Only this
 closed vocabulary and the profile name are emitted by these three attributes:
 no key value or token path. (The account name rides its own key,
 [`llm.account`](#pool-seat-15291-15418).) Sum metered spend per day with
-`llm.billing = api` grouped by `llm.provider.profile`.
+`llm.billing = api` grouped by `llm.provider.profile`; a gateway-routed
+profile that declares `subscription` is counted there as `subscription`,
+not `api` (#16194).
 
 A trace can hold both scopes for one `loom.sweep_id`. **Total per `loom.sweep_id` from its
 `execution` spans when present, else from the sum of its `attempt` spans —
