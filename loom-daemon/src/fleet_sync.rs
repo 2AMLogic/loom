@@ -57,7 +57,7 @@
 //!   ([`resolve_startup_timeout`]), because the `gh` child it shells out to has
 //!   no timeout of its own. A failure or a timeout is recorded and boot
 //!   continues.
-//! - **The roster stays fail-closed.** [`roster_pass`] loads under
+//! - **The roster stays fail-closed.** `roster_half` loads under
 //!   [`Policy::FailClosed`]: the snapshot must have been confirmed current by
 //!   the forge in this pass (a `304` counts), there is no cached fallback, and
 //!   a both-flags (`fleet: true` + `firewall: true`) record is a hard error for
@@ -510,28 +510,9 @@ impl RosterPass {
     }
 }
 
-/// Diff the store's roster against `registered`, fail-closed.
-///
-/// Unlike [`config_pass`] this **can** fail: `Policy::FailClosed` means the
-/// snapshot must have been confirmed current by the forge in this very pass,
-/// with no cached fallback — the roster carries the fleet's firewall inputs, so
-/// an unconfirmable roster is an error, never a stale answer.
-#[allow(clippy::too_many_arguments)] // pure decision seam: each arg is a distinct injected evidence source, matching the convention in claim_reconciliation.rs
-pub fn roster_pass(
-    transport: &dyn Transport,
-    cache_dir: &Path,
-    location: &StoreLocation,
-    home: &Path,
-    registered: &[Registered],
-    normalize: &dyn Fn(&Path) -> PathBuf,
-    is_cloned: &dyn Fn(&Path) -> bool,
-    now: DateTime<Utc>,
-) -> Result<Plan> {
-    let loaded = fetch::load(transport, cache_dir, location, Policy::FailClosed, now)?;
-    plan_snapshot(&loaded.snapshot, home, registered, normalize, is_cloned)
-}
-
-/// [`roster_pass`] on an already-loaded fail-closed snapshot.
+/// The roster [`Plan`] for an already-loaded snapshot. The caller loads it
+/// fail-closed ([`fetch::load`] with [`Policy::FailClosed`]), as the timer's
+/// `roster_half` does, so one snapshot drives both planning and cloning.
 fn plan_snapshot(
     snapshot: &fetch::Snapshot,
     home: &Path,
@@ -542,19 +523,6 @@ fn plan_snapshot(
     let parsed = roster::from_snapshot(snapshot, home)?
         .ok_or_else(|| anyhow!(roster::missing_message(snapshot)))?;
     Ok(roster::plan(&parsed, registered, normalize, is_cloned))
-}
-
-/// Turn a [`Plan`] into a [`RosterPass`], applying it through `apply` when
-/// `auto_apply` is set, and never cloning: a missing clone is counted
-/// unapplied. `apply` is a seam so tests never touch a real registry;
-/// production passes [`apply_change`]. The timer clones through
-/// [`roster_clone::summarize`] instead (#11218).
-pub fn summarize_roster(
-    plan: &Plan,
-    auto_apply: bool,
-    apply: &mut dyn FnMut(&Change) -> Result<()>,
-) -> RosterPass {
-    roster_clone::summarize(plan, auto_apply, &roster_clone::Clones::off(), apply)
 }
 
 /// Apply one planned change to the machine-level workspace registry at
