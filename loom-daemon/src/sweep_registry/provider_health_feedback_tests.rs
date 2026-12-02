@@ -41,23 +41,14 @@ fn insert_codex_entry_with_prefixed_log(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640,
             token_name: token.to_string(),
             runtime: "codex".into(),
-            runtime_source: None,
-            log_path: log_path.clone(),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                2_147_483_640,
+                log_path.clone(),
+            )
         },
     );
     std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
@@ -563,23 +554,9 @@ fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
         registry.entries.insert(
             sweep_id.clone(),
             SweepInfo {
-                pgid: None,
-                sweep_id: sweep_id.clone(),
-                kind,
-                pid: 2_147_483_640,
                 token_name: UNKNOWN_TOKEN_NAME.to_string(),
                 runtime: "opencode".into(),
-                runtime_source: None,
-                log_path,
-                idempotency_key: None,
-                started_at: Utc::now(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
+                ..SweepInfo::test_fixture(sweep_id.clone(), kind, 2_147_483_640, log_path)
             },
         );
     };

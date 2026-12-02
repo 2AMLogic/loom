@@ -1,7 +1,7 @@
 //! Launch-time bindings are binary-owned; no edit to global harness configuration.
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 pub mod install;
 pub mod reap;
@@ -303,10 +303,12 @@ pub(super) fn write_binding(path: &Path, content: &str) -> Result<()> {
     if fs::read_to_string(path).ok().as_deref() == Some(content) {
         return Ok(());
     }
-    let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().context("binding has no parent")?)?;
-    temp.write_all(content.as_bytes())?;
-    temp.persist(path)?;
+    path.parent().context("binding has no parent")?;
+    crate::fs_util::write_atomic_in_existing_dir(
+        path,
+        content.as_bytes(),
+        crate::fs_util::AtomicOpts::default(),
+    )?;
     Ok(())
 }
 
