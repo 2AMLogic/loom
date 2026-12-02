@@ -66,6 +66,7 @@ app_perm_negatives=(
     "secondary_rate_limit:You have exceeded a secondary rate limit. Please retry your request again later."
     "auth_401:HTTP 401: Bad credentials"
     "not_found:HTTP 404: Not Found"
+    "graphql_repo_mismatch:GRAPHQL: COULD NOT RESOLVE TO A REPOSITORY WITH THE NAME 'X/Y'. (repository)"
     "plain_403:HTTP 403: Must have admin rights to Repository."
     "validation:HTTP 422: Validation Failed"
 )

@@ -17,8 +17,72 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-02
+
+- **PR #16451**: feat(agy): count usage from the recorded stream-json result event
+- **PR #16450**: fix(fast-fail-park): stop an uncapped MemoryMax park from claiming the scope had a ceiling
+- **PR #16449**: fix: anchor the metered-backstop marker read at line start
+- **PR #16448**: chore(harness): track latest CLIs — codex 0.172.0→0.173.0
+- **PR #16447**: fix(observability): copy the launched model onto role_attempt at the journal's close
+- **PR #16446**: test: consolidate hand-rolled env restore guards onto EnvGuard
+- **PR #16445**: fix: never resync or hold a linked consumer in fleet-sync
+- **Issue #16444** (closed): Consolidate hand-rolled test env guards onto env_test_support::EnvGuard
+- **PR #16443**: feat(work-finder): add blocked-tick watchdog that logs a stalled tick at ERROR
+- **PR #16441**: fix(loom-daemon): deny clippy::significant_drop_in_scrutinee and allow the 17 audited-safe sites
+- **PR #16440**: fix(observability): wait out ETXTBSY at spawn_child; fold 3 fixture writers
+- **PR #16439**: test: pin that dispatch sets no LOOM_WORKTREE_PATH for agy's gate
+- **PR #16438**: fix(guide): forbid hand-rendering the plan body and typing receipts
+- **PR #16437**: fix: keep a declared subscription billing class through the LLM gateway
+- **Issue #16436** (closed): Guide: nothing stops a tick hand-rendering the WORK_PLAN region via guide work-plan-splice and hand-typing the WORK_PLAN check line through a bare gh pr create
+- **Issue #16434** (closed): Work finder: report a tick that never completes (blocked-thread watchdog)
+- **PR #16433**: docs: the linked-install link root is /opt/2amlogic
+- **Issue #16431** (closed): Work finder deadlocks on every host when a no-change hold stands at an unchanged head: hold_release locks the CI cache twice
+- **PR #16429**: fix: take the npm registry off the warm guarded OpenCode start path
+- **PR #16425**: test: make count_unlaunched flag non-launcher hook entries
+- **PR #16424**: feat: hold dispatch for a linked consumer whose link root is missing
+- **PR #16423**: fix: read a role tick's metered-backstop marker off its own invocation, not the per-role log
+- **Issue #16422** (closed): metered-backstop marker reader matches LOOM_RUNTIME_PREFERENCE mid-line, so an agent transcript echoing the marker can bill a subscription tick as api
+- **Issue #16414** (closed): test-provision-hooks: count_unlaunched helper always returns 0 (jq indexes the command string), making its assertions vacuous
+- **Issue #16413** (closed): memory-ceiling park body still says the scope 'hits the same MemoryMax' on the uncapped path
+- **PR #16409**: fix(fast-fail-park): MemoryMax=none park says set a ceiling, not raise
+- **Issue #16408** (closed): Linked install mode: hold host-runtime dispatch for a consumer whose link root is missing on the host
+- **PR #16406**: perf: run shellcheck in parallel via xargs and add PR concurrency to shell-lint
+- **PR #16405**: fix: key role-tick usage attribution on the tick's own invocation
+- **Issue #16403** (closed): tick_llm_billing reads the metered-backstop marker off the whole per-role log, so a static-path Claude tick can inherit an earlier tick's api billing
+- **Issue #16392** (closed): Linked install mode: fleet-sync linked state (no resync commits, no hold misfire)
+- **PR #16383**: fix: scope the resync waiver record's byte-identical claim past the install metadata
+- **Issue #16377** (closed): OpenCode bootstrap blocks on an npm-registry round-trip for the guard plugin on every start: 77 s to over 300 s when the registry stalls
+- **Issue #16375** (closed): loom-daemon lib tests: three more private fake-binary fixture writers not audited for the ETXTBSY exec path
+- **PR #16370**: docs(design): state the lib-test-shrink CI shard check as k/N, not k/5
+- **PR #16364**: docs(dispatch): document that Selection::prepare derives its ForgeNeed from the job kind alone
+- **Issue #16363** (closed): docs/design/loom-daemon-lib-test-shrink.md still tells a future PR to confirm "all 5 legs"
+- **Issue #16359** (closed): memory-ceiling park comment advises raising a ceiling that does not exist when MemoryMax=none
+- **PR #16357**: fix: pair each passed-over writer dir with its own credential
+- **Issue #16345** (closed): Resync waiver merge comment also overstates the install-metadata file: strict mode admits it without a blob compare
+- **Issue #16329** (closed): forge_check_branch: route is_ancestor_of's git exec through proc_exec::output after #16289 lands
+- **Issue #16317** (closed): Shell Script Linting runs shellcheck single-threaded over every script (212 s): run it in parallel
+- **Issue #16307** (closed): loom.runtime.usage on a role tick or step carries a model (and a profile) from another concurrent OpenCode session in the same workspace
+- **PR #16289**: fix(forge_check): wait out ETXTBSY at the branch and claim fake-git exec sites
+- **Issue #16269** (closed): loom-daemon lib tests: fake-binary spawns fail intermittently with ETXTBSY (Text file busy) on ZFS-backed /tmp worker hosts
+- **Issue #16194** (closed): telemetry: a declared-subscription profile routed through the LLM gateway is stamped llm.billing=api
+- **Issue #15338** (closed): dispatch::Selection::prepare has no callers and derives ForgeNeed from the job kind alone
+- **Issue #15124** (closed): roles draw --explain: passedOver can pair the wrong credential with a directory; daemon-reference contradicts of_role on Judge
+
 ### 2026-12-01
 
+- **PR #16432**: fix(hold-release): release the CI cache lock before a miss stores its read
+- **PR #16407**: fix(prompts): raise the role follow-up filing bar and account for sweep backlog growth
+- **PR #16401**: docs: specify linked install mode layout and agents decision
+- **PR #16395**: fix: exempt whole-item "out-of-band: none" declaration from AC verification gate
+- **Issue #16389** (closed): Linked install mode: layout doc, layout_version and agents decision
+- **PR #16384**: feat: spend a Codex reset credit via accounts reset-credit consume
+- **Issue #16379** (closed): Sweep backlog grows from role-filed follow-ups: raise the bar for Judge/Builder/Curator follow-up issues
+- **PR #16362**: ci: read .loom from main in the optional merge-group-check template
+- **Issue #16348** (closed): accounts: command to spend a Codex rate-limit reset credit through app-server
+- **Issue #16283** (closed): docs: update merge-queue-ci.md residual-limits prose (and optional template) after #16281
+- **PR #16235**: fix: read Gitea's X-Total-Count from a dumped header block, not curl's 7.84-only write-out
+- **Issue #16160** (closed): Decision: Antigravity (agy) terms of use for automated runs on a business API key
+- **Issue #15161** (closed): Gitea reads use curl's %header{} write-out, which needs curl >= 7.84
 - **PR #16381**: docs(resync): state the manifest prune's third condition as "not staged" and pin it with tests
 - **PR #16374**: fix(native_readiness): wait out ETXTBSY at the probe tests' fake-CLI re-run exec site
 - **PR #16352**: test: add black-box suite for scripts/ci-result-gate.sh

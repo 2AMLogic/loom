@@ -247,3 +247,11 @@ scripts/tests/test-guide-unblock-merged-blocker.sh
 scripts/tests/test-merge-pr-auto-reconcile.sh
 scripts/tests/test-merge-pr-closed-issue-cleanup.sh
 scripts/tests/test-merge-pr-feature-branch-close.sh
+
+# #16113 (2026-12-02) — the wrong-repo GH_CONFIG_DIR escalation ladder
+# (forge_gh_repo_safe and its helpers) was removed from
+# scripts/lib/forge-helpers.sh together with its self-referential suite: the
+# ladder's only caller, the tier-2.5 issue-body fetch, was deleted in #11665,
+# and #6722 fixed the underlying cross-owner dispatch bug in loom-daemon's
+# credential preflight.
+scripts/tests/test-repo-mismatch-fallback.sh
