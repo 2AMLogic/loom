@@ -30,7 +30,11 @@ else
     ROLE_DIR="$REPO_ROOT/defaults/.claude/commands/loom"
 fi
 BUILDER="$ROLE_DIR/builder.md"
-DOCS="$REPO_ROOT/defaults/docs"
+if [[ -d "$REPO_ROOT/.loom/docs" ]]; then
+    DOCS="$REPO_ROOT/.loom/docs"
+else
+    DOCS="$REPO_ROOT/defaults/docs"
+fi
 
 PASS=0; FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }

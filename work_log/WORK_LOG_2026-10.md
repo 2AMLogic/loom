@@ -2,6 +2,50 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-02
+
+- **PR #9977**: chore(accounts): re-enable the agent-3, robb and rjwalters Codex accounts
+- **Issue #9976** (closed): Re-enable the agent-3, robb and rjwalters Codex accounts in the committed registry
+- **PR #9965**: test(build-gate): pin stage-0 wiring; narrow the tool-absent sentinel from 127 to 78
+- **PR #9962**: chore: resync installed Loom surfaces
+- **PR #9960**: fix(observability): emit loom.role_attempt only for role ticks that launch
+- **PR #9959**: fix(observability): stamp loom.kind on every OTLP log record — the kind discriminator no producer emitted (#9881)
+- **PR #9956**: feat(ci-telemetry): per-test spans from nextest JUnit for the nextest-partition legs
+- **PR #9954**: fix(worktree): delegate worktree-return.sh's in-worktree predicate to loom-daemon worktree-check; retire the legacy scripts/worktree.sh fork
+- **PR #9948**: feat(eta): condition role-attempt dwell distributions on work actually done (#9420)
+- **PR #9947**: chore: resync installed Loom surfaces
+- **PR #9946**: feat(verdict): carry a verdict/hold across an equivalent head move (#9416)
+- **PR #9942**: fix(dep-recheck): an annotated Dependencies heading is still an active section (#9925)
+- **PR #9941**: feat(observability): fit the landed-size baseline — v1-2026-10-02 (#9934)
+- **PR #9937**: fix(daemon): make the step 2.75 noop-cooldown dispatch guard fleet-aware (#9928)
+- **PR #9933**: fix(install): stop splitting comma-bearing required-check names (#9926)
+- **PR #9932**: Remove dashboard/ (moved to 2AMLogic/loom-ui)
+- **Issue #9928** (closed): loom-daemon: issue #127 re-dispatched 4-5x in ~10 minutes despite unchanged repo state and noop-cooldown
+- **Issue #9926** (closed): Loom's setup-branch-protection.sh splits comma-bearing required-check names, which would block every merge
+- **Issue #9925** (closed): loom-daemon dep-recheck-fingerprint named-dependency: suffixed Dependencies heading silently reports VERDICT=clear
+- **Issue #9911** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #9881** (closed): observability: role_attempt successes stopped emitting AND sweep.outcome logs stopped landing (both ~2026-09-29) — the money/labor lens is dark
+- **Issue #9847** (closed): flaky test: an_equally_strong_proxy_mark_is_not_rewritten_by_the_exit_code_path fails when the two bad-mark writes straddle a wall-clock second
+- **PR #9744**: feat(merge-pr): combined-PR candidate preparation (#9688)
+- **Issue #9738** (closed): Flaky test (possible product bug): an_equally_strong_proxy_mark_is_not_rewritten fails across a wall-clock second boundary
+- **Issue #9688** (closed): Champion: prepare combined PRs from approved consolidation plans (9063 later increment)
+- **Issue #9650** (closed): [eta] condition role-attempt dwell on work actually done (loom.attempt.worked)
+- **Issue #9502** (closed): merge-pr.sh does not invoke the Loom-Issue trailer warning, so a backticked or slug-less trailer is never flagged
+- **Issue #9497** (closed): loom-daemon: 3 tests fail when two `cargo test -p loom-daemon --lib` runs share a host (cross-process isolation)
+- **Issue #9494** (closed): Pin build-gate.sh's stage-0 wiring, and narrow check-structural.sh's 127-as-SKIP arm (follow-up to #9140)
+- **Issue #9485** (closed): Port worktree.sh 'worktree already exists' JSON emission to loom-daemon (PR #9484 shell-budget refusal)
+- **Issue #9482** (closed): PR #9481 rebase conflicts are structural, not mechanical — includes a silent duplicate-field bug from git's own auto-merge
+- **Issue #9460** (closed): cargo_target provision test fails on macOS: an unredirected <worktree>/target is provisioned one level deeper
+- **Issue #9456** (closed): ci-telemetry: per-test spans from nextest JUnit for the nextest-partition legs (remainder of #9089 proposal item 3)
+- **Issue #9438** (closed): loom-daemon: role-runner skip ticks emit loom.role_attempt spans — idle ~30ms ticks bury real attempts in fleet percentiles
+- **Issue #9425** (closed): worktree-return.sh (and legacy scripts/worktree.sh) carry the same constant-true in-worktree predicate #8195 slice 11 retired
+- **Issue #9420** (closed): [eta] condition role-attempt dwell distributions on work actually done (unconditioned p50 collapses to milliseconds)
+- **Issue #9416** (closed): Re-date heads re-invalidate verdicts and re-arm holds for identical trees (merge-churn tax)
+- **Issue #9394** (closed): Flaky: tokens_pool::private_workspace ambiguous_lease_is_durable... fails intermittently under a parallel lib-suite run
+- **Issue #9377** (closed): merge-pr.sh remediation names a daemon floor the host already exceeds (per-verb floor, per-subcommand dependency)
+- **Issue #9304** (closed): Guard telemetry: rm-scope-unresolved-var denies resolvable scratch-cleanup shapes (57 events)
+- **Issue #9104** (closed): Remove dashboard/ — it moved to 2AMLogic/loom-ui
+
 ### 2026-10-01
 
 - **PR #9918**: fix(role-runner): size PR-role width from last-known debt, not fresh-only (#9414)
