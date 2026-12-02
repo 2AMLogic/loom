@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T13:35:14Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T15:33:52Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,6 +51,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes *(held: champion merge-risk hold)*
 - **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login *(held: champion merge-risk hold)*
 - **#16508**: fix: verify dispatcher identity before deferring merge cleanup *(held: champion merge-risk hold)*
+- **#16536**: chore: move rusqlite functions/limits features to dev-dependencies *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -146,12 +147,7 @@ Issues currently being built (`loom:building`).
 - **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping)
 - **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup
-- **#16512**: Consolidate 10 remaining alerts, telemetry, observability, and native-tools atomic-write sites onto fs_util::write_atomic
-- **#16518**: Remove 9 superseded pub functions in loom-daemon kept alive only by tests
-- **#16519**: Share HTTP/1.1 request head, body, and chunked-framing parser between otlp/relay and egress_proxy
-- **#16520**: Reuse RoleRunnerConfig defaults in role-runner test fixtures
-- **#16521**: Remove dead config[doctor_cycles]/config[failure_class] seams in sweep_outcome_summary now the real fields exist
-- **#16523**: Consolidate 48 exhaustive SweepInfo test literals onto a cfg(test) fixture helper
+- **#16533**: Scope rusqlite functions and limits to loom-daemon tests
 
 ## PRs Awaiting Review
 
@@ -161,8 +157,6 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16525**: refactor: route 10 remaining atomic-write sites through fs_util::write_atomic
-- **#16526**: test: reuse RoleRunnerConfig::default() in role_runner test fixtures
 
 ## Approved (Awaiting Merge)
 
@@ -208,6 +202,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes — closes #16482 *(held: champion merge-risk hold)*
 - **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login — closes #16486 *(held: champion merge-risk hold)*
 - **#16508**: fix: verify dispatcher identity before deferring merge cleanup — closes #16507 *(held: champion merge-risk hold)*
+- **#16536**: chore: move rusqlite functions/limits features to dev-dependencies — closes #16533 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -358,7 +353,6 @@ Issues carrying `loom:curated`.
 - **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)* *(held)*
 - **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)* *(held)*
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
-- **#16521**: Remove dead config[doctor_cycles]/config[failure_class] seams in sweep_outcome_summary now the real fields exist *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -370,7 +364,6 @@ Issues carrying `loom:curated`.
 - **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
 - **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
 - **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(hermit)* *(held)*
-- **#16527**: Share the workspace setup for Builder and Judge draw tests *(hermit)*
 
 ## Epics
 
@@ -386,15 +379,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 39 |
+| Operator merge-risk holds | 40 |
 | Very important | 0 |
 | Important | 16 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 56 |
+| In Progress (`loom:building`) | 51 |
 | Held, no other bucket | 87 |
-| PRs awaiting review | 6 |
-| Approved PRs awaiting merge | 40 |
-| Curated | 146 |
-| Architect / Hermit proposals | 9 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 41 |
+| Curated | 145 |
+| Architect / Hermit proposals | 8 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
