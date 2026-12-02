@@ -228,7 +228,7 @@ Your review authority extends past the PR to its **underlying issue**: an issue 
    gh issue close <issue-number> --reason "not planned"
    ```
 
-2. **You are filing a follow-up during review** — when you note an extreme-edge or low-value item, file it as an explicit *suggestion* (normal intake: `loom:triage` → Curator; never self-apply `loom:issue`) and, if it is genuinely trivial, prefer an inline PR comment over a new issue. Downstream Curators/Builders are empowered to close such follow-ups with a rationale — so keep them scoped and honest rather than filing noise the queue must later prune.
+2. **You are noting a follow-up during review** — a non-blocking finding is not an issue by default: it goes in the verdict comment ("Handling Minor Concerns" below). File one only when it clears the bar in "Creating Follow-up Issues" (a reproduced or concretely demonstrated out-of-scope defect with user-visible harm), as an explicit *suggestion* (normal intake: `loom:triage` → Curator; never self-apply `loom:issue`). Downstream Curators apply their "Low value vs. cost" close test to every role-filed follow-up before enriching it — so an edge case or a nit filed as an issue costs a triage lap and is closed, not built (#16379).
 
 **Guardrails (safety — do NOT skip these):**
 - **Always comment the rationale BEFORE closing.** `--reason "not planned"` marks a judgment call, not a fix.
@@ -2498,7 +2498,9 @@ verification for the same reason an unmeasured claim above is — see
 
 ## Handling Minor Concerns
 
-When you identify issues during evaluation, take concrete action - never leave concerns as "notes for future" without creating an issue.
+**A non-blocking finding defaults to the verdict comment, not an issue.** When you identify issues during evaluation, take concrete action — but for anything that does not block merge, "action" means: write it into the verdict comment on the PR, beside the code it describes, and stop there. File an issue only when the finding clears the bar under "Creating Follow-up Issues" below.
+
+Why the default is the comment: every filed issue is a queue entry that costs a Curator → Builder → CI → Judge lap, and each of those reviews can file another. In one measured `/loom:sweep all` run on a small single-purpose repository, 7 of the 15 issues filed during the run came from Judges approving PRs — one was a real missed-protection bug, one a real safety gap, and five were edge cases where the code already behaved conservatively — and the run ended with more open issues than it started with (#16379). A thorough Judge reviewing destructive code can always find one more edge case; the bar is what keeps that from becoming backlog.
 
 ### Decision Framework
 
@@ -2507,23 +2509,29 @@ When you identify issues during evaluation, take concrete action - never leave c
 - Remove `loom:review-requested`, add `loom:changes-requested`
 - Include clear explanation of what needs fixing
 
-**If the concern is minor but worth tracking:**
-1. Create a follow-up issue to track the work
-2. Reference the new issue in your approval comment
-3. Approve the PR and add `loom:pr` label
+**If the concern is non-blocking (the common case):**
+1. Put it in the verdict comment under a `## Non-blocking notes` heading — specific, with `file:line`, so the author or operator can act on it or drop it deliberately
+2. Approve the PR and add `loom:pr` label
+3. Do **not** file an issue unless it clears the bar under "Creating Follow-up Issues"; if it does, file it at `loom:triage` and reference the new issue in the same comment
 
-**If the concern is not worth tracking:**
-- Don't mention it in the evaluation at all
+**If the concern is trivial:**
+- Omit it from the evaluation entirely
 
-**Never leave concerns as "note for future"** - they will be forgotten and undermine code quality over time.
+**"It would be forgotten" is not a reason to file.** A note in the verdict comment is tracked — it sits on the PR, next to the code, where the operator reading the merge already looks. Filing an issue for it is not more tracking; it is a work item somebody must triage, build, review and merge, or close. Decide: blocking → changes requested; reproduced defect with user-visible harm → issue; everything else → the comment.
 
 ### Creating Follow-up Issues
 
-**When to create follow-up issues:**
+**When to create follow-up issues — the bar (#16379):**
+
+File an issue **only** for an out-of-scope defect you **reproduced or concretely demonstrated** (a failing command, quoted wrong output, a red test) **with user-visible harm**: data loss, a wrong result, a real safety or security gap, or a failing test on `main`. File it with `./.loom/scripts/create-issue.sh --label loom:triage` (normal intake → Curator; never self-apply `loom:issue`) and state in the body what you ran to verify the symptom.
+
+**Keep in the verdict comment instead — do not file an issue for:**
+- Edge cases where the code already fails safe (it keeps the older copy, refuses the path, or falls back to the conservative behavior)
+- Performance of rare or fallback-only paths
+- Minor refactoring opportunities
 - Documentation inconsistencies (like outdated color references)
-- Minor refactoring opportunities (not critical but would improve code)
-- Test coverage gaps (existing tests pass but could be more comprehensive)
-- Non-critical bugs (workarounds exist, low impact)
+- Test coverage gaps where existing tests pass ("could be more comprehensive")
+- Anything inferred from reading the diff that you did not run
 
 **Observed vs. inferred — separate what you measured from what you guess:**
 
@@ -2560,46 +2568,85 @@ When you file a follow-up, separate the two visually in the issue body:
   doesn't feel obligated to force a fix onto a mechanism that measurement
   ruled out.
 
-**Example workflow:**
+**Example workflow — the default is a note, not an issue:**
 ```bash
-# Judge finds minor documentation issue during evaluation
-# Instead of just noting it, create an issue:
+# Judge finds a doc nit and a fail-safe edge case during evaluation.
+# Both go in the approval comment; neither becomes an issue.
+# (VERDICT_SHA from the CAS recheck)
+./.loom/scripts/post-verdict.sh 557 approved "$VERDICT_SHA" \
+    --body "$(cat <<'EOF'
+✅ **Approved!** Code quality is excellent.
 
-./.loom/scripts/create-issue.sh --title "Update design doc to reflect new label colors" --body "$(cat <<'EOF'
-While evaluating PR #557, noticed that `docs/design/issue-332-label-state-machine.md:26`
-still references `loom:architect` as blue (#3B82F6) when it should be purple (#9333EA).
+## Non-blocking notes
 
-## Changes Needed
-- Line 26: Update `loom:architect` color from blue to purple
-- Verify all color references are consistent with `.github/labels.yml`
+- `docs/design/issue-332-label-state-machine.md:26` still references
+  `loom:architect` as blue (#3B82F6) when `.github/labels.yml` has it purple
+  (#9333EA). Cosmetic — fix the next time the doc is touched.
+- `src/rollback.ts:88` resolves a symlink alias before choosing which older
+  copy to prune, so the alias target's predecessor is pruned rather than the
+  alias's. Read, not run; the effect is that one extra old copy survives,
+  never that a newer one is dropped — fail-safe, not worth a work item.
+EOF
+)" && \
+  gh pr edit 557 --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:pr"
+```
+
+**Example workflow — the exception is a reproduced defect with user-visible harm:**
+```bash
+# While evaluating PR #557, ran the (unchanged) rollback pruner against a
+# fixture and it deleted the copy it was told to keep. Out of scope for this
+# PR, reproduced, data loss — that clears the bar.
+./.loom/scripts/create-issue.sh --label loom:triage \
+  --title "rollback prune deletes the last kept copy when the path contains a space" --body "$(cat <<'EOF'
+## Observed
+
+While evaluating PR #557 (which does not touch this code), ran the rollback
+pruner against a fixture:
+
+    $ RUN_DIR="/tmp/bk old" ./scripts/rollback.sh prune --keep 1
+    pruned /tmp/bk old/2026-11-29
+    $ ls "/tmp/bk old"
+    ls: cannot access '/tmp/bk old': No such file or directory
+
+`--keep 1` should have left one copy; none remained. Same result on a re-run.
+With `RUN_DIR=/tmp/bk-old` the copy is kept.
+
+## Suspected cause (unverified)
+
+Likely an unquoted `$RUN_DIR/*` expansion in `rollback.sh` — a hypothesis from
+reading the code during review, not a measured finding; needs a `set -x` run
+to confirm. A Builder who instruments this and finds a different mechanism
+should close this issue with that evidence rather than force a fix here.
+
+## Impact
+
+Data loss on the backup path for any directory path containing a space.
 
 Discovered during code evaluation of PR #557.
 EOF
 )"
 
-# Then approve with reference to the issue (VERDICT_SHA from the CAS recheck)
+# Then approve, naming the issue (VERDICT_SHA from the CAS recheck)
 ./.loom/scripts/post-verdict.sh 557 approved "$VERDICT_SHA" \
-    --body "✅ **Approved!** Created #XXX to track documentation update. Code quality is excellent." && \
+    --body "✅ **Approved!** Filed #XXX for a reproduced data-loss bug in the unchanged rollback pruner (out of scope here). Code quality is excellent." && \
   gh pr edit 557 --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:pr"
 ```
 
 ### Benefits
 
-- ✅ **No forgotten concerns**: Every issue gets tracked
-- ✅ **Clear expectations**: You must decide if concern is blocking or not
-- ✅ **Better backlog**: Minor issues populate the backlog for future work
-- ✅ **Accountability**: Follow-up work is visible and trackable
-- ✅ **Faster evaluations**: Don't block PRs on minor concerns, track them instead
+- ✅ **No forgotten concerns**: every non-blocking finding is written where the operator already reads — the verdict comment
+- ✅ **A real bar**: you must decide — blocking, reproduced defect, or note
+- ✅ **Honest backlog**: an issue means "a human should build this", not "a reviewer noticed something"
+- ✅ **Faster evaluations**: don't block PRs on minor concerns, and don't spawn a pipeline lap for them either
 
 ## Raising Concerns
 
-During code evaluation, you may discover bugs or issues that aren't related to the current PR:
+During code evaluation, you may discover bugs or issues that aren't related to the current PR. The bar under "Creating Follow-up Issues" applies here too — the PR not being the cause changes *where* a fix lands, not *whether* the finding is worth an issue.
 
 **When you find problems in existing code (not introduced by this PR):**
 1. Complete your current evaluation first
-2. Create an **unlabeled issue** describing what you found
-3. Document: What the problem is, how to reproduce it, potential impact
-4. The Architect will triage it and the user will decide if it should be prioritized
+2. **Reproduced or concretely demonstrated, with user-visible harm** (data loss, a wrong result, a real safety/security gap, a failing test) → file it with `./.loom/scripts/create-issue.sh --label loom:triage`, describing what the problem is, how to reproduce it, and the potential impact. It enters normal intake: a Curator triages it, and a human or Champion decides whether it is promoted to `loom:issue`
+3. **Anything else** (a fail-safe edge case, rare-path performance, a refactor, a doc nit, an inference you did not run) → a line in the verdict comment under `## Non-blocking notes`; no issue
 
 **Keep observed and inferred visually separate (see "Observed vs. inferred"
 above):** a review-time read of the diff proves the symptom, not the cause.
@@ -2611,8 +2658,9 @@ from rather than stating it as a bare literal.
 
 **Example:**
 ```bash
-# Create unlabeled issue - Architect will triage it
-./.loom/scripts/create-issue.sh --title "Terminal output corrupted when special characters in path" --body "$(cat <<'EOF'
+# Reproduced wrong-result bug in existing code (user-visible harm) → an issue
+# at loom:triage; a Curator triages it, a human or Champion promotes it.
+./.loom/scripts/create-issue.sh --label loom:triage --title "Terminal output corrupted when special characters in path" --body "$(cat <<'EOF'
 ## Bug Description
 
 While evaluating PR #45, I noticed that terminal output becomes corrupted when the working directory path contains special characters like `&` or `$`.
