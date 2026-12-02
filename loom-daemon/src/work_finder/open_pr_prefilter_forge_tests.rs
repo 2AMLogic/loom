@@ -265,9 +265,7 @@ fn only_the_pull_read_answers() -> String {
 }
 
 fn write_executable(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_test_support::write_executable(path, script);
     if let Ok(f) = std::fs::File::open(path) {
         let _ = f.sync_all();
     }

@@ -137,6 +137,7 @@ pub fn halted_result(causes: &[HaltCause], billing_blocked: bool) -> &'static st
             HaltCause::DaemonTooOld => "halted_daemon_too_old",
             HaltCause::MaintainOnly => "halted_maintain_only",
             HaltCause::WeightZero => "halted_weight_zero",
+            HaltCause::LinkRootMissing => "halted_link_root_missing",
         },
         _ => "halted",
     }

@@ -382,6 +382,8 @@ impl FakeState {
         Ok(intended)
     }
     fn hold_if_racing_a_stop(&self) {
+        // test fake: the arm writes the hold file; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(profile) = self.hold_during_start.lock().unwrap().take() {
             session_hold::write_hold(&profile, session_hold::now_unix_ms()).unwrap();
         }
@@ -407,6 +409,8 @@ impl FakeState {
     fn read(&self, containers: &mut HashMap<String, ContainerState>) {
         self.log("inspect");
         let n = self.count("inspect");
+        // test fake: the arm writes the hold file and edits locals; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some((at, profile)) = self.stop_on_inspect.lock().unwrap().clone() {
             if n == at {
                 session_hold::write_hold(&profile, session_hold::now_unix_ms()).unwrap();
@@ -419,6 +423,8 @@ impl FakeState {
     }
     /// The pass's one read: every container as a `docker inspect` object.
     fn snapshot(&self, registered: &[PathBuf]) -> Snapshot {
+        // test fake: the arm logs (self.calls) and returns; different mutex
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(error) = self.fail_inspect.lock().unwrap().clone() {
             self.log("inspect");
             return Snapshot::Unavailable(format!("docker ps failed: {error}"));
@@ -466,6 +472,8 @@ impl session_image::BundleProbe for Fake {}
 
 impl ContainerRunner for Fake {
     fn inspect(&self, container: &str) -> Result<Option<ContainerState>> {
+        // test fake: the arm logs (self.calls) and bails; different mutex
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(error) = self.fail_inspect.lock().unwrap().clone() {
             self.log("inspect");
             bail!("docker inspect {container} failed: {error}");

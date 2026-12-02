@@ -29,13 +29,12 @@
 //!
 //! # Session identification
 //!
-//! A sweep's or role tick's own OpenCode sessions are identified by
-//! `session.directory` (the working directory OpenCode was invoked from,
-//! matched against an explicit caller-supplied set — see
-//! [`crate::usage_source`] for how a sweep's set gains its worktree and a role
-//! tick's does not) plus the caller's own wall-clock window. That is the same
-//! two-part key [`crate::role_tick_telemetry`]'s Claude-transcript attribution
-//! already uses for a tick with no per-invocation id to key on.
+//! A sweep's own OpenCode sessions are identified by `session.directory` (the
+//! working directory OpenCode was invoked from, matched against an explicit
+//! caller-supplied set — see [`crate::usage_source`] for how a sweep's set
+//! gains its worktree) plus the caller's own wall-clock window. That is the
+//! same two-part key [`crate::role_tick_telemetry`]'s Claude-transcript
+//! attribution already uses for a tick with no per-invocation id to key on.
 //!
 //! The issue's own design note observes that a launch's native JSON event
 //! stream carries the exact `sessionID`s used, which is a *more* precise key
@@ -45,8 +44,11 @@
 //! and [`tokens_by_model_for_ids`] selects the rows by identity. This matters
 //! most where directory+window provably cannot separate work: two concurrent
 //! same-role steps dispatched in one workspace overlap in time by
-//! construction. Directory+window remains the key for consumers without a
-//! log to parse (a role tick, a backfill CLI run).
+//! construction. Directory+window remains the key for a sweep, for a step
+//! whose log named no id, and for the backfill CLI — but never for a **role
+//! tick** (Issue #16307): the store is host-wide, the key is not the tick's,
+//! and a tick that named no session id is read not at all rather than through
+//! a concurrent session at the same root.
 //!
 //! # Mapping to [`ModelUsageTotals`]
 //!

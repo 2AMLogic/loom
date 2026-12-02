@@ -877,14 +877,7 @@ fn the_abort_comment_records_the_adr_cause() {
 
 fn write_exec(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
+    crate::exec_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}"));
     path
 }
 
