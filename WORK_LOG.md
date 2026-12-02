@@ -19,6 +19,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **PR #16530**: refactor: share one HTTP/1.1 request framer between the OTLP relay and the egress proxy
+- **PR #16532**: refactor: read typed failure_class/doctor_cycles in sweep-outcomes summary
+- **PR #16534**: refactor: share the role-draw workspace setup across Builder and Judge draw tests
+- **PR #16529**: refactor: remove 9 superseded pub helpers in loom-daemon kept alive only by tests
+- **PR #16531**: test: consolidate SweepInfo test literals onto a cfg(test) fixture
+- **PR #16526**: test: reuse RoleRunnerConfig::default() in role_runner test fixtures
+- **PR #16525**: refactor: route 10 remaining atomic-write sites through fs_util::write_atomic
+- **Issue #16519** (closed): Share HTTP/1.1 request head, body, and chunked-framing parser between otlp/relay and egress_proxy
+- **Issue #16521** (closed): Remove dead config[doctor_cycles]/config[failure_class] seams in sweep_outcome_summary now the real fields exist
+- **Issue #16527** (closed): Share the workspace setup for Builder and Judge draw tests
+- **Issue #16518** (closed): Remove 9 superseded pub functions in loom-daemon kept alive only by tests
+- **Issue #16523** (closed): Consolidate 48 exhaustive SweepInfo test literals onto a cfg(test) fixture helper
+- **Issue #16520** (closed): Reuse RoleRunnerConfig defaults in role-runner test fixtures
+- **Issue #16512** (closed): Consolidate 10 remaining alerts, telemetry, observability, and native-tools atomic-write sites onto fs_util::write_atomic
 - **Issue #16515** (closed): Share remaining reclaim and tmpfs-warning cooldowns through host_wide_cooldown
 - **PR #16522**: refactor: move remaining reclaim cooldowns onto host_wide_cooldown
 - **Issue #16506** (closed): Share launchd domain resolution and bounded supervisor probes between daemon_install_state and restart_verify
