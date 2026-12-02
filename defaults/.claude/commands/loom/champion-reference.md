@@ -704,7 +704,7 @@ schema, the matcher, and the condition vocabulary.
 
 ### Edge Case 14: Follow-on Issue Creation
 
-Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For example, three TODOs added as parser fixtures are example inputs. When the linked issue is complete, leave them in the PR. A demonstrated failure that persists on the merged revision can enter triage after checking for existing coverage.
+Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For example, three TODOs added as parser fixtures are example inputs. When the linked issue is complete, leave them in the PR. For a demonstrated failure that persists on the merged revision, Step 5.5 checks existing coverage and uses `create-issue.sh` to file uncovered work in triage.
 
 ---
 
