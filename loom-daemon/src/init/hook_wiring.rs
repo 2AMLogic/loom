@@ -839,7 +839,7 @@ mod tests {
         };
         // The target carries a space, a quote and a backslash: the inline body
         // escapes it for JSON with parameter expansion alone.
-        let target = r#"/opt/agent-tools/loom/versions/0.20.68 "canary"\hooks"#;
+        let target = r#"/opt/2amlogic/loom/versions/0.20.68 "canary"\hooks"#;
         let linked = dir.path().join("linked");
         init(&linked);
         symlink(target, linked.join(".loom/hooks")).unwrap();
