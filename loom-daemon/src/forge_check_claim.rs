@@ -1098,7 +1098,7 @@ pub(crate) fn remote_branch_leg(git_bin: &Path, root: &Path, issue: u32) -> Bran
         .arg("origin")
         .arg(format!("feature/issue-{issue}"))
         .current_dir(root);
-    match cmd.output() {
+    match crate::proc_exec::output(&mut cmd) {
         Ok(out) => classify_ls_remote(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
         Err(_) => BranchLeg::ProbeFailed,
     }
@@ -1907,14 +1907,7 @@ mod tests {
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
-        }
+        crate::exec_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}"));
         path
     }
 
@@ -2418,5 +2411,30 @@ exit 1"#,
 
         let failing = write_exec(dir.path(), "git-fail.sh", "echo 'no network' >&2\nexit 128");
         assert_eq!(remote_branch_leg(&failing, dir.path(), 42), BranchLeg::ProbeFailed);
+    }
+
+    #[test]
+    fn remote_branch_leg_waits_out_a_fixture_still_open_for_writing() {
+        let dir = tempdir().unwrap();
+        let exists =
+            write_exec(dir.path(), "git-busy.sh", r#"echo "aef1c2 refs/heads/feature/issue-42""#);
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exists)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(writer);
+        });
+        crate::exec_test_support::reset_refused_execs();
+
+        let leg = remote_branch_leg(&exists, dir.path(), 42);
+        releaser.join().unwrap();
+
+        assert_eq!(leg, BranchLeg::Exists);
+        assert!(
+            crate::exec_test_support::take_refused_execs() >= 1,
+            "the exec was never refused, so no wait was exercised"
+        );
     }
 }
