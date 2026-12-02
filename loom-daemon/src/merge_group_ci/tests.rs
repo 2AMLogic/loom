@@ -285,6 +285,9 @@ fn shipped_group_check_template_pins_permissions_and_recheck_trigger() {
         "workflow_run:",
         "types: [completed]",
         "branches: ['gh-readonly-queue/**']",
+        // `.loom/` comes from the protected branch, not the commit being judged.
+        "ref: refs/heads/main",
+        "persist-credentials: false",
     ] {
         assert!(live.contains(&needed), "template lost `{needed}`");
     }

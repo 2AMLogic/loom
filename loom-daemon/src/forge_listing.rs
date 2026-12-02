@@ -794,6 +794,8 @@ fn observe_listing(target: &store::Target, body: &str, sent_at: i64) {
 /// into memory, so a steady-state `304` never re-reads or re-parses the file).
 /// Cheap to clone: the issues are shared behind an [`Arc`].
 fn cached_entry(key: &str, disk: Option<&Path>) -> Option<CacheEntry> {
+    // audited (#16431): the arm only returns; the cache is re-locked after this expression
+    #[allow(clippy::significant_drop_in_scrutinee)]
     if let Some(entry) = cache().lock().ok()?.get(key).cloned() {
         return Some(entry);
     }

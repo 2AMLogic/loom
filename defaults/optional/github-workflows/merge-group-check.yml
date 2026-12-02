@@ -8,12 +8,14 @@ name: Merge-queue group check
 # `statuses: write` token, NOT the `branches:` filter. A `workflow_run` runs in
 # base-repo, default-branch context, and its `branches:` filter matches the
 # triggering run's head branch, which a fork PR author names freely (a fork
-# branch `gh-readonly-queue/x` passes it). The job checks out that run's head and
-# `group-check` runs `forge.mergeQueue.statusCommand` from the checked-out
-# `.loom/config.json`, so a fork head must never reach it. The gate accepts a
-# `workflow_run` only when the CI run it reacts to was itself a `merge_group`
-# run of this repository (merge groups exist only in the base repo). Anything
-# else is skipped and posts nothing, which authorizes nothing (fail-closed).
+# branch `gh-readonly-queue/x` passes it). The job names that run's head as the
+# commit to judge, so a fork head must never reach it. `group-check` reads
+# `.loom/config.json` (including any `forge.mergeQueue.statusCommand`) from the
+# protected default branch (`refs/heads/main` in the checkout step below), not
+# from the commit it is judging. The gate accepts a `workflow_run` only when the
+# CI run it reacts to was itself a `merge_group` run of this repository (merge
+# groups exist only in the base repo). Anything else is skipped and posts
+# nothing, which authorizes nothing (fail-closed).
 #
 # This job must NOT wait for CI. `checks_requested` posts `pending` while the
 # required checks run, and the `workflow_run` trigger below posts the final status
@@ -61,13 +63,19 @@ jobs:
     steps:
       # `group-check` refuses to post a status unless it runs inside a checkout
       # that has `.loom/` and whose origin is this repository (write_scope, #9548).
-      # Sparse + depth 1 keeps it cheap; the default ref is the merge-group commit.
-      - name: Check out .loom
+      # Sparse + depth 1 keeps it cheap. The configuration that decides the
+      # authorization (trusted commenters, any statusCommand) is read from the
+      # protected default branch, never from the merge-group commit being judged:
+      # the group commit is named only as `--commit` below.
+      - name: Check out trusted .loom from main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Replace "main" if your merge-queue branch has another name. Keep
+          # `ref:`: on `merge_group` the checkout default is the merge-group commit.
+          ref: refs/heads/main
           sparse-checkout: .loom
           fetch-depth: 1
-          ref: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
       - name: Install loom-daemon
         env:
@@ -84,6 +92,9 @@ jobs:
           fi
           # Integrity only: the .sha256 comes from the same release and the
           # published .sig/.pem are not verified, so a pinned LOOM_VERSION is the guard.
+          # A fixed LOOM_VERSION can pin the digest too: record LOOM_SHA256 in the
+          # env above and check the asset against it, as 2AMLogic/loom's installed
+          # copy (.github/workflows/merge-group-check.yml) does.
           (cd "$RUNNER_TEMP" && sha256sum -c "$asset.sha256")
           install -m 0755 "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/loom-daemon"
 
@@ -93,6 +104,7 @@ jobs:
           # `checks: read` (above), which cover the queue, PR and check-run reads.
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GROUP_SHA: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
         run: |
           "$RUNNER_TEMP/loom-daemon" forge merge-queue group-check \
-            --commit "${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}" --repo "$GH_REPO"
+            --commit "$GROUP_SHA" --repo "$GH_REPO"

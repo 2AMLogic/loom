@@ -214,6 +214,8 @@ fn stalled_docker_discovery_delays_neither_sigterm_nor_unrelated_reads() {
     let (begin_tx, begin_rx) = mpsc::channel::<()>();
     let (finish_tx, finish_rx) = mpsc::channel();
     let canceller = thread::spawn(move || {
+        // test: the arms only destructure or panic; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         let (pid, kind, started_at) = match reg_a.lock().unwrap().begin_cancel(&target_a, GRACE) {
             Ok(BeginCancel::Signalled {
                 pid,

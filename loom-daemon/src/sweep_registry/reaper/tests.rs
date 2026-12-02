@@ -1559,6 +1559,8 @@ fn split_cancel_does_not_hold_lock_across_grace_window() {
     let reg_a = Arc::clone(&registry);
     let target_a = target.clone();
     let canceller = thread::spawn(move || {
+        // test: the arms only destructure or panic; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         let (pid, kind, started_at) = match reg_a
             .lock()
             .unwrap()

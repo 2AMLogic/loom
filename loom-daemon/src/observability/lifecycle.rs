@@ -1115,12 +1115,16 @@ pub fn finish_execution_observing(
     Some(saved.context)
 }
 
+/// Spawn `command` through `crate::proc_exec::spawn`, so in `--lib` test
+/// builds a `spawn_bin` script a sibling test thread is still writing is
+/// waited for (#15013) rather than reported here as a failed execution
+/// (#16375); production keeps the plain spawn.
 pub fn spawn_child(
     command: &mut Command,
     root: &Path,
     execution: &str,
 ) -> std::io::Result<std::process::Child> {
-    match command.spawn() {
+    match crate::proc_exec::spawn(command) {
         Ok(child) => {
             child_spawned(root, execution, child.id());
             Ok(child)
