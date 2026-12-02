@@ -65,7 +65,9 @@ assert_lacks "$SWEEP_BODY" 'add-label "loom:operator"' "never adds loom:operator
 assert_contains "$SWEEP_BODY" 'operator-decision apply' "the ask is a ranked decision"
 assert_contains "$SWEEP_BODY" 'loom:operator-decision:start' "one hold per decision: an existing decision is left alone"
 
-WORK=$(mktemp -d)
+# Canonical: on macOS mktemp answers under /var, a symlink to /private/var, and
+# the hermetic check below compares against what `readlink -f` resolves to.
+WORK="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/.loom/scripts"
 cat >"$WORK/.loom/scripts/post-comment.sh" <<'EOF'
