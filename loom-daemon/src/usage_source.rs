@@ -180,7 +180,26 @@ pub fn usage_runtime_fallback(labelled: Option<&str>, log_contents: &str) -> Opt
     if let Some(labelled) = labelled.map(str::trim).filter(|r| !r.is_empty()) {
         return Some(labelled.to_string());
     }
-    let resolved = crate::launch_record::last_resolved_runtime(log_contents)?;
+    resolved_usage_runtime(None, crate::launch_record::last_resolved_runtime(log_contents))
+}
+
+/// [`usage_runtime_fallback`]'s two guards over a runtime id the caller has
+/// already read off its launch's own output region (Issue #16307).
+///
+/// A role tick never opens its per-role log for this: that log is append-only
+/// across every invocation of the role, so its last marker can be an earlier
+/// tick's. The runner instead reads back the bytes this invocation appended
+/// after its own header (`role_tick_telemetry::LaunchOutput`), and the marker
+/// is taken from there — so a Claude tick that follows an OpenCode one reads
+/// `runtime=claude`, its own, and resolves to `None` exactly as before, while
+/// the earlier tick's `opencode` is never inherited. Guard 2 is unchanged: a
+/// value that selects no store but the Claude transcripts yields `None`.
+#[must_use]
+pub fn resolved_usage_runtime(labelled: Option<&str>, resolved: Option<String>) -> Option<String> {
+    if let Some(labelled) = labelled.map(str::trim).filter(|r| !r.is_empty()) {
+        return Some(labelled.to_string());
+    }
+    let resolved = resolved?;
     (UsageSource::for_runtime(Some(&resolved)) != UsageSource::ClaudeTranscripts)
         .then_some(resolved)
 }
@@ -237,8 +256,12 @@ pub fn sweep_usage_runtime_from_log(
         .or_else(|| sweep_usage_runtime(None, workspace_root, issue))
 }
 
-/// [`usage_runtime_fallback`] for a **role tick**, reading the marker out of
-/// the tick's own per-role log.
+/// [`usage_runtime_fallback`] against one log file's whole contents — the
+/// marker read for a dispatch log a caller names by path (Issue #14166).
+///
+/// Not a role tick's path (Issue #16307): a tick's marker is read off its own
+/// invocation's output via [`resolved_usage_runtime`], never off the whole
+/// per-role log, whose last marker can be an earlier invocation's.
 #[must_use]
 pub fn role_tick_usage_runtime(labelled: Option<&str>, log_path: &Path) -> Option<String> {
     if let Some(labelled) = labelled.map(str::trim).filter(|r| !r.is_empty()) {
@@ -265,9 +288,16 @@ pub fn sweep_directories(workspace_root: &Path, issue: u32) -> Vec<PathBuf> {
     ]
 }
 
-/// The working directories a **role tick's** OpenCode sessions can have been
-/// opened in: the workspace root alone. A scheduled role tick runs in the main
-/// checkout and never gets a worktree of its own.
+/// The working directories a **role tick's** directory-keyed sessions can have
+/// been opened in: the workspace root alone. A scheduled role tick runs in the
+/// main checkout and never gets a worktree of its own.
+///
+/// The directory + window key is per-launch only where the store is: it cannot
+/// tell two sessions the same root opened in the same window apart, so an
+/// OpenCode tick is never read through it (Issue #16307 — the store is
+/// host-wide, and a concurrent session's model would land on the tick's usage
+/// span). Codex and Kimi ticks still are, and a PR-keyed step reuses this set
+/// ([`step_tokens_by_model`]).
 #[must_use]
 pub fn role_tick_directories(root: &Path) -> Vec<PathBuf> {
     vec![root.to_path_buf()]
@@ -594,12 +624,17 @@ pub fn sweep_tokens_by_window(
 ///
 /// `session_ids` (#14048) are the exact native session ids parsed from the
 /// launch's own output — a step's dispatch region, or a role tick's
-/// invocation-owned banner (#14664). The arms
-/// fall back to the directory+window key when empty. The two arms are NOT
-/// symmetric:
+/// invocation-owned banner (#14664). The arms are NOT symmetric:
 ///
 /// - **OpenCode**: the id is the whole key — no directory, no window — because
-///   the id cannot name another launch's session.
+///   the id cannot name another launch's session. A **tick** that named no id
+///   is not read at all (Issue #16307): the session store is host-wide and
+///   the directory + window key is not the tick's, so a concurrent OpenCode
+///   session at the same workspace root — another role's tick, a sweep phase —
+///   would land its model and tokens on this tick's usage span. `None` here
+///   lets the close name the miss (`no_session_id`, or `no_model_session` on a
+///   legible stream that started none) instead of guessing. A step without
+///   ids keeps the directory key ([`step_tokens_by_model`]).
 /// - **Codex**: a run with captured ids and a bounded window — a step
 ///   ([`step_tokens_by_model`], #14540) or a role tick (#14664) — reads by
 ///   id + window only, since a private-clone seat's rollout reports the
@@ -639,6 +674,13 @@ pub fn role_tick_tokens_by_model(
             Some(window),
             None,
         );
+    }
+    // #16307: no directory + window read for an OpenCode tick without its own
+    // id — unknown, never a neighbour's session.
+    if UsageSource::for_runtime(runtime) == UsageSource::OpenCodeSessionDb
+        && session_ids.opencode.is_empty()
+    {
+        return None;
     }
     native_tokens_by_model(runtime, &role_tick_directories(root), log_path, window, session_ids)
 }
@@ -706,7 +748,10 @@ pub fn step_tokens_by_model(
 /// `evidence` is what the run's own output says about a session
 /// ([`SessionEvidence`], #16148): when no id was captured and the directory +
 /// window read found nothing, a legible stream that named no session is
-/// `NoModelSession`, and anything else stays `NoSessionId`.
+/// `NoModelSession`, and anything else stays `NoSessionId`. For an OpenCode
+/// **tick** with no id there is no directory + window read at all (Issue
+/// #16307, see [`role_tick_tokens_by_model`]) — the same two reasons name that
+/// miss, so a concurrent session at the same root is never folded in.
 pub(crate) fn native_close_usage(
     runtime: Option<&str>,
     root: &Path,
@@ -871,6 +916,111 @@ mod tests {
         let rows = close("opencode", &ids("ses_zero")).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input, 10);
+    }
+
+    /// Issue #16307: an OpenCode **tick** that named no session id is never
+    /// read through the directory + window key, however well a session at the
+    /// workspace root matches — the store is host-wide and the key is not the
+    /// tick's, so that session is as likely a neighbour's. The close names the
+    /// miss instead; a step without ids keeps the directory key (#14048).
+    #[test]
+    #[serial_test::serial(opencode_db_env)]
+    fn an_opencode_tick_without_ids_never_reads_the_directory_window_key() {
+        use crate::observability::runtime_usage::missing::UsageMissing as M;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = tmp.path().join("opencode.db");
+        let now = Utc::now();
+        let window = Some((now - chrono::Duration::seconds(30), now));
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session (
+                     id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+                     tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                     tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES ('ses_neighbour', ?1, 500, 40, 0, 10, 2, ?2, ?3)",
+                rusqlite::params![
+                    serde_json::json!({"id": "glm-5.4", "providerID": "zai"}).to_string(),
+                    root.to_string_lossy().into_owned(),
+                    now.timestamp_millis(),
+                ],
+            )
+            .unwrap();
+        }
+        let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+        let log = tmp.path().join("role-champion.log");
+        let none = NativeSessionIds::default();
+
+        // The key the tick must not use does find the neighbour: this is the
+        // row that used to land on a Claude Champion tick's usage span.
+        assert_eq!(
+            crate::opencode_usage::tokens_by_model(&role_tick_directories(&root), window, None)
+                .map(|rows| rows.len()),
+            Some(1)
+        );
+        // The tick reader: unknown, never the neighbour's row.
+        assert_eq!(role_tick_tokens_by_model(Some("opencode"), &root, &log, window, &none), None);
+        assert_eq!(
+            native_close_usage(
+                Some("opencode"),
+                &root,
+                None,
+                &log,
+                window,
+                &none,
+                SessionEvidence::Unknown,
+            ),
+            Err(M::NoSessionId)
+        );
+        assert_eq!(
+            native_close_usage(
+                Some("opencode"),
+                &root,
+                None,
+                &log,
+                window,
+                &none,
+                SessionEvidence::StreamWithoutSession,
+            ),
+            Err(M::NoModelSession)
+        );
+        // A step without ids is unchanged: the directory + window key applies.
+        let rows = step_tokens_by_model(Some("opencode"), &root, (42, true), &log, window, &none)
+            .expect("a step still reads by directory + window");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "glm-5.4");
+    }
+
+    /// Issue #16307: the marker guards over a runtime the caller already read
+    /// off its launch's own region — the same two `usage_runtime_fallback`
+    /// applies, with no log to open.
+    #[test]
+    fn resolved_usage_runtime_applies_both_guards_without_a_log() {
+        // Guard 1: a labelled runtime wins, trimmed, whatever the marker says.
+        assert_eq!(resolved_usage_runtime(Some("pi"), Some("codex".into())).as_deref(), Some("pi"));
+        assert_eq!(
+            resolved_usage_runtime(Some("  "), Some("codex".into())).as_deref(),
+            Some("codex"),
+            "a blank label is no label"
+        );
+        // Guard 2: only a runtime that selects another store is returned.
+        assert_eq!(resolved_usage_runtime(None, Some("codex".into())).as_deref(), Some("codex"));
+        assert_eq!(resolved_usage_runtime(None, Some("claude".into())), None);
+        assert_eq!(resolved_usage_runtime(None, None), None);
+        // The two entry points agree on the same marker.
+        assert_eq!(
+            resolved_usage_runtime(
+                None,
+                crate::launch_record::last_resolved_runtime(&resolved_log("codex"))
+            ),
+            usage_runtime_fallback(None, &resolved_log("codex"))
+        );
     }
 
     /// #16152: an `agy` close is never silent. A step whose own log is
