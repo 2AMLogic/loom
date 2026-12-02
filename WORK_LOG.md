@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **Issue #16484** (closed): Prevent gh-cached tests from invoking the installed GitHub CLI on noexec storage
+- **PR #16485**: Keep gh-cached tests from calling the installed GitHub CLI
 - **Issue #16480** (closed): Shipped test test-builder-tracker-marker-skip.sh fails in an installed repo: DOCS has no installed-copy fallback (ROLE_DIR does)
 - **PR #16481**: fix: resolve DOCS to installed .loom/docs in tracker-marker skip test
 - **PR #16478**: test(guard): drive the three source-coupled suites through the guard's verdict instead of extracting its internals by name
