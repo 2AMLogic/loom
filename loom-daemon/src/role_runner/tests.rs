@@ -514,20 +514,8 @@ fn test_resolve_roles_absent_is_the_interval_default_subset() {
 #[test]
 fn test_resolve_roles_empty_array_is_none() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec![]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     assert_eq!(resolve_roles(&config), Vec::new());
 }
@@ -535,20 +523,8 @@ fn test_resolve_roles_empty_array_is_none() {
 #[test]
 fn test_resolve_roles_filters_and_preserves_default_order() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["guide".to_string(), "champion".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion", "guide"]);
@@ -557,20 +533,8 @@ fn test_resolve_roles_filters_and_preserves_default_order() {
 #[test]
 fn test_resolve_roles_ignores_unknown_names() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["curator".to_string(), "not-a-role".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["curator"]);
@@ -591,20 +555,8 @@ fn test_missing_defaults_warns_for_default_absent_from_pinned_list() {
     assert!(missing.contains(&"doctor"), "expected \"doctor\" in {missing:?}");
     // And resolve_roles's actual output omits it, per the allowlist semantics.
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(names),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let resolved = resolve_roles(&config);
     assert!(!resolved.iter().any(|r| r.name == "doctor"));
@@ -630,20 +582,8 @@ fn test_resolve_roles_unknown_name_and_missing_default_fire_independently() {
     // paths in the same call without either suppressing the other —
     // asserted here via each function's independent, testable output.
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["curator".to_string(), "not-a-role".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["curator"]);
@@ -981,19 +921,7 @@ fn test_resolve_enabled_config_can_enable() {
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
     assert!(resolve_enabled(&RoleRunnerConfig {
         enabled: Some(true),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
 }
 
@@ -1003,36 +931,12 @@ fn test_resolve_enabled_env_overrides_config() {
     std::env::set_var(ROLE_RUNNER_ENABLE_ENV, "0");
     assert!(!resolve_enabled(&RoleRunnerConfig {
         enabled: Some(true),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
     std::env::set_var(ROLE_RUNNER_ENABLE_ENV, "1");
     assert!(resolve_enabled(&RoleRunnerConfig {
         enabled: Some(false),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
 }
@@ -1255,20 +1159,8 @@ fn test_resolve_interval_for_role_precedence() {
         resolve_interval_for_role(
             &spec,
             &RoleRunnerConfig {
-                enabled: None,
-                roles: None,
                 interval_secs: Some(42),
-                on_idle: None,
-                model: None,
-                role_models: BTreeMap::new(),
-                effort: None,
-                role_efforts: BTreeMap::new(),
-                service_tier: None,
-                role_service_tiers: BTreeMap::new(),
-                architect_max_proposals: None,
-                max_concurrent: None,
-                champion_mode: None,
-                on_idle_max_wait: None,
+                ..RoleRunnerConfig::default()
             }
         ),
         Duration::from_secs(42)
@@ -1280,20 +1172,8 @@ fn test_resolve_interval_for_role_precedence() {
         resolve_interval_for_role(
             &spec,
             &RoleRunnerConfig {
-                enabled: None,
-                roles: None,
                 interval_secs: Some(42),
-                on_idle: None,
-                model: None,
-                role_models: BTreeMap::new(),
-                effort: None,
-                role_efforts: BTreeMap::new(),
-                service_tier: None,
-                role_service_tiers: BTreeMap::new(),
-                architect_max_proposals: None,
-                max_concurrent: None,
-                champion_mode: None,
-                on_idle_max_wait: None,
+                ..RoleRunnerConfig::default()
             }
         ),
         Duration::from_secs(7)
@@ -2392,20 +2272,8 @@ fn test_resolve_on_idle_roles_absent_is_empty() {
 #[test]
 fn test_resolve_on_idle_roles_parses_and_preserves_order() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec!["guide".to_string(), "champion".to_string()]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_on_idle_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion", "guide"]);
@@ -2414,24 +2282,12 @@ fn test_resolve_on_idle_roles_parses_and_preserves_order() {
 #[test]
 fn test_resolve_on_idle_roles_ignores_unknown_names() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec![
             "champion".to_string(),
             "builder".to_string(),
             "nope".to_string(),
         ]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_on_idle_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion"]);
@@ -2440,20 +2296,8 @@ fn test_resolve_on_idle_roles_ignores_unknown_names() {
 #[test]
 fn test_resolve_on_idle_roles_empty_array_is_empty() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec![]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     assert_eq!(resolve_on_idle_roles(&config), Vec::new());
 }
@@ -3017,19 +2861,8 @@ fn test_collision_probe_wrapper_records_the_self_run_window() {
 fn on_idle_config(enabled: Option<bool>, roles: Vec<&str>) -> RoleRunnerConfig {
     RoleRunnerConfig {
         enabled,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(roles.into_iter().map(str::to_string).collect()),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }
 }
 
@@ -3130,19 +2963,8 @@ fn test_plan_idle_runs_disabled_without_on_idle_does_not_warn() {
     let root = Path::new("/tmp/loom-plan-no-onidle");
     let cfg = RoleRunnerConfig {
         enabled: Some(false),
-        roles: None,
-        interval_secs: None,
         on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        service_tier: None,
-        role_service_tiers: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let now = Instant::now();
     assert!(plan_idle_runs(&mut t, &set, root, &cfg, false, false, now).is_empty());
