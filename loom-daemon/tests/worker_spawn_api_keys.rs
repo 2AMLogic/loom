@@ -499,11 +499,9 @@ mod agy {
             ] {
                 std::fs::copy(src.join(name), scripts.join(name)).unwrap();
             }
-            std::fs::copy(
-                src.join("lib/locate-daemon-bin.sh"),
-                scripts.join("lib/locate-daemon-bin.sh"),
-            )
-            .unwrap();
+            for lib in ["lib/locate-daemon-bin.sh", "lib/repo-root.sh"] {
+                std::fs::copy(src.join(lib), scripts.join(lib)).unwrap();
+            }
             for name in [
                 "spawn-agy.sh",
                 "spawn-generic-launch.sh",
