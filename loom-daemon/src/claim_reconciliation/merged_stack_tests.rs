@@ -51,7 +51,7 @@ fn parents_from_records_keeps_stackable_pinnable_records_newest_first() {
 
 #[test]
 fn defer_dedupe_matches_both_this_pass_and_the_shell_body() {
-    // The shell's byte-frozen deferral (stacked_reconcile's defer_comment).
+    // The shell's byte-frozen deferral (the retired stacked-reconcile verb's defer_comment).
     let shell = crate::merge_pr::reconcile::defer_comment("905", "7", "feature/issue-904", "T");
     assert!(defer_already_posted(std::slice::from_ref(&shell), "feature/issue-904", 7));
     // This pass's own body.

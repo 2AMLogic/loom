@@ -240,8 +240,11 @@
 //! that cannot be confirmed.
 //!
 //! [`closed_by_merge`] is not a port either, and `merge-pr.sh` does not call
-//! it: it answers "did THIS merge close the issue?" for Champion Step 4's
-//! negated-reference reopen (#8942), which used to undo any close it found.
+//! it: it answers "did THIS merge close the issue?" (#8942), so a close the
+//! merge did not make is never undone. Its callers are in-process: the
+//! daemon's merge-observation pass
+//! (`claim_reconciliation::pass_loop::merge_observation`) and
+//! `forge_merge_queue::closed_issue_claims`.
 
 //! [`pr_state`] is the gate that opens the whole flow once the PR is fetched
 //! (#8191 slice): already merged (exit 0) versus closed unmerged (refuse)
@@ -277,7 +280,6 @@ pub mod response;
 pub mod retarget_children;
 pub mod sequence;
 pub mod stacked_children;
-pub mod stacked_reconcile;
 pub mod stale_checks;
 pub mod superseded_runs;
 pub mod tree_checks;

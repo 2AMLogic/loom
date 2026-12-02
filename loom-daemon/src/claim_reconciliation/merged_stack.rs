@@ -8,7 +8,7 @@
 //! `merge-pr.sh` brackets every merge it makes with stacked-child care: the
 //! pre-merge guard pins the parent tip to `refs/loom/parent/<branch>`
 //! ([`crate::merge_pr::stacked_children`]), the post-merge pass rebases or
-//! defers each child ([`crate::merge_pr::stacked_reconcile`]), and the
+//! defers each child, and the
 //! pre-delete pass retargets every remaining child before the branch ref is
 //! removed ([`crate::merge_pr::retarget_children`]). A merge made directly on
 //! the forge — GitHub's own merge button, a queue-merged PR, a human — runs
