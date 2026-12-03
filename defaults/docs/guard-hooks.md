@@ -357,27 +357,29 @@ wins:
 | 1 | `.loom/hooks/<name>` is executable | exec it (unchanged fast path) |
 | 2 | Not a Loom workspace | exit 0, **silently** (unchanged) |
 | 3 | Present but **not executable** | run it via `bash <path>` (which needs only read permission) and report — **zero lost coverage** |
-| 4 | No per-repo copy, machine-level copy available | run the machine copy, or stand down quietly if the user-scope entry already wires it (never both — no double-reporting) |
-| 5 | Nothing anywhere | `PreToolUse` → **DENY**; other events → report loudly and allow (they have no deny channel) |
+| 4 | `.loom/hooks` is a **dangling symlink** (a linked install whose target is gone, #16394) | report it naming the missing target; `PreToolUse` → **DENY** — a link to a missing install is a broken install, not an opt-out |
+| 5 | No per-repo copy, machine-level copy available | run the machine copy, or stand down quietly if the user-scope entry already wires it (never both — no double-reporting) |
+| 6 | Nothing anywhere | `PreToolUse` → **DENY**; other events → report loudly and allow (they have no deny channel) |
 
-**Rung 5 is fail-closed, and that was a deliberate choice.** Three reasons:
+Rungs 4 and 6 are fail-closed (the inline fallback in `.claude/settings.json` carries the same gate), and that was a deliberate choice. Three reasons:
 ADR-0016 already states the principle for this surface ("'I don't understand
 this command' never falls through to an allow"), and "I have no guard to ask" is
 strictly weaker evidence than "I asked and could not classify"; the usual
-objection — fail-closed can wedge a workspace — is answered by rungs 3 and 4,
+objection — fail-closed can wedge a workspace — is answered by rungs 3 and 5,
 which remove both recoverable breakages (a lost `+x`, a migrated copy-free repo)
 from the deny path entirely, leaving only a genuinely absent guard; and a silent
 allow is unfalsifiable where a deny is self-reporting, naming the missing path
 and the repair command.
 
 Escape hatch: **`LOOM_GUARD_WIRING_FAILOPEN=1`** in the session's environment
-downgrades rung 5's deny to the same loud warn-and-allow. It is deliberately an
+downgrades the rung 4 and rung 6 denies to the same loud warn-and-allow. It is
+deliberately an
 environment variable and **not** a `guards.*` config key — a config key lives in
 a committed file, so one PR could restore the silent-allow hole for everyone,
 which is the exact failure this closes. Setting an env var on the session's own
 process is an operator act, not a repository change.
 
-Both channels always fire together in rungs 3-5: stderr (a human watching the
+Both channels always fire together in rungs 3-6: stderr (a human watching the
 session sees it immediately) **and** `.loom/logs/hook-errors.log` (a headless
 sweep leaves evidence behind). "No signal at all" was the bug; one channel would
 not be a fix.
@@ -387,7 +389,9 @@ case where the launcher **itself** has not been installed yet — it execs the
 hook directly (and via `bash` if the executable bit is missing), so a host whose
 `.loom/hooks/` lags this change keeps working exactly as before rather than
 bricking. Only when neither the launcher nor the hook is present, in a repo that
-does carry a `.loom/hooks/` directory, does the inline fallback emit the deny.
+does carry a `.loom/hooks/` entry — a directory, or a symlink whose target is
+missing (#16394) — does the inline fallback emit the deny; a workspace with no
+`.loom/hooks/` entry at all is not a Loom workspace and allows silently.
 
 **Check it before an agent runs, not after:**
 
