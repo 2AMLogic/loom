@@ -1652,17 +1652,17 @@ mod tests {
     /// `modelProfileOverrides` model change keeps the bundled `billing:
     /// subscription`, so a glm-5.4 run classifies `subscription` exactly like
     /// the glm-5.3 run it replaced — the swap is NOT where the issue's `api`
-    /// and `unknown` rows come from. The three paths that do say `api` or
+    /// and `unknown` rows come from. A declared `subscription` survives an
+    /// LLM-gateway route too (#16194: the profile's declaration wins, the
+    /// gateway is only the default). The two paths that do say `api` or
     /// `unknown` for a z.ai profile (#10749's classification) are pinned
-    /// beside it: an LLM-gateway route (#9473 — always `api`/`api-key`,
-    /// because the daemon cannot see which key the gateway holds), a
-    /// `runtimes.modelProfiles` wholesale copy that drops `billing` (the
-    /// documented credentialed-is-metered default → `api`), and such a copy
-    /// with no `credentialEnv` either (`unknown` — never guessed). The fourth
-    /// source, a usage span whose launches disagree or are unstamped, is
-    /// `LlmBilling::agreed` → `unknown` (pinned in `llm_billing_tests.rs`).
+    /// beside it: a `runtimes.modelProfiles` wholesale copy that drops
+    /// `billing` (the documented credentialed-is-metered default → `api`), and
+    /// such a copy with no `credentialEnv` either (`unknown` — never guessed).
+    /// The third source, a usage span whose launches disagree or are unstamped,
+    /// is `LlmBilling::agreed` → `unknown` (pinned in `llm_billing_tests.rs`).
     #[test]
-    fn a_glm_5_4_override_launch_bills_subscription_except_on_the_two_api_paths() {
+    fn a_glm_5_4_override_launch_bills_subscription_except_when_billing_is_dropped() {
         with_no_profile_env(|| {
             let options = Options {
                 profile: Some("zai-full".into()),
@@ -1677,7 +1677,7 @@ mod tests {
                 assert_eq!(billing.profile.as_deref(), Some("zai-full"), "{source}");
             }
             let gateway = super::super::native_llm_billing(&selection, &overridden, "gateway");
-            assert_eq!(gateway.billing, "api");
+            assert_eq!(gateway.billing, "subscription");
             assert_eq!(gateway.credential_kind.as_deref(), Some("api-key"));
 
             let copied = serde_json::json!({"runtimes": {"modelProfiles": {"zai-full": {

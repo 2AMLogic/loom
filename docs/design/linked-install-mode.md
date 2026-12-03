@@ -41,7 +41,7 @@ consumed by implementation issues #16390–#16399.
 ### Link root and directory tree
 
 The host payload lives under `<link-root>/loom/`, where `<link-root>` defaults
-to **`/opt/agent-tools`** and may be overridden at install/link time with
+to **`/opt/2amlogic`** and may be overridden at install/link time with
 `--root <dir>`. Because consumer symlinks commit the absolute path through
 `<link-root>`, every developer machine, fleet worker, and container opening a
 linked consumer must expose `<link-root>` at the same absolute path (a
@@ -132,7 +132,7 @@ read-only mount inside containers is sufficient).
 ### Committed directory symlinks (`L3`)
 
 In `layout_version: 1`, `install.sh --link[=<channel>] [--root <dir>] <consumer>`
-(default `<channel>` = `stable`, default `<root>` = `/opt/agent-tools`) creates
+(default `<channel>` = `stable`, default `<root>` = `/opt/2amlogic`) creates
 **exactly 8 committed directory symlinks** (`git ls-files -s` mode `120000`):
 
 | # | Consumer path (mode `120000`) | Symlink target | Source tree in `defaults/` | Notes |
@@ -247,7 +247,7 @@ In linked mode it records:
 ```json
 {
   "mode": "linked",
-  "link_root": "/opt/agent-tools",
+  "link_root": "/opt/2amlogic",
   "channel": "stable",
   "layout_version": 1,
   "min_version": "0.21.0",
@@ -267,7 +267,7 @@ In linked mode it records:
 | Field | Type | Meaning |
 |---|---|---|
 | `mode` | string (`"linked"`) | Authoritative discriminator for linked install mode. |
-| `link_root` | string | Absolute link root the symlinks were created for (default `"/opt/agent-tools"`). |
+| `link_root` | string | Absolute link root the symlinks were created for (default `"/opt/2amlogic"`). |
 | `channel` | string | Host channel name the symlinks traverse (`"stable"` or `"canary"`). |
 | `layout_version` | integer | Consumer's symlink layout version (`1` for this spec). |
 | `min_version` | string | Oldest host Loom version known to work with this consumer's layout and merged wiring (`L5`, `L6`). |
@@ -541,7 +541,7 @@ parent #16387:
 
 | Req | Requirement summary (`repo#879`) | Loom design decision | Implementing issues |
 |---|---|---|---|
-| **L1** | Immutable host version tree at `<link-root>/loom/versions/<version>/` (default `/opt/agent-tools`), `VERSION` + `layout_version`, no `sudo`, `--dry-run` | Version tree includes `libexec/loom-daemon` installed as one unit with payload; no consumer-rendered files | #16389, #16398, #16399 |
+| **L1** | Immutable host version tree at `<link-root>/loom/versions/<version>/` (default `/opt/2amlogic`), `VERSION` + `layout_version`, no `sudo`, `--dry-run` | Version tree includes `libexec/loom-daemon` installed as one unit with payload; no consumer-rendered files | #16389, #16398, #16399 |
 | **L2** | Atomic `stable`/`canary` channel symlinks (`rename(2)`), `--activate`, `--list`, `--prune`, rollback = re-activate | Channel move activates matching `loom-daemon` + scripts as one unit | #16389, #16399 |
 | **L3** | Fixed set of committed directory symlinks, no per-file links, refuse non-Loom files & pins, distinct from `--dev` | 8 directory symlinks for `layout_version: 1`; `.claude/agents/loom-*.md` stays copied (10 thin link-time stubs); `.loom/resync-ignore` refusal rule | #16389, #16396, #16399 |
 | **L4** | Consumer-independent payload; resolve consumer from env/cwd, never script location; no runtime writes under link root | Drop `{{INSTALL_DATE}}`/link-rebase (#16398); `LOOM_PROJECT_ROOT` → cwd git root (#16397); hook logs in `<consumer>/.loom/logs/` (#16394) | #16394, #16397, #16398 |

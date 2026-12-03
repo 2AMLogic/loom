@@ -274,6 +274,15 @@ impl Selection {
 }
 
 impl Selection {
+    /// [`Self::prepare_as`] with the need the job kind alone implies,
+    /// [`ForgeNeed::of_kind`] (`kind`): a [`JobKind::Sweep`] needs a writer,
+    /// and a [`JobKind::Role`] job is admitted as [`ForgeNeed::Any`]. The seat
+    /// is still selected for the process's `LOOM_ROLE`, so a Builder or Doctor
+    /// launch that reaches for this shorter entry point gets its role's seat
+    /// and silently loses the pre-lease missing-writer refusal (#14936): the
+    /// lease is taken, the job begins, and its first `git fetch` runs
+    /// credential-less. A role job whose role pushes must call
+    /// [`Self::prepare_as`] with [`ForgeNeed::of_role`].
     pub fn prepare(
         root: &Path,
         runtime: &str,

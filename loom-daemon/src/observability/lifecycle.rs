@@ -1115,12 +1115,16 @@ pub fn finish_execution_observing(
     Some(saved.context)
 }
 
+/// Spawn `command` through `crate::proc_exec::spawn`, so in `--lib` test
+/// builds a `spawn_bin` script a sibling test thread is still writing is
+/// waited for (#15013) rather than reported here as a failed execution
+/// (#16375); production keeps the plain spawn.
 pub fn spawn_child(
     command: &mut Command,
     root: &Path,
     execution: &str,
 ) -> std::io::Result<std::process::Child> {
-    match command.spawn() {
+    match crate::proc_exec::spawn(command) {
         Ok(child) => {
             child_spawned(root, execution, child.id());
             Ok(child)
@@ -1546,9 +1550,6 @@ pub fn role_invocation_classified(
     if let Some(issue) = issue {
         close.insert(role_target::ISSUE.into(), issue.to_string());
     }
-    // #16148: the model the launch resolved, off the run span the launcher
-    // opened under this attempt — absent when it named none.
-    close.extend(role_model::launch_attributes(&span));
     let result = roll.map_or(result, |roll| {
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
@@ -1561,7 +1562,6 @@ pub mod git_facts;
 pub mod judge_tick;
 pub mod role_draw;
 mod role_failure;
-pub mod role_model;
 pub mod role_runtime;
 pub mod role_target;
 pub mod roll_interruption;
@@ -1571,5 +1571,8 @@ pub use role_failure::{
     SCOPE_PEAK_BYTES, UNCLASSIFIED, UNCLASSIFIED_PRE_LAUNCH, UNCLASSIFIED_STEP,
 };
 
+#[cfg(test)]
+#[path = "lifecycle/role_model_tests.rs"]
+mod role_model_tests;
 #[cfg(test)]
 mod tests;

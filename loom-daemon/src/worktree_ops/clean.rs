@@ -2338,18 +2338,7 @@ pub(super) fn record_branch_delete_failure(
 /// to know which branch a stale primary checkout should be returned to.
 #[must_use]
 pub fn default_branch(repo_root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["symbolic-ref", "refs/remotes/origin/HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ref_name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    ref_name
-        .strip_prefix("refs/remotes/origin/")
-        .map(str::to_string)
+    crate::git_utils::remote_head_branch(repo_root, "origin")
 }
 
 fn remote_branch_exists(repo_root: &Path, branch: &str) -> bool {

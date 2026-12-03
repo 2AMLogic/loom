@@ -1949,8 +1949,21 @@ workspace's default branch (never the working tree) and classifies it:
 | `W3` | too old for this daemon or the floor, and the files differ | as `W1`, first. Dispatch is held only if nothing vouches for the files (see "Dispatch holds") |
 | `W4` | the installed files need a newer daemon, or record a version that cannot be ordered | reports only |
 | `repo-ahead` | installed by a newer daemon, and still compatible with this one | reports only |
-| `skipped` | the Loom source repo, a non-GitHub origin, or no Loom on the default branch | nothing |
+| `skipped` | the Loom source repo, a non-GitHub origin, no Loom on the default branch, or a linked consumer whose layout is not intact | nothing |
 
+- **A linked consumer is never resynced (#16392).** A workspace whose
+  default-branch metadata says `"mode": "linked"` (the linked-mode schema of
+  [`docs/design/linked-install-mode.md`](https://github.com/2AMLogic/loom/blob/main/docs/design/linked-install-mode.md),
+  #16389) holds the host's files through symlinks, not copies of this daemon's
+  payload, and its marker records no version. With every link a symlink into
+  `<link_root>/loom/<channel>/` and the channel's `layout_version` equal to the
+  consumer's it is `W0` whatever release the host runs: no diff, no claim, no
+  commit. Otherwise it is `skipped`, and the reason names what is wrong: a link
+  that is a real directory (partially linked), missing, dangling or outside the
+  channel, or a `layout_version` the channel no longer has. Nothing is written
+  over it either way; `install.sh --link` repairs it. Its marker holds no
+  dispatch; a checkout whose links dangle on this host is still held
+  `link-root-missing` (#16408, see "Dispatch holds").
 - **An empty payload diff is `W0`, whatever the stamp says.** A resync that
   changes no installed file writes nothing, so a daemon-only release makes no
   claim and no commit, and a stamp that is old or lacks `requires_daemon` over
@@ -1985,6 +1998,7 @@ cannot work with this daemon. The checkout copy is
 
 | Verdict for a copy | Hold | Typed outcome | Asks for a roll |
 |---|---|---|---|
+| (checkout only) a committed payload link points at a path missing on this host | held | `link-root-missing` | no |
 | its `requires_daemon` is above the running daemon (`W4`) | held | `daemon-too-old` | yes |
 | a contract field that cannot be ordered, such as `0.20.0-rc1`, and `requires_daemon` above the running daemon | held | `daemon-too-old` | yes, for `requires_daemon` |
 | a contract field that cannot be ordered, and `requires_daemon` at or below the running daemon | held | `daemon-too-old` | no |
@@ -1995,6 +2009,7 @@ cannot work with this daemon. The checkout copy is
 | behind only the floor, `requires_daemon` at or below the running daemon (`W3`) | not held; still resynced first | | no |
 | too old by its stamp, files equal to the payload (`W0`) | not held | | no |
 | installed by a newer daemon, `requires_daemon` at or below this one (`repo-ahead`) | not held | | no |
+| a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it. Its links are judged first (`link-root-missing`, above) | not held by its metadata, layout intact or not | | no |
 | compatible, or a resync owed (no `requires_daemon`) | not held | | no |
 | could not be read this pass | the previous verdict stands | | as before |
 
@@ -2022,6 +2037,29 @@ cannot work with this daemon. The checkout copy is
   `status --json` as `per_repo[].maintain_only` (`{"by": "fleet-store" |
   "operator", "since": …}`). The `Fleet store:` block lists only the pass's
   own `W3`/`W4` holds.
+- **A linked consumer whose link root is missing is held (#16408).** The
+  linked install mode (#16387) installs the payload once per machine under a
+  link root (`/opt/2amlogic` by default) and has a consumer commit
+  directory symlinks into it: `.loom/scripts`, `.loom/roles`, `.loom/docs`,
+  `.loom/runtimes`, `.loom/bin`, `.loom/hooks`, `.claude/commands/loom` and
+  `.agents/skills/loom`. Those links are only as good as the host's root. On
+  a host where the root, or the version directory a link points at, is
+  missing, every committed link dangles and a sweep or role run started there
+  has no scripts, roles or hooks behind them, so the checkout copy is held
+  with the typed outcome `link-root-missing` and the `workspace_halted`
+  cause `link_root_missing`, on every path in the table under "Where it is
+  enforced". The refusal names the missing path: the link, what it points
+  at, and the first path on the way there that does not exist, so a missing
+  root (`/opt/2amlogic does not exist`) and a missing version directory
+  (`…/versions/0.20.68 does not exist`) read differently. A symlink loop or
+  an unresolvable link counts as missing. It is judged on the checkout only
+  (a host path has no default-branch copy), it asks for no roll and no
+  resync, and it clears on the first workspace pass after the path exists.
+  When a workspace also has a `W3` or `W4` hold, `link-root-missing` is the
+  one named, since it is the one a person has to fix; a roll demand the
+  other copy raises still stands. Copy mode (the default) commits no payload
+  symlink, so no copy-mode workspace is ever held this way, and the Loom
+  source repo's in-repo links resolve and do not hold.
 - **The ratchet guard.** A repo that is only *ahead* of this daemon is
   neither held nor a reason to roll. Hosts roll at different moments, so a
   host that has just rolled resyncs repos to a release the others do not run
@@ -2077,7 +2115,7 @@ cannot work with this daemon. The checkout copy is
   | Path | Refused by |
   |---|---|
   | Sweeps: the work finder, IPC/MCP `DispatchSweep`, epic child sweeps, watchdog re-dispatch, crash resume | the sweep registry, for issue and PR-set dispatch, with a typed `WorkspaceHeldDispatchError` before any lock, label flip or forge call |
-  | Work-finder selection, the pre-flight recovery probe, the red-main fix lane | the per-root pre-filter: the held workspace's batch is skipped once per tick with `workspace_halted` rows whose cause is `install_incompatible`, `daemon_too_old` or `maintain_only` |
+  | Work-finder selection, the pre-flight recovery probe, the red-main fix lane | the per-root pre-filter: the held workspace's batch is skipped once per tick with `workspace_halted` rows whose cause is `install_incompatible`, `daemon_too_old`, `maintain_only` or `link_root_missing` |
   | Role runner, interval ticks | the tick's root filter; the hold is logged once when it starts and once when it ends |
   | Role runner, idle-edge (`onIdle`) runs | the idle-edge planner. A hold stops new sweeps, so the workspace drains and goes idle; the hold therefore causes the idle edge, and the planner refuses it. The edge is spent: the role fires on the next idle edge after the hold clears |
   | Epic supervisor (`LOOM_EPIC_SUPERVISOR=1`): singleton roles (Architect, Champion) and epic child sweeps | the supervisor skips the held workspace's whole tick, logged each tick. Its role dispatch runs the checkout's spawn script outside the registry, so it also refuses on its own with the same typed `WorkspaceHeldDispatchError` before that script runs |
@@ -2093,8 +2131,9 @@ cannot work with this daemon. The checkout copy is
   `W3` hold on the checkout copy is judged again right after the checkout
   step fast-forwards that checkout, so it clears in the same pass the
   checkout caught up, not one interval later. `W4` clears once this host runs
-  a daemon at or above `requires_daemon`. A workspace that leaves the
-  registry is dropped.
+  a daemon at or above `requires_daemon`. `link-root-missing` clears on the
+  first pass after the missing path exists on the host. A workspace that
+  leaves the registry is dropped.
 - **How long a roll held dispatch.** When the last `install-incompatible`
   hold since the daemon started clears, the daemon logs one INFO line: how
   many workspaces were held and how long after the first workspace pass the
@@ -2782,82 +2821,33 @@ and authoritative arm stamping in outcome records remain tracked on #8055.
 
 ## Token pool provisioning for managed repos (#3938)
 
-The multi-workspace work finder measures the token pool **once per tick from the
-daemon's primary workspace** (`fallback_root`) and uses it as the single global
-concurrency budget — token accounts are a *machine-level* resource, so the cap is
-never replicated per repo. But each dispatched sweep runs `spawn-claude.sh` with
-its `current_dir` set to **its own** repo root, and `spawn-claude.sh` resolves the
-token pool from that repo. A freshly-installed **consumer repo has no
-`.loom/tokens/` of its own** — only the primary workspace was bootstrapped — so
-every cross-repo dispatch used to hard-fail instantly with `EX_CONFIG`
-("Run `loom-daemon tokens bootstrap` …"), burning a dispatch slot per tick on children
-that died in ~2s.
+The work finder reads `autonomous.workFinder.maxConcurrent` each tick and applies
+that sweep limit across all managed repositories.
 
-**Fix — a shared machine-level pool with a per-repo fallback.** Token selection
-and *all* pool-state bookkeeping resolve the effective pool directory as:
+The daemon and Claude workers resolve the same machine-level pool directory
+(`~/.loom/tokens/` by default, or `LOOM_SHARED_TOKENS_DIR`). Claude workers
+across repositories share account quotas and selection state, including the
+ranking, allowlist, and accounts marked bad. The daemon's `token_pool_size`
+counts `*.token` files in that directory, including files for accounts that
+selection skips.
 
-1. the **per-repo** pool `<repo>/.loom/tokens/` when it holds `*.token` files
-   **and that workspace is not inside a git worktree** — inside one it is
-   refused outright (issue #9135: OAuth credentials must never live in a
-   repository checkout; the refusal is reported with a migration path, and the
-   pool is never read or deleted);
-2. else the **shared** machine-level pool `~/.loom/tokens/` (override
-   `LOOM_SHARED_TOKENS_DIR`; set it empty to disable the fallback) — the only
-   *supported* location, and the only destination `tokens bootstrap` /
-   `import-from-monitor` will write to;
-3. else the per-repo path (so a truly-unbootstrapped repo still surfaces a clear
-   "run bootstrap" error) — except when step 1 was refused, where resolution
-   fails closed on a path that can hold no credentials rather than readmitting
-   the in-worktree pool.
-
-Crucially, the **state files** (`.bad_tokens`, `.failure_counts`, `.ranking`,
-`.allowlist`) are read/written in *whichever pool directory was selected* — so a
-consumer repo dispatching against the shared pool shares one `.bad_tokens` /
-`.ranking` truth with every other repo. Pool state is **never forked per repo**,
-which is what keeps the token-capacity backpressure accounting (#3907/#3930)
-consistent. The Rust `token_pool_size` applies the same per-repo→shared
-resolution, so the daemon's reported pool matches what the spawn path can
-actually pick.
-
-**Provisioning a managed-repo pool.** Bootstrap the shared pool once per machine:
-
-```bash
-# Preferred on a host running llm-monitor — reads the live credential store
-# (~/.llm-monitor/usage.db, or ~/.claude-monitor on 1.x -> oauth_credentials, mode=ro), so no
-# accounts.env is needed on this machine at all:
-loom-daemon tokens import-from-monitor --shared   # writes ~/.loom/tokens (override LOOM_SHARED_TOKENS_DIR)
-loom-daemon tokens check --ranking                # ranks the effective pool (shared when no per-repo pool)
-
-# Without llm-monitor — materialize from the accounts.env snapshot instead:
-loom-daemon tokens bootstrap --shared      # writes ~/.loom/tokens (override LOOM_SHARED_TOKENS_DIR)
-loom-daemon tokens check --ranking         # ranks the effective pool (shared when no per-repo pool)
-```
-
-Every consumer repo the daemon dispatches into then falls back to that one pool —
-no per-repo `loom-daemon tokens bootstrap` required. A repo that *wants* its own isolated
-pool can still `loom-daemon tokens bootstrap` locally; the per-repo pool always wins.
-Selection sources (`~/.llm-monitor/accounts.env` — `~/.claude-monitor` on 1.x; see
-token-pool.md "Monitor directory resolution" — and repo-local `.env`) are
-unchanged for `bootstrap` — `--shared` only redirects the *destination* of the
-materialized pool. `import-from-monitor` bypasses `accounts.env` entirely and
-takes claude-monitor as authoritative for pool membership (use `loom-daemon tokens pin`
-to restrict which accounts the selector may pick). If accounts later go
-`blocked` on revoked tokens, `bootstrap --force` cannot recover — the
-`accounts.env` snapshot is itself what went stale — run
-`loom-daemon tokens import-from-monitor --force && loom-daemon tokens check --ranking`
-instead; without `--force` a rolled token is reported as drift and left alone,
-and the command exits `2`. See "Importing live tokens from claude-monitor" in
-the root `CLAUDE.md` for the full behavior.
+Provision that pool **once per machine** with the
+[bootstrap recipe](token-pool.md#bootstrapping-the-pool) (`loom-daemon tokens
+bootstrap`, or `tokens import-from-monitor` on a host running llm-monitor — see
+[Importing live tokens from claude-monitor](token-pool.md#importing-live-tokens-from-claude-monitor-4006)).
+Both commands write **only** to the shared pool: omitting `--shared` does not
+create an isolated per-repo pool. Storage rules and the migration path for a legacy
+`<repo>/.loom/tokens/` pool are in [The shared machine-level pool is the only
+supported location](token-pool.md#the-shared-machine-level-pool-is-the-only-supported-location-4642-9135).
 
 ### `status` reports the resolved pool directory, not a cwd-derived guess (#4292)
 
 Every surface that reads or writes the token pool — `loom-daemon status`, `tokens
 select` / `check` / `pin` / `unpin` / `unblock` / `mark-bad`, and the daemon's own
 token-ranking self-refresh loop (`autonomous.tokenRankingRefresh`, above) —
-resolves through the **same** precedence (env override `LOOM_SHARED_TOKENS_DIR`
-disables/redirects the shared fallback; otherwise per-repo
-`<workspace>/.loom/tokens/` wins when it holds `*.token` files, else the shared
-`~/.loom/tokens/`). Before #4292, `loom-daemon status` computed its per-token usage
+resolves through the **same** precedence, documented once in token-pool.md →
+[Full anchoring precedence, and machine-level daemon startup (#4292)](token-pool.md#full-anchoring-precedence-and-machine-level-daemon-startup-4292).
+Before #4292, `loom-daemon status` computed its per-token usage
 table **client-side** from the invoking process's own `cwd`
 (`resolve_tokens_workspace(".")`), independently of the pool directory the
 *daemon* itself resolved for `token_pool_size`.
@@ -3219,9 +3209,13 @@ tokens are never candidates for the writer, so they cannot admit a job that
 pushes. A valid token in the process environment, an owner-matched writer
 under the primary root (with or without a copy in the managed checkout), and
 a sidecar-less directory (expiry unknown, which is not expiry) are admitted
-as before. A launch with no push of its own — Judge, Curator — keeps its
-earlier rule and is refused only for the expired state; a repository not on
-the GitHub host is never refused here.
+as before. Only a launch whose job is a push — Builder, Doctor, and the sweep
+that hosts them — needs the writer. Judge and Guide do push in some lanes (a
+branch update or conflict resolution, a docs PR branch), but those pushes are
+conditional and most of their launches only read; like Curator, which has no
+push of its own, they keep the earlier rule and are refused only for the
+expired state, failing at push time if a pushing lane is reached. A repository
+not on the GitHub host is never refused here.
 
 The refusal reaches the dispatch walk's report (`<seat> failed: …` inside
 `no eligible seat could be prepared`), so the draw falls through to a runtime

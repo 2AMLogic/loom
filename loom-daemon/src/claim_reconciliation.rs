@@ -289,10 +289,8 @@ use crate::sweep_journal::{self, JournalEntry, SweepJournal};
 
 /// Env var to disable the startup reconciliation pass entirely (kill switch,
 /// not a feature gate — this is corrective crash recovery in the same spirit
-/// as the daemon's existing unconditional stale-claim release in
-/// `activity::release_stale_claims` and `SweepRegistry::reconstruct`, so it
-/// defaults to ON). `0`/`false`/`no`/`off` disables; anything else (including
-/// unset) leaves it enabled.
+/// as `SweepRegistry::reconstruct`, so it defaults to ON). `0`/`false`/`no`/
+/// `off` disables; anything else (including unset) leaves it enabled.
 pub const RECONCILE_ENABLED_ENV: &str = "LOOM_STALE_CLAIM_RECONCILE";
 
 /// Env var overriding the no-record staleness threshold, in hours.

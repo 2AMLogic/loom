@@ -48,7 +48,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -154,12 +153,12 @@ pub(crate) fn record_session(directory: &Path) -> Result<()> {
             .map(|d| d.as_secs())
             .unwrap_or_default(),
     };
-    let mut file = tempfile::NamedTempFile::new_in(directory)
-        .context("cannot stage the native session record")?;
-    file.write_all(&serde_json::to_vec(&record)?)?;
-    file.persist(directory.join(SESSION_RECORD))
-        .map_err(|error| error.error)
-        .context("cannot write the native session record")?;
+    crate::fs_util::write_atomic_in_existing_dir(
+        &directory.join(SESSION_RECORD),
+        &serde_json::to_vec(&record)?,
+        crate::fs_util::AtomicOpts::default(),
+    )
+    .context("cannot write the native session record")?;
     Ok(())
 }
 

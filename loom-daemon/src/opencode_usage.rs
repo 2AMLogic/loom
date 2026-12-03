@@ -29,13 +29,12 @@
 //!
 //! # Session identification
 //!
-//! A sweep's or role tick's own OpenCode sessions are identified by
-//! `session.directory` (the working directory OpenCode was invoked from,
-//! matched against an explicit caller-supplied set — see
-//! [`crate::usage_source`] for how a sweep's set gains its worktree and a role
-//! tick's does not) plus the caller's own wall-clock window. That is the same
-//! two-part key [`crate::role_tick_telemetry`]'s Claude-transcript attribution
-//! already uses for a tick with no per-invocation id to key on.
+//! A sweep's own OpenCode sessions are identified by `session.directory` (the
+//! working directory OpenCode was invoked from, matched against an explicit
+//! caller-supplied set — see [`crate::usage_source`] for how a sweep's set
+//! gains its worktree) plus the caller's own wall-clock window. That is the
+//! same two-part key [`crate::role_tick_telemetry`]'s Claude-transcript
+//! attribution already uses for a tick with no per-invocation id to key on.
 //!
 //! The issue's own design note observes that a launch's native JSON event
 //! stream carries the exact `sessionID`s used, which is a *more* precise key
@@ -45,8 +44,11 @@
 //! and [`tokens_by_model_for_ids`] selects the rows by identity. This matters
 //! most where directory+window provably cannot separate work: two concurrent
 //! same-role steps dispatched in one workspace overlap in time by
-//! construction. Directory+window remains the key for consumers without a
-//! log to parse (a role tick, a backfill CLI run).
+//! construction. Directory+window remains the key for a sweep, for a step
+//! whose log named no id, and for the backfill CLI — but never for a **role
+//! tick** (Issue #16307): the store is host-wide, the key is not the tick's,
+//! and a tick that named no session id is read not at all rather than through
+//! a concurrent session at the same root.
 //!
 //! # Mapping to [`ModelUsageTotals`]
 //!
@@ -201,8 +203,51 @@ pub fn native_launch_dbs(base: &Path) -> Vec<PathBuf> {
     native_launch_dbs_bounded(base, MAX_NATIVE_LAUNCH_ENTRIES)
 }
 
+/// Every guarded per-launch `data/opencode/log/opencode.log` under `base` —
+/// the same bounded enumeration [`native_launch_dbs`] inspects, mapped to the
+/// log beside each store (Issue #16377). A launch whose run never created a
+/// store is still here when it wrote a log.
+#[must_use]
+pub fn native_launch_logs(base: &Path) -> Vec<PathBuf> {
+    let mut logs: Vec<PathBuf> = launch_dirs(base, MAX_NATIVE_LAUNCH_ENTRIES)
+        .into_iter()
+        .map(|launch| {
+            launch
+                .join("data")
+                .join("opencode")
+                .join("log")
+                .join("opencode.log")
+        })
+        .filter(|log| log.is_file())
+        .collect();
+    // `launch_dirs` yields raw `read_dir` order; sort so the sampler sees a
+    // stable, filesystem-independent order.
+    logs.sort();
+    logs
+}
+
 /// [`native_launch_dbs`] with the inspection bound injectable (tests).
 fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launch_dirs(base, max_entries)
+        .into_iter()
+        .filter_map(|launch| {
+            let db = launch.join("data").join("opencode").join("opencode.db");
+            last_written(&db).map(|written| (written, db))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .take(MAX_NATIVE_LAUNCH_DBS)
+        .map(|(_, db)| db)
+        .collect()
+}
+
+/// Per-launch directories under `base`, at most `max_entries`, ranked by their
+/// own mtime (newest first) when more than that exist — so a live launch is
+/// never lost to arbitrary directory order. An unreadable base or workspace
+/// contributes nothing.
+fn launch_dirs(base: &Path, max_entries: usize) -> Vec<PathBuf> {
     let Ok(workspaces) = std::fs::read_dir(base) else {
         return Vec::new();
     };
@@ -218,35 +263,21 @@ fn native_launch_dbs_bounded(base: &Path, max_entries: usize) -> Vec<PathBuf> {
             launches.push(launch.path());
         }
     }
-    if launches.len() > max_entries {
-        // A backlog: rank by the launch directory's own mtime so the live
-        // launch is not lost to arbitrary directory order.
-        let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
-            .into_iter()
-            .map(|dir| {
-                let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
-                (modified, dir)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        launches = ranked
-            .into_iter()
-            .take(max_entries)
-            .map(|(_, dir)| dir)
-            .collect();
+    if launches.len() <= max_entries {
+        return launches;
     }
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = launches
+    let mut ranked: Vec<(Option<std::time::SystemTime>, PathBuf)> = launches
         .into_iter()
-        .filter_map(|launch| {
-            let db = launch.join("data").join("opencode").join("opencode.db");
-            last_written(&db).map(|written| (written, db))
+        .map(|dir| {
+            let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            (modified, dir)
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    candidates
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
         .into_iter()
-        .take(MAX_NATIVE_LAUNCH_DBS)
-        .map(|(_, db)| db)
+        .take(max_entries)
+        .map(|(_, dir)| dir)
         .collect()
 }
 

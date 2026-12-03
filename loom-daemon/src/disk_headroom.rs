@@ -164,7 +164,9 @@ pub(crate) fn set_free_gb_override(v: Option<u64>) {
 
 #[must_use]
 pub fn path_free_gb(path: &Path) -> Option<u64> {
+    // audited (#16431): the arm only returns the pinned value
     #[cfg(test)]
+    #[allow(clippy::significant_drop_in_scrutinee)]
     if let Some(v) = *FREE_GB_OVERRIDE.lock().unwrap() {
         return Some(v);
     }

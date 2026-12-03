@@ -45,25 +45,13 @@ fn reap_restores_label_for_orphaned_clean_exit_without_pr() {
     let sweep_id = "sweep-issue-77-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(77),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(77),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // no PR produced -> recoverable claim
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-        },
+        // pr_number: None — no PR produced -> recoverable claim.
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(77),
+            2_147_483_640, // ~i32::MAX, almost certainly dead
+            registry.compute_log_path(77),
+        ),
     );
 
     // No checkpoint file exists -> Exited branch -> orphaned-claim recovery.
@@ -137,23 +125,13 @@ fn reap_seeds_open_pr_memo_when_pr_produced_without_checkpoint() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(8170),
-            pid: std::process::id(),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(8170),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(600),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(8170),
+                std::process::id(),
+                registry.compute_log_path(8170),
+            )
         },
     );
 
@@ -346,26 +324,17 @@ fn reap_clean_exit_that_produced_a_pr(registry: &mut SweepRegistry, issue: u32, 
     let sweep_id = format!("sweep-issue-{issue}-clean-exit");
     registry.entries.insert(
         sweep_id.clone(),
+        // pr_number: None — production never populates this, see #8355.
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             // In the past so the checkpoint written below has an mtime inside
             // this run's window (#4009's `checkpoint_written_by_run` guard).
             started_at: Utc::now() - chrono::Duration::seconds(600),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // production never populates this — see #8355
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                pid,
+                registry.compute_log_path(issue),
+            )
         },
     );
     // Retain the handle (mirrors `dispatch()`'s `self.children.insert`) so
@@ -592,24 +561,15 @@ fn cancel_restores_label_when_no_pr_produced() {
     let sweep_id = "sweep-issue-88-test".to_string();
     registry.entries.insert(
         sweep_id.clone(),
+        // pr_number: None — no PR produced -> recoverable claim.
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(88),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None, // no PR produced -> recoverable claim
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640, // ~i32::MAX, almost certainly dead
+                registry.compute_log_path(88),
+            )
         },
     );
 
@@ -659,23 +619,15 @@ fn cancel_does_not_restore_label_when_pr_produced() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(99),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: Some(456), // PR opened -> must NOT reset the label
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            // PR opened -> must NOT reset the label
+            pr_number: Some(456),
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(99),
+            )
         },
     );
 
@@ -724,23 +676,13 @@ fn cancel_prset_does_not_restore_label() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: kind.clone(),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(0),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                kind.clone(),
+                2_147_483_640,
+                registry.compute_log_path(0),
+            )
         },
     );
 
