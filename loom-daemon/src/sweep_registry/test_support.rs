@@ -86,6 +86,10 @@ pub(crate) fn touch_sweep_command(workspace: &Path) {
     let dir = workspace.join(".claude").join("commands").join("loom");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("sweep.md"), "# /loom:sweep (test fixture)\n").unwrap();
+    let scripts = workspace.join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("worktree.sh"), crate::install_compat::STRICT_BUILDER_CAPABILITY)
+        .unwrap();
     install_runtime_admission_fixture(workspace);
 }
 
@@ -2081,8 +2085,9 @@ pub(crate) fn posted_lease_yield(gh_calls: &str) -> bool {
 
 /// Like [`lease_order_dispatch_registry`], but its fake `gh` ALSO answers the
 /// two forge reads [`crate::claim_reconciliation::forge::reconcile_workspace`]
-/// needs — `gh api --include <listing-url>` ([`crate::forge_listing::list_issues_cached`],
-/// which `list_building_issues` wraps) and the `.../comments` lease query
+/// needs — `gh api --include <listing-url>`
+/// ([`crate::forge_listing::list_issues_only_cached_as`], which
+/// `list_building_issues` wraps) and the `.../comments` lease query
 /// ([`crate::claim_reconciliation::forge::fetch_freshest_lease_updated_at`];
 /// since #9548 it reads the same NDJSON, author included, as
 /// [`super::guards::SweepRegistry::read_lease_comments`], so one store answers

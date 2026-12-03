@@ -562,9 +562,7 @@ pub(crate) fn published_host() -> String {
 /// (#14069).
 pub(crate) fn published_host_from_raw(raw_host: &str) -> String {
     use crate::sweep_registry::{opaque_host_id, LEASE_PUBLISH_HOSTNAME_ENV};
-    let publish_raw = std::env::var(LEASE_PUBLISH_HOSTNAME_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    });
+    let publish_raw = crate::env_flag::env_flag(LEASE_PUBLISH_HOSTNAME_ENV).unwrap_or(false);
     if publish_raw {
         raw_host.to_string()
     } else {
@@ -1767,7 +1765,11 @@ impl Ctx {
                         self.me.role,
                         pr_state_of(),
                         refused.as_deref(),
-                        |sha| self.gh.ci_state(sha).exempts(skipped),
+                        |sha| {
+                            self.gh
+                                .release_ci_state(self.pr(), sha, skipped)
+                                .exempts(skipped)
+                        },
                         claimed_head.as_deref(),
                     )
                 }

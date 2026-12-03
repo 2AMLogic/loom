@@ -1425,11 +1425,21 @@ fn fresh_host_broker_policy_refuses_before_any_handoff_write() {
         assert!(!writer.with_extension("called").exists(), "no writer call");
         assert!(gh.queued.borrow().is_none(), "no queue entry");
         assert!(events.all().is_empty(), "no queue event");
-        let HandoffFailure::Authz(HandoffError::WriterCannotPostStatuses(detail)) = error else {
-            panic!("expected a pre-grant broker refusal, got {error:?}");
+        let HandoffFailure::Authz(HandoffError::BrokerUnavailable(ref detail)) = error else {
+            panic!("expected a typed pre-grant broker refusal, got {error:?}");
         };
         assert!(detail.contains(BROKER_REQUIRED_KEY), "{detail}");
         assert!(!detail.contains("earlier handoff") && !detail.contains("delete"), "{detail}");
+        // #16588: the refusal is typed end to end — the sentinel line, the
+        // step line's `reason=`, and the refusal text's own code.
+        assert_eq!(error.stop_reason(), Some("broker_unavailable"));
+        assert!(error.to_string().contains("[BROKER_UNAVAILABLE]"), "{error}");
+        let report = render_handoff(PR, SHA1, &Err(error));
+        assert_eq!(report.code, 3);
+        assert_eq!(
+            report.stdout.first().map(String::as_str),
+            Some("LOOM-MERGE-QUEUE-REFUSED pr=7 reason=broker_unavailable")
+        );
 
         let text = std::fs::read_to_string(log).unwrap();
         assert!(!text.contains(invocation.path().to_str().unwrap()));
@@ -1449,4 +1459,180 @@ fn fresh_host_broker_policy_refuses_before_any_handoff_write() {
         assert_eq!(attempt["outcome"], "probe_refused");
     }
     println!("required-broker-handoffs-checked");
+}
+
+/// The status write of the two-checkout fixture (#16588): through the real
+/// forge (so the synthetic broker is asked), and into the fake forge's own
+/// status map too, since its queue enqueues only a head whose required check
+/// it can see. The gate and the handoff boundary are the real forge's.
+struct BrokerAndForge<'a>(&'a super::gh_lifecycle::GhLifecycleForge, &'a Gh);
+
+impl StatusApi for BrokerAndForge<'_> {
+    fn post_status(&self, commit: &str, state: StatusState, d: &str) -> Result<(), String> {
+        self.0.post_status(commit, state, d)?;
+        self.1.post_status(commit, state, d)
+    }
+    fn post_pr_status(
+        &self,
+        pr: u32,
+        commit: &str,
+        state: StatusState,
+        d: &str,
+    ) -> Result<(), String> {
+        self.0.post_pr_status(pr, commit, state, d)?;
+        self.1.post_pr_status(pr, commit, state, d)
+    }
+    fn can_post_statuses(&self) -> Result<(), String> {
+        self.0.can_post_statuses()
+    }
+    fn begin_handoff(&self, pr: u32, head: &str) {
+        self.0.begin_handoff(pr, head);
+    }
+    fn broker_unavailable(&self, why: &str) -> bool {
+        self.0.broker_unavailable(why)
+    }
+}
+
+/// #16588: one registered worker, two checkout contexts, one broker-required
+/// target and a synthetic status writer. The context that resolves the broker
+/// — the registered workspace, where `forge.mergeQueue.statusCommand` lives —
+/// completes the exact-head grant, posts the status through the writer and
+/// enqueues. The isolated clone, declared broker-required by its dispatcher
+/// but seeing no registry, policy or route record of its own, performs none
+/// of those writes, refuses with the typed `broker_unavailable` reason, and
+/// records the refusal where the next attempt can read it. Without the
+/// declaration the same clone would have selected the direct writer.
+#[cfg(unix)]
+#[test]
+fn a_broker_required_target_hands_off_only_from_a_checkout_that_resolves_the_broker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::gh_lifecycle::GhLifecycleForge;
+    use super::status_route::{BROKER_REQUIRED_ENV, ROUTE_LOG_RELATIVE_PATH};
+    use crate::test_git_helpers::run as git;
+
+    const TARGET: &str = "review/two-checkouts";
+    let checkout = |config: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{TARGET}.git"),
+            ],
+        );
+        std::fs::create_dir(dir.path().join(".loom")).unwrap();
+        std::fs::write(dir.path().join(".loom/config.json"), config).unwrap();
+        dir
+    };
+    // The synthetic status writer: records its argv, posts nothing anywhere.
+    let registered = checkout("{}");
+    let writer = registered.path().join("status-writer");
+    std::fs::write(&writer, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.journal\"\nexit 0\n")
+        .unwrap();
+    std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = writer.with_extension("journal");
+    std::fs::write(
+        registered.path().join(".loom/config.json"),
+        format!(
+            r#"{{"forge":{{"mergeQueue":{{"statusCommand":[{}]}}}}}}"#,
+            serde_json::json!(writer.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let isolated = checkout("{}");
+    assert!(!isolated.path().join(".loom-local").exists());
+
+    // --- the capable context: the registered workspace itself. The status
+    // write goes through the synthetic broker; the fake forge's own status
+    // map is told too, since its queue enqueues only a head whose required
+    // check it can see.
+    let roots = [registered.path().to_path_buf()];
+    let capable = GhLifecycleForge::new_with_registry(
+        "/nonexistent/gh",
+        registered.path(),
+        TARGET,
+        Some(&roots),
+    )
+    .unwrap();
+    let (gh, events) = (Gh::new(), MemoryEventSink::default());
+    let tapped = BrokerAndForge(&capable, &gh);
+    let handoff_ctx = Ctx {
+        statuses: &tapped,
+        ..ctx(&gh, &events, MergeMode::Queue, t0())
+    };
+    let out = handoff(&handoff_ctx, PR, SHA1, &required_ok).unwrap();
+    assert!(matches!(out, EnqueueOutcome::Enqueued { .. }), "{out:?}");
+    assert_eq!(
+        gh.head_status.borrow().get(SHA1),
+        Some(&StatusState::Success),
+        "the exact head carries the authorization"
+    );
+    let posts = std::fs::read_to_string(&journal).unwrap();
+    let writer_lines: Vec<&str> = posts.lines().collect();
+    assert_eq!(writer_lines.len(), 2, "one probe, one post: {posts}");
+    assert!(writer_lines[0].contains("--dry-run"), "the probe: {}", writer_lines[0]);
+    assert!(
+        writer_lines[1].contains(&format!("--repo {TARGET} --sha {SHA1}"))
+            && writer_lines[1].contains(&format!("--context {REQUIRED_CHECK_CONTEXT}"))
+            && writer_lines[1].contains("--state success")
+            && writer_lines[1].contains(&format!("--pr {PR}"))
+            && !writer_lines[1].contains("--dry-run"),
+        "the exact-head post: {}",
+        writer_lines[1]
+    );
+    assert!(gh.queued.borrow().is_some(), "enqueued");
+    assert!(ev_has_enqueued(&events), "the enqueue is recorded");
+    let text = std::fs::read_to_string(registered.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+    assert!(text.contains("\"route\":\"command\""), "{text}");
+    assert!(text.contains("\"outcome\":\"post_ok\""), "{text}");
+
+    // --- the incapable context: the isolated clone, declared broker-required.
+    let statuses = GhLifecycleForge::new_declaring(
+        "/nonexistent/gh",
+        isolated.path(),
+        TARGET,
+        Some(&[]),
+        Some(TARGET),
+    )
+    .unwrap();
+    let (gh, events) = (Gh::new(), MemoryEventSink::default());
+    let handoff_ctx = Ctx {
+        statuses: &statuses,
+        ..ctx(&gh, &events, MergeMode::Queue, t0())
+    };
+    let error = handoff(&handoff_ctx, PR, SHA1, &required_ok).unwrap_err();
+    assert_eq!(gh.comments.borrow().len(), 1, "no grant or rollback");
+    assert!(gh.queued.borrow().is_none(), "no queue entry");
+    assert!(events.all().is_empty(), "no queue event");
+    let HandoffFailure::Authz(HandoffError::BrokerUnavailable(detail)) = &error else {
+        panic!("expected a typed broker refusal, got {error:?}");
+    };
+    assert!(detail.contains(BROKER_REQUIRED_ENV), "{detail}");
+    assert_eq!(error.stop_reason(), Some("broker_unavailable"));
+    let report = render_handoff(PR, SHA1, &Err(error));
+    assert_eq!(report.code, 3);
+    assert_eq!(
+        report.stdout.first().map(String::as_str),
+        Some("LOOM-MERGE-QUEUE-REFUSED pr=7 reason=broker_unavailable")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap().lines().count(),
+        2,
+        "the writer was not asked to probe or post"
+    );
+    let text = std::fs::read_to_string(isolated.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+    assert!(text.contains("\"root_class\":\"invocation-checkout\""), "{text}");
+    assert!(text.contains("\"refusal\":\"broker-missing\""), "{text}");
+    assert!(text.contains("\"outcome\":\"probe_refused\""), "{text}");
+
+    // --- the control: the same clone without the declaration keeps today's
+    // direct route (a repository that never configured a broker).
+    GhLifecycleForge::new_declaring("/nonexistent/gh", isolated.path(), TARGET, Some(&[]), None)
+        .unwrap();
+    let text = std::fs::read_to_string(isolated.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+    assert!(text.contains("\"route\":\"direct\""), "unchanged: {text}");
 }

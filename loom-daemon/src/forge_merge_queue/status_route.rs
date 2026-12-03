@@ -52,6 +52,78 @@ use super::status_command::{self, StatusCommand, CONFIG_KEY};
 /// Where route observations are appended, relative to the invocation root.
 pub const ROUTE_LOG_RELATIVE_PATH: &str = ".loom/logs/merge-queue-route.jsonl";
 
+/// The typed stop reason of a Champion merge step whose execution context
+/// cannot resolve or probe the status broker its target requires (#16588):
+/// a session-placement miss, never `unspecified`. The token the merge-queue
+/// CLI prints, `CHAMPION-STEP` and the released PR lease name, and the
+/// `pass.verdict` / ledger / captain records carry.
+pub const BROKER_UNAVAILABLE_REASON: &str = "broker_unavailable";
+
+/// The environment a dispatching host sets on a `champion_merge` step whose
+/// target requires the trusted broker (#16588): the `owner/repo` slug, nothing
+/// else — never command argv, a path, a URL or a credential. A session whose
+/// own context cannot see the host's registry, fleet tier or machine policy
+/// (a private-clone container) reads it in [`resolve_with`] and refuses
+/// ([`Refusal::BrokerMissing`]) instead of falling through to the direct
+/// writer.
+pub const BROKER_REQUIRED_ENV: &str = "LOOM_MERGE_QUEUE_BROKER_REQUIRED";
+
+/// The obligation a `champion_merge` launch barred from private-clone
+/// containment carries in its admission rejection (#16588), so the spawn can
+/// type its refusal when no host-checkout runtime is left.
+pub const HOST_BROKER_CONTAINMENT_NOTE: &str =
+    "the target requires the host's merge-queue status broker, which a private-clone session \
+     cannot reach (#16588)";
+
+/// The broker-required target the dispatching host declared for this session
+/// (#16588): [`BROKER_REQUIRED_ENV`], trimmed and lowercased, when set.
+pub(super) fn declared_broker_target() -> Option<String> {
+    std::env::var(BROKER_REQUIRED_ENV)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// The target a host about to dispatch a `champion_merge` step on `root` must
+/// keep on a host-checkout session (#16588): its `owner/repo` slug when the
+/// repository runs `champion.mergeMode=queue` and its status route requires
+/// the trusted broker — a `statusCommand` resolves from the host's registered
+/// workspace, the target is known broker-routed, or an unreadable trusted
+/// tier could contain its broker.
+/// Direct merge mode and a verified direct status route need no host broker.
+#[must_use]
+pub fn host_broker_required_target(root: &Path) -> Option<String> {
+    host_broker_required_target_with(root, default_registered_roots().as_deref())
+}
+
+/// [`host_broker_required_target`] with the machine's registered workspace
+/// roots supplied by the caller — the hermetic seam the two-checkout
+/// fixtures drive.
+#[must_use]
+pub fn host_broker_required_target_with(
+    root: &Path,
+    registered: Option<&[PathBuf]>,
+) -> Option<String> {
+    use super::mode::{MergeMode, ResolvedMergeMode};
+    if !matches!(
+        super::mode::resolve_merge_mode(root),
+        Ok(ResolvedMergeMode {
+            mode: MergeMode::Queue,
+            ..
+        })
+    ) {
+        return None;
+    }
+    let target = crate::write_scope::target::read_remotes(root)
+        .into_iter()
+        .find(|r| r.name == "origin")?
+        .nwo;
+    let route = resolve_declaring(root, &target, registered, None);
+    (route.route() == "command"
+        || matches!(route.refusal, Some(Refusal::BrokerMissing | Refusal::TierUnavailable)))
+    .then(|| target.to_ascii_lowercase())
+}
+
 /// How the root the status route was resolved from relates to the invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootClass {
@@ -193,12 +265,30 @@ pub fn resolve(invocation_root: &Path, target: &str, registered: &[PathBuf]) -> 
 /// developer clone, a CI checkout); an unreadable registry, or a registry that
 /// manages other repositories but not this one, trusts nothing — an untrusted
 /// same-slug clone must not supply the broker.
+///
+/// A session the dispatching host declared broker-required for `target`
+/// ([`BROKER_REQUIRED_ENV`], #16588) keeps that requirement even when its own
+/// context cannot see the policy or the route record that established it.
 #[must_use]
 pub fn resolve_with(
     invocation_root: &Path,
     target: &str,
     registered: Option<&[PathBuf]>,
 ) -> ResolvedRoute {
+    let declared = declared_broker_target();
+    resolve_declaring(invocation_root, target, registered, declared.as_deref())
+}
+
+/// [`resolve_with`] with the dispatching host's declaration supplied by the
+/// caller: `Some(slug)` is a session declared broker-required for `slug`.
+#[must_use]
+pub(crate) fn resolve_declaring(
+    invocation_root: &Path,
+    target: &str,
+    registered: Option<&[PathBuf]>,
+    declared: Option<&str>,
+) -> ResolvedRoute {
+    let requires_broker = |roots: &[&Path]| broker_requirement_source(roots, target, declared);
     let host = target_host();
     // A linked worktree resolves to its main checkout, whose remotes and
     // local config tiers it shares (the same deref `Env::current` performs).
@@ -246,9 +336,7 @@ pub fn resolve_with(
                     ));
                     refusal = Some(Refusal::TierUnavailable);
                 } else if matches!(command, Ok(None)) {
-                    if let Some(source) =
-                        broker_requirement_source(&[&root, invocation_root], target)
-                    {
+                    if let Some(source) = requires_broker(&[&root, invocation_root]) {
                         command = Err(format!(
                             "{target} requires a status broker according to {source}, but no \
                              {CONFIG_KEY} command resolves from its trusted root; refusing the \
@@ -289,7 +377,7 @@ pub fn resolve_with(
                             }),
                         )
                     }
-                    Ok(None) => match broker_requirement_source(&[invocation_root], target) {
+                    Ok(None) => match requires_broker(&[invocation_root]) {
                         Some(source) => (
                             Err(format!(
                                 "{target} requires a status broker according to {source}, but \
@@ -565,10 +653,18 @@ fn policy_file_requires_broker(path: &Path, target: &str) -> bool {
 }
 
 /// The source of a broker requirement. Machine policy takes precedence over
-/// a previous command route recorded under one of these roots.
-fn broker_requirement_source(roots: &[&Path], target: &str) -> Option<String> {
+/// the dispatching host's declaration (#16588), which takes precedence over a
+/// previous command route recorded under one of these roots.
+fn broker_requirement_source(
+    roots: &[&Path],
+    target: &str,
+    declared: Option<&str>,
+) -> Option<String> {
     if policy_requires_broker(target) {
         return Some(format!("machine policy {BROKER_REQUIRED_KEY}"));
+    }
+    if declared.is_some_and(|d| d.eq_ignore_ascii_case(target)) {
+        return Some(format!("the dispatching host's {BROKER_REQUIRED_ENV} declaration"));
     }
     roots
         .iter()
@@ -931,5 +1027,112 @@ mod tests {
         assert_eq!(v["head_sha"], sha.as_str());
         assert_eq!(v["operation"], "probe_status");
         assert_eq!(v["outcome"], "probe_refused");
+    }
+
+    /// #16588: a session declared broker-required by its dispatching host
+    /// refuses instead of falling through to the direct writer, whichever
+    /// root class its own context resolves to — and a declaration for
+    /// another target, or none, keeps today's route.
+    #[test]
+    fn a_declared_broker_target_refuses_where_the_context_sees_no_requirement() {
+        // The isolated clone: an empty registry, a checkout of the target,
+        // no command, no policy and no route record of its own.
+        let isolated = checkout_of("o/r");
+        let (registered, class) = (Some(&[][..]), RootClass::InvocationCheckout);
+        let direct = resolve_declaring(isolated.path(), "o/r", registered, None);
+        assert_eq!(direct.route(), "direct");
+        let other = checkout_of("other/repo");
+        let declared = resolve_declaring(isolated.path(), "o/r", registered, Some("O/R"));
+        assert_eq!(declared.root_class, class);
+        assert_eq!(declared.refusal, Some(Refusal::BrokerMissing));
+        assert_eq!(declared.route(), "refused");
+        let err = declared.command.unwrap_err();
+        assert!(err.contains(BROKER_REQUIRED_ENV), "{err}");
+        assert!(!err.contains("machine policy"), "{err}");
+        // Another target's declaration does not reach this one.
+        let mismatch = resolve_declaring(isolated.path(), "o/r", registered, Some("o/other"));
+        assert_eq!(mismatch.route(), "direct");
+        // An unverified root with no command refuses the same way.
+        let stranger = checkout_of("other/repo");
+        let unverified = resolve_declaring(
+            stranger.path(),
+            "o/r",
+            Some(&[other.path().to_path_buf()][..]),
+            Some("o/r"),
+        );
+        assert_eq!(unverified.root_class, RootClass::Unverified);
+        assert_eq!(unverified.refusal, Some(Refusal::BrokerMissing));
+        // A resolving command needs no declaration: the route is `command`.
+        let host = checkout_of("o/r");
+        with_command(&host, CMD);
+        let capable = resolve_declaring(host.path(), "o/r", registered, Some("o/r"));
+        assert_eq!(capable.route(), "command");
+    }
+
+    /// #16588: the host-side placement check. A queue-mode repository whose
+    /// registered workspace resolves a broker (or is known broker-routed
+    /// with none resolving) keeps its `champion_merge` steps on a host
+    /// checkout; direct mode and a repository that never configured a broker
+    /// do not.
+    #[test]
+    fn a_queue_mode_broker_routed_host_declares_its_target() {
+        let registered = checkout_of("o/r");
+        std::fs::write(
+            registered.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"queue"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+        )
+        .unwrap();
+        let roots = [registered.path().to_path_buf()];
+        assert_eq!(
+            host_broker_required_target_with(registered.path(), Some(&roots)),
+            Some("o/r".to_string())
+        );
+        // A target known broker-routed whose command stopped resolving is
+        // still required: its own handoff would refuse `BrokerMissing`.
+        std::fs::write(
+            registered.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"queue"}}"#,
+        )
+        .unwrap();
+        assert_eq!(host_broker_required_target_with(registered.path(), Some(&roots)), None);
+        let seen = checkout_of("o/r");
+        std::fs::write(
+            seen.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"queue"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+        )
+        .unwrap();
+        let seen_roots = [seen.path().to_path_buf()];
+        record(seen.path(), &resolve(seen.path(), "o/r", &seen_roots), "o/r");
+        std::fs::write(
+            seen.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"queue"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            host_broker_required_target_with(seen.path(), Some(&seen_roots)),
+            Some("o/r".to_string())
+        );
+        // Direct mode posts no status: nothing is required.
+        std::fs::write(
+            registered.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"direct"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(host_broker_required_target_with(registered.path(), Some(&roots)), None);
+        // Queue mode without any broker: the ordinary direct-status route.
+        std::fs::write(
+            registered.path().join(".loom/config.json"),
+            r#"{"champion":{"mergeMode":"queue"}}"#,
+        )
+        .unwrap();
+        assert_eq!(host_broker_required_target_with(registered.path(), Some(&roots)), None);
+        // An isolated checkout must not infer direct status from a config
+        // tier the host could not read.
+        std::fs::create_dir_all(registered.path().join(".loom-local")).unwrap();
+        std::fs::write(registered.path().join(".loom-local/fleet-repo.json"), "{").unwrap();
+        assert_eq!(
+            host_broker_required_target_with(registered.path(), Some(&roots)),
+            Some("o/r".to_string())
+        );
     }
 }

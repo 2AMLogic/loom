@@ -9,6 +9,8 @@
 //! `Reverts owner/repo#N` PR body); the verb's header says so.
 
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
+use std::sync::LazyLock;
 
 use super::MERGE_RISK_SELF_RELEASE_MARKER;
 
@@ -20,7 +22,7 @@ pub const REVERT_WINDOW_DAYS: i64 = 7;
 pub const BUCKET_EDGES: [f64; 2] = [0.90, 0.95];
 
 /// The confidence in the last self-release record among `trusted` comment
-/// bodies (oldest first) that has the marker and a valid `Confidence` line.
+/// bodies (oldest first) that carries the standalone marker.
 /// With several records (one per head) the last one is the one on the merged
 /// head. `Err` when a marker is present but no confidence parses.
 pub fn recorded_confidence(trusted: &[String]) -> Result<Option<f64>, String> {
@@ -40,13 +42,130 @@ pub fn recorded_confidence(trusted: &[String]) -> Result<Option<f64>, String> {
     found.transpose()
 }
 
-/// Parse the `- **Confidence**: <0-1> (threshold ...)` line.
+/// Prefer the canonical bullet when present. In prose, read the value next to
+/// "confidence" so a threshold elsewhere in the sentence cannot supply it.
 pub fn parse_confidence(body: &str) -> Result<f64, String> {
-    let line = body
-        .lines()
-        .find_map(|l| l.trim_start().strip_prefix("- **Confidence**:"))
-        .ok_or("self-release record has no Confidence line")?;
-    let tok = line.split_whitespace().next().unwrap_or("");
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\*\*)?\bconfidence\b(?:\.?\*\*)?").expect("confidence label regex")
+    });
+    let mut prose = Err("missing confidence".to_string());
+    let paragraphs = join_soft_wraps(body);
+    for line in paragraphs.lines() {
+        for label in LABEL.find_iter(line) {
+            let Some(token) = prose_score_token(&line[..label.start()], &line[label.end()..])
+            else {
+                continue;
+            };
+            if line[..label.start()].trim() == "-"
+                && line[label.start()..].starts_with("**Confidence**:")
+            {
+                return parse_value(token);
+            }
+            if prose.is_err() {
+                prose = parse_value(token);
+            }
+        }
+    }
+    prose
+}
+
+/// Join continuation lines of release prose, including within a single list item.
+fn join_soft_wraps(body: &str) -> String {
+    static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)").expect("list item regex")
+    });
+    let mut text = String::with_capacity(body.len());
+    let mut can_continue = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        // A blank line, marker, heading, quote, table or fence separates fields.
+        let separate = line.is_empty()
+            || line.starts_with("<!--")
+            || line.starts_with(['#', '>', '|'])
+            || line.starts_with("```")
+            || line.starts_with("~~~");
+        if can_continue && !separate && !LIST_ITEM.is_match(line) {
+            text.push(' ');
+        } else {
+            text.push('\n');
+        }
+        text.push_str(line);
+        can_continue = !separate && !raw.ends_with("  ") && !raw.ends_with('\\');
+    }
+    text
+}
+
+/// Read an adjacent score in either order, unless the label describes a limit.
+fn prose_score_token<'a>(prefix: &'a str, suffix: &'a str) -> Option<&'a str> {
+    static VALUE_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[ \t]+is\b)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—(]+)")
+            .expect("confidence value regex")
+    });
+    static LIMIT_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)(?:
+                \b(?:minimum|min|require[sd]?|requirement|needs?|threshold|policy|at\s+(?:least|most))\b
+                [*\s:=—]* (?:(?:is|of|a)\b\s*)?
+                | [<>≤≥]=?\s*
+            )$",
+        )
+        .expect("preceding threshold qualifier regex")
+    });
+    static LIMIT_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        // A parenthetical can qualify this value (minimum) or supply a
+        // separate value (threshold 0.90). Only the former makes it a limit.
+        Regex::new(
+            r"(?ix)^ (?:(?:is|was)\s+)? (?:the\s+)? \** (?:
+                (?:minimum|min|required|threshold|at\s+least)\b
+                | \( [\s*]* (?:(?:minimum|min|required|threshold)\b[\s*]*)+
+                     (?:(?:for|by|to)\b [^\d()]*)? \)
+            )",
+        )
+        .expect("following threshold qualifier regex")
+    });
+    let after_label = suffix.trim_start_matches([' ', '\t', ':', '=', '—']);
+    if LIMIT_BEFORE.is_match(prefix) || LIMIT_AFTER.is_match(after_label) {
+        return None;
+    }
+    if let Some(value) = VALUE_AFTER.captures(suffix).and_then(|c| c.get(1)) {
+        let word = value.as_str();
+        let explicit = !suffix[..value.start()].trim().is_empty();
+        // Without a separator or "is", an ordinary word ("confidence was
+        // not recorded", "0.97 confidence against ...") is prose.
+        let token = word.trim_end_matches([',', ';', '.']).trim_matches('*');
+        if token.starts_with(['<', '>', '≤', '≥']) {
+            return None;
+        }
+        if explicit || !token.starts_with(char::is_alphabetic) || token.parse::<f64>().is_ok() {
+            // A comma or sentence boundary can introduce a separate limit,
+            // as in "confidence 0.98, threshold 0.90".
+            let rest = &suffix[value.end()..];
+            if !word.ends_with([',', ';', '.']) && LIMIT_AFTER.is_match(rest.trim_start()) {
+                return None;
+            }
+            return Some(word);
+        }
+    }
+
+    let prefix = prefix.trim_end();
+    let (before, word) = prefix
+        .rsplit_once(char::is_whitespace)
+        .unwrap_or(("", prefix));
+    let score = word.trim_start_matches('(').trim_matches('*');
+    // A trailing period ends a sentence or a Markdown list marker ("1.").
+    (!score.ends_with('.') && score.parse::<f64>().is_ok() && !LIMIT_BEFORE.is_match(before))
+        .then_some(score)
+}
+
+fn parse_value(field: &str) -> Result<f64, String> {
+    let tok = field
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '—')
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing confidence")?;
+    let tok = tok.trim_end_matches([',', ';']);
+    let tok = tok.strip_suffix('.').unwrap_or(tok).trim_matches('*');
     let v: f64 = tok
         .parse()
         .map_err(|_| format!("confidence {tok:?} is not a number"))?;
@@ -147,6 +266,86 @@ mod tests {
         assert!(parse_confidence(&rec("1.5")).is_err());
         assert!(parse_confidence(&rec("-0.1")).is_err());
         assert!(parse_confidence(MERGE_RISK_SELF_RELEASE_MARKER).is_err());
+    }
+
+    #[test]
+    fn prose_confidence_is_distinct_from_the_threshold() {
+        for text in [
+            "Confidence 0.97 against the 0.90 threshold.",
+            "Threshold 0.90 — confidence: 0.97.",
+            "**Confidence** — 0.97—threshold 0.90",
+            "Reviewed option 1. Confidence is 0.97.",
+            "1. Confidence: 0.97.",
+            "Confidence 0.97, threshold 0.90.",
+            "Confidence 0.97 (minimum 0.90).",
+            "Confidence: 0.97 >= 0.90 threshold.",
+            "Assessed at 0.97 confidence (threshold 0.90).",
+            "Threshold: **0.90** confidence. Actual confidence: 0.97.",
+            "- **Confidence**: 0.90 minimum. Actual confidence: 0.97.",
+            "Confidence 0.91 in prose.\n- **Confidence**: 0.97 (threshold 0.90)",
+        ] {
+            assert_eq!(parse_confidence(text), Ok(0.97), "{text}");
+        }
+        for text in [
+            "Confidence threshold: 0.90",
+            "(minimum confidence: 0.90)",
+            "Required 0.90 confidence",
+            "Self-release requires confidence: 0.90.",
+            "Self-release requires at least 0.90 confidence.",
+            "Confidence must be at least 0.90.",
+            "Confidence >= 0.90.",
+            "Policy: ≥ 0.90 confidence.",
+            "0.90 confidence (minimum required).",
+            "Confidence: 0.90(minimum).",
+            "Confidence: 0.90 (minimum for self-release).",
+            "0.90 confidence is required.",
+            "Threshold: 0.90 confidence.",
+            "The threshold is 0.90 confidence.",
+            "Confidence: 0.90 minimum.",
+            "Confidence 0.90 was the minimum.",
+            "- **Confidence**: threshold 0.90.",
+            "1. Confidence was not recorded.",
+            "2) **Confidence** was not recorded.",
+        ] {
+            assert_eq!(parse_confidence(text), Err("missing confidence".into()), "{text}");
+        }
+        for token in ["unknown", "NaN", "-0.2", "1.3", "0.97oops", "0.9.7"] {
+            assert!(
+                parse_confidence(&format!("Confidence {token} against threshold 0.90")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_confidence_respects_record_boundaries() {
+        let record = "Confidence 0.91.\n- **Confidence**:\r\n  0.97 against the threshold.";
+        assert_eq!(parse_confidence(record), Ok(0.97));
+        for record in [
+            "Confidence\n \t\n0.97",
+            "Confidence  \n0.97",
+            "Confidence\n- 0.97",
+            "Confidence\n1. 0.97",
+            "Confidence\n<!-- champion:merge-risk-self-release -->\n0.97",
+        ] {
+            assert_eq!(parse_confidence(record), Err("missing confidence".into()), "{record}");
+        }
+    }
+
+    #[test]
+    fn confidence_from_november_release_records() {
+        for (text, score) in [
+            // sky130-ldo#710, loom-ui#6962, gf180-gate-driver#564, klayout-tools#7851
+            ("My confidence is 0.96 against the 0.90 threshold.", 0.96),
+            ("- **Confidence** is 0.99 against the effective 0.9 threshold.", 0.99),
+            ("I assessed review depth at 0.97 confidence against the 0.90 threshold.", 0.97),
+            (
+                "- **Confidence.** 0.97 against the repository's effective 0.90 threshold.",
+                0.97,
+            ),
+        ] {
+            let record = format!("{MERGE_RISK_SELF_RELEASE_MARKER}\n{text}");
+            assert_eq!(recorded_confidence(&[record]), Ok(Some(score)), "{text}");
+        }
     }
 
     #[test]

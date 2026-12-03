@@ -29,10 +29,10 @@ This repository uses several automated tools to detect security issues:
 
 - **Renovate**: Scheduled dependency-version updates for npm, Cargo, and GitHub Actions, gated by a 14-day release-age quarantine
 - **Dependabot**: Security-fix PRs from vulnerability alerts (scheduled version updates are disabled in favor of Renovate)
-- **Cargo Audit**: Scans Rust dependencies for known security vulnerabilities, daily (`.github/workflows/ci-daily.yml`)
+- **Rust Advisory Scanning**: Scheduled Rust vulnerability and advisory scanning is managed centrally for the fleet ([2AMLogic/2am#9189](https://github.com/2AMLogic/2am/issues/9189)) rather than in this repository's daily workflow
 - **NPM Audit**: Scans JavaScript dependencies for known security vulnerabilities
 - **CodeQL**: Static analysis to detect security issues in JavaScript/TypeScript and Rust code, run daily and on demand (`.github/workflows/codeql.yml`)
-- **Cargo Deny**: Supply chain security checks for Rust dependencies
+- **Cargo Deny**: Daily supply chain checks (`bans`, `licenses`, `sources`) for Rust dependencies (`.github/workflows/ci-daily.yml`)
 
 ### Supply Chain Security
 

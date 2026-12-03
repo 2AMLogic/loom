@@ -235,6 +235,7 @@ impl Repository {
         trust: &mut TrustedAuthors,
         now: DateTime<Utc>,
         ttl: f64,
+        allow_own_sweep: bool,
     ) -> Result<LeaseLeg> {
         // Measured on gitea/gitea 1.24.0, 1.24.6 and 1.24.7 (2026-11-30): one
         // read answers every comment (61 posted, 61 rows) and `limit`/`page`
@@ -264,7 +265,7 @@ impl Repository {
                 updated_at: string(row, "updated_at")?.parse()?,
             });
         }
-        Ok(lease_leg(&rows, now, ttl))
+        Ok(lease_leg(&rows, now, ttl, allow_own_sweep))
     }
 }
 

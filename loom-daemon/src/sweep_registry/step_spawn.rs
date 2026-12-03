@@ -59,6 +59,22 @@
 //! spawn as before: the saving never starves a PR, nor delays a verdict
 //! whose evidence is final.
 //!
+//! # The status broker (#16588)
+//!
+//! A `champion_merge` step whose repository runs `champion.mergeMode=queue`
+//! and whose status route requires the trusted broker
+//! (`forge.mergeQueue.statusCommand` resolved from the host's registered
+//! workspace, machine policy, or an earlier route record) cannot run in a
+//! private-clone session: the container mounts neither the workspace's fleet
+//! tier, nor the machine policy, nor the registry that resolves it, and the
+//! handoff there fell through to the direct writer and failed after the
+//! grant. The launch bars containment for such a step, so the preference walk
+//! falls through to a host-checkout runtime; with none left, the step is
+//! refused [`status_route::BROKER_UNAVAILABLE_REASON`] before any claim. The
+//! child carries the required target's slug as
+//! `LOOM_MERGE_QUEUE_BROKER_REQUIRED`, so a session that cannot see the
+//! requirement still refuses before any grant.
+//!
 //! # The captain (#12450)
 //!
 //! With `fleetDispatch.enabled`, the claim is asked of the fleet-dispatch
@@ -75,6 +91,7 @@
 //! its end emits the role tick's capture ([`capture`]).
 
 use super::*;
+use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::runtime_preference::role_draw::RoleDrawRecord;
 use crate::step_role::StepRole;
@@ -375,6 +392,23 @@ pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepR
     }
 }
 
+/// The refusal of a `champion_merge` launch whose admission was rejected
+/// (#16588): `broker_unavailable` when the target requires the host's status
+/// broker and the one-line rejection says a private-clone session was barred
+/// for it — so no host-checkout runtime was left on this worker — else the
+/// ordinary `runtime_rejected`. Pure.
+pub(crate) fn launch_refusal(
+    rejection: &crate::runtime_admission::RuntimeRejection,
+    broker_target: Option<&str>,
+) -> StepRefusal {
+    let line = rejection.refusal_line();
+    if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
+        StepRefusal::new(status_route::BROKER_UNAVAILABLE_REASON, line)
+    } else {
+        StepRefusal::new("runtime_rejected", line)
+    }
+}
+
 impl SweepRegistry {
     /// Spawn one step: resolve, claim, launch, poll and record. Holds `&mut
     /// self` across the account-selection poll; a caller that must not do
@@ -491,6 +525,11 @@ impl SweepRegistry {
         let name = role.role_name();
         if !self.config.role_command_missing(role) {
             self.missing_command_warned.remove(name);
+            if role == StepRole::Builder {
+                self.config
+                    .check_builder_worktree()
+                    .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+            }
             return Ok(());
         }
         let path = self.config.role_command_path(role);
@@ -1060,6 +1099,21 @@ impl SweepRegistry {
                 }
             }),
         );
+        // #16588: a `champion_merge` step whose target requires the host's
+        // merge-queue status broker cannot run in a private-clone session —
+        // the container mounts neither the workspace's fleet tier, nor the
+        // machine policy, nor the registry that resolves it (#8787). Bar
+        // containment, so the preference walk falls through to a host-checkout
+        // runtime; with none left, the refusal is typed `broker_unavailable`.
+        let broker_target = match role {
+            StepRole::ChampionMerge => {
+                crate::forge_merge_queue::status_route::host_broker_required_target(root)
+            }
+            _ => None,
+        };
+        if broker_target.is_some() {
+            containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+        }
         let statically = match crate::runtime_admission::resolve_and_admit(root, name, None) {
             Err(rejection) if rejection.containment_eligible() => {
                 use crate::runtime_preference::ContainmentPreparer;
@@ -1079,13 +1133,19 @@ impl SweepRegistry {
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {
                 log::info!("sweep_registry: the {name} pool is exhausted; steps refused (#11906)");
             }
-            refusal_of(&outcome).with_seat_unavailable(containment.seat_unavailable())
+            let refusal = match &outcome {
+                crate::role_runner::RoleTickOutcome::RuntimeRejected(rejection) => {
+                    launch_refusal(rejection, broker_target.as_deref())
+                }
+                other => refusal_of(other),
+            };
+            refusal.with_seat_unavailable(containment.seat_unavailable())
         })?;
         let selection = containment.take().map(|(selection, _)| selection);
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
-                return Err(StepRefusal::new("runtime_rejected", rejection.refusal_line())
+                return Err(launch_refusal(&rejection, broker_target.as_deref())
                     .with_seat_unavailable(containment.seat_unavailable()));
             }
         };
@@ -1248,8 +1308,10 @@ fn with_model_fallback(
 /// in, so a timed-out step's leases are reaped (#11931); the daemon's lease
 /// host id (`LOOM_LEASE_HOST_ID`), so its pre-taken lease is the session's own
 /// wherever the session runs; its pick journal
-/// (#11877's capture), the service tier for its admitted runtime, and the
-/// curation provenance the role runner gives Curator children.
+/// (#11877's capture), the service tier for its admitted runtime, the
+/// curation provenance the role runner gives Curator children, and the
+/// broker-required declaration a `champion_merge` step's target may carry
+/// (#16588).
 pub(crate) fn apply_step_env(
     cmd: &mut Command,
     root: &Path,
@@ -1289,6 +1351,23 @@ pub(crate) fn apply_step_env(
     } else {
         cmd.env_remove("LOOM_CURATION_MODEL")
             .env_remove("LOOM_CURATION_RUNTIME");
+    }
+    // #16588: a `champion_merge` step whose target requires the host's status
+    // broker carries that fact — the slug alone — into its session, so a
+    // checkout that cannot see the host's registry, fleet tier or policy
+    // refuses before any grant instead of selecting the direct writer.
+    let broker_required = if role == StepRole::ChampionMerge {
+        status_route::host_broker_required_target(root)
+    } else {
+        None
+    };
+    match broker_required {
+        Some(target) => {
+            cmd.env(status_route::BROKER_REQUIRED_ENV, target);
+        }
+        None => {
+            cmd.env_remove(status_route::BROKER_REQUIRED_ENV);
+        }
     }
 }
 
