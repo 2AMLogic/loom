@@ -149,6 +149,8 @@ pub mod agent_skills;
 pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
+/// Process-memory attribution from `/proc` (#16591).
+pub mod allocator;
 pub mod api_keys_pool;
 pub mod auto_update;
 pub mod autonomy_marker;
@@ -237,7 +239,6 @@ pub mod forge_disable_auto_merge;
 pub(crate) mod forge_etag_store;
 pub mod forge_gateway;
 pub(crate) mod forge_gitea_view;
-pub mod forge_host;
 pub mod forge_identity;
 pub mod forge_inventory;
 pub mod forge_listing;
@@ -246,7 +247,6 @@ pub mod forge_merge_config;
 pub mod forge_merge_method;
 pub mod forge_merge_queue;
 pub mod forge_mirror;
-pub mod forge_parser;
 pub mod forge_pr_congestion;
 pub(crate) mod forge_pr_diff;
 pub mod forge_pr_stack;
@@ -343,6 +343,10 @@ pub mod mcp_tool_guard;
 pub mod merge_group_ci;
 pub mod merge_pr;
 pub mod observability;
+/// Rotation of the per-host Loom-managed OpenCode session store (#16376):
+/// `VACUUM INTO` an archive, verify it, and replace the live file only in a
+/// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
+pub mod opencode_db_rotation;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
@@ -417,6 +421,9 @@ pub mod runtime_launch;
 pub mod runtime_preference;
 #[cfg(test)]
 pub(crate) mod runtime_selection_test_support;
+/// Test-only gate for the Rust cache prune plan (#16319).
+#[cfg(test)]
+mod rust_cache_prune_tests;
 pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;

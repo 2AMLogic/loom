@@ -57,7 +57,7 @@ use super::proto::{
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
-use super::table::{ClaimDecision, ExpiredAssignment, Mono, Policy, RefuseOutcome, Table};
+use super::table::{ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, Table};
 use super::telemetry::{self, Call, Counters, HoldFacts};
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
@@ -66,6 +66,11 @@ use crate::telemetry::ops::MetricPoint;
 /// ([`super::table`], #12541). On the wire it is [`RefusalReason::Cooldown`]
 /// (#12551), so a worker tells it from another host's live claim.
 pub const NO_PROGRESS_REASON: &str = "no_progress_cooldown";
+
+/// The span reason of a claim refused because its inputs equal those of the
+/// last no-progress run of the same kind (#16722). On the wire it is
+/// [`RefusalReason::Unchanged`].
+pub const UNCHANGED_REASON: &str = "unchanged_inputs";
 
 /// Wall-clock epoch seconds, the domain Codex hold deadlines (#15091) and
 /// API-key observation deadlines (#16596) live in — the server's [`Clock`]
@@ -652,18 +657,31 @@ impl<I: Identity> Server<I> {
     fn claim(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: ClaimRequest = self.parse(host, body)?;
         call.item = Some((req.repo.clone(), req.item, req.step.clone()));
+        let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
         let decision = self.with_table(|t, now, counters| {
-            let (mut d, cooled) = t.claim_traced(now, host, &req.repo, req.item, &req.step);
+            let (mut d, cooled) =
+                t.claim_with_inputs(now, host, &req.repo, req.item, &req.step, inputs.as_ref());
             if let ClaimDecision::Refused { reason, .. } = &mut d {
                 if let Some(hold) = cooled {
-                    counters.claim_cooled();
-                    call.reason = Some(NO_PROGRESS_REASON.to_string());
+                    let unchanged = *reason == RefusalReason::Unchanged;
+                    if unchanged {
+                        counters.claim_unchanged();
+                    } else {
+                        counters.claim_cooled();
+                        *reason = RefusalReason::Cooldown;
+                    }
+                    let span_reason = if unchanged {
+                        UNCHANGED_REASON
+                    } else {
+                        NO_PROGRESS_REASON
+                    };
+                    call.reason = Some(span_reason.to_string());
                     call.hold = Some(HoldFacts {
                         rung: hold.streak,
                         set_by_outcome: hold.set_by_outcome,
                         set_by_assignment_id: hold.set_by_assignment_id,
+                        kind: hold.inputs.map(|i| i.kind),
                     });
-                    *reason = RefusalReason::Cooldown;
                 } else {
                     counters.claim_refused(*reason);
                 }
@@ -963,7 +981,9 @@ impl<I: Identity> Server<I> {
             if let Some(((repo, item), row)) = t.row_by_id(&req.assignment_id) {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
             }
-            let released = t.release_ordered(now, host, &req.assignment_id, &req.outcome);
+            let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
+            let released =
+                t.release_with_inputs(now, host, &req.assignment_id, &req.outcome, inputs);
             if let Some((repo, _, step)) = &call.item {
                 if step_is_merge(step) {
                     call.merge_slot_holder = Some(slot_holder(t, repo));

@@ -378,6 +378,97 @@ async fn a_no_progress_release_refuses_every_hosts_next_claim_until_the_cooldown
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
 }
 
+/// #16722: a no-progress release that carries its kind and inputs stores
+/// them on the hold; a claim with equal inputs is refused `unchanged`
+/// (span reason `unchanged_inputs`, the hold's rung and kind on the span)
+/// and climbs the ladder once the hold has ended; changed inputs are granted.
+#[tokio::test]
+async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    let fp = json!({"head": "h1", "base": "b1", "labels": "l1:x", "checks": "p0:y",
+                    "trusted": "t1:z"});
+    let with_inputs = |host: &str, fp: &Value| {
+        let mut body = claim_body(host, 9, "champion_merge");
+        body["kind"] = json!("champion_hold_reevaluate");
+        body["fingerprint"] = fp.clone();
+        body.to_string()
+    };
+    let (reply, _) = s.handle(A, "/v1/claim", with_inputs(A, &fp).as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = json!({"host_id": A, "assignment_id": id, "outcome": "noop",
+                         "kind": "champion_hold_reevaluate", "fingerprint": fp});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+    // The hold has ended: equal inputs climb it to the second rung.
+    clock.set(100 + 1800);
+    let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B, &fp).as_bytes());
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["granted"], json!(false));
+    assert_eq!(refusal["reason"], json!("unchanged"));
+    assert_eq!(refusal["retry_after_s"], json!(7200));
+    assert_eq!(call.reason.as_deref(), Some(UNCHANGED_REASON));
+    let hold = call.hold.expect("an unchanged refusal names its hold");
+    assert_eq!(hold.rung, 2);
+    assert_eq!(hold.kind.as_deref(), Some("champion_hold_reevaluate"));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", UNCHANGED_REASON.to_string())), Some(&1));
+
+    // An older worker's claim (no inputs) gets today's time-only refusal.
+    let (reply, _) =
+        s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+
+    // A new trusted review at the same head: granted inside the hold.
+    let mut changed = fp.clone();
+    changed["trusted"] = json!("t2:w");
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &changed).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
+}
+
+/// #16722: `kind` is a worker-supplied token. One outside the scoped set is
+/// dropped at the wire, so the hold stores no inputs and no refusal span
+/// carries it as `hold_kind`; the hold stays time-only.
+#[tokio::test]
+async fn an_unscoped_kind_is_never_stored_or_emitted_as_hold_kind() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    let fp = json!({"head": "h1", "base": "b1", "labels": "l1:x", "checks": "p0:y",
+                    "trusted": "t1:z"});
+    let with_inputs = |host: &str| {
+        let mut body = claim_body(host, 9, "champion_merge");
+        body["kind"] = json!("not-a-kind\u{1b}[31m");
+        body["fingerprint"] = fp.clone();
+        body.to_string()
+    };
+    let (reply, _) = s.handle(A, "/v1/claim", with_inputs(A).as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = json!({"host_id": A, "assignment_id": id, "outcome": "noop",
+                         "kind": "not-a-kind\u{1b}[31m", "fingerprint": fp});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+    // Inside the hold: the time-only refusal, naming no kind.
+    clock.set(200);
+    let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let hold = call.hold.expect("a cooldown refusal names its hold");
+    assert_eq!(hold.kind, None);
+    // After it: granted, not re-armed as unchanged.
+    clock.set(100 + 1800);
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
+}
+
 // Queue candidates are discovery fixtures only; every refusal still goes through
 // the server's authenticated-host/body check and the real assignment table.
 fn refusal_queue_snapshot(updated_at: &str) -> RepoSnapshot {

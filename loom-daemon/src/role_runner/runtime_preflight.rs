@@ -217,7 +217,15 @@ pub(crate) fn check(
         // statically-admitted runtime entirely cannot borrow that runtime's
         // verdict, and launching the unlisted runtime anyway would route
         // around the operator's configuration.
-        gate(admission)?;
+        // A host-only placement failure belongs to this preference walk.
+        // The static runtime can be an unlisted Claude with no token pool.
+        let broker_refused = resolution.skipped.iter().any(|skip| {
+            matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
+                if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
+        });
+        if !broker_refused {
+            gate(admission)?;
+        }
         note_pre_spawn_skip(logs, role, &exhausted);
         return Err(RoleTickOutcome::RuntimeRejected(RuntimeRejection {
             role: role.to_string(),

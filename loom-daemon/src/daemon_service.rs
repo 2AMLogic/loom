@@ -282,15 +282,14 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
     // Start the background maintenance threads the activity module owns:
     // (1) transcript token ingestion (Issue #8059; on by default since #8477
-    // — see that module's doc for why). This is the only writer
-    // `resource_usage` has on a dispatch-driven host — the IPC
-    // `GetTerminalOutput` path a `claude -p` sweep never traverses is the
-    // other one; (2) since #8758, the scheduled raw-transcript archive pass
-    // (opt-in via `autonomous.transcriptArchive`). For both, `sweep_workspace`
-    // is read only to resolve the `autonomous.*` config block — the passes
-    // themselves are workspace-independent, reading every project's
-    // transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Handles
-    // dropped, threads run on.
+    // — see that module's doc for why). On a daemon host this is the only
+    // writer `resource_usage` has: the terminal-output scraper that was the
+    // other one was retired in #15568. (2) Since #8758, the scheduled
+    // raw-transcript archive pass (opt-in via `autonomous.transcriptArchive`).
+    // For both, `sweep_workspace` is read only to resolve the `autonomous.*`
+    // config block — the passes themselves are workspace-independent, reading
+    // every project's transcripts under `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`.
+    // Handles dropped, threads run on.
     let (_ingest_handle, _transcript_archive_handle) =
         activity::start_maintenance_threads(&db_path, &sweep_workspace);
 

@@ -2277,7 +2277,7 @@ the backstop" is a query over the journal, not a grep of the daemon log.
 resolves the role through `resolve_for_dispatch` (so `runtimes.rolePreference.<role>`
 applies; a parent dispatch's inherited `LOOM_RUNTIME`+`LOOM_ROLE` pin is dropped
 first, `LOOM_RUNTIME_<ROLE>` still wins), creates a missing worktree via
-`worktree.sh N [--base BRANCH]` / `pr-worktree.sh`, then launches the guarded native worker (`spawn-worker.sh`) in the
+`worktree.sh N --require-ownership [--base BRANCH]` (Builder; requires exit 0 and `OWNED` from the running daemon's strict lease call, with `LOOM_SWEEP_RUN_ID` set to the sweep's successful preflight `RUN_ID` — never invented) / `pr-worktree.sh` (Doctor), then launches the guarded native worker (`spawn-worker.sh`) in the
 issue worktree with the chosen tap pinned through `launch_env::apply_launch_env`,
 so the launch record shows the real runtime and model profile. A `claude`
 resolution prints `outcome=delegate-to-claude` and exits 0 without launching.
