@@ -389,6 +389,11 @@ pub struct Item {
     /// Absent when the label is on the PR itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
+    /// What the draw saw of the step's PR (#16722): set by the step tick's
+    /// gather for a step compared by input, from reads it already made, and
+    /// sent with the captain claim. Never a draw term; not serialized.
+    #[serde(skip)]
+    pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
     /// #16709: set on a Judge step drawn as an independent second review;
     /// the spawn refuses the runtimes it names. The step path re-checks its
     /// head against the PR's live head (`step_dispatch::gather`).
@@ -858,6 +863,7 @@ fn classify_item(
         story_points: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
+        inputs: None,
         operator_hold_issue: if verdict == Verdict::Pass(PassReason::Operator) {
             holding_issue
         } else {

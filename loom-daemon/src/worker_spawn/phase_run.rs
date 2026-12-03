@@ -326,6 +326,13 @@ pub fn is_inherited_dispatch_pin(runtime: Option<&str>, role: Option<&str>) -> b
     set(runtime) && set(role)
 }
 
+/// The one documented way out of an existing issue checkout that lacks
+/// `.loom-managed` or carries `.loom-unclaimed`: both Builder entry points
+/// refuse it and nothing removes it. `worktree.sh`'s
+/// `_wt_ownership_not_ready_refusal` prints the same pointer (#14438).
+const OWNERSHIP_NOT_READY_RECOVERY: &str = "Confirm abandonment, then recover per \
+     .loom/docs/troubleshooting.md, section \"Builder worktree ownership is not ready\" (#14438).";
+
 /// Resolve (creating if needed) the managed worktree the phase runs in.
 ///
 /// `worker run` is the step that *launches* the Builder, so a fresh issue has
@@ -349,13 +356,22 @@ fn ensure_worktree(
     let dir = crate::worktree_root::worktree_root_readable(root);
     let issue_wt = dir.join(format!("issue-{issue}"));
     if issue_wt.is_dir() {
-        if role == Role::Builder
-            && (!issue_wt.join(".loom-managed").is_file()
-                || issue_wt.join(".loom-unclaimed").exists())
-        {
-            return Err(LaunchError::config(
-                "Builder worktree ownership is not ready; refusing reuse",
-            ));
+        let marked = issue_wt.join(".loom-unclaimed").exists();
+        if role == Role::Builder && (!issue_wt.join(".loom-managed").is_file() || marked) {
+            // Neither fact says who owns the checkout now, so it is left as
+            // found; `worktree.sh`'s `_wt_ownership_not_ready_refusal` names
+            // the same operator procedure (#14438).
+            let why = if marked {
+                "carries a .loom-unclaimed marker (a refused Builder's checkout that could not be discarded)"
+            } else {
+                "has no .loom-managed sentinel (its creator may still be establishing ownership, or it is user-owned)"
+            };
+            return Err(LaunchError::config(format!(
+                "Builder worktree ownership is not ready: {}; {why}; refusing reuse. \
+                 Left in place: neither fact establishes current ownership or authorizes \
+                 removal. {OWNERSHIP_NOT_READY_RECOVERY}",
+                issue_wt.display()
+            )));
         }
         return Ok(issue_wt);
     }
@@ -889,10 +905,21 @@ mkdir -p ".loom/worktrees/issue-$1"
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join(".loom/worktrees/issue-42");
         std::fs::create_dir_all(&wt).unwrap();
-        assert!(ensure_worktree(dir.path(), Role::Builder, 42, None, None).is_err());
+        // #14438: each refusal names the checkout, says which fact it found, and
+        // points at the one documented operator procedure -- the same section
+        // `worktree.sh`'s refusal names.
+        let recovery = "section \"Builder worktree ownership is not ready\" (#14438)";
+        let err = ensure_worktree(dir.path(), Role::Builder, 42, None, None).unwrap_err();
+        assert!(err.message.contains(&wt.display().to_string()));
+        assert!(err.message.contains("has no .loom-managed sentinel"));
+        assert!(err.message.contains(recovery));
         std::fs::write(wt.join(".loom-managed"), "").unwrap();
         std::fs::write(wt.join(".loom-unclaimed"), "").unwrap();
-        assert!(ensure_worktree(dir.path(), Role::Builder, 42, None, None).is_err());
+        let err = ensure_worktree(dir.path(), Role::Builder, 42, None, None).unwrap_err();
+        assert!(err.message.contains(&wt.display().to_string()));
+        assert!(err.message.contains("carries a .loom-unclaimed marker"));
+        assert!(!err.message.contains("has no .loom-managed sentinel"));
+        assert!(err.message.contains(recovery));
         assert_eq!(ensure_worktree(dir.path(), Role::Doctor, 42, None, None).unwrap(), wt);
         std::fs::remove_file(wt.join(".loom-unclaimed")).unwrap();
         assert_eq!(ensure_worktree(dir.path(), Role::Builder, 42, None, None).unwrap(), wt);
