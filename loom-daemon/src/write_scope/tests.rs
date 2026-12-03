@@ -1103,7 +1103,9 @@ fn daemon_write_paths_are_scoped() {
 
                 let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
                 let body = resolve_repo_body(&shared);
-                let origin = body.find(r#"["remote", "get-url", "origin"]"#);
+                // The origin read is the shared cached `git remote get-url
+                // origin` (#16638); it must still come before the gh fallback.
+                let origin = body.find("git_utils::origin_url_bounded(dir");
                 let fallback = body.find(r#"["repo", "view""#);
                 assert!(
                     matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),

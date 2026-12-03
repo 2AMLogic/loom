@@ -260,25 +260,35 @@ fn fake_git(dir: &Path, body: &str) -> String {
 
 #[test]
 fn the_remote_read_names_the_origin_repo() {
+    // The read goes through the shared per-checkout cache (#16638), whose
+    // `git` children are pointed away from the host's own config for this
+    // thread, like the fixture's `git` is.
+    crate::git_utils::checkout_facts::set_test_git_env(&[
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]);
     let tmp = tempfile::tempdir().unwrap();
-    let git = fake_git(
-        tmp.path(),
-        "[ \"$*\" = 'remote get-url origin' ] && echo 'git@github.com:acme/app.git'",
-    );
-    assert_eq!(
-        bounded_remote(&git, tmp.path(), Duration::from_secs(20)).as_deref(),
-        Some("acme/app")
-    );
+    let budget = Duration::from_secs(20);
+    let repo = |name: &str, origin: Option<&str>| {
+        let root = tmp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        crate::test_git_helpers::run(&root, &["init", "-q"]);
+        if let Some(origin) = origin {
+            crate::test_git_helpers::run(&root, &["remote", "add", "origin", origin]);
+        }
+        root
+    };
+    let app = repo("app", Some("git@github.com:acme/app.git"));
+    assert_eq!(bounded_remote("git", &app, budget).as_deref(), Some("acme/app"));
     // No origin, an unparseable URL, no git at all: no repository, no error.
-    let none = fake_git(tmp.path(), "exit 2");
-    assert_eq!(bounded_remote(&none, tmp.path(), Duration::from_secs(20)), None);
-    let odd = fake_git(tmp.path(), "echo 'not a url'");
-    assert_eq!(bounded_remote(&odd, tmp.path(), Duration::from_secs(20)), None);
+    assert_eq!(bounded_remote("git", &repo("no-origin", None), budget), None);
+    assert_eq!(bounded_remote("git", &repo("odd", Some("not a url")), budget), None);
+    // A cold root, so the read has to reach `git`: a warm one is served
+    // from the cache without one.
     let missing = tmp.path().join("no-such-git");
-    assert_eq!(
-        bounded_remote(&missing.to_string_lossy(), tmp.path(), Duration::from_secs(20)),
-        None
-    );
+    let cold = repo("cold", Some("git@github.com:acme/app.git"));
+    assert_eq!(bounded_remote(&missing.to_string_lossy(), &cold, budget), None);
+    crate::git_utils::checkout_facts::set_test_git_env(&[]);
 }
 
 #[test]

@@ -52,7 +52,6 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::forge_call_stats::{self, CallAttribution, CallIdentity, Outcome, Pool};
@@ -69,22 +68,13 @@ const ROLE_MAX: usize = 32;
 /// read takes a few milliseconds.
 const REMOTE_BUDGET: Duration = Duration::from_millis(500);
 
-/// `cwd`'s `origin` remote as `owner/repo`, read with `git` under `budget`:
-/// the child (and its process group) is killed at the deadline and the
-/// answer is `None`. Local only — never a forge call.
+/// `cwd`'s `origin` remote as `owner/repo`, through the shared cached read
+/// under `budget` (#16638): a warm checkout costs no `git` child at all, and
+/// a `git` that outlives the budget is killed and the answer is `None`.
+/// Local only — never a forge call.
 fn bounded_remote(git: &str, cwd: &Path, budget: Duration) -> Option<String> {
-    let mut cmd = Command::new(git);
-    cmd.args(["remote", "get-url", "origin"])
-        .current_dir(cwd)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null());
-    match crate::proc_exec::run_bounded(cmd, budget) {
-        Ok(crate::proc_exec::Completion::Exited(out)) if out.status.success() => {
-            crate::forge_etag_store::parse_remote_url(&String::from_utf8_lossy(&out.stdout))
-                .map(|(_, nwo)| nwo)
-        }
-        _ => None,
-    }
+    crate::git_utils::checkout_facts::origin_url_bounded_as(git, cwd, budget)
+        .and_then(|url| crate::forge_etag_store::parse_remote_url(&url).map(|(_, nwo)| nwo))
 }
 
 /// The ledger `caller` for a `gh <command> …`, or `None` for a command that
