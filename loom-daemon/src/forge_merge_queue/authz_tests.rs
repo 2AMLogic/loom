@@ -740,19 +740,13 @@ mod status_command_route {
 
     // ---- #14632: the route follows the target, not the invocation root ----
 
-    /// A `gh` stand-in that records its arguments, answers the status POST
-    /// with an empty object, and fails every other call (so any unexpected
-    /// forge read is loud).
-    fn gh_stub(dir: &std::path::Path) -> String {
+    /// A recording gh stub. Each test supplies the responses for its endpoints.
+    fn gh_stub(dir: &std::path::Path, responses: &str) -> String {
         let path = dir.join("gh-stub.sh");
         let log = dir.join("gh.log");
         std::fs::write(
             &path,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *statuses*) echo '{{}}'; exit 0;; \
-                 *) exit 1;; esac\n",
-                log.display()
-            ),
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n{responses}\n", log.display()),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -889,19 +883,135 @@ mod status_command_route {
     }
 
     #[test]
+    fn grant_and_verdict_use_the_registered_targets_comment_policy() {
+        use crate::forge_merge_queue::forge::{read_facts, LifecycleForge};
+        use crate::forge_merge_queue::grants::{grant_body, CommentGrantStore};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        let mut comments = Vec::new();
+        for (dir, issuer, sha) in [
+            (target.path(), "target-reviewer", SHA1),
+            (invocation.path(), "local-reviewer", SHA2),
+        ] {
+            std::fs::write(
+                dir.join(".loom/config.json"),
+                json!({"forge":{"trustedCommenters":[issuer]}}).to_string(),
+            )
+            .unwrap();
+            for body in [
+                grant_body(PR, sha, 1, "2026-01-01T00:00:00Z"),
+                format!("<!-- loom:verdict-sha sha={sha} verdict=approved -->"),
+            ] {
+                comments.push(
+                    json!({"user":{"login":issuer}, "author_association":"NONE", "body":body}),
+                );
+            }
+        }
+        std::fs::write(
+            invocation.path().join("comments.json"),
+            serde_json::to_vec(&comments).unwrap(),
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation.path(),
+            &format!(
+                r#"case "$*" in
+                */comments*) cat "$(dirname "$0")/comments.json";;
+                */pulls/{PR}) echo '{{"state":"open","head":{{"sha":"{SHA1}"}},"labels":[]}}';;
+                *) exit 1;;
+            esac"#
+            ),
+        );
+        let forge = GhLifecycleForge::new_with_registered(
+            &gh,
+            invocation.path(),
+            "o/r",
+            &[target.path().to_path_buf()],
+        )
+        .unwrap();
+        let store = CommentGrantStore::new(&forge, "test", chrono::Utc::now());
+        assert_eq!(store.get(PR).unwrap().unwrap().approved_sha, SHA1);
+        assert_eq!(read_facts(&forge, PR).unwrap().verdict_current, Fact::Known(true));
+
+        let unverified =
+            GhLifecycleForge::new_with_registered(&gh, invocation.path(), "o/other", &[]).unwrap();
+        assert!(unverified.trusted_comments(PR).is_err());
+    }
+
+    fn direct_writer(target: &std::path::Path, invocation: &std::path::Path) -> GhLifecycleForge {
+        std::fs::write(
+            target.join(".loom/config.json"),
+            r#"{"forge":{"githubApp":{"appId":"42","privateKeyPath":"/unused"}}}"#,
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation,
+            r#"case "$*" in
+            *"POST repos/o/r/statuses/"*) cat post.json;;
+            "api apps/test-writer") echo '{"id":42}';;
+            "api apps/other-writer") echo '{"id":71}';;
+            *) exit 1;;
+        esac"#,
+        );
+        GhLifecycleForge::new_with_registered(&gh, invocation, "o/r", &[target.to_path_buf()])
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_group_and_head_withdrawals_require_the_bound_publisher() {
+        use crate::forge_merge_queue::group_authz::{Member, MergeGroup};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        let forge = direct_writer(target.path(), invocation.path());
+        let group = MergeGroup {
+            commit: SHA2.into(),
+            members: vec![Member {
+                pr: PR,
+                head: SHA1.into(),
+            }],
+        };
+        for (creator, confirmed) in [
+            (json!({"type":"Bot","login":"test-writer[bot]"}), true),
+            (json!({"type":"Bot","login":"other-writer[bot]","id":42}), false),
+            (json!({"type":"Bot","login":"unknown-app[bot]"}), false),
+            (json!({"type":"User","login":"test-writer"}), false),
+            (json!(null), false),
+        ] {
+            let status =
+                json!({"context": REQUIRED_CHECK_CONTEXT, "state":"failure", "creator":creator});
+            std::fs::write(target.path().join("post.json"), status.to_string()).unwrap();
+            let out = revoke_refail_dequeue(
+                MergeMode::Queue,
+                true,
+                &FakeForge::new(),
+                &MemoryGrantStore::default(),
+                &forge,
+                &|| Ok(vec![group.clone()]),
+                &|| Ok(SHA1.into()),
+                PR,
+            );
+            assert_eq!(out.refailed.is_ok(), confirmed, "{creator}");
+            assert_eq!(out.head_failed.is_ok(), confirmed, "{creator}");
+            assert_eq!(out.passed_checks_withdrawn(), confirmed, "{creator}");
+        }
+    }
+
+    #[test]
     fn a_target_intentionally_on_direct_status_keeps_it_from_an_isolated_root() {
         // The registered root configures no broker: direct posting is the
         // configured route and must keep working through the writer.
         let (f, s) = (FakeForge::new(), MemoryGrantStore::default());
-        let registered = checkout_of("o/r"); // committed config is `{}`
+        let registered = checkout_of("o/r");
         let isolated = checkout_of("o/r");
-        let forge = GhLifecycleForge::new_with_registered(
-            &gh_stub(isolated.path()),
-            isolated.path(),
-            "o/r",
-            &[registered.path().to_path_buf()],
-        )
-        .unwrap();
+        let forge = direct_writer(registered.path(), isolated.path());
+        std::fs::write(
+            registered.path().join("post.json"),
+            r#"{"context":"loom/merge-authorization","state":"success","creator":{"type":"Bot","login":"test-writer[bot]"}}"#,
+        ).unwrap();
         assert!(matches!(handoff_via(&f, &s, &forge), Ok(EnqueueOutcome::Enqueued { .. })));
         let calls = logged(&isolated.path().join("gh.log"));
         let post = calls

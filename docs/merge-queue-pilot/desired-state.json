@@ -5,7 +5,7 @@
   "champion": { "mergeMode": "direct", "_cutover_value": "queue" },
   "required_status_checks": {
     "_note": "The ruleset's `required_status_checks` entries. `loom/merge-authorization` is a commit status posted by the queue-mode daemon's writer App (outside Actions), never by a workflow: it records the Judge/Champion grant, never test success. `CI Result` is the test verdict from ci.yml's merge-group run and stays a separate required context.",
-    "_source": "Keep RESOLVE_WRITER_APP_ID until the operator identifies the direct writer or broker App and verifies candidate workflows cannot use its credential or request a status. Follow 'Pilot cutover' step 4 in defaults/docs/merge-queue-ci.md. Bind integration_id to the verified App ID and require live eligibility to report that ID as authorization_source before switching to queue mode.",
+    "_source": "Keep RESOLVE_WRITER_APP_ID until the operator identifies the direct writer or broker App and verifies candidate workflows cannot use its credential, request a status through its broker, or act as any grant or Judge verdict issuer trusted by the target checkout. Follow 'Pilot cutover' step 4 in defaults/docs/merge-queue-ci.md. Bind integration_id to the verified App ID and require live eligibility to report that ID as authorization_source before switching to queue mode.",
     "required_status_checks": [
       { "context": "CI Result" },
       { "context": "loom/merge-authorization", "integration_id": "RESOLVE_WRITER_APP_ID" }

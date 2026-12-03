@@ -35,11 +35,9 @@ pub const REMOVALS_QUERY: &str = "query($owner: String!, $name: String!, $number
 pub struct GhLifecycleForge {
     gh: String,
     root: PathBuf,
-    /// The trusted status-route root (#14632): the registered workspace for
-    /// the exact target when this machine has one, else `root` when it is
-    /// itself a checkout of the target, else `root`. Broker probe/post
-    /// invocations and the writer-identity read run with this root.
-    command_root: PathBuf,
+    /// Checkout verified for the exact target. Grants and verdicts require its
+    /// comment policy, even when the invocation ran in a clone of the same repo.
+    trusted_root: Option<PathBuf>,
     pub(super) publisher_app_id: Option<u64>,
     owner: String,
     name: String,
@@ -107,10 +105,7 @@ impl GhLifecycleForge {
                     gh: gh.to_string(),
                     root: root.to_path_buf(),
                     publisher_app_id,
-                    command_root: route
-                        .trusted_root
-                        .clone()
-                        .unwrap_or_else(|| root.to_path_buf()),
+                    trusted_root: route.trusted_root,
                     owner,
                     name: repo,
                     status_command: route.command,
@@ -137,7 +132,7 @@ impl GhLifecycleForge {
     /// The root broker invocations run from (#14632): the trusted root for
     /// the exact target, falling back to the invocation root.
     pub(super) fn command_root(&self) -> &Path {
-        &self.command_root
+        self.trusted_root.as_deref().unwrap_or(&self.root)
     }
 
     /// Remember the PR and head of the handoff in progress (#14636).
@@ -296,7 +291,11 @@ impl LifecycleForge for GhLifecycleForge {
     }
 
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String> {
-        let text = self.ok(
+        let root = self.trusted_root.as_deref().ok_or_else(|| {
+            format!("no verified checkout for the comment trust policy of {}", self.nwo())
+        })?;
+        let text = self.ok_in(
+            root,
             "merge_queue.pr_comments",
             AccessIntent::Read,
             &[
@@ -305,7 +304,7 @@ impl LifecycleForge for GhLifecycleForge {
                 s("--paginate"),
             ],
         )?;
-        crate::comment_trust::TrustPolicy::for_root(&self.root)
+        crate::comment_trust::TrustPolicy::for_root(root)
             .trusted_bodies(text.as_bytes())
             .ok_or_else(|| "comment listing could not be parsed".to_string())
     }

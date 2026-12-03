@@ -8,9 +8,8 @@
 //! [`GhLifecycleForge`] is the GitHub implementation, and
 //! [`revoke_for_transition_groups`] is what the Loom-owned transitions call.
 //!
-//! Over-failing only ever withdraws authority, so every error path here
-//! leaves the PR *less* mergeable, never more. Direct mode returns before the
-//! first forge call.
+//! A failed withdrawal can leave a previous success effective. Direct mode
+//! returns before the first forge call.
 
 use super::authz::{Revocation, REQUIRED_CHECK_CONTEXT};
 use super::gh_lifecycle::GhLifecycleForge;
@@ -67,21 +66,7 @@ pub fn parse_latest_status(
     let Some(expected) = expected_app else {
         return Ok(None);
     };
-    let slug = s
-        .pointer("/creator/login")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|login| login.strip_suffix("[bot]"))
-        .filter(|slug| {
-            !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        });
-    let Some(slug) = slug.filter(|_| {
-        s.pointer("/creator/type")
-            .and_then(serde_json::Value::as_str)
-            == Some("Bot")
-    }) else {
-        return Ok(None);
-    };
-    if app_for_slug(slug)? != expected {
+    if !published_by(s, expected, app_for_slug)? {
         return Ok(None);
     }
     let state = match s.get("state").and_then(serde_json::Value::as_str) {
@@ -96,6 +81,31 @@ pub fn parse_latest_status(
         .unwrap_or("")
         .to_string();
     Ok(Some((state, desc)))
+}
+
+/// REST status creators carry a bot user ID. Resolve the bot login to its
+/// integration ID for both a newly created status and a previously seen one.
+fn published_by(
+    status: &serde_json::Value,
+    expected: u64,
+    app_for_slug: impl FnOnce(&str) -> Result<u64, String>,
+) -> Result<bool, String> {
+    let slug = status
+        .pointer("/creator/login")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|login| login.strip_suffix("[bot]"))
+        .filter(|slug| {
+            !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    let Some(slug) = slug.filter(|_| {
+        status
+            .pointer("/creator/type")
+            .and_then(serde_json::Value::as_str)
+            == Some("Bot")
+    }) else {
+        return Ok(false);
+    };
+    Ok(app_for_slug(slug)? == expected)
 }
 
 /// Entries carry the group commit (`headCommit`) built for them.
@@ -386,7 +396,10 @@ impl GhLifecycleForge {
             }
             Ok(None) => {}
         }
-        self.ok_in(
+        let expected = self
+            .publisher_app_id
+            .ok_or("no verified direct publisher App ID")?;
+        let text = self.ok_in(
             self.command_root(),
             "merge_queue.post_status",
             AccessIntent::Write,
@@ -402,8 +415,18 @@ impl GhLifecycleForge {
                 "-f".into(),
                 format!("description={desc}"),
             ],
-        )
-        .map(|_| ())
+        )?;
+        let status: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("unparseable status POST response: {e}"))?;
+        if status["context"] != REQUIRED_CHECK_CONTEXT || status["state"] != state {
+            return Err(
+                "status POST response did not confirm the requested context and state".into()
+            );
+        }
+        if !published_by(&status, expected, |slug| self.app_for_slug(slug))? {
+            return Err(format!("status POST response did not confirm publisher App {expected}"));
+        }
+        Ok(())
     }
 }
 
@@ -448,6 +471,20 @@ impl StatusApi for GhLifecycleForge {
 }
 
 impl GhLifecycleForge {
+    fn app_for_slug(&self, slug: &str) -> Result<u64, String> {
+        let text = self.ok_in(
+            self.command_root(),
+            "merge_queue.status_publisher",
+            AccessIntent::Read,
+            &["api".into(), format!("apps/{slug}")],
+        )?;
+        let app: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("unparseable publisher App: {e}"))?;
+        app["id"]
+            .as_u64()
+            .ok_or_else(|| "publisher App has no id".to_string())
+    }
+
     fn can_post_statuses_inner(&self) -> Result<(), String> {
         // A configured poster replaces the writer App's permission as the gate.
         match self.status_command() {
@@ -459,7 +496,10 @@ impl GhLifecycleForge {
             }
             Ok(None) => {}
         }
-        // Unreadable or no App writer: unknown, so leave it to the post.
+        self.publisher_app_id
+            .ok_or("no verified direct publisher App ID")?;
+        // When the installation permission cannot be read, the POST still
+        // has to confirm the configured publisher.
         match crate::merge_group_ci::eligibility::writer_statuses(
             self.gh(),
             self.command_root(),
@@ -490,18 +530,7 @@ impl GroupForge for GhLifecycleForge {
         )?;
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("unparseable statuses: {e}"))?;
-        parse_latest_status(&v, self.publisher_app_id, |slug| {
-            let text = self.ok(
-                "merge_queue.status_publisher",
-                AccessIntent::Read,
-                &["api".into(), format!("apps/{slug}")],
-            )?;
-            let app: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|e| format!("unparseable publisher App: {e}"))?;
-            app["id"]
-                .as_u64()
-                .ok_or_else(|| "publisher App has no id".to_string())
-        })
+        parse_latest_status(&v, self.publisher_app_id, |slug| self.app_for_slug(slug))
     }
 
     fn groups(&self) -> Result<Vec<MergeGroup>, String> {

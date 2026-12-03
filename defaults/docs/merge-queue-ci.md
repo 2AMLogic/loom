@@ -340,10 +340,10 @@ run before the first grant write or revoke (#12579):
   reports `LOOM-MERGE-QUEUE-HANDED-OFF` ("was already in the queue") and changes
   nothing: no revoke, no re-grant, no status write. A credential that cannot
   post statuses therefore cannot dequeue a PR another identity queued.
-- Otherwise, a writer App whose installation has `statuses` below `write` is
-  refused with `[WRITER_CANNOT_POST_STATUSES]` (exit 3) before any grant is
+- On the direct status route, an unknown publisher App ID or a writer
+  installation with `statuses` below `write` is refused with `[WRITER_CANNOT_POST_STATUSES]` (exit 3) before any grant is
   written. Nothing is revoked and an existing queue entry is left alone. Fix the
-  App's permission; Loom does not change it.
+  configured App identity or its installation permission before retrying.
 
 ## How `ci.yml` is qualified
 
@@ -559,9 +559,19 @@ The operator owns publisher enrollment, ruleset changes and activation. Keep
    environment. Its requested token permissions do not isolate the underlying
    key. An App accessible to candidate workflows is ineligible even when its
    ID matches the ruleset. Use an isolated App and require broker requests to
-   authenticate the daemon. Leave `RESOLVE_WRITER_APP_ID` unresolved until
-   the operator verifies isolation for the selected route, then record the
-   verified ID in `docs/merge-queue-pilot/desired-state.json`.
+   authenticate the daemon.
+
+   From the target's protected checkout, inventory the identities whose PR
+   comments the effective policy accepts as a Champion grant or Judge verdict.
+   Include trusted repository associations, fleet Apps, the writer identity,
+   the fleet admin roster and `forge.trustedCommenters`. For each issuer,
+   verify that candidate workflows cannot post or edit trusted comments as
+   that identity. Record the credential access and caller restrictions with
+   the publisher evidence. In this pilot, the Harness Pins App is also trusted
+   for comments. While its key is accessible to candidate workflows, cutover
+   stays blocked even with a separate status App. Keep
+   `RESOLVE_WRITER_APP_ID` until the operator verifies both publisher and
+   issuer isolation, then record the ID in `docs/merge-queue-pilot/desired-state.json`.
 5. **Publisher version-bump / direct-push path (external, must be verified).**
    `version-bump-on-merge.yml` posts the bump to the fleet publisher, which
    commits to `main` directly. Under a `merge_queue` rule that direct commit must
@@ -593,8 +603,13 @@ Direct mode is always available. To roll back:
 2. Drain or dequeue in-flight entries:
    `loom-daemon forge merge-queue status --pr <N>` and
    `loom-daemon forge merge-queue dequeue --pr <N>` per queued PR.
-3. Have the operator disable or remove the `merge_queue` rule (a protected
-   settings change); keep `CI Result` required.
+3. Have the operator disable or remove the `merge_queue` rule and restore
+   the pilot's pre-cutover required checks by removing the separate
+   `loom/merge-authorization` entry. Before resuming direct merges, read the
+   effective rules with `gh api repos/2AMLogic/loom/rules/branches/main`.
+   Confirm that there is no active `merge_queue` rule and the required status
+   checks list contains only `CI Result`. A remaining authorization entry can
+   hold a direct PR pending even after CI passes.
 4. Leave `ci.yml`'s `merge_group` trigger and the retired
    `merge-group-check.yml` in place. Both are inert without a queue, and the
    latter publishes nothing in any mode (#16590).

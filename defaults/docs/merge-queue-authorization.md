@@ -185,13 +185,13 @@ give it `statuses: write`, and post `success` for its own group without a
 grant. Reading `.loom/` from the protected branch fixes only the policy
 input; it does not change who may write the status. The correction is
 two-fold. The effective rule is checked by `merge-group-ci eligibility`.
-The operator verifies publisher isolation before cutover
+The operator verifies isolation of the publisher and trusted comment issuers before cutover
 ([merge-queue-ci](merge-queue-ci.md)):
 
 | Concern | Where it lives | What a queued PR can change |
 |---|---|---|
 | Policy | `.loom/config.json` of the daemon's protected base checkout (`champion.mergeMode`, trusted commenters, `forge.mergeQueue.statusCommand`) | Nothing: the group commit is never checked out for policy |
-| Verdict | `group_check` over the grant store, the live group, the other required contexts and the member facts | Nothing: none of its inputs is a file of the merge group |
+| Verdict | `group_check` reads the grant and Judge verdict using the target checkout's comment policy, alongside the live group, CI and member facts | Cutover requires evidence that candidate workflows cannot act as a trusted grant or verdict issuer |
 | Commit receiving the status | The live group's head SHA, read from the queue; it identifies the group and nothing else | Nothing: an unknown SHA is not a live group and posts `failure` |
 | Writer credential and posting authority | The isolated daemon or enrolled broker | Cutover requires evidence that candidate workflows can neither mint this App's tokens nor request a status through the broker |
 | Enforcement | The branch ruleset's `required_status_checks` entry for the context, bound to the writer's App | Nothing: a ruleset is a protected setting |
@@ -211,7 +211,9 @@ With green CI, a missing or revoked grant calls for a `failure` status.
 A failed first publication leaves the required context pending. A failed
 withdrawal can leave an earlier success effective on the same group SHA.
 Check the dequeue result and the writer's status before treating that group
-as withdrawn.
+as withdrawn. For a direct write, the daemon checks the returned context
+and state and resolves the creator's App ID against the configured writer.
+An unattributed response leaves the write unconfirmed on both group and PR heads.
 
 Under `forge.mergeQueue.statusCommand` the broker's own credential is the
 publisher. Record the App ID verified with the broker operator as a positive

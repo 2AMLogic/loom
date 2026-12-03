@@ -19,8 +19,9 @@ name: Merge-queue group check
 # - Policy: the daemon reads `.loom/config.json` from its protected base
 #   checkout, never from the merge-group commit.
 # - Verdict: a live grant for every PR head in the group, with the required CI
-#   green. A missing or revoked grant, an unreadable queue, or a writer that
-#   cannot post leaves the group unauthorized.
+#   green. A missing or revoked grant calls for failure. If the writer cannot
+#   publish the first status, the required context stays pending. If it cannot
+#   withdraw an earlier success, that success can still permit a merge.
 # - Status: posted on the merge-group head SHA by the writer App configured for
 #   the owner. Bind the context to that App in the ruleset
 #   (`required_status_checks[].integration_id`). `loom-daemon merge-group-ci
