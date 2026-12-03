@@ -850,15 +850,66 @@ fn a_runtime_rejected_refusal_carries_the_one_line_candidate_rendering() {
 #[test]
 fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
     let root = Path::new("/ws");
-    let args = claim_args(root, 42, StepRole::ChampionPromote, "step-champion_promote-42-1", None);
+    let args = claim_args(
+        root,
+        42,
+        StepRole::ChampionPromote,
+        "step-champion_promote-42-1",
+        None,
+        Some("codex"),
+    );
+    // #16709: only a Judge step's lease records the admitted runtime.
     assert_eq!(
         args.join(" "),
         "lease pr claim 42 --role champion --step champion_promote --sweep-id \
          step-champion_promote-42-1 --workspace /ws"
     );
-    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777));
+    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777), Some("codex"));
     assert!(renew.join(" ").starts_with("lease pr attach 42 "), "renew-only");
     assert!(renew.join(" ").contains("--watch-pid 777"));
+    assert!(renew.join(" ").contains("--runtime codex"), "the renewal keeps the runtime");
+    let pre = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", None, Some("claude"));
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         claude --workspace /ws"
+    );
+}
+
+/// #16709: an independent second-review Judge step refuses a launch on a
+/// runtime that already approved the head, and one with no admitted runtime.
+#[test]
+fn a_second_review_refuses_an_excluded_runtime() {
+    use crate::runtime_preference::DispatchAdmission;
+    let launch = |runtime: Option<&str>| StepLaunch {
+        admission: DispatchAdmission {
+            admitted: runtime.map(|r| crate::runtime_admission::ResolvedRuntime {
+                role: "judge".into(),
+                runtime: r.into(),
+                source: crate::runtime_admission::RuntimeSource::Preference,
+                adapter: std::path::PathBuf::from("/adapter"),
+                role_manifest: std::path::PathBuf::from("/role.json"),
+                runtime_manifest: std::path::PathBuf::from("/runtime.json"),
+                suggested_worker_type: None,
+                preference: None,
+                execution: None,
+            }),
+            ..DispatchAdmission::none()
+        },
+        model: None,
+        effort: None,
+        model_configured: None,
+        model_fallback: None,
+        profile_model: None,
+        selection: None,
+    };
+    let mut req = StepSpawnRequest::new(7, StepRole::Judge);
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("claude"))).is_none());
+    req.exclude_runtimes = vec!["claude".into()];
+    let r = super::excluded_runtime_refusal(&req, &launch(Some("claude"))).unwrap();
+    assert_eq!(r.reason, "runtime_excluded");
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("codex"))).is_none());
+    assert!(super::excluded_runtime_refusal(&req, &launch(None)).is_some());
 }
 
 #[test]
@@ -2250,7 +2301,7 @@ const PEER_LEASE: &str = "<!-- loom:lease host=peer-host sweep=sweep-peer -->";
 fn builder_claim(reg: &mut SweepRegistry, sweep: &str) -> std::result::Result<(), StepRefusal> {
     // A Builder's claim is a label flip and a lease comment: it has no
     // `lease pr claim` facts to carry (#12183).
-    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep)
+    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep, None)
         .map(|claim| assert!(claim.is_none(), "a Builder claim carries no facts"))
 }
 
