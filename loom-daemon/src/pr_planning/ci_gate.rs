@@ -76,21 +76,6 @@ pub fn ci_pending(
     ci_gate(sha, now, get).pending()
 }
 
-/// [`ci_pending`], also holding a head while a context the base branch
-/// `required`s has not registered on it, for [`backstop::PENDING_EXEMPT_HOURS`]
-/// after CI began there ([`backstop::ci_state_required`], #16721): the
-/// Judge's `wait-checks` snapshot waits on such a context, so a step drawn
-/// onto it only hands back `ci_pending`. Past the cap the head is served as
-/// any stuck CI is. An empty `required` is [`ci_pending`].
-pub fn ci_pending_required(
-    sha: &str,
-    now: DateTime<Utc>,
-    required: &[String],
-    get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
-) -> bool {
-    ci_gate_required(sha, now, required, get).pending()
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CiGateFacts {
     pub state: Option<backstop::CiState>,
@@ -150,6 +135,12 @@ pub fn ci_gate(
     ci_gate_required(sha, now, &[], get)
 }
 
+/// [`ci_gate`], also holding a head while a context the base branch
+/// `required`s has not registered on it, for [`backstop::PENDING_EXEMPT_HOURS`]
+/// after CI began there ([`backstop::ci_state_required`], #16721): the
+/// Judge's `wait-checks` snapshot waits on such a context, so a step drawn
+/// onto it only hands back `ci_pending`. Past the cap the head is served as
+/// any stuck CI is. An empty `required` is [`ci_gate`].
 pub fn ci_gate_required(
     sha: &str,
     now: DateTime<Utc>,

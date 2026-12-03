@@ -483,7 +483,6 @@ fn a_judge_spawn_reads_its_own_head_for_running_ci() {
 /// 6 h cap, on a settled-red failure (#15946), and on an unreadable read.
 #[test]
 fn a_required_context_not_yet_registered_holds_the_head_from_judge() {
-    use super::ci_gate::ci_pending_required;
     let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
     let job = "https://github.com/o/r/actions/runs/46261570701/job/141612323651";
     let row = |name: &str, conclusion: &str, hours: i64| {
@@ -494,10 +493,11 @@ fn a_required_context_not_yet_registered_holds_the_head_from_judge() {
     let page = |rows: Vec<Value>| json!({"total_count": rows.len(), "check_runs": rows});
     let required = vec!["sim".to_string()];
     let ask = |checks: Option<Value>| {
-        ci_pending_required(HEAD, now, &required, |kind, _| match kind {
+        ci_gate_required(HEAD, now, &required, |kind, _| match kind {
             crate::judge_backstop::CiRead::CheckRuns => checks.clone(),
             crate::judge_backstop::CiRead::CommitStatus => Some(no_statuses()),
         })
+        .pending()
     };
     assert!(ask(Some(page(vec![row("CodeQL", "success", 1)]))), "young: held");
     assert!(!ask(Some(page(vec![row("CodeQL", "success", 7)]))), "past the cap: served");

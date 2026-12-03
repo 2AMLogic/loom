@@ -255,12 +255,13 @@ fn ci_attrs(
     settled_red: bool,
     check_runs: usize,
     statuses: usize,
+    pending_rows: usize,
 ) -> Vec<(String, String)> {
     let mut attrs: Vec<(String, String)> = [
         ("loom.step.ci_cache_hit", cache_hit.to_string()),
         ("loom.step.ci_check_runs", check_runs.to_string()),
         ("loom.step.ci_head_sha", HEAD.to_string()),
-        ("loom.step.ci_pending_rows", "1".to_string()),
+        ("loom.step.ci_pending_rows", pending_rows.to_string()),
         ("loom.step.ci_settled_red", settled_red.to_string()),
         ("loom.step.ci_state", "young".to_string()),
         ("loom.step.ci_statuses", statuses.to_string()),
@@ -300,7 +301,7 @@ fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
     assert!(reg.entries.is_empty());
     assert!(!record.exists(), "nothing launched");
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0));
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("pulls/7"), "the head was read: {log}");
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
@@ -329,7 +330,7 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
     assert!(registry.lock().unwrap().entries.is_empty());
     assert!(!record.exists(), "nothing launched");
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0));
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
     assert!(!log.contains("comments"), "no claim ran: {log}");
@@ -352,7 +353,7 @@ fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_locked_path()
     };
     assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0));
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
     assert!(!record.exists(), "nothing launched");
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
@@ -377,7 +378,7 @@ fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_unlocked_path
     };
     assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0));
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
     assert!(!record.exists(), "nothing launched");
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("check-runs"), "CI was read under the head: {log}");
@@ -415,7 +416,7 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
     assert!(recorded.contains("arg: /loom:judge 9104"), "{recorded}");
     assert_eq!(step_span_reason(&signals.spans), vec![("spawned".into(), "ok".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0));
+    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
     cancel_all(&mut reg);
 }
 
@@ -470,10 +471,10 @@ fn a_second_ask_within_the_cache_ttl_is_a_hit_with_the_original_reading() {
         .1
         .spans
     };
-    assert_eq!(ci_gate_attrs(&ask()), ci_attrs(false, false, 1, 2));
+    assert_eq!(ci_gate_attrs(&ask()), ci_attrs(false, false, 1, 2, 1));
     assert_eq!(
         ci_gate_attrs(&ask()),
-        ci_attrs(true, false, 1, 2),
+        ci_attrs(true, false, 1, 2, 1),
         "a cache hit carries the original state and counts"
     );
     let log = std::fs::read_to_string(&calls).unwrap();
@@ -579,17 +580,24 @@ fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() 
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let (_, calls, reg, record) = setup(dir.path(), checks("CodeQL", 1), true);
     let registry = Arc::new(Mutex::new(reg));
-    let refusal =
+    let (result, signals) = capture(|| {
         SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
-            .expect_err("a head missing a required context must not spawn a Judge")
-            .downcast::<StepRefusal>()
-            .unwrap();
+    });
+    let refusal = match result {
+        Err(e) => e.downcast::<StepRefusal>().unwrap(),
+        Ok(_) => panic!("a head missing a required context must not spawn a Judge"),
+    };
     assert_eq!(refusal.reason, CI_PENDING_REASON);
     assert!(registry.lock().unwrap().entries.is_empty());
     assert!(!record.exists(), "nothing launched");
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(log.contains("rules/branches/main"), "the base's rules were read: {log}");
     assert!(!log.contains("comments"), "no claim ran: {log}");
+    assert_eq!(
+        ci_gate_attrs(&signals.spans),
+        ci_attrs(false, false, 1, 0, 0),
+        "young with no pending row: a required context that never registered"
+    );
 
     for (why, checks_json, with_rules) in [
         ("the context registered", checks("sim", 1), true),
@@ -599,7 +607,10 @@ fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() 
         let dir = tempdir().unwrap();
         let (gh, _, reg, _) = setup(dir.path(), checks_json, with_rules);
         let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
-        assert_eq!(ci_pending_at_spawn(&target, 7), None, "{why}: drawn");
+        let asked = ci_pending_at_spawn(&target, 7);
+        assert_eq!(asked.pending_head(), None, "{why}: drawn");
+        assert_eq!(asked.head.as_deref(), Some(HEAD), "{why}: the head is kept");
+        assert!(!asked.facts.cache_hit, "{why}: a fresh read");
         drop(reg);
     }
 }

@@ -367,7 +367,7 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
 /// The base branch's required contexts count too (#16721): one that has not
 /// registered on the head holds it like young pending CI, for the same 6 h
 /// from when CI began there, because the Judge's `wait-checks` snapshot
-/// waits on it ([`super::ci_gate::ci_pending_required`]).
+/// waits on it ([`super::ci_gate::ci_gate_required`]).
 pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
     let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
     let head = pr

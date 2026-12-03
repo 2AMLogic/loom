@@ -1011,7 +1011,9 @@ same key and the same rules, so step duration and load can be read by size:
   with `loom.dispatch.admission_result=spawned`, `loom.step.ci_state=young`
   and `loom.step.ci_settled_red=false`: its `loom.step.ci_cache_hit` and row
   counts then say whether the gate read that head itself or reused an older
-  answer.
+  answer. `loom.step.ci_state=young` with `loom.step.ci_pending_rows=0` is
+  #16721's hold: a context the base branch requires has not registered on the
+  head, which holds it like young pending CI for the same 6 h.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
