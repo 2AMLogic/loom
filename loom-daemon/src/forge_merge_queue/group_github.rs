@@ -468,7 +468,17 @@ impl StatusApi for GhLifecycleForge {
         );
         result
     }
+
+    fn broker_unavailable(&self, why: &str) -> bool {
+        // #16588: a refused route (no command resolves for this target from
+        // this context) or a configured broker that failed its probe.
+        self.status_command().is_err() || why.starts_with(BROKER_PROBE_REFUSED)
+    }
 }
+
+/// How [`GhLifecycleForge`]'s probe refusal of a *configured* broker begins
+/// (#16588): the prefix [`StatusApi::broker_unavailable`] recognises.
+pub(super) const BROKER_PROBE_REFUSED: &str = "the status command refused its dry-run probe:";
 
 impl GhLifecycleForge {
     fn app_for_slug(&self, slug: &str) -> Result<u64, String> {
@@ -492,7 +502,7 @@ impl GhLifecycleForge {
             Ok(Some(cmd)) => {
                 return cmd
                     .probe(self.command_root(), &self.nwo(), REQUIRED_CHECK_CONTEXT)
-                    .map_err(|e| format!("the status command refused its dry-run probe: {e}"));
+                    .map_err(|e| format!("{BROKER_PROBE_REFUSED} {e}"));
             }
             Ok(None) => {}
         }

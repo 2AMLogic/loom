@@ -1,0 +1,18 @@
+# Sanitized OpenCode Z.ai exhaustion captures: a committed fixture, not a live run.
+#
+# Runtime:  opencode 1.18.31
+# Command:  opencode run --format json
+# Provider: zai-coding-plan (https://api.z.ai/api/coding/paas/v4)
+# Observed: 2026-11-16, in fleet Builder/Doctor steps
+#           2026-11-16T11:07:07Z  provider code 1308, 5-hour window cap (reset stated)
+#           2026-11-16T16:49:39Z  provider code 1310, weekly/monthly cap (reset stated)
+# Source:   CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT and CAPTURED_ZAI_WEEKLY_LIMIT_EVENT in
+#           classify.rs, commit 723c26e09 (issue #12395). Each JSON line below is
+#           byte-for-byte identical to its source constant; one event per line in
+#           observation order.
+# Redacted: sessionID, ga-traceid, x-log-id suffix, x-request-id, set-cookie.
+#           Every other byte is as emitted.
+# Confirmation: trimmed launch-log excerpts from 2026-12-02 (#12395 comment
+#           7358848214) independently show the 1310 weekly exhaustion.
+{"type":"error","timestamp":1794827227912,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-16 19:09:58","statusCode":429,"isRetryable":true,"responseHeaders":{"alt-svc":"h3=\":443\"; ma=3600","connection":"keep-alive","date":"Mon, 16 Nov 2026 11:07:07 GMT","ga-traceid":"REDACTED","transfer-encoding":"chunked","vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin","x-log-id":"20261116190707REDACTED","x-request-id":"REDACTED","set-cookie":"REDACTED"},"responseBody":"{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour. Your limit will reset at 2026-11-16 19:09:58\"}}","metadata":{"url":"https://api.z.ai/api/coding/paas/v4/chat/completions"}}}}
+{"type":"error","timestamp":1794847779636,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-17 01:52:07","statusCode":429,"isRetryable":true,"responseHeaders":{"alt-svc":"h3=\":443\"; ma=3600","connection":"keep-alive","date":"Mon, 16 Nov 2026 16:49:39 GMT","ga-traceid":"REDACTED","transfer-encoding":"chunked","vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin","x-log-id":"20261117004939REDACTED","x-request-id":"REDACTED","set-cookie":"REDACTED"},"responseBody":"{\"error\":{\"code\":\"1310\",\"message\":\"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-17 01:52:07\"}}","metadata":{"url":"https://api.z.ai/api/coding/paas/v4/chat/completions"}}}}

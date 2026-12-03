@@ -528,11 +528,14 @@ pub(super) fn run_role_with_timeout(
                 return RoleTickOutcome::Success;
             }
             Ok(Some(status)) => {
-                crate::observability::lifecycle::role_child_exited(if status.code().is_some() {
-                    "failure"
-                } else {
-                    "signal"
-                });
+                crate::observability::lifecycle::role_child_exited_with_log(
+                    if status.code().is_some() {
+                        "failure"
+                    } else {
+                        "signal"
+                    },
+                    Some(&log_path),
+                );
                 // Issues #6757/#8123: prefer a purpose-built failure sentinel
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is

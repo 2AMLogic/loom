@@ -95,9 +95,28 @@ impl GhLifecycleForge {
         nwo: &str,
         registered: Option<&[PathBuf]>,
     ) -> Result<Self, String> {
+        let declared = super::status_route::declared_broker_target();
+        Self::new_declaring(gh, root, nwo, registered, declared.as_deref())
+    }
+
+    /// [`new_with_registry`] with the dispatching host's broker-required
+    /// declaration supplied by the caller (#16588): `Some(slug)` is a session
+    /// declared broker-required for `slug`. The hermetic seam the
+    /// two-checkout fixture drives; production reads the environment.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`].
+    pub fn new_declaring(
+        gh: &str,
+        root: &Path,
+        nwo: &str,
+        registered: Option<&[PathBuf]>,
+        declared: Option<&str>,
+    ) -> Result<Self, String> {
         match GhTarget::repo(nwo) {
             Ok(GhTarget::Repo { owner, repo }) => {
-                let route = super::status_route::resolve_with(root, nwo, registered);
+                let route = super::status_route::resolve_declaring(root, nwo, registered, declared);
                 let publisher_app_id = route.publisher_app_id(&owner);
                 let route_obs = super::status_route::observe(root, &route, nwo);
                 super::status_route::record(root, &route, nwo);

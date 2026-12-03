@@ -298,7 +298,10 @@ impl RegistrySpawner {
                 let reason = refusal_reason(&e);
                 if let Some(secs) = e
                     .downcast_ref::<StepRefusal>()
-                    .filter(|r| r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN)
+                    .filter(|r| {
+                        r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN
+                            || r.reason == super::tick::REFUSAL_SKIPPED_UNCHANGED
+                    })
                     .and_then(|r| r.hold_secs)
                 {
                     lock(registry).arm_captain_hold(request.item, request.role, secs);

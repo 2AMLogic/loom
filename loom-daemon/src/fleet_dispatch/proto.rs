@@ -30,6 +30,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use crate::step_dispatch::input_fingerprint::InputFingerprint;
+
 /// `POST` path of the heartbeat.
 pub const HEARTBEAT_PATH: &str = "/v1/heartbeat";
 /// `POST` path of a claim.
@@ -75,7 +77,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 21] = [
+pub const REFUSE_REASONS: [&str; 22] = [
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
@@ -89,6 +91,7 @@ pub const REFUSE_REASONS: [&str; 21] = [
     "spawn_failed",
     "label_flip_failed",
     "workspace_commands_missing",
+    "install_incompatible",
     "token_selection_failed",
     "no_token_pool",
     "pool_exhausted",
@@ -101,6 +104,10 @@ pub const REFUSE_REASONS: [&str; 21] = [
     // A Judge step refused at spawn for CI still running at its head
     // (#15972): a wait, like `backstop_hold`, not a fault.
     crate::sweep_registry::step_spawn::CI_PENDING_REASON,
+    // A Champion merge step refused at spawn because the only sessions left
+    // for it cannot reach the status broker its target requires (#16588): a
+    // placement miss, like an exhausted seat, not a fault of the item.
+    crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
 ];
 
 #[cfg(test)]
@@ -220,6 +227,16 @@ pub struct ClaimRequest {
     pub repo: String,
     pub item: u64,
     pub step: String,
+    /// The inputs the draw sees for the item now (#16722). Absent from an
+    /// older worker, and for a step not compared by input; the captain then
+    /// decides by time alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<InputFingerprint>,
+    /// The step kind (a [`crate::work_finder::step_item::Step`] wire name,
+    /// e.g. `champion_hold_reevaluate`): `step` carries only the launch role,
+    /// which several kinds share (#16722).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// Why a claim was refused.
@@ -240,6 +257,11 @@ pub enum RefusalReason {
     /// to [`Self::Held`], another host's live claim (#12551). A worker
     /// that predates it reads it as [`Self::Other`] and still refuses.
     Cooldown,
+    /// The item's inputs are unchanged since the last run of the same kind
+    /// that made no progress (#16722): the hold stands, and climbs a rung if
+    /// it had ended. A worker that predates it reads it as [`Self::Other`]
+    /// and still refuses.
+    Unchanged,
     /// A reason this build does not know (a newer server). Never sent by
     /// this server.
     #[serde(other)]
@@ -256,6 +278,7 @@ impl RefusalReason {
             Self::NotEligible => "not_eligible",
             Self::Cap => "cap",
             Self::Cooldown => "cooldown",
+            Self::Unchanged => "unchanged",
             Self::Other => "other",
         }
     }
@@ -366,6 +389,15 @@ pub struct ReleaseRequest {
     pub host_id: String,
     pub assignment_id: String,
     pub outcome: String,
+    /// What the item looked like after a no-progress run (#16722): stored on
+    /// the no-progress hold, so a later claim with equal inputs is refused
+    /// `unchanged`. Absent from an older worker and on a progress or
+    /// environment release; the hold is then time-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<InputFingerprint>,
+    /// The step kind of the run ([`ClaimRequest::kind`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order
@@ -669,6 +701,7 @@ mod tests {
             RefusalReason::NotEligible,
             RefusalReason::Cap,
             RefusalReason::Cooldown,
+            RefusalReason::Unchanged,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
         }
@@ -755,6 +788,84 @@ mod tests {
         .unwrap();
         assert!(!held.granted && held.ttl_s.is_none());
         assert!(PATHS.contains(&FILING_LOCK_PATH) && PATHS.contains(&FILING_UNLOCK_PATH));
+    }
+
+    /// #16722: the fingerprint and kind are additive both ways. An old
+    /// worker's claim and release read as time-only; a new worker's
+    /// round-trip; an old captain (the pre-#16722 shape) reads a new
+    /// worker's request.
+    #[test]
+    fn fingerprint_and_kind_are_optional_both_ways() {
+        let old_claim = json!({"host_id": "h", "repo": "a/b", "item": 1, "step": "judge"});
+        let req: ClaimRequest = serde_json::from_value(old_claim.clone()).unwrap();
+        assert_eq!((req.fingerprint.clone(), req.kind.clone()), (None, None));
+        assert_eq!(serde_json::to_value(&req).unwrap(), old_claim);
+        let old_release = json!({"host_id": "h", "assignment_id": "a-1", "outcome": "noop"});
+        let rel: ReleaseRequest = serde_json::from_value(old_release.clone()).unwrap();
+        assert_eq!((rel.fingerprint.clone(), rel.kind.clone()), (None, None));
+        assert_eq!(serde_json::to_value(&rel).unwrap(), old_release);
+
+        let fp = InputFingerprint {
+            head: Some("abc".into()),
+            labels: Some("l0:x".into()),
+            ..InputFingerprint::default()
+        };
+        let new_claim = ClaimRequest {
+            fingerprint: Some(fp.clone()),
+            kind: Some("champion_hold_reevaluate".into()),
+            ..req
+        };
+        let wire = serde_json::to_value(&new_claim).unwrap();
+        assert_eq!(wire["kind"], "champion_hold_reevaluate");
+        assert_eq!(wire["fingerprint"], json!({"head": "abc", "labels": "l0:x"}));
+        assert_eq!(serde_json::from_value::<ClaimRequest>(wire.clone()).unwrap(), new_claim);
+        let new_release = ReleaseRequest {
+            fingerprint: Some(fp),
+            kind: Some("judge".into()),
+            ..rel
+        };
+        let rwire = serde_json::to_value(&new_release).unwrap();
+        assert_eq!(serde_json::from_value::<ReleaseRequest>(rwire.clone()).unwrap(), new_release);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainClaim {
+            host_id: String,
+            repo: String,
+            item: u64,
+            step: String,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainRelease {
+            host_id: String,
+            assignment_id: String,
+            outcome: String,
+        }
+        assert_eq!(
+            serde_json::from_value::<OldCaptainClaim>(wire)
+                .unwrap()
+                .item,
+            1
+        );
+        assert_eq!(
+            serde_json::from_value::<OldCaptainRelease>(rwire)
+                .unwrap()
+                .outcome,
+            "noop"
+        );
+        // An old worker reads the new refusal as `other`, and still refuses.
+        #[derive(Deserialize, PartialEq, Debug)]
+        #[serde(rename_all = "snake_case")]
+        enum OldReason {
+            Held,
+            Cooldown,
+            #[serde(other)]
+            Other,
+        }
+        let r: OldReason =
+            serde_json::from_value(json!(RefusalReason::Unchanged.as_str())).unwrap();
+        assert_eq!(r, OldReason::Other);
     }
 
     #[test]
