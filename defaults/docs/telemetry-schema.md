@@ -192,6 +192,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`checkout.freshness`](#checkoutfreshness) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_freshness.rs` |
 | [`checkout.external_change`](#checkoutexternal_change) | log, OTLP only | `fleet_sync/checkout_ff/external_change.rs` |
 | [`checkout.fast_forward`](#checkoutfast_forward) | log, OTLP only | `fleet_sync/checkout_ff` pass → `observability/otlp/mapping/checkout_fast_forward.rs` |
+| [`checkout.branch_parked`](#checkoutbranch_parked) | log, OTLP only | `fleet_sync/checkout_ff/self_heal.rs` → `observability/otlp/mapping/checkout_branch_parked.rs` |
 | [`roster.change`](#rosterchange) | log, OTLP only | `fleet_sync/roster_clone.rs` |
 | [`daemon.run_state_request`](#daemonrun_state_request--who-asked-the-daemon-to-pause-drain-stop-or-restart) | log, OTLP only | `ipc.rs` (`handle_client` run-state verbs), `observability/run_state_request.rs` |
 | [`completion.narrated`](#completionnarrated--a-public-feed-completion-the-narration-sink-built) | log, OTLP only | *none: no longer emitted since #13946; the kind stays defined* |
@@ -3954,6 +3955,39 @@ evidence. Git invoked by a person *through Loom's own tagged environment* (a
 shell inheriting `GIT_REFLOG_ACTION=loom:ff`) is indistinguishable from the
 pass. **Zero rows on a host whose repositories did not advance is expected**,
 so the kind is exempt from the export-silence watch (`kind_silence.rs`).
+
+
+### `checkout.branch_parked`
+
+A clean primary checkout left on a non-default branch with unpushed commits (not
+a pull request's head) was parked by `checkout_ff` self-heal (operator ruling on
+#16000, 2026-12-02): the local branch stays intact at its tip, a
+`refs/loom/rescue/<ts>` ref is written, and the checkout returns to the default
+branch. Emitted as a `WARN` OTLP log record (held in memory across the startup
+pass until the exporter starts, capped at 64 records, as for
+`checkout.fast_forward`).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `change_id` | string | 16-hex SHA-256 of `(root, ref, from_sha, to_sha, at)` |
+| `repo` | string? | `owner/repo` from `origin`, when it parses |
+| `visibility` | `"private"` / `"public"` | defaults to `"private"` |
+| `root` | string | registered primary checkout path |
+| `host` | string | host id whose checkout was parked |
+| `branch` | string | short name of the non-default branch that was kept |
+| `ref` | string | full ref of the parked branch (`refs/heads/<branch>`) |
+| `default_branch` | string | default branch the checkout returned to |
+| `rescue_ref` | string | rescue ref at `from_sha` (`refs/loom/rescue/<ts>`) |
+| `unpushed_commits` | uint64 | commits on the parked branch not on `origin/<default_branch>` |
+| `from_sha` | string | full commit SHA of the parked branch tip |
+| `to_sha` | string | full commit SHA after switching back to `default_branch` |
+| `at` | RFC3339 | when the self-heal parked the branch |
+| `loom` | object | the observing build's provenance (required) |
+
+Attributes: `loom.checkout.change_id`, `.kind` (always `park-branch`), `.ref`,
+`.from_sha`, `.to_sha`, and the build as `.version`, `.revision`,
+`.tree_state`, `.provenance_complete`. Exempt from the export-silence watch
+(`kind_silence.rs`).
 
 
 ### `roster.change`

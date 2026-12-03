@@ -91,7 +91,7 @@ use crate::fleet_state::{self, Enforcement, Enforcer, StatePass};
 use crate::fleet_store::fetch::{self, Freshness, Policy, Transport};
 use crate::fleet_store::floor::{self, FloorRead};
 use crate::fleet_store::render::{self, Drift};
-use crate::fleet_store::roster::{self, Change, Plan, Registered};
+use crate::fleet_store::roster::{self, Change, Registered};
 use crate::fleet_store::{self as store, StoreLocation};
 
 // `applied` is `pub` so the OTLP resource code and its tests reach
@@ -513,13 +513,14 @@ impl RosterPass {
 /// The roster [`Plan`] for an already-loaded snapshot. The caller loads it
 /// fail-closed ([`fetch::load`] with [`Policy::FailClosed`]), as the timer's
 /// `roster_half` does, so one snapshot drives both planning and cloning.
+#[cfg(test)]
 fn plan_snapshot(
     snapshot: &fetch::Snapshot,
     home: &Path,
     registered: &[Registered],
     normalize: &dyn Fn(&Path) -> PathBuf,
     is_cloned: &dyn Fn(&Path) -> bool,
-) -> Result<Plan> {
+) -> Result<roster::Plan> {
     let parsed = roster::from_snapshot(snapshot, home)?
         .ok_or_else(|| anyhow!(roster::missing_message(snapshot)))?;
     Ok(roster::plan(&parsed, registered, normalize, is_cloned))
@@ -1214,11 +1215,26 @@ fn roster_half(
             Ok(l) => l,
             Err(e) => return failed(format!("{e:#}")),
         };
-    let normalize = crate::workspace_registry::normalize_path;
-    let plan = match plan_snapshot(&loaded.snapshot, &home, &registered, &normalize, &is_cloned) {
-        Ok(plan) => plan,
+    let parsed = match roster::from_snapshot(&loaded.snapshot, &home) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return failed(roster::missing_message(&loaded.snapshot)),
         Err(e) => return failed(format!("{e:#}")),
     };
+    let normalize = crate::workspace_registry::normalize_path;
+    let expected_origins: std::collections::HashMap<PathBuf, String> = parsed
+        .records
+        .iter()
+        .filter(|r| r.fleet && !r.firewall)
+        .filter_map(|r| {
+            let url = r
+                .remote
+                .as_deref()
+                .and_then(checkout_ff::canonical_origin_url)?;
+            Some((normalize(&parsed.root.join(&r.dir)), url))
+        })
+        .collect();
+    checkout_ff::note_expected_origins(expected_origins);
+    let plan = roster::plan(&parsed, &registered, &normalize, &is_cloned);
     let clones = if clone {
         let memory = roster_clone::memory::global();
         roster_clone::Clones::on(&roster_clone::GitCloner, inputs.clones, memory, Instant::now())

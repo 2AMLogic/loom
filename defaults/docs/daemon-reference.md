@@ -2629,11 +2629,16 @@ blocker is Loom-owned:
   moved for 6 hours is put back on the default branch
   (`checkout`, with a `refs/loom/rescue/<ts>` ref at the old HEAD, kind
   `rehomed`); the ordinary rules then fast-forward it. It
-  qualifies only when every commit on HEAD is on `origin/<default>`, or HEAD
+  qualifies when every commit on HEAD is on `origin/<default>`, when HEAD
   is the head of a pull request the forge reports — **open or merged**
   (#14973: the checkout a reviewer leaves behind is parked on an OPEN PR's
   head, and `refs/pull/N/head` keeps the commits on the forge either way; a
-  rescue ref is written first regardless). The lookup is
+  rescue ref is written first regardless) — or, for a **clean tree on a named
+  non-default branch** with unpushed commits that are not a PR head, by parking
+  the branch (operator ruling on #16000, 2026-12-02): the local branch ref stays
+  intact, a rescue ref is written, a `checkout.branch_parked` record is emitted
+  to the telemetry store, and the checkout returns to the default branch. A
+  detached HEAD or a dirty tree with unpushed non-PR commits stays declined. The lookup is
   `gh api repos/{owner}/{repo}/commits/<sha>/pulls --jq 'any(.[]; .head.sha == "<sha>")'`;
   no network, an open breaker or any failure means "not known" and the hold
   stays (fail closed).
@@ -2698,17 +2703,31 @@ blocker is Loom-owned:
   which the rescue ref does not hold (it pins HEAD only). The patch file
   beside them (`<git dir>/loom-rescue-<ts>.patch`) is not pruned: it is the
   copy that outlives the stash.
-- **Escalation.** A hold in one of those four states (or `would-overwrite`)
-  that stays for 120 minutes (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`) produces
-  one `escalated` event and an `error` log line, naming the repo, the state and
-  the command to run, until the hold clears. Memory is per process, so a
-  restart asks once more. A hold whose only blocker is a tracked change does
-  not get that far: the rescue above runs on the pass that would have asked.
+- **Drifted `origin` URL (#16000).** When the fleet roster names a registered
+  forge remote for a workspace, `checkout_ff` checks the checkout's local
+  `remote.origin.url` at the start of the attempt (comparing canonical host and
+  `owner/repo`, so SSH vs HTTPS for the same repository is never rewritten). A
+  mismatched or container-only path such as `/ingress-origin` is repaired via
+  `git remote set-url origin <registered_url>` (respecting the write gates and
+  live-`git` check, kind `origin-repaired`) and bypasses any stale
+  `workspace_resync` backoff so the checkout fetches and fast-forwards on the
+  same pass.
+- **Escalation.** A hold in `mid-operation`, `fetch-failed`, `ahead`, `diverged`,
+  `dirty` or `would-overwrite` that stays for 120 minutes
+  (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`) produces one `escalated` event and an
+  `error` log line, naming the repo, the state and the command to run, until the
+  hold clears. A remote that `workspace_resync` has continuously backed off for
+  that same threshold while the host is online also transitions to `fetch-failed`
+  instead of silently comparing against a frozen `origin/<default>` (#16000).
+  Memory is per process, so a restart asks once more. A hold whose only blocker
+  is a tracked change does not get that far: the rescue above runs on the pass
+  that would have asked.
 - **Telemetry.** Each step is an event on `fleet_sync.checkout` with kind
-  `rescue-ref`, `lock-removed`, `stash`, `rescued`, `abort`, `reattached`,
-  `repaired`, `rehomed`, `still-held`, `repair-failed`, `rescue-pruned` or
-  `escalated`, and
-  a log line naming the repo path. Carrying
+  `origin-repaired`, `rescue-ref`, `lock-removed`, `stash`, `rescued`, `abort`,
+  `reattached`, `repaired`, `rehomed`, `still-held`, `repair-failed`,
+  `rescue-pruned` or `escalated`, and
+  a log line naming the repo path. Parked non-default branches also emit a
+  `checkout.branch_parked` OTLP record. Carrying
   these to SigNoz is #11386.
 
 ## Changing a bundled model profile's model (`runtimes.modelProfileOverrides`, #15252)

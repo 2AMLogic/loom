@@ -204,6 +204,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::telemetry::kinds::checkout_branch_parked::CheckoutBranchParkedRecord;
 use crate::telemetry::kinds::checkout_external_change::CheckoutExternalChangeRecord;
 use crate::telemetry::kinds::checkout_fast_forward::CheckoutFastForwardRecord;
 
@@ -212,7 +213,9 @@ pub(in crate::fleet_sync) use host::note_remote_head_at;
 #[cfg(test)]
 pub(in crate::fleet_sync) use host::with_daemon_root;
 pub use host::BUSY_NOTE;
-pub(super) use host::{after_resync, announce, note_remote_head, startup};
+pub(super) use host::{
+    after_resync, announce, canonical_origin_url, note_expected_origins, note_remote_head, startup,
+};
 #[cfg(test)]
 pub(in crate::fleet_sync) use host::{boot_step, online_at_boot, timer_step, Stepped};
 pub use host::{health_states, hold_for_move, GateProbe, MoveHold};
@@ -391,6 +394,10 @@ pub struct CheckoutPass {
     /// Reflog entries Loom did not write, found in this pass (#11566). One
     /// `checkout.external_change` record each; already logged and emitted.
     pub external_changes: Vec<CheckoutExternalChangeRecord>,
+    /// Clean non-default branches with unpushed commits parked in this pass
+    /// (#16000). One `checkout.branch_parked` record each; already emitted or
+    /// held for the first exporting pass.
+    pub parked_branches: Vec<CheckoutBranchParkedRecord>,
     /// Why the self-heal declined each checkout it declined this pass
     /// (#14059): not logged or published, but carried so a failing
     /// self-heal test names the cause of its skip and not only the state
@@ -489,6 +496,14 @@ pub struct Memory {
     /// and a daemon that has just rolled moves its checkouts there. Emitted
     /// by the first pass that exports. In memory only.
     held: Vec<CheckoutFastForwardRecord>,
+    /// `checkout.branch_parked` records made before the OTLP exporter started
+    /// (#16000). Emitted by the first pass that exports. In memory only.
+    held_parked: Vec<CheckoutBranchParkedRecord>,
+    /// When a checkout's remote was first skipped due to `workspace_resync`
+    /// backoff while the host was online (#16000). Once this stands for
+    /// `escalate_after`, the pass reports `fetch-failed` instead of silently
+    /// comparing against a frozen `origin/<default>`.
+    backed_off_since: HashMap<PathBuf, DateTime<Utc>>,
 }
 
 impl Memory {
@@ -498,6 +513,15 @@ impl Memory {
         self.held.push(record);
         if self.held.len() > HELD_FAST_FORWARDS {
             self.held.remove(0);
+        }
+    }
+
+    /// Keep a parked-branch record for the first pass that exports, dropping
+    /// the oldest past [`HELD_FAST_FORWARDS`].
+    fn hold_parked_branch(&mut self, record: CheckoutBranchParkedRecord) {
+        self.held_parked.push(record);
+        if self.held_parked.len() > HELD_FAST_FORWARDS {
+            self.held_parked.remove(0);
         }
     }
 
@@ -636,6 +660,9 @@ pub struct Env<'a> {
     /// not be answered (no network, breaker open, a failed lookup): the caller
     /// treats that as "not known".
     pub pr_head: &'a dyn Fn(&Path, &str) -> Option<bool>,
+    /// The registered forge `origin` URL for this root (#16000), when known
+    /// from the fleet roster. `None`: do not check or rewrite `origin`.
+    pub expected_origin: &'a dyn Fn(&Path) -> Option<String>,
 }
 
 impl Env<'_> {
@@ -719,6 +746,19 @@ struct Net {
     /// `checkout.fast_forward` record: `None` when it moved nothing or the
     /// entry could not be found. Reset before each attempt.
     fast_forward: Option<external_change::Entry>,
+    /// The `checkout.branch_parked` record when self-heal parked a clean
+    /// non-default branch with unpushed commits (#16000). Reset before each
+    /// attempt.
+    parked_branch: Option<CheckoutBranchParkedRecord>,
+    /// True when `self_heal::repair_origin` repaired this checkout's `origin`
+    /// URL in this attempt, so `refresh` probes immediately even if
+    /// `workspace_resync` backed off the old broken URL (#16000). Reset before
+    /// each attempt.
+    origin_repaired: bool,
+    /// True when `refresh` skipped probing this root because
+    /// `workspace_resync` is backing it off while online (#16000). Reset
+    /// before each attempt.
+    backed_off: bool,
     repairs: Vec<self_heal::Repair>,
     /// The self-heal's reasons for declining, one per declined checkout
     /// (#14059): copied into the pass result by [`run`].
@@ -730,6 +770,9 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     let mut pass = CheckoutPass::default();
     memory.seen.retain(|root, _| roots.contains(root));
     memory.reflogs.retain(|root, _| roots.contains(root));
+    memory
+        .backed_off_since
+        .retain(|root, _| roots.contains(root));
     let mut net = Net::default();
     let exporting = crate::observability::ops::records_exported();
     // A move made before anything could export it goes out now. That is the
@@ -737,6 +780,9 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     if exporting {
         for record in memory.held.drain(..) {
             external_change::publish_fast_forward(&record);
+        }
+        for record in memory.held_parked.drain(..) {
+            external_change::publish_branch_parked(&record);
         }
     }
     let start = memory.cursor % roots.len().max(1);
@@ -747,17 +793,37 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
         }
         net.last_head = None;
         net.fast_forward = None;
+        net.parked_branch = None;
+        net.origin_repaired = false;
+        net.backed_off = false;
         let low_before = net.low_disk;
         // The last pass's verdict and when that state began: how long the
         // checkout's hold has stood, which the self-heal asks before it saves
         // a tracked change that is not Loom's (#16000).
         let held = memory.seen.get(root).map(|s| (s.state, s.since));
-        let found = attempt(env, root, held, &mut net);
+        let prior_backoff = memory.backed_off_since.get(root).copied();
+        let found = attempt(env, root, held, prior_backoff, &mut net);
         let now = (env.clock)();
+        if env.network {
+            if net.backed_off {
+                memory.backed_off_since.entry(root.clone()).or_insert(now);
+            } else {
+                memory.backed_off_since.remove(root);
+            }
+        }
         let fast_forward = net.fast_forward.take();
+        let parked_branch = net.parked_branch.take();
         let report = memory.record(root, found, now, &mut pass.transitions);
         self_heal::after(env, memory, &mut net, &report, &mut pass.transitions);
         watch_reflog(root, report.branch.as_deref(), now, memory, &mut pass);
+        if let Some(record) = parked_branch {
+            if exporting {
+                external_change::publish_branch_parked(&record);
+            } else {
+                memory.hold_parked_branch(record.clone());
+            }
+            pass.parked_branches.push(record);
+        }
         if let (Some(entry), Some(branch)) = (fast_forward, report.branch.as_deref()) {
             let record = external_change::fast_forward_record(
                 root,
@@ -890,9 +956,24 @@ fn refresh(
     env: &Env<'_>,
     root: &Path,
     branch: &str,
+    backed_off_since: Option<DateTime<Utc>>,
     net: &mut Net,
 ) -> Result<Option<String>, String> {
-    if !env.network || (env.backing_off)(root) {
+    if !env.network {
+        return Ok(None);
+    }
+    if (env.backing_off)(root) && !net.origin_repaired {
+        net.backed_off = true;
+        if let Some(since) = backed_off_since {
+            if let Ok(stood) = (env.clock)().signed_duration_since(since).to_std() {
+                if stood >= self_heal::escalate_after() {
+                    return Err(format!(
+                        "remote has been backed off for {} min without a successful fetch",
+                        stood.as_secs() / 60
+                    ));
+                }
+            }
+        }
         return Ok(None);
     }
     let head = match (env.confirmed)(root, branch) {
@@ -942,11 +1023,16 @@ fn attempt(
     env: &Env<'_>,
     root: &Path,
     held: Option<(CheckoutState, DateTime<Utc>)>,
+    backed_off_since: Option<DateTime<Utc>>,
     net: &mut Net,
 ) -> Decided {
     use CheckoutState as S;
     let mut found = Found::default();
     let local = || env.bound(git::LOCAL_TIMEOUT);
+
+    // 0. Verify and repair `origin` URL when the fleet roster names one
+    // (#16000: a leaked container path like `/ingress-origin` freezes fetches).
+    self_heal::repair_origin(env, root, net);
 
     // 1. The default branch, from the clone's own `origin/HEAD`: no remote is
     // asked, and `main` is never guessed.
@@ -993,7 +1079,7 @@ fn attempt(
     };
 
     // 5. Ask the remote, when that is due and allowed.
-    let low_disk = match refresh(env, root, &branch, net) {
+    let low_disk = match refresh(env, root, &branch, backed_off_since, net) {
         Ok(low_disk) => low_disk,
         Err(e) => {
             let _ = found.measure(env, root, &branch);

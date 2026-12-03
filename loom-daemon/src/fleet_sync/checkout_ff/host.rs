@@ -175,6 +175,44 @@ pub(in crate::fleet_sync) fn note_remote_head_at(
 }
 
 // ============================================================================
+// Expected origin URLs from the fleet roster (#16000)
+// ============================================================================
+
+fn expected_origins() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static ORIGINS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    ORIGINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Normalize a fleet-roster `remote` string into the canonical HTTPS/forge URL
+/// `checkout_ff` repairs drifted `origin` remotes to (#16000). Local paths
+/// (e.g. `/ingress-origin`) and malformed values return `None`.
+#[must_use]
+pub(in crate::fleet_sync) fn canonical_origin_url(remote: &str) -> Option<String> {
+    if let Some(slug) = crate::fleet_sync::roster_clone::github_slug(remote) {
+        return Some(format!("https://github.com/{slug}.git"));
+    }
+    let trimmed = remote.trim();
+    crate::forge_etag_store::parse_remote_url(trimmed)
+        .filter(|(_, repo)| repo.split('/').count() == 2)
+        .map(|_| trimmed.to_string())
+}
+
+/// Record the latest fail-closed roster's normalized-root -> expected forge
+/// `origin` URL map (#16000).
+pub(in crate::fleet_sync) fn note_expected_origins(origins: HashMap<PathBuf, String>) {
+    if let Ok(mut guard) = expected_origins().lock() {
+        *guard = origins;
+    }
+}
+
+/// The registered forge `origin` URL for `root`, when the fleet roster named
+/// one.
+pub(super) fn expected_origin(root: &Path) -> Option<String> {
+    let key = crate::workspace_registry::normalize_path(root);
+    expected_origins().lock().ok()?.get(&key).cloned()
+}
+
+// ============================================================================
 // The main-health gate's states
 // ============================================================================
 
@@ -257,6 +295,7 @@ fn run_live(live: &Live<'_>, roots: &[PathBuf], memory: &mut Memory) -> Checkout
             }
             pr_head(root, sha)
         },
+        expected_origin: &expected_origin,
     };
     super::run(&env, roots, memory)
 }
