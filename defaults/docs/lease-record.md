@@ -747,7 +747,7 @@ about 20 minutes until one force-pushed over the other.
 the same lease semantics, **keyed by role**:
 
 ```
-<!-- loom:pr-lease role=<doctor|judge|curator|champion> host=<host-id> sweep=<sweep-id>[ step=<step>][ head=<sha>] -->
+<!-- loom:pr-lease role=<doctor|judge|curator|champion> host=<host-id> sweep=<sweep-id>[ step=<step>][ runtime=<runtime>][ head=<sha>] -->
 <!-- loom:pr-lease-yield role=… host=… sweep=… earliest_host=… earliest_sweep=… -->
 <!-- loom:pr-lease-released role=… host=… sweep=… -->
 ```
@@ -756,6 +756,15 @@ the same lease semantics, **keyed by role**:
 claim found, a fifth token after `step=` that the identity never reads and an
 older binary ignores. The renewer keeps it on every renewal, so the Doctor's
 release can tell a pass that pushed (the head moved) from one that did not.
+
+`runtime=<runtime>` rides a **daemon Judge step's** lease only (#16709): the
+runtime the step engine admitted for the session, written by its pre-claim
+(the hidden `lease pr --runtime` flag) right after `step=judge`. A session's
+re-claim and every renewal keep the row's own value, and a release rewrites
+the marker from the parsed row, so the released record keeps it too. It is
+the dispatch record `loom-daemon forge verdict-proof` binds each counted
+approval to: an approval counts toward a protected merge's two-runtime proof
+only when an App-authored record like this names its session and runtime.
 
 - **Step claims (#11898).** The same family carries the step engine's claims
   that have no issue-path lease: `--role curator` (`loom:curating`, on an
@@ -1021,10 +1030,13 @@ release can tell a pass that pushed (the head moved) from one that did not.
   `launch_rejected` (a typed `LOOM_LAUNCH_REJECTED` report, or an untyped
   exit 78, a spawn script's preflight refusal, inside the fast-fail window
   with no outcome line), `provider_exhausted` (#13966: the run died on
-  the provider, not on the PR) and `sandbox_unavailable` (#16163: the step's
-  own terminal record said its seat's sandbox refused every tool call, #14455,
-  so it exited 0 having reviewed nothing) each say the step never reached a
-  review, so its reap writes no no-verdict record at all and counts toward
+  the provider, not on the PR), `rate_limited` (#16599: the launch ended on
+  a provider rate limit the harness never recovered from — before any model
+  step, or after a Builder had already made edits) and `sandbox_unavailable`
+  (#16163: the step's own terminal record said its seat's sandbox refused
+  every tool call, #14455, so it exited 0 having reviewed nothing) each say
+  the run ended on a fault that is not the PR's, so its reap writes no
+  no-verdict record at all and counts toward
   neither the 1 h / 4 h ladder nor the window cap: the backstop bounds
   re-runs of a Judge that ran and ended without a verdict (`exited`,
   `timeout`), not a runtime fault unrelated to the PR. A record from an

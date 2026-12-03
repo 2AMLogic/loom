@@ -298,6 +298,16 @@ pub trait StatusApi {
         Ok(())
     }
 
+    /// Whether a [`Self::can_post_statuses`] refusal whose text is `why`
+    /// means the status broker the target requires could not be resolved or
+    /// probed **in this execution context** (#16588) — a session-placement
+    /// miss, not a credential that lacks a permission. Asked only after a
+    /// refusal, so the answer costs no second probe. The default is `false`.
+    fn broker_unavailable(&self, why: &str) -> bool {
+        let _ = why;
+        false
+    }
+
     /// The handoff boundary: PR `pr` is about to be authorized at `head`
     /// (#14636). A seam that records attempt-level evidence keeps the pair so
     /// its probe and post outcomes — refusals included — carry the exact PR

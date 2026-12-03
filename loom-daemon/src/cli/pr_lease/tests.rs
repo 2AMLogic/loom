@@ -10,6 +10,7 @@ use super::renew::{
     Clocks, Patched, Step, LABEL_MISS_LIMIT, RENEW_MARGIN_SECS,
 };
 use super::*;
+use crate::step_role::StepRole;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
@@ -32,6 +33,7 @@ fn who(role: Role, sweep: &str) -> Identity {
         host: "host-a1b2c3d4".into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
@@ -52,6 +54,47 @@ fn state(rows: &[RoleLeaseRow], me: &Identity) -> ClaimState {
 }
 
 // ---- markers ------------------------------------------------------------
+
+/// #16709: a daemon Judge step's lease records the admitted runtime after
+/// `step=`; it survives the release rewrite (which formats the parsed row),
+/// is never written without a step, and is metadata (equality ignores it).
+#[test]
+fn a_step_lease_records_its_runtime_through_the_release() {
+    let pre =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), Some(StepRole::Judge))
+            .unwrap()
+            .with_runtime(Some("codex"));
+    assert_eq!(
+        pre.lease_marker(),
+        "<!-- loom:pr-lease role=judge host=host-a sweep=step-judge-7-1 step=judge runtime=codex -->"
+    );
+    let runtime_of = |body: &str| match parse_record(body) {
+        Some(Record::Lease(w) | Record::Released(w) | Record::Yield(w)) => w.runtime,
+        None => None,
+    };
+    assert_eq!(runtime_of(&pre.lease_marker()).as_deref(), Some("codex"));
+    // The release rewrites from the parsed holder, extra fields after it.
+    let Some(Record::Lease(holder)) = parse_record(&pre.lease_marker()) else {
+        panic!("lease")
+    };
+    let released = holder.released_marker_with(" verdict=posted");
+    assert!(released.contains("step=judge runtime=codex verdict=posted"), "{released}");
+    assert_eq!(runtime_of(&released).as_deref(), Some("codex"));
+    // A session's own identity (no runtime) is still the same claimant.
+    let session =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), None).unwrap();
+    assert_eq!(session, pre);
+    // No step, no runtime token; a malformed value is dropped.
+    let bare = who(Role::Judge, "s").with_runtime(Some("codex"));
+    assert!(!bare.lease_marker().contains("runtime="), "{}", bare.lease_marker());
+    let bad = pre.clone().with_runtime(Some("co dex"));
+    assert!(!bad.lease_marker().contains("runtime="));
+    // A token after a non-step fourth token is never read as a runtime.
+    assert_eq!(
+        runtime_of("<!-- loom:pr-lease role=judge host=h sweep=s runtime=codex -->"),
+        None
+    );
+}
 
 #[test]
 fn markers_round_trip_and_only_the_first_line_is_read() {
@@ -593,6 +636,7 @@ case " $* " in
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$cid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows.tmp"
     mv "$D/rows.tmp" "$D/rows" ;;
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
+  *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
   *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
   *"/pulls/"*) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
   *"/comments"*)
@@ -635,6 +679,7 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             watch_pid: None,
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
+            runtime: None,
         },
         me,
         gh: Gh {
@@ -1429,6 +1474,7 @@ fn on(host: &str, sweep: &str) -> Identity {
         host: host.into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
@@ -1911,6 +1957,7 @@ fn doctor_b() -> Identity {
         host: "host-b".into(),
         sweep: "sweep-b".into(),
         step: None,
+        runtime: None,
     }
 }
 
@@ -2568,4 +2615,60 @@ fn judge_claim_without_identity_warns_about_watch_pid() {
     assert!(w.contains("--watch-pid") && w.contains("post-verdict.sh"));
     assert!(unknown_identity_warning(Role::Judge, "sweep-x").is_none());
     assert!(unknown_identity_warning(Role::Doctor, "pr-lease-unknown").is_none());
+}
+
+/// #16721: a Judge pass that stood down for pending CI on a head whose CI
+/// reads settled is exempt from the no-verdict record (the #11972 race) —
+/// unless the base branch requires a context that never registered there
+/// and CI began past the 6 h cap: the pass's `wait-checks` snapshot waited
+/// on that context, nothing will register it, and exempting every such pass
+/// redrew sky130-ble-baseband PR #301 46 times in a day. The control: the
+/// same release with the context present stays exempt.
+#[test]
+fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded() {
+    for (why, present, recorded) in [
+        ("required context missing, CI began 20 h ago", false, true),
+        ("required context present", true, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(
+            dir.path().join("pull"),
+            format!(
+                r#"{{"state":"open","head":"{HEAD}","base":"main","labels":["loom:review-requested","loom:reviewing"]}}"#
+            ),
+        )
+        .unwrap();
+        let old = stamp(Utc::now() - chrono::Duration::hours(20));
+        let name = if present { "sim" } else { "CodeQL" };
+        fs::write(
+            dir.path().join("checks"),
+            format!(
+                r#"{{"total_count":1,"check_runs":[{{"name":"{name}","status":"completed","conclusion":"success","started_at":"{old}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("rules"),
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"sim"}]}}]"#,
+        )
+        .unwrap();
+        let judge = on("host-a", "run-1");
+        assert_eq!(ctx(dir.path(), judge.clone()).claim(), EXIT_HELD);
+        assert_eq!(
+            ctx(dir.path(), judge).release(
+                Some(crate::judge_backstop::SKIP_CI_PENDING),
+                None,
+                None
+            ),
+            EXIT_HELD
+        );
+        let patch = patched(dir.path());
+        assert_eq!(patch.contains("verdict=none"), recorded, "{why}: {patch}");
+        assert!(
+            fs::read_to_string(dir.path().join("ruled"))
+                .is_ok_and(|r| r.contains("rules/branches/main")),
+            "{why}: the base's rules were read"
+        );
+    }
 }

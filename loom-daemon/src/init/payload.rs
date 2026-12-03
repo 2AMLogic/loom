@@ -29,8 +29,8 @@
 //! `.agents/skills/` (marker-gated), `.claude/README.md`,
 //! `.github/CONFIGURATION.md`, `.claude/biome.jsonc`, the files of an existing
 //! `.claude/agents/` directory (#11033), the Loom-managed block
-//! of `.gitignore`, the two template-substituted guides (`.loom/CLAUDE.md`,
-//! `.loom/AGENTS.md`, re-rendered with the install date they already carry)
+//! of `.gitignore`, the two guides (`.loom/CLAUDE.md`, `.loom/AGENTS.md`,
+//! written as their template renders, which depends on nothing per install)
 //! and the retired-payload sweep. Each is a step over the same staging tree,
 //! so it is diffed and applied like any payload file.
 //!
