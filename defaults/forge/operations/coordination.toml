@@ -54,6 +54,9 @@ path = "loom-daemon/src/work_finder/main_red_autofile.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_create_issue.rs"
+[[operation.callers]]
+kind = "script"
+path = "scripts/version-bump-notify-failure.sh"
 
 [[operation]]
 id = "issue.list"
@@ -98,6 +101,9 @@ path = "defaults/.claude/commands/loom/guide.md"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/work_finder/main_red_autofile.rs"
+[[operation.callers]]
+kind = "script"
+path = "scripts/version-bump-notify-failure.sh"
 
 [[operation]]
 id = "issue.view-state"
@@ -473,6 +479,9 @@ path = "loom-daemon/src/sweep_registry/step_spawn/builder_rollback.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/curating_reclaim.rs"
+[[operation.callers]]
+kind = "script"
+path = "scripts/version-bump-notify-failure.sh"
 
 [[operation]]
 id = "comment.list"
