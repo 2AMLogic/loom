@@ -425,6 +425,60 @@ fn a_genuine_provider_signal_still_bad_marks_after_the_transcript_narrowing() {
     assert!(feedback.mark.is_some(), "{}", feedback.detail);
 }
 
+/// #16599: the feedback says whether the rate limit **ended** the launch,
+/// read in order from the selected launch's own output. An earlier launch's
+/// 429 in the same region is not this one's, an exit-0 run is no evidence,
+/// and the flag is never set for any other classification.
+#[test]
+fn a_rate_limit_is_terminal_only_in_the_selected_launch_of_a_failed_run() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let feedback = |harness_output: &str, exit: Option<i32>| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", harness_output),
+            ANCHOR,
+            exit,
+        )
+    };
+
+    // Terminal: the refusal is the launch's first and last provider word.
+    let first = feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(1)).unwrap();
+    assert_eq!(first.classification, Classification::RateLimited);
+    assert!(first.terminal_rate_limit, "{}", first.detail);
+
+    // Recovered from: a model step follows the banner. Same classification,
+    // same short mark — but not what ended the run.
+    let recovered = feedback(
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{{\"type\":\"text\",\"text\":\"done\"}}"),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(recovered.classification, Classification::RateLimited);
+    assert!(!recovered.terminal_rate_limit, "{}", recovered.detail);
+    assert!(recovered.mark.is_some(), "the seat still takes the short mark");
+
+    // An exit-0 run is never evidence about an allowance (guard 3).
+    assert!(feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(0)).is_none());
+
+    // An earlier launch's refusal in the same region: the selected (last)
+    // record's own output names no rate limit, so there is no opinion at all.
+    let earlier = format!(
+        "{ANCHOR}\n{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}\nError: connection reset by peer\n",
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+    );
+    assert!(ingest_launch_log(tmp.path(), &earlier, ANCHOR, Some(1)).is_none());
+
+    // Other classifications never carry the flag.
+    let exhausted = feedback("Error: insufficient balance", Some(1)).unwrap();
+    assert_eq!(exhausted.classification, Classification::Exhausted);
+    assert!(!exhausted.terminal_rate_limit);
+    let refused = feedback(CAPTURED_OPENCODE_AUTH_EVENT, Some(1)).unwrap();
+    assert_eq!(refused.classification, Classification::CredentialFailure);
+    assert!(!refused.terminal_rate_limit);
+}
+
 /// #8424 item 3 through the automatic path: the mark is scoped to the model
 /// the launch record names, so the same account stays selectable for another
 /// model class.

@@ -203,6 +203,13 @@ pub const FAST_FAIL_PARK_HOLD: Duration =
 /// held — the next draw may take the item at once.
 pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 
+/// The `release` outcome of a step that ended on its provider's rate limit
+/// (#16599): the harness retried the refusal and never recovered. As with
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], not the item's fault — the seat is marked
+/// for the limit's short cooldown and the draw falls through — so the row
+/// ends, nothing is held, and the item's failure history is left as it was.
+pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
+
 /// The `release` outcome of a step whose runtime sandbox refused every tool
 /// call (`SANDBOX_UNAVAILABLE`, #14455): the session ran nothing. Not
 /// progress, but not the item's fault either — the seat's sandbox is broken,
@@ -1107,6 +1114,7 @@ impl Table {
             HOST_LOST_OUTCOME,
             CI_WAIT_OUTCOME,
             PROVIDER_EXHAUSTED_OUTCOME,
+            RATE_LIMITED_OUTCOME,
             SANDBOX_UNAVAILABLE_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
@@ -1168,7 +1176,8 @@ impl Table {
         outcome: &str,
     ) -> bool {
         let host_lost = outcome.trim() == HOST_LOST_OUTCOME;
-        let exhausted = outcome.trim() == PROVIDER_EXHAUSTED_OUTCOME;
+        let provider_refused =
+            matches!(outcome.trim(), PROVIDER_EXHAUSTED_OUTCOME | RATE_LIMITED_OUTCOME);
         let end = if host_lost {
             PrevEnd::HostLost
         } else {
@@ -1178,12 +1187,12 @@ impl Table {
         let (repo, item) = key;
         // Host or seat failures end the row without a fleet-wide hold, so
         // another worker can pick the item on its next draw: a lost host
-        // (#12876), an exhausted seat (#13966) or a seat whose sandbox refused
-        // every tool call (#14506).
+        // (#12876), an exhausted seat (#13966), a rate-limited one (#16599)
+        // or a seat whose sandbox refused every tool call (#14506).
         if host_lost
-            || exhausted
-            || outcome.trim() == SANDBOX_UNAVAILABLE_OUTCOME
-            || outcome.trim() == crate::session_exec::refusal::SEAT_BUSY_REASON
+            || provider_refused
+            || outcome == SANDBOX_UNAVAILABLE_OUTCOME
+            || outcome == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;
         }

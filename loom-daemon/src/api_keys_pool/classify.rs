@@ -617,17 +617,37 @@ pub fn classify(output: &str, _exit_code: i32) -> Option<Classification> {
 /// body echoed into the log, `{"error":{"code":"1113",…}}`) are not transcript
 /// events and stay readable.
 fn is_transcript_event(line: &str) -> bool {
+    event_kind(line) == Some(EventKind::Transcript)
+}
+
+/// What a JSON-object line's string `type` says it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    /// `"error"`: the harness's own statement of what went wrong.
+    Error,
+    /// Any other: a transcript event, the model's output.
+    Transcript,
+}
+
+fn event_kind(line: &str) -> Option<EventKind> {
     let line = line.trim();
     if !line.starts_with('{') {
-        return false;
+        return None;
     }
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    event
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind != "error")
+    let event = serde_json::from_str::<Value>(line).ok()?;
+    Some(match event.get("type").and_then(Value::as_str)? {
+        "error" => EventKind::Error,
+        _ => EventKind::Transcript,
+    })
+}
+
+/// #8699: the egress proxy's own per-launch usage line carries provider
+/// rate-limit header names and values verbatim; it is Loom's telemetry, not
+/// the provider's error output, and must never be read as an exhaustion
+/// signal on its own.
+fn is_usage_marker_line(line: &str) -> bool {
+    line.trim_start()
+        .starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX)
 }
 
 /// `region` with the harness's transcript events removed — see
@@ -636,18 +656,55 @@ fn is_transcript_event(line: &str) -> bool {
 fn without_transcript(region: &str) -> String {
     region
         .lines()
-        .filter(|line| !is_transcript_event(line))
-        // #8699: the egress proxy's own per-launch usage line carries
-        // provider rate-limit header names and values verbatim; it is Loom's
-        // telemetry, not the provider's error output, and must never be read
-        // as an exhaustion signal on its own.
-        .filter(|line| {
-            !line
-                .trim_start()
-                .starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX)
-        })
+        .filter(|line| !is_transcript_event(line) && !is_usage_marker_line(line))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Whether the launch **ended on** a rate limit it never recovered from
+/// (#16599). `output` is the text after the selected `# LOOM_LAUNCH` record,
+/// read **in order**.
+///
+/// [`classify`] over the joined provider lines ([`provider_lines`]) can say a
+/// 429 occurred, not whether it killed the run: OpenCode retries a retryable
+/// refusal in process, so a banner the harness recovered from and one it died
+/// on read the same once the lines are joined. Here the last word wins:
+///
+/// * a provider line that classifies [`Classification::RateLimited`] — a
+///   structured `error` event, a raw error body, the harness's own prose —
+///   makes the rate limit the candidate;
+/// * a **transcript** event (any typed event other than `error`: the model's
+///   text, reasoning, tool call or result — what `is_transcript_event`
+///   recognizes, and whose payload is never read) is a model step that
+///   succeeded after the error, so the candidate is cleared: the harness
+///   recovered, and whatever ends the run later is that thing's outcome. A
+///   tool result may quote a rate-limit banner verbatim (#8521); only the
+///   event's `type` is read;
+/// * a structured `error` event that classifies as something else is the
+///   harness's own statement of a different failure and replaces the
+///   candidate; prose that classifies as nothing (log noise, a blank line)
+///   is no statement and leaves it.
+///
+/// Consult it only when the whole-region classification is `RateLimited`: a
+/// credential failure or an exhaustion anywhere still outranks it there. The
+/// in-run watcher (`super::live_watch`) does not use this — a live 429 is
+/// routinely followed by success, which is why it marks `Exhausted` only.
+/// Pure.
+#[must_use]
+pub fn rate_limit_is_terminal(output: &str) -> bool {
+    let mut candidate = false;
+    for line in output.lines() {
+        if is_usage_marker_line(line) {
+            continue;
+        }
+        let limited = || classify(line, 1) == Some(Classification::RateLimited);
+        match event_kind(line) {
+            Some(EventKind::Error) => candidate = limited(),
+            Some(EventKind::Transcript) => candidate = false,
+            None => candidate |= limited(),
+        }
+    }
+    candidate
 }
 
 /// The lines of `region` the provider or harness wrote — the exact text
@@ -1294,5 +1351,64 @@ mod tests {
             Classification::RateLimited.default_cooldown_secs()
                 < Classification::Exhausted.default_cooldown_secs()
         );
+    }
+
+    /// #16599: the ordered read. The whole-region classification says only
+    /// that a 429 occurred — every row below classifies `RateLimited` alike;
+    /// whether it ended the launch is a question of what came last.
+    #[test]
+    fn a_rate_limit_is_terminal_only_when_nothing_recovered_after_it() {
+        let step = [
+            r#"{"type":"text","text":"Editing capture.rs"}"#,
+            r#"{"type":"tool_use","tool":"loom_edit","input":{"path":"capture.rs"}}"#,
+            r#"{"type":"tool_result","tool":"loom_edit","output":"ok"}"#,
+            r#"{"type":"step_finish","tool":"loom_edit"}"#,
+        ]
+        .join("\n");
+        let structured_429 = r#"{"type":"error","error":{"type":"provider.http","status":429}}"#;
+        let unrelated = r#"{"type":"error","error":{"type":"provider.http","status":500}}"#;
+        let banner = "Error: provider.rate_limit: 429 rate limit exceeded";
+        let all = [
+            &step,
+            CAPTURED_ZAI_RATE_LIMIT_EVENT,
+            structured_429,
+            unrelated,
+            banner,
+        ]
+        .join("\n");
+        assert_eq!(classify(&all, 1), Some(Classification::RateLimited));
+
+        // Terminal: the first provider response, or after useful work, and
+        // with Loom's own trailing noise after it.
+        for terminal in [
+            format!("# LOOM_CLI_START runtime=opencode\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"),
+            format!("{step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"),
+            format!("{step}\n{structured_429}\n"),
+            format!("{step}\n{banner}\n"),
+            format!(
+                "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n\n# LOOM_EGRESS_USAGE launch=x x-ratelimit-remaining=0\n"
+            ),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{structured_429}\n"),
+            // Recovered once, then refused again and never recovered.
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}\n{structured_429}\n"),
+        ] {
+            assert!(rate_limit_is_terminal(&terminal), "{terminal}");
+        }
+        // Not terminal: a model step after the error (the harness recovered),
+        // or a later error event that says something else went wrong.
+        for recovered in [
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}"),
+            format!("{structured_429}\n{step}\n{unrelated}"),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{unrelated}"),
+            // The 429 is the agent's, inside a tool result: never the cause.
+            format!(
+                "{}\n{step}",
+                serde_json::json!({"type": "tool_result", "output": CAPTURED_ZAI_RATE_LIMIT_EVENT})
+            ),
+            step.clone(),
+            String::new(),
+        ] {
+            assert!(!rate_limit_is_terminal(&recovered), "{recovered}");
+        }
     }
 }

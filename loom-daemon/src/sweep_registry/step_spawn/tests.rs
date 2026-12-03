@@ -9,6 +9,7 @@ use super::capture::{
     step_exit_evidence, step_failure, step_outcome_projection, tick_outcome, unlined_release_class,
     StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
+use super::ended::ProviderRefusal;
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
@@ -863,16 +864,18 @@ fn a_launch_rejection_is_spent_only_on_a_genuine_exit_78_without_a_line() {
 /// without a verdict still records (`exited`, `timeout`). #16163: a step
 /// whose seat's sandbox refused every tool call is one of them — it exited 0
 /// having reviewed nothing, which the captain release (#14506) and the ledger
-/// (#14455) already charge the item nothing for.
+/// (#14455) already charge the item nothing for. #16599: so does a step its
+/// provider ended on a rate limit, before any model step or after one — the
+/// run died on the provider, not on the PR — reaping under its own token.
 #[test]
 fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     use crate::cli::pr_lease::backstop::reaped_release_fields;
     use crate::cli::pr_lease::Role;
     use crate::pr_lease_reap::{
-        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
-        REASON_TIMEOUT,
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED,
+        REASON_SANDBOX_UNAVAILABLE, REASON_TIMEOUT,
     };
-    use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+    use crate::step_dispatch::outcome_ledger::{self, SANDBOX_UNAVAILABLE};
     use std::time::Duration;
 
     let window = Duration::from_secs(120);
@@ -888,8 +891,8 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     ));
 
     // The reap reason `end_step` picks, as it picks it.
-    let reason = |end, line, typed, exhausted, sandbox, ran_for| {
-        never_started_reason(end, line, typed, exhausted, sandbox, ran_for, window).unwrap_or(
+    let reason = |end, line, typed, refusal, sandbox, ran_for| {
+        never_started_reason(end, line, typed, refusal, sandbox, ran_for, window).unwrap_or(
             match end {
                 StepEnd::TimedOut => REASON_TIMEOUT,
                 StepEnd::Cancelled => "cancelled",
@@ -911,34 +914,83 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         |reason: &str| !reaped_release_fields(Role::Judge, state(), reason, None).is_empty();
 
     // A typed rejection (exit 78 + the launcher's report), however long it took.
-    assert_eq!(reason(exit78, None, true, false, false, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, true, None, false, slow), REASON_LAUNCH_REJECTED);
     // Codex hook trust / empty Claude pool: a spawn script's own `exit 78`,
     // untyped, inside the window (the incident's sub-second exits).
-    assert_eq!(reason(exit78, None, false, false, false, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, false, None, false, fast), REASON_LAUNCH_REJECTED);
     // A provider-exhausted run, whatever its exit.
     assert_eq!(
-        reason(StepEnd::Exited(Some(1)), None, false, true, false, slow),
+        reason(
+            StepEnd::Exited(Some(1)),
+            None,
+            false,
+            Some(ProviderRefusal::Exhausted),
+            false,
+            slow
+        ),
         REASON_PROVIDER_EXHAUSTED
     );
     // Typed rejection wins over exhaustion.
-    assert_eq!(reason(exit78, None, true, true, false, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(
+        reason(exit78, None, true, Some(ProviderRefusal::Exhausted), false, fast),
+        REASON_LAUNCH_REJECTED
+    );
     // #16163: a sandbox refusal, exit 0 with the synthesized line. The token
     // is the ledger's, and its reap records nothing.
     assert_eq!(
-        reason(StepEnd::Exited(Some(0)), refused.as_ref(), false, false, true, fast),
+        reason(StepEnd::Exited(Some(0)), refused.as_ref(), false, None, true, fast),
         REASON_SANDBOX_UNAVAILABLE
     );
     assert_eq!(REASON_SANDBOX_UNAVAILABLE, SANDBOX_UNAVAILABLE);
     // A typed rejection or an exhausted seat still wins over the sandbox.
-    assert_eq!(reason(exit78, None, true, false, true, slow), REASON_LAUNCH_REJECTED);
-    assert_eq!(reason(exit78, None, false, false, true, fast), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, true, None, true, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(reason(exit78, None, false, None, true, fast), REASON_LAUNCH_REJECTED);
     assert_eq!(
-        reason(StepEnd::Exited(Some(1)), None, false, true, true, slow),
+        reason(
+            StepEnd::Exited(Some(1)),
+            None,
+            false,
+            Some(ProviderRefusal::Exhausted),
+            true,
+            slow
+        ),
         REASON_PROVIDER_EXHAUSTED
+    );
+    // #16599: a launch that ended on a rate limit the harness never recovered
+    // from — before any model step, or after one that made edits — reaps as
+    // `rate_limited`, its own token (never `launch_rejected`: the step may
+    // well have started work), and records nothing either: the provider, not
+    // the PR, ended the run. It ranks exactly like an exhausted seat.
+    use ProviderRefusal::RateLimited;
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), false, fast),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), false, slow),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(REASON_RATE_LIMITED, outcome_ledger::RATE_LIMITED);
+    assert_eq!(
+        reason(exit78, None, true, Some(RateLimited), false, fast),
+        REASON_LAUNCH_REJECTED
+    );
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), None, false, Some(RateLimited), true, slow),
+        REASON_RATE_LIMITED
+    );
+    assert_eq!(
+        reason(StepEnd::TimedOut, None, false, Some(RateLimited), false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(
+        reason(StepEnd::Cancelled, None, false, Some(RateLimited), false, fast),
+        "cancelled"
     );
     for r in [
         REASON_LAUNCH_REJECTED,
         REASON_PROVIDER_EXHAUSTED,
+        REASON_RATE_LIMITED,
         REASON_SANDBOX_UNAVAILABLE,
     ] {
         assert!(!recorded(r), "{r} must not stamp a record");
@@ -946,16 +998,22 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
 
     // A Judge that ran stays bounded: a late exit 78, an exit 78 that wrote a
     // line, any other fast exit, a timeout (even a flagged one) and a cancel.
-    assert_eq!(reason(exit78, None, false, false, false, slow), "exited");
-    assert_eq!(reason(exit78, line.as_ref(), false, false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, false, false, fast), "exited");
-    assert_eq!(reason(StepEnd::TimedOut, None, false, true, false, slow), REASON_TIMEOUT);
-    assert_eq!(reason(StepEnd::Cancelled, None, true, true, false, fast), "cancelled");
+    assert_eq!(reason(exit78, None, false, None, false, slow), "exited");
+    assert_eq!(reason(exit78, line.as_ref(), false, None, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, None, false, fast), "exited");
+    assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, None, false, fast), "exited");
+    assert_eq!(
+        reason(StepEnd::TimedOut, None, false, Some(ProviderRefusal::Exhausted), false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(
+        reason(StepEnd::Cancelled, None, true, Some(ProviderRefusal::Exhausted), false, fast),
+        "cancelled"
+    );
     // A sandbox flag never rewrites a timeout or a cancel: those spent the
     // ceiling or were the operator's act, and still record.
-    assert_eq!(reason(StepEnd::TimedOut, None, false, false, true, slow), REASON_TIMEOUT);
-    assert_eq!(reason(StepEnd::Cancelled, None, false, false, true, fast), "cancelled");
+    assert_eq!(reason(StepEnd::TimedOut, None, false, None, true, slow), REASON_TIMEOUT);
+    assert_eq!(reason(StepEnd::Cancelled, None, false, None, true, fast), "cancelled");
     for r in ["exited", REASON_TIMEOUT] {
         assert!(recorded(r), "{r} must still stamp a record");
     }
@@ -1086,13 +1144,13 @@ fn a_builder_that_opens_no_pr_reports_no_pr_with_its_reason() {
         RoleTickOutcome::Failure("no_pr: ci_pending".to_string())
     );
     let class = |line: Option<&_>| {
-        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), line, false)
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), line, None)
             .map(|f| f.class().to_string())
     };
     assert_eq!(class(noop.as_ref()).as_deref(), Some("step-no-pr"));
     assert_eq!(class(None).as_deref(), Some("step-no-outcome-line"));
     assert_eq!(
-        step_failure(StepRole::Judge, StepEnd::Exited(Some(0)), noop.as_ref(), false)
+        step_failure(StepRole::Judge, StepEnd::Exited(Some(0)), noop.as_ref(), None)
             .map(|f| f.class().to_string()),
         None
     );
@@ -1105,9 +1163,8 @@ fn a_failed_steps_end_maps_to_its_own_class() {
     let noop = parse_outcome_line("LOOM_STEP_OUTCOME role=c target=1 class=noop reason=x");
     let failed = parse_outcome_line("LOOM_STEP_OUTCOME role=c target=1 class=failed reason=a b");
     let judge = StepRole::Judge;
-    let class = |end, line: Option<&_>| {
-        step_failure(judge, end, line, false).map(|f| f.class().to_string())
-    };
+    let class =
+        |end, line: Option<&_>| step_failure(judge, end, line, None).map(|f| f.class().to_string());
     assert_eq!(class(StepEnd::TimedOut, noop.as_ref()).as_deref(), Some("step-timed-out"));
     assert_eq!(class(StepEnd::Cancelled, None).as_deref(), Some("step-cancelled"));
     assert_eq!(
@@ -1116,7 +1173,7 @@ fn a_failed_steps_end_maps_to_its_own_class() {
     );
     assert_eq!(class(StepEnd::Exited(Some(7)), None).as_deref(), Some("step-exit-nonzero"));
     assert_eq!(
-        step_failure(judge, StepEnd::Exited(Some(7)), None, false)
+        step_failure(judge, StepEnd::Exited(Some(7)), None, None)
             .unwrap()
             .exit_code(),
         Some(7)
@@ -1134,7 +1191,7 @@ fn a_failed_steps_end_maps_to_its_own_class() {
         ] {
             for line in [None, noop.as_ref(), failed.as_ref()] {
                 assert_eq!(
-                    step_failure(role, end, line, false).is_some(),
+                    step_failure(role, end, line, None).is_some(),
                     matches!(tick_outcome(role, end, line), RoleTickOutcome::Failure(_)),
                     "{role:?} {end:?} {line:?}"
                 );
@@ -1146,49 +1203,68 @@ fn a_failed_steps_end_maps_to_its_own_class() {
 /// #13966: a step whose provider feedback said its api-key seat was
 /// exhausted carries the exhaustion class instead of its exit shape — the
 /// launch never had a working credential — but a cancelled step keeps the
-/// operator's own class, and a successful end stays successful.
+/// operator's own class, and a successful end stays successful. #16599: a
+/// step whose launch ended on a rate limit carries `step-rate-limited`, with
+/// the same precedence.
 #[test]
 fn a_provider_exhausted_step_carries_the_exhaustion_class() {
-    let class = |exhausted, end, line: Option<&_>| {
-        step_failure(StepRole::Builder, end, line, exhausted).map(|f| f.class().to_string())
+    use ProviderRefusal::{Exhausted, RateLimited};
+    let class = |refusal, end, line: Option<&_>| {
+        step_failure(StepRole::Builder, end, line, refusal).map(|f| f.class().to_string())
     };
     assert_eq!(
-        class(true, StepEnd::Exited(Some(1)), None).as_deref(),
+        class(Some(Exhausted), StepEnd::Exited(Some(1)), None).as_deref(),
         Some("step-provider-exhausted")
+    );
+    assert_eq!(
+        class(Some(RateLimited), StepEnd::Exited(Some(1)), None).as_deref(),
+        Some("step-rate-limited")
     );
     // The exit code still rides `exit_code`, never the class.
     assert_eq!(
-        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, true)
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, Some(Exhausted))
+            .unwrap()
+            .exit_code(),
+        Some(1)
+    );
+    assert_eq!(
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(1)), None, Some(RateLimited))
             .unwrap()
             .exit_code(),
         Some(1)
     );
     // Even a line the session did write, and a timeout, reclass to it.
     let failed = parse_outcome_line("LOOM_STEP_OUTCOME role=builder target=1 class=failed");
-    assert_eq!(
-        class(true, StepEnd::Exited(Some(1)), failed.as_ref()).as_deref(),
-        Some("step-provider-exhausted")
-    );
-    assert_eq!(class(true, StepEnd::TimedOut, None).as_deref(), Some("step-provider-exhausted"));
-    // A cancel is the operator's act; a Judge's clean exit is not a failure
-    // (a Builder's clean exit without a line is one, #12500, and reclasses).
-    assert_eq!(class(true, StepEnd::Cancelled, None).as_deref(), Some("step-cancelled"));
-    let judge_class = |exhausted, end| {
-        super::capture::step_failure(StepRole::Judge, end, None, exhausted)
-            .map(|f| f.class().to_string())
-    };
-    assert_eq!(judge_class(true, StepEnd::Exited(Some(0))), None);
-    assert_eq!(
-        class(true, StepEnd::Exited(Some(0)), None).as_deref(),
-        Some("step-provider-exhausted")
-    );
+    for (refusal, expected) in [
+        (Exhausted, "step-provider-exhausted"),
+        (RateLimited, "step-rate-limited"),
+    ] {
+        assert_eq!(
+            class(Some(refusal), StepEnd::Exited(Some(1)), failed.as_ref()).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(class(Some(refusal), StepEnd::TimedOut, None).as_deref(), Some(expected));
+        // A cancel is the operator's act.
+        assert_eq!(
+            class(Some(refusal), StepEnd::Cancelled, None).as_deref(),
+            Some("step-cancelled")
+        );
+        // A Judge's clean exit is not a failure (a Builder's clean exit
+        // without a line is one, #12500, and reclasses).
+        let judge_class = |refusal, end| {
+            step_failure(StepRole::Judge, end, None, refusal).map(|f| f.class().to_string())
+        };
+        assert_eq!(judge_class(Some(refusal), StepEnd::Exited(Some(0))), None);
+        assert_eq!(class(Some(refusal), StepEnd::Exited(Some(0)), None).as_deref(), Some(expected));
+    }
     // Without the evidence the shapes are unchanged.
     assert_eq!(
-        class(false, StepEnd::Exited(Some(1)), None).as_deref(),
+        class(None, StepEnd::Exited(Some(1)), None).as_deref(),
         Some("step-exit-nonzero")
     );
 }
 
+/// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
 /// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
 /// ceiling is a memory-ceiling death; a timeout, a cancel, any other exit,
 /// or a plain SIGKILL with no ceiling behind it keeps its class.
@@ -1249,16 +1325,20 @@ fn a_sigkill_behind_a_scope_at_its_ceiling_is_a_memory_ceiling_death() {
     assert_eq!(failure.scope(), Some((8, Some(8))));
 }
 
-/// #13966: the bridge-to-end hand-off is a take-once read of a bounded map.
+/// #13966 / #16599: the bridge-to-end hand-off is a take-once read of a
+/// bounded map, and it carries the cause.
 #[test]
-fn a_noted_provider_exhaustion_is_taken_once() {
+fn a_noted_provider_refusal_is_taken_once() {
     let id = "step-builder-13966-take-once";
-    assert!(!super::capture::take_step_provider_exhaustion(id), "nothing noted yet");
-    super::capture::note_step_provider_exhaustion(id);
-    assert!(super::capture::take_step_provider_exhaustion(id), "the end reads it once");
-    assert!(!super::capture::take_step_provider_exhaustion(id), "and it is gone");
+    let take = super::capture::take_step_provider_refusal;
+    assert_eq!(take(id), None, "nothing noted yet");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted);
+    assert_eq!(take(id), Some(ProviderRefusal::Exhausted), "the end reads it once");
+    assert_eq!(take(id), None, "and it is gone");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    assert_eq!(take(id), Some(ProviderRefusal::RateLimited), "the cause rides along");
+    assert_eq!(take(id), None, "taken once, whatever the cause");
 }
-
 /// Capture parity with role ticks (#11877): a step's end writes the same
 /// `role_tick.outcome` record a role tick of that role writes.
 #[test]
@@ -1431,6 +1511,137 @@ fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
             "the lease is reaped and its file removed, as for any other end"
         );
     }
+}
+
+/// #16599: a Judge step that read the PR and then died on the captured Z.ai
+/// `1302` — its provider's transient request limit — ends on `rate_limited`
+/// all the way through. The exit-time feedback hands the refusal to the
+/// step's own end, which reaps the lease under that token (so `lease pr reap`
+/// writes no no-verdict record: the run died on the provider, not on the PR)
+/// and queues the step for the ledger as the uncharged refusal — though the
+/// Judge did start work, so it is no launch rejection. The reason is read
+/// off the reap child's own argv and the queued step, so a bridge or a
+/// `never_started_reason` that dropped the cause shows up here.
+#[test]
+#[serial]
+fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::pr_lease_reap::REASON_RATE_LIMITED;
+    use crate::step_dispatch::outcome_ledger::{self, OutcomeClass};
+    const ITEM: u32 = 16_599;
+    let id = "step-judge-16599-1";
+    let dir = tempdir().unwrap();
+    let mut reg =
+        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+    // The pool seat, and the step's log: a pool launch that read the PR (one
+    // completed model step) and then got the 1302 on its next request.
+    let pool = paths::per_repo_api_keys_dir(&reg.config.workspace_root);
+    keys::add(&pool, "loomtest", "rate-seat", "LOOM_TEST_KEY_16599", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "rate-seat",
+    });
+    let step = [
+        r#"{"type":"text","text":"Reviewing the diff"}"#,
+        r#"{"type":"tool_use","tool":"loom_read","input":{"path":"span.rs"}}"#,
+        r#"{"type":"tool_result","tool":"loom_read","output":"…"}"#,
+        r#"{"type":"step_finish","tool":"loom_read"}"#,
+    ]
+    .join("\n");
+    let log = reg.compute_step_log_path(ITEM, StepRole::Judge);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=judge ====\n\
+             {LAUNCH_RECORD_PREFIX}{launch}\n# LOOM_CLI_START runtime=opencode\n\
+             {step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"
+        ),
+    )
+    .unwrap();
+    reg.entries.insert(
+        id.to_string(),
+        SweepInfo {
+            token_name: UNKNOWN_TOKEN_NAME.to_string(),
+            runtime: "opencode".into(),
+            ..SweepInfo::test_fixture(
+                id.to_string(),
+                SweepKind::Step {
+                    item: ITEM,
+                    role: StepRole::Judge,
+                },
+                2_147_483_640,
+                log,
+            )
+        },
+    );
+    // The Judge lease the daemon preclaimed at spawn, still listed.
+    let file = crate::pr_lease_reap::path_for(dir.path(), id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("{ITEM} judge host-a {id}\n")).unwrap();
+    // A stand-in for `loom-daemon lease pr reap`, recording its argv.
+    let argv_log = dir.path().join("reap-argv.log");
+    let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+    std::fs::write(
+        &fake_daemon,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_daemon, perms).unwrap();
+    let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+    // The reaper's death pass: the exit-time provider feedback, then the end.
+    reg.apply_provider_health_feedback(&id.to_string(), Some(1));
+    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)));
+    assert!(line.is_none(), "the provider ended the session before it wrote a line");
+
+    // The ledger's input: the refusal, under its own token, and no claim
+    // that the step never started.
+    let queued = super::ended::take(&reg.config.workspace_root);
+    let [ended] = queued
+        .try_into()
+        .expect("one ended step queued for the ledger");
+    assert_eq!(ended.provider_refusal, Some(ProviderRefusal::RateLimited));
+    assert!(!ended.attempt.launch_rejected, "the Judge did start work");
+    let run = crate::step_dispatch::step_end::run_of(&ended, None, None);
+    assert_eq!(run.outcome.class, OutcomeClass::Refused);
+    assert_eq!(run.outcome.reason, outcome_ledger::RATE_LIMITED);
+    assert_eq!(REASON_RATE_LIMITED, outcome_ledger::RATE_LIMITED);
+    assert_eq!(
+        outcome_ledger::effect_of(
+            StepRole::Judge,
+            &run.outcome,
+            run.ran_for,
+            &outcome_ledger::LedgerConfig::default(),
+        ),
+        outcome_ledger::Effect::Uncharged
+    );
+
+    // The lease reap carries the token, so the backstop records nothing.
+    assert!(
+        crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+            std::fs::read_to_string(&argv_log)
+                .unwrap_or_default()
+                .contains(&format!(
+                    "lease pr reap {ITEM} --role judge --host host-a --sweep-id {id} --reason {REASON_RATE_LIMITED} "
+                ))
+        }),
+        "the reap must carry `{REASON_RATE_LIMITED}`: {}",
+        std::fs::read_to_string(&argv_log).unwrap_or_default()
+    );
+    assert!(
+        !std::fs::read_to_string(&argv_log)
+            .unwrap_or_default()
+            .contains("--reason exited"),
+        "the step's own token, never the plain exit"
+    );
 }
 
 /// Only a Builder step's child is told the issue claim is its invoker's:
@@ -2622,11 +2833,11 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
 /// #13521: the capture-side class splits the same way, and only for it.
 #[test]
 fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
-    let base = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, false).unwrap();
+    let base = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
     let split = super::capture::no_outcome_line_with_pr(base);
     assert_eq!(split.class(), "step-no-outcome-line-pr-opened");
     assert_eq!(split.exit_code(), Some(0));
-    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, false).unwrap();
+    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
 }
 

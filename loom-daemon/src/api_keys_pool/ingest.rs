@@ -93,7 +93,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::bad_marks::{self, BadMark};
-use super::classify::{classify, mark_scope_class, provider_lines, Classification};
+use super::classify::{
+    classify, mark_scope_class, provider_lines, rate_limit_is_terminal, Classification,
+};
 use super::reset;
 
 /// Prefix of the line `worker_spawn::run` writes before handing off to a
@@ -131,6 +133,13 @@ pub struct LaunchFeedback {
     /// The model class the mark was scoped to, or `None` for account-wide.
     pub model_class: Option<String>,
     pub classification: Classification,
+    /// Whether the launch **ended on** a rate limit it never recovered from
+    /// (#16599): [`super::classify::rate_limit_is_terminal`] over the ordered
+    /// lines after the selected record. `false` whenever `classification` is not
+    /// [`Classification::RateLimited`], and always on the in-run watcher's
+    /// feedback (`apply_mark`), which is handed filtered text and reads no
+    /// ordering.
+    pub terminal_rate_limit: bool,
     /// The mark recorded. `None` when the classification must not bad-mark
     /// (a credential failure) — the feedback is still returned so the caller
     /// can log it.
@@ -241,14 +250,17 @@ pub fn classify_launch_log(
     exit_code: Option<i32>,
 ) -> Option<(LaunchRecord, Classification)> {
     classify_launch_with_evidence(contents, anchor, exit_code)
-        .map(|(record, classification, _)| (record, classification))
+        .map(|(record, classification, ..)| (record, classification))
 }
 
-fn classify_launch_with_evidence(
-    contents: &str,
+/// The launch's classification with the two texts behind it: its provider
+/// lines ([`provider_lines`], the reset-horizon evidence) and its raw output
+/// in order, which [`classify::rate_limit_is_terminal`] reads.
+fn classify_launch_with_evidence<'a>(
+    contents: &'a str,
     anchor: &str,
     exit_code: Option<i32>,
-) -> Option<(LaunchRecord, Classification, String)> {
+) -> Option<(LaunchRecord, Classification, String, &'a str)> {
     // Guard 3: a completed run is not evidence about an allowance.
     if exit_code == Some(0) {
         return None;
@@ -263,7 +275,7 @@ fn classify_launch_with_evidence(
     // Guard 5: classification, reset and scope all use this launch's provider lines.
     let provider_text = provider_lines(output);
     let classification = classify(&provider_text, exit_code.unwrap_or(1))?;
-    Some((record, classification, provider_text))
+    Some((record, classification, provider_text, output))
 }
 
 /// The hook: classify `contents` and, when it names a pool account that ran
@@ -301,10 +313,23 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    let (record, classification, provider_text) =
+    let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
     let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
-    apply_mark_at(workspace, record, classification, &provider_text, "the launch log", evidence_at)
+    let mut feedback = apply_mark_at(
+        workspace,
+        record,
+        classification,
+        &provider_text,
+        "the launch log",
+        evidence_at,
+    )?;
+    // #16599: whether a rate limit ended the launch is a question about
+    // event order, which the filtered provider text cannot answer — the raw
+    // output, read in order, can.
+    feedback.terminal_rate_limit =
+        classification == Classification::RateLimited && rate_limit_is_terminal(output);
+    Some(feedback)
 }
 
 /// Record the bad mark `classification` implies for a pool-selected
@@ -370,6 +395,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -388,6 +414,7 @@ pub fn apply_mark_at(
                 account,
                 model_class,
                 classification,
+                terminal_rate_limit: false,
                 mark: None,
             });
         }
@@ -412,6 +439,7 @@ pub fn apply_mark_at(
             account,
             model_class,
             classification,
+            terminal_rate_limit: false,
             mark: None,
         });
     }
@@ -468,6 +496,7 @@ pub fn apply_mark_at(
         account,
         model_class,
         classification,
+        terminal_rate_limit: false,
         mark,
         detail,
     })
