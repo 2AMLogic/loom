@@ -32,12 +32,12 @@ Rationale: `.loom/docs/ratification-hold.md`.
   lists while it is held: the tick answers `doctor` — from a never-held PR and
   from one already held at that head alike — moving the verdict labels
   (`loom:changes-requested` on, `loom:pr` off) and posting one comment that
-  links the ee review, idempotent per head. It mirrors 2am's
-  `scripts/ratify-key.sh release` (2AMLogic/2am#9225), gates included: a key
-  whose reviewer is an author of the PR, or two keys from one session, never
-  routes a PR (the verb answers `hold`/`stands` with the `gate=` named — the
-  operator decides). A market `escalate` or `uncompetitive` under an approving
-  ee key stays with the operator too. `loom:operator` is never removed.
+  links the ee review, idempotent per head. The tick applies the same reviewer
+  eligibility rules as `scripts/ratify-key.sh release`. If a key's reviewer is
+  an author of the PR or both keys come from one session, the verb answers
+  `hold`/`stands` and names the gate in `gate=`. The operator decides.
+  A market `escalate` or `uncompetitive` under an approving ee key stays with
+  the operator too. `loom:operator` is never removed.
 - The detector is mechanical and a pure function of the PR's head contents:
   `loom-daemon champion-hold ratification --pr N`. Never re-derive it, and never
   replace it with merge-risk judgment (that is the observed miss: it would have

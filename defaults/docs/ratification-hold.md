@@ -85,11 +85,10 @@ Two gaps in how a held ratification PR reached the operator, both in the
 because merging ratifies, and how to release it, but not **what the two keys
 found**: an operator had to open the `RATIFY-KEY` markers by hand, and a PR
 whose ee key said `request-changes` looked exactly like one whose keys both
-approved. And nothing ran the release decision: 2am's
-`scripts/ratify-key.sh release` (2AMLogic/2am#9225) had learned to route an ee
-`request-changes` to Doctor — `loom:changes-requested` on, `loom:pr` and
-`loom:blocked` off, one comment linking the ee review — but only when
-something ran it, and nothing did. Such a PR stayed held for an operator who
+approved. The downstream release command (`scripts/ratify-key.sh release`)
+could route an ee `request-changes` to Doctor by adding `loom:changes-requested`,
+removing `loom:pr` and `loom:blocked`, and posting one comment linking the ee
+review. Champion never invoked it. Such a PR stayed held for an operator who
 could not release it (the keys do not approve), in a queue Doctor never lists.
 
 ### What changed
@@ -140,11 +139,9 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   writes no comment and moves no label (#14307): the PR stays held and
   reachable, and the next tick retries the handoff at the same head.
 
-Unchanged on purpose: a market `escalate` / `uncompetitive` under an
-approving ee key stays with the operator; `loom:operator` is never removed
-(2am#9225 left it alone — whether the routing should also drop it is an
-operator policy call); the inert park record in the PR body is not touched
-(every reader gates on `loom:blocked` before it reads the body).
+A market `escalate` / `uncompetitive` under an approving ee key stays with
+the operator. The handoff preserves `loom:operator` and the park record in
+the PR body. Every reader checks `loom:blocked` before it reads the body.
 
 ## Why it is distinct from the critical-file hold
 
