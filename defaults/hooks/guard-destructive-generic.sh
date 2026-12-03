@@ -1848,6 +1848,35 @@ resolve_default_branch() {
 # of s from inside qsplit's loop, and a shared global would be clobbered
 # under that (#16267).
 _HASLIVESUBST_AWK='
+# BOUNDED OUTPUT BUFFER (#16488, Doctor round on PR #16680). qsplit(),
+# mask_gt() and mask_ws() build their result through these helpers, never by
+# `out = out substr(s, run, n)` per run. The one-true-awk charges a full walk
+# of the WHOLE input string for every substr() (length plus two char-to-byte
+# offset conversions), so one substr per run is O(n) per run -- quadratic on
+# prose with a short run per word (10.3 s for 100 KiB, vs 2.7 s per-byte).
+# So: a SHORT run (<= 256 chars) is copied byte by byte out of the caller C[]
+# array, which never touches s; only a LONG run pays for one substr(), and
+# that cost is amortised over its >256 chars. Appends land in the small buffer
+# _ob (flushed at ~1 KiB), so a left-operand copy is bounded by the buffer,
+# not by everything built so far. Globals, not locals: the three callers never
+# nest, and each calls ob_reset() first.
+function ob_reset() { _oo = ""; _ob = ""; _obn = 0 }
+function ob_flush() { _oo = _oo _ob; _ob = ""; _obn = 0 }
+function ob_lit(t,   l) {
+    l = length(t)
+    if (l > 256) { ob_flush(); _oo = _oo t; return }
+    _ob = _ob t; _obn += l
+    if (_obn >= 1024) ob_flush()
+}
+function ob_run(s, C, a, b,   x, l) {
+    l = b - a
+    if (l <= 0) return
+    if (l > 256) { ob_flush(); _oo = _oo substr(s, a, l); return }
+    for (x = a; x < b; x++) _ob = _ob C[x]
+    _obn += l
+    if (_obn >= 1024) ob_flush()
+}
+function ob_done() { ob_flush(); return _oo }
 function has_live_subst(str,    i, c, bs, n, C) {
     bs = 0
     n = split(str, C, "")
@@ -2041,10 +2070,10 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
-    out = ""
+    ob_reset()
     qsplit_nops = 0
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
@@ -2169,15 +2198,15 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             k = i + 1
             while (k < ci) {
                 ch = C[k]
-                if (ch == ";") { out = out substr(s, run, k - run) "\n"; qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
+                if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
                 if (ch == "&") {
-                    if (C[k + 1] == "&") { out = out substr(s, run, k - run) "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
+                    if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
                     if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
-                    out = out substr(s, run, k - run) "\n"; qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
                 }
                 if (ch == "|") {
-                    if (C[k + 1] == "|") { out = out substr(s, run, k - run) "\n"; qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
-                    out = out substr(s, run, k - run) "\n"; qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
+                    if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
                 }
                 k++
             }
@@ -2252,7 +2281,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # directly above consumed every `\\` pair), so this backslash is
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
-            out = out substr(s, run, i - run)
+            ob_run(s, C, run, i)
             i += 2
             run = i
             continue
@@ -2260,19 +2289,19 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         # The rm scanner first joins continued physical lines, then uses the
         # operators from a separate qsplit call for each logical line.
         if (join_lines_only) { i++; continue }
-        if (c == ";") { out = out substr(s, run, i - run) "\n"; qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
+        if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
         if (c == "&") {
-            if (i < n && C[i + 1] == "&") { out = out substr(s, run, i - run) "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
+            if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
-            out = out substr(s, run, i - run) "\n"; qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
-            if (i < n && C[i + 1] == "|") { out = out substr(s, run, i - run) "\n"; qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
-            out = out substr(s, run, i - run) "\n"; qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
+            if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
         }
         i++
     }
-    return out substr(s, run)
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 '
 
@@ -2860,11 +2889,11 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
+function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
-    out = ""
+    ob_reset()
     n = split(s, C, "")    # C[i] is character i of s (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488 -- the reason is qsplit()'"'"'s, a few
     # hundred lines up, and the shape is mask_ws()'"'"'s just below). C[run..i-1]
@@ -2891,7 +2920,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # every ">" is already masked regardless of escaping, so that
             # half of the ternary is a no-op there, not a behavior change.
             esc = 0
-            if ((mode == 2 || bq == 2) && c == ">") { out = out substr(s, run, i - run) MASK; i++; run = i; continue }
+            if ((mode == 2 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
@@ -2918,7 +2947,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             if (btick && bq == 0 && (c == SQ || c == DQ)) { bq = (c == SQ ? 1 : 2); i++; continue }
             if (btick && bq != 0) {
                 if ((bq == 1 && c == SQ) || (bq == 2 && c == DQ)) bq = 0
-                if (c == ">") { out = out substr(s, run, i - run) MASK; i++; run = i; continue }
+                if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
                 i++
                 continue
             }
@@ -2945,7 +2974,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
                 continue
             }
             if ((adepth > 0 || tdepth > 0) && (c == ">" || c == "<")) {
-                out = out substr(s, run, i - run) MASK
+                ob_run(s, C, run, i); ob_lit(MASK)
                 i++
                 run = i
                 continue
@@ -2972,16 +3001,16 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
                 }
                 mode = 0; i++; continue
             }
-            if (c == ">") { out = out substr(s, run, i - run) MASK; i++; run = i; continue }
+            if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
         # mode == 2 (double-quoted): only the matching quote ends the span.
         if (c == DQ) { mode = 0; i++; continue }
-        if (c == ">") { out = out substr(s, run, i - run) MASK; i++; run = i; continue }
+        if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
         i++
     }
-    return out substr(s, run)
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 '
 
@@ -3102,12 +3131,12 @@ function ws_maskrun(byte, count,   r, c) {
     }
     return r
 }
-function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run, j, mk) {
+function mask_ws(s,   n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run, j, mk) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
-    out = ""
+    ob_reset()
     n = split(s, C, "")    # C[i] is character i of s (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488 -- the reason is qsplit()'"'"'s, a few
     # hundred lines up). C[run..i-1] are verbatim bytes not appended yet. The
@@ -3141,7 +3170,7 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             esc = 0
             mk = (c == " " ? SPMASK : TABMASK)
             for (j = i; j < n && C[j + 1] == c; j++) ;
-            out = out substr(s, run, i - run) ws_maskrun(mk, j - i + 1)
+            ob_run(s, C, run, i); ob_lit(ws_maskrun(mk, j - i + 1))
             i = j + 1
             run = i
             continue
@@ -3208,7 +3237,7 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
         if (c == DQ) { mode = 0; i++; continue }
         i++
     }
-    return out substr(s, run)
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 function unmask_ws(s) {
     gsub(sprintf("%c", 2), " ", s)
