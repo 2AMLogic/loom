@@ -157,6 +157,63 @@ OUT="$(printf '%s\n' "$good" | "$LOOM_DAEMON_BIN" merge-pr release-hold --pr 9 -
 assert_eq 2 "$RC" "no --repo and no --from-stdin is a usage error"
 assert_not_contains "$OUT" "LOOM-HOLD-RELEASE-OK" "the guard is never skipped by omission"
 
+# #16486: the operator must be a plausible forge login. A gh error body that
+# reached stdout (the fleet facade's 403 JSON) must never be recorded as the
+# releasing operator.
+run_op() { # <operator> -> sets OUT, RC
+  RC=0
+  OUT="$(printf '%s\n' "$(doc "$good")" | "$LOOM_DAEMON_BIN" merge-pr release-hold --pr 9 --head-sha "$H" --operator "$1" --labels "$LBL" --from-stdin 2>/dev/null)" || RC=$?
+}
+run_op '{"message":"Resource not accessible by integration","status":"403"}'
+assert_eq 1 "$RC" "a JSON 403 body as the operator refuses"
+assert_contains "$OUT" "forge login could not be read" "JSON operator refusal names the unreadable login"
+assert_contains "$OUT" "Nothing was written" "JSON operator refusal says nothing was written"
+run_op $'alice\n'
+assert_eq 1 "$RC" "an operator with a trailing newline refuses"
+run_op "app/loom"
+assert_eq 1 "$RC" "a bot spelling as the operator refuses"
+run_op "a-human"
+assert_eq 0 "$RC" "a plain hyphenated login still releases"
+assert_contains "$OUT" "@a-human" "audit comment names the hyphenated operator"
+
+# #16486: _release_champion_hold drives the real verb with a gh whose failed
+# `api user` prints an error body on stdout (as the fleet facade does) and exits
+# non-zero. The release must refuse, in --dry-run and live alike.
+HOLD_FN="$(grep '^_release_champion_hold() {' "$MERGE_PR_SRC")"
+[[ -n "$HOLD_FN" ]] || { echo "FATAL: could not extract _release_champion_hold" >&2; exit 2; }
+HOLD_OUT_FILE="$(mktemp)"
+# _release_champion_hold passes --repo/--base-ref (live forge reads, #16144);
+# this case is about the operator login, so route the verb through a wrapper
+# that feeds it an empty-requirements --from-stdin document instead of the forge.
+HOLD_DAEMON="$(mktemp)"
+cat >"$HOLD_DAEMON" <<WRAP
+#!/usr/bin/env bash
+args=(); skip=0
+for a in "\$@"; do
+  if [[ \$skip == 1 ]]; then skip=0; continue; fi
+  case "\$a" in --repo|--base-ref) skip=1 ;; *) args+=("\$a") ;; esac
+done
+jq -cn --arg c "\$(cat)" '{comments: \$c, required: [], check_runs: []}' | exec "$LOOM_DAEMON_BIN" "\${args[@]}" --from-stdin
+WRAP
+chmod +x "$HOLD_DAEMON"
+# shellcheck disable=SC2034  # the variables below are read by the eval'd _release_champion_hold
+(
+  eval "$HOLD_FN"
+  gh() { echo '{"message":"Resource not accessible by integration","status":"403"}'; return 1; }
+  _trusted_pr_comments() { printf '%s\n' "$good"; }
+  _mp_daemon_roll_hint() { :; }
+  warning() { echo "WARN: $*"; }
+  error() { echo "ERROR: $*"; exit 1; }
+  LOOM_DAEMON_BIN="$HOLD_DAEMON"; RELEASE_HOLD=true; PR_NUMBER=9; PR_JSON='{"base":{"ref":"main"}}'; PR_HEAD_SHA="$H"; PR_LABELS="$LBL"; REPO_NWO=o/r
+  DRY_RUN=true; _release_champion_hold
+  DRY_RUN=false; _release_champion_hold
+) >"$HOLD_OUT_FILE" 2>&1 && RC=0 || RC=$?
+OUT="$(cat "$HOLD_OUT_FILE")"; rm -f "$HOLD_OUT_FILE" "$HOLD_DAEMON"
+assert_contains "$OUT" "[dry-run] Would BLOCK" "--dry-run blocks when gh api user fails with a body on stdout"
+assert_not_contains "$OUT" "Would release" "--dry-run does not claim a release as the error body"
+assert_eq 1 "$RC" "live --release-hold errors when gh api user fails with a body on stdout"
+assert_contains "$OUT" "ERROR: Merge blocked: --release-hold refused" "live refusal is the fail-closed message"
+
 # --- merge-pr.sh wiring --------------------------------------------------------
 assert_contains "$(cat "$MERGE_PR_SRC")" "--release-hold) RELEASE_HOLD=true" "script parses --release-hold"
 assert_contains "$(cat "$MERGE_PR_SRC")" "--allow-stale-checks) ALLOW_STALE_CHECKS=true" "script parses --allow-stale-checks"

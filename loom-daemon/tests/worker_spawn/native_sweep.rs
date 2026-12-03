@@ -33,6 +33,10 @@ fn native_sweep_prompt_uses_sequential_cli_lifecycle_and_fails_closed_tools() {
         assert!(text.contains("Native sequential issue lifecycle"));
         assert!(text.contains("post-verdict.sh"));
         assert!(text.contains("merge-pr.sh"));
+        assert!(
+            !text.contains("worker run --role builder"),
+            "the native lifecycle must never receive the Claude child-worker launch recipe"
+        );
         if runtime == "pi" {
             assert!(text.contains("--no-builtin-tools"));
         } else {

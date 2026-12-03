@@ -171,8 +171,16 @@ impl<'a> Pass<'a> {
         state_name(self.issue(n, "worktree.issue_state_rest").ok().as_ref()).to_string()
     }
 
-    /// The issue's `closed_at` — [`gh::issue_closed_at_rest`]. After
-    /// [`Self::issue_state`] it is answered by the same body, with no read.
+    /// The issue's REST `.closed_at` (issue #6653), booked under
+    /// `worktree.issue_closed_at`. After [`Self::issue_state`] it is answered
+    /// by the same body, with no read.
+    ///
+    /// Gates the grace period for a closed issue whose worktree never had a
+    /// PR opened at all (`clean::PrStatus::NoPr`) — there is no PR
+    /// `closedAt`/`mergedAt` to read in that case, so the issue's own close
+    /// time is the only timestamp available. `None` on any failure or an
+    /// issue that is not (yet) closed — a probe failure must never be read as
+    /// "grace period already elapsed".
     pub(crate) fn issue_closed_at(&self, n: u32) -> Option<String> {
         self.issue(n, "worktree.issue_closed_at").ok()?.closed_at
     }

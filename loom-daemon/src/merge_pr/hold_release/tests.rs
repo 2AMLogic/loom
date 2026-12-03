@@ -681,3 +681,43 @@ esac
     assert!(!f.merge_queue);
     assert_eq!(staleness(&f), Staleness::Fresh(None));
 }
+
+// #16486: the operator must be a plausible forge login.
+#[test]
+fn accepts_plausible_logins() {
+    let c = comments(H, H, "approved");
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    for op in ["alice", "a", "a-human", "rjwalters", "alice_emu", "A1"] {
+        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false);
+        assert!(matches!(&d, Decision::Release(b) if b.contains(&format!("@{op} "))), "{op}");
+    }
+}
+#[test]
+fn refuses_implausible_operator_logins() {
+    let c = comments(H, H, "approved");
+    let f = fresh("2026-11-22T10:00:00Z", "2026-11-22T09:00:00Z");
+    let long = "a".repeat(40);
+    let forbidden = [
+        // #16486: the facade's 403 body on stdout, as seen live.
+        r#"{"message":"Resource not accessible by integration","status":"403"}"#,
+        "",
+        " ",
+        "alice\n",
+        " alice",
+        "alice ",
+        "-alice",
+        "_alice",
+        "alice-",
+        "al ice",
+        "app/loom",
+        "bot[bot]",
+        long.as_str(),
+    ];
+    for op in forbidden {
+        let d = evaluate("5", LBL, &c, H, op, Ok(&f), false);
+        assert!(
+            matches!(&d, Decision::Refuse(m) if m.contains("forge login could not be read")),
+            "{op:?} must be refused"
+        );
+    }
+}

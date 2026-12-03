@@ -116,6 +116,37 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: deny names worktree.sh and the toggle: $PC_OUT"
 fi
 
+# --- #16475: the scanner feeds awk the shell's newline-separated keyword and
+# builtin list. BSD awk (macOS) refuses a newline in a `-v` value, so that list
+# must not travel by `-v`: an awk with exactly that refusal has to see the deny.
+mkdir -p "$PC_REGISTRY_DIR/strict-awk"
+PC_REAL_AWK="$(command -v awk)"
+cat >"$PC_REGISTRY_DIR/strict-awk/awk" <<EOF
+#!/usr/bin/env bash
+want=0
+for arg in "\$@"; do
+    if [[ "\$want" -eq 1 || "\$arg" == -v*=* ]]; then
+        val="\${arg#*=}"
+        if [[ "\$val" == *\$'\n'* ]]; then
+            echo "awk: newline in string \${val}... at source line 1" >&2
+            exit 2
+        fi
+    fi
+    want=0
+    [[ "\$arg" == -v ]] && want=1
+done
+exec "$PC_REAL_AWK" "\$@"
+EOF
+chmod +x "$PC_REGISTRY_DIR/strict-awk/awk"
+TOTAL=$((TOTAL + 1))
+PC_OUT=$(make_input "git commit -m x" "$PC_REPO" \
+    | env "$AGENT" "PATH=$PC_REGISTRY_DIR/strict-awk:$PATH" "$GUARD" 2>&1) || true
+if echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the deny survives an awk that refuses a newline in a -v value (BSD awk, macOS): $PC_OUT"
+fi
+
 # --- DENY (#15505): the mutation inside a LIVE command substitution ---
 # `$( ... )` and backticks run their body as a command, in a subshell that has
 # the parent's cwd, wherever they sit. Single-quoted literals below need no
@@ -486,6 +517,45 @@ fi
 wait "$_pc_100k_pid" 2>/dev/null || true
 rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
 unset _pc_40k _pc_7 _pcm_pad _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+
+# Source-shape pin for the quadratic behind that row (#16267). The one-true-awk
+# makes every substr() walk the string -- u8_char2byte from its start, then
+# u8_strlen over all of it (upstream d322b2b 2022-05-31, 56dbbc2 2023-10-28) --
+# so a substr-per-character walk over a 100 KB body is O(n^2) there: 1 s on
+# gawk and > 60 s on one-true-awk 20251225 / 20260426 / 20261106, in every
+# locale (0.04 s per 40 KB on 20200816, Apple awk's lineage, which predates the
+# change -- hence the green macOS leg). gawk cannot see that by timing (its
+# substr is O(1)), so what CI on gawk CAN see is the shape: each hot walker
+# below indexes an array from split(s, C, "") and holds no per-character
+# substr(x, i, 1). Comment lines are skipped so prose may name the idiom.
+# pcm_only_help is deliberately not listed: its short-flag loop walks a flag
+# bundle, not a command body, and still uses substr(arg, j, 1).
+_pcm_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
+for _pc_fn in qsplit has_live_subst mask_ws mask_gt pcm_close pcm_bodies pcm_heredoc pcm_parens pcm_word pcm_trim; do
+    _pc_body=$(awk -v f="function $_pc_fn(" '
+        index($0, f) && !/^#/ { p = 1; indent = ($0 ~ /^ /) ? 4 : 0 }
+        p { print }
+        p && ((indent == 0 && /^}/) || (indent == 4 && /^    }/)) { exit }
+    ' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: awk walker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: awk walker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+# The three positional-argument maskers walk `rest` inline in an END block, so
+# they are checked by shell function rather than by awk function.
+for _pc_fn in mask_ask_positional_args mask_catastrophic_positional_args mask_stash_scan_positional_args; do
+    _pc_body=$(awk -v f="$_pc_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: masker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: masker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+unset _pc_fn _pc_body _pcm_walk_pat
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
@@ -1565,6 +1635,63 @@ if ! echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: toggle off via env allows: $PC_OUT"
 fi
+
+# --- #16371: a role-runner step is an agent step too ---
+# The role runner starts every tick in the workspace's PRIMARY checkout
+# (role_runner/launch.rs: current_dir(workspace_root)) and exports LOOM_WORKSPACE,
+# LOOM_ROLE and LOOM_RUNTIME into it — never LOOM_SWEEP_ID or LOOM_WORKTREE_PATH,
+# the two markers this guard gated on. So a reviewer that fetched a PR head and
+# ran `git checkout prN` in the cwd it was given was allowed, and the primary
+# checkout stayed parked on that PR branch (three chip checkouts, 17–22 h).
+# LOOM_WORKSPACE is the third marker: every Loom-spawned session exports it
+# (sweep dispatch, role-runner tick, tmux/MOM launch, phase run) and an
+# operator's interactive session has none. LOOM_SWEEP_ID is unset here.
+RR_ENV=(LOOM_WORKSPACE="$PC_REPO" LOOM_ROLE=ratification-ee LOOM_RUNTIME=claude)
+pc_verdict deny "role-runner step: git commit in the primary is denied" "git commit -m x" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git fetch :prN && git checkout prN in the primary is denied" \
+    "git fetch origin pull/7/head:pr7 && git checkout pr7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <branch> in the primary is denied" "git checkout other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <sha> in the primary is denied" \
+    "git checkout $(git -C "$PC_REPO" rev-parse HEAD)" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git switch <branch> in the primary is denied" "git switch other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: gh pr checkout in the primary is denied" "gh pr checkout 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git -C <primary> checkout from a worktree cwd is denied" \
+    "git -C $PC_REPO checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: cd <primary> && git commit from a worktree cwd is denied" \
+    "cd $PC_REPO && git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: LOOM_WORKSPACE alone (no role or runtime) marks the step" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=$PC_REPO"
+pc_verdict deny "role-runner step: an unusable LOOM_WORKSPACE value still marks the step (fail closed)" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=." "LOOM_ROLE=judge"
+# The deny a reviewer sees names the sanctioned way to read a PR tree.
+RR_OUT=$(make_input "git checkout pr7" "$PC_REPO" | env "${RR_ENV[@]}" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'pr-worktree.sh <PR>' \
+   && echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'git show'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: role-runner deny names pr-worktree.sh and git show"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: role-runner deny names pr-worktree.sh and git show: $RR_OUT"
+fi
+
+pc_verdict allow "role-runner step: git checkout main in the primary is allowed" "git checkout main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout -B main origin/main (the Auditor's refresh) is allowed" \
+    "git checkout -B main origin/main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a file restore in the primary is allowed" "git checkout -- somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git show <ref>:<path> in the primary is allowed" "git show other:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a fetch and git show FETCH_HEAD in the primary is allowed" \
+    "git fetch origin pull/7/head && git show FETCH_HEAD:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: pr-worktree.sh from the primary is allowed" "./.loom/scripts/pr-worktree.sh 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git commit inside a linked worktree is allowed" "git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout <branch> inside a linked worktree is allowed" "git checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: gh pr checkout inside a linked worktree is allowed" "gh pr checkout 7" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: LOOM_WORKSPACE naming a linked worktree allows a commit there" \
+    "git commit -m x" "$PC_WT" "LOOM_WORKSPACE=$PC_WT" "LOOM_ROLE=judge"
+pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still opts out" \
+    "git checkout other" "$PC_REPO" "${RR_ENV[@]}" "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0"
+
+# The predicate widened, the operator's session did not: no dispatcher marker.
+pc_verdict allow "operator session git checkout <branch> (no agent env) is untouched" "git checkout other" "$PC_REPO"
+pc_verdict allow "operator session git switch <branch> (no agent env) is untouched" "git switch other" "$PC_REPO"
 
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"

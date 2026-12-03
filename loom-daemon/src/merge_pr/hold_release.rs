@@ -312,6 +312,23 @@ pub fn guard(pr: &str, freshness: Result<&Freshness, &str>, allow_stale_checks: 
     }
 }
 
+/// Whether `op` looks like a forge user login: 1-39 ASCII chars from
+/// `[A-Za-z0-9_-]`, starting alphanumeric and not ending in `-` (#16486).
+///
+/// The caller reads the operator from `gh api user`, and a `gh` flavour that
+/// prints an HTTP error body to stdout (the fleet facade on a 403) would
+/// otherwise hand a JSON blob to the audit comment as the releasing operator.
+/// Anything that is not a plausible login, bot spellings included, is "could
+/// not be read".
+fn valid_operator_login(op: &str) -> bool {
+    op.len() <= 39
+        && op
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && op.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !op.ends_with('-')
+}
+
 /// Decide whether `operator` may release the hold on PR `pr` at `head_sha`.
 ///
 /// `freshness` is the stale-check guard's inputs, or the reason they could not
@@ -334,7 +351,7 @@ pub fn evaluate(
             "Merge blocked: --release-hold refused for PR #{pr}: {why} Nothing was written."
         ))
     };
-    if operator.trim().is_empty() {
+    if !valid_operator_login(operator) {
         return refuse("the releasing operator's forge login could not be read.");
     }
     if head_sha.len() < 7 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {

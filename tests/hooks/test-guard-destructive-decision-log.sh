@@ -278,63 +278,174 @@ fi
 echo ""
 
 # =========================================================================
-echo -e "${YELLOW}--- Decision-log DEFAULT path: source vs installed layout (#7882) ---${NC}"
+echo -e "${YELLOW}--- Decision-log DEFAULT path: consumer-side, never under the hook's own tree (#7882, #16394) ---${NC}"
 # =========================================================================
 #
 # With no LOOM_GUARD_DECISION_LOG_FILE override, the default log path must land
-# in <root>/.loom/logs/ whether the guard runs from an INSTALLED copy
-# (.loom/hooks/) or directly from its SOURCE location (defaults/hooks/).
+# in <consumer>/.loom/logs/ — the repo the guard is deciding ABOUT — never in a
+# directory derived from the guard's own location, whatever that location is:
+# an INSTALLED copy (.loom/hooks/), a SOURCE copy (defaults/hooks/, the
+# VENDORED tree that is copy-installed into every consumer repo and scanned by
+# scripts/check-vendored-private-refs.sh — #7882), or a `.loom/hooks` SYMLINK
+# into a read-only host install (linked install mode, #16394), where a write
+# under the hook's own tree would be a write into the link root.
 #
-# Before #7882 the path was blindly ${SCRIPT_DIR}/../logs, so a source-location
-# invocation wrote live runtime telemetry into defaults/logs/ — inside the
-# VENDORED tree that is copy-installed into every consumer repo and that
-# scripts/check-vendored-private-refs.sh scans, producing false CI failures on
-# long-lived checkouts.
+# The consumer root is named by LOOM_PROJECT_ROOT (hook-wiring.sh and the
+# settings.json launcher set it), then CLAUDE_PROJECT_DIR; with neither, the
+# guard resolves the git main checkout lazily, on the first log write only.
 #
-# Both fixtures are throwaway copies of the guard laid out in the two shapes.
 # The cwd is a NON-repo dir, so the guard's REPO_ROOT is empty and only the env
 # toggle decides whether logging is on (no config tier involved).
 
 _dl_nonrepo="$(mktemp -d)"
 _dl_resolver="$REPO_ROOT/defaults/scripts/lib/config-resolver.sh"
+# _dl_entries_under <dir> -> number of filesystem entries (files, dirs, links) under <dir>
+_dl_entries_under() { find "$1" 2>/dev/null | wc -l | tr -d ' '; }
+_dl_last_decision() { tail -1 "$1" 2>/dev/null | jq -r '.decision' 2>/dev/null || true; }
+_dl_home="$(mktemp -d)"
 
-# (k) SOURCE layout: <root>/defaults/hooks/ logs to <root>/.loom/logs/ and must
-# not create <root>/defaults/logs/ at all.
+# (k) SOURCE layout: <root>/defaults/hooks/ logs to <consumer>/.loom/logs/ and
+# must not create <root>/defaults/logs/ at all.
 _dl_src_root="$(mktemp -d)"
 mkdir -p "$_dl_src_root/defaults/hooks" "$_dl_src_root/defaults/scripts/lib"
 cp "$GUARD" "$_dl_src_root/defaults/hooks/guard-destructive-generic.sh"
 cp "$_dl_resolver" "$_dl_src_root/defaults/scripts/lib/config-resolver.sh" 2>/dev/null || true
 make_input "rm -rf /" "$_dl_nonrepo" | \
-    env LOOM_GUARD_DECISION_LOG=1 \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dl_src_root" \
         "$_dl_src_root/defaults/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 || true
-_dl_src_rec="$(tail -1 "$_dl_src_root/.loom/logs/guard-decisions.log" 2>/dev/null)" || _dl_src_rec=""
 if [[ ! -e "$_dl_src_root/defaults/logs" ]] && \
-   [[ "$(printf '%s' "$_dl_src_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]]; then
-    dl_assert "#7882: source layout (defaults/hooks/) logs to .loom/logs/, never defaults/logs/" 0
+   [[ "$(_dl_last_decision "$_dl_src_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dl_assert "#7882: source layout (defaults/hooks/) logs to the consumer's .loom/logs/, never defaults/logs/" 0
 else
-    dl_assert "#7882: source layout (defaults/hooks/) logs to .loom/logs/, never defaults/logs/" 1 \
-        "defaults/logs present: $( [[ -e "$_dl_src_root/defaults/logs" ]] && echo yes || echo no ); record: ${_dl_src_rec:-<none>}"
+    dl_assert "#7882: source layout (defaults/hooks/) logs to the consumer's .loom/logs/, never defaults/logs/" 1 \
+        "defaults/logs present: $( [[ -e "$_dl_src_root/defaults/logs" ]] && echo yes || echo no ); record: $(tail -1 "$_dl_src_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
 fi
 
-# (l) INSTALLED layout regression: <root>/.loom/hooks/ still logs to
-# <root>/.loom/logs/ (the long-standing ${SCRIPT_DIR}/../logs behavior).
+# (l) INSTALLED layout regression: <consumer>/.loom/hooks/ still logs to
+# <consumer>/.loom/logs/ — through LOOM_PROJECT_ROOT, and equally through
+# CLAUDE_PROJECT_DIR when the launcher did not set the former.
 _dl_inst_root="$(mktemp -d)"
 mkdir -p "$_dl_inst_root/.loom/hooks" "$_dl_inst_root/.loom/scripts/lib"
 cp "$GUARD" "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh"
 cp "$_dl_resolver" "$_dl_inst_root/.loom/scripts/lib/config-resolver.sh" 2>/dev/null || true
 make_input "rm -rf /" "$_dl_nonrepo" | \
-    env LOOM_GUARD_DECISION_LOG=1 \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dl_inst_root" \
         "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 || true
-_dl_inst_rec="$(tail -1 "$_dl_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)" || _dl_inst_rec=""
-if [[ "$(printf '%s' "$_dl_inst_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]]; then
-    dl_assert "#7882: installed layout (.loom/hooks/) still logs to .loom/logs/" 0
+if [[ "$(_dl_last_decision "$_dl_inst_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dl_assert "#7882: installed layout (.loom/hooks/) logs to the consumer's .loom/logs/ via LOOM_PROJECT_ROOT" 0
 else
-    dl_assert "#7882: installed layout (.loom/hooks/) still logs to .loom/logs/" 1 \
-        "record: ${_dl_inst_rec:-<none>}"
+    dl_assert "#7882: installed layout (.loom/hooks/) logs to the consumer's .loom/logs/ via LOOM_PROJECT_ROOT" 1 \
+        "record: $(tail -1 "$_dl_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
+fi
+rm -f "$_dl_inst_root/.loom/logs/guard-decisions.log"
+make_input "rm -rf /" "$_dl_nonrepo" | \
+    env LOOM_GUARD_DECISION_LOG=1 CLAUDE_PROJECT_DIR="$_dl_inst_root" \
+        "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 || true
+if [[ "$(_dl_last_decision "$_dl_inst_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dl_assert "#16394: installed layout logs to the consumer's .loom/logs/ via CLAUDE_PROJECT_DIR too" 0
+else
+    dl_assert "#16394: installed layout logs to the consumer's .loom/logs/ via CLAUDE_PROJECT_DIR too" 1 \
+        "record: $(tail -1 "$_dl_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
 fi
 
-for _dl_fixture in "$_dl_src_root" "$_dl_inst_root" "$_dl_nonrepo"; do
-    [[ -n "$_dl_fixture" && "$_dl_fixture" != "/" && -d "$_dl_fixture" ]] && rm -rf "$_dl_fixture"
+# (m) #16394: a READ-ONLY hooks tree — the linked-install shape, where
+# `.loom/hooks` is a symlink into a host install nothing may write to — still
+# logs the DECISION record and the ERROR record to the consumer, the decision
+# itself is unchanged, and nothing appears under the host tree.
+_dl_host_root="$(mktemp -d)"
+_dl_host="$_dl_host_root/missing link root/loom/versions/0.20.68"
+mkdir -p "$_dl_host/hooks" "$_dl_host/scripts/lib"
+cp "$GUARD" "$_dl_host/hooks/guard-destructive-generic.sh"
+cp "$_dl_resolver" "$_dl_host/scripts/lib/config-resolver.sh" 2>/dev/null || true
+chmod -R a-w "$_dl_host"
+_dl_consumer="$(mktemp -d)"
+mkdir -p "$_dl_consumer/.loom"
+ln -s "$_dl_host/hooks" "$_dl_consumer/.loom/hooks"
+_dl_host_before="$(_dl_entries_under "$_dl_host")"
+_dl_out="$(make_input "rm -rf /" "$_dl_nonrepo" | \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dl_consumer" \
+        "$_dl_consumer/.loom/hooks/guard-destructive-generic.sh" 2>/dev/null)" || true
+make_input "rm -rf /" "/nonexistent-cwd-16394" | \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dl_consumer" \
+        "$_dl_consumer/.loom/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 || true
+if [[ "$(_dl_last_decision "$_dl_consumer/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && grep -q "cwd does not exist" "$_dl_consumer/.loom/logs/hook-errors.log" 2>/dev/null; then
+    dl_assert "#16394: read-only linked hooks tree — decision AND error records land in the consumer's .loom/logs/" 0
+else
+    dl_assert "#16394: read-only linked hooks tree — decision AND error records land in the consumer's .loom/logs/" 1 \
+        "decision: $(_dl_last_decision "$_dl_consumer/.loom/logs/guard-decisions.log"); errors: $(cat "$_dl_consumer/.loom/logs/hook-errors.log" 2>/dev/null)"
+fi
+if [[ "$(printf '%s' "$_dl_out" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)" == "deny" ]]; then
+    dl_assert "#16394: read-only linked hooks tree — the deny decision itself is unchanged" 0
+else
+    dl_assert "#16394: read-only linked hooks tree — the deny decision itself is unchanged" 1 "out=$_dl_out"
+fi
+_dl_host_after="$(_dl_entries_under "$_dl_host")"
+if [[ "$_dl_host_after" == "$_dl_host_before" && ! -e "$_dl_host/logs" ]]; then
+    dl_assert "#16394: read-only linked hooks tree — nothing is written or created under the hooks tree" 0
+else
+    dl_assert "#16394: read-only linked hooks tree — nothing is written or created under the hooks tree" 1 \
+        "entries before=$_dl_host_before after=$_dl_host_after"
+fi
+
+# (n) #16394: with neither env var set, the git fork that resolves the consumer
+# root is LAZY — it lives inside _loom_hook_log_dir(), reachable only from
+# log_hook_error() / log_guard_decision(). The #3687 read-only fast path never
+# logs, so it must never reach that function: pinned on the bash -x trace,
+# which names the function (a PATH shim could not tell this fork from the
+# champion-state `git rev-parse` the guard already runs before the fast path,
+# #13180). The full path (which does log) shows the trace can see it.
+_dl_trace="$(make_input "git status" "$_dl_nonrepo" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dl_home" \
+        bash -x "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" 2>&1 >/dev/null)" || true
+if [[ "$_dl_trace" != *"+ _loom_hook_log_dir"* && "$_dl_trace" != *"+ log_hook_error "* && "$_dl_trace" != *"+ log_guard_decision "* ]]; then
+    dl_assert "#16394: the read-only fast path never resolves the log dir (lazy consumer-root resolution, no log write)" 0
+else
+    dl_assert "#16394: the read-only fast path never resolves the log dir (lazy consumer-root resolution, no log write)" 1 \
+        "$(printf '%s\n' "$_dl_trace" | grep -E '^\+ (_loom_hook_log_dir|log_hook_error|log_guard_decision) ' | head -3)"
+fi
+_dl_trace="$(make_input "rm -rf /" "$_dl_nonrepo" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dl_home" \
+        bash -x "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" 2>&1 >/dev/null)" || true
+if [[ "$_dl_trace" == *"+ _loom_hook_log_dir"* ]]; then
+    dl_assert "fixture: a logging (non-fast-path) run does resolve the consumer root lazily" 0
+else
+    dl_assert "fixture: a logging (non-fast-path) run does resolve the consumer root lazily" 1 "function never reached"
+fi
+
+# (o) #16394: neither env var set — from a NON-repo cwd the log goes to
+# $HOME/.loom/logs; from inside a linked WORKTREE it goes to the main
+# checkout's .loom/logs. Never under SCRIPT_DIR.
+( cd "$_dl_nonrepo" && make_input "rm -rf /" "$_dl_nonrepo" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dl_home" \
+        "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 ) || true
+if [[ "$(_dl_last_decision "$_dl_home/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && [[ ! -e "$_dl_inst_root/.loom/hooks/logs" ]]; then
+    dl_assert "#16394: no env, non-repo cwd — logs to \$HOME/.loom/logs, never under the hooks dir" 0
+else
+    dl_assert "#16394: no env, non-repo cwd — logs to \$HOME/.loom/logs, never under the hooks dir" 1 \
+        "record: $(_dl_last_decision "$_dl_home/.loom/logs/guard-decisions.log")"
+fi
+_dl_main="$(mktemp -d)"
+git -C "$_dl_main" init -q
+git -C "$_dl_main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+git -C "$_dl_main" worktree add -q "$_dl_main-wt" -b wt 2>/dev/null
+( cd "$_dl_main-wt" && make_input "rm -rf /" "$_dl_main-wt" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dl_home" \
+        "$_dl_inst_root/.loom/hooks/guard-destructive-generic.sh" >/dev/null 2>&1 ) || true
+if [[ "$(_dl_last_decision "$_dl_main/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && [[ ! -e "$_dl_main-wt/.loom" ]]; then
+    dl_assert "#16394: no env, inside a linked worktree — logs to the MAIN checkout's .loom/logs" 0
+else
+    dl_assert "#16394: no env, inside a linked worktree — logs to the MAIN checkout's .loom/logs" 1 \
+        "main record: $(_dl_last_decision "$_dl_main/.loom/logs/guard-decisions.log")"
+fi
+
+for _dl_fixture in "$_dl_src_root" "$_dl_inst_root" "$_dl_nonrepo" "$_dl_home" "$_dl_consumer" "$_dl_main" "$_dl_main-wt" "$_dl_host_root"; do
+    if [[ -n "$_dl_fixture" && "$_dl_fixture" != "/" && -d "$_dl_fixture" ]]; then
+        chmod -R u+w "$_dl_fixture" 2>/dev/null || true
+        rm -rf "$_dl_fixture"
+    fi
 done
 
 echo ""

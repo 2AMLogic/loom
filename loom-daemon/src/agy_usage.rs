@@ -150,59 +150,7 @@ const RESOLVED_TO: &str = "\" resolved to \"";
 /// append-only across every invocation of the role.
 const ROLE_RUNNER_HEADER: &str = "\n==== loom-daemon role_runner:";
 
-/// Whether `path` is a Loom launch log this reader may open: a
-/// `sweep-issue-<N>.log`, `role-<name>.log` or `step-<role>-<item>.log` whose
-/// parent directory is `logs` inside a `.loom` directory. Everything else —
-/// a per-launch `HOME`, the operator's own state — is refused before any
-/// open.
-///
-/// The step shape is here because the daemon dispatches every role session
-/// as a step (#11898), logging to `step-<role>-<item>.log` — a sweep log name
-/// alone would refuse the very file a step-dispatched launch writes.
-#[must_use]
-pub fn is_launch_log_path(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
-        && parent
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == ".loom");
-    if !in_loom_logs {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(stem) = name.strip_suffix(".log") else {
-        return false;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
-        return digits(issue);
-    }
-    if let Some(role) = stem.strip_prefix("role-") {
-        return is_name_segment(role);
-    }
-    if let Some(rest) = stem.strip_prefix("step-") {
-        let Some((role, item)) = rest.rsplit_once('-') else {
-            return false;
-        };
-        return is_name_segment(role) && digits(item);
-    }
-    false
-}
-
-/// A role-shaped log-name segment: non-empty, and only the characters a role
-/// name is written with — which also rules out every path separator and dot,
-/// so no `..` can ride in through a name.
-fn is_name_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub use crate::launch_record::is_launch_log_path;
 
 /// Read a launch log, or `None` when `path` is not one ([`is_launch_log_path`])
 /// or cannot be read. The single file open in this module.

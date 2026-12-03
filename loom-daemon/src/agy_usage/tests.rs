@@ -488,22 +488,14 @@ fn a_model_line_the_model_printed_or_a_malformed_alias_line_is_never_believed() 
     assert_eq!(resolved_model(&twice).as_deref(), Some("gemini-4-neon-medium"));
 }
 
-/// The gate: every Loom launch log shape is admitted, and the CLI's own state
-/// tree, the operator's, and every decoy is refused before any open.
+/// The gate: re-exported `is_launch_log_path` admits Loom launch logs and
+/// refuses the CLI's own state tree and per-launch `HOME` before any open.
+/// Generic filename/directory decoy coverage lives in `launch_record::tests`.
 #[test]
-fn is_launch_log_path_admits_every_loom_launch_log_and_refuses_the_cli_state_and_decoys() {
+fn is_launch_log_path_refuses_agy_cli_state_and_per_launch_home() {
     let logs = Path::new("/w/loom/.loom/logs");
-    for accepted in [
-        "sweep-issue-16152.log",
-        "role-curator.log",
-        "role-judge_2.log",
-        "step-builder-16152.log",
-        "step-judge-7.log",
-        "step-champion_promote-16152.log",
-        "step-champion_merge-7.log",
-    ] {
-        assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
-    }
+    assert!(is_launch_log_path(&logs.join("sweep-issue-16152.log")));
+    assert!(is_launch_log_path(&logs.join("step-builder-16152.log")));
     for refused in [
         // the per-launch HOME the adapter builds, and the CLI's state under it
         PathBuf::from("/tmp/loom-agy-XXXXXX/settings.json"),
@@ -512,23 +504,7 @@ fn is_launch_log_path_admits_every_loom_launch_log_and_refuses_the_cli_state_and
         PathBuf::from("/tmp/loom-agy-XXXXXX/.gemini/antigravity-cli/log/cli-20261202_021225.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/settings.json"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/updater/update_status.json"),
-        // right directory, wrong name
         logs.join("settings.json"),
-        logs.join("sweep-issue-.log"),
-        logs.join("sweep-issue-12a.log"),
-        logs.join("role-.log"),
-        logs.join("step-builder.log"),
-        logs.join("step-builder-.log"),
-        logs.join("step--1.log"),
-        logs.join("step-builder-x.log"),
-        logs.join("step-builder-1.log.bak"),
-        logs.join("step-builder-1.jsonl"),
-        logs.join("role-../../x.log"),
-        logs.join("step-..-1.log"),
-        logs.join("daemon.log"),
-        // right name, wrong directory
-        PathBuf::from("/w/loom/logs/step-builder-1.log"),
-        PathBuf::from("/w/loom/.loom/step-builder-1.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/logs/role-x.log"),
         PathBuf::from("/home/u/.gemini/antigravity-cli/logs/step-builder-1.log"),
     ] {
@@ -649,7 +625,9 @@ fn the_only_file_open_in_this_module_is_the_guarded_log_reader() {
     // of a credential-bearing tree at one remove. The one `_usage` module this
     // code may name is the observability one, for the `UsageMissing` reason
     // type — an enum, not a reader — so every `_usage::` in the code must be
-    // a `runtime_usage::`. This module owns its gate outright for that reason.
+    // a `runtime_usage::`. The pure path predicate (`is_launch_log_path`) is
+    // shared via `launch_record` rather than a sibling `*_usage` reader, while
+    // `read_log` remains module-owned.
     assert_eq!(
         code.matches("_usage::").count(),
         code.matches("runtime_usage::").count(),

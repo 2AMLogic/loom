@@ -545,26 +545,18 @@ fn a_step_past_its_timeout_is_reaped_and_its_claim_restored() {
         reg.entries.insert(
             id.clone(),
             SweepInfo {
-                sweep_id: id.clone(),
-                kind: SweepKind::Step {
-                    item,
-                    role: StepRole::Judge,
-                },
-                pid,
                 pgid: Some(pid),
-                token_name: "unknown".into(),
                 runtime: "claude".into(),
-                runtime_source: None,
-                log_path: reg.compute_step_log_path(item, StepRole::Judge),
-                idempotency_key: None,
                 started_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
+                ..SweepInfo::test_fixture(
+                    id.clone(),
+                    SweepKind::Step {
+                        item,
+                        role: StepRole::Judge,
+                    },
+                    pid,
+                    reg.compute_step_log_path(item, StepRole::Judge),
+                )
             },
         );
         (id, pid)
