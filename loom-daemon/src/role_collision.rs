@@ -519,7 +519,7 @@ pub trait QueueSource {
 }
 
 /// The production [`QueueSource`]: the ETag-cached REST issue listing
-/// ([`crate::forge_listing::list_issues_cached`]), so an unchanged queue costs
+/// ([`crate::forge_listing::list_issues_cached_as`]), so an unchanged queue costs
 /// a free `304` instead of rate-limit budget.
 pub struct RestQueueSource {
     gh_bin: PathBuf,
