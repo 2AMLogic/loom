@@ -12,6 +12,9 @@ use std::{
 
 /// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
 pub mod role_model;
+/// #16652: the runtime session identity a closing `loom.role_attempt` carries,
+/// off its run spans.
+pub mod role_session;
 
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -275,6 +278,7 @@ impl Journal {
         record.attributes.extend(attributes);
         if active.record.name == SpanName::RoleAttempt {
             Self::carry_launched_model(&mut record, &role_model::by_parent(&entries));
+            Self::carry_launched_session(&mut record, &role_session::by_parent(&entries));
         }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
@@ -417,6 +421,7 @@ impl Journal {
         let mut file = self.lock()?;
         let entries = Self::entries(&mut file)?;
         let launched = role_model::by_parent(&entries);
+        let launched_sessions = role_session::by_parent(&entries);
         let active = Self::active_entries(entries);
         if active.is_empty() || !active.iter().all(abandoned) {
             return Ok(());
@@ -429,10 +434,18 @@ impl Journal {
             record.attributes.extend(attributes.clone());
             if record.name == SpanName::RoleAttempt {
                 Self::carry_launched_model(&mut record, &launched);
+                Self::carry_launched_session(&mut record, &launched_sessions);
             }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
         Ok(())
+    }
+    /// Parent span ids in this journal that have at least one direct
+    /// `loom.runtime.run` child (active or completed, #16652).
+    pub fn parents_with_runtime_runs(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut file = self.lock()?;
+        let entries = Self::entries(&mut file)?;
+        Ok(role_session::parents_with_runs(&entries))
     }
     /// #16148: a closing `loom.role_attempt` carries `loom.model`, the one
     /// model its own `loom.runtime.run` spans agree on, read off the entries
@@ -449,6 +462,19 @@ impl Journal {
                 .attributes
                 .entry(role_model::MODEL.to_owned())
                 .or_insert(model.clone());
+        }
+    }
+    /// #16652: mirror of [`Self::carry_launched_model`] for runtime session
+    /// metadata (`loom.runtime.session_id` and `loom.runtime.session_store`).
+    fn carry_launched_session(
+        record: &mut SpanRecord,
+        sessions: &BTreeMap<String, role_session::RuntimeSession>,
+    ) {
+        if record.attributes.contains_key(role_session::SESSION_ID) {
+            return;
+        }
+        if let Some(session) = sessions.get(record.context.span_id.as_str()) {
+            session.stamp(&mut record.attributes);
         }
     }
     fn drain_lock(&self) -> Result<File> {

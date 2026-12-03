@@ -31,19 +31,23 @@ impl SweepRegistry {
         if let Some(child) = self.children.get_mut(sweep_id) {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    crate::observability::lifecycle::child_exited(
-                        &self.config.workspace_root,
-                        sweep_id,
-                        if status.success() {
-                            "success"
-                        } else if status.code().is_some() {
-                            "failure"
-                        } else {
-                            "signal"
-                        },
-                    );
+                    let result = if status.success() {
+                        "success"
+                    } else if status.code().is_some() {
+                        "failure"
+                    } else {
+                        "signal"
+                    };
                     let code = exit_code_of(status);
                     self.children.remove(sweep_id);
+                    let evidence = self.session_evidence(sweep_id);
+                    let evidence_ref = evidence.as_ref();
+                    crate::observability::lifecycle::child_exited_with_evidence(
+                        &self.config.workspace_root,
+                        sweep_id,
+                        result,
+                        Some(&evidence_ref),
+                    );
                     (true, code)
                 }
                 Ok(None) => (false, None),

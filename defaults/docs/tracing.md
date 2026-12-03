@@ -248,6 +248,19 @@ named none (an adapter left on its CLI's own default) or the attempt's run
 spans disagree; `loom.role_draw.model` beside it stays the draw's *selection*,
 not the launch.
 
+When a launch is confirmed to have reached a runtime session (#16652), its
+`loom.runtime.run` child (when present) and its parent `loom.role_attempt` also
+carry `loom.runtime.session_id` (the Claude Code session UUID, Codex rollout
+session id, or OpenCode `session.id` row key) and `loom.runtime.session_store`
+(a path-free store label: `claude-projects`, `claude-seat:<name>`,
+`codex-profile:<name>`, `codex-sessions`, `opencode-db:<ver>`,
+`opencode-seat:<name>`, `opencode-db`, or `opencode-db:ephemeral`). For
+attempts with a `loom.runtime.run` child, the journal copies the agreed pair on
+attempt close via `role_session::by_parent` (the same parentage rule as
+`loom.model`); attempts without a run span attach it directly from their
+isolated launch evidence. Attempts that never reached a session (for example, a
+preflight refusal) leave both keys unset rather than empty-string.
+
 A launched **Judge** role-runner `loom.role_attempt` (#12362) also says whether
 the tick did anything, from local state only (its pick journal and role log;
 no forge read):

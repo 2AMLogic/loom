@@ -229,6 +229,82 @@ fn ledger_class(class: StepOutcomeClass) -> OutcomeClass {
 }
 
 impl SweepRegistry {
+    /// Gather launch-scoped session evidence for `sweep_id` from its own
+    /// dispatch log region, its noted Claude session (or lock `resume_handle`
+    /// for adopted runs / issue sweeps), and its Codex handle file (#16652).
+    pub(crate) fn session_evidence(
+        &self,
+        sweep_id: &str,
+    ) -> lifecycle::role_session::OwnedSessionEvidence {
+        let info = self.entries.get(sweep_id);
+        let runtime = info
+            .map(|i| i.runtime.as_str())
+            .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("unknown"))
+            .map(str::to_owned);
+        let log_region = info
+            .and_then(|i| std::fs::read_to_string(&i.log_path).ok())
+            .and_then(|contents| {
+                lifecycle::role_session::isolate_dispatch_region(&contents, sweep_id)
+                    .map(str::to_owned)
+            });
+        let noted = crate::step_dispatch::session_ledger::peek_session(
+            &self.config.workspace_root,
+            sweep_id,
+        );
+        let lock_handle = info.and_then(|i| {
+            let (ns, item) = match i.kind {
+                crate::sweep_registry::SweepKind::Issue(n) => ("issue", n),
+                crate::sweep_registry::SweepKind::Step { item, role } => {
+                    (if role.acts_on_pr() { "pr" } else { "issue" }, item)
+                }
+                crate::sweep_registry::SweepKind::PrSet(_) => return None,
+            };
+            let owner_path = self
+                .config
+                .workspace_root
+                .join(".loom/locks")
+                .join(format!("{ns}-{item}"))
+                .join("owner.json");
+            let owner: LockOwner =
+                serde_json::from_str(&std::fs::read_to_string(owner_path).ok()?).ok()?;
+            (owner.sweep_id == sweep_id)
+                .then_some(owner.resume_handle)
+                .flatten()
+        });
+        let (claude_session_id, claude_resumed) = match noted {
+            Some(n) => (Some(n.session_id), n.resumed),
+            None => match lock_handle.as_ref().filter(|h| h.runtime == "claude") {
+                Some(h) => (h.session_id.clone(), h.resume_count > 0),
+                None => (None, false),
+            },
+        };
+        let codex_account = lock_handle
+            .as_ref()
+            .filter(|h| h.runtime == "codex")
+            .and_then(|h| h.account.clone());
+        let codex_home = lock_handle
+            .as_ref()
+            .filter(|h| h.runtime == "codex")
+            .and_then(|h| h.session_store.as_deref())
+            .map(std::path::PathBuf::from);
+        let codex_handle_file = crate::roll_pause::valid_item_id(sweep_id).then(|| {
+            crate::roll_pause::item_dir(
+                &crate::roll_pause::default_pause_root(&self.config.workspace_root),
+                sweep_id,
+            )
+            .join(crate::roll_pause::HANDLE_FILE)
+        });
+        lifecycle::role_session::OwnedSessionEvidence {
+            runtime,
+            log_region,
+            claude_session_id,
+            claude_resumed,
+            codex_account,
+            codex_home,
+            codex_handle_file,
+        }
+    }
+
     /// Close a finished step's `loom.sweep` span with its real outcome, at
     /// the moment its end is seen. A step a roll stopped (`pid`, the leader
     /// H4 noted) closes as `interrupted_by_roll` instead. A no-op when
@@ -262,12 +338,15 @@ impl SweepRegistry {
                 .filter(|r| r.as_str() != "unknown")
                 .cloned(),
         });
-        lifecycle::finish_execution_observing(
+        let evidence = self.session_evidence(sweep_id);
+        let evidence_ref = evidence.as_ref();
+        lifecycle::finish_execution_observing_with_evidence(
             &self.config.workspace_root,
             sweep_id,
             &result,
             close,
             observed.as_ref(),
+            Some(&evidence_ref),
         )
     }
 }

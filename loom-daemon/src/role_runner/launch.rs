@@ -473,11 +473,58 @@ pub(super) fn run_role_with_timeout(
         }
     };
 
+    let build_session_evidence = |full_log: &str| {
+        let log_region = crate::observability::lifecycle::role_session::isolate_role_tick_region(
+            full_log,
+            &tick_anchor,
+        )
+        .map(str::to_owned);
+        let (claude_session_id, claude_resumed) = match session.as_ref() {
+            Some(s) => match s.resume.as_ref() {
+                Some(r) if r.runtime == "claude" => (Some(r.session_id.clone()), true),
+                Some(_) => (None, false),
+                None => (s.claude_session_id.clone(), false),
+            },
+            None => (None, false),
+        };
+        let codex_account = selection.as_ref().map(|s| s.name.clone()).or_else(|| {
+            session
+                .as_ref()
+                .and_then(|s| s.resume.as_ref())
+                .filter(|r| r.runtime == "codex")
+                .and_then(|r| r.account.clone())
+        });
+        let codex_home = session
+            .as_ref()
+            .and_then(|s| s.resume.as_ref())
+            .filter(|r| r.runtime == "codex")
+            .and_then(|r| r.session_store.as_deref())
+            .map(PathBuf::from);
+        let codex_handle_file = session
+            .as_ref()
+            .map(|s| s.item_dir().join(crate::roll_pause::HANDLE_FILE));
+        crate::observability::lifecycle::role_session::OwnedSessionEvidence {
+            runtime: admission.map(|a| a.runtime.clone()),
+            log_region,
+            claude_session_id,
+            claude_resumed,
+            codex_account,
+            codex_home,
+            codex_handle_file,
+        }
+    };
+
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                crate::observability::lifecycle::role_child_exited("success");
+                let full_log = read_role_log(&log_path);
+                let evidence = build_session_evidence(&full_log);
+                let evidence_ref = evidence.as_ref();
+                crate::observability::lifecycle::role_child_exited_with_evidence(
+                    "success",
+                    Some(&evidence_ref),
+                );
                 // Issue #8443: feed this tick's own terminal record back into
                 // account health BEFORE reporting success — mirrors the
                 // sweep reaper calling `apply_provider_health_feedback`
@@ -528,16 +575,21 @@ pub(super) fn run_role_with_timeout(
                 return RoleTickOutcome::Success;
             }
             Ok(Some(status)) => {
-                crate::observability::lifecycle::role_child_exited(if status.code().is_some() {
-                    "failure"
-                } else {
-                    "signal"
-                });
                 // Issues #6757/#8123: prefer a purpose-built failure sentinel
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
                 let full_log = read_role_log(&log_path);
+                let evidence = build_session_evidence(&full_log);
+                let evidence_ref = evidence.as_ref();
+                crate::observability::lifecycle::role_child_exited_with_evidence(
+                    if status.code().is_some() {
+                        "failure"
+                    } else {
+                        "signal"
+                    },
+                    Some(&evidence_ref),
+                );
                 let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
                 // #16273: a SIGKILL-shaped death reads its scope's memory
                 // facts (the cgroup, else the last sample) before it is
@@ -597,6 +649,10 @@ pub(super) fn run_role_with_timeout(
                         load_per_core_override.or_else(crate::host_status::load_per_core_or_raw);
                     let outcome =
                         terminate_timed_out(&mut child, pid, script, &log_path, load_per_core);
+                    let full_log = read_role_log(&log_path);
+                    let evidence = build_session_evidence(&full_log);
+                    let evidence_ref = evidence.as_ref();
+                    crate::observability::lifecycle::role_note_session_evidence(&evidence_ref);
                     // #11931: the agent never reached `lease pr release`; do
                     // it on its behalf, before any peer can take the PR.
                     lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT);
