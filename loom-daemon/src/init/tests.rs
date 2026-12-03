@@ -1377,12 +1377,15 @@ fn extract_markdown_link_targets(content: &str) -> Vec<String> {
 
 #[test]
 fn test_real_defaults_claude_md_links_resolve_after_install() {
-    // Issue #5975: every relative markdown link target in
-    // defaults/.loom/CLAUDE.md is authored resolving from repo root, but
-    // the FULL template is also installed verbatim to `.loom/CLAUDE.md`
-    // itself — one directory level deeper — where an un-rebased target
-    // 404s (e.g. `.loom/docs/daemon-reference.md` resolves to the
-    // nonexistent `.loom/.loom/docs/daemon-reference.md`).
+    // Issue #5975: every relative markdown link target in the installed
+    // `.loom/CLAUDE.md` must resolve from `.loom/` itself, one directory
+    // deeper than the repo root (an un-rebased target such as
+    // `.loom/docs/daemon-reference.md` would resolve to the nonexistent
+    // `.loom/.loom/docs/daemon-reference.md`).
+    //
+    // Since #16398 the template is authored in that installed form and
+    // installed byte for byte: nothing rewrites a link at install time, so
+    // this is now a check on the template itself, run over an installed tree.
     //
     // This runs the REAL installer against the actual shipped
     // `defaults/` tree (not a synthetic fixture, resolved via
@@ -1413,17 +1416,22 @@ fn test_real_defaults_claude_md_links_resolve_after_install() {
     assert!(claude_md_path.exists(), ".loom/CLAUDE.md should be installed");
     let content = fs::read_to_string(&claude_md_path).unwrap();
 
+    // The installed file is the template, byte for byte (#16398): no date,
+    // no placeholder, nothing filled in from this host.
+    let template = fs::read_to_string(defaults.join(".loom").join("CLAUDE.md")).unwrap();
+    assert_eq!(content, template, ".loom/CLAUDE.md must be installed as its template");
+
     // Sanity: the old, broken `.loom/docs/...`-from-`.loom/CLAUDE.md`
-    // link-target form must be fully gone.
+    // link-target form must be absent.
     assert!(
         !content.contains("](.loom/"),
-        ".loom/CLAUDE.md must not contain unrewritten `.loom/...` link targets, got: {content}"
+        ".loom/CLAUDE.md must not contain root-relative `.loom/...` link targets, got: {content}"
     );
 
     let targets = extract_markdown_link_targets(&content);
     assert!(
         targets.iter().any(|t| t.starts_with("docs/")),
-        "expected at least one localized docs/... link target, got: {targets:?}"
+        "expected at least one docs/... link target relative to .loom/, got: {targets:?}"
     );
 
     let claude_md_dir = claude_md_path.parent().unwrap();
@@ -1443,20 +1451,24 @@ fn test_real_defaults_claude_md_links_resolve_after_install() {
         assert!(
             resolved.exists(),
             ".loom/CLAUDE.md link target {target:?} does not resolve to an existing file at \
-                 {resolved:?} — a repo-root-relative link leaked into the .loom/CLAUDE.md copy \
-                 unrewritten (issue #5975)"
+                 {resolved:?} — a repo-root-relative link in the template would be installed \
+                 unrewritten (issues #5975, #16398)"
         );
     }
 
-    // .loom/AGENTS.md must pass the same check (issue #5975 AC #3) — a
-    // no-op today since it has zero markdown links, but this guards
-    // against a future edit silently reintroducing the same bug class.
+    // .loom/AGENTS.md must pass the same check (issue #5975 AC #3): the
+    // same installed-as-the-template rule, and every target resolving.
     let agents_md_path = workspace.join(".loom").join("AGENTS.md");
     assert!(agents_md_path.exists(), ".loom/AGENTS.md should be installed");
     let agents_content = fs::read_to_string(&agents_md_path).unwrap();
+    let agents_template = fs::read_to_string(defaults.join(".loom").join("AGENTS.md")).unwrap();
+    assert_eq!(
+        agents_content, agents_template,
+        ".loom/AGENTS.md must be installed as its template"
+    );
     assert!(
         !agents_content.contains("](.loom/"),
-        ".loom/AGENTS.md must not contain unrewritten `.loom/...` link targets"
+        ".loom/AGENTS.md must not contain root-relative `.loom/...` link targets"
     );
     let agents_md_dir = agents_md_path.parent().unwrap();
     for target in extract_markdown_link_targets(&agents_content) {

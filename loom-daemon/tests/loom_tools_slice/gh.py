@@ -37,6 +37,8 @@ def objects(names):
 
 
 if args[:2] == ["pr", "list"]:
+    if "merged" in args and (root / "merged-prs").exists():
+        reply(json.loads((root / "merged-prs").read_text()))
     reply([])
 if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
     assert args[2] == "12" and args[args.index("--repo") + 1] == repo
@@ -126,6 +128,8 @@ if path == f"{prefix}/issues/12":
             "labels": objects(labels()),
         }
     )
+if path.endswith("/comments") and (root / "calibration-comments").exists():
+    reply(json.loads((root / "calibration-comments").read_text())[path.split("/")[-2]])
 if path == f"{prefix}/issues/12/comments":
     if paginated_ratification:
         ratification_pages([

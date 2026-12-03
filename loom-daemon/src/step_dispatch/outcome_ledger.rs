@@ -15,12 +15,13 @@
 //! |---|---|
 //! | `verdict`, reason `closed` (landed), on an issue | [`Effect::Landed`]: reclassify; never a Builder step again |
 //! | any other `verdict` | [`Effect::Advance`]: the next step comes from the labels |
-//! | `noop`, reason `ci_pending` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] (#12042) |
+//! | `noop`, reason `ci_pending` or `broker_unavailable` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
-//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
+//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
+//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
 //! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
 //! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
@@ -64,15 +65,16 @@
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.
 //!
-//! [`PROVIDER_EXHAUSTED`] does **not** ride it (#13966). The streak is
+//! [`PROVIDER_EXHAUSTED`] does **not** ride it (#13966), and neither does
+//! [`RATE_LIMITED`] (#16599). The streak is
 //! backpressure for a disagreement about the *item*; an exhausted api-key
 //! seat says nothing about the item, and its backpressure already exists on
 //! the seat (the exhausted mark held to the provider's reset, and the
 //! spawn-time `pool_gate` refusal once every seat is marked). During a
 //! multi-seat outage the same item is the likely discoverer of each next
 //! seat's exhaustion, so a streak here would walk it 10 min → 24 h for an
-//! outage that is not its fault. It is [`Effect::Uncharged`]: no window, no
-//! streak, no run, and no streak another outcome built is reset by it.
+//! outage that is not its fault. Both are [`Effect::Uncharged`]: no window,
+//! no streak, no run, and no streak another outcome built is reset by them.
 //!
 //! # Fast failures of non-Builder issue steps
 //!
@@ -186,6 +188,24 @@ pub const PROBE_FAILED: &str = "probe_failed";
 /// `pool_gate` refusals it mirrors.
 pub const PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 
+/// The refusal reason of a step that died because its provider rate-limited
+/// the launch (#16599): the harness retried the refusal and never recovered,
+/// so the launch ended on it. The seat is marked for the rate limit's short
+/// cooldown and the draw falls through, so the pair is charged exactly what
+/// an exhausted seat charges it ([`PROVIDER_EXHAUSTED`]): a **refusal**, no
+/// fast-fail ladder, no repeat-cap run, and no item cooldown however many
+/// land in a row ([`Effect::Uncharged`]). A rate limit the harness *did*
+/// recover from never reaches here — only the launch's last provider
+/// statement counts. Daemon-synthesized, not an outcome-line token.
+pub const RATE_LIMITED: &str = "rate_limited";
+
+/// What a step session's own `refused` / `rate_limited` outcome line is
+/// recorded as (#16599). The session's word is not exit-time provider
+/// evidence, so it falls through [`effect_of`]'s `Refused` arm to the
+/// ordinary state-refusal streak ([`Effect::Reclassify`]) instead of
+/// [`RATE_LIMITED`]'s [`Effect::Uncharged`].
+pub const REPORTED_RATE_LIMITED: &str = "reported_rate_limited";
+
 /// The failure reason of a Codex step whose runtime sandbox refused every
 /// tool call (`SANDBOX_UNAVAILABLE`, #14455): the session exited 0 having run
 /// nothing. The class is `failed` (it is not a no-op and not a verdict), but
@@ -205,13 +225,24 @@ pub const SANDBOX_UNAVAILABLE: &str = "sandbox_unavailable";
 /// an outcome-line token.
 pub const MEMORY_CEILING: &str = "memory_ceiling";
 
-/// `noop` reasons that waited on something outside the item; they are not
-/// runs for the repeat cap, and they cool down for
-/// [`LedgerConfig::refusal_cooldown`] rather than the no-op hour (#12042):
-/// CI that concludes in minutes should get its Judge back in minutes. The
-/// draw normally keeps such a step out already (`gather`'s CI hold); this is
-/// the backstop for a pending read the hold missed or that started after it.
-pub const EXTERNAL_WAIT_NOOPS: [&str; 1] = ["ci_pending"];
+/// `noop` reasons that waited on something outside the item, or stopped on a
+/// session-placement miss; they are not runs for the repeat cap, and they
+/// cool down for [`LedgerConfig::refusal_cooldown`] rather than the no-op
+/// hour (#12042): CI that concludes in minutes should get its Judge back in
+/// minutes. The draw normally keeps such a step out already (`gather`'s CI
+/// hold); this is the backstop for a pending read the hold missed or that
+/// started after it. `broker_unavailable` (#16588) is a Champion merge step
+/// whose session could not reach the status broker its target requires: the
+/// step's placement was wrong, not the item.
+pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
+
+/// The reason of a Champion merge step whose execution context could not
+/// resolve or probe the status broker its target requires (#16588): the
+/// token `champion-targeted.md` has the step name, and the spawn names when
+/// no host-checkout runtime could take the step. The captain holds nothing
+/// for it and the repeat cap does not count it.
+pub const BROKER_UNAVAILABLE: &str =
+    crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
 
 /// Base of a PR step's fast-fail window, doubled per consecutive fast
 /// failure (the #4485 ladder's default base).
@@ -390,33 +421,60 @@ pub fn token_value(token: &str) -> &str {
 /// Advisory only: [`classify`] decides with the forge post-state.
 #[must_use]
 pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<StepOutcome> {
-    let champion = step.role_name() == "champion";
+    if step.role_name() == "champion" {
+        return parse_champion_line(output, step, target).map(|(outcome, _)| outcome);
+    }
     output.lines().rev().find_map(|line| {
         let line = line.trim();
-        let rest = |prefix: &str| line.find(prefix).map(|at| &line[at + prefix.len()..]);
-        if champion {
-            let f = fields(rest(CHAMPION_LINE_PREFIX)?);
-            let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
-            if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
-                return None;
-            }
-            champion_outcome(step.acts_on_pr(), f.get("outcome")?)
-        } else {
-            let f = fields(rest(OUTCOME_LINE_PREFIX)?);
-            if f.get("role") != Some(&step.role_name())
-                || f.get("target")?.parse::<u32>().ok()? != target
-            {
-                return None;
-            }
-            let class = OutcomeClass::parse(f.get("class")?)?;
-            Some(StepOutcome::new(
-                class,
-                &f.get("reason")
-                    .copied()
-                    .unwrap_or(UNCLASSIFIED)
-                    .replace('-', "_"),
-            ))
+        let at = line.find(OUTCOME_LINE_PREFIX)?;
+        let f = fields(&line[at + OUTCOME_LINE_PREFIX.len()..]);
+        if f.get("role") != Some(&step.role_name())
+            || f.get("target")?.parse::<u32>().ok()? != target
+        {
+            return None;
         }
+        let class = OutcomeClass::parse(f.get("class")?)?;
+        Some(StepOutcome::new(
+            class,
+            &f.get("reason")
+                .copied()
+                .unwrap_or(UNCLASSIFIED)
+                .replace('-', "_"),
+        ))
+    })
+}
+
+/// A Champion step's last `CHAMPION-STEP` line for `(target, step)`, as
+/// [`parse_outcome_line`] reads it, beside the raw `reason=` token the line
+/// named, if any (#16720). The token is unvalidated free text: a reader that
+/// records it bounds it first (`step_verdict::champion::stop_reason`).
+#[must_use]
+pub fn parse_champion_line(
+    output: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<&str>)> {
+    output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let at = line.find(CHAMPION_LINE_PREFIX)?;
+        let f = fields(&line[at + CHAMPION_LINE_PREFIX.len()..]);
+        let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
+        if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+            return None;
+        }
+        let reason = f.get("reason").copied();
+        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|outcome| {
+            // #16588: a stop that names the placement miss carries that
+            // typed token as its reason, so the ledger and the captain
+            // release read `broker_unavailable`, never a bare `skipped`
+            // that climbs the no-progress ladder.
+            let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
+                StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
+            } else {
+                outcome
+            };
+            (outcome, reason)
+        })
     })
 }
 
@@ -515,9 +573,11 @@ fn is_no_write_refusal(line: &StepOutcome) -> bool {
 }
 
 /// Whether `line` is a Champion stop that, by contract, wrote nothing and is
-/// neither a failure nor a verdict: `requeued` or `skipped` (#12715).
+/// neither a failure nor a verdict: `requeued` or `skipped` (#12715), or the
+/// typed broker-unavailable stop they name with `reason=` (#16588).
 fn is_no_write_stop(line: &StepOutcome) -> bool {
-    line.class == OutcomeClass::Noop && matches!(line.reason.as_str(), "requeued" | "skipped")
+    line.class == OutcomeClass::Noop
+        && matches!(line.reason.as_str(), "requeued" | "skipped" | BROKER_UNAVAILABLE)
 }
 
 /// What the engine does with an `(item, step)` after its step ended.
@@ -530,10 +590,11 @@ pub enum Effect {
     Landed,
     /// A state refusal: the listing was stale; reclassify the item.
     Reclassify,
-    /// The provider refused the launch ([`PROVIDER_EXHAUSTED`], #13966): the
-    /// pair is charged nothing, on the first or the hundredth in a row. No
-    /// window, no refusal streak, no repeat-cap run; and, since it says
-    /// nothing about the item, it resets no streak another outcome built.
+    /// The provider refused the launch ([`PROVIDER_EXHAUSTED`] /
+    /// [`RATE_LIMITED`], #13966, #16599): the pair is charged nothing, on
+    /// the first or the hundredth in a row. No window, no refusal streak, no
+    /// repeat-cap run; and, since it says nothing about the item, it resets
+    /// no streak another outcome built.
     Uncharged,
     /// A short `(item, step)` cooldown of this length.
     Cooldown(Duration),
@@ -611,8 +672,12 @@ pub fn effect_of(
             // its head — the `ci_pending` no-op's wait, caught before the
             // session — takes that no-op's cooldown.
             "ci_pending" => Effect::Cooldown(cfg.refusal_cooldown),
+            // #16588: a Champion merge step refused at spawn because no
+            // host-checkout session could take it — the same short wait, so
+            // the PR is asked once per cooldown and placed elsewhere.
+            BROKER_UNAVAILABLE => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
-            PROVIDER_EXHAUSTED => Effect::Uncharged,
+            PROVIDER_EXHAUSTED | RATE_LIMITED => Effect::Uncharged,
             _ => Effect::Reclassify,
         },
         // #16273: a death at the memory ceiling is deterministic whatever its
