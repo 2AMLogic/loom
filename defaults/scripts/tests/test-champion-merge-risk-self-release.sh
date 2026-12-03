@@ -31,13 +31,17 @@ source "$TEST_DIR/lib/assert.sh"
 SRC="$(mktemp)"
 STUB_DIR="$(mktemp -d)"
 trap 'rm -f "$SRC"; rm -rf "$STUB_DIR"' EXIT
+STEP2_SNIP="$STUB_DIR/step2.sh"
+STEP2_RUN_DIR="$STUB_DIR/work"
+mkdir -p "$STEP2_RUN_DIR/.loom/scripts/lib"
+cp "$SCRIPTS_DIR/lib/champion-self-release-record.jq" "$STEP2_RUN_DIR/.loom/scripts/lib/" || exit 1
 
 # One definition of each, extracted verbatim from the prompt.
 awk '/^KEPT_SET_PATTERNS=\(/{f=1} f{print} f&&/^\)/{exit}' "$CHAMPION_MD" >"$SRC"
-for fn in self_release_threshold self_release_clears kept_set_hit self_release_record_valid self_release_premerge_gate; do
+for fn in self_release_threshold self_release_clears kept_set_hit self_release_record_valid; do
     awk -v fn="$fn" '$0 ~ "^"fn"\\(\\) \\{"{f=1} f{print} f&&/^}/{exit}' "$CHAMPION_MD" >>"$SRC"
 done
-for sym in 'KEPT_SET_PATTERNS=(' 'self_release_threshold() {' 'self_release_clears() {' 'kept_set_hit() {' 'self_release_record_valid() {' 'self_release_premerge_gate() {'; do
+for sym in 'KEPT_SET_PATTERNS=(' 'self_release_threshold() {' 'self_release_clears() {' 'kept_set_hit() {' 'self_release_record_valid() {'; do
     grep -qF "$sym" "$SRC" && pass "$sym is shipped in champion-pr-merge.md" \
         || fail "$sym is shipped in champion-pr-merge.md"
 done
@@ -97,30 +101,17 @@ assert_eq hold "$(hit 'docs/a.md' 1)" "unreadable file list fails closed"
 
 echo "--- Self-release record completeness (#16697) ---"
 record_valid() {
-    local body="$1"
-    # shellcheck disable=SC2016
-    BODY="$body" bash -c '
-        source "$1"
-        declare -F self_release_record_valid >/dev/null || { echo missing_fn; exit 0; }
-        self_release_record_valid "$BODY"
-        rc=$?
-        if [ "$rc" -eq 0 ]; then echo valid
-        elif [ "$rc" -eq 1 ]; then echo hold
-        else echo "error($rc)"; fi
-    ' _ "$SRC" 2>/dev/null
-}
-premerge_gate() {
-    local flag="$1" body="$2"
-    # shellcheck disable=SC2016
-    FLAG="$flag" BODY="$body" bash -c '
-        source "$1"
-        declare -F self_release_premerge_gate >/dev/null || { echo missing_fn; exit 0; }
-        self_release_premerge_gate "$FLAG" "$BODY"
-        rc=$?
-        if [ "$rc" -eq 0 ]; then echo allow
-        elif [ "$rc" -eq 1 ]; then echo hold
-        else echo "error($rc)"; fi
-    ' _ "$SRC" 2>/dev/null
+    (
+        cd "$STEP2_RUN_DIR" || exit 2
+        # shellcheck disable=SC1090
+        source "$SRC"
+        self_release_record_valid "$1"
+        case $? in
+            0) echo valid ;;
+            1) echo hold ;;
+            *) echo error ;;
+        esac
+    )
 }
 
 # Linked kicad-tools#9988 incident shape: standalone marker + prose with
@@ -151,16 +142,6 @@ $VALID_SELF_RELEASE_BLOCK
 
 **Proceeding with merge...**"
 
-# shellcheck disable=SC2016
-NORMAL_PREMERGE_BODY='**Champion Auto-Merge**
-
-This PR meets all safety criteria for automatic merging:
-
-- Judge approved (`loom:pr` label)
-- All CI checks passing
-
-**Proceeding with merge...**'
-
 assert_eq hold  "$(record_valid "$KICAD_9988_BODY")" "kicad-tools#9988 shape (marker + prose, no Confidence line) -> hold"
 assert_eq valid "$(record_valid "$VALID_SELF_RELEASE_BLOCK")" "block with standalone marker, score and threshold -> valid"
 assert_eq valid "$(record_valid "$VALID_PREMERGE_BODY")" "full pre-merge comment with embedded self-release block -> valid"
@@ -180,28 +161,15 @@ assert_eq hold  "$(record_valid $'- **Confidence**: 0.93 (threshold 0.9)')" "mis
 assert_eq hold  "$(record_valid $'As noted, <!-- champion:merge-risk-self-release --> applies.\n- **Confidence**: 0.93 (threshold 0.9)')" "inline-quoted marker is not standalone -> hold"
 assert_eq hold  "$(record_valid $'<!-- champion:merge-risk-self-release -->\n- **Confidence**: high\n- **Confidence**: 0.93 (threshold 0.9)')" "first Confidence line malformed (matches parse_confidence find_map) -> hold"
 
-assert_eq allow "$(premerge_gate true "$VALID_PREMERGE_BODY")" "gate: SELF_RELEASE=true + valid complete record -> allow"
-assert_eq hold  "$(premerge_gate true "$KICAD_9988_BODY")" "gate: SELF_RELEASE=true + kicad-tools#9988 missing score -> hold"
-assert_eq hold  "$(premerge_gate true $'<!-- champion:merge-risk-self-release -->\n- **Confidence**: 0.93')" "gate: SELF_RELEASE=true + missing threshold -> hold"
-assert_eq hold  "$(premerge_gate true "$NORMAL_PREMERGE_BODY")" "gate: SELF_RELEASE=true + body missing marker/confidence -> hold"
-assert_eq allow "$(premerge_gate false "$NORMAL_PREMERGE_BODY")" "gate: SELF_RELEASE=false + normal pre-merge body -> allow"
-assert_eq allow "$(premerge_gate false $'**Champion Auto-Merge**\n- Validates <!-- champion:merge-risk-self-release --> records')" "gate: SELF_RELEASE=false + inline prose mention of marker -> allow"
-assert_eq hold  "$(premerge_gate false "$VALID_PREMERGE_BODY")" "gate: SELF_RELEASE=false + standalone marker -> hold (no other path posts marker)"
-assert_eq hold  "$(premerge_gate false "$KICAD_9988_BODY")" "gate: SELF_RELEASE=false + kicad-tools#9988 standalone marker -> hold"
-
-# Extract and execute Step 2's pre-merge body construction + gate + post-comment
-# call directly from champion-pr-merge.md so wiring drift fails here.
-STEP2_SNIP="$(mktemp)"
-STEP2_RUN_DIR="$(mktemp -d)"
-trap 'rm -f "$SRC" "$STEP2_SNIP"; rm -rf "$STUB_DIR" "$STEP2_RUN_DIR"' EXIT
+# Run the shipped Step 2 posting block in a fresh shell, including on paths
+# that skip the optional self-release section. Only the forge writer is stubbed.
 awk '/^PRE_MERGE_BODY=\$\(cat <<EOF/{f=1} f{print} f&&/^}$/{exit}' "$CHAMPION_MD" >"$STEP2_SNIP"
-if grep -qF 'self_release_premerge_gate' "$STEP2_SNIP" && grep -qF 'post-comment.sh' "$STEP2_SNIP"; then
-    pass "Step 2 extracts PRE_MERGE_BODY + self_release_premerge_gate before post-comment.sh"
+if grep -qF 'champion-self-release-record.jq' "$STEP2_SNIP" && grep -qF 'post-comment.sh' "$STEP2_SNIP"; then
+    pass "Step 2 checks the assembled comment before posting"
 else
-    fail "Step 2 extracts PRE_MERGE_BODY + self_release_premerge_gate before post-comment.sh"
+    fail "Step 2 checks the assembled comment before posting"
 fi
 
-mkdir -p "$STEP2_RUN_DIR/.loom/scripts"
 cat >"$STEP2_RUN_DIR/.loom/scripts/post-comment.sh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s' "$*" > "$POST_LOG"
@@ -212,7 +180,6 @@ run_step2() {
     local sr="$1" block="$2"
     local log="$STEP2_RUN_DIR/posted.log"
     rm -f "$log"
-    # shellcheck disable=SC2016
     local rc=0
     (
         cd "$STEP2_RUN_DIR" || exit 2
@@ -220,8 +187,8 @@ run_step2() {
         PR_NUMBER=9988 TOTAL_LINES=10 ADDITIONS=6 DELETIONS=4 \
         CRITICAL_BULLET="No critical files modified" RESYNC_BULLET="" \
         HOURS_AGO=0 CI_STATUS="All CI checks passing" \
-        HOLD_REVERSAL_BLOCK="" SELF_RELEASE="$sr" SELF_RELEASE_BLOCK="$block" \
-        bash -c 'source "$1"; source "$2"' _ "$SRC" "$STEP2_SNIP" >/dev/null 2>&1
+        HOLD_REVERSAL_BLOCK="${3:-}" SELF_RELEASE="$sr" SELF_RELEASE_BLOCK="$block" \
+        bash "$STEP2_SNIP" >/dev/null 2>&1
     ) || rc=$?
     local posted="no"
     [[ -f "$log" ]] && posted="yes"
@@ -233,6 +200,34 @@ assert_eq "rc=1,posted=no"  "$(run_step2 true $'<!-- champion:merge-risk-self-re
 assert_eq "rc=0,posted=yes" "$(run_step2 true "$VALID_SELF_RELEASE_BLOCK")" "Step 2: valid score + threshold posts comment and allows merge"
 assert_eq "rc=0,posted=yes" "$(run_step2 false "")" "Step 2: normal merge (SELF_RELEASE=false) posts comment as usual"
 assert_eq "rc=1,posted=no"  "$(run_step2 false "$VALID_SELF_RELEASE_BLOCK")" "Step 2: SELF_RELEASE=false refuses to post standalone marker"
+
+assert_eq "rc=1,posted=no" "$(run_step2 true "")" "Step 2 holds when the required self-release block is absent"
+assert_eq "rc=0,posted=yes" "$(run_step2 false "" 'Reverses a hold about <!-- champion:merge-risk-self-release --> comments.')" "an inline mention in a hold reversal can post"
+assert_eq "rc=1,posted=no" "$(run_step2 false "" "$KICAD_9988_BODY")" "a hold reversal cannot introduce a standalone marker"
+
+# Calibration trims Unicode whitespace on each LF-delimited line. Only the
+# first Confidence line counts, even if a subsequent line has a valid score.
+NBSP=$'\xc2\xa0'
+MARKER='<!-- champion:merge-risk-self-release -->'
+UNICODE_MARKER="$NBSP$MARKER$NBSP"
+FIRST_PENDING="$MARKER
+${NBSP}- **Confidence**: pending
+- **Confidence**: 0.93 (threshold 0.9)"
+UNICODE_VALID="$UNICODE_MARKER
+${NBSP}- **Confidence**:${NBSP}0.93${NBSP}(threshold 0.9)"
+assert_eq "rc=1,posted=no" "$(run_step2 false "$UNICODE_MARKER")" "ordinary merge holds on a Unicode-padded standalone marker"
+assert_eq hold "$(record_valid "$FIRST_PENDING")" "a Unicode-indented malformed first score holds at the decision"
+assert_eq "rc=1,posted=no" "$(run_step2 true "$FIRST_PENDING")" "a later valid score cannot mask the first one before posting"
+assert_eq "rc=0,posted=yes" "$(run_step2 true "$UNICODE_VALID")" "Unicode padding and token separators in a valid record"
+
+TINY_CONFIG="{$K,\"found\":true,\"value\":1e-7}"
+TINY_RECORD="$MARKER
+- **Confidence**: 0.93 (threshold $(thr "$TINY_CONFIG" 0))"
+assert_eq clear "$(clears "$TINY_CONFIG" 0 0.93)" "score clears the configured 1e-7 threshold"
+assert_eq valid "$(record_valid "$TINY_RECORD")" "decision accepts the threshold spelling emitted by config"
+assert_eq "rc=0,posted=yes" "$(run_step2 true "$TINY_RECORD")" "pre-merge posts the record with the configured exponent threshold"
+assert_eq hold "$(record_valid "$MARKER
+- **Confidence**: 0.00000001 (threshold 1E-7)")" "a score below the exponent threshold holds"
 
 echo "--- Doc pins ---"
 for f in "$CHAMPION_MD" "$CHAMPION_REF_MD"; do

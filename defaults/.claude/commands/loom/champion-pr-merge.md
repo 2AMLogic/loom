@@ -1685,60 +1685,9 @@ self_release_clears() {
   awk -v t="$t" -v c="$1" 'BEGIN { exit !(t < 1 && c ~ /^[0-9]*\.?[0-9]+$/ && c + 0 >= t + 0 && c + 0 <= 1) }'
 }
 
-# Exit 0 only when $1 carries the standalone self-release marker AND a valid
-# `- **Confidence**: <0-1> (threshold <0-1>)` line (same grammar as
-# calibration.rs::parse_confidence, plus a numeric threshold in (0, 1) that the
-# confidence clears). (#16697)
+# Check the decision block with the same writer rule Step 2 applies to the full comment.
 self_release_record_valid() {
-  printf '%s\n' "${1:-}" | awk '
-    BEGIN { prefix = "- **Confidence**:" }
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      trimmed = line
-      sub(/^[ \t]+/, "", trimmed)
-      sub(/[ \t]+$/, "", trimmed)
-      if (trimmed == "<!-- champion:merge-risk-self-release -->") {
-        has_marker = 1
-      }
-      if (!seen_conf && index(trimmed, prefix) == 1) {
-        seen_conf = 1
-        rest = substr(trimmed, length(prefix) + 1)
-        sub(/^[ \t]+/, "", rest)
-        n = split(rest, tok, /[ \t]+/)
-        if (n == 3 && tok[2] == "(threshold" && sub(/\)$/, "", tok[3])) {
-          c = tok[1]
-          t = tok[3]
-          if (c ~ /^[0-9]*\.?[0-9]+$/ && t ~ /^[0-9]*\.?[0-9]+$/ &&
-              t + 0 > 0 && t + 0 < 1 && c + 0 >= t + 0 && c + 0 <= 1) {
-            valid_conf = 1
-          }
-        }
-      }
-    }
-    END { exit !(has_marker && valid_conf) }
-  '
-}
-
-# Exit 0 only when pre-merge body $2 matches SELF_RELEASE ($1): when $1 is true,
-# $2 must pass self_release_record_valid; otherwise $2 must not carry the
-# standalone self-release marker. (#16697)
-self_release_premerge_gate() {
-  local self_release="${1:-false}" body="${2:-}"
-  if [ "$self_release" = true ]; then
-    self_release_record_valid "$body"
-    return $?
-  fi
-  printf '%s\n' "$body" | awk '
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      sub(/^[ \t]+/, "", line)
-      sub(/[ \t]+$/, "", line)
-      if (line == "<!-- champion:merge-risk-self-release -->") found = 1
-    }
-    END { exit (found ? 1 : 0) }
-  '
+  jq -Rse --arg self_release true -f ./.loom/scripts/lib/champion-self-release-record.jq <<<"$1" >/dev/null
 }
 
 # Exit 0 (= HOLD) on any kept-set hit, an unreadable list or an empty one.
@@ -1809,7 +1758,7 @@ fi
 
 - **A high confidence never overrides the kept set**, because step 1 runs first and ends the attempt. A kept-set PR is never self-released at any confidence, including `1.0`.
 - **`champion.mergeRisk.selfReleaseConfidence=1.0` never self-releases.** `self_release_clears` returns false for any threshold of 1.0.
-- **A complete record is a prerequisite (#16697).** `<!-- champion:merge-risk-self-release -->` is posted only through Step 2's pre-merge comment when `SELF_RELEASE=true` and `self_release_premerge_gate` accepts the final comment body (standalone marker plus `- **Confidence**: <0-1> (threshold <0-1>)` clearing its threshold). Without that record, hold instead of posting or merging; never post a standalone marker from any other path.
+- **A complete record is a prerequisite (#16697).** `<!-- champion:merge-risk-self-release -->` is posted only through Step 2's pre-merge comment when `SELF_RELEASE=true` and the shared record check accepts the final comment body (standalone marker plus `- **Confidence**: <0-1> (threshold <0-1>)` clearing its threshold). Without that record, hold instead of posting or merging; never post a standalone marker from any other path.
 - **Nothing is carried over.** The confidence is formed on this pass against this head SHA; a self-release comment on an earlier head is never read as a release (the sticky precheck does not look for it), so a push after a self-release gets a fresh decision. The comment is an audit record of a decision made in the same pass as the merge, in the same comment as the reversal block, so it creates no new trusted-marker input (`comment-trust.md`).
 - **Not the shadow score.** The confidence is not the #8545 pre-score, which never changes a verdict ([`champion-merge-risk-shadow.md`](champion-merge-risk-shadow.md)).
 - **Telemetry on every decision.** The `park-record decision` calls above (and the `pass` call in the all-green row of the decision rule: `--outcome pass --confidence 1`) export the outcome and confidence as `hold.transition` records (`loom.hold.confidence_pct`), so calibration can be checked against later reverts and operator overrides. Best-effort: a failed call changes nothing. The 7-day revert comparison is `loom-daemon champion-hold self-release-calibration` (#12952).
@@ -3521,7 +3470,7 @@ posts nothing naming an actor. The one durable signal is this comment. Therefore
   `HOLD_REVERSAL_BLOCK` built there. That block is never suppressed by the
   hold-notice idempotency guard — see "Sticky holds" (#4742).
 - **If the PR cleared `merge-risk` via self-release** (`SELF_RELEASE=true`,
-  #12950/#16697), `PRE_MERGE_BODY` must pass `self_release_premerge_gate`
+  #12950/#16697), `PRE_MERGE_BODY` must pass the shared record check
   (standalone `<!-- champion:merge-risk-self-release -->` plus a numeric
   `- **Confidence**: <0-1> (threshold <0-1>)` line clearing its threshold)
   before `post-comment.sh` runs. If it does not, treat it as a hold: do not
@@ -3621,7 +3570,8 @@ EOF
 # record (standalone marker + valid `- **Confidence**: <0-1> (threshold <0-1>)`);
 # otherwise reject any body carrying the standalone marker. Fail closed: hold,
 # post nothing, merge nothing.
-if ! self_release_premerge_gate "${SELF_RELEASE:-false}" "$PRE_MERGE_BODY"; then
+if ! jq -Rse --arg self_release "${SELF_RELEASE:-false}" -f ./.loom/scripts/lib/champion-self-release-record.jq \
+    <<<"$PRE_MERGE_BODY" >/dev/null; then
   echo "Self-release record incomplete or unauthorized for #$PR_NUMBER — holding, NOT posting or merging" >&2
   exit 1
 fi
