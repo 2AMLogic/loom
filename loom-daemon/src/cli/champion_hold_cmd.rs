@@ -27,8 +27,10 @@ use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
     stray_operator_candidate, with_stacked_base, PrClass,
 };
+use crate::champion_hold::ratification::{Gate, Keys};
 use crate::cmd_out::CmdOutcome;
 use crate::comment_trust::records::parse_records;
+use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
@@ -61,10 +63,16 @@ pub enum ChampionHoldCommand {
     /// Decide the ratification hold's tick for a PR (#12992): reads the head
     /// contents of every spec/decision file the PR changes and the trusted
     /// comments, and prints `LOOM-CHAMPION-RATIFICATION verdict=<clear|hold>
-    /// action=<none|hold|stands|release|keys|clear> pr=<N>
-    /// head=<sha> files=<a,b|-> keys=<pass|hold>`. `keys=pass` when both
-    /// trusted reviewer keys approve the head (#16711), which ratifies
-    /// without a person's release. Exit 3 with no stdout when a read failed.
+    /// action=<none|hold|stands|release|keys|doctor|routed|clear> pr=<N>
+    /// head=<sha> files=<a,b|-> keys=<pass|hold> ee=<v|legacy|-|unreadable>
+    /// market=<…> ee_url=<url|-> market_url=<url|-> gate=<-|self-author|
+    /// same-session>`. `keys=pass` when both trusted reviewer keys approve
+    /// the head (#16711), which ratifies without a person's release. The ee /
+    /// market columns are each key's effective trusted verdict at the head
+    /// (`-` not posted, `legacy` a marker without one, `unreadable` a
+    /// trusted record without identity), and `gate` why an ee
+    /// `request-changes` is not routed to Doctor (#16715). Exit 3 with no
+    /// stdout when a read failed.
     Ratification(TargetArgs),
 
     /// Read-only calibration of merge-risk self-releases (#12952): lists PRs
@@ -310,8 +318,8 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let records = trusted_comments(repo, t.pr, root).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     let verdict = scan(&files, &cfg);
-    let keys = keys_pass(&pull, &head, t.pr, &records);
-    let action = decide(&verdict, &comments, &head, keys);
+    let cols = key_cols(&pull, &head, t.pr, &records, |status| doctor_gate(&pull, status, t, root));
+    let action = decide(&verdict, &comments, &head, cols.keys);
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
         Verdict::Hold(h) => ("hold", h.clone()),
@@ -326,30 +334,148 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         hit.join(",")
     };
     format!(
-        "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} keys={}",
+        "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
+         keys={} ee={} market={} ee_url={} market_url={} gate={}",
         action.as_str(),
         t.pr,
-        if keys { "pass" } else { "hold" }
+        if cols.keys.pass { "pass" } else { "hold" },
+        cols.ee,
+        cols.market,
+        cols.ee_url,
+        cols.market_url,
+        cols.gate,
     )
 }
 
-/// Whether both trusted reviewer keys approve `head` of this PR (#16711):
-/// the ratification gate read off the PR's trusted comment records. A marker
-/// is bound to its PR by `block=<owner/name>#<N>`, so the PR record's own
-/// `base.repo.full_name` names it — never the `{owner}/{repo}` placeholder.
-/// Anything unreadable (no full name, a record without its identity fields)
-/// is no key: fail closed to the hold.
-fn keys_pass(pull: &Value, head: &str, pr: u64, trusted: &[Value]) -> bool {
+/// What the verb's line says about the reviewer keys at `head` of one PR
+/// (#16711, #16715).
+#[derive(Debug, PartialEq, Eq)]
+struct KeyCols {
+    keys: Keys,
+    ee: String,
+    market: String,
+    ee_url: String,
+    market_url: String,
+    gate: &'static str,
+}
+
+/// The keys' columns from the PR record and the trusted comment records.
+/// `pass` is whether both trusted reviewer keys approve `head` (#16711): the
+/// ratification gate ([`crate::role_runner::ratification_gate::evaluate_gate`])
+/// read off the status [`key_status`] resolves — the same resolution the
+/// `ratification-lane status` report prints. A marker is bound to its PR by
+/// `block=<owner/name>#<N>`, so the PR record's own `base.repo.full_name`
+/// names it — never the `{owner}/{repo}` placeholder. Anything unreadable
+/// (no full name, a record without its identity fields) is no key: fail
+/// closed to the hold, the verdicts shown as `unreadable`, nothing routed.
+///
+/// `request_changes` is whether the ee key's effective marker says
+/// `request-changes` at this head and `gate` — consulted only then, since
+/// only then does the author set bear on the decision — withheld nothing
+/// (#16715). The market key's verdict alone never routes.
+fn key_cols(
+    pull: &Value,
+    head: &str,
+    pr: u64,
+    trusted: &[Value],
+    gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
+) -> KeyCols {
     use crate::role_runner::ratification_gate::evaluate_gate;
-    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
-    let Some(nwo) = pull.pointer("/base/repo/full_name").and_then(Value::as_str) else {
-        return false;
+    use crate::role_runner::ratification_lane::MarkerComment;
+    let status = key_status(pull, head, pr, trusted);
+    let pass = status.as_ref().is_some_and(|s| evaluate_gate(s).passes());
+    let readable = trusted
+        .iter()
+        .all(|r| MarkerComment::from_record(r).is_some());
+    let Some(status) = status.filter(|_| readable) else {
+        return KeyCols {
+            keys: Keys {
+                pass,
+                request_changes: false,
+            },
+            ee: "unreadable".into(),
+            market: "unreadable".into(),
+            ee_url: "-".into(),
+            market_url: "-".into(),
+            gate: "-",
+        };
     };
+    let col = |k: &KeyStatus| match &k.effective {
+        Some(m) => (m.verdict.clone().unwrap_or_else(|| "legacy".into()), m.url.clone()),
+        None => ("-".to_string(), "-".to_string()),
+    };
+    let (ee, ee_url) = col(&status.ee);
+    let (market, market_url) = col(&status.market);
+    let request_changes = ee == "request-changes";
+    let gate = if request_changes { gate(&status) } else { None };
+    KeyCols {
+        keys: Keys {
+            pass,
+            request_changes: request_changes && gate.is_none(),
+        },
+        ee,
+        market,
+        ee_url,
+        market_url,
+        gate: gate.map_or("-", Gate::as_str),
+    }
+}
+
+/// The resolved status of the reviewer keys at `head` of this PR: each key's
+/// effective trusted marker, from the records the verb already treats as
+/// trusted. `None` when the PR record names no repository to bind a marker
+/// to (#15870).
+fn key_status(pull: &Value, head: &str, pr: u64, trusted: &[Value]) -> Option<LaneStatus> {
+    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
+    let nwo = pull
+        .pointer("/base/repo/full_name")
+        .and_then(Value::as_str)?;
     let markers: Vec<MarkerComment> = trusted
         .iter()
         .filter_map(MarkerComment::from_record)
         .collect();
-    evaluate_gate(&resolve_status(head, nwo, pr, &markers)).passes()
+    Some(resolve_status(head, nwo, pr, &markers))
+}
+
+/// #16715: the gate on routing this head's ee `request-changes` to Doctor —
+/// the release decision's self-author and same-session checks (2am#388,
+/// 2am#378) over the PR's author set ([`author_set`]), which mirrors 2am's
+/// `resolve_authors`. Read only when the ee key rejected this head. Any
+/// unreadable input exits 3: an author set that cannot be read never routes
+/// a PR (2am's "refusing to certify non-authorship").
+fn doctor_gate(pull: &Value, status: &LaneStatus, t: &TargetArgs, root: &Path) -> Option<Gate> {
+    use crate::champion_hold::ratification::{author_set, design_refs, routing_gate, Commit};
+    let repo = t.repo();
+    let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
+    let login = |v: &Value, path: &str| v.pointer(path).and_then(Value::as_str).map(str::to_string);
+    let author = login(pull, "/user/login").unwrap_or_else(|| fail("author set"));
+    let body = pull.get("body").and_then(Value::as_str).unwrap_or("");
+    let path = format!("repos/{repo}/pulls/{}/commits", t.pr);
+    let out = read("champion_hold.ratify_commits", repo, &["api", &path, "--paginate"], root);
+    let listing = out.ok_output().unwrap_or_else(|| fail("author set"));
+    let commits: Vec<Commit> = parse_records(&listing.stdout)
+        .unwrap_or_else(|| fail("author set"))
+        .iter()
+        .map(|c| Commit {
+            author: login(c, "/author/login"),
+            committer: login(c, "/committer/login"),
+            message: c
+                .pointer("/commit/message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect();
+    let issue_authors: Vec<String> = design_refs(body)
+        .into_iter()
+        .map(|(r, n)| {
+            let r = r.as_deref().unwrap_or(repo);
+            TargetArgs::read_json(r, &format!("repos/{r}/issues/{n}"), root)
+                .and_then(|v| login(&v, "/user/login"))
+                .unwrap_or_else(|| fail("author set"))
+        })
+        .collect();
+    routing_gate(status, &author_set(&author, body, &commits, &issue_authors))
 }
 
 fn ratification_candidate(
@@ -647,11 +773,14 @@ mod calibration_io_tests {
 }
 
 #[cfg(test)]
-mod keys_pass_tests {
-    use super::keys_pass;
+mod key_cols_tests {
+    use super::{key_cols, KeyCols};
+    use crate::champion_hold::ratification::Gate;
+    use crate::role_runner::ratification_lane::LaneStatus;
     use serde_json::{json, Value};
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const NO_GATE: fn(&LaneStatus) -> Option<Gate> = |_| None;
 
     fn pull() -> Value {
         json!({"head": {"sha": HEAD}, "base": {"repo": {"full_name": "o/r"}}})
@@ -670,6 +799,10 @@ mod keys_pass_tests {
         })
     }
 
+    fn cols(trusted: &[Value], gate: fn(&LaneStatus) -> Option<Gate>) -> KeyCols {
+        key_cols(&pull(), HEAD, 7, trusted, gate)
+    }
+
     /// #16711: the verb's `keys=` reads both approving keys at this head and
     /// this PR, from the records it already treats as trusted.
     #[test]
@@ -678,17 +811,85 @@ mod keys_pass_tests {
             rec(1, "ee", "approve", HEAD, "o/r#7"),
             rec(2, "market", "competitive", HEAD, "o/r#7"),
         ];
-        assert!(keys_pass(&pull(), HEAD, 7, &both));
-        // One key missing, or negative.
-        assert!(!keys_pass(&pull(), HEAD, 7, &both[..1]));
+        assert!(cols(&both, NO_GATE).keys.pass);
+        // One key missing, or negative: held, and the notice shows what each key said.
+        assert!(!cols(&both[..1], NO_GATE).keys.pass);
         let negative = [both[0].clone(), rec(2, "market", "escalate", HEAD, "o/r#7")];
-        assert!(!keys_pass(&pull(), HEAD, 7, &negative));
+        let c = cols(&negative, NO_GATE);
+        assert!(!c.keys.pass && !c.keys.request_changes);
+        assert_eq!(
+            (c.ee.as_str(), c.market.as_str(), c.market_url.as_str()),
+            ("approve", "escalate", "https://example/o/r/pull/7#issuecomment-2")
+        );
         // A changed head: the keys name the old one.
         let moved = "f".repeat(40);
-        assert!(!keys_pass(&pull(), &moved, 7, &both));
+        assert!(!key_cols(&pull(), &moved, 7, &both, NO_GATE).keys.pass);
         // Another PR's keys do not carry over.
-        assert!(!keys_pass(&pull(), HEAD, 8, &both));
+        assert!(!key_cols(&pull(), HEAD, 8, &both, NO_GATE).keys.pass);
         // No repo name on the PR record: fail closed.
-        assert!(!keys_pass(&json!({}), HEAD, 7, &both));
+        assert!(!key_cols(&json!({}), HEAD, 7, &both, NO_GATE).keys.pass);
+    }
+
+    /// #16715: only the ee key's effective, trusted `request-changes` at this
+    /// head routes the PR, and only when the gate withholds nothing. (An
+    /// untrusted marker never reaches `key_cols`: the listing it reads is
+    /// trust-filtered.)
+    #[test]
+    fn an_ee_request_changes_at_this_head_is_routed_unless_a_gate_withholds_it() {
+        let rejected = [rec(1, "ee", "request-changes", HEAD, "o/r#7")];
+        let c = cols(&rejected, NO_GATE);
+        assert!(c.keys.request_changes && !c.keys.pass);
+        assert_eq!(
+            (
+                c.ee.as_str(),
+                c.ee_url.as_str(),
+                c.market.as_str(),
+                c.market_url.as_str(),
+                c.gate
+            ),
+            ("request-changes", "https://example/o/r/pull/7#issuecomment-1", "-", "-", "-")
+        );
+        // A gate withholds it: held for the operator, the gate named.
+        let c = cols(&rejected, |_| Some(Gate::SelfAuthor));
+        assert!(!c.keys.request_changes);
+        assert_eq!(c.gate, "self-author");
+        // The market key's verdict alone is the operator's.
+        let market_only = [rec(1, "market", "uncompetitive", HEAD, "o/r#7")];
+        assert!(!cols(&market_only, NO_GATE).keys.request_changes);
+        // Stale (an older head), another PR's, or superseded by a newer
+        // approve: not this head's ee verdict.
+        let moved = "f".repeat(40);
+        assert!(
+            !key_cols(&pull(), &moved, 7, &rejected, NO_GATE)
+                .keys
+                .request_changes
+        );
+        assert!(
+            !key_cols(&pull(), HEAD, 8, &rejected, NO_GATE)
+                .keys
+                .request_changes
+        );
+        let newer = [rejected[0].clone(), rec(2, "ee", "approve", HEAD, "o/r#7")];
+        let c = cols(&newer, NO_GATE);
+        assert!(!c.keys.request_changes);
+        assert_eq!(c.ee, "approve");
+        // The gate is read only for a rejection at this head.
+        let mut consulted = false;
+        let c = key_cols(&pull(), HEAD, 7, &market_only, |_| {
+            consulted = true;
+            None
+        });
+        assert!(!consulted);
+        assert_eq!(c.gate, "-");
+        // A trusted record without its identity: no verdict is claimed and
+        // nothing routes.
+        let mut blind = rec(1, "ee", "request-changes", HEAD, "o/r#7");
+        blind.as_object_mut().unwrap().remove("html_url");
+        let c = cols(&[blind], NO_GATE);
+        assert!(!c.keys.request_changes && !c.keys.pass);
+        assert_eq!(
+            (c.ee.as_str(), c.market.as_str(), c.ee_url.as_str()),
+            ("unreadable", "unreadable", "-")
+        );
     }
 }

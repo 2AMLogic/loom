@@ -78,6 +78,74 @@ operator's control moves after the merge: a 24-hour veto from the forge's
 merge timestamp, exercised by revert or by reopening the decision
 ([`ratification-lane.md` § The post-merge veto](ratification-lane.md#the-post-merge-veto)).
 
+## The ee key's rejection goes to Doctor (#16715)
+
+Two gaps in how a held ratification PR reached the operator, both in the
+`hold` notice of `champion-ratification-hold.md`. It said the PR was held
+because merging ratifies, and how to release it, but not **what the two keys
+found**: an operator had to open the `RATIFY-KEY` markers by hand, and a PR
+whose ee key said `request-changes` looked exactly like one whose keys both
+approved. And nothing ran the release decision: 2am's
+`scripts/ratify-key.sh release` (2AMLogic/2am#9225) had learned to route an ee
+`request-changes` to Doctor — `loom:changes-requested` on, `loom:pr` and
+`loom:blocked` off, one comment linking the ee review — but only when
+something ran it, and nothing did. Such a PR stayed held for an operator who
+could not release it (the keys do not approve), in a queue Doctor never lists.
+
+### What changed
+
+- **The notice shows the verdicts.** The verb
+  (`loom-daemon champion-hold ratification`) already read the trusted
+  comments to decide `keys=pass`; it now reports each key's effective verdict
+  and review link at the head (`ee=`, `market=`, `ee_url=`, `market_url=`)
+  from the same `resolve_status` the `ratification-lane status` report
+  prints, and the hold notice renders them as a table with the decision for
+  that head. `-` is not posted; `legacy` is a marker that carries no verdict;
+  `unreadable` is a trusted record the verb could not identify — shown as
+  that, never as "not posted".
+- **An ee `request-changes` is routed, on the tick that sees it.** The verb
+  answers `action=doctor` when the ee key's effective trusted marker at the
+  **current head** says `request-changes` — instead of `hold` on a first
+  tick and, crucially, instead of `stands` on a repeat one: a review can
+  land after the hold notice, and the `stands` branch would have re-parked
+  the PR forever. The tick makes one `gh pr edit` (`loom:changes-requested`
+  on, `loom:pr` off, `loom:blocked` off only when the other-holds read
+  succeeded and said none stands) and posts one comment linking the ee
+  review.
+- **Idempotent per head.** The routing notice opens with the ordinary
+  `ratification-release-respected` marker and carries
+  `<!-- champion:ratification-doctor head=<sha> -->` on a line of its own —
+  the #16711 shape, for the same reason: every reader of the released state
+  (`standing_hold`, the merge-queue clear gate, Doctor's and the digest's
+  selectors) already ends the hold's episode on that marker, so none had to
+  learn a new one. Only `episode` reads the doctor line, to answer `routed`
+  — quiet, but **not** `none` — on a repeat tick at that head: nothing may
+  merge a head the ee key rejected. A moved head re-arms with a fresh hold
+  for the keys to review. A failed label edit posts no comment, so a retry
+  repeats the whole handoff rather than half of it.
+- **The release decision's gates are kept.** 2am's `release` never routes on
+  a key that does not count, and neither does the verb: a reviewer session in
+  the PR's author set (2am#388 — the PR author, `Design-Author:` trailers,
+  commit authors and committers, `Co-authored-by:` noreply logins, the
+  authors of the issues the body closes or ratifies) or two keys from one
+  session (2am#378) withholds the routing (`gate=self-author`,
+  `gate=same-session`): the PR stays held for the operator and the notice
+  says why. The author set is read only when the ee key rejected the head;
+  an unreadable one exits 3, so the tick defers and retries — 2am's
+  "refusing to certify non-authorship".
+- **Another hold sharing the label is protected.** A merge-risk or
+  critical-file hold on the same PR keeps `loom:blocked`: the comment still
+  links the ee review and says the findings are fixed under that hold, which
+  Doctor's held-PR rule (#11861) admits. An unreadable other-holds read
+  writes no comment and moves no label (#14307): the PR stays held and
+  reachable, and the next tick retries the handoff at the same head.
+
+Unchanged on purpose: a market `escalate` / `uncompetitive` under an
+approving ee key stays with the operator; `loom:operator` is never removed
+(2am#9225 left it alone — whether the routing should also drop it is an
+operator policy call); the inert park record in the PR body is not touched
+(every reader gates on `loom:blocked` before it reads the body).
+
 ## Why it is distinct from the critical-file hold
 
 Same shape (`loom:blocked` + reason-only park record + marker comments, so the

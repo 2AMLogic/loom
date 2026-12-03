@@ -323,7 +323,7 @@ fn a_record_requiring_the_reviewer_keys_before_its_merge_is_held() {
     ] {
         let verdict = scan(&[file(path, "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
-        assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold, "{body}");
     }
 }
 
@@ -342,7 +342,7 @@ fn soft_wrapping_does_not_change_the_verdict() {
             let body = soft_wrapped(policy, width);
             let verdict = scan(&[file(path, "added", Some(&body))], &cfg);
             assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
-            assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{body}");
+            assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold, "{body}");
         }
     }
 }
@@ -361,7 +361,7 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
     ] {
         let verdict = scan(&[file("spec/decision-records/DR-0009.md", "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Clear, "{body}");
-        assert_eq!(decide(&verdict, &[], HEAD, false), Action::None, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None, "{body}");
     }
 }
 
@@ -399,7 +399,7 @@ fn the_reviewer_pair_spellings_that_hold() {
     ] {
         let verdict = scan_pair(&pair_record(phrase));
         assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{phrase}");
-        assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold, "{phrase}");
     }
 }
 
@@ -408,7 +408,7 @@ fn an_ordinary_review_request_is_not_the_reviewer_pair() {
     for phrase in ["two reviews", "two code reviews"] {
         let verdict = scan_pair(&pair_record(phrase));
         assert_eq!(verdict, Verdict::Clear, "{phrase}");
-        assert_eq!(decide(&verdict, &[], HEAD, false), Action::None, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None, "{phrase}");
     }
 }
 
@@ -448,7 +448,7 @@ fn a_trusted_persons_comment_releases_the_hold() {
     let c = [hold_note(HEAD), Comment::new("rjwalters", RELEASE)];
     assert!(release_due(&c));
     assert_eq!(
-        decide(&Verdict::Hold(vec!["spec/a.md".into()]), &c, HEAD, false),
+        decide(&Verdict::Hold(vec!["spec/a.md".into()]), &c, HEAD, Keys::NONE),
         Action::Release
     );
     // Leading courtesy and mention are tolerated.
@@ -464,7 +464,7 @@ fn a_bot_or_champion_comment_does_not_release_it() {
     ] {
         let c = [hold_note(HEAD), who];
         assert!(!release_due(&c));
-        assert_eq!(decide(&verdict, &c, HEAD, false), Action::Stands);
+        assert_eq!(decide(&verdict, &c, HEAD, Keys::NONE), Action::Stands);
     }
     // Champion's own markers are never a person's release, whoever posts them.
     let own = Comment::new("rjwalters", &format!("<!-- champion:note -->\n{RELEASE}"));
@@ -501,17 +501,17 @@ fn a_hand_removed_label_is_not_a_release() {
     // comment, whatever the label state, the answer is "stands" (the tick
     // re-asserts `loom:blocked`).
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
-    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, false), Action::Stands);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, Keys::NONE), Action::Stands);
 }
 
 #[test]
 fn the_state_machine_walks_hold_release_rearm_clear() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
     // Fresh.
-    assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold);
+    assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
     // A quote of the marker is prose, not state.
     let quote = Comment::new("x", &format!("see {HOLD_MARKER}"));
-    assert_eq!(decide(&verdict, &[quote], HEAD, false), Action::Hold);
+    assert_eq!(decide(&verdict, &[quote], HEAD, Keys::NONE), Action::Hold);
     // Released at this head: nothing more, and the merge may proceed.
     let released = Comment::new(
         "fleet[bot]",
@@ -528,14 +528,17 @@ fn the_state_machine_walks_hold_release_rearm_clear() {
             head: Some(HEAD.into())
         }
     );
-    assert_eq!(decide(&verdict, &c, HEAD, false), Action::None);
+    assert_eq!(decide(&verdict, &c, HEAD, Keys::NONE), Action::None);
     // A push after the release that still declares it re-arms.
-    assert_eq!(decide(&verdict, &c, "def5678", false), Action::Hold);
+    assert_eq!(decide(&verdict, &c, "def5678", Keys::NONE), Action::Hold);
     // The head stopped declaring it: close the episode, once.
-    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, false), Action::Clear);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, Keys::NONE), Action::Clear);
     let cleared = Comment::new("fleet[bot]", CLEARED_MARKER);
-    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD), cleared], HEAD, false), Action::None);
-    assert_eq!(decide(&Verdict::Clear, &[], HEAD, false), Action::None);
+    assert_eq!(
+        decide(&Verdict::Clear, &[hold_note(HEAD), cleared], HEAD, Keys::NONE),
+        Action::None
+    );
+    assert_eq!(decide(&Verdict::Clear, &[], HEAD, Keys::NONE), Action::None);
 }
 
 /// #14833: `stands` is same-head only. A Doctor push that still declares
@@ -548,16 +551,16 @@ fn a_hold_at_an_older_head_re_arms_with_a_fresh_notice() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
     let moved = "def5678def5678def5678def5678def5678";
     let c = [hold_note(HEAD)];
-    assert_eq!(decide(&verdict, &c, HEAD, false), Action::Stands);
-    assert_eq!(decide(&verdict, &c, moved, false), Action::Hold);
+    assert_eq!(decide(&verdict, &c, HEAD, Keys::NONE), Action::Stands);
+    assert_eq!(decide(&verdict, &c, moved, Keys::NONE), Action::Hold);
     // A legacy notice with no recorded head cannot prove the head either:
     // re-arm once so the fresh notice records it.
     let legacy = Comment::new("fleet[bot]", HOLD_MARKER);
-    assert_eq!(decide(&verdict, &[legacy], HEAD, false), Action::Hold);
+    assert_eq!(decide(&verdict, &[legacy], HEAD, Keys::NONE), Action::Hold);
     // Once the re-arm's notice lands at the new head, a repeat tick is quiet
     // — exactly one notice per held head.
     let c2 = [hold_note(HEAD), hold_note(moved)];
-    assert_eq!(decide(&verdict, &c2, moved, false), Action::Stands);
+    assert_eq!(decide(&verdict, &c2, moved, Keys::NONE), Action::Stands);
 }
 
 #[test]
@@ -565,8 +568,8 @@ fn an_unreadable_candidate_never_merges_and_never_drops_a_hold() {
     let unreadable = Verdict::Unreadable(vec!["spec/a.md".into()]);
     // Unreachable from the CLI (#13932 fails closed first); if one arrives
     // anyway it opens or keeps a hold, never a silent pass.
-    assert_eq!(decide(&unreadable, &[], HEAD, false), Action::Hold);
-    assert_eq!(decide(&unreadable, &[hold_note(HEAD)], HEAD, false), Action::Stands);
+    assert_eq!(decide(&unreadable, &[], HEAD, Keys::NONE), Action::Hold);
+    assert_eq!(decide(&unreadable, &[hold_note(HEAD)], HEAD, Keys::NONE), Action::Stands);
 }
 
 /// #13932: a candidate whose head content could not be read is named by
@@ -619,10 +622,10 @@ fn readable_removed_and_non_candidates_leave_the_unreadable_list_empty() {
 fn two_approving_keys_at_this_head_release_without_the_operator() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
     // A new PR: no hold is ever posted; the keys' release is recorded.
-    assert_eq!(decide(&verdict, &[], HEAD, true), Action::Keys);
+    assert_eq!(decide(&verdict, &[], HEAD, Keys::PASS), Action::Keys);
     // An already-held PR at this head, and one held at an older head.
-    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, true), Action::Keys);
-    assert_eq!(decide(&verdict, &[hold_note("def5678")], HEAD, true), Action::Keys);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, Keys::PASS), Action::Keys);
+    assert_eq!(decide(&verdict, &[hold_note("def5678")], HEAD, Keys::PASS), Action::Keys);
     // The recorded release is the ordinary released state at this head: the
     // next tick is quiet and the merge may proceed.
     let keys_note = Comment::new(
@@ -638,7 +641,7 @@ fn two_approving_keys_at_this_head_release_without_the_operator() {
             head: Some(HEAD.into())
         }
     );
-    assert_eq!(decide(&verdict, &c, HEAD, true), Action::None);
+    assert_eq!(decide(&verdict, &c, HEAD, Keys::PASS), Action::None);
     assert!(crate::champion_hold::standing_hold(&[c[0].body.clone(), c[1].body.clone()]).is_none());
     // Overlapping holds: the keys release only the ratification hold. A
     // standing merge-risk or critical-file hold (e.g. a permission increase)
@@ -652,7 +655,7 @@ fn two_approving_keys_at_this_head_release_without_the_operator() {
     }
     // A person's pending release is still recorded as theirs.
     let c = [hold_note(HEAD), Comment::new("rjwalters", RELEASE)];
-    assert_eq!(decide(&verdict, &c, HEAD, true), Action::Release);
+    assert_eq!(decide(&verdict, &c, HEAD, Keys::PASS), Action::Release);
     assert_eq!(Action::Keys.as_str(), "keys");
 }
 
@@ -664,18 +667,217 @@ fn two_approving_keys_at_this_head_release_without_the_operator() {
 #[test]
 fn keys_that_do_not_pass_at_this_head_still_hold() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
-    assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold);
-    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, false), Action::Stands);
+    assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, Keys::NONE), Action::Stands);
     // Released by the keys at an older head, pushed since: re-arm.
     let keys_note = Comment::new(
         "fleet[bot]",
         &format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n{KEYS_LINE} head={HEAD} -->"),
     );
-    assert_eq!(decide(&verdict, &[hold_note(HEAD), keys_note], "def5678", false), Action::Hold);
+    assert_eq!(
+        decide(&verdict, &[hold_note(HEAD), keys_note], "def5678", Keys::NONE),
+        Action::Hold
+    );
     // An unreadable candidate never passes on keys.
     let unreadable = Verdict::Unreadable(vec!["spec/a.md".into()]);
-    assert_eq!(decide(&unreadable, &[], HEAD, true), Action::Hold);
+    assert_eq!(decide(&unreadable, &[], HEAD, Keys::PASS), Action::Hold);
     // A clear verdict is unaffected by keys.
-    assert_eq!(decide(&Verdict::Clear, &[], HEAD, true), Action::None);
-    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, true), Action::Clear);
+    assert_eq!(decide(&Verdict::Clear, &[], HEAD, Keys::PASS), Action::None);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, Keys::PASS), Action::Clear);
+}
+
+fn routed_note(head: &str) -> Comment {
+    Comment::new(
+        "fleet[bot]",
+        &format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={head} -->\n{DOCTOR_LINE} head={head} -->"),
+    )
+}
+
+/// #16715: the ee key's `request-changes` at this head routes the PR to
+/// Doctor — from a never-held PR, from a released one, and from one already
+/// held at this very head (the late review: the hold notice went out while
+/// the ee key was pending). A person's pending release and a clear verdict
+/// still win, exactly as over the keys' release.
+#[test]
+fn an_ee_request_changes_at_this_head_goes_to_doctor() {
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    let doctor = Keys {
+        pass: false,
+        request_changes: true,
+    };
+    assert_eq!(decide(&verdict, &[], HEAD, doctor), Action::Doctor);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, doctor), Action::Doctor);
+    assert_eq!(decide(&verdict, &[hold_note("def5678")], HEAD, doctor), Action::Doctor);
+    assert_eq!(
+        decide(&verdict, &[Comment::new("fleet[bot]", RELEASED_MARKER)], HEAD, doctor),
+        Action::Doctor
+    );
+    // A person's release is still recorded as theirs.
+    let c = [hold_note(HEAD), Comment::new("rjwalters", RELEASE)];
+    assert_eq!(decide(&verdict, &c, HEAD, doctor), Action::Release);
+    // A head that no longer declares it is cleared; the rejection is moot.
+    assert_eq!(decide(&Verdict::Clear, &[], HEAD, doctor), Action::None);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, doctor), Action::Clear);
+    assert_eq!(Action::Doctor.as_str(), "doctor");
+}
+
+/// #16715: the routing notice is a released marker carrying the doctor line.
+/// At the head it records, a repeat tick is quiet and stops the pass — never
+/// `None`, which would let the other criteria merge a head the ee key
+/// rejected; a moved head re-arms with a fresh hold for the keys to review.
+/// `standing_hold` ends the ratification episode on it, so with a merge-risk
+/// hold standing that is the hold that remains.
+#[test]
+fn a_routed_head_stays_doctors_and_a_moved_head_re_arms() {
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    fn one(c: &Comment) -> &[Comment] {
+        std::slice::from_ref(c)
+    }
+    let routed = routed_note(HEAD);
+    assert_eq!(
+        episode(one(&routed)),
+        Episode::Routed {
+            head: Some(HEAD.into()),
+        }
+    );
+    assert_eq!(decide(&verdict, one(&routed), HEAD, Keys::NONE), Action::Routed);
+    // The keys at the moved head name the old one: a fresh hold, no routing.
+    assert_eq!(decide(&verdict, one(&routed), "def5678", Keys::NONE), Action::Hold);
+    let thread = [
+        crate::champion_hold::MERGE_RISK_HOLD_MARKER.to_string(),
+        hold_note(HEAD).body,
+        routed.body,
+    ];
+    assert_eq!(
+        crate::champion_hold::standing_hold(&thread),
+        Some(crate::champion_hold::HoldKind::MergeRisk)
+    );
+    // Without the doctor line the same notice is a plain release, and a
+    // notice that merely quotes the line in prose is too (#5371).
+    let released = Comment::new(
+        "fleet[bot]",
+        &format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->"),
+    );
+    assert_eq!(decide(&verdict, one(&released), HEAD, Keys::NONE), Action::None);
+    assert_eq!(
+        episode(one(&released)),
+        Episode::Released {
+            head: Some(HEAD.into())
+        }
+    );
+    let quoted = Comment::new(
+        "fleet[bot]",
+        &format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\nSee `{DOCTOR_LINE} head={HEAD} -->` above."
+        ),
+    );
+    assert_eq!(
+        episode(one(&quoted)),
+        Episode::Released {
+            head: Some(HEAD.into())
+        }
+    );
+    assert_eq!(decide(&verdict, one(&quoted), HEAD, Keys::NONE), Action::None);
+    assert_eq!(Action::Routed.as_str(), "routed");
+}
+
+/// #16715: the author set is 2am's "WHO COUNTS AS AN AUTHOR", login for
+/// login, and the design references it reads from a PR body are the closing
+/// ones only.
+#[test]
+fn the_author_set_is_who_counts_as_an_author() {
+    assert_eq!(norm_login(" @Example-Org-Builder[bot] "), "example-org-builder[bot]");
+    assert_eq!(norm_login(""), "");
+    let body = "Closes #12 and fixes other/repo#34; Ratification of #56.\nPart of #99 is not a design ref.\n\nDesign-Authors: @Frank, gina;HANK\nDesign-Author: idle";
+    assert_eq!(design_refs(body), vec![(None, 12), (Some("other/repo".into()), 34), (None, 56)]);
+    assert_eq!(design_authors(body), ["frank", "gina", "hank", "idle"]);
+    let commits = [
+        Commit {
+            author: Some("Alice[bot]".into()),
+            committer: Some("web-flow".into()),
+            message: "feat: x\n\nCo-authored-by: Bob <bob@users.noreply.github.com>\n\
+                      Co-authored-by: Carol <123456+carol@users.noreply.github.com>\n\
+                      Co-authored-by: Dave <dave@example.com>"
+                .into(),
+        },
+        Commit::default(),
+    ];
+    let set = author_set("@PR-Author", body, &commits, &["issue-author".into(), "null".into()]);
+    let expected: BTreeSet<String> = [
+        "pr-author",
+        "frank",
+        "gina",
+        "hank",
+        "idle",
+        "alice[bot]",
+        "web-flow",
+        "bob",
+        "carol",
+        "issue-author",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(set, expected);
+}
+
+/// #16715: the routing gate is the release decision's two checks, in 2am's
+/// order. The lane's own markers name a role per key, so they are never an
+/// author of the PR and never one session; a hand-applied key is both at
+/// once only when its reviewer says so.
+#[test]
+fn the_routing_gate_mirrors_the_release_decision_checks() {
+    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink};
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let link = |reviewer: &str| MarkerLink {
+        comment_id: 1,
+        created_at: at,
+        url: "https://example/pull/7#issuecomment-1".into(),
+        format: MarkerFormat::RatifyKey,
+        verdict: Some("request-changes".into()),
+        reviewer: Some(reviewer.into()),
+    };
+    let status = |ee: Option<MarkerLink>, market: Option<MarkerLink>| LaneStatus {
+        head_sha: HEAD.into(),
+        ee: KeyStatus {
+            key: Key::Ee,
+            effective: ee,
+            superseded: Vec::new(),
+        },
+        market: KeyStatus {
+            key: Key::Market,
+            effective: market,
+            superseded: Vec::new(),
+        },
+    };
+    let (alice, nobody): (BTreeSet<String>, BTreeSet<String>) =
+        (["alice"].into_iter().map(str::to_string).collect(), BTreeSet::new());
+    // The lane's markers: a role per key.
+    let lane = status(Some(link("ratification-ee")), Some(link("ratification-market")));
+    assert_eq!(routing_gate(&lane, &alice), None);
+    // The ee verdict alone decides the routing; a missing market key adds no gate.
+    assert_eq!(routing_gate(&status(Some(link("ratification-ee")), None), &alice), None);
+    // A reviewer in the author set withholds it — either key (2am#388), login case and `@` aside.
+    assert_eq!(
+        routing_gate(&status(Some(link("Alice")), Some(link("ratification-market"))), &alice),
+        Some(Gate::SelfAuthor)
+    );
+    assert_eq!(
+        routing_gate(&status(Some(link("ratification-ee")), Some(link("@ALICE"))), &alice),
+        Some(Gate::SelfAuthor)
+    );
+    // Both keys from one session withholds it (2am#378), when neither is an author.
+    assert_eq!(
+        routing_gate(&status(Some(link("session-x")), Some(link("Session-X"))), &nobody),
+        Some(Gate::SameSession)
+    );
+    // Self-author is checked first, as in `release`.
+    assert_eq!(
+        routing_gate(&status(Some(link("alice")), Some(link("alice"))), &alice),
+        Some(Gate::SelfAuthor)
+    );
+    assert_eq!(Gate::SelfAuthor.as_str(), "self-author");
+    assert_eq!(Gate::SameSession.as_str(), "same-session");
 }

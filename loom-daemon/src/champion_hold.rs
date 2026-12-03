@@ -90,11 +90,13 @@ impl HoldKind {
 ///
 /// - Ratification (#12992): the latest of its three markers, as for the
 ///   critical-file hold. It is read first and never waived by a standing
-///   authorization class.
+///   authorization class. A person's release, the two approving keys (#16711)
+///   and the ee key's rejection routed to Doctor (#16715, a released marker
+///   with its doctor line) all end the episode on that same marker.
 ///
 /// A critical-file hold wins over merge-risk when both stand: it never
 /// auto-merges, so it is the stricter of the two. A ratification hold wins over
-/// both: only a person's release ends it.
+/// both: nothing but its own release ends it.
 #[must_use]
 pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
     let last = |pred: &dyn Fn(&str) -> bool| comments.iter().rposition(|c| pred(c.as_ref()));

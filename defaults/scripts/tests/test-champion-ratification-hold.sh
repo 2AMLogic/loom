@@ -8,7 +8,9 @@
 # the release rules and the state machine are unit-tested in
 # loom-daemon/src/champion_hold/ratification/tests.rs; this file pins the tick
 # side and the prompt wiring: every action's writes, fail-closed handling of a
-# failed verb, and that nothing in the hold consults a standing authorization.
+# failed verb, that nothing in the hold consults a standing authorization, and
+# (#16715) the key verdicts the notice shows and the ee request-changes handoff
+# to Doctor across three ticks at one SHA.
 #
 # Usage: ./.loom/scripts/tests/test-champion-ratification-hold.sh
 
@@ -51,8 +53,16 @@ cat >"$T/bin/gh" <<EOF
 #!/usr/bin/env bash
 S="$T"
 case "\$1 \$2" in
-  "pr edit")
-    if [ "\$4" = --add-label ]; then echo "LABEL+:\$5" >>"\$S/writes"; else echo "LABEL-:\$5" >>"\$S/writes"; fi ;;
+  "pr edit") # every label op of the one edit, in order
+    [ -e "\$S/edit_fail" ] && exit 1
+    shift 2
+    while [ \$# -gt 0 ]; do
+      case "\$1" in
+        --add-label) echo "LABEL+:\$2" >>"\$S/writes"; shift 2 ;;
+        --remove-label) echo "LABEL-:\$2" >>"\$S/writes"; shift 2 ;;
+        *) shift ;;
+      esac
+    done ;;
   "pr view") # run the tick's own --jq over the fixture comments, as gh does
     [ -e "\$S/read_fail" ] && exit 1
     [ -e "\$S/read_silent" ] && exit 0
@@ -80,8 +90,10 @@ EOF
 chmod +x "$T/bin/gh" "$T/bin/loom-daemon" "$T/w/.loom/scripts/"*.sh
 
 tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting order] [read mode: fail|silent]
-    if [[ "$1" == "-" ]]; then : >"$T/verb_out"; else
+    if [[ "$1" == "-" ]]; then : >"$T/verb_out"; elif [ "${BARE:-}" = 1 ]; then # a daemon older than #16715: no key columns
         echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold}" >"$T/verb_out"
+    else
+        echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold} ee=${EE:--} market=${MARKET:--} ee_url=${EE_URL:--} market_url=${MARKET_URL:--} gate=${GATE:--}" >"$T/verb_out"
     fi
     echo "$2" >"$T/verb_rc"
     jq -cn --arg m "${4:-}" '{comments: [($m | split(",") | map(select(. != "")) | .[] | {body: ("<!-- champion:" + . + " -->\nbody")})]}' >"$T/pr_json"
@@ -90,6 +102,7 @@ tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting 
       silent) : >"$T/read_silent"; rm -f "$T/read_fail" ;;
       *) rm -f "$T/read_fail" "$T/read_silent" ;;
     esac
+    rm -f "$T/edit_fail"; [ "${EDIT_FAIL:-}" = 1 ] && : >"$T/edit_fail"
     : >"$T/writes"; rm -f "$T/last_body"
     OUT=$(cd "$T/w" && env -u LOOM_DAEMON_BIN PATH="$T/bin:$PATH" bash -c 'source "$1"; echo "SKIP=${SKIP_REMAINING:-false}"' _ "$T/tick.sh" 2>&1)
     SKIP=$(sed -n 's/^SKIP=//p' <<<"$OUT")
@@ -154,6 +167,95 @@ KEYS=pass tick keys 0 - "" fail;  check "COMMENT:ratification-release-respected"
 # keys=hold with action hold or stands (pinned in ratification/tests.rs::decide).
 tick hold 0;  check "COMMENT:ratification-hold;$PARK" "$WRITES" "keys=hold: the hold opens as before"
 tick defer 0;   check "" "$WRITES" "defer: no writes"; check true "$SKIP" "defer: ends this PR's pass (no merge)"
+
+echo "--- #16715: the notice shows the key verdicts; an ee request-changes goes to Doctor ---"
+EE_URL=https://github.com/o/r/pull/4242#issuecomment-11
+MARKET_URL=https://github.com/o/r/pull/4242#issuecomment-12
+# Three ticks at one SHA. The first, with the ee key pending: the notice shows
+# both verdicts (or "not posted") and the decision for that head.
+tick hold 0
+check 1 "$(grep -c '^| EE | not posted | - |$' "$T/last_body" || true)" "hold: the notice's key table shows the ee key not posted"
+check 1 "$(grep -c '^| Market | not posted | - |$' "$T/last_body" || true)" "hold: the notice's key table shows the market key not posted"
+check 1 "$(grep -c 'held for the operator\*\* — waiting on the EE key' "$T/last_body" || true)" "hold: the notice names the decision for this head (waiting on the ee key)"
+check 1 "$(grep -c 'An EE `request-changes` on this head goes to Doctor' "$T/last_body" || true)" "hold: the notice says an ee request-changes goes to Doctor instead"
+check 1 "$(grep -cE '^- \*\*.+\*\*: ' "$T/last_body" || true)" "hold: the key table adds no '**kind**: reason' bullet (the digest reads the first)"
+EE=approve EE_URL=$EE_URL MARKET=escalate MARKET_URL=$MARKET_URL tick hold 0
+check 1 "$(grep -c "^| EE | \`approve\` | $EE_URL |\$" "$T/last_body" || true)" "hold: the ee key's verdict and review link are shown"
+check 1 "$(grep -c "^| Market | \`escalate\` | $MARKET_URL |\$" "$T/last_body" || true)" "hold: the market key's verdict and review link are shown"
+check 1 "$(grep -c 'the EE key said `approve` and the market key said `escalate`' "$T/last_body" || true)" "hold: ee approve + market escalate leaves the decision with the operator"
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "operator: ee approve + market escalate is held — nothing routed"
+EE=approve EE_URL=$EE_URL MARKET=uncompetitive MARKET_URL=- tick hold 0
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "operator: ee approve + market uncompetitive is held — nothing routed"
+check 1 "$(grep -c '^| Market | `uncompetitive` | - |$' "$T/last_body" || true)" "hold: a verdict without a review link still shows"
+EE=legacy EE_URL=$EE_URL tick hold 0
+check 1 "$(grep -c "^| EE | posted, but its marker is legacy and carries no verdict | $EE_URL |\$" "$T/last_body" || true)" "hold: a legacy marker is shown as one, not as a verdict"
+# A gate withholds the handoff: the hold stands and the notice says why.
+EE=request-changes EE_URL=$EE_URL GATE=self-author tick hold 0
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "gate: a self-authored ee key does not route — held for the operator"
+check 1 "$(grep -c '^| EE | `request-changes` | '"$EE_URL"' |$' "$T/last_body" || true)" "gate: the ee verdict is still shown"
+check 1 "$(grep -c 'its reviewer session is an author of this PR (2am#388), so Champion does not route it to Doctor' "$T/last_body" || true)" "gate: the notice names the self-author gate"
+EE=request-changes EE_URL=$EE_URL GATE=same-session tick hold 0
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "gate: two keys from one session do not route — held for the operator"
+check 1 "$(grep -c 'both keys name one session (2am#378), so Champion does not route it to Doctor' "$T/last_body" || true)" "gate: the notice names the same-session gate"
+# An unreadable key status is shown as that, never as "not posted"; a daemon
+# older than the columns prints none, which reads the same.
+EE=unreadable MARKET=unreadable GATE=- tick hold 0
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "unreadable keys: the PR is held as today, nothing routed"
+check 1 "$(grep -c '^| EE | unreadable | - |$' "$T/last_body" || true)" "unreadable keys: the notice says the ee status is unreadable"
+check 1 "$(grep -c 'the key status at this head is unreadable' "$T/last_body" || true)" "unreadable keys: the decision line says so"
+BARE=1 EE=approve MARKET=competitive tick hold 0; unset BARE
+check 1 "$(grep -c '^| Market | unreadable | - |$' "$T/last_body" || true)" "old daemon: a line without the key columns reads as unreadable, not as not posted"
+EE=request-changes EE_URL=$EE_URL tick - 3
+check "" "$WRITES" "defer: an unreadable verb routes nothing (exit 3)"; check true "$SKIP" "defer: still ends the pass"
+check 1 "$(grep -c 'key status unreadable' <<<"$OUT" || true)" "defer: the tick names the key status as unreadable"
+
+# Tick 2: the ee key's trusted request-changes lands on the already-held head.
+# One edit moves the verdict labels (loom:blocked off: no other hold), one
+# comment links the review, no re-park, and the merge pass stops.
+DOCTOR_W="LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;COMMENT:ratification-release-respected"
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "ratification-hold"
+check "$DOCTOR_W" "$WRITES" "doctor: one edit adds loom:changes-requested and removes loom:pr and loom:blocked; one comment; no re-park"
+check true "$SKIP" "doctor: ends this PR's pass"
+check "<!-- champion:ratification-release-respected -->" "$(sed -n 1p "$T/last_body")" "doctor: the routing notice opens with the released marker (every reader ends the episode on it)"
+check "<!-- champion:hold-state head=$HEAD_SHA -->" "$(sed -n 2p "$T/last_body")" "doctor: hold-state records this head"
+check "<!-- champion:ratification-doctor head=$HEAD_SHA -->" "$(sed -n 3p "$T/last_body")" "doctor: the doctor line keys the routing per head"
+check "<!-- loom:verdict-sha sha=$HEAD_SHA verdict=changes-requested -->" "$(sed -n 4p "$T/last_body")" "doctor: the verdict-sha marker lets the staleness guard judge the new verdict"
+check 1 "$(grep -c -- "$EE_URL" "$T/last_body" || true)" "doctor: the ee review is linked once"
+check 1 "$(grep -c 'Doctor owns the next step' "$T/last_body" || true)" "doctor: the notice says Doctor owns the next step"
+check 0 "$(grep -c 'clear the hold' "$T/last_body" || true)" "doctor: no operator release is asked for"
+# Tick 3: in Doctor's queue. A repeat tick at this head writes nothing more.
+EE=request-changes EE_URL=$EE_URL tick routed 0 - "ratification-hold,ratification-release-respected"
+check "" "$WRITES" "routed: a repeat tick at the routed head writes nothing — no duplicate notice, no re-park"
+check true "$SKIP" "routed: the pass still stops (nothing merges a head the ee key rejected)"
+# A rejection already present on the first tick hands off too: no hold notice.
+EE=request-changes EE_URL=$EE_URL tick doctor 0
+check "$DOCTOR_W" "$WRITES" "doctor: a rejection present on the first tick hands off — no hold notice, no park"
+check 0 "$(grep -c 'champion:ratification-hold -->' "$T/last_body" || true)" "doctor: no hold notice is posted"
+# A standing merge-risk or critical-file hold keeps the shared label: Doctor
+# fixes the findings under that hold (#11861), which still blocks merge.
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "merge-risk-hold"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;COMMENT:ratification-release-respected" "$WRITES" "doctor: loom:blocked stays while a merge-risk hold stands"
+check 1 "$(grep -c 'left `loom:blocked` on: another Champion hold' "$T/last_body" || true)" "doctor: the notice says the other hold still blocks merge"
+check 1 "$(grep -c -- "$EE_URL" "$T/last_body" || true)" "doctor: the ee review is linked under the standing hold too"
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "critical-file-hold"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;COMMENT:ratification-release-respected" "$WRITES" "doctor: loom:blocked stays while a critical-file hold stands"
+# An unreadable other-holds check (failed or empty) routes nothing: no label
+# edit, no comment, the PR kept held and reachable — and a successful retry
+# routes the same head.
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "" fail
+check "$PARK" "$WRITES" "doctor: a failed other-holds read routes nothing — kept held (park re-asserted), no comment"
+check true "$SKIP" "doctor: a failed other-holds read still ends the pass"
+check 1 "$(grep -c 'other-holds check is unreadable; kept held, handoff retried next tick' <<<"$OUT" || true)" "doctor: the retry is explained"
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "" silent
+check "$PARK" "$WRITES" "doctor: an empty other-holds read routes nothing"
+EE=request-changes EE_URL=$EE_URL tick doctor 0
+check "$DOCTOR_W" "$WRITES" "doctor: a successful retry routes the same head"
+# A failed label edit posts no comment: the marker is what makes the handoff
+# idempotent, so it must not land without the labels.
+EDIT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset EDIT_FAIL
+check "$PARK" "$WRITES" "doctor: a failed label edit posts no comment — kept held, retried next tick"
+check 1 "$(grep -c 'label edit failed; kept held, handoff retried next tick' <<<"$OUT" || true)" "doctor: the failed edit is reported"
+unset EE MARKET EE_URL MARKET_URL GATE
 
 echo "--- a failed verb fails closed ---"
 tick - 3;  check "" "$WRITES" "exit 3: no writes";  check true "$SKIP" "exit 3: no merge this pass"
