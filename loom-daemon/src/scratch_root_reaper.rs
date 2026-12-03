@@ -543,32 +543,10 @@ pub fn origin_url(worktree: &Path) -> Option<String> {
     }
 }
 
-/// `owner/repo` for a GitHub `origin` URL (`https://` or `ssh`/`scp` forms),
-/// or `None` for any other host/shape — a non-GitHub forge is unresolvable
-/// and the root is preserved, never removed on a guess.
-#[must_use]
-pub fn github_slug_from_url(url: &str, gh_host: &str) -> Option<String> {
-    let parsed;
-    let (host, path) = if let Some(rest) = url.strip_prefix("git@") {
-        rest.split_once(':')?
-    } else if url.starts_with("https://") || url.starts_with("ssh://") {
-        parsed = reqwest::Url::parse(url).ok()?;
-        // HTTPS parsing already folds its default port; SSH retains explicit :22.
-        if !matches!((parsed.scheme(), parsed.port()), ("https", None) | ("ssh", None | Some(22)))
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return None;
-        }
-        (parsed.host_str()?, parsed.path())
-    } else {
-        return None;
-    };
-    let path = path.trim_matches('/');
-    let slug = path.strip_suffix(".git").unwrap_or(path);
-    (host.eq_ignore_ascii_case(gh_host) && crate::forge_slug::valid_slug(slug))
-        .then(|| slug.to_owned())
-}
+/// The `owner/repo` for a GitHub `origin` URL, shared with every other
+/// strict GitHub remote parser (#16605); see
+/// [`crate::forge_slug::github_slug_from_url`].
+pub use crate::forge_slug::github_slug_from_url;
 
 /// Read the origin of this checkout only. Git would otherwise walk up to
 /// an enclosing repository when a registered checkout has disappeared.
