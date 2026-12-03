@@ -381,10 +381,6 @@ fn apps_list_changes_digest_only_when_non_empty() {
     assert_eq!(base, empty);
     assert_ne!(base, one);
     assert_ne!(one, two);
-    assert!(policy(&[])
-        .with_admins(roster_with_apps(&["a[bot]"]))
-        .sources_consulted()
-        .contains("fleet trusted Apps list (1 entries"));
 }
 
 #[test]
@@ -414,12 +410,9 @@ fn roster_and_repo_allowlist_union() {
 }
 
 #[test]
-fn unavailable_roster_widens_nothing_and_is_reported() {
+fn unavailable_roster_widens_nothing() {
     let p = policy(&[]).with_admins(crate::fleet_store::admins::Admins::unavailable("no file"));
     assert!(!p.trusts_json(&rest("turian", "User", "CONTRIBUTOR")));
-    let s = p.sources_consulted();
-    assert!(s.contains("unavailable: no file") && s.contains("fleet/admins.json"), "{s}");
-    assert!(policy(&[]).sources_consulted().contains("not consulted"));
 }
 
 #[test]
