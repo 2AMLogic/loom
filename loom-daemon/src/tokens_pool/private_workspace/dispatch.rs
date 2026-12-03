@@ -585,9 +585,7 @@ impl Selection {
                 }
                 other => other?,
             };
-            let AccountBinding::CodexHome { directory } = account.binding else {
-                unreachable!()
-            };
+            let AccountBinding::CodexHome { directory } = account.binding;
             match prepare(account.id.name.clone(), directory) {
                 Ok(selection) => return Ok(Some(selection)),
                 Err(error) => {
@@ -725,9 +723,7 @@ impl Selection {
     ) -> Result<Self> {
         let selected =
             crate::runtime_preference::codex_guard::select_shared(root, model, Some(role))?;
-        let crate::tokens_pool::AccountBinding::CodexHome { directory } = selected.binding else {
-            unreachable!()
-        };
+        let crate::tokens_pool::AccountBinding::CodexHome { directory } = selected.binding;
         Ok(Self {
             name: selected.id.name,
             profile: directory,

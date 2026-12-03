@@ -88,10 +88,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
             role.as_deref(),
             |_| true,
         )?;
-        let directory = match &selected.binding {
-            crate::tokens_pool::AccountBinding::CodexHome { directory } => directory,
-            _ => unreachable!("Codex selection returned a non-Codex binding"),
-        };
+        let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
         if export {
             println!("export CODEX_HOME={}", shell_quote(&directory.display().to_string()));
             println!(

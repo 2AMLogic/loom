@@ -6,7 +6,9 @@
 
 use super::test_support::{running, set, set_selector_docker, states, unavailable};
 use super::*;
-use crate::tokens_pool::account_registry::{select_account, AccountId, InventoryProvenance};
+use crate::tokens_pool::account_registry::{
+    select_codex_account_where, AccountId, InventoryProvenance,
+};
 use crate::tokens_pool::session_lifecycle::SESSION_MARKER_FILE;
 use crate::tokens_pool::CredentialKind;
 use serial_test::serial;
@@ -134,7 +136,7 @@ fn selection_prefers_a_live_session_account() {
     account(profiles.path(), "agent-2", true);
 
     let pick = || {
-        select_account(workspace.path(), AccountProvider::Codex, None)
+        select_codex_account_where(workspace.path(), None, |_| true)
             .unwrap()
             .id
             .name
@@ -249,7 +251,8 @@ esac"#;
         assert_eq!(calls(&log), "ps\ninspect\n", "one snapshot: one ps, one inspect");
     }
 
-    /// End to end through `select_account`, as `tokens select` runs it.
+    /// End to end through `select_codex_account_where`, as `tokens select`
+    /// reaches it via `codex_guard::select`.
     #[test]
     #[serial]
     fn tokens_select_picks_the_live_account_from_its_own_snapshot() {
@@ -265,7 +268,7 @@ esac"#;
         {
             let _seam = set_selector_docker(&docker, false);
             for _ in 0..3 {
-                let picked = select_account(workspace.path(), AccountProvider::Codex, None);
+                let picked = select_codex_account_where(workspace.path(), None, |_| true);
                 assert_eq!(picked.unwrap().id.name, "agent-2");
             }
         }
