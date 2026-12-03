@@ -11,7 +11,6 @@
 use super::prompt_calls::{self, CommandTree};
 use super::*;
 use crate::test_git_helpers::run as git;
-use std::time::Instant;
 
 fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
@@ -422,7 +421,15 @@ fn a_daemon_that_cannot_be_executed_is_broken_and_reported_once() {
 /// Hold `path` open for writing, so the kernel refuses to exec it (`ETXTBSY`),
 /// until a helper thread drops the descriptor `hold` from now. Returns when
 /// the hold began, to assert on afterwards.
-fn held_writer(path: &Path, hold: Duration) -> (Instant, std::thread::JoinHandle<()>) {
+///
+/// Linux only (#16623): that refusal is the kernel's to make. Linux makes it
+/// (`execve(2)`: `ETXTBSY`); XNU compiled its matching check out (`#if 0`
+/// around "Don't let it run if anyone had it open for writing" in
+/// `exec_check_permissions`, `bsd/kern/kern_exec.c`), so on macOS the exec is
+/// never refused and a test witnessing the wait has nothing to witness.
+#[cfg(target_os = "linux")]
+fn held_writer(path: &Path, hold: Duration) -> (std::time::Instant, std::thread::JoinHandle<()>) {
+    use std::time::Instant;
     let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     // Clock first: it must precede the releaser's `sleep` by construction, or
     // a late-scheduled parent could see less than `hold` elapse (#15074).
@@ -434,6 +441,9 @@ fn held_writer(path: &Path, hold: Duration) -> (Instant, std::thread::JoinHandle
     (started, releaser)
 }
 
+// Linux only, with `held_writer`: where the kernel never refuses the exec,
+// there is no wait to witness (#16623).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_daemon_still_open_for_writing_is_waited_for_not_broken_or_unknown() {
     // #15013: a sibling test thread's `fork` can hold a copy of the write fd
