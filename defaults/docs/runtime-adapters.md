@@ -2284,13 +2284,62 @@ resolution prints `outcome=delegate-to-claude` and exits 0 without launching.
 Exit codes: 0 artifact, 1 no artifact, 2 usage (Judge/Curator refused),
 75 no eligible runtime/seat, 78 config, 124 timeout. The `/loom:sweep`
 orchestrator calls it before Builder/Doctor Task dispatch only when it is a daemon-dispatched child
-(`LOOM_SWEEP_CLAIM_OWNED` / `--claim-owned`); an attended in-session sweep skips it (#15299); see
-`native-sweep.md` and `sweep-execution-model.md`.
+(`LOOM_SWEEP_CLAIM_OWNED` / `--claim-owned`); an attended in-session sweep skips it (#15299); see the installed sweep execution model in `.claude/commands/loom/sweep-execution-model.md`. A fully native sequential sweep executes all phases in the same worker session and never launches a second worker.
 
-Because a phase can outlast the Bash tool cap (120s default / 600s max), the
-orchestrator runs it as a background Bash process writing `exit` and
-`report.json` files and polls in-turn with bounded waits until the exit file
-exists; the recipe is in `native-sweep.md` "Waiting for `worker run`".
+Pass an explicit base at Builder worktree creation for a stacked child. Conflict stacking may choose a base at PR time when none was supplied. A helper refusal or unreadable pre-launch PR snapshot exits 78 before launching. An available Claude delegation and an artifact both return 0. Read the outcome to distinguish them.
+
+#### Waiting for `worker run` (long phases, #11285)
+
+A phase can outlast the Bash tool's 120s default / 600s maximum, so a direct
+foreground `worker run … --json` call cannot reliably return its report. Run it
+in the background and poll **in the same turn** until it exits. This is a Bash
+*process* the orchestrator awaits, not a background role subagent (still
+prohibited); never end the turn while it is pending (`sweep-execution-model.md`).
+
+Allocate a private result directory once with `mktemp -d`. Carry its printed absolute path as the literal `P` in every later shell call. Replace `N` below with the selected issue, or use the Doctor command with the selected PR. Launch with `run_in_background:true`. The
+wrapper records the pid of `worker run` itself (not a process group): `worker run`
+puts the worker in its **own** process group, so signalling the wrapper's group
+would miss it. Instead `worker run` owns the stop: on SIGTERM/SIGINT it forwards
+the signal to the worker's group, awaits it (SIGKILL after 15s), and exits 1 with
+outcome `interrupted`; a second signal kills the group at once.
+
+```bash
+P='/absolute/path/returned/by/mktemp'
+date +%s >"$P/start"
+# Start an isolated session and wait for the wrapper. macOS lacks GNU setsid.
+if command -v setsid >/dev/null 2>&1; then
+    launcher=(setsid -w)
+else
+    launcher=(python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)')
+fi
+"${launcher[@]}" bash -c 'echo $$ >"$1/wrapper"; loom-daemon worker run --role builder --issue N --json >"$1/report.json" 2>"$1/stderr.log" & echo $! >"$1/pid"; wait $!; echo $? >"$1/exit"' _ "$P"
+```
+
+Then repeat this foreground poll (~90s, under the tool cap) until it prints a
+code. Empty output means still running — poll again; never read it as success.
+Only the wrapper writes `exit`; the poll never does. If the wrapper dies or the
+deadline passes it signals `worker run` (TERM, then a second TERM after 20s) and
+prints only once that process — and with it the worker group — has exited. The
+deadline is `--timeout` (default 3600) + 600s for setup; raise `4200` for a
+custom `--timeout`:
+
+```bash
+P='/absolute/path/returned/by/mktemp'
+W=$(cat "$P/pid" 2>/dev/null); B=$(cat "$P/wrapper" 2>/dev/null)
+up() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null && [ "$(ps -o stat= -p "$1" | cut -c1)" != Z ]; }
+stop() { kill -TERM "$W" 2>/dev/null; for j in $(seq 20); do up "$W" || return 0; sleep 1; done; kill -TERM "$W" 2>/dev/null; for j in $(seq 10); do up "$W" || return 0; sleep 1; done; }
+for i in $(seq 9); do
+  [ -s "$P/exit" ] || [ -s "$P/stopped" ] && break
+  if [ $(( $(date +%s) - $(cat "$P/start") )) -gt 4200 ] || { [ -n "$B" ] && ! up "$B"; }; then
+    sleep 1; [ -s "$P/exit" ] && break
+    stop; up "$W" && continue; echo 1 >"$P/stopped"; break
+  fi
+  sleep 10
+done; cat "$P/exit" "$P/stopped" 2>/dev/null | head -n1
+```
+
+Read `$P/report.json` once a code prints: 0 artifact, 1 no artifact (also a
+stopped phase), 75 fall back to Claude, 78 config, 124 timeout.
 
 #### Usage attribution for `worker run` phases (issue #11360)
 

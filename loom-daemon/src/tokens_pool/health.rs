@@ -492,6 +492,13 @@ pub struct NoHealthyAccountError {
 
 impl std::fmt::Display for NoHealthyAccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.reasons.is_empty() {
+            return write!(
+                f,
+                "no healthy {:?} account is available (no eligible accounts)",
+                self.provider
+            );
+        }
         write!(
             f,
             "no healthy {:?} account is available: {}",

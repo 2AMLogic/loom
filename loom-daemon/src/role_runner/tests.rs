@@ -274,8 +274,28 @@ fn invoke_sets_loom_role_env_on_admitted_spawn() {
     invoke_sets_loom_role_env_on_admitted_spawn_body();
 }
 
+// The default-key `#[serial]` is kept on a no-arg `_body` (#9548): serial_test
+// keys are independent mutexes, so dropping it would un-serialize this against
+// every bare-`#[serial]` test that also clears `LOOM_RUNTIME*`.
 #[serial]
 fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
+    let (_dir, observed) =
+        admitted_spawn_recording(r#"printf '%s' "${LOOM_ROLE:-unset}" > "$OBSERVED""#);
+    assert_eq!(
+        observed, "curator",
+        "role_runner's admission-success spawn must carry LOOM_ROLE (issue #6507)"
+    );
+}
+
+/// Runs `invoke("curator", …)` through the real admission path described on
+/// `invoke_sets_loom_role_env_on_admitted_spawn` — `spawn_bin` unset, so
+/// `resolve_spawn_bin()` falls through to the on-disk
+/// `.loom/scripts/spawn-worker.sh` fixture and admission runs for real on the
+/// built-in `claude` runtime — with that fixture replaced by a `/bin/sh`
+/// script that runs `snippet` with `$OBSERVED` naming a file under the root.
+/// Returns the tempdir (the caller keeps it alive) and that file's content.
+/// Callers hold both the `loom_shared_tokens_dir_env` lock and the default `#[serial]` key.
+fn admitted_spawn_recording(snippet: &str) -> (tempfile::TempDir, String) {
     use std::os::unix::fs::PermissionsExt;
 
     let _env_guard = ClearedLoomRuntimeEnv::new();
@@ -302,13 +322,10 @@ fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
     let claude_adapter = root.join(".loom/scripts/spawn-claude.sh");
     fs::write(&claude_adapter, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&claude_adapter, fs::Permissions::from_mode(0o755)).unwrap();
-    let observed = root.join("observed-role");
+    let observed = root.join("observed");
     let worker = root.join(".loom/scripts/spawn-worker.sh");
-    fs::write(
-        &worker,
-        format!("#!/bin/sh\nprintf '%s' \"${{LOOM_ROLE:-unset}}\" > '{}'\n", observed.display()),
-    )
-    .unwrap();
+    fs::write(&worker, format!("#!/bin/sh\nOBSERVED='{}'\n{snippet}\n", observed.display()))
+        .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
 
     let ws = crate::write_scope_test_support::WritableRoot::register(std::path::Path::new(&root));
@@ -316,10 +333,83 @@ fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
         .with_gh_bin(ws.gh.clone())
         .with_timeout(Duration::from_secs(5));
     assert_eq!(runner.invoke("curator", "/loom:curator"), RoleTickOutcome::Success);
+    let content = fs::read_to_string(&observed).unwrap_or_default();
+    (dir, content)
+}
+
+/// Removes the two agent-step markers the primary-checkout mutation guard
+/// read before #16371 (`LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH`) from the test
+/// process's environment for its lifetime, restoring each on drop. A
+/// `Command` inherits its parent's environment, so a test run inside a
+/// dispatched sweep — which exports both — would otherwise read them in the
+/// child whatever the launch does or omits.
+struct ClearedStepMarkerEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl ClearedStepMarkerEnv {
+    fn new() -> Self {
+        Self(
+            ["LOOM_SWEEP_ID", "LOOM_WORKTREE_PATH"]
+                .iter()
+                .map(|key| {
+                    let prior = std::env::var_os(key);
+                    std::env::remove_var(key);
+                    (*key, prior)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for ClearedStepMarkerEnv {
+    fn drop(&mut self) {
+        for (key, prior) in self.0.drain(..) {
+            match prior {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// #16371: the primary-checkout mutation guard (`guard-destructive-generic.sh`)
+/// now reads `LOOM_WORKSPACE` as its third agent-step marker because THIS is
+/// the shape a role-runner tick has — started in the workspace root, which is
+/// the primary checkout, with `LOOM_WORKSPACE` exported and neither
+/// `LOOM_SWEEP_ID` nor `LOOM_WORKTREE_PATH`, the two markers it read before.
+/// That gap is why a ratification reviewer's `git fetch … :prN && git checkout
+/// prN` in the cwd it was given was allowed, and three fleet checkouts stayed
+/// parked on PR branches. Pins all three facts on the real admitted spawn, so
+/// a launch that drops the export, or a guard that goes back to the old pair,
+/// fails here rather than on a fleet host.
+#[test]
+#[serial(loom_shared_tokens_dir_env)]
+fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone() {
+    admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body();
+}
+
+// Same two-lock idiom as `invoke_sets_loom_role_env_on_admitted_spawn_body`.
+#[serial]
+fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body() {
+    let _markers = ClearedStepMarkerEnv::new();
+    let (dir, observed) = admitted_spawn_recording(
+        r#"{
+    printf 'LOOM_WORKSPACE=%s\n' "${LOOM_WORKSPACE:-unset}"
+    printf 'LOOM_SWEEP_ID=%s\n' "${LOOM_SWEEP_ID:-unset}"
+    printf 'LOOM_WORKTREE_PATH=%s\n' "${LOOM_WORKTREE_PATH:-unset}"
+    printf 'CWD=%s\n' "$(pwd -P)"
+} > "$OBSERVED""#,
+    );
+    let root = dir.path();
+    let physical = fs::canonicalize(root).unwrap();
+    let want = format!(
+        "LOOM_WORKSPACE={}\nLOOM_SWEEP_ID=unset\nLOOM_WORKTREE_PATH=unset\nCWD={}\n",
+        root.display(),
+        physical.display()
+    );
     assert_eq!(
-        fs::read_to_string(&observed).unwrap(),
-        "curator",
-        "role_runner's admission-success spawn must carry LOOM_ROLE (issue #6507)"
+        observed, want,
+        "a role tick must start in the workspace root with LOOM_WORKSPACE exported \
+         and no LOOM_SWEEP_ID / LOOM_WORKTREE_PATH (issue #16371)"
     );
 }
 

@@ -134,7 +134,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::script_helpers::log_filter::strip_ansi;
-use crate::sweep_registry::{self, SweepRegistryConfig};
+use crate::sweep_registry::{self, reaper::send_group_signal, SweepRegistryConfig};
 use crate::types::{RoleLastTick, RoleOnIdlePromotionStatus, RoleTickRecord};
 use crate::workspace_registry::{filter_missing_roots, WorkspaceRegistry};
 
@@ -1131,36 +1131,6 @@ fn terminate_timed_out(
             script.display()
         )),
     }
-}
-
-/// Send `sig` to the process GROUP led by `pgid` (mirrors
-/// `sweep_registry::send_group_signal` — duplicated here in miniature rather
-/// than exposed cross-module, since this module's only need is "best-effort
-/// tear down a timed-out invocation", not the full cancel-lifecycle
-/// bookkeeping `sweep_registry` owns). `pgid == 0` is rejected: `kill(0,
-/// sig)` would target the *daemon's own* group.
-#[cfg(unix)]
-fn send_group_signal(pgid: u32, sig: i32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let Ok(pgid_t): Result<i32, _> = pgid.try_into() else {
-        return false;
-    };
-    // SAFETY: kill(2) with a negative pid targets the process group; this is
-    // a documented POSIX signal-delivery call with no memory-safety concerns.
-    unsafe { extern_kill(-pgid_t, sig) == 0 }
-}
-
-#[cfg(not(unix))]
-fn send_group_signal(_pgid: u32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn extern_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Read the full contents of `path` (a role's own log file), for failure-
