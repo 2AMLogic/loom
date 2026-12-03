@@ -255,11 +255,6 @@ fn save(path: &Path, store: &RefusalStore) {
     let Ok(text) = serde_json::to_string(store) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ =
+        crate::fs_util::write_atomic(path, text.as_bytes(), crate::fs_util::AtomicOpts::default());
 }

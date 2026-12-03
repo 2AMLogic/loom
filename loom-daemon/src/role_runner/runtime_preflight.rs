@@ -582,7 +582,12 @@ fn codex_health_exhausted_reason(state: &CodexPoolState) -> String {
 /// test of it — depend on a tool that is a de-facto prerequisite of the whole
 /// `.loom/scripts/` surface anyway: a host missing `jq` cannot run a Loom
 /// spawn adapter at all, so the divergence is unreachable in practice.
-fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
+///
+/// `pub(crate)` since #15975: `worker_spawn` asks the same question to decide
+/// whether the Claude pool is the one an unpinned launch draws from, so the
+/// launcher's draw and the adapter's `tokens select --provider` read the
+/// manifest through one lookup.
+pub(crate) fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
     let file = format!("{runtime}.json");
     let beside_adapter = adapter
         .parent()

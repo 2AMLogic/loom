@@ -21,8 +21,8 @@ pub(crate) use group_drain::{GroupDrain, PendingGroupReap};
 pub const DEFAULT_REAPER_INTERVAL_SECS: u64 = 30;
 
 /// Environment variable for overriding the reaper interval. Naming follows
-/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_CLAIM_TTL_SECS`,
-/// `LOOM_WORKSPACE`, `LOOM_SOCKET_PATH`).
+/// the existing `LOOM_*` conventions in `main.rs` (e.g., `LOOM_WORKSPACE`,
+/// `LOOM_SOCKET_PATH`).
 pub const REAPER_INTERVAL_ENV: &str = "LOOM_SWEEP_REAPER_INTERVAL_SECS";
 
 /// Retention window after a sweep terminates before it is garbage-collected

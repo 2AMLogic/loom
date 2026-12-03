@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::repo_owned::{Ownership, OwnershipBoundary};
 use super::templates::{substitute_template_variables, LoomMetadata};
-use super::InitReport;
+use super::{is_linked_out, record_linked, InitReport};
 
 /// Template context for verification
 ///
@@ -99,6 +99,10 @@ pub fn merge_dir_with_report(
 ///
 /// A subdirectory is removed only once it is empty, so a preserved file keeps
 /// its parent directory alive.
+///
+/// A symlinked `dst` is left alone entirely (#16390): `read_dir` on it would
+/// enumerate the linked host install, and every removal below would unlink
+/// inside it.
 pub fn clean_managed_dir(
     src: &Path,
     dst: &Path,
@@ -106,7 +110,7 @@ pub fn clean_managed_dir(
     ownership: &OwnershipBoundary,
     report: &mut InitReport,
 ) -> io::Result<()> {
-    if !dst.exists() {
+    if !dst.exists() || is_linked_out(dst) {
         return Ok(());
     }
 
@@ -188,6 +192,13 @@ pub fn force_merge_dir_with_report_filtered(
 /// `preserve_custom` is set, every directory level is first scanned for
 /// files present in `dst` but not in `src`, which are recorded in
 /// `report.preserved` as custom files.
+///
+/// A symlinked `dst` — live or dangling — is never written through
+/// (#16390): `create_dir_all` and `copy` both follow directory links (or
+/// fail with `EEXIST` on a dangling one), which would install into the
+/// linked host install. The directory is recorded in `report.linked` once
+/// and the level is skipped; a linked subdirectory is caught at its own
+/// recursion level.
 fn sync_dir_with_report(
     src: &Path,
     dst: &Path,
@@ -197,6 +208,10 @@ fn sync_dir_with_report(
     preserve_custom: bool,
     skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
+    if is_linked_out(dst) {
+        record_linked(report, prefix);
+        return Ok(());
+    }
     fs::create_dir_all(dst)?;
 
     if preserve_custom {
@@ -271,6 +286,10 @@ fn sync_dir_with_report(
 /// If `template_ctx` is provided, source files containing template variables (`{{`)
 /// are substituted before comparison so that template-expanded installed files
 /// don't produce false-positive mismatches.
+///
+/// A symlinked `dst` directory is not verified (#16390): the copy step skipped
+/// it on purpose, so its content is the linked host install's, not ours to
+/// compare — and a dangling link is not a "missing" installation.
 pub fn verify_copied_files(
     src: &Path,
     dst: &Path,
@@ -278,7 +297,7 @@ pub fn verify_copied_files(
     report: &mut InitReport,
     template_ctx: Option<&TemplateContext>,
 ) {
-    if !src.exists() || !dst.exists() {
+    if !src.exists() || !dst.exists() || is_linked_out(dst) {
         return;
     }
 

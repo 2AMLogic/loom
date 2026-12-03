@@ -12,7 +12,7 @@ use super::*;
 use crate::forge_call_stats::{self, counters};
 use crate::forge_repo_facts::test_support::Env;
 use crate::types::ForgeCallCounts;
-use crate::worktree_ops::gh::{issue_closed_at_rest, issue_state_rest};
+use crate::worktree_ops::gh::issue_state_rest;
 
 const REPO: &str = "acme/w6-app";
 
@@ -283,7 +283,12 @@ fn failures_are_never_remembered() {
     run(&forge, || {
         forge.set("item_status", "404");
         got.push(format!("{:?}", issue_facts(&root, 5, "worktree.issue_state_rest")));
-        got.push(format!("{:?}", issue_closed_at_rest(&root, 5)));
+        got.push(format!(
+            "{:?}",
+            issue_facts(&root, 5, "worktree.issue_closed_at")
+                .ok()
+                .and_then(|f| f.closed_at)
+        ));
         forge.set("item_status", "500");
         got.push(issue_state_rest(&root, 5));
         got.push(issue_state_rest(&root, 5));
@@ -418,7 +423,12 @@ fn a_cooling_breaker_suppresses_every_item_read() {
             run(&forge, || {
                 got.push(format!("{:?}", issue_facts(&root, 7, "worktree.issue_state_rest")));
                 got.push(issue_state_rest(&root, 7));
-                got.push(format!("{:?}", issue_closed_at_rest(&root, 7)));
+                got.push(format!(
+                    "{:?}",
+                    issue_facts(&root, 7, "worktree.issue_closed_at")
+                        .ok()
+                        .and_then(|f| f.closed_at)
+                ));
                 got.push(format!("{:?}", pull_facts(&root, 7, "clean.pr_by_number_rest")));
             });
         });
