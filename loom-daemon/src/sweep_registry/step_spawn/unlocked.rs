@@ -178,6 +178,9 @@ impl SweepRegistry {
                 return Err(refuse(refusal));
             }
         };
+        if let Some(refusal) = super::excluded_runtime_refusal(request, &launch) {
+            return Err(refuse(refusal));
+        }
         // A Judge step whose head's CI still runs is refused here (#15972):
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.
@@ -205,7 +208,7 @@ impl SweepRegistry {
                 return Err(refuse(StepRefusal::new("claimed", format!("{e:#}"))));
             }
             (role != StepRole::Builder && !config.skip_label_flip)
-                .then(|| reg.step_claim_command(item, role, &sweep_id))
+                .then(|| reg.step_claim_command(item, role, &sweep_id, launch.runtime()))
         };
         let mut claim = None;
         if let Some(cmd) = claim_cmd {
@@ -232,7 +235,7 @@ impl SweepRegistry {
             }
             if role == StepRole::Builder {
                 lap(&mut timings.launch);
-                let claimed = reg.pre_claim_step(item, role, &sweep_id);
+                let claimed = reg.pre_claim_step(item, role, &sweep_id, launch.runtime());
                 lap(&mut timings.claim);
                 if let Err(refusal) = claimed {
                     reg.unwind_step_claim(item, role, &sweep_id, false);

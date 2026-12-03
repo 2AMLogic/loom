@@ -646,6 +646,31 @@ pub fn fill_judge_inputs(
     set
 }
 
+/// #16709: a Judge step drawn as an independent second review
+/// ([`Item::second_review`]) stands only while the PR's live head is the head
+/// the first approval approved. Otherwise (the head moved, or is unknown:
+/// fail closed) the item goes back to [`Step::ChampionHoldReevaluate`], which
+/// it would have been without the second-review row, and asks for nothing.
+/// Returns how many it turned back. Pure.
+pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -> usize {
+    let mut turned = 0usize;
+    for item in items.iter_mut() {
+        let Some(review) = item.second_review.as_ref() else {
+            continue;
+        };
+        let at_head = item
+            .pr
+            .and_then(|pr| heads.get(&pr))
+            .is_some_and(|live| crate::verdict_gate::same_sha(live, &review.head));
+        if !at_head {
+            item.second_review = None;
+            item.verdict = Verdict::Step(Step::ChampionHoldReevaluate);
+            turned += 1;
+        }
+    }
+    turned
+}
+
 /// Turn every [`Step::ChampionHoldReevaluate`] whose PR is still at the head
 /// its hold recorded into a [`PassReason::HeldAtHead`] pass (#12900), and
 /// return how many it held. Such a run re-reads the same head and ends
@@ -1148,6 +1173,13 @@ pub fn list(
         .iter()
         .filter_map(|(n, p)| p.head_sha.clone().map(|sha| (*n, sha)))
         .collect();
+    let off_head = second_review_at_head(&mut items, &heads);
+    if off_head > 0 {
+        log::debug!(
+            "work_finder: {slug}: {off_head} second-review Judge step(s) back to Champion: the \
+             head moved off the approved one"
+        );
+    }
     // #12317: on a worklist repo the snapshot's check summary answers; a
     // head with none is read once (conditionally) and counted.
     let verdicts = summaries

@@ -116,6 +116,7 @@ fn step(
             pr_review: false,
             operator_hold_issue: None,
             inputs: None,
+            second_review: None,
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),

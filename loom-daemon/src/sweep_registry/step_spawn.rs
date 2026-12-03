@@ -153,6 +153,10 @@ pub struct StepSpawnRequest {
     /// no-progress release. `None` for a step not compared by input or one
     /// whose inputs the draw could not read whole.
     pub inputs: Option<crate::fleet_dispatch::table::Inputs>,
+    /// #16709: the runtimes an independent second-review Judge step must
+    /// not run on (those that already approved the head). Empty for every
+    /// other step, which leaves the launch unchanged.
+    pub exclude_runtimes: Vec<String>,
 }
 
 impl StepSpawnRequest {
@@ -169,6 +173,7 @@ impl StepSpawnRequest {
             story_points: None,
             hold_auth: None,
             inputs: None,
+            exclude_runtimes: Vec::new(),
         }
     }
 
@@ -306,6 +311,40 @@ pub(crate) struct StepLaunch {
     /// A private-clone containment selection (#8787), when admission needed
     /// one; the launch uses exactly it.
     pub(crate) selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+}
+
+impl StepLaunch {
+    /// The runtime the launch admitted (`LOOM_RUNTIME` of the child), if any.
+    pub(crate) fn runtime(&self) -> Option<&str> {
+        self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
+    }
+}
+
+/// #16709: an independent-review Judge step (`request.exclude_runtimes`
+/// non-empty) whose admitted runtime is one it must not run on, or that no
+/// runtime was admitted for, is refused before any lock, claim or session:
+/// the review it is drawn for must come from another runtime. The draw
+/// offers it again; another runtime draw, or another host, takes it. Pure.
+pub(crate) fn excluded_runtime_refusal(
+    request: &StepSpawnRequest,
+    launch: &StepLaunch,
+) -> Option<StepRefusal> {
+    if request.exclude_runtimes.is_empty() {
+        return None;
+    }
+    match launch.runtime() {
+        Some(r) if !request.exclude_runtimes.iter().any(|x| x == r) => None,
+        admitted => Some(StepRefusal::new(
+            "runtime_excluded",
+            format!(
+                "an independent second review of #{} must run on a runtime other than {} \
+                 (admitted: {}, #16709)",
+                request.item,
+                request.exclude_runtimes.join(","),
+                admitted.unwrap_or("none")
+            ),
+        )),
+    }
 }
 
 /// A spawned step awaiting its account-selection poll, which the caller runs
@@ -494,6 +533,9 @@ impl SweepRegistry {
             }
         }
         let launch = Self::resolve_step_launch(&self.config, role, &kind)?;
+        if let Some(refusal) = excluded_runtime_refusal(request, &launch) {
+            return Err(refusal);
+        }
         // After the launch admission (a busy seat refuses with no forge call),
         // before any lock, claim or session.
         if role == StepRole::Judge {
@@ -509,7 +551,7 @@ impl SweepRegistry {
             self.acquire_lock(item, &sweep_id)
         };
         locked.map_err(|e| StepRefusal::new("claimed", format!("{e:#}")))?;
-        let claim = match self.pre_claim_step(item, role, &sweep_id) {
+        let claim = match self.pre_claim_step(item, role, &sweep_id, launch.runtime()) {
             Ok(claim) => claim,
             Err(refusal) => {
                 self.unwind_step_claim(item, role, &sweep_id, false);
@@ -666,6 +708,7 @@ impl SweepRegistry {
         item: u32,
         role: StepRole,
         sweep_id: &str,
+        runtime: Option<&str>,
     ) -> std::result::Result<Option<lease::ClaimFacts>, StepRefusal> {
         if self.config.skip_label_flip {
             return Ok(None);
@@ -678,7 +721,9 @@ impl SweepRegistry {
             | StepRole::ChampionPromote
             | StepRole::Judge
             | StepRole::Doctor
-            | StepRole::ChampionMerge => self.pre_claim_step_lease(item, role, sweep_id).map(Some),
+            | StepRole::ChampionMerge => self
+                .pre_claim_step_lease(item, role, sweep_id, runtime)
+                .map(Some),
         }
     }
 
@@ -874,7 +919,8 @@ impl SweepRegistry {
             self.step_hold_auth.retain(|id, _| entries.contains_key(id));
             self.step_hold_auth.insert(sweep_id.clone(), auth.clone());
         }
-        self.start_step_lease_renewal(item, role, &sweep_id, pid, &log_path);
+        let runtime = launch.runtime().map(str::to_string);
+        self.start_step_lease_renewal(item, role, &sweep_id, pid, &log_path, runtime.as_deref());
         self.publish_step_slots();
         self.emit_dispatch(&sweep_id, &launch.admission, None, None);
         self.emit_step_work_started(&sweep_id, item, role);

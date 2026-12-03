@@ -582,6 +582,46 @@ mod held_at_head {
         HashMap::from([(5, v.to_string())])
     }
 
+    /// #16709: the second-review Judge step stands only at the approved head.
+    #[test]
+    fn a_second_review_stands_only_at_the_approved_head() {
+        let second = || {
+            let rows = vec![row(5, &["loom:pr", "loom:blocked"], "", true)];
+            let markers = PullMarkers {
+                champion_hold: true,
+                second_review: Some(step_item::SecondReview {
+                    head: HEAD.to_string(),
+                    exclude_runtimes: vec!["claude".to_string()],
+                }),
+                ..PullMarkers::default()
+            };
+            let pulls = vec![pull_from_row(&rows[0], markers)];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let items = step_item::classify(&inputs);
+            assert_eq!(items[0].step(), Some(Step::Judge), "{items:?}");
+            items
+        };
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &map(&HEAD[..12])), 0);
+        assert_eq!(items[0].step(), Some(Step::Judge));
+        assert!(items[0].second_review.is_some());
+        // The head moved: back to the Champion row, asking for nothing.
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 1);
+        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+        assert_eq!(items[0].second_review, None);
+        // An unknown head fails closed the same way.
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &HashMap::new()), 1);
+        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+    }
+
     fn run(
         heads: &HashMap<u32, String>,
         hold: &HashMap<u32, String>,

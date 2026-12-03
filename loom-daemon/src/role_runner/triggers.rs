@@ -33,7 +33,8 @@
 //! may give its slot to a deferred root, exactly like the judge/doctor queue
 //! gate (#9391). The last-seen state lives in a small per-`(root, role)`
 //! [`TriggerLedger`], kept apart from the demand ledger's `DebtAxis` set.
-//! With the flag off (the default) nothing here runs and dispatch is unchanged.
+//! Champion and Guide also use this ledger's quiet ceiling between label-backed
+//! runs when operating without an event trigger (#16651).
 
 use super::{concurrent_dispatch, RoleTickOutcome};
 use std::collections::HashMap;
@@ -356,6 +357,22 @@ impl TriggerLedger {
         self.with_entry(root, role, now, |e| {
             (e.fingerprint.clone(), now.saturating_duration_since(e.quiet_since))
         })
+    }
+
+    /// A newly seen root gets a full pass, including after a daemon restart.
+    /// Empty queue probes leave this clock alone; successful passes reset it.
+    pub(super) fn full_pass_due(
+        &self,
+        root: &Path,
+        role: &'static str,
+        now: Instant,
+        max_quiet: Duration,
+    ) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(root.to_path_buf(), role))
+            .is_none_or(|entry| now.saturating_duration_since(entry.quiet_since) >= max_quiet)
     }
 
     /// Record the untriaged count a curator probe observed for `root`.
