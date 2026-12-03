@@ -1804,18 +1804,32 @@ resolve_default_branch() {
 # span visible exactly as before, so this only ever narrows a false positive
 # -- it never widens a deny into an allow on live substitution.
 # =============================================================================
+# =============================================================================
+# Per-character access is by ARRAY, never substr(str, i, 1). The one-true-awk
+# makes every substr() walk the string -- u8_char2byte from its start, then
+# u8_strlen over all of it (upstream d322b2b 2022-05-31 and 56dbbc2
+# 2023-10-28) -- so a substr-per-character walk is O(n^2) there: 0.04 s per
+# 40 KB on 20200816 (Apple awk's lineage), 6 s on 20251225 and every later
+# build, in every locale. gawk and mawk index in O(1). split() with an empty
+# separator is one O(n) pass on every awk the fleet runs and yields exactly
+# what substr(s, i, 1) yields (byte-for-byte on all of them, in byte and UTF-8
+# mode, newlines and control bytes included); its count equals length(s) on
+# each. The array is a LOCAL of each walker: has_live_subst runs on substrings
+# of s from inside qsplit's loop, and a shared global would be clobbered
+# under that (#16267).
 _HASLIVESUBST_AWK='
-function has_live_subst(str,    i, c, bs) {
+function has_live_subst(str,    i, c, bs, n, C) {
     bs = 0
-    for (i = 1; i <= length(str); i++) {
-        c = substr(str, i, 1)
+    n = split(str, C, "")
+    for (i = 1; i <= n; i++) {
+        c = C[i]
         if (c == "\\") {
             bs++
             continue
         }
         if (bs % 2 == 0) {
             if (c == "`") return 1
-            if (c == "$" && substr(str, i + 1, 1) == "(") return 1
+            if (c == "$" && i < n && C[i + 1] == "(") return 1
         }
         bs = 0
     }
@@ -1997,15 +2011,15 @@ function has_live_subst(str,    i, c, bs) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk) {
+function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
     qsplit_nops = 0
-    n = length(s)
+    n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     i = 1
     while (i <= n) {
-        c = substr(s, i, 1)
+        c = C[i]
         if (c == DQ || c == SQ) {
             qc = c
             ci = 0
@@ -2013,7 +2027,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             while (1) {
                 ci = 0
                 for (j = scanfrom; j <= n; j++) {
-                    if (substr(s, j, 1) != qc) continue
+                    if (C[j] != qc) continue
                     if (qc == DQ) {
                         # ESCAPED CLOSING QUOTE (#8166 -- see the header
                         # comment above for the measured fail-OPEN this
@@ -2040,7 +2054,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                         # fail-open direction, for no correctness gain).
                         bs = 0
                         bk = j - 1
-                        while (bk > i && substr(s, bk, 1) == "\\") { bs++; bk-- }
+                        while (bk > i && C[bk] == "\\") { bs++; bk-- }
                         if (bs % 2 == 1) continue
                     }
                     ci = j; break
@@ -2059,7 +2073,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 # word and any `;`/`&`/`|`/`$(`/backtick embedded inside a
                 # later chained span is judged in the correct (still-quoted)
                 # context rather than treated as if the word already ended.
-                if (qc == SQ && ci + 3 <= n && substr(s, ci + 1, 1) == "\\" && substr(s, ci + 2, 1) == SQ && substr(s, ci + 3, 1) == SQ) {
+                if (qc == SQ && ci + 3 <= n && C[ci + 1] == "\\" && C[ci + 2] == SQ && C[ci + 3] == SQ) {
                     scanfrom = ci + 4
                     continue
                 }
@@ -2110,15 +2124,15 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             out = out c   # the opening quote, emitted literally
             k = i + 1
             while (k < ci) {
-                ch = substr(s, k, 1)
+                ch = C[k]
                 if (ch == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; k++; continue }
                 if (ch == "&") {
-                    if (substr(s, k + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
-                    if (substr(s, k + 1, 1) == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
+                    if (C[k + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
+                    if (C[k + 1] == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
                     out = out "\n"; qsplit_op[++qsplit_nops] = "&"; k++; continue
                 }
                 if (ch == "|") {
-                    if (substr(s, k + 1, 1) == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; k += 2; continue }
+                    if (C[k + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; k += 2; continue }
                     out = out "\n"; qsplit_op[++qsplit_nops] = "|"; k++; continue
                 }
                 out = out ch
@@ -2128,7 +2142,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             i = ci + 1
             continue
         }
-        if (c == "\\" && i < n && substr(s, i + 1, 1) == "\\") {
+        if (c == "\\" && i < n && C[i + 1] == "\\") {
             # BACKSLASH PARITY (#7978 -- MUST stay immediately above the
             # continuation branch below). An escaped literal backslash: emit
             # BOTH bytes and consume BOTH, so the second one can never be
@@ -2146,11 +2160,11 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # even/odd backslash-parity scan has_live_subst() (line ~1539,
             # #7498) already performs for the same reason: only a backslash
             # preceded by an EVEN number of backslashes is itself live.
-            out = out c substr(s, i + 1, 1)
+            out = out c C[i + 1]
             i += 2
             continue
         }
-        if (c == "\\" && i < n && (substr(s, i + 1, 1) == DQ || substr(s, i + 1, 1) == SQ)) {
+        if (c == "\\" && i < n && (C[i + 1] == DQ || C[i + 1] == SQ)) {
             # ESCAPED QUOTE (#8025 -- MUST stay BELOW the `\\` pair branch
             # directly above, so backslash parity is already settled by the
             # time this is reached). Only a backslash with EVEN parity behind
@@ -2182,11 +2196,11 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # emitted, nothing is elided), so qsplit()'"'"'s verbatim-value
             # contract -- depended on by extract_rm_targets()/
             # parse_force_ops() -- is unchanged.
-            out = out c substr(s, i + 1, 1)
+            out = out c C[i + 1]
             i += 2
             continue
         }
-        if (c == "\\" && i < n && substr(s, i + 1, 1) == "\n") {
+        if (c == "\\" && i < n && C[i + 1] == "\n") {
             # Unquoted line continuation (see header comment above): the real
             # shell deletes BOTH the backslash and the newline and joins the
             # two physical lines into one logical command -- so this emits
@@ -2205,12 +2219,12 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
         if (join_lines_only) { out = out c; i++; continue }
         if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
         if (c == "&") {
-            if (i < n && substr(s, i + 1, 1) == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
-            if (i < n && substr(s, i + 1, 1) == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
+            if (i < n && C[i + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
+            if (i < n && C[i + 1] == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
             out = out "\n"; qsplit_op[++qsplit_nops] = "&"; i++; continue
         }
         if (c == "|") {
-            if (i < n && substr(s, i + 1, 1) == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; i += 2; continue }
+            if (i < n && C[i + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; i += 2; continue }
             out = out "\n"; qsplit_op[++qsplit_nops] = "|"; i++; continue
         }
         out = out c
@@ -2804,12 +2818,12 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq) {
+function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
     out = ""
-    n = length(s)
+    n = split(s, C, "")    # C[i] is character i of s (#16267)
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     adepth = 0   # `((...))` arithmetic-context nesting depth (unquoted only)
@@ -2818,7 +2832,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
     btick = 0    # inside an unquoted `...` command substitution (#8211)
     bq = 0       # quote state INSIDE a backtick span, for masking ">" only (#12076): 0 none, 1 single, 2 double
     while (i <= n) {
-        c = substr(s, i, 1)
+        c = C[i]
         if (esc) {
             # This byte is backslash-escaped literal data -- never a quote
             # toggle, an arithmetic/test span delimiter, or (outside
@@ -2860,25 +2874,25 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             }
             if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
             if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
-            if (c == "(" && i < n && substr(s, i + 1, 1) == "(") {
+            if (c == "(" && i < n && C[i + 1] == "(") {
                 adepth++
                 out = out "(("
                 i += 2
                 continue
             }
-            if (c == ")" && i < n && substr(s, i + 1, 1) == ")" && adepth > 0) {
+            if (c == ")" && i < n && C[i + 1] == ")" && adepth > 0) {
                 adepth--
                 out = out "))"
                 i += 2
                 continue
             }
-            if (c == "[" && i < n && substr(s, i + 1, 1) == "[") {
+            if (c == "[" && i < n && C[i + 1] == "[") {
                 tdepth++
                 out = out "[["
                 i += 2
                 continue
             }
-            if (c == "]" && i < n && substr(s, i + 1, 1) == "]" && tdepth > 0) {
+            if (c == "]" && i < n && C[i + 1] == "]" && tdepth > 0) {
                 tdepth--
                 out = out "]]"
                 i += 2
@@ -2906,8 +2920,8 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # boundaries drift out of lockstep (see the #4934 header comment
             # on mask_ws() above).
             if (c == SQ) {
-                if (i + 3 <= n && substr(s, i + 1, 1) == "\\" && substr(s, i + 2, 1) == SQ && substr(s, i + 3, 1) == SQ) {
-                    out = out substr(s, i, 4)
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) {
+                    out = out (C[i] C[i + 1] C[i + 2] C[i + 3])
                     i += 4
                     continue
                 }
@@ -3031,19 +3045,19 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
 # calls the other.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick) {
+function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
     out = ""
-    n = length(s)
+    n = split(s, C, "")    # C[i] is character i of s (#16267)
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
     btick = 0  # inside an unquoted `...` command substitution (#8211)
     while (i <= n) {
-        c = substr(s, i, 1)
+        c = C[i]
         if (esc) {
             # This byte is backslash-escaped literal data -- never a quote
             # toggle (#8025). Byte-for-byte the same esc branch mask_gt()
@@ -3106,8 +3120,8 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick) {
             # real interior space inside the idiom masked and the true
             # closing quote later in the word recognized as such.
             if (c == SQ) {
-                if (i + 3 <= n && substr(s, i + 1, 1) == "\\" && substr(s, i + 2, 1) == SQ && substr(s, i + 3, 1) == SQ) {
-                    out = out substr(s, i, 4)
+                if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) {
+                    out = out (C[i] C[i + 1] C[i + 2] C[i + 3])
                     i += 4
                     continue
                 }
@@ -5330,10 +5344,14 @@ resolve_primary_mutations() {
     # backquote closing an old-style span -- there the first unescaped
     # backquote ends it and quote characters inside carry no meaning.
     # 0 = unterminated in s.
-    function pcm_close(s, i, kind,    n, c, st, dep, j) {
+    # s is walked by index into C, the per-character array of s that the
+    # caller built with split(s, C, ""), passed by reference and never
+    # rebuilt here: the recursive calls below run on the same s. Not
+    # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
+    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
         n = length(s); st = ""; dep = 0
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             if (st == SQ) { if (c == SQ) st = ""; i++; continue }
             if (c == "\\") { i += 2; continue }
             if (kind == "`") {
@@ -5343,15 +5361,15 @@ resolve_primary_mutations() {
             }
             if (st == DQ) {
                 if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && substr(s, i + 1, 1) == "(") { j = pcm_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
                 i++
                 continue
             }
             if (c == SQ) { st = SQ; i++; continue }
             if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`"); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && substr(s, i + 1, 1) == "(") { j = pcm_close(s, i + 2, ")"); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
             if (c == "(") { dep++; i++; continue }
             if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
             i++
@@ -5366,15 +5384,15 @@ resolve_primary_mutations() {
     # when any part of the word was quoted. A bare word must start like an
     # identifier (so `(( 1<<2 ))` is not taken for an opener). Several
     # openers on one line queue in order: their bodies follow in that order.
-    function pcm_heredoc(t,    n, i, c, d, w, q, dash, j) {
-        n = length(t); i = 3; dash = 0
-        if (substr(t, i, 1) == "-") { dash = 1; i++ }
-        while (substr(t, i, 1) == " " || substr(t, i, 1) == "\t") i++
-        c = substr(t, i, 1)
+    function pcm_heredoc(t,    n, i, c, d, w, q, dash, j, C) {
+        n = split(t, C, ""); i = 3; dash = 0
+        if (i <= n && C[i] == "-") { dash = 1; i++ }
+        while (i <= n && (C[i] == " " || C[i] == "\t")) i++
+        c = (i <= n ? C[i] : "")
         if (!(c == SQ || c == DQ || c == "\\" || c ~ /[A-Za-z_]/)) return
         w = ""; q = 0
         while (i <= n) {
-            c = substr(t, i, 1)
+            c = C[i]
             if (c == SQ) {
                 j = index(substr(t, i + 1), SQ); q = 1
                 if (j == 0) { w = w substr(t, i + 1); break }
@@ -5383,14 +5401,14 @@ resolve_primary_mutations() {
             }
             if (c == DQ) {
                 q = 1; i++
-                while (i <= n && (c = substr(t, i, 1)) != DQ) {
-                    if (c == "\\" && substr(t, i + 1, 1) ~ /[$`"\\]/) { i++; c = substr(t, i, 1) }
+                while (i <= n && (c = C[i]) != DQ) {
+                    if (c == "\\" && i + 1 <= n && C[i + 1] ~ /[$`"\\]/) { i++; c = C[i] }
                     w = w c; i++
                 }
                 i++
                 continue
             }
-            if (c == "\\") { w = w substr(t, i + 1, 1); i += 2; q = 1; continue }
+            if (c == "\\") { w = w (i + 1 <= n ? C[i + 1] : ""); i += 2; q = 1; continue }
             if (c ~ /[ \t;&|<>()]/) break
             w = w c; i++
         }
@@ -5414,13 +5432,13 @@ resolve_primary_mutations() {
     # pcm_close finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
-    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac) {
-        n = length(s); i = 1; ne = base
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
+        n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
         # Quote state carries across physical lines at the top level (a
         # multi-line single-quoted argument); a nested scan starts clean.
         st = (top ? PCM_ST : "")
         while (i <= n) {
-            c = substr(s, i, 1)
+            c = C[i]
             if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
             if (mode == 1 && st == "A") {
                 # ANSI-C quoting: a backslash escapes the next character, even a quote.
@@ -5431,19 +5449,19 @@ resolve_primary_mutations() {
             }
             if (c == "\\") { i += 2; continue }
             if (mode == 1) {
-                if (st == "" && c == "$" && substr(s, i + 1, 1) == SQ) { st = "A"; i += 2; continue }
+                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
                 if (st == "" && c == SQ) { st = SQ; i++; continue }
                 if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
-                if (st == "" && c == "<" && substr(s, i, 3) == "<<<") { i += 3; continue }
-                if (st == "" && c == "<" && substr(s, i, 2) == "<<") {
+                if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
+                if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
                     ne++
                     B[ne, "k"] = "h"; B[ne, "o"] = i
                     i += 2
                     continue
                 }
             }
-            if (c == "$" && substr(s, i + 1, 2) == "((" \
-               && (ac = pcm_close(s, i + 3, ")")) > 0 && substr(s, ac + 1, 1) == ")") {
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((" \
+               && (ac = pcm_close(s, i + 3, ")", C)) > 0 && ac + 1 <= n && C[ac + 1] == ")") {
                 # An arithmetic expansion is not a command; a substitution
                 # nested in one is, and runs in the same cwd.
                 k0 = ne + 1
@@ -5453,11 +5471,11 @@ resolve_primary_mutations() {
                 continue
             }
             kind = ""
-            if (c == "$" && substr(s, i + 1, 1) == "(") { kind = ")"; pfrom = i + 2 }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
-            else if (mode == 1 && st == "" && (substr(s, i, 2) == "<(" || substr(s, i, 2) == ">(")) { kind = ")"; pfrom = i + 2 }
+            else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
             if (kind == "") { i++; continue }
-            j = pcm_close(s, pfrom, kind)
+            j = pcm_close(s, pfrom, kind, C)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
@@ -5486,12 +5504,12 @@ resolve_primary_mutations() {
     # Trim leading and trailing spaces/tabs by walking from the ends. An
     # unanchored `sub(/[ \t]+$/, "", seg)` scans from every byte of the blank
     # run pcm_blank just placed inside `$(...)` to the closing `)` (#16138).
-    function pcm_trim(s,    a, b, c) {
-        a = 1; b = length(s)
-        while (a <= b && ((c = substr(s, a, 1)) == " " || c == "\t")) a++
+    function pcm_trim(s,    a, b, c, n, C) {
+        a = 1; n = split(s, C, ""); b = n
+        while (a <= b && ((c = C[a]) == " " || c == "\t")) a++
         if (a > b) return ""
-        while (b > a && ((c = substr(s, b, 1)) == " " || c == "\t")) b--
-        return (a == 1 && b == length(s)) ? s : substr(s, a, b - a + 1)
+        while (b > a && ((c = C[b]) == " " || c == "\t")) b--
+        return (a == 1 && b == n) ? s : substr(s, a, b - a + 1)
     }
 
     # A context is the state of one shell environment: the cwd at each open
@@ -5546,10 +5564,10 @@ resolve_primary_mutations() {
     # (opened) and PCM_PC (closed). A `(` opens in front of the command word
     # of its segment and a `)` closes behind it; unquoted, neither can sit
     # among the words of a simple command.
-    function pcm_parens(t, mode,    n, i, c, st, j) {
-        n = length(t); st = ""; PCM_PO = 0; PCM_PC = 0
+    function pcm_parens(t, mode,    n, i, c, st, j, C) {
+        n = split(t, C, ""); st = ""; PCM_PO = 0; PCM_PC = 0
         for (i = 1; i <= n; i++) {
-            c = substr(t, i, 1)
+            c = C[i]
             if (mode != 2 && st == SQ) { if (c == SQ) st = ""; continue }
             if (mode != 2 && st == "A") {
                 if (c == "\\") { i += 2; continue }
@@ -5558,16 +5576,16 @@ resolve_primary_mutations() {
                 continue
             }
             if (c == "\\") { i += 2; continue }
-            if (c == "`") { j = pcm_close(t, i + 1, "`"); if (j == 0) return; i = j; continue }
-            if (c == "$" && substr(t, i + 1, 2) == "((") { j = pcm_close(t, i + 3, ")"); if (j == 0) return; i = j + 1; continue }
-            if (c == "$" && substr(t, i + 1, 1) == "(") { j = pcm_close(t, i + 2, ")"); if (j == 0) return; i = j; continue }
+            if (c == "`") { j = pcm_close(t, i + 1, "`", C); if (j == 0) return; i = j; continue }
+            if (c == "$" && i + 2 <= n && (C[i + 1] C[i + 2]) == "((") { j = pcm_close(t, i + 3, ")", C); if (j == 0) return; i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (mode != 2) {
                 if (st == DQ) { if (c == DQ) st = ""; continue }
                 if (c == SQ) { st = SQ; continue }
                 if (c == DQ) { st = DQ; continue }
-                if (c == "$" && substr(t, i + 1, 1) == SQ) { st = "A"; i += 2; continue }
+                if (c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
             }
-            if (mode != 2 && (c == "<" || c == ">") && substr(t, i + 1, 1) == "(") { j = pcm_close(t, i + 2, ")"); if (j == 0) return; i = j; continue }
+            if (mode != 2 && (c == "<" || c == ">") && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(t, i + 2, ")", C); if (j == 0) return; i = j; continue }
             if (c == "(") PCM_PO++
             else if (c == ")") PCM_PC++
         }
@@ -5575,11 +5593,12 @@ resolve_primary_mutations() {
 
     # Expand simple parameters only. Substituted bytes are data and never
     # go back through quote removal or parameter expansion.
-    function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value) {
+    function pcm_word(raw, mode,   out, q, i, c, tail, after, name, value, n, C) {
         if (raw ~ /[\001\036\037]/) return UNKNOWN   # reserved by the record format
         out = q = ""
-        for (i = 1; i <= length(raw); i++) {
-            c = substr(raw, i, 1)
+        n = split(raw, C, "")   # C[i] is character i of raw (#16267)
+        for (i = 1; i <= n; i++) {
+            c = C[i]
             if (q == SQ) {
                 if (c == SQ) q = ""; else out = out c
             } else if (c == DQ) {
@@ -5587,7 +5606,7 @@ resolve_primary_mutations() {
             } else if (c == SQ && q == "") {
                 q = SQ
             } else if (c == "\\") {
-                tail = substr(raw, i + 1, 1)
+                tail = (i < n ? C[i + 1] : "")
                 if (tail == "") return UNKNOWN
                 if (q == "" || index(DQ "\\$`", tail)) { out = out tail; i++ }
                 else out = out c
@@ -5969,10 +5988,11 @@ resolve_primary_mutations() {
     # The line continues a substitution that is still open: its text up to
     # the closing delimiter of the innermost open frame is the body of that
     # frame. Returns what follows the delimiter, for the enclosing context.
-    function pcm_frame(line,    f, j, fmode) {
+    function pcm_frame(line,    f, j, fmode, C) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
-            j = pcm_close(line, 1, PCM_FK[f])
+            split(line, C, "")   # pcm_close indexes C (#16267)
+            j = pcm_close(line, 1, PCM_FK[f], C)
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.
@@ -6424,7 +6444,11 @@ mask_ask_positional_args() {
             # non-quote-starting token, so anything after the argument list
             # (a pipe, &&, an unrelated command) is left fully visible.
             while (1) {
-                qc = substr(rest, 1, 1)
+                # rest is indexed through RC, not substr(rest, i, 1): a
+                # multi-KB quoted argument makes that quadratic on the
+                # one-true-awk (#16267; see the note above _HASLIVESUBST_AWK).
+                rn = split(rest, RC, "")
+                qc = (rn >= 1 ? RC[1] : "")
                 if (qc != DQ && qc != SQ) break
                 endpos = 0
                 if (qc == DQ) {
@@ -6433,9 +6457,8 @@ mask_ask_positional_args() {
                     # as the closing quote (#7516, mirroring the #7363 fix to
                     # mask_stash_scan_positional_args() below).
                     i = 2
-                    rlen = length(rest)
-                    while (i <= rlen) {
-                        c = substr(rest, i, 1)
+                    while (i <= rn) {
+                        c = RC[i]
                         if (c == BS) { i += 2; continue }
                         if (c == DQ) { endpos = i; break }
                         i++
@@ -6444,8 +6467,8 @@ mask_ask_positional_args() {
                     # Single-quoted: bash gives backslash no special meaning
                     # inside real single quotes, so a plain same-character
                     # scan is correct here.
-                    for (i = 2; i <= length(rest); i++) {
-                        if (substr(rest, i, 1) == qc) { endpos = i; break }
+                    for (i = 2; i <= rn; i++) {
+                        if (RC[i] == qc) { endpos = i; break }
                     }
                 }
                 if (endpos == 0) break
@@ -6454,11 +6477,12 @@ mask_ask_positional_args() {
                     gsub(/./, "X", inner)
                 }
                 out = out qc inner qc
-                rest = substr(rest, endpos + 1)
-                while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") {
-                    out = out substr(rest, 1, 1)
-                    rest = substr(rest, 2)
+                gi = endpos + 1
+                while (gi <= rn && (RC[gi] == " " || RC[gi] == "\t")) {
+                    out = out RC[gi]
+                    gi++
                 }
+                rest = substr(rest, gi)
             }
             s = rest
         }
@@ -6585,7 +6609,11 @@ mask_catastrophic_positional_args() {
             # (a pipe, &&, an unrelated command chained on the same line) is
             # left fully visible.
             while (1) {
-                qc = substr(rest, 1, 1)
+                # rest is indexed through RC, not substr(rest, i, 1): a
+                # multi-KB quoted argument makes that quadratic on the
+                # one-true-awk (#16267; see the note above _HASLIVESUBST_AWK).
+                rn = split(rest, RC, "")
+                qc = (rn >= 1 ? RC[1] : "")
                 if (qc != DQ && qc != SQ) break
                 endpos = 0
                 if (qc == DQ) {
@@ -6599,9 +6627,8 @@ mask_catastrophic_positional_args() {
                     # the catastrophic-tier phrase) unmasked and still visible to
                     # the raw scan below.
                     i = 2
-                    rlen = length(rest)
-                    while (i <= rlen) {
-                        c = substr(rest, i, 1)
+                    while (i <= rn) {
+                        c = RC[i]
                         if (c == BS) { i += 2; continue }
                         if (c == DQ) { endpos = i; break }
                         i++
@@ -6610,8 +6637,8 @@ mask_catastrophic_positional_args() {
                     # Single-quoted: bash gives backslash no special meaning
                     # inside real single quotes, so the plain same-character
                     # scan is correct here (unchanged from before #7515).
-                    for (i = 2; i <= length(rest); i++) {
-                        if (substr(rest, i, 1) == qc) { endpos = i; break }
+                    for (i = 2; i <= rn; i++) {
+                        if (RC[i] == qc) { endpos = i; break }
                     }
                 }
                 if (endpos == 0) break
@@ -6631,7 +6658,6 @@ mask_catastrophic_positional_args() {
                 }
                 argspan_raw = argspan_raw qc inner qc
                 argspan_masked = argspan_masked qc masked_inner qc
-                rest = substr(rest, endpos + 1)
                 # Consume trailing whitespace AND backslash-newline line
                 # continuations (valid, executable bash) before deciding
                 # whether the next token is a pipe. Without the second
@@ -6640,22 +6666,25 @@ mask_catastrophic_positional_args() {
                 # starting with `\`/`\n` instead of `|`, so the pipe check
                 # below missed it and the argument got masked even though
                 # it is piped straight to a real interpreter (#6207 review).
-                while (1) {
-                    gapc = substr(rest, 1, 1)
+                # Walked by index into RC (#16267); rest is cut once, after.
+                gi = endpos + 1
+                while (gi <= rn) {
+                    gapc = RC[gi]
                     if (gapc == " " || gapc == "\t") {
                         argspan_raw = argspan_raw gapc
                         argspan_masked = argspan_masked gapc
-                        rest = substr(rest, 2)
+                        gi++
                         continue
                     }
-                    if (gapc == "\\" && substr(rest, 2, 1) == "\n") {
-                        argspan_raw = argspan_raw substr(rest, 1, 2)
-                        argspan_masked = argspan_masked substr(rest, 1, 2)
-                        rest = substr(rest, 3)
+                    if (gapc == "\\" && gi + 1 <= rn && RC[gi + 1] == "\n") {
+                        argspan_raw = argspan_raw gapc RC[gi + 1]
+                        argspan_masked = argspan_masked gapc RC[gi + 1]
+                        gi += 2
                         continue
                     }
                     break
                 }
+                rest = substr(rest, gi)
             }
             if (is_echo_printf && substr(rest, 1, 1) == "|") {
                 out = out argspan_raw
@@ -6735,7 +6764,11 @@ mask_stash_scan_positional_args() {
             # following the anchor (whitespace-separated), same boundary
             # convention as mask_catastrophic_positional_args() above.
             while (1) {
-                qc = substr(rest, 1, 1)
+                # rest is indexed through RC, not substr(rest, i, 1): a
+                # multi-KB quoted argument makes that quadratic on the
+                # one-true-awk (#16267; see the note above _HASLIVESUBST_AWK).
+                rn = split(rest, RC, "")
+                qc = (rn >= 1 ? RC[1] : "")
                 if (qc != DQ && qc != SQ) break
                 endpos = 0
                 if (qc == DQ) {
@@ -6743,9 +6776,8 @@ mask_stash_scan_positional_args() {
                     # one atomic unit, so an escaped `\"` can never be misread
                     # as the closing quote.
                     i = 2
-                    rlen = length(rest)
-                    while (i <= rlen) {
-                        c = substr(rest, i, 1)
+                    while (i <= rn) {
+                        c = RC[i]
                         if (c == BS) { i += 2; continue }
                         if (c == DQ) { endpos = i; break }
                         i++
@@ -6754,8 +6786,8 @@ mask_stash_scan_positional_args() {
                     # Single-quoted: bash gives backslash no special meaning
                     # inside real single quotes, so a plain same-character
                     # scan is correct here.
-                    for (i = 2; i <= length(rest); i++) {
-                        if (substr(rest, i, 1) == qc) { endpos = i; break }
+                    for (i = 2; i <= rn; i++) {
+                        if (RC[i] == qc) { endpos = i; break }
                     }
                 }
                 if (endpos == 0) break
@@ -6764,11 +6796,12 @@ mask_stash_scan_positional_args() {
                     gsub(/./, "X", inner)
                 }
                 out = out qc inner qc
-                rest = substr(rest, endpos + 1)
-                while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") {
-                    out = out substr(rest, 1, 1)
-                    rest = substr(rest, 2)
+                gi = endpos + 1
+                while (gi <= rn && (RC[gi] == " " || RC[gi] == "\t")) {
+                    out = out RC[gi]
+                    gi++
                 }
+                rest = substr(rest, gi)
             }
             s = rest
         }
