@@ -69,17 +69,23 @@
 //!
 //! # Inputs, not just time (#16722)
 //!
-//! A no-progress or `ci_wait` release may carry the step's [`Inputs`]: its
-//! kind (the step wire name, since several kinds share one launch role) and
-//! an [`InputFingerprint`] of what the PR looked like after the run. The
-//! hold stores them. A claim that carries inputs of the same kind is then
-//! compared with them ([`InputFingerprint::compare`]):
+//! A no-progress ([`INPUT_HOLD_OUTCOMES`]) or `ci_wait` release may carry
+//! the step's [`Inputs`]: its kind (the step wire name, since several kinds
+//! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
+//! accepted) and an [`InputFingerprint`] of what the PR looked like after the
+//! run. The hold stores them. A failure (`failed`, `fast_fail`) or any other
+//! outcome stores none, so a crash never parks an item until something
+//! changes. A claim that carries inputs of the same kind is then compared
+//! with them ([`InputFingerprint::compare`]):
 //!
 //! - **equal**: refused [`RefusalReason::Unchanged`] with no launch. While
 //!   the hold is in force it simply stands; once it has ended it is re-armed
 //!   at the next rung of the ladder (capped at its last), so unchanged draws
-//!   back off exponentially. A `ci_wait` hold climbs the same way: CI
-//!   concluding changes the inputs, which resets it.
+//!   back off exponentially. A `ci_wait` hold never climbs: it is re-armed at
+//!   the flat [`Policy::ci_wait`] with its streak kept, because CI changes the
+//!   inputs on its own schedule and a refused host re-checks only when its
+//!   refusal's retry ends, so the next step is still drawn within minutes of
+//!   CI concluding.
 //! - **changed**: the triple's hold and streak are dropped and the claim
 //!   goes on, even before the hold's time is up.
 //! - **incomparable** (no inputs on either side, another kind, or a field
@@ -122,7 +128,7 @@ use chrono::{DateTime, Utc};
 use super::proto::{
     HeartbeatRequest, InputFingerprint, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST,
 };
-use crate::step_dispatch::input_fingerprint::Comparison;
+use crate::step_dispatch::input_fingerprint::{self, Comparison};
 use crate::step_role::StepRole;
 
 /// A reading of the server's monotonic clock: time since an arbitrary fixed
@@ -255,6 +261,13 @@ pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
 /// it was.
 pub const BROKER_UNAVAILABLE_OUTCOME: &str =
     crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE;
+
+/// The no-progress `release` outcomes whose [`Inputs`] a hold stores
+/// (#16722): a run that ended cleanly without moving the item. A failure
+/// (`failed`, [`FAST_FAIL_OUTCOME`]) or an unknown token keeps its hold
+/// time-only, so equal inputs never stretch a hold the item did not earn.
+/// [`CI_WAIT_OUTCOME`] stores them on its own flat hold.
+pub const INPUT_HOLD_OUTCOMES: [&str; 2] = ["noop", "refused"];
 
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
@@ -539,10 +552,17 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// Both halves of a request's optional pair, or `None`.
+    /// Both halves of a request's optional pair, or `None`. The kind is a
+    /// worker-supplied token that the hold stores and the captain later
+    /// emits as `loom.fleet_dispatch.hold_kind`, so only a scoped kind
+    /// ([`input_fingerprint::is_scoped`]) is kept: any other is always
+    /// incomparable, and storing it would put an unbounded value on a span.
     #[must_use]
     pub fn from_wire(kind: Option<&str>, fingerprint: Option<&InputFingerprint>) -> Option<Self> {
-        match (kind.map(str::trim).filter(|k| !k.is_empty()), fingerprint) {
+        let kind = kind
+            .map(str::trim)
+            .filter(|k| input_fingerprint::is_scoped(k));
+        match (kind, fingerprint) {
             (Some(kind), Some(fingerprint)) => Some(Self {
                 kind: kind.to_string(),
                 fingerprint: fingerprint.clone(),
@@ -1007,8 +1027,16 @@ impl Table {
             }
             Comparison::Equal if c.until > now => InputCheck::Unchanged(Box::new(c)),
             Comparison::Equal => {
-                let streak = c.streak.saturating_add(1);
-                let hold = self.policy.no_progress_hold(streak);
+                // A `ci_wait` hold re-arms flat and keeps its streak: CI
+                // changes the inputs on its own schedule, and a refused host
+                // re-checks only when this retry ends (module docs).
+                let ci_wait = c.set_by_outcome == CI_WAIT_OUTCOME;
+                let (streak, hold) = if ci_wait {
+                    (c.streak, self.policy.ci_wait)
+                } else {
+                    let streak = c.streak.saturating_add(1);
+                    (streak, self.policy.no_progress_hold(streak))
+                };
                 if hold.is_zero() {
                     return InputCheck::Unknown;
                 }
@@ -1386,6 +1414,7 @@ impl Table {
             return true;
         }
         let triple = (repo, item, row.step);
+        let inputs = inputs.filter(|_| INPUT_HOLD_OUTCOMES.contains(&outcome));
         let streak = self
             .cooldowns
             .get(&triple)
@@ -1414,7 +1443,8 @@ impl Table {
     /// climbs the ladder on release (the streak is kept as it was) and never
     /// shortens a longer hold already in force; a zero `ci_wait` arms
     /// nothing. The hold keeps `inputs` (none: time-only), whichever hold
-    /// stands: a later claim with equal ones climbs it (#16722).
+    /// stands; a later claim with equal ones re-arms a `ci_wait` hold at the
+    /// same flat duration, never up the ladder (#16722).
     fn arm_ci_wait(
         &mut self,
         now: Mono,

@@ -245,22 +245,57 @@ fn a_new_base_is_no_change_for_a_judge() {
     assert_eq!(reason, RefusalReason::Unchanged);
 }
 
+/// The stall the flat hold prevents: CI is still running when the `ci_wait`
+/// hold ends, the same host is refused `unchanged`, and only that host's
+/// next claim (after its refusal's retry, the `skipped_unchanged` local
+/// hold) can see CI conclude. The re-armed hold must stay at the flat 5 min,
+/// never climb the ladder, so the green CI is seen within 5 min.
 #[test]
-fn a_ci_wait_hold_climbs_on_unchanged_inputs_and_resets_when_ci_concludes() {
+fn a_ci_wait_hold_rearms_flat_on_unchanged_inputs_so_green_ci_is_seen_within_it() {
+    const CI_WAIT: u64 = 300;
     let mut t = table(100);
-    let pending = InputFingerprint {
-        checks: Some("p1:aaaa".into()),
-        ..fp()
-    };
-    let inp = inputs("judge", pending);
-    run(&mut t, 100, A, 9, "judge", CI_WAIT_OUTCOME, Some(inp.clone()));
+    let pending = inputs(
+        "judge",
+        InputFingerprint {
+            checks: Some("p1:aaaa".into()),
+            ..fp()
+        },
+    );
+    run(&mut t, 100, A, 9, "judge", CI_WAIT_OUTCOME, Some(pending.clone()));
     assert_eq!(stored(&t, 9, "judge").unwrap().streak, 0);
-    // At the 5 min expiry nothing moved: the hold climbs to the first rung.
-    let (reason, retry) = refused_as(&claim(&mut t, 400, B, 9, "judge", Some(&inp)));
-    assert_eq!((reason, retry), (RefusalReason::Unchanged, RUNGS[0]));
-    // CI concludes: the next claim is granted at once.
-    granted(&claim(&mut t, 500, C, 9, "judge", Some(&inputs("judge", fp()))));
+    // CI is still running at each expiry: host B is refused at the flat
+    // wait every time, the streak never moves and the hold never outlasts it.
+    let mut now = 100 + CI_WAIT;
+    for _ in 0..4 {
+        t.heartbeat(at(now), B, &hb(B));
+        let (reason, retry) = refused_as(&claim(&mut t, now, B, 9, "judge", Some(&pending)));
+        assert_eq!((reason, retry), (RefusalReason::Unchanged, CI_WAIT), "at {now}");
+        let c = stored(&t, 9, "judge").unwrap();
+        assert_eq!((c.streak, c.until), (0, at(now + CI_WAIT)), "at {now}");
+        assert_eq!(c.set_by_outcome, CI_WAIT_OUTCOME);
+        now += retry;
+    }
+    // CI turned green meanwhile: the same refused host's next claim, when
+    // its local hold ends, is granted.
+    t.heartbeat(at(now), B, &hb(B));
+    granted(&claim(&mut t, now, B, 9, "judge", Some(&inputs("judge", fp()))));
     assert!(stored(&t, 9, "judge").is_none());
+}
+
+/// A `ci_wait` hold re-arms flat even after no-progress runs: it keeps the
+/// streak those set, and a later no-progress release climbs from there.
+#[test]
+fn a_ci_wait_rearm_keeps_the_streak_for_the_next_no_progress_release() {
+    let mut t = table(100);
+    let inp = inputs("judge", fp());
+    run(&mut t, 100, A, 9, "judge", "noop", Some(inp.clone()));
+    let later = 100 + RUNGS[0];
+    t.heartbeat(at(later), A, &hb(A));
+    run(&mut t, later, A, 9, "judge", CI_WAIT_OUTCOME, Some(inp.clone()));
+    assert_eq!(stored(&t, 9, "judge").unwrap().streak, 1);
+    let (reason, retry) = refused_as(&claim(&mut t, later + 300, B, 9, "judge", Some(&inp)));
+    assert_eq!((reason, retry), (RefusalReason::Unchanged, 300));
+    assert_eq!(stored(&t, 9, "judge").unwrap().streak, 1);
 }
 
 #[test]
@@ -369,18 +404,34 @@ fn a_grant_offered_through_next_is_refused_when_its_claim_shows_no_change() {
 }
 
 #[test]
-fn a_zero_ladder_never_rearms() {
+fn a_zero_rung_never_rearms() {
+    let first = Duration::from_secs(RUNGS[0]);
     let mut t = Table::new(
         "epoch-0001",
-        Policy::default().with_no_progress([Duration::ZERO; 4]),
+        Policy::default().with_no_progress([first, Duration::ZERO, Duration::ZERO, Duration::ZERO]),
         at(0),
         BTreeSet::new(),
     );
     assert!(!t.in_grace(at(90)));
     t.heartbeat(at(100), A, &hb(A));
     let inp = inputs("judge", fp());
-    run(&mut t, 100, A, 9, "judge", CI_WAIT_OUTCOME, Some(inp.clone()));
-    granted(&claim(&mut t, 400, A, 9, "judge", Some(&inp)));
+    run(&mut t, 100, A, 9, "judge", "noop", Some(inp.clone()));
+    granted(&claim(&mut t, 100 + RUNGS[0], A, 9, "judge", Some(&inp)));
+}
+
+/// A failure is not a no-progress run the inputs can explain: a crash must
+/// not park the item until something changes. Its hold is time-only.
+#[test]
+fn a_failed_or_fast_fail_release_keeps_its_hold_time_only() {
+    for outcome in ["failed", FAST_FAIL_OUTCOME, "some_future_token"] {
+        let mut t = table(100);
+        let inp = inputs("judge", fp());
+        run(&mut t, 100, A, 9, "judge", outcome, Some(inp.clone()));
+        let c = stored(&t, 9, "judge").unwrap();
+        assert_eq!((c.streak, c.inputs), (1, None), "{outcome}");
+        // Equal inputs after the hold ends: granted, not re-armed.
+        granted(&claim(&mut t, 100 + RUNGS[0], B, 9, "judge", Some(&inp)));
+    }
 }
 
 #[test]
@@ -401,5 +452,9 @@ fn inputs_need_both_halves_of_the_wire_pair() {
     assert_eq!(Inputs::from_wire(None, Some(&f)), None);
     assert_eq!(Inputs::from_wire(Some("judge"), None), None);
     assert_eq!(Inputs::from_wire(Some("  "), Some(&f)), None);
+    // Only a scoped kind is kept: a worker-supplied token is never stored.
+    assert_eq!(Inputs::from_wire(Some("builder"), Some(&f)), None);
+    assert_eq!(Inputs::from_wire(Some("x\u{7f}<script>"), Some(&f)), None);
+    assert_eq!(Inputs::from_wire(Some(" doctor "), Some(&f)), Some(inputs("doctor", f.clone())));
     assert_eq!(Inputs::from_wire(Some("judge"), Some(&f)), Some(inputs("judge", f)));
 }
