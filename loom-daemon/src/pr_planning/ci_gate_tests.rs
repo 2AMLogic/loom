@@ -288,3 +288,37 @@ fn a_judge_spawn_reads_its_own_head_for_running_ci() {
     assert_eq!(log.matches("pulls/1").count(), 4, "one head read per ask: {log}");
     assert_eq!(log.matches("check-runs").count(), 3, "CI is read only under a head: {log}");
 }
+
+/// #16721: the Judge gate holds a head while a context the base branch
+/// requires has not registered on it, young from when CI began there, since
+/// the Judge's `wait-checks` snapshot waits on it — and serves it past the
+/// 6 h cap, on a settled-red failure (#15946), and on an unreadable read.
+#[test]
+fn a_required_context_not_yet_registered_holds_the_head_from_judge() {
+    use super::ci_gate::ci_pending_required;
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+    let job = "https://github.com/o/r/actions/runs/46261570701/job/141612323651";
+    let row = |name: &str, conclusion: &str, hours: i64| {
+        json!({"name": name, "status": "completed", "conclusion": conclusion,
+               "started_at": (now - Duration::hours(hours)).to_rfc3339(),
+               "html_url": job, "details_url": job})
+    };
+    let page = |rows: Vec<Value>| json!({"total_count": rows.len(), "check_runs": rows});
+    let required = vec!["sim".to_string()];
+    let ask = |checks: Option<Value>| {
+        ci_pending_required(HEAD, now, &required, |kind, _| match kind {
+            crate::judge_backstop::CiRead::CheckRuns => checks.clone(),
+            crate::judge_backstop::CiRead::CommitStatus => Some(no_statuses()),
+        })
+    };
+    assert!(ask(Some(page(vec![row("CodeQL", "success", 1)]))), "young: held");
+    assert!(!ask(Some(page(vec![row("CodeQL", "success", 7)]))), "past the cap: served");
+    assert!(!ask(Some(page(vec![row("sim", "success", 1)]))), "registered: served");
+    assert!(
+        !ask(Some(page(vec![row("lint", "failure", 1)]))),
+        "settled red beside the missing context: served"
+    );
+    assert!(!ask(None), "unreadable: served");
+    // Without a required set the gate is unchanged.
+    assert!(!ci_pending(HEAD, now, |_, _| Some(page(vec![row("CodeQL", "success", 1)]))));
+}
