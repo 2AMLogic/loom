@@ -419,6 +419,8 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge version-only-diff",
     "forge additive-migrations",
     "forge locked-deps-only",
+    "forge grant-widening",
+    "forge revert-safety",
     "forge resync-waiver",
     "forge suspect-critical-diff",
     "forge merge-method",

@@ -1,0 +1,332 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+
+fn wf(text: &str) -> Grants {
+    workflow_grants(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn widens(base: &str, head: &str) -> Vec<String> {
+    widenings(&wf(base), &wf(head))
+}
+
+const JOB: &str = "jobs: {check: {runs-on: x}}\n";
+
+// ---- workflows: the token
+
+#[test]
+fn newly_granted_scope_or_read_to_write_widens() {
+    let base = format!("permissions: {{contents: read}}\n{JOB}");
+    assert_eq!(
+        widens(&base, &format!("permissions: {{contents: write}}\n{JOB}")),
+        vec!["token:contents: read -> write"]
+    );
+    assert_eq!(
+        widens(&base, &format!("permissions: {{contents: read, issues: write}}\n{JOB}")),
+        vec!["token:issues: none -> write"]
+    );
+    assert_eq!(
+        widens(&base, &format!("permissions: write-all\n{JOB}")),
+        vec!["token:*: none -> write"]
+    );
+}
+
+#[test]
+fn a_job_level_grant_widens_like_a_workflow_level_one() {
+    let base = "permissions: {contents: read}\njobs: {a: {runs-on: x}, b: {runs-on: x}}\n";
+    let head = "permissions: {contents: read}\njobs: {a: {runs-on: x}, b: {runs-on: x, permissions: {id-token: write}}}\n";
+    assert_eq!(widens(base, head), vec!["token:id-token: none -> write"]);
+}
+
+#[test]
+fn dropping_explicit_permissions_for_the_default_widens() {
+    let base = format!("permissions: {{contents: read}}\n{JOB}");
+    assert_eq!(widens(&base, JOB), vec!["token:*: none -> write"]);
+    // A job that drops its own block inherits the workflow's: no change.
+    let base = "permissions: {contents: read}\njobs: {a: {permissions: {contents: read}}}\n";
+    let head = "permissions: {contents: read}\njobs: {a: {runs-on: x}}\n";
+    assert!(widens(base, head).is_empty());
+}
+
+#[test]
+fn narrowing_equivalent_and_renamed_jobs_do_not_widen() {
+    let wide = format!("permissions: write-all\n{JOB}");
+    for head in [
+        format!("permissions: {{contents: write}}\n{JOB}"),
+        format!("permissions: read-all\n{JOB}"),
+        format!("permissions: {{}}\n{JOB}"),
+    ] {
+        assert!(widens(&wide, &head).is_empty(), "{head}");
+    }
+    // Renaming a job, or splitting it in two with the same grant, changes nothing.
+    let base = "jobs: {build: {permissions: {contents: read}}}\n";
+    let head =
+        "jobs: {compile: {permissions: {contents: read}}, lint: {permissions: {contents: read}}}\n";
+    assert!(widens(base, head).is_empty());
+    // A mixed diff: one scope narrows, another widens -> still a widening.
+    let base = format!("permissions: {{contents: write, issues: read}}\n{JOB}");
+    let head = format!("permissions: {{contents: read, issues: write}}\n{JOB}");
+    assert_eq!(widens(&base, &head), vec!["token:issues: read -> write"]);
+}
+
+#[test]
+fn default_token_to_explicit_write_is_not_counted_twice() {
+    // The base ran on the (permissive) default; an explicit `contents: write` is no wider.
+    assert!(widens(JOB, &format!("permissions: {{contents: write}}\n{JOB}")).is_empty());
+}
+
+// ---- workflows: credentials beside the token
+
+#[test]
+fn new_secret_environment_or_privileged_trigger_widens() {
+    let base = "on: push\njobs: {a: {steps: [{run: 'echo ${{ secrets.A }}'}]}}\n";
+    let head = "on: [push, pull_request_target]\njobs: {a: {environment: prod, steps: [{run: 'echo ${{ secrets.A }} ${{ secrets[\"B\"] }}'}]}}\n";
+    let mut got = widens(base, head);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "new environment:prod",
+            "new secret:B",
+            "new trigger:pull_request_target"
+        ]
+    );
+    let inherit = "jobs: {a: {uses: ./.github/workflows/x.yml, secrets: inherit}}\n";
+    assert_eq!(widens("jobs: {a: {uses: ./x.yml}}\n", inherit), vec!["new secret:*inherit"]);
+}
+
+#[test]
+fn github_token_and_literal_text_are_not_secrets() {
+    let head =
+        "jobs: {a: {steps: [{name: secrets.sh tests, run: 'gh x ${{ secrets.GITHUB_TOKEN }}'}]}}\n";
+    assert!(wf(head).resources.is_empty(), "{:?}", wf(head).resources);
+}
+
+#[test]
+fn unreadable_workflows_are_errors() {
+    for text in [
+        "",
+        "jobs: [",
+        "name: no jobs\n",
+        "permissions: unknown\njobs: {a: {}}\n",
+        "permissions: null\njobs: {a: {}}\n",
+        "permissions: read-all\npermissions: write-all\njobs: {a: {}}\n",
+        "jobs: {a: {}}\n---\njobs: {b: {}}\n",
+        "jobs: {a: {permissions: {contents: maybe}}}\n",
+    ] {
+        assert!(workflow_grants(text).is_err(), "{text}");
+    }
+}
+
+// ---- configuration files
+
+#[test]
+fn app_manifest_permissions_compare_by_scope() {
+    let base = r#"{"name":"bot","default_permissions":{"contents":"read","issues":"write"}}"#;
+    let narrower = r#"{"name":"bot","default_permissions":{"contents":"read"}}"#;
+    let wider = r#"{"name":"bot","default_permissions":{"contents":"write","issues":"write"}}"#;
+    let b = config_grants(base).unwrap();
+    assert!(widenings(&b, &config_grants(narrower).unwrap()).is_empty());
+    assert_eq!(
+        widenings(&b, &config_grants(wider).unwrap()),
+        vec!["cfg/default_permissions:contents: read -> write"]
+    );
+}
+
+#[test]
+fn repository_selection_and_lists_widen() {
+    let base = "token: {repository_selection: selected, repositories: [loom], permissions: {contents: read}}\n";
+    let all =
+        "token: {repository_selection: all, repositories: [loom], permissions: {contents: read}}\n";
+    let more = "token: {repository_selection: selected, repositories: [loom, 2am], permissions: {contents: read}}\n";
+    let b = config_grants(base).unwrap();
+    assert_eq!(
+        widenings(&b, &config_grants(all).unwrap()),
+        vec!["cfg/token/repository_selection:selection: read -> write"]
+    );
+    assert_eq!(
+        widenings(&b, &config_grants(more).unwrap()),
+        vec!["new cfg/token/repositories:2am"]
+    );
+    let scopes = "pat: {scopes: 'repo read:org'}\n";
+    let wider = "pat: {scopes: 'repo read:org admin:org'}\n";
+    assert_eq!(
+        widenings(&config_grants(scopes).unwrap(), &config_grants(wider).unwrap()),
+        vec!["new cfg/pat/scopes:admin:org"]
+    );
+}
+
+#[test]
+fn list_elements_are_keyed_by_identity_not_position() {
+    let base = r#"[{"name":"a","permissions":{"contents":"read"}},{"name":"b","permissions":{"contents":"write"}}]"#;
+    let swapped = r#"[{"name":"b","permissions":{"contents":"write"}},{"name":"a","permissions":{"contents":"read"}}]"#;
+    let widened = r#"[{"name":"a","permissions":{"contents":"write"}},{"name":"b","permissions":{"contents":"write"}}]"#;
+    let b = config_grants(base).unwrap();
+    assert!(widenings(&b, &config_grants(swapped).unwrap()).is_empty());
+    assert_eq!(widenings(&b, &config_grants(widened).unwrap()).len(), 1);
+}
+
+#[test]
+fn non_grant_permissions_maps_are_not_grants() {
+    // Claude Code settings: lists, not levels.
+    let settings = r#"{"permissions":{"allow":["Bash(ls)"],"deny":[]}}"#;
+    assert!(config_grants(settings).unwrap().scopes.is_empty());
+    // No keyword: not even parsed (so an unrelated malformed file is not "unreadable").
+    assert!(config_grants("{ not json").unwrap().scopes.is_empty());
+    assert!(config_grants("permissions: [").is_err());
+}
+
+// ---- diff lines
+
+fn set(lines: &[&str]) -> HashSet<String> {
+    lines.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn added_grant_lines_widen_unless_moved() {
+    let patch = "@@ -1 +1 @@\n+  body='{permissions:{contents:\"write\"}}'\n";
+    assert_eq!(line_widenings(patch, &set(&[]), &set(&[])).len(), 1);
+    let moved = "body='{permissions:{contents:\"write\"}}'";
+    assert!(line_widenings(patch, &set(&[moved]), &set(&[])).is_empty());
+    for line in [
+        "+gh auth refresh -h github.com --scopes admin:org",
+        "+  \"repository_selection\": \"all\",",
+        "+permissions: write-all",
+        "+    \"oauth_scopes\": [\"repo\"]",
+    ] {
+        assert_eq!(
+            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).len(),
+            1,
+            "{line}"
+        );
+    }
+    // Reads, comments and unrelated code are not grants.
+    for line in [
+        "+  body='{permissions:{contents:\"read\"}}'",
+        "+# contents: write is not needed here",
+        "+let level = Level::Write;",
+        "+mode: write",
+    ] {
+        assert!(
+            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).is_empty(),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn removing_a_restriction_widens_unless_it_is_kept() {
+    let dropped =
+        "@@\n-  --data '{repositories:[$repo], permissions:{contents:\"read\"}}'\n+  --data '{}'\n";
+    assert!(!line_widenings(dropped, &set(&[]), &set(&[])).is_empty());
+    // Narrowing a kept restriction: the restriction key is still added in the file.
+    let narrowed = "@@\n-  permissions:{contents:\"write\"}\n+  permissions:{contents:\"read\"}\n";
+    assert!(line_widenings(narrowed, &set(&[]), &set(&[])).is_empty());
+}
+
+// ---- the whole-PR decision
+
+fn entries(json: serde_json::Value) -> Vec<FileEntry> {
+    serde_json::from_value(json).unwrap()
+}
+
+fn no_read(_: &str) -> Result<String, String> {
+    Err("unexpected read".into())
+}
+
+#[test]
+fn hook_refactor_with_no_grant_is_not_a_widening() {
+    let list = entries(serde_json::json!([
+        {"filename": "defaults/hooks/guard-destructive.sh", "status": "modified",
+         "patch": "@@\n-old_check() {\n+new_check() {\n"},
+        {"filename": "defaults/hooks/tests/test-guard.sh", "status": "modified",
+         "patch": "@@\n+permissions: write-all\n"},
+        {"filename": "docs/guide.md", "status": "modified", "patch": "@@\n+contents: write\n"},
+        {"filename": "img/logo.png", "status": "added"}
+    ]));
+    assert_eq!(decide_files(&list, no_read, no_read), Verdict::NoWidening);
+}
+
+#[test]
+fn workflow_files_are_compared_at_base_and_head() {
+    let list = entries(serde_json::json!([
+        {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let base = |_: &str| Ok(format!("permissions: {{contents: read}}\n{JOB}"));
+    let head = |_: &str| Ok(format!("permissions: {{contents: write}}\n{JOB}"));
+    assert_eq!(
+        decide_files(&list, base, head),
+        Verdict::Widening(vec![".github/workflows/ci.yml: token:contents: read -> write".into()])
+    );
+    // Narrowing.
+    assert_eq!(decide_files(&list, head, base), Verdict::NoWidening);
+}
+
+#[test]
+fn added_removed_and_renamed_workflows() {
+    let added = entries(serde_json::json!([
+        {"filename": ".github/workflows/new.yml", "status": "added", "patch": "@@\n+x\n"}
+    ]));
+    let head = |_: &str| Ok(JOB.to_string());
+    assert!(matches!(decide_files(&added, no_read, head), Verdict::Widening(_)));
+
+    let removed = entries(serde_json::json!([
+        {"filename": ".github/workflows/old.yml", "status": "removed", "patch": "@@\n-x\n"}
+    ]));
+    assert_eq!(decide_files(&removed, head, no_read), Verdict::NoWidening);
+
+    // A rename reads the old path at the base: same grant, no widening.
+    let renamed = entries(serde_json::json!([
+        {"filename": ".github/workflows/b.yml", "previous_filename": ".github/workflows/a.yml",
+         "status": "renamed"}
+    ]));
+    let base = |p: &str| {
+        assert_eq!(p, ".github/workflows/a.yml");
+        Ok(JOB.to_string())
+    };
+    assert_eq!(decide_files(&renamed, base, head), Verdict::NoWidening);
+}
+
+#[test]
+fn unreadable_evidence_defers_but_a_widening_still_wins() {
+    let list = entries(serde_json::json!([
+        {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let fail = |_: &str| Err("HTTP 502".to_string());
+    assert!(matches!(decide_files(&list, fail, fail), Verdict::Unreadable(_)));
+    let bad = |_: &str| Ok("jobs: [".to_string());
+    assert!(matches!(decide_files(&list, bad, bad), Verdict::Unreadable(_)));
+
+    let no_patch = entries(serde_json::json!([
+        {"filename": "src/big.rs", "status": "modified"}
+    ]));
+    assert!(matches!(decide_files(&no_patch, no_read, no_read), Verdict::Unreadable(_)));
+
+    let mixed = entries(serde_json::json!([
+        {"filename": "src/big.rs", "status": "modified"},
+        {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+  \"contents\": \"write\",\n"}
+    ]));
+    assert!(matches!(decide_files(&mixed, no_read, no_read), Verdict::Widening(_)));
+}
+
+#[test]
+fn a_grant_moved_between_files_is_not_a_widening() {
+    let list = entries(serde_json::json!([
+        {"filename": "scripts/a.sh", "status": "modified",
+         "patch": "@@\n-  perms='{\"contents\":\"write\"}'\n"},
+        {"filename": "scripts/lib/b.sh", "status": "added",
+         "patch": "@@\n+  perms='{\"contents\":\"write\"}'\n"}
+    ]));
+    assert_eq!(decide_files(&list, no_read, no_read), Verdict::NoWidening);
+}
+
+#[test]
+fn file_kinds() {
+    assert_eq!(kind(".github/workflows/ci.yml"), Kind::Workflow);
+    assert_eq!(kind("defaults/.github/workflows/x.yaml"), Kind::Workflow);
+    assert_eq!(kind("infra/app.json"), Kind::Config);
+    assert_eq!(kind("loom-daemon/src/tokens.rs"), Kind::Lines);
+    assert_eq!(kind("defaults/scripts/tests/test-x.sh"), Kind::Skip);
+    assert_eq!(kind("loom-daemon/src/x_tests.rs"), Kind::Skip);
+    assert_eq!(kind("README.md"), Kind::Skip);
+}
