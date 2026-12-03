@@ -170,7 +170,7 @@ is not the expected "no checkpoint": check that the script exists first.
    test repository with the labels the sweep writes (`loom:triage`,
    `loom:curated`, `loom:issue`, `loom:building`) and a `gh` login that may edit
    it. Clone it to `$test_workspace` and run `scripts/install-loom.sh --yes
-   --repo-only "$test_workspace"` from the SHA under test. The installer
+   --repo-only --allow-non-main-source "$test_workspace"` from the SHA under test. The installer
    stops at an installation PR and leaves it for manual merge
    (`scripts/install/create-pr.sh:423`), so the checkout the daemon will use
    does not have the prompt yet. Merge that PR in the disposable repository
@@ -192,17 +192,34 @@ is not the expected "no checkpoint": check that the script exists first.
 4. **Worker readiness.** On the ordinary Claude path, `spawn-claude.sh` exits 78
    before the sweep starts when token selection fails
    (`spawn-claude.sh:1291-1303`, read from source). After the init, and before
-   any dispatch, check the pool without using the network or a model:
-   `test -d "$LOOM_SHARED_TOKENS_DIR"` and `loom-daemon tokens check --ranking`
-   must both succeed in that shell. If they do not, provision test credentials
-   into `$LOOM_SHARED_TOKENS_DIR` (inside the sandbox directory, mode 0700, files
-   0600, never inside a checkout or a worktree, never printed or committed),
-   for example with `loom-daemon tokens bootstrap --shared`. For another runtime
-   (`LOOM_RUNTIME`), use that runtime's own credential-free readiness check
-   instead and record which one. The run does not start until readiness passes.
-5. **Daemon.** Register the disposable checkout with `loom-daemon workspace
-   add "$test_workspace"` (absolute path) and start the sandboxed daemon with
-   its work finder off, which is the shipped default. Record the socket path.
+   any dispatch, check that an account is selectable with the purely
+   file-based selector, which uses no network and no model and prints no secret:
+   `loom-daemon tokens select --no-key --workspace "$test_workspace"` must exit
+   0 in that shell. Do not use `loom-daemon tokens check --ranking` as the gate:
+   it exits 0 on an empty pool or one whose tokens are all marked bad, and with
+   its default `--source auto` it can call the Anthropic API with a model when
+   the ranking file is absent or stale. Exit 78 means the pool is missing, empty
+   or all-bad: provision test credentials into `$LOOM_SHARED_TOKENS_DIR` (inside
+   the sandbox directory, mode 0700, files 0600, never inside a checkout or a
+   worktree, never printed or committed), for example with `loom-daemon tokens
+   bootstrap --shared`, and run the selector again. For another runtime
+   (`LOOM_RUNTIME`), use that runtime's own secret-free local check and record
+   which one: `loom-daemon accounts check` for Codex, `loom-daemon api-keys
+   health` for API-key profiles, or `loom-daemon worker profile-check` for a
+   native model profile (each run from `$test_workspace`). The run does not
+   start until readiness passes.
+5. **Daemon.** The sandbox init sets `LOOM_TEST_ALLOW_SYSTEMD=0`, which the
+   start and stop wrappers do not read, so isolate the OS supervisor explicitly
+   (#5501): `export LOOM_DAEMON_LAUNCHD=0 LOOM_DAEMON_SYSTEMD=0`, and if this
+   shell is inside a Loom agent session, unset the ambient `LOOM_ROLE`,
+   `LOOM_TERMINAL_ID` and `LOOM_SWEEP_*` variables first. Without this the
+   wrappers address the host's production LaunchAgent or systemd unit. Register
+   the disposable checkout with an inline registry prefix, so a guard that reads
+   the literal command text sees it: `LOOM_WORKSPACES_PATH="$LOOM_WORKSPACES_PATH"
+   loom-daemon workspace add "$test_workspace"` (absolute path). Start the
+   sandboxed daemon with its work finder off:
+   `"$test_workspace/.loom/scripts/cli/loom-daemon-start.sh" --no-work-finder
+   --no-health-gate`. Record the socket path.
 6. **Dispatch and cancel.** Always dispatch and cancel against the disposable
    checkout: `loom-daemon dispatch --workspace "$test_workspace" <N>` and
    `loom-daemon cancel --workspace "$test_workspace" --issue <N>`. Record the
@@ -248,9 +265,12 @@ is not the expected "no checkpoint": check that the script exists first.
      `builder-done`, or `$test_workspace/.loom/worktrees/issue-<N>` appearing;
    - daemon: the sandbox `daemon.log` lines matching `sweep_registry:` for
      the issue, `loom-daemon quarantine list`, and the child's log path.
-9. **Afterwards.** Run `live_state_sandbox_assert_untouched` (exit 0 means no
-   live state path was written), stop the sandboxed daemon through its own
-   stop path, and add the observations to section 6 of this file.
+9. **Afterwards.** Stop the sandboxed daemon first, through its own stop path
+   and with the supervisor still isolated: `LOOM_DAEMON_LAUNCHD=0
+   LOOM_DAEMON_SYSTEMD=0 "$test_workspace/.loom/scripts/cli/loom-daemon-stop.sh"`.
+   Only then run `live_state_sandbox_assert_untouched` (exit 0 means no live
+   state path was written), so the guard also covers anything the stop wrote.
+   Then add the observations to section 6 of this file.
 
 Pass is the end state of section 3.4 for each scenario. A matching
 `loom:lease-yield` comment with the lease released is required for each of the
