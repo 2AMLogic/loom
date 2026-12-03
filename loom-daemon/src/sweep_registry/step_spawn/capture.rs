@@ -249,17 +249,20 @@ pub(crate) fn never_started_reason(
 /// not the telemetry projection, so a Champion `requeued` holds for any gate
 /// (`ci_pending`, `merge_rc<N>`, `pin_missing`): not merged, still approved,
 /// retry shortly. A Champion `skipped` stop is not listed and climbs the
-/// no-progress ladder.
+/// no-progress ladder — except the typed broker-unavailable stop (#16588),
+/// which releases as its own neutral outcome.
 const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 
 /// The captain release outcome for a step that ended `class` / `reason`: the
 /// class, except that a `noop` waiting on CI is `ci_wait` (#12551), which the
-/// captain holds briefly instead of climbing its no-progress ladder, and a
+/// captain holds briefly instead of climbing its no-progress ladder; a
 /// `failed` whose seat's sandbox refused every tool call is
-/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506),
-/// which the captain holds not at all and charges to no streak — the same
-/// nothing the ledger charges it (`effect_of`, #14455). Keyed on the line
-/// like the ledger, so the two never disagree about one step.
+/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506);
+/// and a Champion stop whose session could not reach its status broker is
+/// [`crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME`] (#16588) —
+/// both held not at all and charged to no streak: the seat's or the
+/// placement's fault, never the item's. Keyed on the line like the ledger, so
+/// the two never disagree about one step.
 fn release_token(class: &'static str, reason: &str) -> &'static str {
     if class == "noop" && CI_WAIT_REASONS.contains(&reason) {
         crate::fleet_dispatch::table::CI_WAIT_OUTCOME
@@ -267,6 +270,9 @@ fn release_token(class: &'static str, reason: &str) -> &'static str {
         && reason == crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE
     {
         crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME
+    } else if class == "noop" && reason == crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE
+    {
+        crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME
     } else {
         class
     }

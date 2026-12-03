@@ -116,6 +116,11 @@ pub const MAX_FREE_CLAIM_LOST_PER_TICK: u32 = 16;
 /// the writer reads behind it, are unchanged. Draws stay without
 /// replacement, so a tick also stops when its pool drains.
 pub const MAX_FREE_CAPTAIN_REFUSALS_PER_TICK: u32 = 128;
+/// The spawn refusal of a Champion merge step no host-checkout session could
+/// take (#16588, `sweep_registry::step_spawn`): a host constraint.
+pub const REFUSAL_BROKER_UNAVAILABLE: &str =
+    crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+
 /// The spawn refusal of a Judge step whose head's CI is still running
 /// (#15972, `sweep_registry::step_spawn::CI_PENDING_REASON`): a cheap pass
 /// like a captain refusal.
@@ -466,6 +471,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
+        // #16588: no session on this host can reach the status broker a
+        // Champion merge step's target requires — this host's constraint.
+        REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
         "pool_exhausted"
         | "no_token_pool"
         | "token_selection_failed"
