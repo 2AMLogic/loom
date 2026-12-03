@@ -10278,6 +10278,78 @@ unmeasurable volume never skips a fetch.
 
 See `loom-daemon/src/git_tmp_reclaim.rs` and `loom-daemon/src/fetch_headroom.rs`.
 
+#### Per-host OpenCode store rotation (#16376)
+
+**What was growing.** Every `opencode run` a dispatch host launches writes into
+one shared SQLite store,
+`~/.loom/opt/opencode-<ver>/xdg/data/opencode/opencode.db`, and nothing
+shrinks it: OpenCode 1.18.31 keeps every `event` row (88% of the file is full
+~80 KB `message.updated` snapshots), its `cleanup prune=7.days` line is a
+`git gc` on the snapshot repository rather than a database prune, and Loom
+only reads the file. Measured 2026-12-01: 12.8 GiB after three days on
+loom-crew-7 (+300 MB in 43 minutes with 5–7 steps running), 10–21 GB across
+loom-crew-1/2/7/8.
+
+**What it does.** On the scheduled `worktreeReaper` tick, each Loom-managed
+store whose newest archive is older than `intervalSecs` (default 24 h; a store
+with no archive is due at once) and is at least 256 MiB big is rotated:
+
+1. `VACUUM INTO` on a read-only connection writes a consistent, compacted
+   snapshot to `opencode.db.archive.partial` (one read transaction; in WAL
+   mode a reader never blocks a writer, so a launch is never stalled — 55 MB/s
+   measured against 6.5 MB/s for the backup API under the same writers).
+2. The snapshot must pass `PRAGMA integrity_check`; any failure removes it and
+   leaves the live file untouched.
+3. Only when **no process on the host holds the live file, its `-wal` or its
+   `-shm` open** (a `/proc/<pid>/fd` walk, taken before any I/O and again
+   immediately before the swap; the live pair is also fingerprinted across the
+   snapshot so a launch that opened, wrote and closed under it defers the
+   attempt) the partial is renamed to `opencode.db.<UTC-timestamp>.archive`
+   and the live trio is removed — live file first, so a fresh database never
+   finds a stale WAL beside it. OpenCode recreates a fresh store on its next
+   launch; `opencode_usage` reads the live file plus the archive and counts
+   each session id once across them.
+
+A deferred attempt (a holder at either probe) writes nothing and logs one
+line; it retries on the next tick. Less free space than the live file's size
+refuses to snapshot with one WARN. Exactly one archive is kept (older ones are
+deleted after a successful swap), so the store plus its archive is at most two
+intervals of growth. A store with no live file but an orphaned `-wal`/`-shm`
+(a swap that died between those steps) has them removed once nothing holds
+them. Only Loom-managed stores are rotated — the `LOOM_OPENCODE_DB` pin when
+set, else every `~/.loom/opt/opencode-<ver>` store; the operator's own XDG
+store and the per-launch guarded stores are not touched. On a host with no
+`/proc` nothing is ever rotated.
+
+**Opt-in (default OFF).** The swap is not undone by a `git revert`, and the
+snapshot plus integrity check of a 10-21 GB store runs inside the reaper tick,
+so the pass is inert until an operator enables it
+(`autonomous.worktreeReaper.opencodeDbRotation.enabled: true` or
+`LOOM_OPENCODE_DB_ROTATION=1`) after the live verification in #16415. Try
+`dryRun: true` first.
+
+```json
+{
+  "autonomous": {
+    "worktreeReaper": {
+      "opencodeDbRotation": {
+        "enabled": true,
+        "intervalSecs": 86400,
+        "dryRun": false
+      }
+    }
+  }
+}
+```
+
+| Env var | Config key | Precedence | Default |
+|---------|-----------|------------|---------|
+| `LOOM_OPENCODE_DB_ROTATION` | `autonomous.worktreeReaper.opencodeDbRotation.enabled` | env > config > default | `false` (off; opt-in, enable only after the live verification in #16415) |
+| `LOOM_OPENCODE_DB_ROTATION_INTERVAL_SECS` | `autonomous.worktreeReaper.opencodeDbRotation.intervalSecs` | env > config > default | `86400` (24 h; floor 900) |
+| `LOOM_OPENCODE_DB_ROTATION_DRY_RUN` | `autonomous.worktreeReaper.opencodeDbRotation.dryRun` | env > config > default | `false` (live) |
+
+See `loom-daemon/src/opencode_db_rotation.rs`.
+
 #### Guarded native-harness launch state reclaim (#8650, dedup + path fix #8693)
 
 **What was leaking.** Every guarded native harness launch (pi / opencode /

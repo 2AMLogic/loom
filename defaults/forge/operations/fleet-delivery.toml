@@ -641,6 +641,9 @@ unknowns = [
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/ci_telemetry/logs.rs"
+[[operation.callers]]
+kind = "script"
+path = "scripts/version-bump-notify-failure.sh"
 
 [[operation]]
 id = "ci.rerun"
