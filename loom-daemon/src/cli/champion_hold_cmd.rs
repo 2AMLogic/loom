@@ -61,8 +61,10 @@ pub enum ChampionHoldCommand {
     /// Decide the ratification hold's tick for a PR (#12992): reads the head
     /// contents of every spec/decision file the PR changes and the trusted
     /// comments, and prints `LOOM-CHAMPION-RATIFICATION verdict=<clear|hold>
-    /// action=<none|hold|stands|release|clear> pr=<N>
-    /// head=<sha> files=<a,b|->`. Exit 3 with no stdout when a read failed.
+    /// action=<none|hold|stands|release|keys|clear> pr=<N>
+    /// head=<sha> files=<a,b|-> keys=<pass|hold>`. `keys=pass` when both
+    /// trusted reviewer keys approve the head (#16711), which ratifies
+    /// without a person's release. Exit 3 with no stdout when a read failed.
     Ratification(TargetArgs),
 
     /// Read-only calibration of merge-risk self-releases (#12952): lists PRs
@@ -305,13 +307,11 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     if !unreadable_candidates(&files, &cfg).is_empty() {
         fail("head content");
     }
-    let comments: Vec<Comment> = trusted_comments(repo, t.pr, root)
-        .unwrap_or_else(|| fail("trusted comments"))
-        .iter()
-        .filter_map(Comment::from_record)
-        .collect();
+    let records = trusted_comments(repo, t.pr, root).unwrap_or_else(|| fail("trusted comments"));
+    let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     let verdict = scan(&files, &cfg);
-    let action = decide(&verdict, &comments, &head);
+    let keys = keys_pass(&pull, &head, t.pr, &records);
+    let action = decide(&verdict, &comments, &head, keys);
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
         Verdict::Hold(h) => ("hold", h.clone()),
@@ -326,10 +326,30 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         hit.join(",")
     };
     format!(
-        "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed}",
+        "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} keys={}",
         action.as_str(),
-        t.pr
+        t.pr,
+        if keys { "pass" } else { "hold" }
     )
+}
+
+/// Whether both trusted reviewer keys approve `head` of this PR (#16711):
+/// the ratification gate read off the PR's trusted comment records. A marker
+/// is bound to its PR by `block=<owner/name>#<N>`, so the PR record's own
+/// `base.repo.full_name` names it — never the `{owner}/{repo}` placeholder.
+/// Anything unreadable (no full name, a record without its identity fields)
+/// is no key: fail closed to the hold.
+fn keys_pass(pull: &Value, head: &str, pr: u64, trusted: &[Value]) -> bool {
+    use crate::role_runner::ratification_gate::evaluate_gate;
+    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
+    let Some(nwo) = pull.pointer("/base/repo/full_name").and_then(Value::as_str) else {
+        return false;
+    };
+    let markers: Vec<MarkerComment> = trusted
+        .iter()
+        .filter_map(MarkerComment::from_record)
+        .collect();
+    evaluate_gate(&resolve_status(head, nwo, pr, &markers)).passes()
 }
 
 fn ratification_candidate(
@@ -623,5 +643,52 @@ mod calibration_io_tests {
             "o/r",
             end
         ));
+    }
+}
+
+#[cfg(test)]
+mod keys_pass_tests {
+    use super::keys_pass;
+    use serde_json::{json, Value};
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn pull() -> Value {
+        json!({"head": {"sha": HEAD}, "base": {"repo": {"full_name": "o/r"}}})
+    }
+
+    fn rec(id: u64, key: &str, verdict: &str, sha: &str, block: &str) -> Value {
+        json!({
+            "id": id,
+            "created_at": "2026-12-03T12:00:00Z",
+            "html_url": format!("https://example/o/r/pull/7#issuecomment-{id}"),
+            "user": {"login": "loom-fleet-dispatch[bot]"},
+            "body": format!(
+                "<!-- RATIFY-KEY: {key} verdict={verdict} block={block} sha={sha} \
+                 reviewer=ratification-{key} date=2026-12-03T12:00:00Z -->\nreview"
+            ),
+        })
+    }
+
+    /// #16711: the verb's `keys=` reads both approving keys at this head and
+    /// this PR, from the records it already treats as trusted.
+    #[test]
+    fn both_approving_keys_at_this_head_pass_and_anything_less_holds() {
+        let both = [
+            rec(1, "ee", "approve", HEAD, "o/r#7"),
+            rec(2, "market", "competitive", HEAD, "o/r#7"),
+        ];
+        assert!(keys_pass(&pull(), HEAD, 7, &both));
+        // One key missing, or negative.
+        assert!(!keys_pass(&pull(), HEAD, 7, &both[..1]));
+        let negative = [both[0].clone(), rec(2, "market", "escalate", HEAD, "o/r#7")];
+        assert!(!keys_pass(&pull(), HEAD, 7, &negative));
+        // A changed head: the keys name the old one.
+        let moved = "f".repeat(40);
+        assert!(!keys_pass(&pull(), &moved, 7, &both));
+        // Another PR's keys do not carry over.
+        assert!(!keys_pass(&pull(), HEAD, 8, &both));
+        // No repo name on the PR record: fail closed.
+        assert!(!keys_pass(&json!({}), HEAD, 7, &both));
     }
 }
