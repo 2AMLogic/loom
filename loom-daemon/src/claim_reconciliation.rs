@@ -2741,6 +2741,64 @@ pub mod forge {
             .max()
     }
 
+    /// One `labeled` / `unlabeled` event of a claim label on an item's
+    /// timeline, oldest first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ClaimLabelEvent {
+        /// `true` for a `labeled` event, `false` for `unlabeled`.
+        pub labeled: bool,
+        pub at: DateTime<Utc>,
+    }
+
+    /// Every `labeled` / `unlabeled` event of `label` on `number`'s timeline,
+    /// oldest first (Issue #16614). [`fetch_claim_labeled_at`] keeps only the
+    /// applications, so two claims can share one `labeled_at`; the removals
+    /// between them are what tells a current claim from an earlier one.
+    /// `None` when the read failed or an event's kind or time is unreadable —
+    /// callers keep the claim.
+    pub(crate) fn fetch_claim_label_history(
+        gh_bin: &Path,
+        root: &Path,
+        number: u32,
+        label: &str,
+    ) -> Option<Vec<ClaimLabelEvent>> {
+        let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
+        let jq = format!(
+            r#".[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "{label}") | {{event, created_at}}"#
+        );
+        let out = gh_call::ok_stdout(gh_call::read("claim.pr_timeline", gh_bin, root).args([
+            "api",
+            &path,
+            "--paginate",
+            "--jq",
+            &jq,
+        ]))?;
+        parse_claim_label_history(&out)
+    }
+
+    /// Parse the history read (one record per event; `--paginate` re-runs the
+    /// filter per page, Issue #4637). `None` on a malformed record or an
+    /// event whose kind or time cannot be read: an incomplete history is not
+    /// evidence.
+    pub(crate) fn parse_claim_label_history(stdout: &[u8]) -> Option<Vec<ClaimLabelEvent>> {
+        crate::comment_trust::records::parse_records(stdout)?
+            .iter()
+            .map(|e| {
+                let labeled = match e.get("event").and_then(serde_json::Value::as_str) {
+                    Some("labeled") => true,
+                    Some("unlabeled") => false,
+                    _ => return None,
+                };
+                Some(ClaimLabelEvent {
+                    labeled,
+                    at: DateTime::parse_from_rfc3339(e.get("created_at")?.as_str()?)
+                        .ok()?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
     /// Outcome of probing the forge for a claim's lease-record freshness
     /// (Issue #7591). Deliberately distinguishes "the forge was consulted and
     /// answered" (`Found`/`NotFound`) from "the forge was NOT successfully
