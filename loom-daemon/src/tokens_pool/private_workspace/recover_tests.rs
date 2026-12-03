@@ -5376,6 +5376,23 @@ fn a_mirror_already_refreshed_this_pass_is_not_fetched_again() {
     assert_eq!(done.len(), 2, "a successful refresh joins the pass set");
 }
 
+/// A new seat's mirrors are fetched by `plan_binds` before the container
+/// exists, so its counts are what the registration log must report — not
+/// `RefreshCounts::default()` (#16550).
+#[test]
+#[serial]
+fn planning_a_new_seats_mirrors_reports_the_real_refresh_counts() {
+    let env = setup();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    let (binds, counts) = mirror::plan_binds(env.workspace.path(), &env.config, None);
+    assert_eq!(binds.len(), refreshed.borrow().len());
+    assert!(!binds.is_empty());
+    assert_eq!(counts.refreshed, binds.len());
+    assert_eq!(counts.deduplicated, 0);
+}
+
 #[test]
 #[serial]
 fn a_present_batch_costs_no_docker_lease_or_mirror_call() {

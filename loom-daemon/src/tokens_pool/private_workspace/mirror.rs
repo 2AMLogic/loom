@@ -885,12 +885,15 @@ fn plan_one(workspace: &Path, root: &Path, id: &RepoId, account: &str) -> Result
 /// The mirror binds a NEW container of this account is created with (#14680):
 /// the slugs of every registered repository whose store could be proved,
 /// refreshed and attached. Any failure skips that repository — its clone
-/// stays fully private — and is never fatal to the session.
+/// stays fully private — and is never fatal to the session. The returned
+/// [`RefreshCounts`] is what this planning pass really fetched, so a new
+/// seat's registration cost log reports it instead of zero (#16550).
 pub(super) fn plan_binds(
     workspace: &Path,
     config: &Config,
     mut refreshed_in_pass: Option<&mut RefreshedMirrors>,
-) -> Vec<String> {
+) -> (Vec<String>, RefreshCounts) {
+    let mut counts = RefreshCounts::default();
     let root = match mirror_root() {
         Ok(root) => root,
         Err(error) => {
@@ -899,7 +902,7 @@ pub(super) fn plan_binds(
                  ({error})",
                 config.account
             );
-            return Vec::new();
+            return (Vec::new(), counts);
         }
     };
     let mut targets = vec![config.primary()];
@@ -928,6 +931,7 @@ pub(super) fn plan_binds(
             Ok(()) => {
                 // plan_one refreshed this store: a later seat of the pass
                 // need not fetch it again (it still proves and attaches).
+                counts.refreshed += 1;
                 if let Some(done) = refreshed_in_pass.as_deref_mut() {
                     done.insert((workspace.to_path_buf(), id.key.clone()));
                 }
@@ -941,7 +945,7 @@ pub(super) fn plan_binds(
             ),
         }
     }
-    binds
+    (binds, counts)
 }
 
 /// The in-container objects path preparation of `target` borrows through:

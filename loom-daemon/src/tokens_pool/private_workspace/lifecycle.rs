@@ -501,6 +501,10 @@ fn start_batch(
     // Whether `plan_binds` already proved, refreshed and attached this
     // container's mirrors, which makes a second host refresh redundant.
     let mut mirrors_planned = false;
+    // What `plan_binds` fetched and how long that took, for the registration
+    // cost log: it runs before the container timer, so neither would
+    // otherwise see it (#16550).
+    let mut planned = (mirror::RefreshCounts::default(), std::time::Duration::ZERO);
     if let Some(state) = &state {
         if image.is_some_and(|requested| state["Config"]["Image"] != requested) {
             bail!("session image differs from --image; stop the idle container before recreating it with the requested image");
@@ -556,7 +560,11 @@ fn start_batch(
         // never refused for a mirror's sake.
         mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
-            mirror::plan_binds(workspace, &config, refreshed_mirrors.as_deref_mut())
+            let plan_started = std::time::Instant::now();
+            let (binds, counts) =
+                mirror::plan_binds(workspace, &config, refreshed_mirrors.as_deref_mut());
+            planned = (counts, plan_started.elapsed());
+            binds
         } else {
             Vec::new()
         };
@@ -630,8 +638,13 @@ fn start_batch(
     // registration left them, and sweeping them again per binding is the
     // quadratic cost this batch removes. An operator start keeps the full sweep.
     let mirror_started = std::time::Instant::now();
+    let mirror_planned_elapsed = if state_was_none && mirrors_planned {
+        planned.1
+    } else {
+        std::time::Duration::ZERO
+    };
     let counts = if state_was_none && mirrors_planned {
-        mirror::RefreshCounts::default()
+        planned.0
     } else if unattended.is_some() {
         let targets: Vec<Target> = added
             .iter()
@@ -649,7 +662,7 @@ fn start_batch(
             added.len(),
             if added.len() == 1 { "y" } else { "ies" },
             container_elapsed.as_millis(),
-            mirror_started.elapsed().as_millis(),
+            (mirror_started.elapsed() + mirror_planned_elapsed).as_millis(),
             counts.refreshed,
             counts.deduplicated
         );
