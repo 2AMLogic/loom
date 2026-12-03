@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-03
 
+- **Issue #16706** (closed): Remove stale MCP sections from docs/guides/testing.md (document six removed tools)
+- **PR #16707**: docs: remove stale MCP sections from the testing guide
+- **PR #16688**: fix(merge-queue): keep broker-required merges off private clones
 - **Issue #16696** (closed): Self-release calibration aborts a repository report on confidence recorded in prose
 - **PR #16700**: fix: keep self-release calibration usable with prose and incomplete records
 - **Issue #16594** (closed): Report the failure class on OpenCode runtime spans
