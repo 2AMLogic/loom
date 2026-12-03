@@ -118,8 +118,10 @@ on a 60 s window over `/issues/<N>/events`; the reaper proves the swap on a
 10 s window over `/issues/<N>/timeline`. With the two halves of the flip
 stamped in the same second or one second apart, the two shapes the fixtures
 use (test lines 305-306), both agree. If a real dispatch stamps them 10 s to
-60 s apart, the child restores and the reaper merely declines to re-add: the
-end state is unchanged. More than 60 s apart, the child restores nothing, and
+60 s apart, the child restores, and which path the reaper takes (decline, or
+re-add after seeing the earlier approval inside its cutoff,
+`prior_label.rs:96-105`) is not settled by reading; the end state is predicted
+unchanged either way. More than 60 s apart, the child restores nothing, and
 the outcome then depends on the order: with `unlabeled loom:issue` stamped
 first the reaper also declines and the issue ends `loom:curated` + `loom:triage`
 with no `loom:issue`, which is the deviation to file; with
@@ -153,58 +155,111 @@ issue's fifth criterion.
 
 Performed by a session that may spawn model workers, on a host other than a
 fleet dispatcher. PR numbers and SHAs below are what this record was written
-against; re-derive anything volatile before acting on it.
+against; re-derive anything volatile before acting on it. Throughout, `$TEST_REPO`
+is the disposable repository as `<owner>/<name>` and `$test_workspace` is the
+absolute path of its checkout. Every `gh` call below carries `--repo "$TEST_REPO"`
+(or an `/repos/$TEST_REPO/...` path), and every repository-local probe runs as
+`(cd "$test_workspace" && ...)`: the sandbox init changes into the sandbox
+directory, which is not a git repository, so a bare `gh issue view` or
+`./.loom/scripts/...` there fails for the wrong reason. A failed script lookup
+is not the expected "no checkpoint": check that the script exists first.
 
 1. **Build.** Build `loom-daemon` from the `main` SHA under test and record
    the absolute path to the binary and `loom-daemon --version`.
-2. **Disposable repository.** Use an unmonitored GitHub test repository with
-   the labels the sweep writes (`loom:triage`, `loom:curated`, `loom:issue`,
-   `loom:building`) and a `gh` login that may edit it. Clone it and install
-   Loom from the same SHA with `scripts/install-loom.sh --yes --repo-only
-   <checkout>`, then confirm the installed `sweep-wave-lifecycle.md` contains
-   `curator_route()`.
+2. **Disposable repository and installed prompt.** Use an unmonitored GitHub
+   test repository with the labels the sweep writes (`loom:triage`,
+   `loom:curated`, `loom:issue`, `loom:building`) and a `gh` login that may edit
+   it. Clone it to `$test_workspace` and run `scripts/install-loom.sh --yes
+   --repo-only "$test_workspace"` from the SHA under test. The installer
+   stops at an installation PR and leaves it for manual merge
+   (`scripts/install/create-pr.sh:423`), so the checkout the daemon will use
+   does not have the prompt yet. Merge that PR in the disposable repository
+   (`gh api -X PUT repos/$TEST_REPO/pulls/<PR>/merge`), then update the
+   checkout (`git -C "$test_workspace" pull --ff-only`). Then prove the
+   installed prompt is the tested one, not an older copy that happens to define
+   `curator_route()`:
+   `git -C <loom checkout> show <SHA>:defaults/.claude/commands/loom/sweep-wave-lifecycle.md | cmp - "$test_workspace/.claude/commands/loom/sweep-wave-lifecycle.md"`
+   must exit 0. Do not dispatch before it does.
 3. **Sandbox.** From a checkout of the SHA under test:
    `source defaults/scripts/tests/lib/live-state-sandbox.sh`, run
    `live_state_sandbox_snapshot`, then `live_state_sandbox_init <absolute
    sandbox dir>`. Only after that, `export LOOM_DAEMON_BIN=<binary>` and
    prepend its directory to `PATH`, then check `command -v loom-daemon` and
    `loom-daemon --version` in that shell. Re-verified at `0009775d1`: the
-   init unsets `LOOM_WORKSPACE` and `LOOM_DAEMON_BIN` and changes into the
-   sandbox (`live-state-sandbox.sh:594`, `596`, `603`).
-4. **Daemon.** Register the disposable checkout (`loom-daemon workspace add`)
-   and start the sandboxed daemon with its work finder off, which is the
-   shipped default. Record the socket path.
-5. **Per scenario.** Create the issue in the disposable repository with the
-   start labels of section 3.4 and wait until the labels read back. Dispatch
-   with `loom-daemon dispatch --workspace "$test_workspace" <N>`. Record the
-   sweep id from `loom-daemon status`, wait for the child to exit, then wait
-   for the daemon's reap tick before reading the end state. To stop after the
-   Builder-start observation in scenarios 2 and 4, use `loom-daemon cancel
-   --issue <N>`; never kill the child by pid.
-6. **Record, at each of the three points** (after the flip, after the child
-   exits, after the reap):
-   - labels: `gh issue view <N> --json labels --jq '[.labels[].name]|sort'`;
-   - flip timing: `gh api repos/<owner>/<repo>/issues/<N>/events --paginate`
+   init unsets `LOOM_WORKSPACE` and `LOOM_DAEMON_BIN`, changes into the
+   sandbox (`live-state-sandbox.sh:594`, `596`, `603`) and redirects the token
+   pool to `<sandbox>/tokens` (`:566`), which a fresh sandbox does not contain.
+4. **Worker readiness.** On the ordinary Claude path, `spawn-claude.sh` exits 78
+   before the sweep starts when token selection fails
+   (`spawn-claude.sh:1291-1303`, read from source). After the init, and before
+   any dispatch, check the pool without using the network or a model:
+   `test -d "$LOOM_SHARED_TOKENS_DIR"` and `loom-daemon tokens check --ranking`
+   must both succeed in that shell. If they do not, provision test credentials
+   into `$LOOM_SHARED_TOKENS_DIR` (inside the sandbox directory, mode 0700, files
+   0600, never inside a checkout or a worktree, never printed or committed),
+   for example with `loom-daemon tokens bootstrap --shared`. For another runtime
+   (`LOOM_RUNTIME`), use that runtime's own credential-free readiness check
+   instead and record which one. The run does not start until readiness passes.
+5. **Daemon.** Register the disposable checkout with `loom-daemon workspace
+   add "$test_workspace"` (absolute path) and start the sandboxed daemon with
+   its work finder off, which is the shipped default. Record the socket path.
+6. **Dispatch and cancel.** Always dispatch and cancel against the disposable
+   checkout: `loom-daemon dispatch --workspace "$test_workspace" <N>` and
+   `loom-daemon cancel --workspace "$test_workspace" --issue <N>`. Record the
+   sweep id from `loom-daemon status`. Never kill a child by pid.
+7. **Scenarios.** Create issues with the start labels of section 3.4 and wait
+   until the labels read back.
+   - **Scenario 1:** create the issue, dispatch, and let it hand back. Record
+     the Curator outcome (the deferral reason) and that no Builder started
+     (no `builder-done` checkpoint and no `.loom/worktrees/issue-<N>`).
+   - **Scenario 2 reuses scenario 1's issue.** Do not create a new one. Comment
+     the reproduction on that same issue, confirm the labels read back as the
+     end of scenario 1, wait out any dispatch backoff the daemon reported for
+     it after scenario 1 (`loom-daemon status` or the `sweep_registry:` log line
+     naming the retry time; a dispatch inside the backoff is refused, which is
+     a deviation to note only if the backoff has elapsed), then dispatch again.
+     Record the Curator outcome and that a Builder started.
+   - **Scenario 3:** a fresh never-approved `loom:triage` issue. As scenario 1.
+   - **Scenario 4:** a fresh `loom:curated` + `loom:issue` issue. Record that
+     Curator was skipped and that a Builder started.
+   - For each dispatch, wait for the child to exit, then for the daemon's reap
+     tick, before reading the final point. In scenarios 2 and 4 record the
+     Builder start first (the sweep writes `builder-done` after successful PR
+     creation, `sweep-wave-lifecycle.md:496-499`, so its absence early is not a
+     failure), and only then optionally cancel. Note for each whether the exit
+     was natural or followed a cancel: a cancel changes labels and leases by
+     its own path and is not evidence about the hand-back.
+8. **Record, at each of the three points** (after the flip, after the child
+   exits, after the reap), per dispatch:
+   - labels: `gh issue view <N> --repo "$TEST_REPO" --json labels --jq '[.labels[].name]|sort'`;
+   - flip timing: `gh api repos/$TEST_REPO/issues/<N>/events --paginate`
      filtered to the `loom:issue` and `loom:building` label events;
-   - lease comments: `gh api repos/<owner>/<repo>/issues/<N>/comments --jq`
+   - lease comments: `gh api repos/$TEST_REPO/issues/<N>/comments --jq`
      over bodies starting with `<!-- loom:lease`;
-   - claim guard: `loom-daemon forge check-claim <N>`, exit code and token
-     (`TRIAGE` is the expected token for scenarios 1 and 3);
-   - checkpoint: `./.loom/scripts/sweep-checkpoint.sh read <N>` (absent after
-     a hand-back);
-   - Builder start for scenarios 2 and 4: the checkpoint phase reaching
-     `builder-done`, or `.loom/worktrees/issue-<N>` appearing in the
-     disposable checkout;
+   - claim guard: `(cd "$test_workspace" && loom-daemon forge check-claim <N>)`,
+     exit code and token. Which token is expected depends on the point: an
+     observer reading right after the flip sees `BUILDING` for a claimed issue
+     that still carries `loom:triage`, so that is not a deviation; `TRIAGE` is
+     expected only after the hand-back (scenarios 1 and 3);
+   - checkpoint: `(cd "$test_workspace" && test -x ./.loom/scripts/sweep-checkpoint.sh && ./.loom/scripts/sweep-checkpoint.sh read <N>)`
+     (absent after a hand-back; an unrunnable script is an error in the run,
+     not an absent checkpoint);
+   - Builder start (scenarios 2 and 4): the checkpoint phase reaching
+     `builder-done`, or `$test_workspace/.loom/worktrees/issue-<N>` appearing;
    - daemon: the sandbox `daemon.log` lines matching `sweep_registry:` for
      the issue, `loom-daemon quarantine list`, and the child's log path.
-7. **Afterwards.** Run `live_state_sandbox_assert_untouched` (exit 0 means no
+9. **Afterwards.** Run `live_state_sandbox_assert_untouched` (exit 0 means no
    live state path was written), stop the sandboxed daemon through its own
    stop path, and add the observations to section 6 of this file.
 
-Pass is the end state of section 3.4 for each scenario, with the yield
-comment present and the lease released. For a deviation, file an issue with
-`./.loom/scripts/create-issue.sh` labelled `loom:triage` carrying the labels,
-lease state and daemon log lines observed, and name it on #16622.
+Pass is the end state of section 3.4 for each scenario. A matching
+`loom:lease-yield` comment with the lease released is required for each of the
+two hand-backs (the end of scenarios 1 and 3), and not for a dispatch whose
+Builder is still running and still owns its lease (scenarios 2 and 4). For a
+deviation, file an issue with `./.loom/scripts/create-issue.sh` labelled
+`loom:triage` and naming `--repo` for the repository intended (this one, not
+`$TEST_REPO`), carrying the labels, lease state and daemon log lines observed,
+and name it on #16622.
 
 ## 5. Deviations filed
 
