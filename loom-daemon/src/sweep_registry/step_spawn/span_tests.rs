@@ -37,6 +37,7 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -55,6 +56,7 @@ fn a_sized_steps_close_carries_its_story_points() {
             None,
             None,
             points,
+            None,
             None,
             None,
             None,
@@ -107,6 +109,7 @@ fn a_close_carries_the_runtime_that_ran_the_step() {
             &outcome,
             StepRole::Judge,
             runtime,
+            None,
             None,
             None,
             None,
@@ -485,6 +488,7 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             None,
+            None,
         )
         .1
     };
@@ -511,6 +515,7 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             pr,
+            None,
             None,
             None,
             None,
@@ -543,6 +548,7 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
             None,
             None,
             refused,
+            None,
             None,
             None,
         )
@@ -611,6 +617,7 @@ mod agrees {
             None,
             refused,
             post,
+            None,
             None,
         )
         .1
@@ -730,6 +737,7 @@ mod verdict {
             None,
             None,
             verdict,
+            None,
         )
         .1
     }
@@ -906,5 +914,157 @@ mod verdict {
             hold_auth_before: None,
         };
         assert_eq!(judge_verdict_of_record(staged, None), None);
+    }
+}
+
+/// #16720: a Champion step writes a `CHAMPION-STEP` line, not a
+/// `LOOM_STEP_OUTCOME` one; its close carries the same folded class and
+/// reason its captain release reads, plus the bounded gate of a stop.
+mod champion {
+    use super::*;
+
+    const CLASS: &str = "loom.step.outcome.class";
+    const REASON: &str = "loom.step.outcome.reason";
+    const GATE: &str = "loom.step.outcome.gate";
+
+    fn close_with(
+        line: Option<&StepOutcomeLine>,
+        champion: Option<&SectionOutcome>,
+    ) -> TraceAttributes {
+        let end = StepEnd::Exited(Some(0));
+        let role = StepRole::ChampionMerge;
+        let outcome = super::super::super::capture::tick_outcome(role, end, line);
+        sweep_close(
+            end, line, &outcome, role, None, None, None, None, None, None, None, None, champion,
+        )
+        .1
+    }
+
+    fn section(class: OutcomeClass, reason: &str, gate: Option<&str>) -> SectionOutcome {
+        SectionOutcome {
+            outcome: StepOutcome::new(class, reason),
+            gate: gate.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_champion_outcome_stamps_class_reason_and_gate() {
+        let c = close_with(None, Some(&section(OutcomeClass::Verdict, "merged", None)));
+        assert_eq!(c[CLASS], "verdict");
+        assert_eq!(c[REASON], "merged");
+        assert!(!c.contains_key(GATE));
+        let c = close_with(None, Some(&section(OutcomeClass::Noop, "requeued", Some("merge_rc7"))));
+        assert_eq!(c[CLASS], "noop");
+        assert_eq!(c[REASON], "requeued");
+        assert_eq!(c[GATE], "merge_rc7");
+    }
+
+    #[test]
+    fn without_a_champion_outcome_the_close_reads_none() {
+        let c = close_with(None, None);
+        assert_eq!(c[CLASS], "none");
+        for key in [REASON, GATE] {
+            assert!(!c.contains_key(key), "{key} without an outcome");
+        }
+    }
+
+    /// A `LOOM_STEP_OUTCOME` line, when there is one, stays the close's word.
+    #[test]
+    fn a_step_line_wins_over_a_champion_outcome() {
+        let l = StepOutcomeLine {
+            role: "champion".into(),
+            target: 7,
+            class: StepOutcomeClass::Failed,
+            reason: "r".into(),
+        };
+        let c =
+            close_with(Some(&l), Some(&section(OutcomeClass::Noop, "skipped", Some("ci_pending"))));
+        assert_eq!(c[CLASS], "failed");
+        assert_eq!(c[REASON], "r");
+        assert!(!c.contains_key(GATE));
+    }
+
+    /// One ended Champion step whose log holds `body` after its own dispatch
+    /// header: the drained close of its `loom.sweep`.
+    fn closed_step(role: StepRole, item: u32, before: &str, body: &str) -> SpanRecord {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+        let id = insert_step(&mut reg, item, role, pid);
+        let log = reg.compute_step_log_path(item, role);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "{before}==== loom-daemon dispatch: t sweep_id={id} item={item} step={role} ====\n{body}"
+            ),
+        )
+        .unwrap();
+        let span = open_sweep_span(dir.path(), &id, pid);
+        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)));
+        drop(span);
+        let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
+        drained(&journal)
+            .into_iter()
+            .find(|s| s.name == SpanName::Sweep)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_champion_steps_end_closes_with_its_champion_line() {
+        let m = StepRole::ChampionMerge;
+        for (body, class, reason, gate) in [
+            ("CHAMPION-STEP mode=pr item=7 outcome=merged\n", "verdict", "merged", None),
+            ("CHAMPION-STEP mode=pr item=7 outcome=held\n", "noop", "held", None),
+            (
+                "CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7\n",
+                "noop",
+                "requeued",
+                Some("merge_rc7"),
+            ),
+            (
+                "CHAMPION-STEP mode=pr item=7 outcome=skipped reason=ci_pending\n",
+                "noop",
+                "skipped",
+                Some("ci_pending"),
+            ),
+        ] {
+            let a = closed_step(m, 7, "", body).attributes;
+            assert_eq!(a[CLASS], class, "{body}");
+            assert_eq!(a[REASON], reason, "{body}");
+            assert_eq!(a.get(GATE).map(String::as_str), gate, "{body}");
+        }
+        let a = closed_step(
+            StepRole::ChampionPromote,
+            8,
+            "",
+            "CHAMPION-STEP mode=issue item=8 outcome=promoted\n",
+        )
+        .attributes;
+        assert_eq!(a[CLASS], "verdict");
+        assert_eq!(a[REASON], "promoted");
+        assert!(!a.contains_key(GATE));
+    }
+
+    /// The gateway Collector keeps the gate on a span, as the daemon's own
+    /// span allowlist does (the end-to-end case above drains through it).
+    #[test]
+    fn the_collector_keeps_the_gate() {
+        let config = include_str!("../../../../defaults/observability/collector/config.yaml");
+        assert!(config.contains(&format!("\"{GATE}\"")));
+    }
+
+    /// An earlier dispatch's `merged` is not this step's: its own section
+    /// wrote no line, so it closes `none` with no reason and no gate.
+    #[test]
+    fn an_earlier_dispatchs_line_is_not_this_steps_outcome() {
+        let before = "==== loom-daemon dispatch: t sweep_id=old item=7 step=champion_merge ====\n\
+                      CHAMPION-STEP mode=pr item=7 outcome=merged\n";
+        let a = closed_step(StepRole::ChampionMerge, 7, before, "no line here\n").attributes;
+        assert_eq!(a[CLASS], "none");
+        for key in [REASON, GATE] {
+            assert!(!a.contains_key(key), "{key}");
+        }
     }
 }
