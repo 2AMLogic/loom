@@ -77,7 +77,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 22] = [
+pub const REFUSE_REASONS: [&str; 23] = [
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
