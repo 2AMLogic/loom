@@ -68,7 +68,8 @@ pub enum ChampionHoldCommand {
     /// Read-only calibration of merge-risk self-releases (#12952): lists PRs
     /// carrying a trusted `champion:merge-risk-self-release` record that merged
     /// at least `--min-age-days` ago with whether the merge commit was reverted
-    /// within 7 days, then the hit rate per recorded-confidence bucket. Exit 3
+    /// within 7 days, then the hit rate per recorded-confidence bucket. Records
+    /// with missing or invalid confidence are listed as omissions. Exit 3
     /// (no partial rows) when any read failed.
     SelfReleaseCalibration {
         /// Only PRs merged at least this many days ago are reported.
@@ -383,6 +384,7 @@ fn calibration_report(
     let prs: Vec<Value> =
         serde_json::from_slice(&list.stdout).map_err(|_| "merged PR list is not JSON")?;
     let mut rows = Vec::new();
+    let mut omissions = String::new();
     let mut immature = 0usize;
     for p in &prs {
         let pr = p
@@ -400,10 +402,13 @@ fn calibration_report(
             .iter()
             .filter_map(|c| c.get("body").and_then(Value::as_str).map(str::to_string))
             .collect();
-        let Some(confidence) =
-            recorded_confidence(&bodies).map_err(|e| format!("PR #{pr}: {e}"))?
-        else {
-            continue;
+        let confidence = match recorded_confidence(&bodies) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(reason) => {
+                omissions.push_str(&format!("# PR #{pr} omitted: {reason}\n"));
+                continue;
+            }
         };
         if !is_mature(merged_at, now, min_age_days) {
             immature += 1;
@@ -430,6 +435,7 @@ fn calibration_report(
          # {immature} self-released PR(s) younger than the window omitted\n",
         prs.len()
     );
+    out.push_str(&omissions);
     for r in &rows {
         out.push_str(&format!(
             "PR #{} confidence={:.2} merged_at={} reverted={}\n",
