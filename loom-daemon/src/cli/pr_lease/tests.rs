@@ -6,8 +6,8 @@
 //! yield record are observed exactly as a claimant sees them.
 
 use super::renew::{
-    decide, forge_guard, forge_state, pre_patch_guard, renew_margin_secs, wall_secs, Clocks, Step,
-    LABEL_MISS_LIMIT, RENEW_MARGIN_SECS,
+    after_patch, decide, forge_guard, forge_state, pre_patch_guard, renew_margin_secs, wall_secs,
+    Clocks, Patched, Step, LABEL_MISS_LIMIT, RENEW_MARGIN_SECS,
 };
 use super::*;
 use std::fs;
@@ -531,7 +531,8 @@ const AUTHOR: &str =
 /// `<dir>/checks` the head's check runs; without them both are unreadable.
 /// `<dir>/fail_reads` (`<lo> <hi>`) fails the comment reads numbered `lo..=hi`
 /// (from 0, the pre-check) as a throttled forge would, and `<dir>/fail_patch`
-/// fails every PATCH after recording it. `<dir>/labels` logs every label
+/// fails every PATCH after recording it, as a 403; `<dir>/fail_patch_429`
+/// and `<dir>/fail_patch_404` fail it as those statuses (#16621). `<dir>/labels` logs every label
 /// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
 /// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
 /// `<dir>/bodies` holds the full body of every POST.
@@ -579,6 +580,8 @@ case " $* " in
   *" PATCH "*)
     echo "$*" >> "$D/patched"
     [ -f "$D/fail_patch" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
+    [ -f "$D/fail_patch_429" ] && {{ echo 'HTTP 429' >&2; exit 1; }}
+    [ -f "$D/fail_patch_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     prev=""; body=""; cid=""
     for a in "$@"; do
       [ "$prev" = "-f" ] && body="${{a#body=}}"
@@ -1674,6 +1677,89 @@ fn two_hosts_reclaiming_one_stale_judge_claim_produce_one_winner() {
     }
 }
 
+// ---- a rate-limited renewal (#16621) ---------------------------------------
+
+/// `Gh::patch` against the fake `gh` in `dir`, on lease comment 500.
+fn patch_lease(dir: &Path) -> Result<(), bool> {
+    Gh {
+        bin: fake_gh_path(dir),
+        root: dir.to_path_buf(),
+        write_repo: Ok("acme/widgets".to_string()),
+    }
+    .patch(500, "<!-- loom:pr-lease role=doctor host=h sweep=s -->")
+}
+
+/// A quota outage that refuses every renewal PATCH must not read as a lease
+/// that lapsed early, nor buy one extra renewal: the clock waits for a PATCH
+/// that landed, so the renewer retries inside the window and stops at the
+/// TTL margin exactly as it does after a successful one.
+#[test]
+fn a_rate_limited_renewal_is_retried_without_moving_the_clock_until_the_margin() {
+    let open = (true, vec!["loom:treating".to_string()]);
+    let ok = lease_renewer_exit_renew();
+    let mut m = 0;
+    let last_renewed = now();
+    // One cycle in, the forge refuses the PATCH: as a 403 and as a 429.
+    let attempt = last_renewed + chrono::Duration::minutes(5);
+    for flag in ["fail_patch", "fail_patch_429"] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join(flag), "").unwrap();
+        let refused = patch_lease(dir.path());
+        // Refused is not gone: only a 404 is.
+        assert_eq!(refused, Err(false), "{flag}");
+        assert_eq!(patched(dir.path()).lines().count(), 1, "{flag}: the PATCH was attempted");
+        let (clock, seen) = after_patch(refused, last_renewed, attempt);
+        assert_eq!(seen, Patched::Retry, "{flag}");
+        assert_eq!(clock, last_renewed, "{flag}: a refused PATCH is no renewal");
+        // The clock kept: the next cycles retry, inside the window…
+        let since = wall_secs(attempt, clock);
+        assert_eq!(
+            decide(
+                true,
+                Clocks {
+                    since_renewal_secs: since,
+                    ..fresh(10, 14_400)
+                },
+                ok,
+                Some(&open),
+                Some("loom:treating"),
+                &mut m
+            ),
+            Step::Renew,
+            "{flag}"
+        );
+        // …and the lease ages from the last PATCH that landed, so the loop
+        // stops at the margin without a PATCH that could revive it.
+        let limit = i64::try_from(900 - RENEW_MARGIN_SECS).unwrap();
+        let at_margin = last_renewed + chrono::Duration::seconds(limit);
+        let aged = Clocks {
+            since_renewal_secs: wall_secs(at_margin, clock),
+            ..fresh(20 * 60, 14_400)
+        };
+        assert!(
+            matches!(
+                decide(true, aged, ok, Some(&open), Some("loom:treating"), &mut m),
+                Step::Stop(_)
+            ),
+            "{flag}"
+        );
+        assert!(matches!(pre_patch_guard(at_margin, clock, 900), Step::Stop(_)), "{flag}");
+    }
+    // A PATCH that landed moves the clock; a vanished comment still stops.
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    assert_eq!(
+        after_patch(patch_lease(dir.path()), last_renewed, attempt),
+        (attempt, Patched::Renewed)
+    );
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail_patch_404"), "").unwrap();
+    assert_eq!(patch_lease(dir.path()), Err(true));
+    assert_eq!(after_patch(Err(true), last_renewed, attempt), (last_renewed, Patched::Gone));
+}
+
 // ---- prompt gates ---------------------------------------------------------
 
 /// The role prompts gate on `lease pr claim` / `fence` exit codes. Only 0
@@ -1687,7 +1773,8 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "doctor.md",
             include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
-            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
+            6, // Targeted Doctor uses the same guarded claim as the primary workflow; the
+               // completion write's own fence is the sixth (#16621).
         ),
         (
             "judge.md",
@@ -1697,7 +1784,8 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "loom-doctor/SKILL.md",
             include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
-            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
+            6, // Targeted Doctor uses the same guarded claim as the primary workflow; the
+               // completion write's own fence is the sixth (#16621).
         ),
         (
             "loom-judge/SKILL.md",
@@ -1727,6 +1815,256 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
             }
         }
         assert_eq!(text.matches(GATE).count(), gates, "{name}: gate count");
+    }
+}
+
+// ---- the completion gate (#16621) -----------------------------------------
+
+use crate::doctor_handback as hb;
+
+/// The head Doctor A pushed.
+const PUSHED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// The head A's lease recorded at claim, before that push.
+const CLAIMED: &str = "1111111111111111111111111111111111111111";
+
+/// Which `changes-requested` verdict sits at the head a completion write
+/// names.
+#[derive(Clone, Copy)]
+enum Verdict {
+    /// None: the Doctor pushed past the rejection it answers. The ordinary fix.
+    Pushed,
+    /// One that predates the claim: the fix needed no commit, so the
+    /// hand-back is at the claim-time SHA (#13936).
+    SameSha,
+}
+
+/// Every completion write: at a pushed head, and at the claim-time head.
+const EVERY_COMPLETION: [(&str, Verdict); 2] =
+    [(PUSHED, Verdict::Pushed), (CLAIMED, Verdict::SameSha)];
+
+/// A recording [`hb::Forge`]: the PR's labels and head, every label write in
+/// order, and the heads the completion write reported as pushed (#16102).
+struct Pr {
+    labels: Vec<String>,
+    head: &'static str,
+    verdict: Verdict,
+    writes: Vec<String>,
+    reported: Vec<String>,
+}
+
+impl Pr {
+    /// The PR as a Doctor leaves a repair: rejected, claimed, not re-queued.
+    fn after_fix(head: &'static str, verdict: Verdict) -> Self {
+        Self {
+            labels: vec![hb::CHANGES.to_string(), hb::CLAIM.to_string()],
+            head,
+            verdict,
+            writes: Vec::new(),
+            reported: Vec::new(),
+        }
+    }
+
+    fn has(&self, label: &str) -> bool {
+        self.labels.iter().any(|l| l == label)
+    }
+}
+
+impl hb::Forge for Pr {
+    fn read(&mut self) -> Option<hb::Snapshot> {
+        Some(hb::Snapshot {
+            labels: self.labels.clone(),
+            head_sha: self.head.to_string(),
+        })
+    }
+    fn add(&mut self, label: &str) -> bool {
+        self.writes.push(format!("add {label}"));
+        if !self.has(label) {
+            self.labels.push(label.to_string());
+        }
+        true
+    }
+    fn remove(&mut self, label: &str) -> bool {
+        self.writes.push(format!("remove {label}"));
+        self.labels.retain(|l| l != label);
+        true
+    }
+    fn rejected_at(&mut self, _head: &str) -> Option<bool> {
+        Some(!matches!(self.verdict, Verdict::Pushed))
+    }
+    fn rejected_precedes_claim(&mut self, _head: &str) -> Option<bool> {
+        Some(matches!(self.verdict, Verdict::SameSha))
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.reported.push(head.to_string());
+    }
+}
+
+/// Doctor A, on one host.
+fn doctor_a() -> Identity {
+    who(Role::Doctor, "sweep-a")
+}
+
+/// Doctor B, on another.
+fn doctor_b() -> Identity {
+    Identity {
+        role: Role::Doctor,
+        host: "host-b".into(),
+        sweep: "sweep-b".into(),
+        step: None,
+    }
+}
+
+/// The PR read the fake answers while a Doctor holds it: open, at `head`,
+/// rejected and claimed.
+fn claimed_pr(dir: &Path, head: &str) {
+    fs::write(
+        dir.join("pull"),
+        format!(
+            r#"{{"state":"open","head":"{head}","labels":["loom:changes-requested","loom:treating"]}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// A's lease (comment 100 — claimed before anything the fake allocates, so
+/// its id is the smaller, as on a forge), `age_min` old, recorded at
+/// [`CLAIMED`] the way its `claim` wrote it (#15967).
+fn a_lease_row(a: &Identity, age_min: i64) -> String {
+    row_at(
+        100,
+        Utc::now() - chrono::Duration::minutes(age_min),
+        &a.lease_marker_at(Some(CLAIMED)),
+    )
+}
+
+/// Step 11 as the Doctor prompt writes it: the completion fence decides
+/// whether the completion write runs at all. Only 0 (held) and 2 (an older
+/// `loom-daemon` without `lease pr`) reach it.
+fn step_11(fence_exit: i32, pr: &mut Pr) -> Option<hb::Outcome> {
+    let head = pr.head;
+    matches!(fence_exit, EXIT_HELD | 2).then(|| hb::run(pr, head))
+}
+
+/// #16621. A pushed a fix, a quota outage aged its lease out, and its
+/// completion fence read `EXPIRED` (3) — or a successor had claimed first and
+/// it read `SUPERSEDED` (4). Either way it never reaches the completion
+/// write: the successor holds the very SHA A pushed, and the ordinary
+/// hand-back (same head, the shared `loom:treating` still on) would requeue
+/// the PR and clear that claim. B keeps its lease and label, and completes.
+#[test]
+fn an_expired_or_superseded_doctor_never_reaches_the_completion_write_over_a_successor() {
+    let (a, b) = (doctor_a(), doctor_b());
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    claimed_pr(dir.path(), PUSHED);
+    // A claimed at CLAIMED and pushed PUSHED; then the host's REST quota ran
+    // out, no renewal landed, and the lease aged past the TTL.
+    fs::write(dir.path().join("rows"), a_lease_row(&a, 20)).unwrap();
+    let expired = ctx(dir.path(), a.clone()).fence();
+    assert_eq!(expired, EXIT_EXPIRED);
+    // B claims the pushed head before A can attempt the hand-back.
+    assert_eq!(ctx(dir.path(), b.clone()).claim(), EXIT_HELD);
+    // Read again: B's is the earliest live lease.
+    let superseded = ctx(dir.path(), a.clone()).fence();
+    assert_eq!(superseded, EXIT_PEER);
+
+    // A's Step 11 under either verdict, or a `loom-daemon` that failed to
+    // start: no completion write, no label edit, no success handoff, no
+    // hand-back recorded — at a pushed head and at the claim-time head alike.
+    let stopped = [expired, superseded, crate::ipc::EXIT_STARTUP_FAILURE];
+    for fence_exit in stopped {
+        for (head, verdict) in EVERY_COMPLETION {
+            let mut pr = Pr::after_fix(head, verdict);
+            assert_eq!(step_11(fence_exit, &mut pr), None, "fence {fence_exit} at {head}");
+            assert!(pr.writes.is_empty(), "fence {fence_exit} at {head}: A edited shared labels");
+            assert!(pr.reported.is_empty(), "fence {fence_exit} at {head}: A recorded a hand-back");
+            assert!(
+                pr.has(hb::CLAIM) && pr.has(hb::CHANGES),
+                "fence {fence_exit} at {head}: the PR is as B holds it"
+            );
+        }
+    }
+    // A releases only its own lease record: one PATCH, on its own comment
+    // (100), never on B's (500). B's lease and the label stay.
+    assert_eq!(ctx(dir.path(), a.clone()).release(None, None, None), EXIT_HELD);
+    let patches = patched(dir.path());
+    assert!(patches.contains("/issues/comments/100 "), "{patches}");
+    assert!(!patches.contains("/issues/comments/500 "), "{patches}");
+    let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+    assert!(rows.contains(&a.released_marker()), "{rows}");
+    assert!(!rows.contains(&a.lease_marker_at(Some(CLAIMED))), "{rows}");
+    assert!(rows.contains(&b.lease_marker_at(Some(PUSHED))), "{rows}");
+    // B retains the claim and can continue: its fence passes, and its own
+    // completion write is the one that hands the PR back.
+    assert_eq!(ctx(dir.path(), b.clone()).fence(), EXIT_HELD);
+    let mut pr = Pr::after_fix(PUSHED, Verdict::Pushed);
+    assert_eq!(step_11(EXIT_HELD, &mut pr), Some(hb::Outcome::HandedBack));
+    assert!(pr.has(hb::QUEUE) && !pr.has(hb::CLAIM));
+
+    // What the gate closes: at that same moment, ungated, A's completion
+    // write would have handed the PR back over B's claim — clearing its
+    // `loom:treating` — and recorded a success for A.
+    let mut pr = Pr::after_fix(PUSHED, Verdict::Pushed);
+    assert_eq!(hb::run(&mut pr, PUSHED), hb::Outcome::HandedBack);
+    assert!(!pr.has(hb::CLAIM), "ungated, A cleared B's claim");
+    assert_eq!(pr.reported, [PUSHED.to_string()], "and recorded a hand-back at the pushed head");
+    let mut pr = Pr::after_fix(CLAIMED, Verdict::SameSha);
+    assert_eq!(hb::run(&mut pr, CLAIMED), hb::Outcome::HandedBack);
+    assert!(!pr.has(hb::CLAIM), "ungated, a same-SHA hand-back cleared it too");
+}
+
+/// The ```bash blocks of a prompt.
+fn bash_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("```bash\n") {
+        let after = &rest[i + "```bash\n".len()..];
+        let Some(j) = after.find("```") else { break };
+        blocks.push(&after[..j]);
+        rest = &after[j + 3..];
+    }
+    blocks
+}
+
+/// The completion gate as the prompt carries it (#16621). `fence` describes
+/// one read: between A's `EXPIRED` and its next command a successor can claim
+/// the pushed head, and the completion write — unlike its fence — checks
+/// only the head and the shared `loom:treating`. So the write is never a
+/// command of its own: in the Doctor prompt and its generated skill it sits
+/// in exactly one block, behind its own `lease pr fence` and the 0-or-2 gate,
+/// which is what keeps 3 (`EXPIRED`), 4 (`SUPERSEDED`) and 1 (a tool failure)
+/// from reaching it.
+#[test]
+fn the_completion_write_is_fenced_in_the_only_block_that_runs_it() {
+    const FENCE: &str = "loom-daemon lease pr fence";
+    const GATE: &str = "[[ $? =~ ^[02]$ ]] || exit 1";
+    const WRITE: &str = "loom-daemon forge doctor-handback";
+    for (name, text) in [
+        (
+            "doctor.md",
+            include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
+        ),
+        (
+            "loom-doctor/SKILL.md",
+            include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
+        ),
+    ] {
+        let blocks: Vec<&str> = bash_blocks(text)
+            .into_iter()
+            .filter(|b| b.contains(WRITE))
+            .collect();
+        assert_eq!(blocks.len(), 1, "{name}: the completion write runs from exactly one block");
+        let line_of = |needle: &str| {
+            blocks[0]
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{name}: the block lacks `{needle}`"))
+        };
+        let (fence, gate, write) = (line_of(FENCE), line_of(GATE), line_of(WRITE));
+        assert!(
+            fence < gate && gate < write,
+            "{name}: fence {fence}, gate {gate}, write {write}"
+        );
     }
 }
 
