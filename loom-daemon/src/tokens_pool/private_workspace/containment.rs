@@ -548,8 +548,7 @@ pub struct Preparer<'a> {
     model_for: ModelFor<'a>,
     held: Option<(dispatch::Selection, Option<ContainmentProof>, Option<String>)>,
     seat_unavailable: bool,
-    /// Why this launch may not contain (#16588): the obligation `contain`
-    /// refuses with, whatever the rejection.
+    /// Why this launch requires the host checkout (#16588).
     barred: Option<&'static str>,
 }
 
@@ -574,12 +573,9 @@ impl<'a> Preparer<'a> {
         }
     }
 
-    /// Bar containment for this launch (#16588): from now on `contain` refuses
-    /// every containment-eligible rejection with `why` as the obligation, so
-    /// the preference walk falls through to a host-checkout runtime instead of
-    /// preparing a private clone. A step whose target needs something only
-    /// the host's workspace has (its merge-queue status broker) cannot run in
-    /// one.
+    /// Keep both containment admission and ordinary seat reservation on the
+    /// host checkout. A private-only candidate refuses with `why`, so the
+    /// preference walk can try another runtime.
     pub fn bar_containment(&mut self, why: &'static str) {
         self.barred = Some(why);
         self.held = None;
@@ -676,6 +672,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &self.owner,
             &admitted.role,
             dispatch::ForgeNeed::of_role(&admitted.role),
+            self.barred,
         );
         self.note_seat_availability(&selection);
         let selection = selection.map_err(|error| RuntimeRejection {

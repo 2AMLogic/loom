@@ -88,9 +88,9 @@ pub(super) fn declared_broker_target() -> Option<String> {
 /// keep on a host-checkout session (#16588): its `owner/repo` slug when the
 /// repository runs `champion.mergeMode=queue` and its status route requires
 /// the trusted broker — a `statusCommand` resolves from the host's registered
-/// workspace, or the target is known broker-routed and none resolves now.
-/// `None` in direct mode (no status is posted) and for a repository that
-/// never configured a broker.
+/// workspace, the target is known broker-routed, or an unreadable trusted
+/// tier could contain its broker.
+/// Direct merge mode and a verified direct status route need no host broker.
 #[must_use]
 pub fn host_broker_required_target(root: &Path) -> Option<String> {
     host_broker_required_target_with(root, default_registered_roots().as_deref())
@@ -119,8 +119,9 @@ pub fn host_broker_required_target_with(
         .find(|r| r.name == "origin")?
         .nwo;
     let route = resolve_declaring(root, &target, registered, None);
-    (route.route() == "command" || route.refusal == Some(Refusal::BrokerMissing))
-        .then(|| target.to_ascii_lowercase())
+    (route.route() == "command"
+        || matches!(route.refusal, Some(Refusal::BrokerMissing | Refusal::TierUnavailable)))
+    .then(|| target.to_ascii_lowercase())
 }
 
 /// How the root the status route was resolved from relates to the invocation.
@@ -1125,5 +1126,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host_broker_required_target_with(registered.path(), Some(&roots)), None);
+        // An isolated checkout must not infer direct status from a config
+        // tier the host could not read.
+        std::fs::create_dir_all(registered.path().join(".loom-local")).unwrap();
+        std::fs::write(registered.path().join(".loom-local/fleet-repo.json"), "{").unwrap();
+        assert_eq!(
+            host_broker_required_target_with(registered.path(), Some(&roots)),
+            Some("o/r".to_string())
+        );
     }
 }
