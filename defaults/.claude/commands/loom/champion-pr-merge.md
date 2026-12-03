@@ -3617,6 +3617,8 @@ esac
 case "$MERGE_RC ${QOUT%%$'\n'*}" in "0 "*) ;; # direct: merge-pr.sh below
   "7 LOOM-MERGE-QUEUE-"QUEUED*|"7 LOOM-MERGE-QUEUE-"DROPPED*|"7 LOOM-MERGE-QUEUE-"HANDED-OFF*|\
   "7 LOOM-MERGE-QUEUE-"MERGED*) echo "$QOUT (rc=$QRC)" ;; # queue protocol working: silent
+  # #16588: this session's checkout cannot resolve or probe the status broker the repository requires — a placement miss. Nothing was granted, posted or enqueued, and the PR is not the problem: no PR notice. Single-PR step: outcome=requeued reason=broker_unavailable.
+  "7 LOOM-MERGE-QUEUE-REFUSED pr=$PR_NUMBER reason=broker_unavailable") MERGE_RC=7; echo "CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE pr=$PR_NUMBER: $(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')(rc=$QRC)" ;;
   *) QWHY="$(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')$QWHY (rc=$QRC)" # a stall: surface it, 1 notice/head+reason
      QH=$(printf '%s' "$QWHY" | cksum | cut -d' ' -f1) # a changed reason on the same head posts a new notice (#13357)
      echo "CHAMPION-MERGE-QUEUE-STALL pr=$PR_NUMBER: $QWHY"; QM="<!-- champion:merge-queue-stall pr=$PR_NUMBER sha=$HEAD_SHA why=$QH -->"
@@ -4941,6 +4943,12 @@ Never the failure exit **1**; each means "the merge did not happen":
   MERGED is the queue working; anything else (UNDETERMINED, REFUSED, bad mode,
   a too-old `loom-daemon`) is a **stall** Step 3 already surfaced
   (`CHAMPION-MERGE-QUEUE-STALL`, #10628): name it in the summary, no error.
+  One REFUSED result is not a stall: `reason=broker_unavailable` (#16588),
+  which Step 3 surfaces as `CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE` — this
+  session's checkout cannot resolve or probe the status broker the repository
+  requires, so nothing was granted, posted or enqueued and no PR notice is
+  posted. The step ends `requeued` with `reason=broker_unavailable`
+  (`champion-targeted.md`), never an unspecified skip.
 - **9** — Step 3's `CHAMPION-PIN-MISSING` (`--pr N`, #11859, #11861): the block
   lacked the `EXPECTED_HEAD` its live pin names, so nothing ran. The pin was
   lost, not the merge.

@@ -260,6 +260,12 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // head is the `ci_pending` no-op's wait, spent before the session:
         // the same refusal cooldown, so the PR is asked once per cooldown.
         crate::sweep_registry::step_spawn::CI_PENDING_REASON => Some("ci_pending"),
+        // #16588: a Champion merge step refused at spawn because no
+        // host-checkout session could take it — the same short cooldown, so
+        // the PR is asked once per cooldown and placed elsewhere.
+        crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
+            Some(outcome_ledger::BROKER_UNAVAILABLE)
+        }
         _ => None,
     }
 }

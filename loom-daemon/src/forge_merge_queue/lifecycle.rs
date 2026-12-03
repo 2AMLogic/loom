@@ -471,6 +471,12 @@ impl std::fmt::Display for HandoffFailure {
                 "[WRITER_CANNOT_POST_STATUSES] {why}; no grant was written or revoked and any \
                  existing queue entry is untouched"
             ),
+            HandoffFailure::Authz(HandoffError::BrokerUnavailable(why)) => write!(
+                f,
+                "[{BROKER_UNAVAILABLE_CODE}] {why}; this execution context cannot resolve or \
+                 probe the status broker the target requires, so nothing was granted, posted or \
+                 enqueued (#16588)"
+            ),
             HandoffFailure::Authz(e) => write!(f, "[AUTHZ_REFUSED] {e:?}"),
             HandoffFailure::Telemetry { error, revoked } => write!(
                 f,
@@ -487,6 +493,23 @@ impl std::fmt::Display for HandoffFailure {
                 },
             ),
         }
+    }
+}
+
+/// The code the `forge merge-queue` refusal text carries for a stop whose
+/// status broker could not be resolved or probed in this execution context
+/// (#16588); the first stdout line carries the typed reason beside it.
+pub const BROKER_UNAVAILABLE_CODE: &str = "BROKER_UNAVAILABLE";
+
+impl HandoffFailure {
+    /// The typed `reason=` token a Champion names for this failure (#16588):
+    /// `Some("broker_unavailable")` when the status broker the target
+    /// requires could not be resolved or probed in this execution context —
+    /// a session-placement miss, never `unspecified`; `None` otherwise.
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        matches!(self, HandoffFailure::Authz(HandoffError::BrokerUnavailable(_)))
+            .then_some(super::status_route::BROKER_UNAVAILABLE_REASON)
     }
 }
 
