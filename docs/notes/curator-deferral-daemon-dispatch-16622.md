@@ -180,10 +180,12 @@ is not the expected "no checkpoint": check that the script exists first.
    `curator_route()`:
    `git -C <loom checkout> show <SHA>:defaults/.claude/commands/loom/sweep-wave-lifecycle.md | cmp - "$test_workspace/.claude/commands/loom/sweep-wave-lifecycle.md"`
    must exit 0. Do not dispatch before it does.
-3. **Sandbox.** From a checkout of the SHA under test:
+3. **Sandbox.** Use a fresh, private directory outside every checkout. In a
+   dedicated Bash shell, from a checkout of the SHA under test:
    `source defaults/scripts/tests/lib/live-state-sandbox.sh`, run
    `live_state_sandbox_snapshot`, then `live_state_sandbox_init <absolute
-   sandbox dir>`. Only after that, `export LOOM_DAEMON_BIN=<binary>` and
+   sandbox dir>`. Save `sandbox_dir=$(pwd -P)` after init succeeds. Then
+   `export LOOM_DAEMON_BIN=<binary>` and
    prepend its directory to `PATH`, then check `command -v loom-daemon` and
    `loom-daemon --version` in that shell. Re-verified at `0009775d1`: the
    init unsets `LOOM_WORKSPACE` and `LOOM_DAEMON_BIN`, changes into the
@@ -202,24 +204,70 @@ is not the expected "no checkpoint": check that the script exists first.
    or all-bad: provision test credentials into `$LOOM_SHARED_TOKENS_DIR` (inside
    the sandbox directory, mode 0700, files 0600, never inside a checkout or a
    worktree, never printed or committed), for example with `loom-daemon tokens
-   bootstrap --shared`, and run the selector again. For another runtime
-   (`LOOM_RUNTIME`), use that runtime's own secret-free local check and record
-   which one: `loom-daemon accounts check` for Codex, `loom-daemon api-keys
-   health` for API-key profiles, or `loom-daemon worker profile-check` for a
-   native model profile (each run from `$test_workspace`). The run does not
-   start until readiness passes.
+   bootstrap --shared`, and run the selector again. For other runtimes, record
+   the applicable checks below before dispatch. Keep credentials in owner-only
+   test stores outside the checkouts.
+
+   - **Pool-backed Codex.** Export `LOOM_SHARED_ACCOUNTS_ROOT` and
+     `LOOM_CODEX_PROFILE_ROOT` pointing at the sandbox's test registry root
+     and profile directory. For the sweep worker, run `loom-daemon tokens select
+     --provider codex --no-key --role sweep-lifecycle --workspace "$test_workspace"`.
+     Require exit 0 and selection of a provisioned test account. An empty
+     inventory from `accounts check` can exit 0.
+   - **Native profile.** First provision its test credentials. For a pool-backed
+     profile, use the API-key check below. From the disposable checkout run
+     `(cd "$test_workspace" && loom-daemon worker profile-check "$profile" --runtime "$harness")`
+     with the configured profile name and harness (e.g. `pi` or `opencode`).
+     Require exit 0 and `status: resolvable` for that binding. Record the
+     profile, model, harness and provider.
+   - **API-key pool.** Export
+     `LOOM_SHARED_API_KEYS_DIR="$sandbox_dir/api-keys"` and provision a test
+     account there for the profile's credential pool and source variable. Use
+     that pool name as `provider` and the variable's **name** as `credential_env`.
+     Run the following check against the workspace the worker will use. It
+     requires a matching eligible account with capacity in the sandbox pool.
+     An empty result, or a pool whose eligible accounts are all busy, fails.
+
+     ```bash
+     set -o pipefail
+     loom-daemon api-keys health --workspace "$test_workspace" --provider "$provider" --json |
+       jq -e --arg dir "$LOOM_SHARED_API_KEYS_DIR/$provider" --arg env "$credential_env" '
+         any(.[]; .dir == $dir and .unreadable == null and .pinUnreadable == null
+           and ([.accounts[] | select(.ineligible == null and .envName == $env)] | length) > .atCapacity)'
+     ```
+
+     Require exit 0. The count is conservative for a mixed pool because
+     `atCapacity` includes all capped-out accounts. Use a dedicated test pool
+     with the profile's credential mapping to make the result unambiguous.
 5. **Daemon.** The sandbox init sets `LOOM_TEST_ALLOW_SYSTEMD=0`, which the
    start and stop wrappers do not read, so isolate the OS supervisor explicitly
    (#5501): `export LOOM_DAEMON_LAUNCHD=0 LOOM_DAEMON_SYSTEMD=0`, and if this
    shell is inside a Loom agent session, unset the ambient `LOOM_ROLE`,
-   `LOOM_TERMINAL_ID` and `LOOM_SWEEP_*` variables first. Without this the
-   wrappers address the host's production LaunchAgent or systemd unit. Register
-   the disposable checkout with an inline registry prefix, so a guard that reads
+   `LOOM_TERMINAL_ID` and `LOOM_SWEEP_*` variables first. Also export
+   `LOOM_LAUNCHD_LABEL="org.loom-test.curator-16622.$$"` for both start and
+   stop. A non-default label disables the stop wrapper's host-wide process
+   search if its PID file goes stale. Register the disposable checkout
+   with an inline registry prefix, so a guard that reads
    the literal command text sees it: `LOOM_WORKSPACES_PATH="$LOOM_WORKSPACES_PATH"
    loom-daemon workspace add "$test_workspace"` (absolute path). Start the
-   sandboxed daemon with its work finder off:
-   `"$test_workspace/.loom/scripts/cli/loom-daemon-start.sh" --no-work-finder
-   --no-health-gate`. Record the socket path.
+   daemon from the sandbox directory, keeping the same shell through shutdown.
+   Startup derives its own PID file under `.loom/`. The shell's inherited
+   `LOOM_PID_FILE` points one directory higher. Match the numeric PID and the
+   absolute file path to the fresh startup message before dispatching.
+
+   ```bash
+   cd "$sandbox_dir" || exit 1
+   "$test_workspace/.loom/scripts/cli/loom-daemon-start.sh" --no-work-finder --no-health-gate \
+     > "$sandbox_dir/start.out" || exit 1
+   sandbox_pid_file="$sandbox_dir/.loom/.daemon.pid"
+   sandbox_pid=$(cat "$sandbox_pid_file") || exit 1
+   [[ $sandbox_pid =~ ^[1-9][0-9]*$ ]] || exit 1
+   grep -Fx "loom-daemon started (pid $sandbox_pid). PID file: $sandbox_pid_file" \
+     "$sandbox_dir/start.out" || exit 1
+   started_at=$(ps -p "$sandbox_pid" -o lstart=) && [[ -n $started_at ]] || exit 1
+   ```
+
+   Keep the matched startup line and the socket path from `start.out` locally.
 6. **Dispatch and cancel.** Always dispatch and cancel against the disposable
    checkout: `loom-daemon dispatch --workspace "$test_workspace" <N>` and
    `loom-daemon cancel --workspace "$test_workspace" --issue <N>`. Record the
@@ -227,8 +275,8 @@ is not the expected "no checkpoint": check that the script exists first.
 7. **Scenarios.** Create issues with the start labels of section 3.4 and wait
    until the labels read back.
    - **Scenario 1:** create the issue, dispatch, and let it hand back. Record
-     the Curator outcome (the deferral reason) and that no Builder started
-     (no `builder-done` checkpoint and no `.loom/worktrees/issue-<N>`).
+     the Curator outcome (the deferral reason). In the child's log, verify
+     that the sweep took the release route and exited before dispatching a Builder.
    - **Scenario 2 reuses scenario 1's issue.** Do not create a new one. Comment
      the reproduction on that same issue, confirm the labels read back as the
      end of scenario 1, wait out any dispatch backoff the daemon reported for
@@ -261,16 +309,26 @@ is not the expected "no checkpoint": check that the script exists first.
    - checkpoint: `(cd "$test_workspace" && test -x ./.loom/scripts/sweep-checkpoint.sh && ./.loom/scripts/sweep-checkpoint.sh read <N>)`
      (absent after a hand-back; an unrunnable script is an error in the run,
      not an absent checkpoint);
-   - Builder start (scenarios 2 and 4): the checkpoint phase reaching
-     `builder-done`, or `$test_workspace/.loom/worktrees/issue-<N>` appearing;
+   - Builder start (scenarios 2 and 4): capture the child's Builder invocation
+     for this issue and sweep before any cancellation. This works with a custom
+     worktree root and before the completion checkpoint exists;
    - daemon: the sandbox `daemon.log` lines matching `sweep_registry:` for
      the issue, `loom-daemon quarantine list`, and the child's log path.
-9. **Afterwards.** Stop the sandboxed daemon first, through its own stop path
-   and with the supervisor still isolated: `LOOM_DAEMON_LAUNCHD=0
-   LOOM_DAEMON_SYSTEMD=0 "$test_workspace/.loom/scripts/cli/loom-daemon-stop.sh"`.
-   Only then run `live_state_sandbox_assert_untouched` (exit 0 means no live
-   state path was written), so the guard also covers anything the stop wrote.
-   Then add the observations to section 6 of this file.
+9. **Afterwards.** Recheck the recorded PID file and process start time before
+   stopping the daemon. Keep the supervisor flags and sandbox label from step 5.
+
+   ```bash
+   [[ $(cat "$sandbox_pid_file") == "$sandbox_pid" ]] || exit 1
+   [[ $(ps -p "$sandbox_pid" -o lstart=) == "$started_at" ]] || exit 1
+   LOOM_PID_FILE="$sandbox_pid_file" "$test_workspace/.loom/scripts/cli/loom-daemon-stop.sh" || exit 1
+   if kill -0 "$sandbox_pid" 2>/dev/null; then
+     echo "Sandbox PID $sandbox_pid still exists after stop" >&2
+     exit 1
+   fi
+   live_state_sandbox_assert_untouched || exit 1
+   ```
+
+   Add the observations to section 6 after the stop and snapshot checks pass.
 
 Pass is the end state of section 3.4 for each scenario. A matching
 `loom:lease-yield` comment with the lease released is required for each of the
