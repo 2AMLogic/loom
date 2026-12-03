@@ -46,6 +46,7 @@ mod test_log_capture;
 /// `std::process::exit` path in this daemon already makes.
 #[tokio::main]
 async fn main() {
+    loom_daemon::allocator::jemalloc::install_global_reader();
     if let Err(err) = daemon_service::run_daemon().await {
         eprintln!("Error: {err:?}");
         let _ = std::io::stderr().flush();
