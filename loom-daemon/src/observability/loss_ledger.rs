@@ -10,13 +10,23 @@
 //! cumulative count. It is loaded on [`LossLedger::open`] (soft-fail — a
 //! missing file is a fresh start, a corrupt one degrades to empty with a
 //! WARN) and rewritten atomically (temp + rename, the same pattern
-//! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`].
-//! Losses are rare, so a full-file write per loss event is fine.
+//! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`]:
+//! a file sync and a directory sync per write. Every reason here is rare — a
+//! refused batch, a trimmed reopen — so a full-file write per event is fine.
 //!
-//! `dropped_total` in `host.export` becomes this ledger's sum, so the counter
-//! is durable across restarts, and `dropped_by_reason` carries the map. See
-//! `defaults/docs/telemetry-schema.md` § `host.export` for the reader
-//! contract.
+//! [`REASON_QUEUE_OVERFLOW`] is the exception and is no longer written here
+//! (#16738): a queue that sits at capacity evicts once per record, and a
+//! ledger write per eviction was two syncs per record on fleet hosts. The
+//! queue journal carries that count instead — its header holds it as of its
+//! last rewrite and its lines replay every eviction since — and
+//! [`super::queue::DurableQueue::dropped_by_reason`] joins the two. The key
+//! may still sit in a ledger file written before that; a daemon reading a
+//! journal of the current format ignores it.
+//!
+//! `dropped_total` in `host.export` is the ledger's sum plus that count, so
+//! the counter is durable across restarts, and `dropped_by_reason` carries
+//! the joined map. See `defaults/docs/telemetry-schema.md` § `host.export`
+//! for the reader contract.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +34,9 @@ use std::sync::Mutex;
 
 /// Loss reason: the queue was at capacity and evicted the oldest envelope
 /// ([`super::queue::DurableQueue::push`]'s drop-oldest path). Envelope units.
+/// Reported by [`super::queue::DurableQueue::dropped_by_reason`] from the
+/// queue journal's header and replayed lines, not ledgered per event
+/// (#16738).
 pub const REASON_QUEUE_OVERFLOW: &str = "queue_overflow";
 
 /// Loss reason: a reopen found more queued envelopes than the (shrunk)
@@ -141,6 +154,19 @@ impl LossLedger {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Remove `reason` from the ledger in memory and return its count, for a
+    /// reason that moves out of the ledger file (#16738: `queue_overflow` is
+    /// carried by the queue journal's header from now on). Not persisted: the
+    /// stale key goes with the ledger's next write, and a reader of a journal
+    /// of the current format never reads the key again.
+    pub fn take_reason(&self, reason: &str) -> u64 {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(reason)
+            .unwrap_or(0)
+    }
+
     /// A clone of the by-reason counts, for `host.export`'s
     /// `dropped_by_reason`.
     #[must_use]
@@ -153,10 +179,25 @@ impl LossLedger {
 }
 
 /// Atomically rewrite `path` to contain exactly `counts` as one JSON object
-/// through [`crate::fs_util::write_atomic`].
+/// through [`crate::fs_util::write_atomic`]: one file sync and one directory
+/// sync per write, which is why a per-record loss must never land here.
 fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::PERSISTS.with(|total| total.set(total.get() + 1));
     let body = serde_json::to_string(counts).unwrap_or_default();
     crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
+}
+
+/// Test seams for the ledger's write cost (#16738): a burst that overflows
+/// the queue must not write the ledger per record.
+#[cfg(test)]
+pub(super) fn ledger_persists() -> u64 {
+    tests::PERSISTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn reset_ledger_persists() {
+    tests::PERSISTS.with(|total| total.set(0));
 }
 
 #[cfg(test)]
@@ -164,6 +205,12 @@ fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::R
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    thread_local! {
+        /// Ledger writes by this thread (#16738 regression seam): each is a
+        /// file sync and a directory sync.
+        pub(super) static PERSISTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn record_then_reopen_preserves_totals_by_reason() {

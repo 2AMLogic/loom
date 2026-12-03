@@ -42,6 +42,8 @@ fn forced_overflow_increments_dropped_total_and_appears_in_the_record() {
             depth: queue.len() as u64,
             dropped_total: queue.dropped_total(),
             dropped_by_reason: queue.dropped_by_reason(),
+            journal_rewrites: queue.journal_rewrite_stats().rewrites,
+            journal_rewrite_bytes: queue.journal_rewrite_stats().bytes,
         },
     )]);
     let record = HostExportRecord::build("host-a", Utc::now(), &statuses, &stats);
@@ -72,6 +74,8 @@ fn record_round_trips_and_omits_unknown_flush_time() {
             dropped_total: 0,
             dropped_by_reason: BTreeMap::new(),
             last_flush_ok_at: None,
+            journal_rewrites: 0,
+            journal_rewrite_bytes: 0,
         }],
     };
     let wrapped = TelemetryRecord::HostExport(record.clone());
@@ -79,6 +83,10 @@ fn record_round_trips_and_omits_unknown_flush_time() {
     assert!(json.contains(r#""kind":"host.export""#), "{json}");
     assert!(!json.contains("last_flush_ok_at"), "{json}");
     assert!(!json.contains("dropped_by_reason"), "{json}");
+    assert!(
+        json.contains(r#""journal_rewrites":0,"journal_rewrite_bytes":0"#),
+        "the counters are always on the wire, zero included: {json}"
+    );
     let decoded: TelemetryRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, wrapped);
 }
@@ -97,6 +105,8 @@ fn build_carries_dropped_by_reason_and_the_body_round_trips() {
                 ("queue_overflow".to_string(), 4),
             ]),
             last_flush_ok_at: None,
+            journal_rewrites: 5,
+            journal_rewrite_bytes: 4096,
         }],
     };
     let json = serde_json::to_string(&record).unwrap();
@@ -104,8 +114,58 @@ fn build_carries_dropped_by_reason_and_the_body_round_trips() {
         json.contains(r#""dropped_by_reason":{"queue_overflow":4,"status_400":2}"#),
         "{json}"
     );
+    assert!(json.contains(r#""journal_rewrites":5,"journal_rewrite_bytes":4096"#), "{json}");
     let decoded: HostExportRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, record);
+}
+
+/// #16738: the journal rewrite counters are read off the queue and ride the
+/// record — per exporter in the body, summed for the attributes — so a reader
+/// computes a rate between samples. A body from before the counters parses,
+/// with both at zero.
+#[test]
+fn build_carries_the_queue_journal_rewrites_and_an_older_body_still_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = DurableQueue::open(dir.path().join("q.jsonl"), 4);
+    for _ in 0..12 {
+        queue.push(envelope());
+    }
+    let rewrites = queue.journal_rewrite_stats();
+    assert!(rewrites.rewrites >= 2, "first write, then a compaction: {rewrites:?}");
+    assert!(rewrites.bytes > 0);
+
+    let status = started("otlp");
+    let statuses = BTreeMap::from([("otlp".to_string(), status.snapshot())]);
+    let stats = BTreeMap::from([(
+        "otlp".to_string(),
+        QueueStats {
+            depth: queue.len() as u64,
+            dropped_total: queue.dropped_total(),
+            dropped_by_reason: queue.dropped_by_reason(),
+            journal_rewrites: rewrites.rewrites,
+            journal_rewrite_bytes: rewrites.bytes,
+        },
+    )]);
+    let record = HostExportRecord::build("host-a", Utc::now(), &statuses, &stats);
+    assert_eq!(record.exporters[0].journal_rewrites, rewrites.rewrites);
+    assert_eq!(record.exporters[0].journal_rewrite_bytes, rewrites.bytes);
+    assert_eq!(record.journal_rewrites_sum(), rewrites.rewrites);
+    assert_eq!(record.journal_rewrite_bytes_sum(), rewrites.bytes);
+    let json = serde_json::to_string(&record).unwrap();
+    assert!(
+        json.contains(&format!(
+            r#""journal_rewrites":{},"journal_rewrite_bytes":{}"#,
+            rewrites.rewrites, rewrites.bytes
+        )),
+        "{json}"
+    );
+
+    let old = r#"{"captured_at":"2026-10-08T12:00:00Z","host":"h","exporters":[{"name":"https","queue_depth":1,"dropped_total":2}]}"#;
+    let record: HostExportRecord = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        (record.exporters[0].journal_rewrites, record.exporters[0].journal_rewrite_bytes),
+        (0, 0)
+    );
 }
 
 #[test]

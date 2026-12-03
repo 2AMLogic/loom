@@ -3751,9 +3751,12 @@ elected, there are no caps, and no rate or estimate is computed in the daemon.
 | `exporters[].dropped_total` | integer | records lost over this exporter's lifetime, summed over every reason in `dropped_by_reason`; **durable** (#11527) — survives daemon restarts |
 | `exporters[].dropped_by_reason` | object | the by-reason breakdown behind `dropped_total` (#11527): `queue_overflow`, `capacity_shrink`, `status_<code>`, `non_json_response`, `response_too_large`, `invalid_response`, `trace_unmappable` (envelope counts) and `receiver_rejected` (OTLP partial rejection, in **signal units** — items, not envelopes); omitted when nothing has been lost, and on records from before #11527 |
 | `exporters[].last_flush_ok_at` | RFC3339? | last acked batch; omitted when none this process (unknown, not a fabricated time) |
+| `exporters[].journal_rewrites` | integer | full rewrites (temp + rename replacements of the whole file) of this exporter's queue journal since the daemon opened it (#16738); cumulative for the process and reset by a restart, so a reader computes a rate between two samples and treats a decrease as a reset. An acknowledged batch appends one small record and moves neither counter; a compaction increments both. `0` on records from before #16738 |
+| `exporters[].journal_rewrite_bytes` | integer | bytes written by `exporters[].journal_rewrites` |
 
 Attributes: `loom.host_export.exporters` (count), `.queue_depth` (sum),
-`.dropped_total` (sum), `.last_flush_ok_at` (latest), and `host.lease_id`
+`.dropped_total` (sum), `.journal_rewrites` (sum), `.journal_rewrite_bytes`
+(sum), `.last_flush_ok_at` (latest), and `host.lease_id`
 (#11530). The retired `fact_id_missing_total` field (#12741) may still appear
 on stored bodies and is ignored on decode; it is no longer emitted.
 
@@ -3774,7 +3777,9 @@ host the SigNoz-to-lease join misses for that host.
 
 **`dropped_total` is durable** (Issue #11527). It is the sum of the
 exporter's on-disk loss ledger (`observability-queue[.<name>].loss.json` next
-to the queue file), so it survives a daemon restart instead of resetting to
+to the queue file) and of the `queue_overflow` count its queue journal carries
+(the header's count as of its last rewrite plus the evictions its lines
+replay, #16738), so it survives a daemon restart instead of resetting to
 0; HTTP 401/403 no longer drop batches (they are held for retry until the
 credential is fixed), and every remaining loss path — permanent status
 refusals, unreadable responses, partial rejection, queue overflow — is

@@ -45,8 +45,12 @@ rejection, in **signal units** — items, not envelopes), `trace_unmappable`
 counted when the batch's fate is decided — acknowledged or permanently
 dropped — never per retry), `queue_overflow` (capacity eviction) and
 `capacity_shrink` (front-trim on reopen). Each lost envelope is counted under
-exactly one reason. The ledger survives daemon restarts; its sum is `host.export`'s
-`dropped_total` and its map is `dropped_by_reason` (see
+exactly one reason. `queue_overflow` is the one reason not written to the
+ledger per event (#16738): the queue journal carries it — its header holds the
+count as of its last rewrite and its lines replay every eviction since — so a
+queue at capacity does not rewrite and sync the ledger once per record. The
+ledger and the journal survive daemon restarts; their sum is `host.export`'s
+`dropped_total` and their joined map is `dropped_by_reason` (see
 [telemetry-schema.md](telemetry-schema.md) § `host.export`). Each flush with
 losses logs one WARNING naming the reasons and counts. A held batch (401/403,
 transient statuses) is never a loss; a kind OTLP deliberately does not send is
@@ -58,7 +62,8 @@ routing, not loss.
 Counters are process-lifetime totals. `retry_scheduled` counts attempted items
 left queued after a transient failure — including a held credential refusal —
 not unique records. Queue-capacity drops and transport-level permanent losses
-are the loss ledger's counts, reported through `host.export`. The older
+are counted by the queue journal and the loss ledger, reported through
+`host.export`. The older
 `records_exported` field counts **fully accepted envelopes**; a partially rejected
 group contributes zero because the receiver does not identify the rejected
 individual envelopes. Use signal counters for actual accepted item counts.
