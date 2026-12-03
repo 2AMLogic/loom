@@ -570,17 +570,34 @@ awk --version 2>&1 | head -n 1    # version line, where the binary has one
 
 The first two lines ask nothing of `awk`, so they work on a host whose `awk`
 rejects `--version` (busybox's does), and the resolved path already tells
-`gawk`, `mawk` and `busybox` apart. To see the failure itself, run the copy of
-the hook that guards the session:
+`gawk`, `mawk` and `busybox` apart. To reproduce the deny, run the following
+from the affected workspace's **main checkout root**, using the session's
+`PATH` and Loom environment. A wired project copy takes precedence. With
+user-scope wiring, the daemon's hooks directory takes precedence over the
+machine checkout when it contains the executable.
 
 ```bash
-HOOKS="${LOOM_HOOKS_HOME:-${LOOM_HOME:-$HOME/.local/share/loom}}/defaults/hooks"
-printf '%s\n' '{"tool_input":{"command":"echo hi"}}' | bash "$HOOKS/guard-loom-workflow.sh"
+name=guard-loom-workflow.sh
+if [ -r ".loom/hooks/$name" ] && grep -Fq ".loom/hooks/$name" .claude/settings.json 2>/dev/null; then
+    hook="$PWD/.loom/hooks/$name"
+elif [ -n "${LOOM_HOOKS_HOME:-}" ] && [ -x "$LOOM_HOOKS_HOME/defaults/hooks/$name" ]; then
+    hook="$LOOM_HOOKS_HOME/defaults/hooks/$name"
+else
+    hook="${LOOM_HOME:-$HOME/.local/share/loom}/defaults/hooks/$name"
+fi
+
+printf 'Testing %s\n' "$hook"
+if grep -Fq '"loom:masker-failed"' "$hook"; then
+    printf '%s\n' '{"tool_input":{"command":"echo hi"}}' | LOOM_PROJECT_ROOT="$PWD" bash "$hook"
+else
+    printf 'Cannot verify the masker deny in %s. Check the hook path and installed version.\n' "$hook" >&2
+fi
 ```
 
-A healthy host prints nothing. A failing one prints the deny and, on stderr,
-the `awk:` error of each pass that failed — that line names the construct to
-report.
+A copy from before #16310 lacks the deny and cannot diagnose this failure.
+On a copy with the check, `BLOCKED [masker-failed]` confirms the failure.
+If `awk` prints an error on stderr, include it in the report. Silence after
+the path means this input did not reproduce the deny in that environment.
 
 **Repair.** Make an `awk` that parses the hook the first `awk` on that `PATH`
 — GNU awk (`gawk`) is the baseline the hook is written against — by
