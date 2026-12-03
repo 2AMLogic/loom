@@ -292,8 +292,9 @@ _phook_cmd() {
 #      (`-L` but not `-d`: a linked install whose target is gone) is NOT that
 #      case — the workspace expects guards and has none — so it falls through
 #      to 5 with $T holding the link's `readlink` target for the stderr report
-#      and $J the same, JSON-escaped for `\` and `"` by parameter expansion
-#      alone, for the decision (#16394).
+#      and $J the same, JSON-escaped for `\`, `"`, and all U+0001..U+001F
+#      control characters by bash builtins alone, for the decision (#16394,
+#      #16677).
 #   5. Else report the broken install on stderr and allow — except that a
 #      PreToolUse GUARD denies (exit 0 plus a permissionDecision document, the
 #      only channel a PreToolUse hook has), which LOOM_GUARD_WIRING_FAILOPEN=1
@@ -310,6 +311,53 @@ _phook_cmd() {
 # same entries, and its drift test generates every table row through this
 # function and compares.
 _phook_project_cmd() {
+    local event="$1" name="$2"
+    # shellcheck disable=SC2016  # every $-expansion runs in the hook's own shell, at hook time
+    local resolve='R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; '
+    # shellcheck disable=SC2016
+    local launch='L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" '
+    # shellcheck disable=SC2016
+    local run='; G=$W/.loom/hooks/'
+    # shellcheck disable=SC2016
+    local inline='; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; '
+    # shellcheck disable=SC2016
+    local gate='[ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null; printf .); printf -v C "\\x0a"; T=${T%.}; T=${T%"$C"}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; '
+    # shellcheck disable=SC2016
+    local report='echo "[loom] BROKEN GUARD INSTALL: '
+    # shellcheck disable=SC2016
+    local missing=' is not installed in this Loom workspace ($W/.loom/hooks/'
+    # shellcheck disable=SC2016
+    local dangling='${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}'
+    local repair='; re-run scripts/install-loom.sh." >&2; '
+    local failopen='' deny=''
+    if [[ "$event" == "PreToolUse" ]]; then
+        # shellcheck disable=SC2016
+        local decision='[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"'
+        local verdict='\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook '
+        local absent=' is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/'
+        local expects='), but this workspace has a .loom/hooks/ entry, so it carries per-repo hook copies and expects this one.'
+        # shellcheck disable=SC2016
+        local note='${J:+ .loom/hooks is a DANGLING SYMLINK whose target is missing: $J -- restore that install or re-run scripts/install-loom.sh.}'
+        local rest=' A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; '
+        deny="${decision}${event}${verdict}${name}${absent}${name}${expects}${note}${rest}"
+        local f
+        for f in "${_PHOOK_FAILOPEN[@]}"; do
+            [[ "$f" == "$name" ]] && failopen='export LOOM_GUARD_WIRING_FAILOPEN=1; '
+        done
+    fi
+    local body
+    body="${failopen}${resolve}${launch}${event} ${name}${run}${name}${inline}${gate}${report}${name}${missing}${name})${dangling}${repair}${deny}exit 0"
+    printf "bash -c '%s'" "$body"
+}
+
+# _phook_prior_project_cmd_16394 <event> <name>
+#
+# The launcher command `_phook_project_cmd` emitted under #16394 (v0.20.78),
+# verbatim. Its inline JSON escaping handled `\` and `"` only, leaving control
+# characters unencoded (#16677). Kept so `ensure_project_hook_wiring` upgrades
+# v0.20.78 entries in place instead of leaving them unhardened. Byte-identical
+# to `prior_16394_project_command` in loom-daemon/src/init/hook_wiring.rs.
+_phook_prior_project_cmd_16394() {
     local event="$1" name="$2"
     # shellcheck disable=SC2016  # every $-expansion runs in the hook's own shell, at hook time
     local resolve='R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; '
@@ -732,14 +780,15 @@ ensure_project_hook_wiring() {
         # flag appended, the launcher edited by one byte — is the operator's
         # own entry, recognized as wiring the hook (so never duplicated) but
         # never rewritten.
-        local bare_quoted bare_unquoted prior
+        local bare_quoted bare_unquoted prior prior_16394
         # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
         bare_quoted='"${CLAUDE_PROJECT_DIR}/.loom/hooks/'"$name"'"'
         # shellcheck disable=SC2016
         bare_unquoted='${CLAUDE_PROJECT_DIR}/.loom/hooks/'"$name"
         prior="$(_phook_prior_project_cmd "$htype" "$name")"
+        prior_16394="$(_phook_prior_project_cmd_16394 "$htype" "$name")"
         local loom_forms
-        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" '[$q, $u, $p]')"
+        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" --arg p2 "$prior_16394" '[$q, $u, $p, $p2]')"
         if _phook_merge_one "$settings" "$htype" "$matcher" ".loom/hooks/$name" "$cmd" "defaults/hooks/" "" "$tmo" "$loom_forms"; then
             wired=$((wired + 1))
         else

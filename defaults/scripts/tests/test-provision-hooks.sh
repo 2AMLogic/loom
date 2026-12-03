@@ -1288,6 +1288,51 @@ for row in "PreToolUse guard-destructive.sh" "PreToolUse roll-pause.sh" "Stop gu
     assert_eq "0|$R32OUT" "0|" "a repo with no .loom/hooks entry at all, $ev32 $name32: the command allows silently"
 done
 
+# ── Test 33 (#16677): control characters in dangling symlink target & #16394 upgrade ──
+echo "Test 33: installer-generated PreToolUse commands encode control characters in JSON decisions and upgrade #16394 entries in place (#16677)"
+R33_PARENT=$(mktemp -d); R33="$R33_PARENT/consumer"
+make_transition_repo "$R33"
+printf '{}\n' > "$R33/.claude/settings.json"
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    read -r e33 m33 <<<"$(row_of "$n")"
+    jq --arg e "$e33" --arg m "$m33" --arg c "$(_phook_prior_project_cmd_16394 "$e33" "$n")" '
+        .hooks[$e] = ((.hooks[$e] // [])
+            + (if any((.hooks[$e] // [])[]; .matcher == $m) then [] else [{matcher:$m, hooks:[]}] end)
+            | map(if .matcher == $m then .hooks += [{type:"command", command:$c}] else . end))' \
+        "$R33/.claude/settings.json" > "$R33/.claude/settings.json.tmp" && mv "$R33/.claude/settings.json.tmp" "$R33/.claude/settings.json"
+done
+S33="$R33/.claude/settings.json"
+assert_eq "$(jq -r '[.hooks.PreToolUse[]?.hooks[]?.command] | length' "$S33")" "3" "Test 33 precondition: all 3 #16394 entries seeded before upgrade"
+ensure_project_hook_wiring "$R33" >/dev/null 2>&1
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    read -r e33 m33 <<<"$(row_of "$n")"
+    assert_eq "$(jq -r --arg e "$e33" --arg m "$m33" --arg n ".loom/hooks/$n" \
+        '[.hooks[$e][]? | select(.matcher == $m) | .hooks[]? | .command | select(contains($n))] | join("\n")' "$S33")" \
+        "$(_phook_project_cmd "$e33" "$n")" "Test 33: $n upgraded in place from #16394 form (no duplicate)"
+done
+rm -rf "$R33/.loom/hooks"
+TARGET33=$'/nonexistent/loom/ctrl\nline\ttab\rcr\x08bs\x0cff\x01soh\x1besc\x1fus"q\\s\n'
+ln -s "$TARGET33" "$R33/.loom/hooks"
+HOME33="$R33_PARENT/empty/home"; LOOM33="$R33_PARENT/empty/loom"
+mkdir -p "$HOME33" "$LOOM33"
+for n in guard-destructive.sh guard-loom-workflow.sh guard-worktree-paths.sh; do
+    CMD33="$(jq -r --arg n ".loom/hooks/$n" \
+        '[.hooks.PreToolUse[]? | .hooks[]? | .command | select(contains($n)) | select(contains("defaults/hooks/") | not)][0]' "$S33")"
+    OUT33="$( cd "$R33" && env -u LOOM_PROJECT_ROOT -u LOOM_GUARD_WIRING_FAILOPEN HOME="$HOME33" LOOM_HOME="$LOOM33" \
+        CLAUDE_PROJECT_DIR="$R33" bash -c "$CMD33" </dev/null 2>"$R33_PARENT/err" )"
+    RC33=$?
+    assert_eq "$RC33" "0" "Test 33: $n with control-char target exits 0"
+    REASON33="$(printf '%s' "$OUT33" | jq -j '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null; printf .)"
+    REASON33="${REASON33%.}"
+    if printf '%s' "$OUT33" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 \
+        && [[ "$REASON33" == *"DANGLING SYMLINK whose target is missing: $TARGET33"* ]]; then
+        pass "Test 33: $n emits valid JSON preserving control-char target verbatim"
+    else
+        fail "Test 33: $n emits valid JSON preserving control-char target verbatim ($OUT33)"
+    fi
+done
+rm -rf "$R33_PARENT"
+
 echo ""
 echo "======================================"
 echo "test-provision-hooks.sh: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"
