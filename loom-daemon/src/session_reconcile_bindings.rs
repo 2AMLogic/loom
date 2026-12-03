@@ -42,7 +42,7 @@
 //! | no binding | nothing — not read, not touched |
 //! | disabled, or held by an operator `stop` | nothing (a binding never lifts a hold) |
 //! | repository already registered with that base | nothing, no `docker` call |
-//! | idle, repository missing | registered by [`private_workspace::converge`] — the path `session start --private-clone` takes while idle |
+//! | idle, repository missing | registered by [`private_workspace::converge_batch`] — the path `session start --private-clone` takes while idle, one leased batch for all of the account's missing repositories |
 //! | busy | deferred to a later pass, never interrupted, no failure counted |
 //! | unknown account, non-HTTPS URL, firewalled repository, host-mounted session, conflicting base | refused, WARNed once naming the key, retried on backoff |
 //!
@@ -390,11 +390,16 @@ pub(super) fn needs_seat_observation(
 pub struct Inputs<'a> {
     /// Holds and `enabled=false` across every root.
     pub index: &'a AccountIndex,
-    /// Make one binding true: `(binding, hold probe)`. Production routes to
-    /// the root whose inventory lists the account and calls
-    /// [`private_workspace::converge`].
-    pub converge:
-        &'a dyn Fn(&Binding, &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<Converged>,
+    /// Make every due binding of one account true: `(account, due bindings,
+    /// hold probe)`, one result per binding in order (#16550). Production
+    /// routes to the root whose inventory lists the account and calls
+    /// [`private_workspace::converge_batch`], so the account's idle seat is
+    /// leased and started once for all of them.
+    pub converge_account: &'a dyn Fn(
+        &str,
+        &[&Binding],
+        &dyn Fn() -> anyhow::Result<()>,
+    ) -> Vec<anyhow::Result<Converged>>,
     /// Observe the previously missing prerequisite in this pass.
     pub(super) ready: &'a mut dyn FnMut(&str, &WaitReason) -> BindingReadiness,
     /// `(url, key)` of every repository the account's workspace holds; `None`:
@@ -419,12 +424,17 @@ pub fn converge_pass(
     }
     let index = inputs.index;
     let mut skipped = HashMap::new();
-    for binding in &declared.bindings {
+    // One slot per binding, in declaration order. A binding that is not
+    // acted on has its outcome now; a due one is settled after its account's
+    // batch converged (`early`: it was woken out of a backoff).
+    let mut outcomes: Vec<Option<Outcome>> = Vec::new();
+    let mut due: Vec<(String, Vec<(usize, bool)>)> = Vec::new();
+    for (position, binding) in declared.bindings.iter().enumerate() {
         let account = binding.account.as_str();
-        let outcome = if index.is_disabled(account) {
-            Outcome::Skipped("account disabled")
+        let immediate = if index.is_disabled(account) {
+            Some(Outcome::Skipped("account disabled"))
         } else if index.is_held(account) {
-            Outcome::Skipped("held (operator stop)")
+            Some(Outcome::Skipped("held (operator stop)"))
         } else {
             let mem = st
                 .memory
@@ -449,17 +459,50 @@ pub fn converge_pass(
                 if mem.retry_at > skip.0 {
                     *skip = (mem.retry_at, wait);
                 }
-                Outcome::BackingOff {
+                Some(Outcome::BackingOff {
                     retry_at: mem.retry_at,
-                }
+                })
             } else {
-                attempt(binding, inputs, mem, now, in_backoff)
+                match due.iter_mut().find(|(name, _)| name == account) {
+                    Some((_, members)) => members.push((position, in_backoff)),
+                    None => due.push((account.to_owned(), vec![(position, in_backoff)])),
+                }
+                None
             }
         };
+        outcomes.push(immediate);
+    }
+    for (account, members) in &due {
+        let hold = || -> anyhow::Result<()> {
+            if index.is_held(account) {
+                Err(OperatorHeld.into())
+            } else {
+                Ok(())
+            }
+        };
+        let batch: Vec<&Binding> = members
+            .iter()
+            .map(|(position, _)| &declared.bindings[*position])
+            .collect();
+        let mut results = (inputs.converge_account)(account, &batch, &hold);
+        // A callback that answers fewer bindings than it was given has not
+        // converged the rest: fail closed per binding.
+        results.resize_with(batch.len(), || {
+            Err(anyhow::anyhow!("convergence returned no result for this binding"))
+        });
+        for (((position, early), binding), result) in members.iter().zip(&batch).zip(results) {
+            let mem = st
+                .memory
+                .entry((binding.account.clone(), binding.key.clone()))
+                .or_default();
+            outcomes[*position] = Some(settle(binding, result, mem, now, *early));
+        }
+    }
+    for (binding, outcome) in declared.bindings.iter().zip(outcomes) {
         pass.reports.push(Report {
             account: binding.account.clone(),
             repository: binding.repository.clone(),
-            outcome,
+            outcome: outcome.unwrap_or(Outcome::Skipped("not attempted")),
         });
     }
     st.skip_logged_until.retain(|_, until| *until > now);
@@ -476,22 +519,15 @@ pub fn converge_pass(
     pass
 }
 
-fn attempt(
+fn settle(
     binding: &Binding,
-    inputs: &Inputs<'_>,
+    result: anyhow::Result<Converged>,
     mem: &mut Memory,
     now: u64,
     early: bool,
 ) -> Outcome {
     let account = binding.account.as_str();
-    let hold = || -> anyhow::Result<()> {
-        if inputs.index.is_held(account) {
-            Err(OperatorHeld.into())
-        } else {
-            Ok(())
-        }
-    };
-    match (inputs.converge)(binding, &hold) {
+    match result {
         Ok(done) => {
             if mem.failures > 0 {
                 log::info!(

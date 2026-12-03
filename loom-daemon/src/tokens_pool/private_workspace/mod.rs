@@ -40,8 +40,9 @@ pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
 pub(crate) use lifecycle::ConfiguredSeatMissing;
 pub use lifecycle::{
-    check_binding, configured, converge, rebind, recover, registered_repositories, registrations,
-    roll, run_job, session_recover, start, status, stop, Converged, ImageUnavailable, Rolled,
+    check_binding, configured, converge, converge_batch, rebind, recover, registered_repositories,
+    registrations, roll, run_job, session_recover, start, status, stop, Converged,
+    ImageUnavailable, Rolled,
 };
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
@@ -505,7 +506,7 @@ pub struct RebindReport {
 }
 
 /// A Codex account not found in the inventories used for convergence.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum AccountAbsent {
     ActingRoots,
     SelectedRoot,

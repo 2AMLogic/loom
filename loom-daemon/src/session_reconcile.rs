@@ -1370,17 +1370,31 @@ fn converge_bindings(
     if state.docker_retry_at > now {
         return bindings::Pass::default();
     }
-    let converge = |binding: &bindings::Binding, hold: &dyn Fn() -> anyhow::Result<()>| {
-        let (root, _) = binding_account(inventories, &binding.account)
-            .ok_or(private_workspace::AccountAbsent::ActingRoots)?;
-        private_workspace::converge(
-            root,
-            &binding.account,
-            &binding.repository,
-            &binding.base,
-            hold,
-        )
-    };
+    // Host mirrors refreshed so far this pass: a repository several idle
+    // seats all just registered is fetched into its shared store once.
+    let refreshed_mirrors = std::cell::RefCell::new(HashSet::new());
+    let converge_account =
+        |account: &str, due: &[&bindings::Binding], hold: &dyn Fn() -> anyhow::Result<()>| {
+            let Some((root, _)) = binding_account(inventories, account) else {
+                // No profile exists to read registrations from: every due
+                // binding reports the absence and keeps its early retry.
+                return due
+                    .iter()
+                    .map(|_| Err(private_workspace::AccountAbsent::ActingRoots.into()))
+                    .collect();
+            };
+            let requested: Vec<(&str, &str)> = due
+                .iter()
+                .map(|binding| (binding.repository.as_str(), binding.base.as_str()))
+                .collect();
+            private_workspace::converge_batch(
+                root,
+                account,
+                &requested,
+                hold,
+                Some(&mut refreshed_mirrors.borrow_mut()),
+            )
+        };
     let registered = |account: &str| {
         binding_account(inventories, account)
             .map_or(Ok(None), |(root, _)| private_workspace::registered_repositories(root, account))
@@ -1405,7 +1419,7 @@ fn converge_bindings(
         declared,
         &mut bindings::Inputs {
             index,
-            converge: &converge,
+            converge_account: &converge_account,
             ready: &mut ready,
             registered: &registered,
         },
