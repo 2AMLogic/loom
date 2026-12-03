@@ -98,6 +98,11 @@ pub struct InitReport {
     /// the operator can decide — pin them in `.loom/resync-ignore` to make the
     /// intent explicit, or delete them by hand.
     pub preserved_unmanaged: Vec<String>,
+    /// Managed directories (workspace-relative, e.g. `.loom/scripts`) that
+    /// are symlinks — linked install mode (#16390) — and were therefore
+    /// neither cleaned, copied, chmod'ed, verified nor removed through. Live
+    /// and dangling links alike; the link's target is never consulted.
+    pub linked: Vec<String>,
     /// Files that failed post-copy verification (destination doesn't match source)
     pub verification_failures: Vec<String>,
     /// Whether this was a self-installation (Loom source repo)
@@ -1117,8 +1122,69 @@ fn assert_loom_payload_tree_complete(defaults: &Path, loom_path: &Path) -> Resul
     ))
 }
 
+/// `path` is itself a symlink. `symlink_metadata` is lstat, so this is true for
+/// a dangling link too, and the link's target is never consulted.
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `path` is a symlink that must not be written through (#16390): it dangles,
+/// loops, or resolves outside the repository that holds it. A link resolving
+/// to a path **inside** the same repo (`.claude/commands ->
+/// ../.agents/commands`, #11426) is a supported layout: writing through it
+/// lands in the consumer's own tree, so it is not "linked out". The repo is the
+/// nearest ancestor holding `.git`; with none found the link counts as linked
+/// out (the safe answer).
+pub(crate) fn is_linked_out(path: &Path) -> bool {
+    if !is_symlink(path) {
+        return false;
+    }
+    let Ok(real) = fs::canonicalize(path) else {
+        return true;
+    };
+    let Some(parent) = path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
+        return true;
+    };
+    let Some(root) = parent.ancestors().find(|a| a.join(".git").exists()) else {
+        return true;
+    };
+    !(real.starts_with(root) && !real.starts_with(root.join(".git")))
+}
+
+/// The first component from `root` down to `path` (inclusive) that is a
+/// link-out symlink ([`is_linked_out`]), or `None` when none is. `root` and everything above it are never
+/// consulted: a workspace reached through, say, a `/tmp` symlink is not a
+/// linked install. `path` not lying under `root` yields `None`.
+pub(crate) fn first_symlink_under(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut cur = root.to_path_buf();
+    rel.components().find_map(|component| {
+        cur.push(component);
+        is_linked_out(&cur).then_some(cur.clone())
+    })
+}
+
+/// Some component from `root` down to `path` (inclusive) is a symlink — see
+/// [`first_symlink_under`].
+pub(crate) fn has_symlink_ancestor_under(root: &Path, path: &Path) -> bool {
+    first_symlink_under(root, path).is_some()
+}
+
+/// Record a linked managed directory in `report.linked`, once per path.
+pub(crate) fn record_linked(report: &mut InitReport, path: impl Into<String>) {
+    let path = path.into();
+    if !report.linked.contains(&path) {
+        report.linked.push(path);
+    }
+}
+
 /// Sync a managed directory: clean stale **Loom-owned** files on reinstall,
 /// then copy fresh from defaults.
+///
+/// Linked install mode (#16390): when `dst` is a symlink the directory
+/// belongs to whatever tree the link points at — a shared, immutable host
+/// install — so nothing here cleans, copies or verifies through it. The
+/// directory is reported in [`InitReport::linked`] instead.
 ///
 /// The clean step is ownership-gated (issue #5971) — see
 /// [`file_ops::clean_managed_dir`]. Repo-owned content living inside a managed
@@ -1141,6 +1207,10 @@ fn sync_managed_dir(
     let src = defaults.join(dir_name);
     let dst = loom_path.join(dir_name);
     let report_prefix = format!(".loom/{dir_name}");
+    if is_linked_out(&dst) {
+        record_linked(report, report_prefix);
+        return Ok(());
+    }
     if src.exists() {
         if is_reinstall {
             clean_managed_dir(&src, &dst, &report_prefix, ownership, report)
@@ -1178,6 +1248,11 @@ fn find_missing_files(src: &Path, dst: &Path) -> Vec<String> {
 }
 
 fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<String>) {
+    // A linked directory (#16390) is skipped by the copy on purpose, so its
+    // absence of payload is not a missing file — a dangling link included.
+    if is_linked_out(dst) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(src) else {
         return;
     };
@@ -1208,13 +1283,23 @@ fn collect_missing_files(src: &Path, dst: &Path, prefix: &str, out: &mut Vec<Str
 /// While `fs::copy` preserves permissions on Unix, some git configurations
 /// or filesystem operations may strip the execute bit. This ensures all
 /// shell scripts remain executable regardless of how they were copied.
+///
+/// A symlinked directory or a symlink entry is never followed (#16390):
+/// `set_permissions` through a link would flip mode bits inside the linked
+/// host install.
 fn make_shell_scripts_executable(dir: &Path) {
+    if is_linked_out(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(ft) = entry.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
             if ft.is_dir() {
                 make_shell_scripts_executable(&path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("sh") {

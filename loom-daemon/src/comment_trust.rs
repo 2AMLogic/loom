@@ -29,8 +29,7 @@
 //! 5. a fleet admin from the fleet-store roster `fleet/admins.json`
 //!    ([`crate::fleet_store::admins`], user accounts only). It is **unioned**
 //!    with rule 4: neither can remove the other. Fails closed: an unreadable
-//!    roster widens nothing and is reported by
-//!    [`TrustPolicy::sources_consulted`] (#10303);
+//!    roster widens nothing and is logged once at warn (#10303);
 //! 6. a fleet-trusted App from the optional `apps` list in the same file
 //!    (`name[bot]` spelled, same account-kind rule as rule 4). Unioned, only
 //!    ever adds trust, same fail-closed behavior (#13545).
@@ -53,7 +52,6 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::dep_recheck::extract::normalise_login;
-use crate::fleet_store::ADMINS_PATH;
 use crate::forge_identity::FleetLogins;
 
 /// `author_association` values that can already write labels.
@@ -193,8 +191,6 @@ pub struct TrustPolicy {
     admins: Vec<String>,
     /// Fleet-trusted App logins from the same file (rule 6).
     apps: Vec<String>,
-    /// How the roster resolved (`None`: not consulted, e.g. explicit rules).
-    admins_state: Option<String>,
 }
 
 impl TrustPolicy {
@@ -207,7 +203,6 @@ impl TrustPolicy {
             allowlist,
             admins: Vec::new(),
             apps: Vec::new(),
-            admins_state: None,
         }
     }
 
@@ -216,22 +211,7 @@ impl TrustPolicy {
     pub fn with_admins(mut self, admins: crate::fleet_store::admins::Admins) -> Self {
         self.admins = admins.logins;
         self.apps = admins.apps;
-        self.admins_state = Some(admins.state);
         self
-    }
-
-    /// The trust sources this policy consults, for the ignored-marker notice
-    /// (#10291): says which rules applied and whether the roster loaded.
-    #[must_use]
-    pub fn sources_consulted(&self) -> String {
-        format!(
-            "author_association (OWNER/MEMBER/COLLABORATOR), fleet Apps, self identity, \
-             forge.trustedCommenters ({} entries), fleet admin roster {ADMINS_PATH} ({}), fleet trusted Apps list \
-             ({} entries, `apps` in the same file)",
-            self.allowlist.len(),
-            self.admins_state.as_deref().unwrap_or("not consulted"),
-            self.apps.len(),
-        )
     }
 
     /// A short digest of the rules (#13142): the first 16 hex of the sha256 of
@@ -276,7 +256,6 @@ impl TrustPolicy {
             allowlist: allowlist_from_config(&effective),
             admins: Vec::new(),
             apps: Vec::new(),
-            admins_state: None,
         }
         .with_admins(crate::fleet_store::admins::resolve(root))
     }

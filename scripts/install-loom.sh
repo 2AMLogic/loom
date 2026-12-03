@@ -277,6 +277,11 @@ source "$LOOM_ROOT/scripts/install/dogfood-commands.sh"
 # shellcheck source=scripts/install/retired-files.sh
 source "$LOOM_ROOT/scripts/install/retired-files.sh"
 
+# Stale-entry sweep helper (#3450, #3492, #16391) -- own file for the same
+# reason: tests/install/test-uninstall-linked-mode.sh drives the exact sweep.
+# shellcheck source=scripts/install/stale-files.sh
+source "$LOOM_ROOT/scripts/install/stale-files.sh"
+
 # install-metadata.json merge=ours wiring (#4528) — extracted so the test
 # suite can exercise it without running the full installer.
 # shellcheck source=scripts/install/gitattributes.sh
@@ -1858,123 +1863,34 @@ info "Recording installation metadata..."
 # _emit_installed_files_manifest helper above.
 INSTALLED_FILES_JSON="$(_emit_installed_files_manifest)"
 
+# Linked install mode (#16391): the managed directory symlinks this install
+# delivers, recorded separately from the regular-file list so the uninstaller
+# and the stale sweep can unlink them without ever touching what they point
+# at. Copy mode (the default) records nothing here -- the field is omitted
+# from install-metadata.json below, so copy-mode metadata is byte-for-byte
+# unchanged.
+INSTALLED_LINKS_JSON=
+if [[ "${LINKED_MODE:-}" == "true" ]]; then
+  INSTALLED_LINKS_JSON="$(_emit_installed_links_manifest "$PWD" "${LOOM_MANAGED_LINK_DIRS[@]}")"
+fi
+
 # --- Stale-file sweep (upgrade path) ---
 # Compare the previous install's file list (from install-metadata.json) against
 # the new set. Files present in the old set but not the new set are orphans from
 # upstream renames/deletions and must be removed so they don't accumulate.
-# Only files the installer originally wrote are candidates — operator-added files
+# Only files the installer originally wrote are candidates -- operator-added files
 # are never in PREV_INSTALLED_FILES, so they are safe by construction.
 #
-# Issue #3450 defense-in-depth: v0.7.2 (and earlier) wrote an over-broad
-# manifest that included consumer-authored .github/workflows/*.yml, custom
-# .gitignore entries, and pre-existing CLAUDE.md. The narrowed manifest no
-# longer lists those paths — but the sweep below would happily git-rm them
-# as "stale". The carve-out here mirrors the uninstall-side skip list so an
-# upgrade from a v0.7.2 install does NOT delete consumer-owned files. See
-# scripts/uninstall-loom.sh near the "v0.7.2's over-broad manifest" comment.
-#
-# Issue #3492 ownership-boundary intersection: in addition to the
-# `.github/*`-style allowlist below, every candidate is intersected
-# against the CURRENT Loom ownership set (_emit_loom_ownership_set —
-# the same path set _emit_installed_files_manifest produces). If a
-# stale-manifest entry is NOT in the current ownership set, the current
-# defaults/ does not ship it; it is preserved with a warning rather
-# than git-rm'd. This defends against pre-#3450 manifests that listed
-# consumer-authored .claude/skills/**, .claude/commands/<non-loom>/**,
-# etc.
+# The sweep itself lives in scripts/install/stale-files.sh (the #3450 carve-out,
+# the #3492 ownership intersection and the #16391 linked-install guards) so the
+# test suite can drive the exact code the installer runs. We have cd'd into the
+# install worktree, so "$PWD" is the git root `git rm` must run in.
 LOOM_OWNERSHIP_SET="$(_emit_loom_ownership_set)"
-STALE_FILES=()
-PRESERVED_NOT_OWNED=()
-if [[ -f "$TARGET_PATH/.loom/install-metadata.json" ]] && command -v jq >/dev/null 2>&1; then
-  while IFS= read -r prev_file; do
-    [[ -n "$prev_file" ]] || continue
-
-    # Defense-in-depth (#3450, #3480): never sweep files in Loom's
-    # "consumer-owned" carve-out, even if they appear in the previous
-    # manifest. Mirrors the uninstall-side skip list.
-    #
-    # .github/ is an ALLOWLIST: only the files Loom actually ships into
-    # targets (source of truth: defaults/.github/ as walked by
-    # scripts/install/manifest.sh) fall through to the sweep. Everything
-    # else under .github/ — consumer workflows, composite actions,
-    # dependabot.yml, etc. — is consumer-owned by default and never swept,
-    # even when a legacy over-broad manifest (v0.7.x, #3450) lists it.
-    # If Loom ever ships new .github/ files (e.g. workflows), add those
-    # exact paths here AND in scripts/uninstall-loom.sh.
-    case "$prev_file" in
-      CLAUDE.md|AGENTS.md|.gitignore|.claude/settings.json)
-        continue
-        ;;
-      .github/labels.yml|.github/CONFIGURATION.md|.github/ISSUE_TEMPLATE/config.yml|.github/ISSUE_TEMPLATE/task.yml)
-        # Loom-shipped — fall through to the sweep. Note (#4187): labels.yml is
-        # co-owned — Loom manages only its BEGIN/END LOOM LABELS block. This
-        # sweep only fires if Loom STOPS shipping the file entirely; while it is
-        # shipped the block-merge in loom-daemon init owns updates. If labels.yml
-        # is ever retired, a whole-file git rm here would still take consumer
-        # labels with it — prefer a marker-block strip (see uninstall-loom.sh).
-        ;;
-      .github/*)
-        # Consumer-owned by default.
-        continue
-        ;;
-    esac
-
-    # Issue #3492: intersect against the current ownership boundary. A
-    # path the previous manifest claimed Loom owned but that the current
-    # defaults/ no longer ships is consumer-authored (captured by an
-    # over-broad pre-#3450 manifest) and must NOT be git-rm'd.
-    # Issue #7285: here-string, never `printf ... | grep -q` — the
-    # ownership set is multi-KB, so an early-exiting `grep -q` can
-    # SIGPIPE printf mid-write and, under `pipefail`, that broken-pipe
-    # status masks a real match (inverting this ownership decision).
-    if [[ -n "$LOOM_OWNERSHIP_SET" ]] \
-        && ! grep -Fxq -- "$prev_file" <<<"$LOOM_OWNERSHIP_SET"; then
-      PRESERVED_NOT_OWNED+=("$prev_file")
-      continue
-    fi
-
-    # Is this file still in the new installed set?
-    if ! echo "$INSTALLED_FILES_JSON" | grep -qF "\"${prev_file}\""; then
-      STALE_FILES+=("$prev_file")
-    fi
-  done < <(jq -r '.installed_files[]' "$TARGET_PATH/.loom/install-metadata.json")
+STALE_CONFIRM=yes
+if [[ "$NON_INTERACTIVE" != "true" ]] && [[ "$FORCE_OVERWRITE" != "true" ]]; then
+  STALE_CONFIRM=prompt
 fi
-
-# Issue #3492: surface preserved paths so operators can audit their tree
-# for other pre-#3450 contamination. Single warning per file, no silent
-# skip.
-if (( ${#PRESERVED_NOT_OWNED[@]} > 0 )); then
-  for f in "${PRESERVED_NOT_OWNED[@]}"; do
-    warning "preserving ${f} (not owned by current Loom defaults/; likely consumer-authored, captured by pre-#3450 manifest)"
-  done
-fi
-
-if (( ${#STALE_FILES[@]} > 0 )); then
-  echo ""
-  info "Stale files from previous Loom install (removed or renamed upstream):"
-  for f in "${STALE_FILES[@]}"; do
-    echo "    - $f"
-  done
-  echo ""
-  PROCEED_DELETE=true
-  if [[ "$NON_INTERACTIVE" != "true" ]] && [[ "$FORCE_OVERWRITE" != "true" ]]; then
-    read -r -p "Remove these ${#STALE_FILES[@]} stale file(s)? [y/N] " CONFIRM_DELETE
-    [[ "$CONFIRM_DELETE" =~ ^[Yy]$ ]] || PROCEED_DELETE=false
-  fi
-  if [[ "$PROCEED_DELETE" == "true" ]]; then
-    DELETED_COUNT=0
-    for f in "${STALE_FILES[@]}"; do
-      if git rm --quiet --force "$f" 2>/dev/null; then
-        (( DELETED_COUNT++ )) || true
-      else
-        warning "Could not remove stale file: $f (may have been removed already)"
-      fi
-    done
-    success "Removed $DELETED_COUNT stale file(s) from previous Loom version"
-  else
-    info "Skipping stale file removal (user declined)"
-  fi
-fi
+loom_sweep_stale_files "$TARGET_PATH" "$PWD" "$INSTALLED_FILES_JSON" "${INSTALLED_LINKS_JSON:-[]}" "$LOOM_OWNERSHIP_SET" "$STALE_CONFIRM"
 # --- End stale-file sweep ---
 
 # --- Retired-file cleanup (content-gated) ---
@@ -2012,13 +1928,24 @@ fi
 LOOM_SOURCE_REMOTE="${LOOM_SOURCE_REMOTE//\\/\\\\}"
 LOOM_SOURCE_REMOTE="${LOOM_SOURCE_REMOTE//\"/\\\"}"
 
+# Linked mode only (#16391): a trailing "installed_links" member. Empty in copy
+# mode, so the heredoc below is byte-for-byte what it was and copy-mode
+# install-metadata.json is unchanged. Each target is the symlink's own literal
+# readlink string -- in a linked install that is the shared host layout path
+# the opt-in flag names (#16399), never a per-machine source checkout path.
+INSTALLED_LINKS_MEMBER=""
+if [[ -n "$INSTALLED_LINKS_JSON" && "$INSTALLED_LINKS_JSON" != "[]" ]]; then
+  INSTALLED_LINKS_MEMBER=",
+  \"installed_links\": ${INSTALLED_LINKS_JSON}"
+fi
+
 cat > .loom/install-metadata.json <<METADATA
 {
   "loom_version": "${LOOM_VERSION}",
   "loom_commit": "${LOOM_COMMIT}",$(loom_source_requires_daemon_field "$LOOM_ROOT" 2>/dev/null)
   "install_date": "$(date +%Y-%m-%d)",
   "loom_source_remote": "${LOOM_SOURCE_REMOTE}",
-  "installed_files": ${INSTALLED_FILES_JSON}
+  "installed_files": ${INSTALLED_FILES_JSON}${INSTALLED_LINKS_MEMBER}
 }
 METADATA
 success "Installation metadata recorded ($(echo "$INSTALLED_FILES_JSON" | grep -o '"' | wc -l | awk '{print $1/2}') files tracked)"
@@ -2046,6 +1973,16 @@ if command -v jq >/dev/null 2>&1; then
       MISSING_FROM_METADATA+=("$path")
     fi
   done < <(jq -r '.installed_files[]' .loom/install-metadata.json)
+  # Linked mode (#16391): a recorded managed directory must be a symlink right
+  # now. `-e` would pass through the link for a live one, but a dangling link
+  # (or a link that was replaced by a real directory) is a broken install and
+  # is caught here by testing the link itself.
+  while IFS=$'\t' read -r path _; do
+    [[ -n "$path" ]] || continue
+    if [[ ! -L "$path" ]]; then
+      MISSING_FROM_METADATA+=("$path")
+    fi
+  done < <(_parse_installed_links .loom/install-metadata.json)
 else
   warning "jq not available — skipping metadata reconciliation check"
 fi

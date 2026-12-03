@@ -40,7 +40,6 @@
 //! db.record_input(&input)?;
 //! ```
 
-mod claims;
 pub mod codex_summary;
 mod cost_analytics;
 mod db;
@@ -141,10 +140,6 @@ pub use pricing_card::{PricingCard, PricingCardError};
 // These types are used for the `loom stats` CLI commands
 #[allow(unused_imports)]
 pub use stats::{CostRow, EffectivenessRow, StatsQueries, SummaryMetrics, VelocityRow};
-
-// Issue claim registry types (Issue #1159)
-// Used for reliable work distribution and crash recovery
-pub use models::{ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
 
 // Token/cost usage report types (Issue #8062) — `loom-daemon usage-report`.
 pub use usage_report::{UsageReportGroupBy, UsageReportRow};
