@@ -931,6 +931,35 @@ no-op rather than an error. The full config surface —
 and their `LOOM_TMPFS_SCRATCH_GC*` env overrides — is tabulated in
 [`daemon-reference.md`](daemon-reference.md) → "tmpfs scratch reclaim (#8512)".
 
+### The daemon's RSS climbs into gigabytes on Linux (#16591)
+
+**Symptom**: `loom-daemon` on a Linux worker grows by hundreds of MB an hour
+for as long as it dispatches (one host reached 11.86 GB of anonymous memory),
+and a restart only resets the clock.
+
+**Read the counters before touching anything.** On a daemon that carries the
+`allocator:` line, the last ten-minute tick says which of the two causes it is:
+
+```bash
+grep '\] allocator: ' ~/.loom/daemon.log | tail -2
+```
+
+`in_use_kb` rising with `rss_kb` is a live heap (a leak — profile the call
+paths). `in_use_kb` flat while `retained_kb` (resident glibc heap bytes minus
+the live heap) and `heap_regions` rise is the allocator keeping pages:
+glibc's dynamic mmap/trim thresholds ratchet up to the largest chunk ever
+freed, after which thread arenas stop returning memory. The daemon pins both
+thresholds at glibc's 128 KiB defaults and trims every ten minutes; on a
+daemon that predates that, `loom-daemon allocator-probe --duration-secs 1800`
+gives the external series and the per-heap breakdown read-only.
+
+Knobs: `LOOM_DAEMON_MALLOC_PIN=0` restores glibc's dynamic thresholds on a
+host; `LOOM_DAEMON_ALLOCATOR_MONITOR_SECS=0` silences the monitor line;
+`MALLOC_ARENA_MAX` reaches glibc unchanged through the supervisor's
+environment for hosts that want fewer arenas. The measurements behind the pin,
+and what is still unverified, are in
+[`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).
+
 ### A worktree vanished mid-session — who removed it? (#5950)
 
 **Symptom**: a Builder's worktree and/or its `feature/issue-N` branch disappears

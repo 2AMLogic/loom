@@ -217,6 +217,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // Setup logging to ~/.loom/daemon.log
     setup_logging()?;
 
+    // #16591: pin glibc's thresholds before the first large buffer is read and
+    // freed, and record where memory stands at startup. Logged, never fatal:
+    // the allocator is process-wide state the daemon cannot retry.
+    loom_daemon::allocator::configure();
+
     // Check tmux
     check_tmux_installed()?;
 
@@ -1515,6 +1520,13 @@ pub(crate) async fn run_daemon() -> Result<()> {
     });
 
     log::info!("Loom daemon starting...");
+    // #16591: one `allocator:` line per tick — live heap, free chunks, resident
+    // glibc heap pages — plus a trim whose release the next line reports.
+    loom_daemon::allocator::spawn_monitor(loom_daemon::allocator::monitor_interval(
+        std::env::var(loom_daemon::allocator::MONITOR_INTERVAL_ENV)
+            .ok()
+            .as_deref(),
+    ));
     server.run().await?;
 
     Ok(())
