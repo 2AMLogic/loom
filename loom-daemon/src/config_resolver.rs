@@ -127,10 +127,16 @@ pub fn private_defaults_path() -> Option<PathBuf> {
 /// error, mirroring the soft-fail contract already used by
 /// `work_finder::read_work_finder_config` and
 /// `main_health_gate::read_build_gate_config`.
+///
+/// A read that fails for any reason other than the file being absent also
+/// marks the current resolution as one not to cache ([`SAW_INPUT_FAILURE`]).
 pub(crate) fn soft_read_json_object(path: &Path) -> Value {
     let text = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                SAW_INPUT_FAILURE.with(|c| c.set(true));
+            }
             log::debug!("config_resolver: could not read {}: {e}", path.display());
             return Value::Object(Map::new());
         }
@@ -153,15 +159,42 @@ pub(crate) fn soft_read_json_object(path: &Path) -> Value {
 }
 
 /// Run `git -C root <args>`, returning stdout on success (`None` on any
-/// failure: not a repo, missing ref, non-zero exit, non-UTF-8).
+/// failure: not a repo, missing ref, non-zero exit, non-UTF-8). A `git` that
+/// cannot be spawned also marks the current resolution as one not to cache.
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     #[cfg(test)]
     GIT_CALLS.with(|c| c.set(c.get() + 1));
-    let out = crate::git_utils::git_run(root, args).ok()?;
+    let out = match git_spawn(root, args) {
+        Ok(out) => out,
+        Err(e) => {
+            SAW_INPUT_FAILURE.with(|c| c.set(true));
+            log::debug!("config_resolver: could not run git {args:?} in {}: {e}", root.display());
+            return None;
+        }
+    };
     if !out.status.success() {
         return None;
     }
     String::from_utf8(out.stdout).ok()
+}
+
+/// [`crate::git_utils::git_run`]; under test, a test can make it report a
+/// spawn failure instead.
+#[cfg(not(test))]
+fn git_spawn(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    crate::git_utils::git_run(root, args)
+}
+
+#[cfg(test)]
+fn git_spawn(root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    if GIT_SPAWN_FAILS.with(std::cell::Cell::get) {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "git could not be spawned (test seam)",
+        ))
+    } else {
+        crate::git_utils::git_run(root, args)
+    }
 }
 
 /// Text of a **tracked** tier file as it stands on the default branch (#10352).
@@ -326,9 +359,15 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// call sites, hundreds of times a second across its workspaces, and each
 /// uncached resolution read five files and ran `git` for the #10352
 /// default-branch rule. A result is reused while [`resolution_stamp`] is
-/// unchanged (every tier file's mtime and length, plus the git refs the
-/// default-branch rule reads) and for at most [`RESOLVE_CACHE_TTL`], so a
-/// hit costs a handful of `stat` calls and no subprocess.
+/// unchanged (every tier file's mtime, length and mode, the inode and ctime
+/// on unix, and the git refs the default-branch rule reads) and for at most
+/// [`RESOLVE_CACHE_TTL`], so a hit costs a handful of `stat` calls and no
+/// subprocess.
+///
+/// A resolution in which an input failed transiently — `git` could not be
+/// spawned, or a tier could not be read though it is there — is not cached
+/// (#16626). Its fallback is returned for that call alone, so the next call
+/// retries the input instead of serving the fallback for up to the TTL.
 #[must_use]
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
     let tiers = tier_paths_by_precedence(repo_root);
@@ -350,9 +389,13 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
     // as a mismatch on the next call rather than being hidden.
     let (mut watched, index) = resolution_stamp(repo_root, &tiers);
     SAW_HEAD_DIFFER.with(|c| c.set(false));
+    SAW_INPUT_FAILURE.with(|c| c.set(false));
     let value = Arc::new(resolve_effective_config_uncached(repo_root));
     if SAW_HEAD_DIFFER.with(std::cell::Cell::get) {
         watched.extend(index);
+    }
+    if SAW_INPUT_FAILURE.with(std::cell::Cell::get) {
+        return Value::clone(&value);
     }
     if let Ok(mut map) = cache.lock() {
         // Evict expired roots (a finished worktree never resolves again), so
@@ -399,6 +442,12 @@ thread_local! {
     /// differ during the current resolution: only then does the answer also
     /// depend on the index, which is then added to the watched set.
     static SAW_HEAD_DIFFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`git_stdout`] and [`soft_read_json_object`] when an input of
+    /// the current resolution failed in a way that may clear on its own: `git`
+    /// could not be spawned, or a tier could not be read for another reason
+    /// than being absent. The resolution is then returned for its own call
+    /// and not cached (#16626).
+    static SAW_INPUT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>> =
@@ -408,16 +457,20 @@ static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEnt
 thread_local! {
     /// `git` processes spawned by this module on the current thread (tests only).
     static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When set, [`git_spawn`] reports a spawn failure instead of running
+    /// `git` (tests only).
+    static GIT_SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A file's identity for cache validation: its path and, when it exists, its
-/// mtime, length and mode. `dir_only` watches just "is a directory" (used for
-/// a `.git` directory, whose own mtime moves on every index write).
+/// A file's identity for cache validation: its path and, when it exists,
+/// what one `stat` saw of it ([`FileMeta`]). `dir_only` watches just "is a
+/// directory" (used for a `.git` directory, whose own mtime moves on every
+/// index write).
 #[derive(PartialEq, Eq)]
 struct FileStamp {
     path: PathBuf,
     dir_only: bool,
-    meta: Option<(SystemTime, u64, u32)>,
+    meta: Option<FileMeta>,
 }
 
 impl FileStamp {
@@ -445,24 +498,69 @@ impl FileStamp {
     }
 }
 
-fn observe(path: &Path, dir_only: bool) -> Option<(SystemTime, u64, u32)> {
+/// What one `stat` of a watched file saw: its mtime, length and mode, and on
+/// unix its inode and ctime too. The last two are what an atomic replacement
+/// changes even when the new file keeps the old length and mtime (#16626):
+/// git ref writes and `fs_util::write_atomic` both rename a sibling into
+/// place, and nothing in user space can keep the ctime across that.
+#[derive(PartialEq, Eq)]
+struct FileMeta {
+    modified: SystemTime,
+    len: u64,
+    mode: u32,
+    #[cfg(unix)]
+    inode: u64,
+    /// `(seconds, nanoseconds)`.
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl FileMeta {
+    /// What a directory watched only for being one always looks like.
+    const DIRECTORY: Self = Self {
+        modified: SystemTime::UNIX_EPOCH,
+        len: 0,
+        mode: 0,
+        #[cfg(unix)]
+        inode: 0,
+        #[cfg(unix)]
+        ctime: (0, 0),
+    };
+}
+
+fn observe(path: &Path, dir_only: bool) -> Option<FileMeta> {
     let m = std::fs::metadata(path).ok()?;
     if dir_only && m.is_dir() {
-        return Some((SystemTime::UNIX_EPOCH, 0, 0));
+        return Some(FileMeta::DIRECTORY);
     }
     #[cfg(unix)]
     let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
     #[cfg(not(unix))]
     let mode = u32::from(m.permissions().readonly());
-    Some((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), mode))
+    #[cfg(unix)]
+    let (inode, ctime) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.ino(), (m.ctime(), m.ctime_nsec()))
+    };
+    Some(FileMeta {
+        modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        len: m.len(),
+        mode,
+        #[cfg(unix)]
+        inode,
+        #[cfg(unix)]
+        ctime,
+    })
 }
 
 /// Everything a resolution of `repo_root` depends on: each tier file (mode
 /// included, since a mode change is a local edit to `git diff`), and for the
 /// #10352 rule the root's `.git`, a linked worktree's `commondir`, `HEAD`
 /// and the branch it names, `refs/remotes/origin/HEAD` and its target,
-/// `packed-refs` and `reftable/tables.list`. Git writes refs by
-/// lock-and-rename, so any move of `HEAD` or `origin/HEAD` changes a stamp.
+/// `packed-refs` and the reftable table lists — the common dir's, and a
+/// linked worktree's own, where its `HEAD` and per-worktree refs live. Git
+/// writes refs by lock-and-rename, so any move of `HEAD` or `origin/HEAD`
+/// changes a stamp.
 ///
 /// Also returns the per-worktree index stamp, which the caller watches only
 /// when `HEAD` differed from `origin/HEAD` (the one case where the index can
@@ -497,6 +595,11 @@ fn resolution_stamp(repo_root: &Path, tiers: &[PathBuf]) -> (Vec<FileStamp>, Opt
     // Reftable repos keep every ref in `reftable/`; its table list is
     // rewritten on each ref update. Absent (and constant) in files-backend repos.
     stamp.push(FileStamp::new(common_dir.join("reftable/tables.list")));
+    // A linked worktree's own `HEAD` and per-worktree refs are in its own
+    // table list, not the common dir's (#16626).
+    if git_dir != common_dir {
+        stamp.push(FileStamp::new(git_dir.join("reftable/tables.list")));
+    }
     (stamp, Some(FileStamp::new(git_dir.join("index"))))
 }
 
@@ -1407,12 +1510,14 @@ mod tests {
         assert_eq!(resolve_effective_config(root), json!({"v": 1}));
         let one = rev(root, "HEAD");
         let two = rev(root, "HEAD@{1}");
+        // The moves above each cost their own miss, so count from here.
+        let settled = git_calls();
 
         // Only origin/HEAD moves ahead (no file in the tree changes): the
         // #10352 rule now reads origin/HEAD's copy, so this must miss.
         git(&["update-ref", "refs/remotes/origin/main", &two]);
         assert_eq!(resolve_effective_config(root), json!({"v": 2}));
-        assert!(git_calls() > before, "an origin/HEAD move must miss the cache");
+        assert!(git_calls() > settled, "an origin/HEAD move must miss the cache");
 
         // Only HEAD moves (branch ref, no checkout): HEAD == origin/HEAD, so
         // the working copy (still v=1) is read again.
@@ -1608,6 +1713,206 @@ mod tests {
         write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 7}"#);
         assert_eq!(resolve_effective_config(&wt), json!({"v": 7}));
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    /// Makes [`git_spawn`] fail until dropped, standing in for a `git` that
+    /// cannot be spawned.
+    struct GitUnspawnable;
+
+    impl GitUnspawnable {
+        fn arm() -> Self {
+            GIT_SPAWN_FAILS.with(|c| c.set(true));
+            Self
+        }
+    }
+
+    impl Drop for GitUnspawnable {
+        fn drop(&mut self) {
+            GIT_SPAWN_FAILS.with(|c| c.set(false));
+        }
+    }
+
+    fn init_origin_head(root: &Path, git: impl Fn(&[&str])) {
+        git(&["init", "-q", "-b", "main"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 2}"#);
+        git(&["commit", "-q", "-am", "two"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+    }
+
+    fn git_in(root: &Path) -> impl Fn(&[&str]) + '_ {
+        move |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        }
+    }
+
+    fn temp_root(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        (dir, root)
+    }
+
+    // ===== what the cache refuses to hold (#16626) =====
+
+    /// A `git` that cannot be spawned used to affect one call: the #10352
+    /// rule fell back to the working copy. That fallback is kept for the
+    /// call, but once `git` answers again the next call must retry it.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_does_not_hold_a_git_spawn_failure() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let (_dir, root) = temp_root("repo");
+        let git = git_in(&root);
+        init_origin_head(&root, &git);
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+
+        // Clean and strictly behind, so the #10352 rule reads origin/HEAD's
+        // copy — except while `git` cannot be spawned: that one call falls
+        // back to the working copy.
+        let (watched, _) = resolution_stamp(&root, &tier_paths_by_precedence(&root));
+        let fallback = {
+            let _unspawnable = GitUnspawnable::arm();
+            resolve_effective_config(&root)
+        };
+        assert_eq!(fallback, json!({"v": 1}), "the current call keeps its fallback");
+
+        // No watched input moved, so only an unheld fallback lets the next
+        // call read origin/HEAD's copy.
+        assert!(watched.iter().all(FileStamp::unchanged), "fixture: no watched input moved");
+        let before = git_calls();
+        assert_eq!(resolve_effective_config(&root), json!({"v": 2}));
+        assert!(git_calls() > before, "the call after the failure must resolve again");
+
+        // An ordinary git result — `diff --quiet` reporting a local edit — is
+        // still an answer, and is held.
+        write(&root.join(LEGACY_CONFIG_REL), r#"{"v": 9}"#);
+        assert_eq!(resolve_effective_config(&root), json!({"v": 9}));
+        let settled = git_calls();
+        for _ in 0..10 {
+            assert_eq!(resolve_effective_config(&root), json!({"v": 9}));
+        }
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(git_calls(), settled, "an ordinary git result is held");
+    }
+
+    /// A tier read that fails with anything but `NotFound` is not an answer
+    /// either: the tier contributes `{}` for that call, and the next call
+    /// reads it again. Here the tier path is a directory, so the read fails.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_does_not_hold_an_unreadable_tier() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(&dir.path().join(LEGACY_CONFIG_REL), r#"{"a": 1}"#);
+        std::fs::create_dir_all(dir.path().join(LOCAL_CONFIG_REL)).unwrap();
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+        let first = git_calls();
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+        let second = git_calls();
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert!(second > first, "an unreadable tier must be read again");
+    }
+
+    /// Two same-length rewrites inside one mtime tick look unchanged to an
+    /// mtime/length/mode stamp. The replacement is the kind a ref write or
+    /// `fs_util::write_atomic` makes — a sibling renamed over the original,
+    /// carrying its mtime and mode — so only the inode and ctime differ.
+    #[cfg(unix)]
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_sees_a_same_length_rewrite_that_keeps_the_mtime() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(LOCAL_CONFIG_REL);
+        write(&path, r#"{"a": 1}"#);
+        assert_eq!(resolve_effective_config(dir.path()), json!({"a": 1}));
+
+        let before = std::fs::metadata(&path).unwrap();
+        let sibling = path.with_extension("new");
+        write(&sibling, r#"{"a": 2}"#);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sibling)
+            .unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        std::fs::set_permissions(&sibling, before.permissions()).unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap(), "fixture: mtime kept");
+        assert_eq!(after.len(), before.len(), "fixture: same length");
+        assert_eq!(after.permissions().mode(), before.permissions().mode(), "fixture: same mode");
+        assert_ne!(after.ino(), before.ino(), "fixture: a new inode");
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(
+            resolve_effective_config(dir.path()),
+            json!({"a": 2}),
+            "a rewrite that keeps the mtime must miss the cache"
+        );
+    }
+
+    /// A linked worktree in a reftable repository keeps its own `HEAD` and
+    /// per-worktree refs in its own `reftable/tables.list`, beside the common
+    /// dir's. A ref update there rewrites only the worktree's list. Both lists
+    /// are written by hand, which pins the watched path without needing a git
+    /// new enough to create a reftable repository.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_watches_a_linked_worktrees_own_reftable_table_list() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let (dir, main) = temp_root("main");
+        let wt = dir.path().join("wt");
+        let git = git_in(&main);
+        git(&["init", "-q", "-b", "main"]);
+        write(&main.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+
+        let (git_dir, common_dir) = git_dirs(&wt.join(".git"), &wt).unwrap();
+        assert_ne!(git_dir, common_dir, "fixture: a linked worktree has its own git dir");
+        let common_list = common_dir.join("reftable/tables.list");
+        let worktree_list = git_dir.join("reftable/tables.list");
+        write(&common_list, "common tables\n");
+        write(&worktree_list, "worktree tables\n");
+
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        let before = git_calls();
+        for _ in 0..10 {
+            assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        }
+        assert_eq!(git_calls(), before, "fixture: held while both lists are still");
+
+        // A ref update in the worktree rewrites its own list; the common
+        // list stays as it is.
+        write(&worktree_list, "worktree tables, updated\n");
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert!(git_calls() > before, "the worktree's own table list must be watched");
     }
 
     #[test]
