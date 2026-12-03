@@ -436,6 +436,41 @@ fn child_env(command: &Command, key: &str) -> Option<std::ffi::OsString> {
     }
 }
 
+/// Record the store while the adapter's actual home override is available.
+fn codex_launch_store(command: &Command) -> Option<String> {
+    let env = |key| child_env(command, key).filter(|value| !value.is_empty());
+    let root = env("LOOM_CODEX_PROFILE_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|dir| dir.join(".loom/codex-profiles")));
+    let home = if env("LOOM_SPAWN_NO_EXPORT").is_some() {
+        match env("CODEX_HOME") {
+            Some(home) => PathBuf::from(home),
+            None => return Some("codex-sessions".into()),
+        }
+    } else if let Some(home) = env("LOOM_CODEX_HOME").or_else(|| env("CODEX_HOME")) {
+        PathBuf::from(home)
+    } else {
+        // The adapter appends this profile argument to its root. A nested
+        // or absolute spelling cannot identify an archive's direct child.
+        let profile = env("LOOM_CODEX_PROFILE")?;
+        let Some(name) = profile
+            .to_str()
+            .filter(|name| egress_proxy::rotation::is_account_name(name))
+        else {
+            return Some("unmapped".into());
+        };
+        root.as_ref()?.join(name)
+    };
+    Some(
+        crate::observability::lifecycle::role_session::classify_codex_store(
+            None,
+            Some(&home),
+            root.as_deref(),
+        )
+        .unwrap_or_else(|| "unmapped".into()),
+    )
+}
+
 /// The two names under which `spawn-claude.sh` takes its "explicit credential"
 /// skip and draws no seat of its own (`LOOM_SPAWN_NO_EXPORT`, or a
 /// `CLAUDE_CODE_OAUTH_TOKEN`): whether the child's effective environment
@@ -1875,12 +1910,6 @@ fn run_preflight(
         writeln!(log, "{marker}")
             .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     }
-    if is_native(&runtime) {
-        writeln!(log, "# LOOM_CLI_START runtime={runtime}")
-            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
-    }
-    log.flush()
-        .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     trace_identity.insert("loom.runtime".into(), runtime.clone());
     // #10749: Claude/Codex (legacy adapters) are classified by runtime; a
     // native harness already stamped its own billing above.
@@ -1923,6 +1952,20 @@ fn run_preflight(
             runtime_span = Some(run);
         }
     }
+    if let Some(span) = runtime_span.as_ref().or(attempt) {
+        use crate::observability::lifecycle::role_session;
+        let store = (runtime == "codex")
+            .then(|| codex_launch_store(&command))
+            .flatten();
+        role_session::write_binding(&mut log, span.context(), store.as_deref())
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+    }
+    if is_native(&runtime) {
+        writeln!(log, "# LOOM_CLI_START runtime={runtime}")
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+    }
+    log.flush()
+        .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
     let result = if let Some(prepared) = native_prepared {
         // #11300 slice 3, item 5: this launcher stays alive as the harness's
@@ -2068,6 +2111,23 @@ mod launch_rejection_tests {
 
 #[cfg(test)]
 mod codex_adapter_tests {
+    #[test]
+    fn codex_launch_store_records_only_the_archive_location_the_adapter_will_use() {
+        let mut cmd = std::process::Command::new("codex");
+        cmd.env("LOOM_CODEX_PROFILE_ROOT", "/fixture/profiles")
+            .env("CODEX_HOME", "/fixture/profiles/alpha")
+            .env("LOOM_CODEX_HOME", "/fixture/external/alpha")
+            .env_remove("LOOM_SPAWN_NO_EXPORT");
+        assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("unmapped"));
+        cmd.env("LOOM_SPAWN_NO_EXPORT", "1");
+        assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("codex-profile:alpha"));
+        cmd.env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env_remove("CODEX_HOME")
+            .env_remove("LOOM_CODEX_HOME")
+            .env("LOOM_CODEX_PROFILE", "alpha/alternate");
+        assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("unmapped"));
+    }
+
     #[test]
     fn selection_reads_model_without_rejecting_legacy_arguments() {
         for args in [

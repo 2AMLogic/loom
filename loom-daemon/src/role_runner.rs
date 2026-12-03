@@ -1099,6 +1099,7 @@ pub(crate) fn terminate_timed_out(
     script: &Path,
     log_path: &Path,
     load_per_core: Option<f64>,
+    on_terminated: impl FnOnce(bool),
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
@@ -1116,9 +1117,7 @@ pub(crate) fn terminate_timed_out(
             Err(_) => break false,
         }
     };
-    if observed_exit {
-        crate::observability::lifecycle::role_child_exited("timeout");
-    }
+    on_terminated(observed_exit);
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
         Some(lpc) if lpc.is_finite() && lpc >= ROLE_TIMEOUT_LOAD_SATURATION_THRESHOLD => {

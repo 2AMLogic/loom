@@ -12,6 +12,9 @@ use std::{
 
 /// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
 pub mod role_model;
+/// #16652: the runtime session identity a closing `loom.role_attempt` carries,
+/// off its run spans.
+pub mod role_session;
 
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -275,6 +278,7 @@ impl Journal {
         record.attributes.extend(attributes);
         if active.record.name == SpanName::RoleAttempt {
             Self::carry_launched(&mut record, &role_model::by_parent(&entries));
+            Self::carry_launched_session(&mut record, &role_session::by_parent(&entries));
         }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
@@ -417,6 +421,7 @@ impl Journal {
         let mut file = self.lock()?;
         let entries = Self::entries(&mut file)?;
         let launched = role_model::by_parent(&entries);
+        let launched_sessions = role_session::by_parent(&entries);
         let active = Self::active_entries(entries);
         if active.is_empty() || !active.iter().all(abandoned) {
             return Ok(());
@@ -429,6 +434,7 @@ impl Journal {
             record.attributes.extend(attributes.clone());
             if record.name == SpanName::RoleAttempt {
                 Self::carry_launched(&mut record, &launched);
+                Self::carry_launched_session(&mut record, &launched_sessions);
             }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
@@ -458,6 +464,24 @@ impl Journal {
                 .attributes
                 .entry(role_model::POOL_KEY.to_owned())
                 .or_insert_with(|| label.clone());
+        }
+    }
+    /// #16652: mirror of [`Self::carry_launched`] for runtime session
+    /// metadata (`loom.runtime.session_id` and `loom.runtime.session_store`).
+    fn carry_launched_session(
+        record: &mut SpanRecord,
+        sessions: &BTreeMap<String, Option<role_session::RuntimeSession>>,
+    ) {
+        // Make this decision under the same lock as the close. Only a
+        // childless attempt can supply its own identity.
+        match sessions.get(record.context.span_id.as_str()) {
+            Some(Some(session)) => session.stamp(&mut record.attributes),
+            Some(None) => {
+                for key in role_session::KEYS {
+                    record.attributes.remove(key);
+                }
+            }
+            None => {}
         }
     }
     fn drain_lock(&self) -> Result<File> {
