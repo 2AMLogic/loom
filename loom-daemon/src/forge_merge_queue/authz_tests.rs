@@ -1001,6 +1001,71 @@ mod status_command_route {
     }
 
     #[test]
+    fn bound_broker_withdrawals_require_a_confirmed_bound_publisher() {
+        use crate::forge_merge_queue::group_authz::{Member, MergeGroup};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        std::fs::write(
+            target.path().join(".loom/config.json"),
+            json!({"forge": {"mergeQueue": {
+                "statusCommand": broker_argv(target.path(), 0),
+                "statusCommandAppId": 42}}})
+            .to_string(),
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation.path(),
+            r#"case "$*" in
+            *"/statuses?per_page=100"*) cat statuses.json;;
+            "api apps/test-writer") echo '{"id":42}';;
+            "api apps/other-writer") echo '{"id":71}';;
+            *) exit 1;;
+        esac"#,
+        );
+        let forge = GhLifecycleForge::new_with_registered(
+            &gh,
+            invocation.path(),
+            "o/r",
+            &[target.path().to_path_buf()],
+        )
+        .unwrap();
+        let group = MergeGroup {
+            commit: SHA2.into(),
+            members: vec![Member {
+                pr: PR,
+                head: SHA1.into(),
+            }],
+        };
+        let creator_of = |c: serde_json::Value, state: &str| json!([{"context": REQUIRED_CHECK_CONTEXT, "state": state, "creator": c}]);
+        for (statuses, confirmed) in [
+            (creator_of(json!({"type":"Bot","login":"test-writer[bot]"}), "failure"), true),
+            (creator_of(json!({"type":"Bot","login":"other-writer[bot]"}), "failure"), false),
+            (creator_of(json!({"type":"Bot","login":"unknown-app[bot]"}), "failure"), false),
+            (creator_of(json!({"type":"User","login":"test-writer"}), "failure"), false),
+            // The bound App's newest status is still the earlier authorization.
+            (creator_of(json!({"type":"Bot","login":"test-writer[bot]"}), "success"), false),
+            (json!([]), false),
+        ] {
+            std::fs::write(invocation.path().join("statuses.json"), statuses.to_string()).unwrap();
+            let out = revoke_refail_dequeue(
+                MergeMode::Queue,
+                true,
+                &FakeForge::new(),
+                &MemoryGrantStore::default(),
+                &forge,
+                &|| Ok(vec![group.clone()]),
+                &|| Ok(SHA1.into()),
+                PR,
+            );
+            assert_eq!(out.refailed.is_ok(), confirmed, "{statuses}");
+            assert_eq!(out.head_failed.is_ok(), confirmed, "{statuses}");
+            assert_eq!(out.passed_checks_withdrawn(), confirmed, "{statuses}");
+        }
+    }
+
+    #[test]
     fn a_target_intentionally_on_direct_status_keeps_it_from_an_isolated_root() {
         // The registered root configures no broker: direct posting is the
         // configured route and must keep working through the writer.

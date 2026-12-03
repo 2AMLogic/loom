@@ -372,6 +372,23 @@ impl GhLifecycleForge {
         result
     }
 
+    /// Read the newest `loom/merge-authorization` status on `commit` back and
+    /// require it to carry `state` and be attributable to the bound App.
+    fn confirm_broker_write(&self, commit: &str, state: &str) -> Result<(), String> {
+        let expected = match state {
+            "success" => StatusState::Success,
+            "pending" => StatusState::Pending,
+            _ => StatusState::Failure,
+        };
+        match self.latest_writer_status(commit)? {
+            Some((seen, _)) if seen == expected => Ok(()),
+            _ => Err(format!(
+                "broker status write on {commit} could not be confirmed: the newest \
+                 `{REQUIRED_CHECK_CONTEXT}` status is not `{state}` from the bound publisher App"
+            )),
+        }
+    }
+
     fn write_status_inner(
         &self,
         pr: Option<u32>,
@@ -382,7 +399,7 @@ impl GhLifecycleForge {
         match self.status_command() {
             Err(e) => return Err(e.clone()),
             Ok(Some(cmd)) => {
-                return cmd.post(
+                cmd.post(
                     self.command_root(),
                     &StatusPost {
                         repo: &self.nwo(),
@@ -392,7 +409,14 @@ impl GhLifecycleForge {
                         description: desc,
                         pr,
                     },
-                );
+                )?;
+                // A bound route (`statusCommandAppId`) must prove the broker
+                // published as the ruleset-bound App: a zero exit alone could
+                // leave an earlier authorization from the bound App standing.
+                if cmd.app_id.is_some() {
+                    self.confirm_broker_write(commit, state)?;
+                }
+                return Ok(());
             }
             Ok(None) => {}
         }
