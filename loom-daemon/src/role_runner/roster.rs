@@ -101,8 +101,7 @@ pub(super) fn set_archived_for_tests(root: &Path, repo: Option<&str>, archived: 
 /// and a fresh derivation costs a handful of cheap config reads on a
 /// `heartbeatSecs`-scale cadence (default 300s), never on any tick's hot path.
 fn resolve_this_host_serves(fallback_root: &Path) -> std::collections::BTreeSet<u64> {
-    let registry = WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = registry.effective_roots(fallback_root);
+    let roots = WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut serves = std::collections::BTreeSet::new();
     for root in &roots {
         let config = read_role_runner_config(root);

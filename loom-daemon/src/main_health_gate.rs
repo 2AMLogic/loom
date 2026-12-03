@@ -3049,14 +3049,8 @@ pub fn spawn_multi_main_health_gate_task(
 
             // Resolve the current workspace set fresh each tick so registry edits
             // (`workspace add|remove`) are hot-applied without a daemon restart.
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "main_health_gate: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots =
+                WorkspaceRegistry::load_effective_roots_or_warn("main_health_gate", &fallback_root);
 
             for root in roots {
                 // Per-root enablement (env > config > default). The env master

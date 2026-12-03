@@ -284,8 +284,7 @@ pub fn in_flight_sweep_ids(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<String> {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut ids = Vec::new();
     for root in &roots {
         let registry = workspace_pool.get_or_provision(root);
@@ -308,9 +307,8 @@ pub fn in_flight_sweeps(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<crate::host_loss::InFlight> {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
     let mut out = Vec::new();
-    for root in &workspace_registry.effective_roots(fallback_root) {
+    for root in &WorkspaceRegistry::load_effective_roots(fallback_root) {
         let registry = workspace_pool.get_or_provision(root);
         let sr = registry
             .lock()
@@ -334,8 +332,7 @@ pub fn in_flight_sweeps(
 /// only on the rare force-timeout path, moments before the process exits.
 // A poisoned registry mutex is recovered rather than crashed (#4279).
 fn cancel_all_in_flight(workspace_pool: &Arc<WorkspacePool>, fallback_root: &Path) -> usize {
-    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut cancelled = 0;
     for root in &roots {
         let registry = workspace_pool.get_or_provision(root);
@@ -3036,8 +3033,7 @@ fn handle_request(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sr.config().workspace_root.clone()
                 };
-                let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-                let roots = workspace_registry.effective_roots(&fallback_root);
+                let roots = WorkspaceRegistry::load_effective_roots(&fallback_root);
                 let mut sweeps = Vec::new();
                 for root in &roots {
                     let registry = workspace_pool.get_or_provision(root);
@@ -3190,8 +3186,7 @@ fn handle_request(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         sr.config().workspace_root.clone()
                     };
-                    let workspace_registry = WorkspaceRegistry::load_default().unwrap_or_default();
-                    let roots = workspace_registry.effective_roots(&fallback_root);
+                    let roots = WorkspaceRegistry::load_effective_roots(&fallback_root);
                     let mut entries = Vec::new();
                     for root in &roots {
                         let registry = workspace_pool.get_or_provision(root);
