@@ -8762,7 +8762,7 @@ _extract_rm_targets_scan() {
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
-        sdepth = 0; fdepth = 0
+        sdepth = 0; fdepth = 0; off = 0
         CDM = sprintf("%c", 31); UNRM = sprintf("%c", 29); RSM = sprintf("%c", 30)
         SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); BS = sprintf("%c", 92)
         BAD = "$`*?[ \t" SQ DQ BS CDM UNRM RSM
@@ -8780,22 +8780,62 @@ _extract_rm_targets_scan() {
     function push_cwd() {
         sdepth++
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
-        st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy
+        st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy; st_off[sdepth] = off
     }
     # Save/restore the directory state around the `}` of a brace-bodied
     # function definition (#15463). The definition runs no body statement, so
     # the state after its closing brace is exactly what its header saw.
-    function push_fn() {
+    #
+    # FUNCTION-BODY FRAMES (#16191). fdepth also names the body every segment
+    # sits in: qsplit() makes `f() { echo hi; rm -f x; }` four segments, and
+    # `fname` used to be reset per segment, so every statement after the first
+    # was scanned as top-level text — its rm neither attributed to the
+    # function nor recorded in fn_tok for the call site — while the top-level
+    # twin `cd /usr && rm -f local-note` denied. A frame is pushed for each
+    # opener the header strip consumes and popped by its close, so `fname`
+    # spans the whole body the way the directory state already does:
+    #   "b"  `name() {` / `function name {`   closed by its `}` segment
+    #   "s"  `name() (`                        closed with its `)` (the
+    #        subshell stack, one level below fn_sd)
+    #   "g"  a plain `{ ` group                closed by its `}` segment; it
+    #        runs its body in the current shell, so pop_fn() restores only
+    #        when no cd ran inside it
+    # fn_sd is the subshell depth of the shell the frame body runs in (the
+    # `lead` pushes of the header strip follow, so `lead` levels in already).
+    #
+    # `off` counts the cds that have run in the shell ancestry of the current
+    # position since the innermost definition header: push_fn() zeroes it for
+    # a definition (its body starts at the header), push_cwd() carries it into
+    # a nested subshell and the pop brings it back, track_cd() steps it. A
+    # body rm is recorded for the call site only while off == 0 — only then
+    # does it resolve in the directory the CALL starts in. Once a cd has run
+    # above it (in the body shell, or inside a nested `( … )` that encloses
+    # the rm), that cd decides where it lands and the call site knows nothing
+    # about it; such an rm keeps its definition-time judgment alone, exactly
+    # as the top-level scan gave it before. For a "g" frame, off also answers
+    # "did a cd run in this group": pop_fn() compares it with the value the
+    # `{` saw.
+    function push_fn(kind) {
         fdepth++
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
+        fn_kind[fdepth] = kind; fn_off[fdepth] = off
+        fn_sd[fdepth] = sdepth + lead
+        if (kind != "g") off = 0
     }
     function pop_fn() {
-        curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
+        # A plain group runs its body: a cd inside it really moved the
+        # directory, so its `}` keeps the #15169 rule instead of restoring.
+        if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
+            curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
+            off = fn_off[fdepth]
+        }
         fdepth--
     }
     # Resolve one `cd` segment (toks[1..m]); updates curcwd/cdunres/cdseen.
     function track_cd(   k, arg, cls, bad, wasbroken) {
+        # From here on the shell is off the definition header (see push_fn).
+        off++
         # A prior cd whose effect no longer reliably reaches this point (a `;`,
         # newline, `|`, `||` or `&` followed it) makes a relative base unknowable.
         wasbroken = (cdseen && !cdlink)
@@ -8848,7 +8888,8 @@ _extract_rm_targets_scan() {
     function scan_rm_line(line) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
-        # Only definitions opened on THIS line are closed on it (see pop_fn()).
+        # Only frames opened on THIS line are closed on it (see pop_fn()): a
+        # body spanning lines is attributed per line, never across the reset.
         fdepth = 0
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
@@ -8863,18 +8904,29 @@ _extract_rm_targets_scan() {
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
-            # THE `}` OF A BRACE-BODIED FUNCTION DEFINITION (#15463). Bash
-            # requires `;` (or a newline) before it, and qsplit() makes that
-            # `;` a segment separator, so the operator test above zeroed cdlink
-            # for it: a call after the definition replayed the body relative
-            # operands with no directory prefix (allow) while its top-level twin
-            # and the subshell-bodied spelling denied. A definition runs no body
-            # statement, so restore the directory state its header saw. Only a
-            # brace that closes a definition opened on this line qualifies,
-            # optionally followed by its own redirection: a `;` anywhere else,
-            # including the one AFTER the definition (`finish() { …; }; finish`)
-            # and the `}` of a plain `{ …; }` group, keeps the #15169 rule.
-            if (fdepth > 0 && (seg ~ /^\}[ \t]*$/ || seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})?[<>]/))
+            # THE `}` OF A BRACE FRAME (#15463, #16191). Bash requires `;`
+            # (or a newline) before it, and qsplit() makes that `;` a segment
+            # separator, so the operator test above zeroed cdlink for it: a
+            # call after the definition replayed the body relative operands
+            # with no directory prefix (allow) while its top-level twin and
+            # the subshell-bodied spelling denied. A definition runs no body
+            # statement, so restore the directory state its header saw; a
+            # plain `{ …; }` group qualifies the same way unless a cd ran in
+            # it (pop_fn) — `{ echo hi; }` cannot have moved the shell either.
+            # Only a brace that closes a frame opened on this line qualifies,
+            # optionally followed by its own redirection: a `;` anywhere
+            # else, including the one AFTER the definition (`finish() { …; };
+            # finish`), keeps the #15169 rule. The redirection may touch the
+            # brace (`}>/dev/null`, `}&>file`, `}>>log`): bash accepts no
+            # space there when no fd number or `{varname}` precedes the
+            # operator, and only a whitespace-free `}` was matched before, so
+            # that spelling dropped the link while `} >/dev/null` kept it. An
+            # fd number or `{varname}` still needs the space (`}2>/dev/null`
+            # and `}{logfd}>x` are bash syntax errors), so that alternative
+            # keeps it, exactly as the rm_command_text() trailer test does.
+            if (fdepth > 0 && fn_kind[fdepth] != "s" && (seg ~ /^\}[ \t]*$/ ||
+                seg ~ /^\}[ \t]*(&>>?|[<>])/ ||
+                seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})[<>]/))
                 pop_fn()
             # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
             # (#15221). qsplit() breaks only on ;/&/|, so `probe() { rm -f
@@ -8899,14 +8951,20 @@ _extract_rm_targets_scan() {
             # so `( sudo rm ... )` resolves too, and can only ADD rm targets,
             # never remove one: it deletes shell structure preceding the
             # command word only, and a segment whose first word already is `rm`
-            # matches none of these shapes.
+            # matches none of these shapes. Every opener it consumes opens a
+            # body frame (push_fn), so the statements after the first stay in
+            # the function until its close (#16191).
             lead = 0   # number of subshells enclosing the command word
-            fname = "" # function whose body this segment starts (its rm runs at CALL time)
+            # Function whose body this segment sits in: the innermost frame
+            # still open, or none. Its rm runs at CALL time.
+            fname = (fdepth > 0 ? fn_name[fdepth] : "")
+            fhdr = 0   # this segment opens the definition named fname
             while (1) {
                 if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
-                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) lead++
-                    else push_fn()
+                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) { lead++; push_fn("s") }
+                    else push_fn("b")
+                    fn_name[fdepth] = fname; fhdr = 1
                     sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(]/) {
@@ -8915,12 +8973,17 @@ _extract_rm_targets_scan() {
                     # `function f() {` from `function f (` — ERE skips the
                     # optional `()` and matches the `(` of `()` itself, reading
                     # the brace body as a subshell (#15463).
-                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn()
-                    else lead++
+                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn("b")
+                    else { lead++; push_fn("s") }
+                    fn_name[fdepth] = fname; fhdr = 1
                     sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
-                else if (seg ~ /^\{[ \t]/)
+                else if (seg ~ /^\{[ \t]/) {
+                    # A plain group opens a frame too (#16191): it keeps the
+                    # surrounding attribution and has no name of its own.
+                    push_fn("g"); fn_name[fdepth] = fname
                     sub(/^\{[ \t]+/, "", seg)
+                }
                 else if (seg ~ /^\(/ && seg !~ /^\(\(/) {
                     lead++
                     sub(/^\([ \t]*/, "", seg)
@@ -8981,8 +9044,13 @@ _extract_rm_targets_scan() {
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
+                off = st_off[sdepth]
                 sdepth--
             }
+            # A subshell-bodied definition closes with the `)` of the subshell
+            # its header opened: once the stack is back below that level, the
+            # body is over and its frame goes with it (#16191).
+            while (fdepth > 0 && fn_kind[fdepth] == "s" && sdepth < fn_sd[fdepth]) pop_fn()
         }
     }
     # The grouping openers have already been removed from s. Keep parens
@@ -9082,18 +9150,25 @@ _extract_rm_targets_scan() {
         for (k = 1; k <= nt; k++) {
             t = tg[k]
             if (collide) { print mark UNRM "c" t; continue }
-            if (fname != "") {
-                # Body of a function definition: judge the operand now against the
-                # session verdict (no directory guess) and again, with the
-                # directory in effect, at every call.
+            if (fname != "" && !off) {
+                # Body of a function definition, with no cd above it since
+                # the header: judge the operand now (no directory guess for
+                # the statement that opens the body; the directory in effect,
+                # as for top-level text, for a later statement) and record it
+                # to judge again, with the directory in effect, at every call.
+                # After a cd in the body — or inside a nested `( … )` that
+                # encloses the rm — that cd decides where the rm lands, so
+                # the fall-through judges it there and the call site is left
+                # out of it.
                 if (index(t, CDM) > 0 || index(t, UNRM) > 0) print mark UNRM "c" t
-                else print mark t
+                else if (fhdr) print mark t
+                else emit_tok(t)
                 fn_tok[fname] = fn_tok[fname] " " t
                 continue
             }
             emit_tok(t)
         }
-        if (fname != "" && !(fname in fn_tok)) fn_tok[fname] = ""
+        if (fname != "" && !off && !(fname in fn_tok)) fn_tok[fname] = ""
     }'
 }
 
