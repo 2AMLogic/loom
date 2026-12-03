@@ -64,24 +64,19 @@ pub const QUEUE_GATE_CALLER: &str = "role_queue_gate";
 /// The first listing also supplies the separate merge-debt count for item runs.
 ///
 /// - `loom:pr`: the held-PR census, digest and base-staleness check.
-/// - `loom:curated`: candidates for Pass 0c reconciliation
-///   (open issues not already promoted, claimed, held or a tracker).
 /// - `loom:architect`, `loom:hermit`, `loom:auditor`: Priority 3 proposals
 ///   (open issues not already promoted, curated, triaged, claimed, held or a
 ///   tracker).
 /// - `loom:epic`: Priority 4 epic evaluation (open non-frozen, non-operator
 ///   epics).
-/// - `loom:evaluating`: Pass 0b stale claim reclaim.
 /// - `loom:blocked,loom:changes-requested`: Priority 5 Doctor-cycle-capped PR
 ///   recovery (open non-frozen, non-operator PRs).
 pub const CHAMPION_QUEUE_LABELS: &[&str] = &[
     "loom:pr",
-    "loom:curated",
     "loom:architect",
     "loom:hermit",
     "loom:auditor",
     "loom:epic",
-    "loom:evaluating",
     "loom:blocked,loom:changes-requested",
 ];
 
@@ -101,8 +96,10 @@ pub const GUIDE_QUEUE_LABELS: &[&str] =
 ///
 /// - `judge`, `doctor`: single PR-lifecycle queue (#9391).
 /// - `champion`, `guide`: label-backed work between full passes (#16651).
-///   Champion checks rollout markers on closed issues and reconciles released
-///   PR holds. Guide inspects stack roots and maintains living documents.
+///   Champion uses comment and label history to reconcile missing promotions
+///   and stale evaluation claims (passes 0c and 0b). Fresh curated issues go
+///   to targeted runs. Full passes also check rollout markers on closed issues
+///   and released PR holds. Guide inspects stack roots and maintains living documents.
 ///   Both get a full pass at startup and at the quiet ceiling. Guide's
 ///   optional event trigger also admits full passes on a backlog change.
 /// - `hermit`: deliberately ungated — `hermit.md` and `hermit-patterns.md`
@@ -161,15 +158,6 @@ pub fn queue_rows_have_work(label: &str, rows: &[crate::forge_listing::RestIssue
     rows.iter().any(|r| queue_row_matches_kind(label, r))
 }
 
-/// A census hold can follow a page of ordinary approved PRs, just as an
-/// unpromoted proposal can follow a page of permanent labels (#5285).
-fn needs_all_pages(label: &str) -> bool {
-    matches!(
-        label,
-        "loom:pr" | "loom:curated" | "loom:architect" | "loom:hermit" | "loom:auditor"
-    )
-}
-
 fn has_label(row: &crate::forge_listing::RestIssue, name: &str) -> bool {
     row.labels.iter().any(|l| l == name)
 }
@@ -190,15 +178,11 @@ fn has_any_hold(row: &crate::forge_listing::RestIssue) -> bool {
 ///   [`demand::listing_has_work`].
 /// - `loom:pr`: open, unfrozen PRs with a blocked or operator hold, as in
 ///   the non-item census. The demand ledger counts mergeable work separately.
-/// - `loom:curated` (Champion Pass 0c): open issue without
-///   `loom:evaluating`, `loom:issue`, `loom:building`, any hold label, or a
-///   standalone `<!-- loom:tracker -->` marker (`champion.md`).
 /// - `loom:architect` / `loom:hermit` / `loom:auditor` (Champion Priority 3):
-///   same, also excluding `loom:curated` and `loom:triage` (`champion.md`,
-///   #11922, #13906).
+///   open issue without a hold, active claim, tracker marker, or a curated,
+///   triaged, ready or building label (`champion.md`, #11922, #13906).
 /// - `loom:epic` (Champion Priority 4 / Guide): open issue without
 ///   `loom:frozen` or `loom:operator`.
-/// - `loom:evaluating` (Champion Pass 0b): open issue without `loom:frozen`.
 /// - `loom:blocked,loom:changes-requested` (Champion Priority 5): open PR
 ///   carrying both a blocked hold and `loom:changes-requested`, without
 ///   `loom:frozen` or `loom:operator`.
@@ -218,14 +202,7 @@ pub fn queue_listing_has_work(label: &str, rows: &[crate::forge_listing::RestIss
                 && (crate::work_finder::is_blocked_hold(&r.labels)
                     || crate::work_finder::is_operator_hold(&r.labels))
         }),
-        "loom:curated" => rows.iter().filter(open).any(|r| {
-            !r.is_pull_request
-                && !has_label(r, "loom:evaluating")
-                && !has_label(r, "loom:issue")
-                && !has_label(r, "loom:building")
-                && !has_any_hold(r)
-                && !crate::step_dispatch::gather::has_tracker_marker(r.body.as_deref())
-        }),
+        "loom:curated" | "loom:evaluating" => false, // Full-pass repairs require history.
         "loom:architect" | "loom:hermit" | "loom:auditor" => rows.iter().filter(open).any(|r| {
             !r.is_pull_request
                 && !has_label(r, "loom:evaluating")
@@ -241,7 +218,7 @@ pub fn queue_listing_has_work(label: &str, rows: &[crate::forge_listing::RestIss
                 && !crate::work_finder::is_frozen(&r.labels)
                 && !crate::work_finder::is_operator_hold(&r.labels)
         }),
-        "loom:evaluating" | "loom:building" => rows
+        "loom:building" => rows
             .iter()
             .filter(open)
             .any(|r| !r.is_pull_request && !crate::work_finder::is_frozen(&r.labels)),
@@ -647,26 +624,15 @@ pub fn forge_queue_probe() -> QueueProbe {
     Arc::new(|root, labels| {
         let gh_bin = gate_gh_bin();
         for label in labels {
-            let listed = if needs_all_pages(label) {
-                crate::forge_listing::list_issues_cached_all_as(
-                    QUEUE_GATE_CALLER,
-                    &gh_bin,
-                    Some(root),
-                    None,
-                    label,
-                    "open",
-                )
-            } else {
-                crate::forge_listing::list_issues_cached_as(
-                    QUEUE_GATE_CALLER,
-                    &gh_bin,
-                    Some(root),
-                    None,
-                    label,
-                    "open",
-                )
-            }
-            .map_err(|e| e.to_string());
+            // A whole page can precede Champion's or Guide's first eligible item.
+            let list =
+                if CHAMPION_QUEUE_LABELS.contains(label) || GUIDE_QUEUE_LABELS.contains(label) {
+                    crate::forge_listing::list_issues_cached_all_as
+                } else {
+                    crate::forge_listing::list_issues_cached_as
+                };
+            let listed = list(QUEUE_GATE_CALLER, &gh_bin, Some(root), None, label, "open")
+                .map_err(|e| e.to_string());
             let rows = match listed {
                 Ok(rows) => rows,
                 Err(e) => {

@@ -271,7 +271,7 @@ fn in_progress_guard() -> InProgressGuard {
 
 /// Each invoked champion run records `loom:pr` exactly once, and an empty
 /// `loom:pr` listing alone still invokes the runner when another Champion queue
-/// (e.g. `loom:curated`) has work: the merge count never gates champion (#9392,
+/// (e.g. `loom:epic`) has work: the merge count never gates champion (#9392,
 /// #16651).
 #[test]
 fn champion_records_merge_debt_once_per_run_and_is_never_gated_by_merge_count() {

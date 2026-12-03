@@ -1291,7 +1291,9 @@ fn champion_with_an_empty_queue_ends_queue_empty_and_spends_no_agent() {
     assert!(!crate::telemetry::RoleTickResult::SkippedQueueEmpty.spawned());
     let seen = seen_labels.lock().unwrap();
     assert!(seen.iter().any(|l| l == "loom:pr"), "probes loom:pr");
-    assert!(seen.iter().any(|l| l == "loom:curated"), "probes loom:curated");
+    assert!(!seen
+        .iter()
+        .any(|l| l == "loom:curated" || l == "loom:evaluating"));
 }
 
 #[test]
@@ -1325,7 +1327,19 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
             Arc::new(move |_| {
                 Box::new(FixedRunner(RoleTickOutcome::Success, Arc::clone(&invoked)))
             }),
-            Arc::new(|_, _| Ok(false)),
+            Arc::new(|_, labels| {
+                // These are the listing rows for an approved-but-unpromoted issue
+                // and a stale claim. Only the full pass reads their verdict and
+                // label history to distinguish them from ordinary targeted work.
+                let mut approved = row(1, false, &["loom:curated"]);
+                approved.comments = 1;
+                let stale = row(2, false, &["loom:evaluating"]);
+                Ok([("loom:curated", approved), ("loom:evaluating", stale)]
+                    .into_iter()
+                    .any(|(label, item)| {
+                        labels.contains(&label) && queue_listing_has_work(label, &[item])
+                    }))
+            }),
             None,
             admit_only(role),
         )
@@ -1376,30 +1390,6 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
     assert!(!queue_listing_has_work("loom:pr", &[row(4, true, &["loom:pr", "loom:frozen"])]));
     assert!(!queue_listing_has_work("loom:pr", &[row(5, false, &["loom:pr"])]));
 
-    // Priority 2 / Pass 0c: loom:curated — unpromoted issue opens gate (no starvation);
-    // already-promoted, claimed, held or tracker issues stay shut (#5285, #10886).
-    assert!(queue_listing_has_work("loom:curated", &[row(10, false, &["loom:curated"])]));
-    for excluded in [
-        "loom:issue",
-        "loom:building",
-        "loom:evaluating",
-        "loom:blocked",
-        "loom:operator",
-        "loom:frozen",
-    ] {
-        assert!(
-            !queue_listing_has_work("loom:curated", &[row(11, false, &["loom:curated", excluded])]),
-            "loom:curated + {excluded} is already handled or held"
-        );
-    }
-    let mut tracker = row(12, false, &["loom:curated"]);
-    tracker.body = Some("Tracking hub\n<!-- loom:tracker -->\n".to_string());
-    assert!(
-        !queue_listing_has_work("loom:curated", &[tracker]),
-        "tracker never wakes Champion"
-    );
-    assert!(!queue_listing_has_work("loom:curated", &[row(13, true, &["loom:curated"])]));
-
     // Priority 3: proposals — fresh proposal opens gate; curated, triaged, promoted or held stay shut.
     for proposal in ["loom:architect", "loom:hermit", "loom:auditor"] {
         assert!(queue_listing_has_work(proposal, &[row(20, false, &[proposal])]), "{proposal}");
@@ -1429,16 +1419,6 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
     assert!(!queue_listing_has_work(
         "loom:epic",
         &[row(32, false, &["loom:epic", "loom:operator"])]
-    ));
-
-    // Pass 0b: loom:evaluating — open issue opens gate; frozen stays shut.
-    assert!(queue_listing_has_work(
-        "loom:evaluating",
-        &[row(40, false, &["loom:evaluating"])]
-    ));
-    assert!(!queue_listing_has_work(
-        "loom:evaluating",
-        &[row(41, false, &["loom:evaluating", "loom:frozen"])]
     ));
 
     // Priority 5: Doctor-cycle-capped PRs (`loom:blocked,loom:changes-requested`).
@@ -1579,130 +1559,163 @@ fn champion_and_guide_empty_queue_tick_resumes_deferred_root_with_work() {
     }
 }
 
-/// End-to-end `forge_queue_probe` over a fake `gh` binary for Champion and
-/// Guide (#16651): empty queues and already-promoted `loom:curated`+`loom:issue`
-/// items stay shut; unpromoted `loom:curated`, held `loom:pr`, `loom:issue`, and
-/// blocked PRs open the gate.
+/// Serve one or two pages per label from files in the test workspace.
+#[cfg(unix)]
+fn install_queue_forge(root: &Path) -> crate::env_test_support::EnvGuard {
+    let gh = root.join("fake-gh.sh");
+    crate::exec_test_support::write_executable(
+        &gh,
+        r#"#!/bin/sh
+for url in "$@"; do
+    case "$url" in repos/*/issues\?*) break ;; esac
+done
+label=${url#*labels=}
+label=${label%%&*}
+file="${0%/*}/$label"
+printf 'HTTP/2.0 200 OK\r\n'
+case "$url" in
+    *'&page=2') file="$file.page2" ;;
+    *) if [ -f "$file.page2.json" ]; then
+           printf 'Link: <https://api.github.com/%s&page=2>; rel="next"\r\n' "$url"
+       fi ;;
+esac
+printf '\r\n'
+if [ -f "$file.json" ]; then cat "$file.json"; else printf '[]'; fi
+"#,
+    );
+    let repo = format!("example/gate-16651-{}", uuid::Uuid::new_v4());
+    crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", gh)
+        .and_set("LOOM_REPO", Some(repo.as_ref()))
+}
+
 #[cfg(unix)]
 #[test]
 #[serial(loom_config_env)]
 fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = workspace(ENABLED);
     let root = tmp.path();
-    std::fs::create_dir_all(root.join(".loom")).unwrap();
-    std::fs::write(root.join(".loom/config.json"), ENABLED).unwrap();
-    let fixtures = root.join("fixtures");
-    std::fs::create_dir_all(&fixtures).unwrap();
-
-    // Fake `gh` serving per-label JSON files from `<root>/fixtures/<label>.json`.
-    let gh = root.join("fake-gh.sh");
-    std::fs::write(
-        &gh,
-        format!(
-            "#!/usr/bin/env sh\n\
-             url=\"\"\n\
-             for a in \"$@\"; do\n\
-               case \"$a\" in repos/*) url=\"$a\" ;; esac\n\
-             done\n\
-             label=$(printf '%s' \"$url\" | sed -n 's/.*labels=\\([^&]*\\).*/\\1/p')\n\
-             file=\"{}/$label.json\"\n\
-             printf 'HTTP/2.0 200 OK\\r\\ncontent-type: application/json\\r\\n\\r\\n'\n\
-             if [ -f \"$file\" ]; then cat \"$file\"; else printf '[]'; fi\n",
-            fixtures.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&gh).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&gh, perms).unwrap();
-
+    let _env = install_queue_forge(root);
     let set_fixture = |label: &str, body: &str| {
-        std::fs::write(fixtures.join(format!("{label}.json")), body).unwrap();
+        std::fs::write(root.join(format!("{label}.json")), body).unwrap();
     };
-    let clear_fixtures = || {
-        for entry in std::fs::read_dir(&fixtures).unwrap() {
-            let _ = std::fs::remove_file(entry.unwrap().path());
-        }
-    };
-
-    let old_gh = std::env::var_os("LOOM_GH_BIN");
-    let old_repo = std::env::var_os("LOOM_REPO");
-    std::env::set_var("LOOM_GH_BIN", &gh);
-    // Unique repo slug per run avoids colliding with any on-disk ETag cache.
-    let slug = format!("example/gate-16651-{}", uuid::Uuid::new_v4());
-    std::env::set_var("LOOM_REPO", &slug);
-
     let probe = forge_queue_probe();
     let champion_labels = work_queue_labels("champion").unwrap();
     let guide_labels = work_queue_labels("guide").unwrap();
 
-    // 1. All queues empty -> both Champion and Guide return Ok(false).
-    let champ_empty = probe(root, champion_labels);
-    let guide_empty = probe(root, guide_labels);
+    assert_eq!(probe(root, champion_labels), Ok(false));
+    assert_eq!(probe(root, guide_labels), Ok(false));
 
-    // 2. Already-promoted `loom:curated` + `loom:issue` does NOT wake Champion,
-    //    while `loom:issue` DOES wake Guide.
+    let promoted = r#"[{"number":10,"state":"open","labels":[{"name":"loom:curated"},{"name":"loom:issue"}]}]"#;
+    set_fixture("loom:curated", promoted);
+    set_fixture("loom:issue", promoted);
+    assert_eq!(probe(root, champion_labels), Ok(false), "already promoted");
+    assert_eq!(probe(root, guide_labels), Ok(true), "ready issue");
+    set_fixture("loom:issue", "[]");
+
     set_fixture(
         "loom:curated",
-        r#"[{"number":10,"state":"open","labels":[{"name":"loom:curated"},{"name":"loom:issue"}]}]"#,
+        r#"[{"number":11,"state":"open","comments":0,"labels":[{"name":"loom:curated"}]}]"#,
     );
+    assert_eq!(probe(root, champion_labels), Ok(false), "ordinary promotion");
+    set_fixture("loom:curated", "[]");
     set_fixture(
-        "loom:issue",
-        r#"[{"number":10,"state":"open","labels":[{"name":"loom:curated"},{"name":"loom:issue"}]}]"#,
+        "loom:evaluating",
+        r#"[{"number":14,"state":"open","labels":[{"name":"loom:evaluating"}]}]"#,
     );
-    let champ_already_promoted = probe(root, champion_labels);
-    let guide_ready_issue = probe(root, guide_labels);
+    assert_eq!(probe(root, champion_labels), Ok(false), "fresh claim");
+    set_fixture("loom:evaluating", "[]");
 
-    // 3. Unpromoted `loom:curated` DOES wake Champion (never starved).
-    clear_fixtures();
-    set_fixture(
-        "loom:curated",
-        r#"[{"number":11,"state":"open","labels":[{"name":"loom:curated"}]}]"#,
-    );
-    let champ_curated_work = probe(root, champion_labels);
-
-    // 4. Only a held approved PR has label-backed work for the non-item pass.
-    clear_fixtures();
     set_fixture(
         "loom:pr",
         r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"}]}]"#,
     );
-    let champ_mergeable_pr = probe(root, champion_labels);
+    assert_eq!(probe(root, champion_labels), Ok(false), "ordinary merge work is item-targeted");
     set_fixture(
         "loom:pr",
         r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"},{"name":"loom:blocked"}]}]"#,
     );
-    let champ_held_pr = probe(root, champion_labels);
+    assert_eq!(probe(root, champion_labels), Ok(true), "a held PR wakes the census");
 
-    // 5. Blocked PR wakes Guide (#8925).
-    clear_fixtures();
     set_fixture(
         "loom:blocked",
         r#"[{"number":13,"state":"open","pull_request":{},"labels":[{"name":"loom:blocked"}]}]"#,
     );
-    let guide_blocked_pr = probe(root, guide_labels);
+    assert_eq!(probe(root, guide_labels), Ok(true), "blocked PR opens gate for guide (#8925)");
+}
 
-    match old_gh {
-        Some(v) => std::env::set_var("LOOM_GH_BIN", v),
-        None => std::env::remove_var("LOOM_GH_BIN"),
-    }
-    match old_repo {
-        Some(v) => std::env::set_var("LOOM_REPO", v),
-        None => std::env::remove_var("LOOM_REPO"),
-    }
+#[cfg(unix)]
+#[test]
+#[serial(loom_config_env)]
+fn forge_queue_probe_finds_eligible_work_after_a_frozen_page() {
+    use serde_json::json;
 
-    assert_eq!(champ_empty, Ok(false), "empty champion queues stay shut");
-    assert_eq!(guide_empty, Ok(false), "empty guide queues stay shut");
+    let tmp = workspace(ENABLED);
+    let root = tmp.path();
+    let _env = install_queue_forge(root);
+    let probe = forge_queue_probe();
+    for label in [
+        "loom:issue",
+        "loom:building",
+        "loom:blocked",
+        "loom:epic",
+        "loom:blocked,loom:changes-requested",
+    ] {
+        let mut eligible = json!({
+            "number": 101, "state": "open",
+            "labels": label.split(',').map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        });
+        if queue_label_holds_prs(label) {
+            eligible["pull_request"] = json!({});
+        }
+        let frozen: Vec<_> = (1..=100)
+            .map(|number| {
+                let mut row = eligible.clone();
+                row["number"] = json!(number);
+                row["labels"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"loom:frozen"}));
+                row
+            })
+            .collect();
+        std::fs::write(root.join(format!("{label}.json")), json!(frozen).to_string()).unwrap();
+        std::fs::write(root.join(format!("{label}.page2.json")), json!([eligible]).to_string())
+            .unwrap();
+        assert_eq!(probe(root, &[label]), Ok(true), "{label} has work on page two");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial(loom_config_env)]
+fn post_run_merge_probe_counts_unheld_prs_on_later_pages() {
+    use serde_json::json;
+
+    let tmp = workspace(ENABLED);
+    let root = tmp.path();
+    let _env = install_queue_forge(root);
+    let held: Vec<_> = (1..=100)
+        .map(|number| {
+            json!({
+                "number": number, "state": "open", "pull_request": {},
+                "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}]
+            })
+        })
+        .collect();
+    std::fs::write(root.join("loom:pr.json"), json!(held).to_string()).unwrap();
+    std::fs::write(
+        root.join("loom:pr.page2.json"),
+        r#"[{"number":101,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"}]}]"#,
+    )
+    .unwrap();
+    let ledger = demand::DemandLedger::default();
+    demand::record_merge_debt(&demand::forge_merge_probe(), &ledger, root);
     assert_eq!(
-        champ_already_promoted,
-        Ok(false),
-        "already-promoted loom:curated+loom:issue stays shut for champion"
+        ledger
+            .repo_debt(root, Duration::from_secs(60))
+            .merge
+            .unwrap()
+            .total,
+        1
     );
-    assert_eq!(guide_ready_issue, Ok(true), "open loom:issue opens gate for guide");
-    assert_eq!(champ_curated_work, Ok(true), "unpromoted loom:curated opens gate for champion");
-    assert_eq!(champ_mergeable_pr, Ok(false), "ordinary merge work is item-targeted");
-    assert_eq!(champ_held_pr, Ok(true), "a held PR wakes the census");
-    assert_eq!(guide_blocked_pr, Ok(true), "blocked PR opens gate for guide (#8925)");
 }

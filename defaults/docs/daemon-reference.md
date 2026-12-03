@@ -5379,7 +5379,10 @@ repository is now the parallelism boundary:
   just as it suppresses a tick.
   Scheduled Champion and Guide runs check their label-backed queues between
   full passes. A held approved PR wakes Champion's census and digest. An
-  ordinary approved PR contributes merge debt for item-targeted runs.
+  ordinary approved PR contributes merge debt for item-targeted runs. A
+  freshly curated issue goes to a targeted Champion run. The scheduled
+  Champion checks for stale claims and approved promotions that failed to
+  land during its full passes, using the issue's label and comment history.
   Each role runs a full pass on its first admission after startup and on its
   next admission after `eventTriggers.maxQuietSecs` (default 24 hours) has
   elapsed since its last successful pass for that repository. This lets
