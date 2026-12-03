@@ -285,11 +285,16 @@ pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
 }
 
-/// The `checks` field from a snapshot's check summary at the head (the
-/// worklist's `state` and newest run start): its state, whether it still
-/// holds a Judge step (pending and started inside the 6 h window, the draw's
-/// own rule, so CI going stale reads as a change), and the start stamp, so a
-/// re-run at the same head is a change too. Pure.
+/// The `checks` field from a snapshot's check summary at the head: its
+/// state, whether it still holds a Judge step (pending and started inside
+/// the 6 h window, the draw's own rule), and the newest run's start stamp.
+/// The last two only distinguish anything when the worklist sends
+/// `started_at`; the mirror's worklist sends `checks` as `{state, runs}`
+/// today, so the stamp is empty and the hold bit is always clear. A re-run
+/// at the same head that ends in the state it started from, or CI going
+/// stale, therefore compares equal: none of the Judge endings that carry
+/// inputs turns on either, and a `ci_wait` hold on equal inputs is bounded
+/// by the captain (`fleet_dispatch::table::CI_WAIT_INPUT_CAP`). Pure.
 #[must_use]
 pub fn checks_field(state: &str, holds: bool, started_at: Option<&str>) -> String {
     let state = state.trim().to_ascii_lowercase();

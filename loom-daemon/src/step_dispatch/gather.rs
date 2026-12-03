@@ -563,8 +563,12 @@ pub fn summary_verdicts(
 /// trusted comments, and the listing's total count). The listing counts only
 /// when its total equals the row's own comment count: a listing read before
 /// a comment the row already counts (a 30 s read cache, a lagging gateway)
-/// is stale, and a stale input must never compare equal. No forge read.
-/// Pure.
+/// is stale, and a stale input must never compare equal. A summary whose
+/// state is `none` (no deciding check rows at the head, e.g. every run ended
+/// `startup_failure`) or empty sends nothing either: the Judge's answer
+/// there turns on the head's age (`judge.md` §"Pending is not always
+/// running"), which no input records, so equal inputs would hold it past the
+/// point where it re-triggers or parks. No forge read. Pure.
 #[must_use]
 pub fn judge_fingerprint(
     head: Option<&str>,
@@ -575,7 +579,10 @@ pub fn judge_fingerprint(
 ) -> Option<super::input_fingerprint::InputFingerprint> {
     use super::input_fingerprint::{checks_field, labels_field, trusted_from_comments};
     let head = head.filter(|h| !h.is_empty())?;
-    let summary = summary?;
+    let summary = summary.filter(|s| {
+        let state = s.state.trim();
+        !state.is_empty() && !state.eq_ignore_ascii_case("none")
+    })?;
     let (comments, _) = listing.filter(|(_, total)| *total == row.comments)?;
     let fingerprint = super::input_fingerprint::InputFingerprint {
         head: Some(head.to_string()),

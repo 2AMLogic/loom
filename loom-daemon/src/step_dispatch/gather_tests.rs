@@ -937,4 +937,22 @@ mod judge_inputs {
         );
         assert!(items.iter().all(|i| i.inputs.is_none()));
     }
+
+    /// A head with no deciding check rows (the mirror's `none`, e.g. every
+    /// Actions run ended `startup_failure`, 2am#6467): the Judge's answer
+    /// there turns on the head's age, which no input records, so it sends
+    /// nothing and its `ci_pending` release stays time-only. An empty state
+    /// is treated the same way.
+    #[test]
+    fn a_head_with_no_check_rows_sends_no_inputs() {
+        for state in ["none", "NONE", " none ", ""] {
+            assert_eq!(
+                fill(&rows(2), Some(&summaries(state)), Some(listing())),
+                None,
+                "state {state:?}"
+            );
+        }
+        // A pending summary still sends them.
+        assert!(fill(&rows(2), Some(&summaries("pending")), Some(listing())).is_some());
+    }
 }

@@ -350,6 +350,53 @@ fn a_ci_wait_hold_rearms_flat_on_unchanged_inputs_so_green_ci_is_seen_within_it(
     assert!(stored(&t, 9, "judge").is_none());
 }
 
+/// A wait that ends on time, not on an input (2am#6467: a head whose CI never
+/// starts keeps the same summary forever, and the Judge only re-triggers or
+/// parks it past two hours): the same host's claims on unchanged inputs are
+/// refused at the flat wait until [`CI_WAIT_INPUT_CAP`] has passed since the
+/// release armed the hold, then granted, so the hold never stands forever.
+/// The next `ci_wait` release starts a fresh bound.
+#[test]
+fn a_ci_wait_hold_on_unchanged_inputs_is_granted_once_its_total_cap_passes() {
+    const CI_WAIT: u64 = 300;
+    let cap = CI_WAIT_INPUT_CAP.as_secs();
+    assert_eq!(cap, 2 * HOUR);
+    let mut t = table(100);
+    let stuck = inputs(
+        "judge",
+        InputFingerprint {
+            checks: Some("s0:none".into()),
+            ..fp()
+        },
+    );
+    run(&mut t, 100, A, 9, "judge", CI_WAIT_OUTCOME, Some(stuck.clone()));
+    assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(100));
+    let mut now = 100 + CI_WAIT;
+    let mut refusals = 0;
+    while now < 100 + cap {
+        t.heartbeat(at(now), A, &hb(A));
+        let (reason, retry) = refused_as(&claim(&mut t, now, A, 9, "judge", Some(&stuck)));
+        assert_eq!((reason, retry), (RefusalReason::Unchanged, CI_WAIT), "at {now}");
+        // Re-arming keeps the stamp of the release that armed the hold.
+        assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(100), "at {now}");
+        refusals += 1;
+        now += retry;
+    }
+    assert_eq!(refusals, cap / CI_WAIT - 1);
+    t.heartbeat(at(now), A, &hb(A));
+    let id = granted(&claim(&mut t, now, A, 9, "judge", Some(&stuck)));
+    // The run ends waiting on CI again: a fresh hold, a fresh bound.
+    assert!(
+        t.release_with_inputs(at(now), A, &id, CI_WAIT_OUTCOME, Some(stuck.clone()))
+            .known
+    );
+    assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(now));
+    let next = now + CI_WAIT;
+    t.heartbeat(at(next), A, &hb(A));
+    let (reason, _) = refused_as(&claim(&mut t, next, A, 9, "judge", Some(&stuck)));
+    assert_eq!(reason, RefusalReason::Unchanged);
+}
+
 /// A `ci_wait` hold re-arms flat even after no-progress runs: it keeps the
 /// streak those set, and a later no-progress release climbs from there.
 #[test]

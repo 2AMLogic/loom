@@ -90,7 +90,12 @@
 //!   the flat [`Policy::ci_wait`] with its streak kept, because CI changes the
 //!   inputs on its own schedule and a refused host re-checks only when its
 //!   refusal's retry ends, so the next step is still drawn within minutes of
-//!   CI concluding.
+//!   CI concluding. It is bounded as well: once [`CI_WAIT_INPUT_CAP`] (2 h)
+//!   has passed since the release armed it, an ended `ci_wait` hold is
+//!   decided by time alone and granted, because some waits end on time and
+//!   not on an input (a head whose CI never starts keeps the same summary
+//!   forever, and the Judge re-triggers or parks it only past two hours).
+//!   No hold kind holds an item forever.
 //! - **changed**: the triple's hold and streak are dropped and the claim
 //!   goes on, even before the hold's time is up.
 //! - **incomparable** (no inputs on either side, another kind, or a field
@@ -278,6 +283,16 @@ pub const INPUT_HOLD_OUTCOMES: [&str; 2] = ["noop", "refused"];
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
 pub const DEFAULT_CI_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long unchanged inputs may keep re-arming one `ci_wait` hold (#16722,
+/// module docs) before the claim is decided by time alone and granted. Some
+/// CI waits end on time, not on an input: a head whose runs never start
+/// (every Actions run `startup_failure`, a required context that never
+/// registers) keeps the same check summary forever, and the Judge only
+/// re-triggers or parks such a head once it is older than two hours
+/// (`judge.md` §"Pending is not always running"). Two hours matches that
+/// bound, so the Judge is drawn again once the head can have crossed it.
+pub const CI_WAIT_INPUT_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Whether a `release` with `outcome` moved its item (no cooldown).
 /// Conservative: only a clear success skips the hold.
@@ -546,6 +561,10 @@ pub struct Cooldown {
     pub set_by_assignment_id: String,
     /// What that release saw (#16722); `None` keeps the hold time-only.
     pub inputs: Option<Inputs>,
+    /// When this hold was armed by a release (#16722). Re-arming it on
+    /// unchanged inputs keeps the stamp, so it bounds how long equal inputs
+    /// can keep a `ci_wait` hold standing ([`CI_WAIT_INPUT_CAP`]).
+    pub armed_at: Mono,
 }
 
 /// A step's kind and the inputs it saw (#16722, module docs).
@@ -1044,6 +1063,12 @@ impl Table {
                 if !ci_wait && at_cap {
                     return InputCheck::Unknown;
                 }
+                // A `ci_wait` hold is bounded too, by its total time on the
+                // same inputs ([`CI_WAIT_INPUT_CAP`]): a wait that ends on
+                // time alone would otherwise re-arm forever.
+                if ci_wait && c.armed_at.plus(CI_WAIT_INPUT_CAP) <= now {
+                    return InputCheck::Unknown;
+                }
                 let (streak, hold) = if ci_wait {
                     (c.streak, self.policy.ci_wait)
                 } else {
@@ -1445,6 +1470,7 @@ impl Table {
                 set_by_outcome: outcome.to_string(),
                 set_by_assignment_id: assignment_id.to_string(),
                 inputs,
+                armed_at: now,
             },
         );
         true
@@ -1493,6 +1519,7 @@ impl Table {
                         set_by_outcome: CI_WAIT_OUTCOME.to_string(),
                         set_by_assignment_id: assignment_id.to_string(),
                         inputs,
+                        armed_at: now,
                     },
                 );
             }
