@@ -95,16 +95,19 @@
 //! ([`requested_model`]): the variant is carried by the model string exactly
 //! as the CLI wrote it, never stripped and never inferred.
 //!
-//! **On the recorded build the line does not reach the launch log.** The CLI
-//! writes its own log to a file under the per-launch `HOME`
-//! (`log/cli-<timestamp>.log`), not to stdout or stderr, so a bare alias is
-//! published as it was requested (`gemini-4-neon`) and the variant it
-//! selected is not observable from anything this reader may open. (Found by
-//! inspecting that file by hand after the capture; the reader itself never
-//! opens it. `agy --help` on the build lists `--log-file` as an override for
-//! that path and no stderr sink.) An explicitly requested variant
-//! (`--model gemini-4-neon-high`) is expected to be reported as requested in
-//! `init.model`; that was not run.
+//! **On the recorded build the CLI writes that line only to its own log.** It
+//! lands under the per-launch `HOME` (`.gemini/antigravity-cli/log/cli-<ts>.log`
+//! or `log/cli-<ts>.log`), not on stdout or stderr (`agy --help` lists
+//! `--log-file` as an override for that path and no stderr sink). Per the
+//! 2026-12-02 operator ruling on #16152, `spawn-agy.sh` runs headless launches
+//! as a child and afterward copies only this launch's first non-JSON `model
+//! alias "<requested>" resolved to "<resolved>"` line onto `stderr`, so this
+//! reader stays launch-log-only (verified offline against a stub; live
+//! confirmation in the attended tick). Because that copied line follows
+//! `{"event":"result",…}` and `# LOOM_TERMINAL_RESULT`, [`results_in_stream`]
+//! resolves an alias line anywhere within the same `# LOOM_LAUNCH` segment. An
+//! explicitly requested variant (`--model gemini-4-neon-high`) is expected to
+//! be reported as requested in `init.model`; that was not run.
 //!
 //! # Cost
 //!
@@ -323,22 +326,35 @@ fn decode_usage(usage: &Value, model: String) -> Option<AgyLaunchUsage> {
 /// unknown never hides inside a sum.
 ///
 /// Line-oriented and lenient the way every reader of these logs is: any line
-/// that is not JSON is skipped, unless it is the CLI's alias line. A
-/// `# LOOM_LAUNCH` record starts a new launch, so the model learned about the
-/// last one — its alias line, its `init` — is dropped there rather than
-/// leaking forward.
+/// that is not JSON is skipped, unless it is the CLI's alias line. Each
+/// `# LOOM_LAUNCH` record bounds one launch segment, and the first valid alias
+/// line anywhere inside that segment — including one `spawn-agy.sh` copies onto
+/// `stderr` after `{"event":"result",…}` and `# LOOM_TERMINAL_RESULT` — resolves
+/// that segment's model without leaking across `# LOOM_LAUNCH` boundaries in
+/// either direction.
 #[must_use]
 pub fn results_in_stream(text: &str) -> Option<Vec<AgyLaunchUsage>> {
-    let mut resolved: Option<String> = None;
-    let mut requested: Option<String> = None;
+    let trimmed: Vec<&str> = text.lines().map(str::trim).collect();
     let mut found = Vec::new();
-    for line in text.lines().map(str::trim) {
+    let mut start = 0;
+    for (idx, line) in trimmed.iter().enumerate() {
         if line.starts_with(LAUNCH_RECORD_PREFIX) {
-            resolved = None;
-            requested = None;
-        } else if !line.starts_with('{') {
-            resolved = resolved_model_line(line).or(resolved);
-        } else if let Ok(value) = serde_json::from_str::<Value>(line) {
+            decode_segment(&trimmed[start..idx], &mut found)?;
+            start = idx + 1;
+        }
+    }
+    decode_segment(&trimmed[start..], &mut found)?;
+    (!found.is_empty()).then_some(found)
+}
+
+fn decode_segment(segment: &[&str], found: &mut Vec<AgyLaunchUsage>) -> Option<()> {
+    let resolved = segment.iter().copied().find_map(resolved_model_line);
+    let mut requested: Option<String> = None;
+    for &line in segment {
+        if !line.starts_with('{') {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
             let event = value.get(EVENT_KEY).and_then(Value::as_str);
             if event == Some(INIT_EVENT) {
                 requested = init_model(&value);
@@ -348,7 +364,7 @@ pub fn results_in_stream(text: &str) -> Option<Vec<AgyLaunchUsage>> {
             }
         }
     }
-    (!found.is_empty()).then_some(found)
+    Some(())
 }
 
 /// [`results_in_stream`] over one launch log: `None` when `path` is refused

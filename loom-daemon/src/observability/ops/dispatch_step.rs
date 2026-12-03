@@ -191,7 +191,7 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
         }
         if let Some(retry) = captain.retry_after_s {
             attributes.insert("loom.dispatch.retry_after_s".into(), retry.to_string());
-            if step.reason == "captain_cooldown" {
+            if matches!(step.reason, "captain_cooldown" | "skipped_unchanged") {
                 attributes.insert(
                     "loom.dispatch.hold_until".into(),
                     crate::fleet_dispatch::telemetry::hold_until(at, retry),

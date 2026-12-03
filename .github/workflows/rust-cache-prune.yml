@@ -1,0 +1,183 @@
+# Rust cache prune (#16319): delete superseded Swatinem/rust-cache generations.
+#
+# WHY THIS EXISTS
+#
+# ci.yml saves one rust-cache entry per job on main only (#9065), keyed
+# `v0-rust-<job>-<Os>-<arch>-<env hash>-<lock hash>`. Every Cargo.lock change
+# leaves the previous generation behind and nothing removed it, so each one
+# cost ~1.9 GB of the repository's 10 GB Actions cache cap until GitHub's
+# age-based eviction ran over the cap -- which can evict the CURRENT
+# generation. On 2026-12-01 the repository held 10.7 GB, about 60% of it five
+# superseded lock-hash generations from 2026-11-30.
+#
+# WHAT IT DOES
+#
+# After every completed `CI` run on this repository's main it lists the
+# repository's caches, keeps the newest entry (by created_at, then id) of each
+# `v0-rust-<job>-` prefix saved by refs/heads/main and deletes the rest, then writes the cache size
+# against the cap to the job summary. A newer generation makes the older ones
+# unreachable: rust-cache restores by exact key, then by the most recently
+# created restore-key match. Caches without a `v0-rust-` key, and `v0-rust-`
+# keys that do not match rust-cache's key shape, are never touched. Neither are
+# entries saved by any other ref (fork PR merge refs, tags): a same-named entry
+# from there must not displace main's live cache as "newest".
+#
+# It fires for every completed CI run on main, red or green: a red run still
+# saves the caches of the jobs that succeeded, and keeping only the newest
+# entry per prefix is safe either way.
+#
+# FAILURE POLICY
+#
+# This workflow never fails its run. It is housekeeping, not a verdict on the
+# commit, and `main_health_gate` reads ANY failed run on main's tip as a failed
+# commit (`parse_gh_run_list` in loom-daemon/src/main_health_gate.rs), so a
+# cache API hiccup here would suppress dispatch as "main red". Both steps
+# carry `continue-on-error` and report problems as `::warning::` annotations.
+#
+# `workflow_dispatch` with `dry_run` lists the plan and the usage without
+# deleting anything.
+
+name: Rust Cache Prune
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List the prune plan and the cache usage without deleting anything
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+# One run at a time; a started run is never cancelled (ci-principles.md rule 2).
+concurrency:
+  group: rust-cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune superseded Rust caches
+    # The `branches` filter matches the triggering run's head branch, so a
+    # fork PR whose head branch is named `main` still reaches `workflow_run`;
+    # these guards (the same four release.yml uses, minus the conclusion) keep
+    # the prune to a push by this repository.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # rust-cache's key, both hashes hexadecimal. A `v0-rust-` key that does
+      # not match it is left alone.
+      RUST_KEY_RE: '^v0-rust-(?<job>.+)-(?<tag>[^-]+-[^-]+)-(?<env>[0-9a-f]+)-(?<lock>[0-9a-f]+)$'
+      # Input: the `actions/caches` entries, slurped. Output: one TSV row per
+      # rust-cache entry on main, `<keep|delete> <id> <size_in_bytes> <key>`, with
+      # the newest entry of each job prefix marked `keep`. Entries from any other
+      # ref (a fork PR's refs/pull/N/merge, a tag) are filtered out before
+      # grouping, so they neither count as "newest" nor are ever deleted.
+      # Regression-tested by loom-daemon/src/rust_cache_prune_tests.rs.
+      PLAN_JQ: |
+        map(select(.ref == "refs/heads/main" and (.key | startswith("v0-rust-") and test($re))))
+        | group_by(.key | capture($re).job)
+        | map(sort_by(.created_at, .id) | reverse | .[0] as $newest
+                | .[] | [if .id == $newest.id then "keep" else "delete" end, .id, .size_in_bytes, .key])
+        | sort_by(.[3]) | .[] | @tsv
+      DRY_RUN: ${{ github.event.inputs.dry_run || false }}
+    steps:
+      - name: Prune superseded cache generations
+        id: prune
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/rust-cache-prune"
+          mkdir -p "$dir"
+          gh api --paginate "repos/$REPO/actions/caches" --jq '.actions_caches[]' > "$dir/caches.ndjson"
+          jq -rs --arg re "$RUST_KEY_RE" "$PLAN_JQ" "$dir/caches.ndjson" > "$dir/plan.tsv"
+
+          unrecognized="$(jq -r --arg re "$RUST_KEY_RE" 'select(.key | startswith("v0-rust-")) | select(.key | test($re) | not) | .key' "$dir/caches.ndjson")"
+          if [ -n "$unrecognized" ]; then
+            echo "::warning::rust-cache-prune: v0-rust- caches with an unrecognized key were left alone: $(echo "$unrecognized" | tr '\n' ' ')"
+          fi
+
+          echo "::group::Prune plan ($(wc -l < "$dir/plan.tsv") rust-cache entries, dry-run=$DRY_RUN)"
+          cat "$dir/plan.tsv"
+          echo "::endgroup::"
+
+          deleted=0
+          freed=0
+          failed=0
+          while IFS=$'\t' read -r verdict id size key; do
+            if [ "$verdict" != delete ]; then
+              continue
+            fi
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "dry-run: would delete $id ($key, $size bytes)"
+              continue
+            fi
+            if gh api --method DELETE "repos/$REPO/actions/caches/$id" >/dev/null; then
+              deleted=$((deleted + 1))
+              freed=$((freed + size))
+              echo "deleted $id ($key, $size bytes)"
+            else
+              failed=$((failed + 1))
+              echo "::warning::rust-cache-prune: could not delete cache $id ($key)"
+            fi
+          done < "$dir/plan.tsv"
+          echo "deleted=$deleted" >> "$GITHUB_OUTPUT"
+          echo "freed_bytes=$freed" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          if [ "$failed" -gt 0 ]; then
+            echo "::warning::rust-cache-prune: $failed cache deletion(s) failed; the next run plans them again"
+          fi
+
+      - name: Report cache size against the cap
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DELETED: ${{ steps.prune.outputs.deleted }}
+          FREED_BYTES: ${{ steps.prune.outputs.freed_bytes }}
+          PRUNE_FAILED: ${{ steps.prune.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          # The per-repository Actions cache cap, in bytes.
+          cap=10000000000
+          warn_pct=90
+          if ! usage="$(gh api "repos/$REPO/actions/cache/usage")"; then
+            echo "::warning::rust-cache-prune: could not read actions/cache/usage (see the error above)"
+            exit 1
+          fi
+          bytes="$(jq -r '.active_caches_size_in_bytes' <<<"$usage")"
+          count="$(jq -r '.active_caches_count' <<<"$usage")"
+          pct=$((bytes * 100 / cap))
+          gb="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1000000000 }')"
+          freed_gb="$(awk -v b="${FREED_BYTES:-0}" 'BEGIN { printf "%.2f", b / 1000000000 }')"
+
+          {
+            echo "## Rust cache prune (#16319)"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Active cache size | ${gb} GB of the 10 GB cap (${pct}%) |"
+            echo "| Active caches | ${count} |"
+            echo "| Deleted this run | ${DELETED:-0} entries, ${freed_gb} GB |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PRUNE_FAILED" = "true" ]; then
+            echo "::warning::rust-cache-prune: the prune step failed before deleting anything; see its log"
+          fi
+          if [ "$pct" -ge "$warn_pct" ]; then
+            echo "::warning::Actions cache is at ${pct}% of the 10 GB cap (${gb} GB in ${count} caches). Over the cap GitHub evicts by age, which can evict the current rust-cache generation."
+          fi

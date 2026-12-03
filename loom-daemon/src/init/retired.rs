@@ -38,7 +38,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::init::InitReport;
+use crate::init::{has_symlink_ancestor_under, InitReport};
 use crate::tokens_pool::profile_ledger::sha256_hex;
 
 /// Frozen retired-file allowlist: `(relative path, sha256 hex digest)`.
@@ -164,6 +164,12 @@ fn cleanup_with_allowlist(
 
     for rel_path in seen {
         let target = workspace_path.join(rel_path);
+        // Linked install mode (#16390): `is_file()` follows symlinks, so a
+        // retired path reached through a symlinked directory (or a symlinked
+        // leaf) would read — and then unlink — inside the linked host install.
+        if has_symlink_ancestor_under(workspace_path, &target) {
+            continue;
+        }
         if !target.is_file() {
             continue; // absent → no-op (idempotent)
         }
@@ -307,6 +313,37 @@ mod tests {
         // Sanity: the real allowlist does carry a loom-shepherd.md digest (the
         // `find` above would already have panicked otherwise).
         assert!(!digest.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_retired_file_behind_a_symlinked_parent_directory_is_left_alone() {
+        // #16390: `target.is_file()` follows symlinks, so a `.claude/commands/loom`
+        // that is a directory symlink would have its target's matching file
+        // unlinked — a write through the link into a shared host install.
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(workspace.join(".claude").join("commands")).unwrap();
+        let host = temp.path().join("host").join("commands-loom");
+        fs::create_dir_all(&host).unwrap();
+        let content = b"a specific retired-file body\n";
+        fs::write(host.join("release.md"), content).unwrap();
+        std::os::unix::fs::symlink(&host, workspace.join(".claude/commands/loom")).unwrap();
+        let digest = sha256_hex(content);
+        let allow: &[(&str, &str)] = &[(RETIRED_REL, digest.as_str())];
+
+        let mut report = InitReport::default();
+        cleanup_with_allowlist(&workspace, &mut report, allow);
+
+        assert!(
+            host.join("release.md").is_file(),
+            "a retired file reached through a symlinked directory must not be removed"
+        );
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(
+            report.preserved.is_empty(),
+            "a linked path is neither removed nor preserved: {report:?}"
+        );
     }
 
     #[test]
