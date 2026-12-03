@@ -474,10 +474,15 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // #16709: an independent second review refused because this draw
+        // admitted a runtime the first approval already used
+        // (`runtime_excluded`) waits for another runtime or host, like
+        // `runtime_rejected`; it is not a dispatch error.
         "pool_exhausted"
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
+        | "runtime_excluded"
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
