@@ -22,7 +22,7 @@ use crate::telemetry::trace::{
 
 const CLAUDE_UUID: &str = "823a1f28-c723-4ee6-9524-1295b54dc71d";
 const CODEX_UUID: &str = "019b1234-5678-7000-8000-000000000001";
-const OPENCODE_ID: &str = "ses_dc5121e8effeKsa34WAYMl9cW7";
+const OPENCODE_ID: &str = "ses_role_session_fixture";
 
 const COLLECTOR_CONFIG: &str =
     include_str!("../../../../../defaults/observability/collector/config.yaml");
@@ -193,6 +193,7 @@ fn claude_resumed_session_requires_cli_start_in_launch_output() {
 }
 
 #[test]
+#[serial_test::serial]
 fn codex_resolves_banner_and_profile_from_span_log_or_ambient_home() {
     let log = format!(
         "# LOOM_RUNTIME_RESOLVED codex\n\
@@ -257,6 +258,7 @@ fn codex_rejects_a_truncated_banner() {
 }
 
 #[test]
+#[serial_test::serial]
 fn codex_uses_the_actual_store_when_the_adapter_names_the_home() {
     let home = dirs::home_dir().unwrap().join(".codex");
     let log = format!("# LOOM_ACCOUNT name=.codex\nsession id: {CODEX_UUID}");
@@ -285,6 +287,7 @@ fn codex_uses_the_actual_store_when_the_adapter_names_the_home() {
 }
 
 #[test]
+#[serial_test::serial]
 fn opencode_locates_matching_db_and_classifies_store_without_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let managed_db = tmp
@@ -397,10 +400,13 @@ fn guarded_opencode_role_tick_stamps_the_matching_database_on_both_spans() {
     seed_opencode_db(&db, &[OPENCODE_ID]);
     let xdg = dir.path().join("xdg");
     seed_opencode_db(&xdg.join("opencode/opencode.db"), &["ses_unrelated"]);
-    let _env = crate::env_test_support::EnvGuard::clear(&[crate::opencode_usage::OPENCODE_DB_ENV])
-        .and_set("XDG_DATA_HOME", Some(xdg.as_os_str()))
-        .and_set("LOOM_NATIVE_TOOLS_DIR", Some(native_root.as_os_str()))
-        .and_set("LOOM_OPENCODE_BIN", Some(Path::new("opt/opencode-1.18.31/bin").as_os_str()));
+    let _env = crate::env_test_support::EnvGuard::clear(&[
+        crate::opencode_usage::OPENCODE_DB_ENV,
+        crate::tokens_pool::opencode_seat::SEAT_ROOT_ENV,
+    ])
+    .and_set("HOME", Some(dir.path().as_os_str()))
+    .and_set("XDG_DATA_HOME", Some(xdg.as_os_str()))
+    .and_set("LOOM_NATIVE_TOOLS_DIR", Some(native_root.as_os_str()));
     assert_opencode_session_on_both_spans(dir.path(), "opencode-db:ephemeral");
 }
 
