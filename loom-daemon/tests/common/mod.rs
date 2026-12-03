@@ -79,6 +79,7 @@ pub fn daemon_bin() -> PathBuf {
 /// | Session reconcile loop + its fallback-root record | `~/.loom/session-reconcile-fallback-root.json` | the real daemon's record points at a deleted temp dir (#10661); the loop itself acts on real Codex session containers |
 /// | Orphaned cargo target dir sweep | the host's real `/tmp`, `$TMPDIR`, `~/.cache` | a test daemon's first reaper tick `remove_dir_all`s directories on the developer's machine (#8370) |
 /// | Per-release hooks tree | `~/.local/share/loom-daemon/hooks-home/` | the first `CreateTerminal` unpacks this release's `defaults/` into the real home, outside the `TempDir` (#16608) |
+/// | Daemon pid file | `~/.loom/.daemon.pid` (via inherited `LOOM_PID_FILE`) | on a host with a live production daemon, the #9816 ownership guard refuses startup (or, bypassed, the test daemon overwrites the live pid file) (#16631) |
 ///
 /// This is the confirmed mechanism behind the three #4275 dispatches that had
 /// no entry in the production daemon's log: a debug `loom-daemon` spawned by
@@ -109,6 +110,11 @@ pub fn isolate_daemon_state(cmd: &mut Command, fixture: &Path) {
         // #9588: a then-exit drain moves the autonomy-desired marker aside —
         // never let a test daemon reach an inherited/real marker path.
         .env("LOOM_AUTONOMY_MARKER", fixture.join("autonomy-desired"))
+        // #16631: a sweep's environment exports the production daemon's
+        // `LOOM_PID_FILE` (tier 1 of `daemon_pidfile::resolve_pid_file_path_from`).
+        // Confining it inside `fixture` keeps the #9816 ownership guard enabled
+        // without colliding with (or overwriting) the host daemon's pid file.
+        .env("LOOM_PID_FILE", fixture.join(".daemon.pid"))
         // #10661: the Codex session reconcile loop (on by default) has no
         // business in a test daemon — it would read the host's real Codex
         // accounts and could `docker start` their containers — and at startup
