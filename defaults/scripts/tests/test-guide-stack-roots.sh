@@ -67,7 +67,8 @@ assert_contains "$SWEEP_BODY" 'loom:operator-decision:start' "one hold per decis
 
 # Canonical: on macOS mktemp answers under /var, a symlink to /private/var, and
 # the hermetic check below compares against what `readlink -f` resolves to.
-WORK="$(cd "$(mktemp -d)" && pwd -P)"
+WORK=$(mktemp -d) || exit 1
+WORK=$(cd "$WORK" && pwd -P) || exit 1
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/.loom/scripts"
 cat >"$WORK/.loom/scripts/post-comment.sh" <<'EOF'
