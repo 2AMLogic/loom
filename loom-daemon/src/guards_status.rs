@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config_resolver;
+use crate::session_scratch::{self, RootSource};
 
 /// Default number of asks in the window before the "set the toggle" warning.
 pub const DEFAULT_ASK_THRESHOLD: usize = 3;
@@ -299,9 +300,31 @@ pub struct Warning {
     pub detail: String,
 }
 
+/// The session-scratch root (#16718): what `loom-daemon scratch dir` creates
+/// under and the rm-scope carve-out (#8460) admits, resolved exactly as those
+/// two resolve it, plus the free space on its volume.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScratchStatus {
+    pub source: Source,
+    /// The tier file that supplied a `Config` value.
+    pub origin: Option<String>,
+    /// The value the tier supplied, as supplied.
+    pub value: Option<String>,
+    /// The root after the sanity screen; `None` when the screen refused it.
+    pub root: Option<String>,
+    /// Why the screen refused it; `None` when it did not.
+    pub rejected: Option<String>,
+    /// Whole GB free on the scratch volume; `None` when the probe could not
+    /// measure it (unknown, never a stand-in for `0`).
+    pub free_gb: Option<u64>,
+    /// The floor (`diskWarnFreeGb`) below which the low-disk warning fires.
+    pub warn_free_gb: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub categories: Vec<CategoryStatus>,
+    pub scratch: ScratchStatus,
     pub repo_wiring: Wiring,
     pub repo_local_wiring: Wiring,
     pub global_wiring: Wiring,
@@ -318,6 +341,9 @@ pub struct Inputs {
     pub ask_threshold: usize,
     /// Overrides the decision log path (`LOOM_GUARD_DECISION_LOG_FILE`).
     pub log_path: Option<PathBuf>,
+    /// Pins the scratch volume's free GB (tests must not read the live host
+    /// disk); `None` probes it with `disk_headroom::path_free_gb`.
+    pub scratch_free_gb: Option<u64>,
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -546,6 +572,92 @@ fn rc_guard_vars(text: &str) -> Vec<String> {
     out
 }
 
+/// How a resolved root is named in a warning: its value and where it came
+/// from. `None` when there is nothing to name (no `$HOME` and no root set).
+fn describe_root(repo_root: &Path, resolved: &session_scratch::ResolvedRoot) -> Option<String> {
+    let origin = resolved
+        .origin
+        .as_deref()
+        .map(|o| format!(" from {}", display_path(repo_root, o)))
+        .unwrap_or_default();
+    let set_by = match resolved.source {
+        RootSource::Env => format!("${}", session_scratch::ROOT_ENV),
+        RootSource::Config => session_scratch::ROOT_CONFIG_KEY.to_string(),
+        RootSource::Default => return None,
+    };
+    Some(match &resolved.value {
+        Some(v) => format!(" \"{}\" (set by {set_by}{origin})", v.display()),
+        None => format!(" set by {set_by}{origin}"),
+    })
+}
+
+/// The session-scratch section and its warnings, from a resolved root and a
+/// free-space reading. Pure, so each reading — below the floor, enough, and
+/// unmeasurable — is pinnable; an unmeasurable one (`None`) is reported as
+/// unknown and never warns, because a failed probe must not read as a full
+/// disk.
+fn scratch_section(
+    repo_root: &Path,
+    resolved: &session_scratch::ResolvedRoot,
+    free_gb: Option<u64>,
+    warn_free_gb: u64,
+) -> (ScratchStatus, Vec<Warning>) {
+    let source = match resolved.source {
+        RootSource::Env => Source::Env,
+        RootSource::Config => Source::Config,
+        RootSource::Default => Source::Default,
+    };
+    let mut warnings = Vec::new();
+    let (root, rejected) = match &resolved.root {
+        Ok(root) => {
+            if free_gb.is_some_and(|g| g < warn_free_gb) {
+                warnings.push(Warning {
+                    headline: "SCRATCH-ROOT-LOW-DISK".into(),
+                    detail: format!(
+                        "The session-scratch root ({}) is on a volume with {} GB free, below the \
+                         diskWarnFreeGb floor ({warn_free_gb} GB). A build that `loom-daemon scratch \
+                         dir` routes there can fail or stall on a full disk. Free space on that \
+                         volume, or point {} or ${} at a roomier one.",
+                        root.display(),
+                        free_gb.unwrap_or_default(),
+                        session_scratch::ROOT_CONFIG_KEY,
+                        session_scratch::ROOT_ENV
+                    ),
+                });
+            }
+            (Some(root.display().to_string()), None)
+        }
+        Err(why) => {
+            warnings.push(Warning {
+                headline: "SCRATCH-ROOT-REJECTED".into(),
+                detail: format!(
+                    "The session-scratch root{} is refused: {why}. The rm-scope carve-out (#8460) \
+                     and `loom-daemon scratch dir` are inert until it is fixed: nothing under it is \
+                     removable as session-owned, and the helper refuses to create there. Set {} or \
+                     ${} to an absolute directory at least two levels deep that is not $HOME and \
+                     does not contain the repo.",
+                    describe_root(repo_root, resolved).unwrap_or_default(),
+                    session_scratch::ROOT_CONFIG_KEY,
+                    session_scratch::ROOT_ENV
+                ),
+            });
+            (None, Some(why.to_string()))
+        }
+    };
+    (
+        ScratchStatus {
+            source,
+            origin: resolved.origin.as_ref().map(|p| display_path(repo_root, p)),
+            value: resolved.value.as_ref().map(|p| p.display().to_string()),
+            root,
+            rejected,
+            free_gb,
+            warn_free_gb,
+        },
+        warnings,
+    )
+}
+
 /// Build the full report.
 #[must_use]
 pub fn collect(inputs: &Inputs) -> Report {
@@ -593,6 +705,33 @@ pub fn collect(inputs: &Inputs) -> Report {
         malformed,
         by_rule,
     };
+
+    // Session-scratch root (#16718), resolved exactly as `loom-daemon scratch
+    // dir` and the rm-scope carve-out resolve it. The hook reads
+    // `LOOM_GUARD_SCRATCH_ROOT` from Claude Code's environment, so the settings
+    // `env` layers decide it here, like every other category: the highest
+    // layer that sets the variable wins, and an empty value is unset (the
+    // hook's `-n` test), so the config tier applies beneath it.
+    let env_root = layers
+        .iter()
+        .find_map(|(_, m)| m.get(session_scratch::ROOT_ENV).cloned())
+        .filter(|v| !v.is_empty());
+    let resolved = session_scratch::resolve_root(
+        repo,
+        inputs.home.as_deref(),
+        env_root.as_deref().map(std::ffi::OsStr::new),
+    );
+    let warn_free_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(
+        &crate::worktree_reaper::read_worktree_reaper_config(repo),
+    );
+    let free_gb = inputs.scratch_free_gb.or_else(|| {
+        resolved
+            .root
+            .as_ref()
+            .ok()
+            .and_then(|r| crate::disk_headroom::path_free_gb(r))
+    });
+    let (scratch, scratch_warnings) = scratch_section(repo, &resolved, free_gb, warn_free_gb);
 
     let mut warnings = Vec::new();
 
@@ -664,8 +803,10 @@ pub fn collect(inputs: &Inputs) -> Report {
         });
     }
 
+    warnings.extend(scratch_warnings);
     Report {
         categories,
+        scratch,
         repo_wiring,
         repo_local_wiring,
         global_wiring,
@@ -694,6 +835,29 @@ pub fn render(r: &Report) -> String {
             c.env_var
         );
     }
+    let sc = &r.scratch;
+    s.push_str("Session-owned scratch (loom-daemon scratch dir <name>):\n");
+    let origin = sc
+        .origin
+        .as_deref()
+        .map(|o| format!(" [{o}]"))
+        .unwrap_or_default();
+    let shown = sc
+        .root
+        .as_deref()
+        .or(sc.value.as_deref())
+        .unwrap_or("(none)");
+    let rejected = sc
+        .rejected
+        .as_deref()
+        .map(|w| format!("  REJECTED: {w}"))
+        .unwrap_or_default();
+    let _ = writeln!(s, "  root: {shown}  source: {}{origin}{rejected}", sc.source.label());
+    let free = match sc.free_gb {
+        Some(g) => format!("{g} GB free on that volume"),
+        None => "unknown (the volume could not be measured; not treated as 0)".to_string(),
+    };
+    let _ = writeln!(s, "  free: {free}  (warns below {} GB)", sc.warn_free_gb);
     s.push_str("\nHook wiring (guard-destructive on PreToolUse):\n");
     for w in [&r.repo_wiring, &r.repo_local_wiring, &r.global_wiring] {
         let state = if w.wired {
@@ -761,6 +925,8 @@ mod tests {
             now: now(),
             ask_threshold: DEFAULT_ASK_THRESHOLD,
             log_path: None,
+            // The live host disk must not decide a warning assertion.
+            scratch_free_gb: Some(1000),
         }
     }
 
@@ -1053,5 +1219,216 @@ mod tests {
         assert_eq!(category_for_tag("stash-scope:main-checkout"), Some("stashScope"));
         assert_eq!(category_for_tag("rm-protected-path"), None);
         assert_eq!(category_for_tag("catastrophic:x"), None);
+    }
+
+    // ---- session-scratch root (#16718) ----------------------------------------
+
+    fn scratch(r: &Report) -> &ScratchStatus {
+        &r.scratch
+    }
+
+    fn headline<'a>(r: &'a Report, h: &str) -> Option<&'a str> {
+        r.warnings
+            .iter()
+            .find(|w| w.headline == h)
+            .map(|w| w.detail.as_str())
+    }
+
+    #[test]
+    fn scratch_root_reports_the_source_the_helper_and_hook_use() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Nothing set: the default under $HOME, the same one `scratch dir` creates under.
+        let r = collect(&inputs(repo.path(), home.path()));
+        let s = scratch(&r);
+        assert_eq!(
+            (s.source, s.root.clone()),
+            (
+                Source::Default,
+                Some(
+                    session_scratch::default_root(home.path())
+                        .display()
+                        .to_string()
+                )
+            )
+        );
+        assert_eq!((s.origin.as_deref(), s.rejected.as_deref()), (None, None));
+
+        // guards.scratchRoot in the committed tier.
+        put(
+            repo.path(),
+            ".loom/config.json",
+            r#"{"guards":{"scratchRoot":"/mnt/nvme/loom-scratch"}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        let s = scratch(&r);
+        assert_eq!(s.source, Source::Config);
+        assert_eq!(s.root.as_deref(), Some("/mnt/nvme/loom-scratch"));
+        assert_eq!(s.origin.as_deref(), Some(".loom/config.json"));
+
+        // The Claude Code settings env beats it.
+        put(
+            home.path(),
+            ".claude/settings.json",
+            r#"{"env":{"LOOM_GUARD_SCRATCH_ROOT":"/mnt/env/scratch"}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        assert_eq!(
+            (scratch(&r).source, scratch(&r).root.as_deref()),
+            (Source::Env, Some("/mnt/env/scratch"))
+        );
+        // A higher layer that sets it to "" masks the lower one, and an empty
+        // value is unset for the hook — so the config tier applies.
+        put(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"env":{"LOOM_GUARD_SCRATCH_ROOT":""}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        assert_eq!(
+            (scratch(&r).source, scratch(&r).root.as_deref()),
+            (Source::Config, Some("/mnt/nvme/loom-scratch"))
+        );
+    }
+
+    #[test]
+    fn scratch_root_rejected_warns_and_names_the_fix() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(repo.path(), ".loom/config.json", r#"{"guards":{"scratchRoot":"/tmp"}}"#);
+        let r = collect(&inputs(repo.path(), home.path()));
+        let s = scratch(&r);
+        assert_eq!((s.source, s.root.as_deref()), (Source::Config, None));
+        assert!(
+            s.rejected
+                .as_deref()
+                .is_some_and(|w| w.contains("single-segment")),
+            "{s:?}"
+        );
+        let detail = headline(&r, "SCRATCH-ROOT-REJECTED").expect("warning");
+        assert!(
+            detail.contains("The session-scratch root \"/tmp\" (set by guards.scratchRoot from .loom/config.json) is refused"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("LOOM_GUARD_SCRATCH_ROOT")
+                && detail.contains("loom-daemon scratch dir"),
+            "{detail}"
+        );
+        // The rendered report still shows the value and the refusal.
+        let text = render(&r);
+        assert!(
+            text.contains("root: /tmp  source: config [.loom/config.json]  REJECTED:"),
+            "{text}"
+        );
+        assert!(!text.contains("SCRATCH-ROOT-LOW-DISK"));
+    }
+
+    #[test]
+    fn no_home_is_a_rejected_default_root_with_nothing_to_name() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut i = inputs(repo.path(), repo.path());
+        i.home = None;
+        let r = collect(&i);
+        let s = scratch(&r);
+        assert_eq!(
+            (s.source, s.root.as_deref(), s.value.as_deref()),
+            (Source::Default, None, None)
+        );
+        let detail = headline(&r, "SCRATCH-ROOT-REJECTED").expect("warning");
+        assert!(detail.contains("The session-scratch root is refused: no $HOME"), "{detail}");
+        let text = render(&r);
+        assert!(text.contains("root: (none)  source: default  REJECTED:"), "{text}");
+    }
+
+    #[test]
+    fn scratch_free_space_warns_below_the_floor_only() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let resolved = session_scratch::resolve_root(repo.path(), Some(home.path()), None);
+
+        // Below the floor: one warning, with both numbers.
+        let (s, w) = scratch_section(repo.path(), &resolved, Some(3), 20);
+        assert_eq!((s.free_gb, s.warn_free_gb), (Some(3), 20));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].headline, "SCRATCH-ROOT-LOW-DISK");
+        assert!(
+            w[0].detail.contains("3 GB free") && w[0].detail.contains("(20 GB)"),
+            "{}",
+            w[0].detail
+        );
+
+        // Enough: silent, floor included.
+        for g in [20, 21, 1000] {
+            let (s, w) = scratch_section(repo.path(), &resolved, Some(g), 20);
+            assert!(w.is_empty(), "{g}");
+            assert_eq!(s.free_gb, Some(g));
+        }
+
+        // Unmeasurable: unknown, and NOT a warning — a failed probe must not
+        // read as a full disk.
+        let (s, w) = scratch_section(repo.path(), &resolved, None, 0);
+        assert!(w.is_empty());
+        assert_eq!(s.free_gb, None);
+        let r = Report {
+            categories: Vec::new(),
+            scratch: s,
+            repo_wiring: Wiring {
+                path: String::new(),
+                exists: false,
+                wired: false,
+            },
+            repo_local_wiring: Wiring {
+                path: String::new(),
+                exists: false,
+                wired: false,
+            },
+            global_wiring: Wiring {
+                path: String::new(),
+                exists: false,
+                wired: false,
+            },
+            log: LogSummary::default(),
+            warnings: Vec::new(),
+        };
+        let text = render(&r);
+        assert!(
+            text.contains("free: unknown (the volume could not be measured; not treated as 0)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn scratch_free_space_flows_from_the_pinned_probe_into_the_warning() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut i = inputs(repo.path(), home.path());
+        i.scratch_free_gb = Some(1);
+        let r = collect(&i);
+        assert!(headline(&r, "SCRATCH-ROOT-LOW-DISK").is_some());
+        assert!(render(&r).contains("1 GB free on that volume"));
+        // The floor is the reaper's own `diskWarnFreeGb`, read from the same tiers.
+        put(
+            repo.path(),
+            ".loom/config.json",
+            r#"{"autonomous":{"worktreeReaper":{"diskWarnFreeGb":40}}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        assert_eq!(scratch(&r).warn_free_gb, 40);
+        assert!(headline(&r, "SCRATCH-ROOT-LOW-DISK").is_none());
+    }
+
+    #[test]
+    fn rendered_report_leads_each_scratch_line_with_its_root() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let text = render(&collect(&inputs(repo.path(), home.path())));
+        let start = text
+            .find("Session-owned scratch (loom-daemon scratch dir <name>):")
+            .unwrap();
+        let section = &text[start..text[start..].find("\n\n").map(|o| start + o).unwrap()];
+        assert!(
+            section.contains(&format!(
+                "root: {}  source: default",
+                session_scratch::default_root(home.path()).display()
+            )),
+            "{section}"
+        );
+        assert!(section.contains("1000 GB free on that volume"), "{section}");
     }
 }

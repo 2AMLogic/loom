@@ -24,8 +24,11 @@
 //! - **Allow**: unset (cargo uses `<worktree>/target`); under
 //!   `<repo>/.loom/targets/`; under the current worktree; the worktree's own
 //!   per-worktree dir (`.loom-cargo-target-dir` marker, #8458, or
-//!   `LOOM_WORKTREE_CARGO_TARGET_DIR`); anything else not listed below (an
-//!   operator's deliberate shared volume, say).
+//!   `LOOM_WORKTREE_CARGO_TARGET_DIR`); the session's own scratch dir
+//!   (`<scratch-root>/<session-id>`, created by `loom-daemon scratch dir`
+//!   and proven by its ownership marker against the session id the hook
+//!   forwarded, #16718); anything else not listed below (an operator's
+//!   deliberate shared volume, say).
 //! - **Deny**: under `/tmp`, `$TMPDIR`, `~/.cache`, `~`, or any
 //!   `.loom/target-*`. The message names the Loom-owned dir to use instead.
 //!
@@ -159,6 +162,16 @@ pub struct Context {
     /// cargo's configured `build.target-dir` for `cwd`, computed only in a
     /// Loom-managed worktree ([`shared`], #10646).
     pub configured: Option<shared::Configured>,
+    /// The acting session's id, exactly as the hook read it off its own stdin
+    /// and forwarded (`LOOM_GUARD_SESSION_ID`, #16718): the identity the
+    /// rm-scope carve-out trusts, and the only one that lets a build into
+    /// `<scratch-root>/<session-id>`. Absent or implausible ⇒ that path is
+    /// denied like any other under the scratch root.
+    pub session_id: Option<String>,
+    /// `LOOM_GUARD_SCRATCH_ROOT` from the hook's environment (Claude Code's).
+    /// Read into the session-scratch root only once a deny is about to fire,
+    /// so the config read behind it never touches the allow path.
+    pub scratch_root_env: Option<std::ffi::OsString>,
 }
 
 impl Context {
@@ -188,6 +201,11 @@ impl Context {
             worktree,
             main_root,
             owned,
+            session_id: std::env::var(crate::session_scratch::HOOK_SESSION_ENV)
+                .ok()
+                .filter(|s| crate::session_scratch::plausible_session_id(s)),
+            scratch_root_env: std::env::var_os(crate::session_scratch::ROOT_ENV)
+                .filter(|v| !v.is_empty()),
         }
     }
 }
@@ -259,6 +277,9 @@ pub struct Denial {
     /// The main checkout the target is under, when it is one (its `target/`
     /// is shared between every worktree, not unowned).
     shared_with: Option<PathBuf>,
+    /// Set when the target sits under the session-scratch root but could not
+    /// be admitted (#16718): names the one path shape that is.
+    scratch_hint: Option<String>,
 }
 
 /// The toggle: env wins (`0|false|no` off, `1|true|yes` on), then config
@@ -595,6 +616,9 @@ impl State {
         let target = self.absolutize(&value)?;
         // After a `cd` into another working tree, that tree's roots apply: a
         // sibling repo's own `target/` is not a leak. No `git` subprocess.
+        // `hook_ctx` stays the tree the hook was invoked in: the session-scratch
+        // root is read from, and screened against, that one (#16718).
+        let hook_ctx = ctx;
         let moved = self.cwd.as_ref().filter(|c| {
             **c != ctx.cwd && !ctx.worktree.as_ref().is_some_and(|w| under(&forms(c), w))
         });
@@ -607,6 +631,40 @@ impl State {
             None => ctx,
         };
         let root = classify(&target, ctx)?;
+        // #16718: the session-scratch carve-out, the create side of which is
+        // `loom-daemon scratch dir`. Consulted only here — once a deny is
+        // about to fire — so the config read behind the root never touches the
+        // allow path, and only with the session id the hook read off ITS stdin
+        // (`LOOM_GUARD_SESSION_ID`), the identity the rm-scope half trusts.
+        let scratch = crate::session_scratch::resolve_root(
+            &hook_ctx
+                .worktree
+                .clone()
+                .unwrap_or_else(|| hook_ctx.cwd.clone()),
+            hook_ctx.home.as_deref(),
+            hook_ctx.scratch_root_env.as_deref(),
+        );
+        let scratch_root = scratch.root.ok();
+        if let (Some(scr), Some(sid)) = (scratch_root.as_deref(), hook_ctx.session_id.as_deref()) {
+            // A raw `..` segment is resolved lexically here and physically by
+            // the kernel, so the rm-scope half refuses it outright; a build
+            // through it could never be removed by that spelling either.
+            let raw_has_dotdot = value.split('/').any(|seg| seg == "..");
+            if !raw_has_dotdot && session_scratch_admits(&target, scr, sid) {
+                return None;
+            }
+        }
+        let scratch_hint = scratch_root
+            .filter(|scr| under(&forms(&target), scr))
+            .map(|scr| {
+                format!(
+                    "It is under the session-scratch root ({}): the only path admitted there is \
+                     {}/<this session's id> — created with `loom-daemon scratch dir <name>` \
+                     (#16718) — and only when this hook's stdin carries that session id. ",
+                    scr.display(),
+                    scr.display()
+                )
+            });
         let shared_with = ctx
             .main_root
             .as_ref()
@@ -618,6 +676,7 @@ impl State {
             root,
             source,
             shared_with,
+            scratch_hint,
         })
     }
 
@@ -751,6 +810,27 @@ fn legacy_loom_target(p: &Path) -> bool {
     })
 }
 
+/// Conditions (3), (4), (5) and (6) of the rm-scope carve-out
+/// (`rm_scope_session_scratch_admits` in `guard-destructive-generic.sh`), for
+/// a build target under the session-scratch root (#16718): `target` is
+/// `<root>/<sid>` or under it, by its normalized spelling AND its physical
+/// one (a symlink inside the session dir is no tunnel), and the session dir is
+/// a real directory whose marker names `sid`. (7) — no raw `..` — is the
+/// caller's, who still has the un-normalized value. With this, a build this
+/// admits is one the rm-scope half admits removing.
+fn session_scratch_admits(target: &Path, root: &Path, sid: &str) -> bool {
+    let dir = root.join(sid);
+    if target != dir && !target.starts_with(&dir) {
+        return false;
+    }
+    if !crate::session_scratch::owned_session_dir(&dir, sid) {
+        return false;
+    }
+    let physical_dir = physical(&dir);
+    let physical_target = physical(target);
+    physical_target == physical_dir || physical_target.starts_with(physical_dir)
+}
+
 /// The forbidden root `target` is under, or `None` when it may be built into.
 #[must_use]
 pub fn classify(target: &Path, ctx: &Context) -> Option<Root> {
@@ -833,10 +913,11 @@ pub fn deny_reason(d: &Denial) -> String {
             d.alternative,
         );
     }
+    let hint = d.scratch_hint.as_deref().unwrap_or("");
     format!(
         "{DENY_PREFIX}: this cargo command would build into '{}' (from {}), which is under {}. \
          Nothing owns that path, so an interrupted or abandoned run leaks the whole build \
-         (several GB) until a host cleaner finds it (#8370, #11582). {}. Do not move it to \
+         (several GB) until a host cleaner finds it (#8370, #11582). {hint}{}. Do not move it to \
          another unowned dir (/tmp, $TMPDIR, ~, ~/.cache, <repo>/.loom/target-*); see \
          /loom:cargo-target-isolation. To turn the rule off for an attended session: \
          LOOM_GUARD_CARGO_TARGET_DIR=0 in Claude Code's settings env, or guards.cargoTargetDir=false.",

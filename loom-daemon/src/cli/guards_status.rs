@@ -83,6 +83,7 @@ impl StatusArgs {
             now: chrono::Utc::now(),
             ask_threshold: self.ask_threshold,
             log_path: std::env::var_os("LOOM_GUARD_DECISION_LOG_FILE").map(PathBuf::from),
+            scratch_free_gb: None,
         };
         let report = guards_status::collect(&inputs);
         if self.json {

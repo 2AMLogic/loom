@@ -126,6 +126,14 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     CargoTargetDir(super::cargo_target_dir::CargoTargetDirCommand),
 
+    /// `loom-daemon scratch dir <name>` (#16718): create this session's
+    /// private directory under the session-scratch root, with the ownership
+    /// marker the rm-scope carve-out (#8460) requires, and print its path.
+    ///
+    /// Creates only; removal stays the guard's decision. New logic, not a shell port.
+    #[command(subcommand)]
+    Scratch(super::scratch::ScratchCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -608,6 +616,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
+            ScriptPortCommand::Scratch(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
