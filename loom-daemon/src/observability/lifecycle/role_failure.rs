@@ -358,6 +358,13 @@ pub mod step {
         class: "step-provider-exhausted",
         message: "step ended on provider exhaustion; its api-key seat is marked to the reset",
     };
+    /// #16599: the step ended on its provider's rate limit — the harness
+    /// retried the refusal and never recovered. Charged like an exhausted
+    /// seat (#13966): the item is not at fault.
+    pub const RATE_LIMITED: StepSite = StepSite {
+        class: "step-rate-limited",
+        message: "step ended on a provider rate limit; its api-key seat is marked past the limit",
+    };
     /// #16273: the step's scope killed it at its `MemoryMax` — the kernel's
     /// OOM kill, or a SIGKILL behind a limit the scope touched. Sized by
     /// [`super::RoleFailure::memory_ceiling`] (the peak and the limit ride
@@ -378,6 +385,7 @@ pub mod step {
         NO_OUTCOME_LINE,
         NO_OUTCOME_LINE_PR_OPENED,
         PROVIDER_EXHAUSTED,
+        RATE_LIMITED,
         MEMORY_CEILING,
     ];
 

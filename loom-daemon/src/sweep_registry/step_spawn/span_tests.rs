@@ -34,7 +34,7 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
         None,
         None,
         None,
-        false,
+        None,
         None,
         None,
     )
@@ -56,7 +56,7 @@ fn a_sized_steps_close_carries_its_story_points() {
             None,
             points,
             None,
-            false,
+            None,
             None,
             None,
         )
@@ -111,7 +111,7 @@ fn a_close_carries_the_runtime_that_ran_the_step() {
             None,
             None,
             None,
-            false,
+            None,
             None,
             None,
         )
@@ -482,7 +482,7 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             pr,
-            false,
+            None,
             None,
             None,
         )
@@ -511,7 +511,7 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             pr,
-            false,
+            None,
             None,
             None,
         )
@@ -524,11 +524,14 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
 
 /// #13966: a step whose provider feedback said its api-key seat was
 /// exhausted closes as `provider-exhausted`, not its exit shape — unless it
-/// was cancelled, where the operator's own act stays the class.
+/// was cancelled, where the operator's own act stays the class. #16599: a
+/// step whose launch ended on a rate limit closes as `rate-limited`, with
+/// the same precedence, and the exit code still rides `exit_code`.
 #[test]
 fn a_provider_exhausted_step_closes_as_provider_exhausted() {
+    use ProviderRefusal::{Exhausted, RateLimited};
     let outcome = RoleTickOutcome::Failure("step exited 1".to_string());
-    let class = |end, exhausted| {
+    let close = |end, refused| {
         sweep_close(
             end,
             None,
@@ -539,20 +542,34 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
             None,
             None,
             None,
-            exhausted,
+            refused,
             None,
             None,
         )
-        .1[lifecycle::FAILURE_CLASS]
-            .clone()
+        .1
     };
-    assert_eq!(class(StepEnd::Exited(Some(1)), true), "provider-exhausted");
-    assert_eq!(class(StepEnd::Exited(Some(1)), false), "exit-1");
-    assert_eq!(class(StepEnd::Cancelled, true), "cancelled");
+    let class = |end, refused| close(end, refused)[lifecycle::FAILURE_CLASS].clone();
+    assert_eq!(class(StepEnd::Exited(Some(1)), Some(Exhausted)), "provider-exhausted");
+    assert_eq!(class(StepEnd::Exited(Some(1)), None), "exit-1");
+    assert_eq!(class(StepEnd::Cancelled, Some(Exhausted)), "cancelled");
     // A step that hit the limit and then hung to its timeout: the exhaustion
     // wins here as it does on `role_tick.outcome` (`capture::step_failure`).
-    assert_eq!(class(StepEnd::TimedOut, true), "provider-exhausted");
-    assert_eq!(class(StepEnd::TimedOut, false), "timeout-ceiling");
+    assert_eq!(class(StepEnd::TimedOut, Some(Exhausted)), "provider-exhausted");
+    assert_eq!(class(StepEnd::TimedOut, None), "timeout-ceiling");
+
+    // #16599: the same shape for a launch that ended on a rate limit, before
+    // any model step (exit 1 at once) or after useful work (a Builder that
+    // made edits first — the end is the same).
+    assert_eq!(class(StepEnd::Exited(Some(1)), Some(RateLimited)), "rate-limited");
+    assert_eq!(class(StepEnd::TimedOut, Some(RateLimited)), "rate-limited");
+    assert_eq!(class(StepEnd::Cancelled, Some(RateLimited)), "cancelled");
+    assert_eq!(close(StepEnd::Exited(Some(1)), Some(RateLimited))[lifecycle::EXIT_CODE], "1");
+    // The two refusals are distinct classes, each carrying its exit code.
+    let exhausted = close(StepEnd::Exited(Some(1)), Some(Exhausted));
+    let limited = close(StepEnd::Exited(Some(1)), Some(RateLimited));
+    assert_eq!(exhausted[lifecycle::FAILURE_CLASS], "provider-exhausted");
+    assert_eq!(limited[lifecycle::FAILURE_CLASS], "rate-limited");
+    assert_eq!(exhausted[lifecycle::EXIT_CODE], "1");
 }
 
 /// #14234: a close with a line and a noted post-state records whether the
@@ -578,7 +595,7 @@ mod agrees {
     fn close(
         line: Option<&StepOutcomeLine>,
         post: Option<PostState>,
-        exhausted: bool,
+        refused: Option<ProviderRefusal>,
     ) -> TraceAttributes {
         let end = StepEnd::Exited(Some(0));
         let outcome = super::super::super::capture::tick_outcome(StepRole::Judge, end, line);
@@ -592,7 +609,7 @@ mod agrees {
             None,
             None,
             None,
-            exhausted,
+            refused,
             post,
             None,
         )
@@ -601,7 +618,7 @@ mod agrees {
 
     #[test]
     fn a_verdict_the_forge_shows_agrees() {
-        let c = close(Some(&line(StepOutcomeClass::Verdict)), Some(MOVED), false);
+        let c = close(Some(&line(StepOutcomeClass::Verdict)), Some(MOVED), None);
         assert_eq!(c[KEY], "true");
     }
 
@@ -611,10 +628,10 @@ mod agrees {
     #[test]
     fn a_verdict_the_forge_does_not_show_disagrees() {
         let verdict = line(StepOutcomeClass::Verdict);
-        let c = close(Some(&verdict), Some(UNMOVED), false);
+        let c = close(Some(&verdict), Some(UNMOVED), None);
         assert_eq!(c[KEY], "false");
         assert_eq!(c["loom.step.outcome.class"], "verdict");
-        let mut without = close(Some(&verdict), None, false);
+        let mut without = close(Some(&verdict), None, None);
         let mut with = c;
         with.remove(KEY);
         without.remove(KEY);
@@ -623,7 +640,7 @@ mod agrees {
 
     #[test]
     fn a_noop_on_an_unmoved_item_agrees() {
-        let c = close(Some(&line(StepOutcomeClass::Noop)), Some(UNMOVED), false);
+        let c = close(Some(&line(StepOutcomeClass::Noop)), Some(UNMOVED), None);
         assert_eq!(c[KEY], "true");
     }
 
@@ -633,19 +650,23 @@ mod agrees {
             claim_held: true,
             ..UNMOVED
         };
-        assert_eq!(close(Some(&line(StepOutcomeClass::Verdict)), Some(held), false)[KEY], "false");
-        assert_eq!(close(Some(&line(StepOutcomeClass::Failed)), Some(held), false)[KEY], "true");
+        assert_eq!(close(Some(&line(StepOutcomeClass::Verdict)), Some(held), None)[KEY], "false");
+        assert_eq!(close(Some(&line(StepOutcomeClass::Failed)), Some(held), None)[KEY], "true");
     }
 
     #[test]
-    fn absent_without_a_line_without_a_post_state_or_on_provider_exhaustion() {
-        assert!(!close(None, Some(MOVED), false).contains_key(KEY), "no line");
+    fn absent_without_a_line_without_a_post_state_or_on_a_provider_refusal() {
+        assert!(!close(None, Some(MOVED), None).contains_key(KEY), "no line");
         let verdict = line(StepOutcomeClass::Verdict);
-        assert!(!close(Some(&verdict), None, false).contains_key(KEY), "no post-state");
-        assert!(
-            !close(Some(&verdict), Some(MOVED), true).contains_key(KEY),
-            "provider exhausted"
-        );
+        assert!(!close(Some(&verdict), None, None).contains_key(KEY), "no post-state");
+        // #13966 / #16599: the ledger records the refusal whatever the forge
+        // shows, so there is no class of the step's to compare.
+        for refusal in [ProviderRefusal::Exhausted, ProviderRefusal::RateLimited] {
+            assert!(
+                !close(Some(&verdict), Some(MOVED), Some(refusal)).contains_key(KEY),
+                "{refusal:?}"
+            );
+        }
     }
 
     /// The close reads the noted post-state without consuming it: the tick's
@@ -706,7 +727,7 @@ mod verdict {
             None,
             None,
             None,
-            false,
+            None,
             None,
             verdict,
         )

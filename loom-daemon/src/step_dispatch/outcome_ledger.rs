@@ -21,6 +21,7 @@
 //! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
+//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
 //! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
 //! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
@@ -64,15 +65,16 @@
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.
 //!
-//! [`PROVIDER_EXHAUSTED`] does **not** ride it (#13966). The streak is
+//! [`PROVIDER_EXHAUSTED`] does **not** ride it (#13966), and neither does
+//! [`RATE_LIMITED`] (#16599). The streak is
 //! backpressure for a disagreement about the *item*; an exhausted api-key
 //! seat says nothing about the item, and its backpressure already exists on
 //! the seat (the exhausted mark held to the provider's reset, and the
 //! spawn-time `pool_gate` refusal once every seat is marked). During a
 //! multi-seat outage the same item is the likely discoverer of each next
 //! seat's exhaustion, so a streak here would walk it 10 min → 24 h for an
-//! outage that is not its fault. It is [`Effect::Uncharged`]: no window, no
-//! streak, no run, and no streak another outcome built is reset by it.
+//! outage that is not its fault. Both are [`Effect::Uncharged`]: no window,
+//! no streak, no run, and no streak another outcome built is reset by them.
 //!
 //! # Fast failures of non-Builder issue steps
 //!
@@ -185,6 +187,24 @@ pub const PROBE_FAILED: &str = "probe_failed";
 /// outcome-line token: the daemon synthesizes it, like the spawn-time
 /// `pool_gate` refusals it mirrors.
 pub const PROVIDER_EXHAUSTED: &str = "provider_exhausted";
+
+/// The refusal reason of a step that died because its provider rate-limited
+/// the launch (#16599): the harness retried the refusal and never recovered,
+/// so the launch ended on it. The seat is marked for the rate limit's short
+/// cooldown and the draw falls through, so the pair is charged exactly what
+/// an exhausted seat charges it ([`PROVIDER_EXHAUSTED`]): a **refusal**, no
+/// fast-fail ladder, no repeat-cap run, and no item cooldown however many
+/// land in a row ([`Effect::Uncharged`]). A rate limit the harness *did*
+/// recover from never reaches here — only the launch's last provider
+/// statement counts. Daemon-synthesized, not an outcome-line token.
+pub const RATE_LIMITED: &str = "rate_limited";
+
+/// What a step session's own `refused` / `rate_limited` outcome line is
+/// recorded as (#16599). The session's word is not exit-time provider
+/// evidence, so it falls through [`effect_of`]'s `Refused` arm to the
+/// ordinary state-refusal streak ([`Effect::Reclassify`]) instead of
+/// [`RATE_LIMITED`]'s [`Effect::Uncharged`].
+pub const REPORTED_RATE_LIMITED: &str = "reported_rate_limited";
 
 /// The failure reason of a Codex step whose runtime sandbox refused every
 /// tool call (`SANDBOX_UNAVAILABLE`, #14455): the session exited 0 having run
@@ -553,10 +573,11 @@ pub enum Effect {
     Landed,
     /// A state refusal: the listing was stale; reclassify the item.
     Reclassify,
-    /// The provider refused the launch ([`PROVIDER_EXHAUSTED`], #13966): the
-    /// pair is charged nothing, on the first or the hundredth in a row. No
-    /// window, no refusal streak, no repeat-cap run; and, since it says
-    /// nothing about the item, it resets no streak another outcome built.
+    /// The provider refused the launch ([`PROVIDER_EXHAUSTED`] /
+    /// [`RATE_LIMITED`], #13966, #16599): the pair is charged nothing, on
+    /// the first or the hundredth in a row. No window, no refusal streak, no
+    /// repeat-cap run; and, since it says nothing about the item, it resets
+    /// no streak another outcome built.
     Uncharged,
     /// A short `(item, step)` cooldown of this length.
     Cooldown(Duration),
@@ -639,7 +660,7 @@ pub fn effect_of(
             // the PR is asked once per cooldown and placed elsewhere.
             BROKER_UNAVAILABLE => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
-            PROVIDER_EXHAUSTED => Effect::Uncharged,
+            PROVIDER_EXHAUSTED | RATE_LIMITED => Effect::Uncharged,
             _ => Effect::Reclassify,
         },
         // #16273: a death at the memory ceiling is deterministic whatever its
