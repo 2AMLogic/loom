@@ -1310,7 +1310,8 @@ where
 
             while !shutdown_thread.load(Ordering::Relaxed) {
                 // Resolve the current workspace set fresh each tick (hot-apply).
-                let registry = WorkspaceRegistry::load_default_or_warn("epic_supervisor");
+                let registry =
+                    WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
                 let current = registry.effective_roots(&fallback_root);
 
                 // Drop cached supervisors whose workspace was deregistered.

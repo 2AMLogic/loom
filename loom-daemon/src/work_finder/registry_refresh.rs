@@ -51,7 +51,7 @@ pub(super) fn refresh_local_workspace_state(
     fallback_root: &Path,
     missing_roots_warned: &mut HashSet<PathBuf>,
 ) -> (WorkspaceRegistry, Vec<PathBuf>) {
-    let registry = WorkspaceRegistry::load_default_or_warn("work_finder");
+    let registry = WorkspaceRegistry::load_default_or_warn("work_finder", module_path!());
     let roots = registry.effective_roots(fallback_root);
     // Skip registered roots whose directory no longer exists on disk
     // (#4326 — e.g. a leaked/stale registry entry) so a dangling entry cannot

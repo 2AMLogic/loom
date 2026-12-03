@@ -443,6 +443,7 @@ pub fn spawn_multi_stash_summary_refresh_task(
             ticker.tick().await;
             let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots_or_warn(
                 "quarantine_stash_status",
+                module_path!(),
                 &fallback_root,
             );
             for root in roots {

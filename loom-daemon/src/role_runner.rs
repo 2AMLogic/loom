@@ -3371,8 +3371,11 @@ pub(crate) fn spawn_multi_role_task_with(
                 continue;
             }
 
-            let roots =
-                WorkspaceRegistry::load_effective_roots_or_warn("role_runner", &fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "role_runner",
+                module_path!(),
+                &fallback_root,
+            );
             // Skip registered roots whose directory no longer exists on disk
             // (#4326) so a dangling entry cannot burn every tick forever —
             // warn-and-skip, never auto-remove (`loom-daemon status` flags it,

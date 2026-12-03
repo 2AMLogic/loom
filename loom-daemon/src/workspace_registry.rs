@@ -223,14 +223,16 @@ impl WorkspaceRegistry {
         Self::load(&default_registry_path()?)
     }
 
-    /// Load from the default registry path ([`default_registry_path`]), logging
-    /// a warning attributed to `caller` and returning an empty registry on
-    /// failure so callers can fall back cleanly while still retaining the
-    /// loaded registry (e.g. for [`weight_of`](Self::weight_of)).
+    /// Load from the default registry path ([`default_registry_path`]). On failure,
+    /// warn on the caller's `module_path!()` target and return an empty registry.
+    /// `caller` is the loop name shown in the warning.
     #[must_use]
-    pub fn load_default_or_warn(caller: &str) -> Self {
+    pub fn load_default_or_warn(caller: &str, log_target: &str) -> Self {
         Self::load_default().unwrap_or_else(|e| {
-            log::warn!("{caller}: could not load workspace registry ({e}); using fallback");
+            log::warn!(
+                target: log_target,
+                "{caller}: could not load workspace registry ({e}); using fallback"
+            );
             Self::default()
         })
     }
@@ -420,8 +422,12 @@ impl WorkspaceRegistry {
     /// [`load_default_or_warn`](Self::load_default_or_warn) and resolve its
     /// [`effective_roots`](Self::effective_roots) against `cwd_fallback`.
     #[must_use]
-    pub fn load_effective_roots_or_warn(caller: &str, cwd_fallback: &Path) -> Vec<PathBuf> {
-        Self::load_default_or_warn(caller).effective_roots(cwd_fallback)
+    pub fn load_effective_roots_or_warn(
+        caller: &str,
+        log_target: &str,
+        cwd_fallback: &Path,
+    ) -> Vec<PathBuf> {
+        Self::load_default_or_warn(caller, log_target).effective_roots(cwd_fallback)
     }
 
     /// Resolve the default target workspace for an **explicit-param-absent**
@@ -1322,7 +1328,11 @@ mod tests {
         let _guard = RegistryPathGuard::set(&path);
         let mut roots = Vec::new();
         let logs = crate::test_log_capture::capture_logs(|| {
-            roots = WorkspaceRegistry::load_effective_roots_or_warn("test_caller", &fallback);
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "test_caller",
+                module_path!(),
+                &fallback,
+            );
         });
         assert_eq!(roots, vec![fallback.clone()]);
         assert!(logs.is_empty(), "missing registry must not warn, got: {logs:?}");
@@ -1332,7 +1342,11 @@ mod tests {
         reg.add(&a, None).unwrap();
         reg.save(&path).unwrap();
         let logs = crate::test_log_capture::capture_logs(|| {
-            roots = WorkspaceRegistry::load_effective_roots_or_warn("test_caller", &fallback);
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "test_caller",
+                module_path!(),
+                &fallback,
+            );
         });
         assert_eq!(roots, vec![std::fs::canonicalize(&a).unwrap()]);
         assert!(logs.is_empty(), "valid registry must not warn, got: {logs:?}");
@@ -1348,18 +1362,21 @@ mod tests {
 
         let _guard = RegistryPathGuard::set(&corrupt);
         let mut roots = Vec::new();
-        let logs = crate::test_log_capture::capture_logs(|| {
-            roots = WorkspaceRegistry::load_effective_roots_or_warn("my_loop", &fallback);
+        let logs = crate::test_log_capture::capture_logs_with_targets(|| {
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "my_loop",
+                module_path!(),
+                &fallback,
+            );
         });
         assert_eq!(roots, vec![fallback]);
-        assert!(
-            logs.iter().any(|(lvl, msg)| {
-                *lvl == log::Level::Warn
-                    && msg.starts_with("my_loop: could not load workspace registry (")
-                    && msg.ends_with("); using fallback")
-            }),
-            "expected caller-attributed warning, got: {logs:?}"
-        );
+        let [(level, target, message)] = logs.as_slice() else {
+            panic!("expected one registry warning, got: {logs:?}");
+        };
+        assert_eq!(*level, log::Level::Warn);
+        assert_eq!(target, module_path!());
+        assert!(message.starts_with("my_loop: could not load workspace registry ("));
+        assert!(message.ends_with("); using fallback"));
     }
 
     #[test]
@@ -1377,14 +1394,14 @@ mod tests {
         let _guard = RegistryPathGuard::set(&path);
         let mut loaded = WorkspaceRegistry::default();
         let logs = crate::test_log_capture::capture_logs(|| {
-            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor");
+            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
         });
         assert_eq!(loaded.weight_of(&std::fs::canonicalize(&a).unwrap()), 7);
         assert!(logs.is_empty(), "valid registry must not warn, got: {logs:?}");
 
         std::fs::write(&path, "corrupt").unwrap();
         let logs = crate::test_log_capture::capture_logs(|| {
-            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor");
+            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
         });
         assert!(loaded.workspaces.is_empty());
         assert!(

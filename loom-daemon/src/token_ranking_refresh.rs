@@ -497,6 +497,7 @@ pub(crate) fn spawn_multi_token_ranking_refresh_task_with(
 
             let roots = WorkspaceRegistry::load_effective_roots_or_warn(
                 "token_ranking_refresh",
+                module_path!(),
                 &fallback_root,
             );
 

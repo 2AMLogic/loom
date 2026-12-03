@@ -1153,6 +1153,7 @@ pub fn spawn_multi_install_self_check_task(
 
             let roots = WorkspaceRegistry::load_effective_roots_or_warn(
                 "install_self_check",
+                module_path!(),
                 &fallback_root,
             );
 
