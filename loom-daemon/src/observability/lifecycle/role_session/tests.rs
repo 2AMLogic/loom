@@ -166,6 +166,20 @@ fn claude_resumed_session_requires_cli_start_in_launch_output() {
         ..Default::default()
     };
     assert_eq!(resolve(&refused), None);
+    assert_eq!(
+        resolve(&LaunchSessionEvidence {
+            log_region: None,
+            ..refused.clone()
+        }),
+        None
+    );
+    assert_eq!(
+        resolve(&LaunchSessionEvidence {
+            log_region: Some("# LOOM_CLI_START_FAILED runtime=claude"),
+            ..refused
+        }),
+        None
+    );
 
     // Confirmed resume: LOOM_CLI_START runtime=claude present + transcript exists.
     let started = LaunchSessionEvidence {
@@ -233,6 +247,44 @@ fn codex_resolves_banner_and_profile_from_span_log_or_ambient_home() {
 }
 
 #[test]
+fn codex_rejects_a_truncated_banner() {
+    let ev = LaunchSessionEvidence {
+        runtime: Some("codex"),
+        log_region: Some("session id: 019b1234"),
+        ..Default::default()
+    };
+    assert_eq!(resolve(&ev), None);
+}
+
+#[test]
+fn codex_uses_the_actual_store_when_the_adapter_names_the_home() {
+    let home = dirs::home_dir().unwrap().join(".codex");
+    let log = format!("# LOOM_ACCOUNT name=.codex\nsession id: {CODEX_UUID}");
+    let ev = LaunchSessionEvidence {
+        runtime: Some("codex"),
+        log_region: Some(&log),
+        codex_home: Some(&home),
+        ..Default::default()
+    };
+    assert_eq!(resolve(&ev), RuntimeSession::new(CODEX_UUID, "codex-sessions"));
+    assert_eq!(
+        resolve(&LaunchSessionEvidence {
+            codex_home: None,
+            ..ev
+        }),
+        RuntimeSession::new(CODEX_UUID, "codex-sessions")
+    );
+    assert_eq!(
+        classify_codex_store(
+            Some("alias"),
+            Some(Path::new("/profiles/agent-3")),
+            Some(Path::new("/profiles"))
+        ),
+        "codex-profile:agent-3"
+    );
+}
+
+#[test]
 fn opencode_locates_matching_db_and_classifies_store_without_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let managed_db = tmp
@@ -248,26 +300,20 @@ fn opencode_locates_matching_db_and_classifies_store_without_paths() {
 
     let candidates = vec![managed_db.clone(), seat_db.clone(), xdg_db.clone()];
     assert_eq!(
-        locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root), None),
-        "opencode-db:1.18.31"
+        locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root)).as_deref(),
+        Some("opencode-db:1.18.31")
     );
     assert_eq!(
-        locate_opencode_session_store("ses_seat_only", &candidates, Some(&seat_root), None),
-        "opencode-seat:seat-beta"
+        locate_opencode_session_store("ses_seat_only", &candidates, Some(&seat_root)).as_deref(),
+        Some("opencode-seat:seat-beta")
     );
     assert_eq!(
-        locate_opencode_session_store("ses_xdg_only", &candidates, Some(&seat_root), None),
-        "opencode-db"
+        locate_opencode_session_store("ses_xdg_only", &candidates, Some(&seat_root)).as_deref(),
+        Some("opencode-db")
     );
-    // Fallback to LOOM_OPENCODE_BIN version when DB has no row.
     assert_eq!(
-        locate_opencode_session_store(
-            "ses_missing",
-            &candidates,
-            Some(&seat_root),
-            Some(Path::new("/home/u/.loom/opt/opencode-1.18.31/opencode-loom"))
-        ),
-        "opencode-db:1.18.31"
+        locate_opencode_session_store("ses_missing", &candidates, Some(&seat_root)),
+        None
     );
     // Never leaks filesystem paths.
     for store in [
@@ -314,6 +360,51 @@ session id: 019b0000-0000-7000-8000-000000000003
 }
 
 #[test]
+fn dispatch_session_region_requires_an_exact_header_and_stops_at_an_empty_section() {
+    let log = concat!(
+        "==== loom-daemon dispatch: first sweep_id=A ====\n",
+        "==== loom-daemon dispatch: second sweep_id=AB ====\n",
+        "last launch used sweep_id=A or sweep_id=C\n",
+        "session id: 019b0000-0000-7000-8000-000000000002\n",
+    );
+    assert_eq!(isolate_dispatch_region(log, "A"), Some(""));
+    assert_eq!(isolate_dispatch_region(log, "C"), None);
+    assert_eq!(
+        isolate_dispatch_region("==== loom-daemon dispatch: first sweep_id=AB ====\n", "A"),
+        None
+    );
+}
+
+#[test]
+fn role_session_region_requires_an_exact_header_and_stops_at_an_empty_section() {
+    let log = concat!(
+        "==== loom-daemon role_runner: first role=judge ====\n",
+        "==== loom-daemon role_runner: first-retry role=judge ====\n",
+        "the first and missing ticks are over\n",
+        "session id: 019b0000-0000-7000-8000-000000000002\n",
+    );
+    assert_eq!(isolate_role_tick_region(log, "first"), Some(""));
+    assert_eq!(isolate_role_tick_region(log, "missing"), None);
+    assert_eq!(isolate_role_tick_region(log, "first-ret"), None);
+}
+
+#[test]
+#[serial_test::serial]
+fn guarded_opencode_role_tick_stamps_the_matching_database_on_both_spans() {
+    let dir = traced_root();
+    let native_root = dir.path().join("guarded-launches");
+    let db = native_root.join("workspace/launch/data/opencode/opencode.db");
+    seed_opencode_db(&db, &[OPENCODE_ID]);
+    let xdg = dir.path().join("xdg");
+    seed_opencode_db(&xdg.join("opencode/opencode.db"), &["ses_unrelated"]);
+    let _env = crate::env_test_support::EnvGuard::clear(&[crate::opencode_usage::OPENCODE_DB_ENV])
+        .and_set("XDG_DATA_HOME", Some(xdg.as_os_str()))
+        .and_set("LOOM_NATIVE_TOOLS_DIR", Some(native_root.as_os_str()))
+        .and_set("LOOM_OPENCODE_BIN", Some(Path::new("opt/opencode-1.18.31/bin").as_os_str()));
+    assert_opencode_session_on_both_spans(dir.path(), "opencode-db:ephemeral");
+}
+
+#[test]
 #[serial_test::serial]
 fn role_tick_with_runtime_run_child_stamps_both_spans_identically() {
     let dir = traced_root();
@@ -321,14 +412,16 @@ fn role_tick_with_runtime_run_child_stamps_both_spans_identically() {
         .path()
         .join("opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
     seed_opencode_db(&db, &[OPENCODE_ID]);
-    let _db_guard =
-        crate::env_test_support::EnvGuard::set(crate::opencode_usage::OPENCODE_DB_ENV, &db);
+    let _pin = crate::env_test_support::EnvGuard::set(crate::opencode_usage::OPENCODE_DB_ENV, &db);
+    assert_opencode_session_on_both_spans(dir.path(), "opencode-db:1.18.31");
+}
 
+fn assert_opencode_session_on_both_spans(root: &Path, expected_store: &str) {
     let log = format!(
         "# LOOM_LAUNCH {{\"runtime\":\"opencode\",\"model\":\"gemini-4-neon\"}}\n\
          {{\"type\":\"step_finish\",\"sessionID\":\"{OPENCODE_ID}\"}}\n"
     );
-    let (_, trace) = role_invocation(dir.path(), "builder", || {
+    let (_, trace) = role_invocation(root, "builder", || {
         let mut cmd = Command::new("true");
         role_command(&mut cmd);
         role_child_spawned(std::process::id());
@@ -351,7 +444,7 @@ fn role_tick_with_runtime_run_child_stamps_both_spans_identically() {
     });
 
     let trace = trace.unwrap();
-    let spans = drained(dir.path(), &trace.execution);
+    let spans = drained(root, &trace.execution);
     let run = spans
         .iter()
         .find(|s| s.name == SpanName::RuntimeRun)
@@ -362,10 +455,7 @@ fn role_tick_with_runtime_run_child_stamps_both_spans_identically() {
         .expect("loom.role_attempt present");
 
     assert_eq!(run.attributes.get(SESSION_ID).map(String::as_str), Some(OPENCODE_ID));
-    assert_eq!(
-        run.attributes.get(SESSION_STORE).map(String::as_str),
-        Some("opencode-db:1.18.31")
-    );
+    assert_eq!(run.attributes.get(SESSION_STORE).map(String::as_str), Some(expected_store));
     assert_eq!(attempt.attributes.get(SESSION_ID), run.attributes.get(SESSION_ID));
     assert_eq!(attempt.attributes.get(SESSION_STORE), run.attributes.get(SESSION_STORE));
 }

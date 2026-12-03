@@ -114,20 +114,15 @@ impl OwnedSessionEvidence {
 /// dispatch header (if any). Returns `None` when the anchor is absent.
 #[must_use]
 pub fn isolate_dispatch_region<'a>(contents: &'a str, sweep_id: &str) -> Option<&'a str> {
+    use crate::step_dispatch::outcome_ledger::{dispatch_section, DispatchSection};
+
     if sweep_id.is_empty() {
         return None;
     }
-    let anchor = format!("sweep_id={sweep_id}");
-    let tail = crate::api_keys_pool::ingest::region_after(contents, &anchor)?;
-    let body = match tail.find('\n') {
-        Some(nl) => &tail[nl + 1..],
-        None => "",
-    };
-    const NEXT_HEADER: &str = "\n==== loom-daemon dispatch:";
-    Some(match body.find(NEXT_HEADER) {
-        Some(end) => &body[..end],
-        None => body,
-    })
+    match dispatch_section(contents, sweep_id) {
+        DispatchSection::Section(body) => Some(body),
+        DispatchSection::Absent | DispatchSection::Headerless(_) => None,
+    }
 }
 
 /// Isolate the lines belonging to one role-runner tick inside a shared
@@ -139,16 +134,7 @@ pub fn isolate_role_tick_region<'a>(contents: &'a str, tick_anchor: &str) -> Opt
     if tick_anchor.is_empty() {
         return None;
     }
-    let tail = crate::api_keys_pool::ingest::region_after(contents, tick_anchor)?;
-    let body = match tail.find('\n') {
-        Some(nl) => &tail[nl + 1..],
-        None => "",
-    };
-    const NEXT_HEADER: &str = "\n==== loom-daemon role_runner:";
-    Some(match body.find(NEXT_HEADER) {
-        Some(end) => &body[..end],
-        None => body,
-    })
+    crate::role_runner::model_resolution::role_log_section(contents, tick_anchor)
 }
 
 /// Resolve a confirmed [`RuntimeSession`] from `evidence` alone (for a launch
@@ -221,31 +207,21 @@ fn effective_runtime(
 /// Parse the runtime from a line-anchored `# LOOM_CLI_START runtime=<rt>`.
 #[must_use]
 pub fn parse_cli_start_runtime(log_region: &str) -> Option<String> {
-    log_region.lines().rev().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("# LOOM_CLI_START")?;
-        rest.split_whitespace().find_map(|tok| {
-            tok.strip_prefix("runtime=")
-                .and_then(|rt| clean_runtime(Some(rt)))
-                .map(str::to_ascii_lowercase)
-        })
-    })
+    log_region
+        .lines()
+        .rev()
+        .find_map(cli_start_runtime)
+        .map(str::to_ascii_lowercase)
 }
 
-/// Whether `log_region` contains a line-anchored `# LOOM_CLI_START` marker
-/// (optionally matching `runtime`).
-#[must_use]
-pub fn log_has_cli_start(log_region: &str, runtime: Option<&str>) -> bool {
-    log_region.lines().any(|line| {
-        let Some(rest) = line.trim_start().strip_prefix("# LOOM_CLI_START") else {
-            return false;
-        };
-        match runtime {
-            None => true,
-            Some(want) => rest.split_whitespace().any(|tok| {
-                tok.strip_prefix("runtime=")
-                    .is_some_and(|rt| rt.eq_ignore_ascii_case(want))
-            }),
-        }
+fn cli_start_runtime(line: &str) -> Option<&str> {
+    let mut words = line.trim_start().strip_prefix("# ")?.split_whitespace();
+    if words.next()? != "LOOM_CLI_START" {
+        return None;
+    }
+    words.find_map(|word| {
+        word.strip_prefix("runtime=")
+            .and_then(|rt| clean_runtime(Some(rt)))
     })
 }
 
@@ -271,9 +247,12 @@ fn resolve_claude(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession
     // launch; require `# LOOM_CLI_START runtime=claude` in this launch's own
     // output so a preflight refusal on a resume does not claim a session ran.
     if evidence.claude_resumed
-        && evidence
-            .log_region
-            .is_some_and(|region| !log_has_cli_start(region, Some("claude")))
+        && !evidence.log_region.is_some_and(|region| {
+            region
+                .lines()
+                .filter_map(cli_start_runtime)
+                .any(|rt| rt.eq_ignore_ascii_case("claude"))
+        })
     {
         return None;
     }
@@ -333,39 +312,32 @@ fn resolve_codex(
 ) -> Option<RuntimeSession> {
     let handle = evidence
         .codex_handle_file
-        .and_then(crate::roll_pause::resume::read_handle);
-    let session_id = match evidence.log_region {
-        Some(region) => {
-            let ids = crate::usage_source::native_session_ids(region).codex;
-            match ids.len() {
-                1 => Some(ids[0].clone()),
-                0 => handle
-                    .as_ref()
-                    .map(|h| h.session_id.as_str())
-                    .filter(|id| crate::roll_pause::resume::valid_session_id(id))
-                    .map(str::to_owned),
-                _ => None,
-            }
-        }
-        None => handle
-            .as_ref()
-            .map(|h| h.session_id.as_str())
-            .filter(|id| crate::roll_pause::resume::valid_session_id(id))
-            .map(str::to_owned),
-    }?;
+        .and_then(crate::roll_pause::resume::read_handle)
+        .filter(|h| h.runtime == "codex");
+    let banner_ids = evidence
+        .log_region
+        .map(crate::usage_source::native_session_ids)
+        .unwrap_or_default();
+    let session_id = match banner_ids.codex.as_slice() {
+        [id] => id,
+        [] => &handle.as_ref()?.session_id,
+        _ => return None,
+    };
+    if !crate::roll_pause::resume::valid_session_id(session_id) {
+        return None;
+    }
+    let handle = handle.as_ref().filter(|h| h.session_id == *session_id);
     let log_account = evidence.log_region.and_then(parse_loom_account);
     let account = codex_account
         .filter(|name| is_account_name(name))
         .or(log_account.as_deref())
         .or_else(|| {
             handle
-                .as_ref()
                 .and_then(|h| h.account.as_deref())
                 .filter(|name| is_account_name(name))
         });
     let codex_home: Option<PathBuf> = evidence.codex_home.map(Path::to_path_buf).or_else(|| {
         handle
-            .as_ref()
             .and_then(|h| h.session_store.as_deref())
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -390,10 +362,10 @@ pub fn classify_codex_store(
     codex_home: Option<&Path>,
     profile_root: Option<&Path>,
 ) -> String {
-    if let Some(name) = account.filter(|n| is_account_name(n)) {
-        return format!("codex-profile:{name}");
-    }
     if let Some(home) = codex_home {
+        if dirs::home_dir().is_some_and(|dir| home == dir.join(".codex")) {
+            return "codex-sessions".to_owned();
+        }
         if let Some(root) = profile_root {
             if let Ok(rel) = home.strip_prefix(root) {
                 if let Some(name) = rel
@@ -421,7 +393,12 @@ pub fn classify_codex_store(
             }
         }
     }
-    "codex-sessions".to_owned()
+    // spawn-codex reports the basename as its account for an explicitly set
+    // CODEX_HOME, including ".codex" for the default store.
+    match account.filter(|n| *n != ".codex" && is_account_name(n)) {
+        Some(name) => format!("codex-profile:{name}"),
+        None => "codex-sessions".to_owned(),
+    }
 }
 
 fn resolve_opencode(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession> {
@@ -433,47 +410,16 @@ fn resolve_opencode(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSessi
     let id = &ids[0];
     let seat_root = crate::tokens_pool::opencode_seat::seat_root();
     let candidates = opencode_session_db_candidates(seat_root.as_deref());
-    let bin_hint = std::env::var_os("LOOM_OPENCODE_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let store =
-        locate_opencode_session_store(id, &candidates, seat_root.as_deref(), bin_hint.as_deref());
+    let store = locate_opencode_session_store(id, &candidates, seat_root.as_deref())?;
     RuntimeSession::new(id, store)
 }
 
 fn opencode_session_db_candidates(seat_root: Option<&Path>) -> Vec<PathBuf> {
-    if let Some(pinned) = std::env::var_os(crate::opencode_usage::OPENCODE_DB_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return vec![pinned];
+    // Shares the usage reader's bounded guarded-launch discovery and exact DB pin.
+    let mut out = crate::opencode_usage::discover_opencode_dbs(None);
+    if std::env::var_os(crate::opencode_usage::OPENCODE_DB_ENV).is_some() {
+        return out;
     }
-    let mut out = Vec::new();
-    // 1. Managed Loom OpenCode installs (`~/.loom/opt/opencode-<ver>/xdg/data/opencode/opencode.db`).
-    if let Some(home) = dirs::home_dir() {
-        let opt = home.join(".loom").join("opt");
-        if let Ok(entries) = std::fs::read_dir(&opt) {
-            let mut managed: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| n.starts_with("opencode-"))
-                })
-                .map(|e| {
-                    e.path()
-                        .join("xdg")
-                        .join("data")
-                        .join("opencode")
-                        .join("opencode.db")
-                })
-                .filter(|p| p.is_file())
-                .collect();
-            managed.sort();
-            out.extend(managed);
-        }
-    }
-    // 2. Persistent OpenCode seats (`<seat_root>/<seat>/data/opencode/opencode.db`).
     if let Some(root) = seat_root {
         if let Ok(entries) = std::fs::read_dir(root) {
             let mut seats: Vec<PathBuf> = entries
@@ -485,40 +431,22 @@ fn opencode_session_db_candidates(seat_root: Option<&Path>) -> Vec<PathBuf> {
             out.extend(seats);
         }
     }
-    // 3. Ambient XDG default (`${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db`).
-    let xdg = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))
-        .map(|d| d.join("opencode").join("opencode.db"));
-    if let Some(path) = xdg.filter(|p| p.is_file()) {
-        if !out.contains(&path) {
-            out.push(path);
-        }
-    }
+
     out
 }
 
 /// Find which OpenCode SQLite DB holds `session_id` (via an indexed
-/// primary-key lookup) and return its path-free store label. Falls back to
-/// `opencode-db:<ver>` from `bin_hint` or `opencode-db` when no DB holds it
-/// locally.
+/// primary-key lookup) and return its path-free store label.
 #[must_use]
 pub fn locate_opencode_session_store(
     session_id: &str,
     candidates: &[PathBuf],
     seat_root: Option<&Path>,
-    bin_hint: Option<&Path>,
-) -> String {
-    for db in candidates {
-        if opencode_db_has_session(db, session_id) {
-            return classify_opencode_db_path(db, seat_root);
-        }
-    }
-    if let Some(ver) = bin_hint.and_then(opencode_version_from_path) {
-        return format!("opencode-db:{ver}");
-    }
-    "opencode-db".to_owned()
+) -> Option<String> {
+    let db = candidates
+        .iter()
+        .find(|db| opencode_db_has_session(db, session_id))?;
+    Some(classify_opencode_db_path(db, seat_root))
 }
 
 fn opencode_db_has_session(db_path: &Path, session_id: &str) -> bool {
@@ -572,14 +500,13 @@ pub fn classify_opencode_db_path(db_path: &Path, seat_root: Option<&Path>) -> St
             }
         }
     }
-    if let Some(ver) = opencode_version_from_path(db_path) {
-        return format!("opencode-db:{ver}");
-    }
-    if db_path
-        .components()
-        .any(|c| c.as_os_str().to_str() == Some("native-tools"))
+    if crate::native_tools::provision::reap::default_base()
+        .is_some_and(|root| db_path.starts_with(root))
     {
         return "opencode-db:ephemeral".to_owned();
+    }
+    if let Some(ver) = opencode_version_from_path(db_path) {
+        return format!("opencode-db:{ver}");
     }
     "opencode-db".to_owned()
 }
