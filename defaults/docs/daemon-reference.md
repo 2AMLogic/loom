@@ -5378,7 +5378,10 @@ repository is now the parallelism boundary:
   runs per interval. A drain or the rate-limit cooldown suppresses the resume
   just as it suppresses a tick.
   Scheduled Champion and Guide runs check their label-backed queues between
-  full passes. A held approved PR wakes Champion's census and digest. An
+  full passes. Champion evaluates unheld epics, while Guide also tracks blocked
+  epics. When ratification is enabled, every admitted Champion tick scans for
+  PRs needing key reviews, including ticks that skip the Champion session.
+  A held approved PR wakes Champion's census and digest. An
   ordinary approved PR contributes merge debt for item-targeted runs. A
   freshly curated issue goes to a targeted Champion run. The scheduled
   Champion checks for stale claims and approved promotions that failed to

@@ -1273,15 +1273,7 @@ fn cursor_is_per_role() {
 
 #[test]
 fn champion_with_an_empty_queue_ends_queue_empty_and_spends_no_agent() {
-    let seen_labels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let capture = Arc::clone(&seen_labels);
-    let (outcome, invoked) = gate_outcome(
-        "champion",
-        Arc::new(move |_, labels| {
-            *capture.lock().unwrap() = labels.iter().map(|s| (*s).to_string()).collect();
-            Ok(false)
-        }),
-    );
+    let (outcome, invoked) = gate_outcome("champion", Arc::new(|_, _| Ok(false)));
     assert_eq!(outcome, RoleTickOutcome::QueueEmpty);
     assert_eq!(invoked, 0, "no agent spawned for an empty champion queue");
     assert_eq!(
@@ -1289,11 +1281,9 @@ fn champion_with_an_empty_queue_ends_queue_empty_and_spends_no_agent() {
         crate::telemetry::RoleTickResult::SkippedQueueEmpty
     );
     assert!(!crate::telemetry::RoleTickResult::SkippedQueueEmpty.spawned());
-    let seen = seen_labels.lock().unwrap();
-    assert!(seen.iter().any(|l| l == "loom:pr"), "probes loom:pr");
-    assert!(!seen
-        .iter()
-        .any(|l| l == "loom:curated" || l == "loom:evaluating"));
+    let labels = work_queue_labels("champion").unwrap();
+    assert!(labels.contains(&"loom:pr"));
+    assert!(!labels.contains(&"loom:curated") && !labels.contains(&"loom:evaluating"));
 }
 
 #[test]
@@ -1327,7 +1317,8 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
             Arc::new(move |_| {
                 Box::new(FixedRunner(RoleTickOutcome::Success, Arc::clone(&invoked)))
             }),
-            Arc::new(|_, labels| {
+            Arc::new(|_, role| {
+                let labels = work_queue_labels(role).unwrap();
                 // These are the listing rows for an approved-but-unpromoted issue
                 // and a stale claim. Only the full pass reads their verdict and
                 // label history to distinguish them from ordinary targeted work.
@@ -1337,7 +1328,7 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
                 Ok([("loom:curated", approved), ("loom:evaluating", stale)]
                     .into_iter()
                     .any(|(label, item)| {
-                        labels.contains(&label) && queue_listing_has_work(label, &[item])
+                        labels.contains(&label) && queue_listing_has_work(role, label, &[item])
                     }))
             }),
             None,
@@ -1376,23 +1367,31 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
     // The non-item census serves blocked and legacy operator holds. A mergeable PR
     // still contributes to merge debt, but belongs to the separate item runner.
     let ready = row(1, true, &["loom:pr"]);
-    assert!(!queue_listing_has_work("loom:pr", std::slice::from_ref(&ready)));
+    assert!(!queue_listing_has_work("champion", "loom:pr", std::slice::from_ref(&ready)));
     assert_eq!(demand::count_axis_rows(demand::DebtAxis::Merge, &[ready]), 1);
     for hold in ["loom:blocked", "loom:operator"] {
         let held = row(2, true, &["loom:pr", hold]);
-        assert!(queue_listing_has_work("loom:pr", std::slice::from_ref(&held)));
+        assert!(queue_listing_has_work("champion", "loom:pr", std::slice::from_ref(&held)));
         assert_eq!(demand::count_axis_rows(demand::DebtAxis::Merge, &[held]), 0);
         assert!(!queue_listing_has_work(
+            "champion",
             "loom:pr",
             &[row(3, true, &["loom:pr", hold, "loom:frozen"])]
         ));
     }
-    assert!(!queue_listing_has_work("loom:pr", &[row(4, true, &["loom:pr", "loom:frozen"])]));
-    assert!(!queue_listing_has_work("loom:pr", &[row(5, false, &["loom:pr"])]));
+    assert!(!queue_listing_has_work(
+        "champion",
+        "loom:pr",
+        &[row(4, true, &["loom:pr", "loom:frozen"])]
+    ));
+    assert!(!queue_listing_has_work("champion", "loom:pr", &[row(5, false, &["loom:pr"])]));
 
     // Priority 3: proposals — fresh proposal opens gate; curated, triaged, promoted or held stay shut.
     for proposal in ["loom:architect", "loom:hermit", "loom:auditor"] {
-        assert!(queue_listing_has_work(proposal, &[row(20, false, &[proposal])]), "{proposal}");
+        assert!(
+            queue_listing_has_work("champion", proposal, &[row(20, false, &[proposal])]),
+            "{proposal}"
+        );
         for excluded in [
             "loom:curated",
             "loom:triage",
@@ -1404,19 +1403,29 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
             "loom:frozen",
         ] {
             assert!(
-                !queue_listing_has_work(proposal, &[row(21, false, &[proposal, excluded])]),
+                !queue_listing_has_work(
+                    "champion",
+                    proposal,
+                    &[row(21, false, &[proposal, excluded])]
+                ),
                 "{proposal} + {excluded} stays shut"
             );
         }
     }
 
     // Priority 4: loom:epic — open epic opens gate; frozen or operator-held stays shut.
-    assert!(queue_listing_has_work("loom:epic", &[row(30, false, &["loom:epic"])]));
+    assert!(queue_listing_has_work(
+        "champion",
+        "loom:epic",
+        &[row(30, false, &["loom:epic"])]
+    ));
     assert!(!queue_listing_has_work(
+        "champion",
         "loom:epic",
         &[row(31, false, &["loom:epic", "loom:frozen"])]
     ));
     assert!(!queue_listing_has_work(
+        "champion",
         "loom:epic",
         &[row(32, false, &["loom:epic", "loom:operator"])]
     ));
@@ -1425,11 +1434,17 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
     let capped = "loom:blocked,loom:changes-requested";
     assert!(queue_label_holds_prs(capped));
     assert!(queue_listing_has_work(
+        "champion",
         capped,
         &[row(50, true, &["loom:blocked", "loom:changes-requested"])]
     ));
-    assert!(!queue_listing_has_work(capped, &[row(51, true, &["loom:changes-requested"])]));
     assert!(!queue_listing_has_work(
+        "champion",
+        capped,
+        &[row(51, true, &["loom:changes-requested"])]
+    ));
+    assert!(!queue_listing_has_work(
+        "champion",
         capped,
         &[row(
             52,
@@ -1438,6 +1453,7 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
         )]
     ));
     assert!(!queue_listing_has_work(
+        "champion",
         capped,
         &[row(
             53,
@@ -1446,6 +1462,7 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
         )]
     ));
     assert!(!queue_listing_has_work(
+        "champion",
         capped,
         &[row(54, false, &["loom:blocked", "loom:changes-requested"])]
     ));
@@ -1454,36 +1471,57 @@ fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
 #[test]
 fn guide_queue_listing_filter_covers_ready_building_blocked_issues_and_prs_and_epics() {
     // loom:issue — ready issue opens gate; frozen, operator-held or PR stays shut.
-    assert!(queue_listing_has_work("loom:issue", &[row(1, false, &["loom:issue"])]));
+    assert!(queue_listing_has_work("guide", "loom:issue", &[row(1, false, &["loom:issue"])]));
     assert!(!queue_listing_has_work(
+        "guide",
         "loom:issue",
         &[row(2, false, &["loom:issue", "loom:frozen"])]
     ));
     assert!(!queue_listing_has_work(
+        "guide",
         "loom:issue",
         &[row(3, false, &["loom:issue", "loom:operator"])]
     ));
-    assert!(!queue_listing_has_work("loom:issue", &[row(4, true, &["loom:issue"])]));
+    assert!(!queue_listing_has_work("guide", "loom:issue", &[row(4, true, &["loom:issue"])]));
 
     // loom:building — open building issue opens gate; frozen or PR stays shut.
-    assert!(queue_listing_has_work("loom:building", &[row(10, false, &["loom:building"])]));
+    assert!(queue_listing_has_work(
+        "guide",
+        "loom:building",
+        &[row(10, false, &["loom:building"])]
+    ));
     assert!(!queue_listing_has_work(
+        "guide",
         "loom:building",
         &[row(11, false, &["loom:building", "loom:frozen"])]
     ));
-    assert!(!queue_listing_has_work("loom:building", &[row(12, true, &["loom:building"])]));
+    assert!(!queue_listing_has_work(
+        "guide",
+        "loom:building",
+        &[row(12, true, &["loom:building"])]
+    ));
 
     // loom:blocked — BOTH blocked issues and blocked PRs open gate (#8925);
     // frozen, operator-held, and standing Champion-held `loom:pr` PRs stay shut (#10937).
     assert!(queue_rows_have_work("loom:blocked", &[row(20, false, &["loom:blocked"])]));
     assert!(queue_rows_have_work("loom:blocked", &[row(21, true, &["loom:blocked"])]));
-    assert!(queue_listing_has_work("loom:blocked", &[row(20, false, &["loom:blocked"])]));
-    assert!(queue_listing_has_work("loom:blocked", &[row(21, true, &["loom:blocked"])]));
+    assert!(queue_listing_has_work(
+        "guide",
+        "loom:blocked",
+        &[row(20, false, &["loom:blocked"])]
+    ));
+    assert!(queue_listing_has_work(
+        "guide",
+        "loom:blocked",
+        &[row(21, true, &["loom:blocked"])]
+    ));
     assert!(!queue_listing_has_work(
+        "guide",
         "loom:blocked",
         &[row(22, false, &["loom:blocked", "loom:frozen"])]
     ));
     assert!(!queue_listing_has_work(
+        "guide",
         "loom:blocked",
         &[row(23, true, &["loom:blocked", "loom:operator"])]
     ));
@@ -1495,7 +1533,7 @@ fn guide_queue_listing_filter_covers_ready_building_blocked_issues_and_prs_and_e
         Some(crate::champion_hold::CRITICAL_FILE_HOLD_REASON),
     ));
     assert!(
-        !queue_listing_has_work("loom:blocked", &[champ_held]),
+        !queue_listing_has_work("guide", "loom:blocked", &[champ_held]),
         "standing Champion hold on loom:pr does not wake Guide (#10937)"
     );
 }
@@ -1567,7 +1605,13 @@ fn install_queue_forge(root: &Path) -> crate::env_test_support::EnvGuard {
         &gh,
         r#"#!/bin/sh
 for url in "$@"; do
-    case "$url" in repos/*/issues\?*) break ;; esac
+    case "$url" in
+        repos/*/issues\?*) break ;;
+        repos/*/pulls\?*)
+            echo "$url" >> "${0%/*}/open-pr-listings"
+            printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+            exit 0 ;;
+    esac
 done
 label=${url#*labels=}
 label=${label%%&*}
@@ -1591,6 +1635,56 @@ if [ -f "$file.json" ]; then cat "$file.json"; else printf '[]'; fi
 #[cfg(unix)]
 #[test]
 #[serial(loom_config_env)]
+fn ratification_lists_open_prs_once_per_champion_interval_even_when_its_queue_is_empty() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let root = workspace(
+        r#"{
+        "autonomous": {"roleRunner": {"enabled": true}},
+        "ratificationLane": {
+            "enabled": true,
+            "ee": {"repo":"example/pins", "path":"ee.md", "commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "market": {"repo":"example/pins", "path":"market.md", "commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+        }
+    }"#,
+    );
+    let root = root.path();
+    let _env = install_queue_forge(root);
+    let origin = format!("https://github.com/{}", std::env::var("LOOM_REPO").unwrap());
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", &origin]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let invoked = Arc::clone(&calls);
+    let mut dispatcher = RoleDispatcher::with_decide(
+        spec("champion"),
+        Duration::from_secs(300),
+        Arc::new(move |_| Box::new(FixedRunner(RoleTickOutcome::Success, Arc::clone(&invoked)))),
+        forge_queue_probe(),
+        None,
+        admit_only("champion"),
+    );
+    for (expected_outcome, expected_listings) in [
+        (RoleTickOutcome::Success, 1),
+        (RoleTickOutcome::QueueEmpty, 2),
+    ] {
+        dispatcher.dispatch_tick(vec![root.to_owned()], &new_in_progress_guard());
+        assert_eq!(join_one(&rt, &mut dispatcher).unwrap().1.outcome, expected_outcome);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the full pass invokes Champion");
+        let listings = std::fs::read_to_string(root.join("open-pr-listings")).unwrap();
+        assert_eq!(listings.lines().count(), expected_listings);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial(loom_config_env)]
 fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
     let tmp = workspace(ENABLED);
     let root = tmp.path();
@@ -1599,48 +1693,61 @@ fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
         std::fs::write(root.join(format!("{label}.json")), body).unwrap();
     };
     let probe = forge_queue_probe();
-    let champion_labels = work_queue_labels("champion").unwrap();
-    let guide_labels = work_queue_labels("guide").unwrap();
 
-    assert_eq!(probe(root, champion_labels), Ok(false));
-    assert_eq!(probe(root, guide_labels), Ok(false));
+    assert_eq!(probe(root, "champion"), Ok(false));
+    assert_eq!(probe(root, "guide"), Ok(false));
+
+    for hold in ["loom:blocked", "loom:needs-capability"] {
+        set_fixture(
+            "loom:epic",
+            &serde_json::json!([{
+                "number": 9, "state": "open", "labels": [{"name": "loom:epic"}, {"name": hold}]
+            }])
+            .to_string(),
+        );
+        assert_eq!(probe(root, "champion"), Ok(false), "Champion skips {hold} epics");
+        assert_eq!(probe(root, "guide"), Ok(true), "Guide tracks {hold} epics");
+    }
+    set_fixture("loom:epic", r#"[{"number":9,"state":"open","labels":[{"name":"loom:epic"}]}]"#);
+    assert_eq!(probe(root, "champion"), Ok(true), "Champion evaluates an unheld epic");
+    set_fixture("loom:epic", "[]");
 
     let promoted = r#"[{"number":10,"state":"open","labels":[{"name":"loom:curated"},{"name":"loom:issue"}]}]"#;
     set_fixture("loom:curated", promoted);
     set_fixture("loom:issue", promoted);
-    assert_eq!(probe(root, champion_labels), Ok(false), "already promoted");
-    assert_eq!(probe(root, guide_labels), Ok(true), "ready issue");
+    assert_eq!(probe(root, "champion"), Ok(false), "already promoted");
+    assert_eq!(probe(root, "guide"), Ok(true), "ready issue");
     set_fixture("loom:issue", "[]");
 
     set_fixture(
         "loom:curated",
         r#"[{"number":11,"state":"open","comments":0,"labels":[{"name":"loom:curated"}]}]"#,
     );
-    assert_eq!(probe(root, champion_labels), Ok(false), "ordinary promotion");
+    assert_eq!(probe(root, "champion"), Ok(false), "ordinary promotion");
     set_fixture("loom:curated", "[]");
     set_fixture(
         "loom:evaluating",
         r#"[{"number":14,"state":"open","labels":[{"name":"loom:evaluating"}]}]"#,
     );
-    assert_eq!(probe(root, champion_labels), Ok(false), "fresh claim");
+    assert_eq!(probe(root, "champion"), Ok(false), "fresh claim");
     set_fixture("loom:evaluating", "[]");
 
     set_fixture(
         "loom:pr",
         r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"}]}]"#,
     );
-    assert_eq!(probe(root, champion_labels), Ok(false), "ordinary merge work is item-targeted");
+    assert_eq!(probe(root, "champion"), Ok(false), "ordinary merge work is item-targeted");
     set_fixture(
         "loom:pr",
         r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"},{"name":"loom:blocked"}]}]"#,
     );
-    assert_eq!(probe(root, champion_labels), Ok(true), "a held PR wakes the census");
+    assert_eq!(probe(root, "champion"), Ok(true), "a held PR wakes the census");
 
     set_fixture(
         "loom:blocked",
         r#"[{"number":13,"state":"open","pull_request":{},"labels":[{"name":"loom:blocked"}]}]"#,
     );
-    assert_eq!(probe(root, guide_labels), Ok(true), "blocked PR opens gate for guide (#8925)");
+    assert_eq!(probe(root, "guide"), Ok(true), "blocked PR opens gate for guide (#8925)");
 }
 
 #[cfg(unix)]
@@ -1649,17 +1756,18 @@ fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
 fn forge_queue_probe_finds_eligible_work_after_a_frozen_page() {
     use serde_json::json;
 
-    let tmp = workspace(ENABLED);
-    let root = tmp.path();
-    let _env = install_queue_forge(root);
     let probe = forge_queue_probe();
-    for label in [
-        "loom:issue",
-        "loom:building",
-        "loom:blocked",
-        "loom:epic",
-        "loom:blocked,loom:changes-requested",
+    for (role, label) in [
+        ("guide", "loom:issue"),
+        ("guide", "loom:building"),
+        ("guide", "loom:blocked"),
+        ("guide", "loom:epic"),
+        ("champion", "loom:epic"),
+        ("champion", "loom:blocked,loom:changes-requested"),
     ] {
+        let tmp = workspace(ENABLED);
+        let root = tmp.path();
+        let _env = install_queue_forge(root);
         let mut eligible = json!({
             "number": 101, "state": "open",
             "labels": label.split(',').map(|name| json!({"name": name})).collect::<Vec<_>>(),
@@ -1681,7 +1789,7 @@ fn forge_queue_probe_finds_eligible_work_after_a_frozen_page() {
         std::fs::write(root.join(format!("{label}.json")), json!(frozen).to_string()).unwrap();
         std::fs::write(root.join(format!("{label}.page2.json")), json!([eligible]).to_string())
             .unwrap();
-        assert_eq!(probe(root, &[label]), Ok(true), "{label} has work on page two");
+        assert_eq!(probe(root, role), Ok(true), "{role} finds {label} work on page two");
     }
 }
 
