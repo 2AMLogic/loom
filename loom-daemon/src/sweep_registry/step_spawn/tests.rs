@@ -6,8 +6,9 @@
 use super::capture::{
     emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
     read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
-    step_exit_evidence, step_failure, step_outcome_projection, tick_outcome, unlined_release_class,
-    StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
+    section_outcome, section_release_class, step_exit_evidence, step_failure,
+    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
+    StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::ProviderRefusal;
 use super::lease::{claim_args, claim_verdict, ClaimRun};
@@ -841,6 +842,80 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
     std::fs::write(&log, earlier).unwrap();
     assert_eq!(release_class_fallback(&log, "s-2", role, 7), "failed");
     assert_eq!(release_class_fallback(&dir.path().join("none.log"), "s-1", role, 7), "failed");
+}
+
+/// #16720: the section outcome the release and the span close share. A
+/// stop's gate is bounded; a non-stop, a placement stop and every
+/// unreadable shape carry none, and a missing line is `None`, never a
+/// fabricated `failed`.
+#[test]
+fn a_champion_section_outcome_carries_its_bounded_gate() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = "==== loom-daemon dispatch: t sweep_id=s-1 item=7 step=champion_merge ====\n";
+    let read = |body: &str| {
+        std::fs::write(&log, format!("{header}{body}")).unwrap();
+        section_outcome(&log, "s-1", StepRole::ChampionMerge, 7)
+            .map(|o| (o.outcome.class.as_str(), o.outcome.reason, o.gate))
+    };
+    let some = |class, reason: &str, gate: Option<&str>| {
+        Some((class, reason.to_string(), gate.map(str::to_string)))
+    };
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=merged\n"),
+        some("verdict", "merged", None)
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7\n"),
+        some("noop", "requeued", Some("merge_rc7"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=ci_pending\n"),
+        some("noop", "skipped", Some("ci_pending"))
+    );
+    // Free text from the line never reaches the gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=whatever_you_like\n"),
+        some("noop", "skipped", Some("unspecified"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued\n"),
+        some("noop", "requeued", Some("unspecified"))
+    );
+    // The placement stop's reason already is its gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=broker_unavailable\n"),
+        some("noop", "broker_unavailable", None)
+    );
+    // A runtime's JSON text event wraps the line; the prefix is still found.
+    assert_eq!(
+        read("{\"type\":\"text\",\"text\":\"CHAMPION-STEP mode=pr item=7 outcome=held\"}\n"),
+        some("noop", "held", None)
+    );
+    for not_this_step in [
+        "CHAMPION-STEP mode=pr item=8 outcome=merged\n",
+        "CHAMPION-STEP mode=issue item=7 outcome=promoted\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=banana\n",
+        "",
+    ] {
+        assert_eq!(read(not_this_step), None, "{not_this_step:?}");
+        assert_eq!(section_release_class(None), "failed");
+    }
+    // A headerless log has no section of this sweep.
+    std::fs::write(&log, "CHAMPION-STEP mode=pr item=7 outcome=merged\n").unwrap();
+    assert_eq!(section_outcome(&log, "s-1", StepRole::ChampionMerge, 7), None);
+    // An issue-mode Champion step reads its own mode.
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=s-1 item=8 step=champion_promote ====\n\
+         CHAMPION-STEP mode=issue item=8 outcome=promoted\n",
+    )
+    .unwrap();
+    let promoted = section_outcome(&log, "s-1", StepRole::ChampionPromote, 8).unwrap();
+    assert_eq!(
+        (promoted.outcome.class.as_str(), promoted.outcome.reason.as_str(), promoted.gate),
+        ("verdict", "promoted", None)
+    );
 }
 
 /// #14874: the release fallback reads only the requested dispatch's own
