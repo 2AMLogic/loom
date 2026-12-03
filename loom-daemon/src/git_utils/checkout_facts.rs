@@ -425,8 +425,12 @@ fn origin_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<
         // was inactive (so unlisted) can activate on it.
         layout.git_dir.join("HEAD"),
     ]);
-    files.extend(ambient_config_files());
     let root = worktree_root(&layout, &key.dir);
+    files.extend(
+        ambient_config_files()
+            .into_iter()
+            .map(|path| root.join(path)),
+    );
     for (file, k, value) in config_entries(&listed.stdout, &root) {
         let is_include =
             k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path"));
@@ -488,12 +492,16 @@ fn ambient_config_files() -> Vec<PathBuf> {
     match git_env("GIT_CONFIG_GLOBAL") {
         Some(g) => out.push(PathBuf::from(g)),
         None => {
-            if let Some(home) = git_env("HOME") {
-                out.push(PathBuf::from(&home).join(".gitconfig"));
-                match git_env("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
-                    Some(x) => out.push(PathBuf::from(x).join("git/config")),
-                    None => out.push(PathBuf::from(&home).join(".config/git/config")),
-                }
+            let home = git_env("HOME").map(PathBuf::from);
+            if let Some(home) = &home {
+                out.push(home.join(".gitconfig"));
+            }
+            let xdg = git_env("XDG_CONFIG_HOME")
+                .filter(|x| !x.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(".config")));
+            if let Some(xdg) = xdg {
+                out.push(xdg.join("git/config"));
             }
         }
     }
@@ -1096,19 +1104,25 @@ mod tests {
     #[test]
     #[parallel(loom_config_env)]
     fn a_global_config_created_later_is_seen() {
-        let tree = checkout(true);
-        let root = main_of(tree.path());
-        let global = tree.path().join("absent.gitconfig");
-        set_test_git_env(&[
-            ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-        ]);
         let _iso = Isolated;
-        assert_eq!(origin_url(&root).as_deref(), Some(URL));
+        for relative in [false, true] {
+            let tree = checkout(true);
+            let root = main_of(tree.path());
+            let sub = root.join("nested");
+            std::fs::create_dir(&sub).unwrap();
+            let filename = Path::new("absent.gitconfig");
+            let global = root.join(filename);
+            let setting = if relative { filename } else { &global };
+            set_test_git_env(&[
+                ("GIT_CONFIG_GLOBAL", setting.to_str().unwrap()),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ]);
+            assert_eq!(origin_url(&sub).as_deref(), Some(URL));
 
-        std::fs::write(&global, instead_of("git@github.com:g/", "https://github.com/acme/"))
-            .unwrap();
-        assert_eq!(origin_url(&root).as_deref(), Some("git@github.com:g/app.git"));
+            std::fs::write(&global, instead_of("git@github.com:g/", "https://github.com/acme/"))
+                .unwrap();
+            assert_eq!(origin_url(&sub).as_deref(), Some("git@github.com:g/app.git"));
+        }
     }
 
     /// Finding 2: a nearer checkout appearing between the lookup directory
