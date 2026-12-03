@@ -118,7 +118,7 @@ pub fn host_broker_required_target_with(
         .into_iter()
         .find(|r| r.name == "origin")?
         .nwo;
-    let route = resolve_with(root, &target, registered);
+    let route = resolve_declaring(root, &target, registered, None);
     (route.route() == "command" || route.refusal == Some(Refusal::BrokerMissing))
         .then(|| target.to_ascii_lowercase())
 }
