@@ -143,11 +143,35 @@ jobs:
           # glob covers the class so the next `include_str!` cannot reopen
           # the gap.
           - 'defaults/**'
+          # Test-only `include_str!` targets outside the two trees above
+          # (#16340); the comment over each entry names its include site. All
+          # of them join `backend`, none is left out as an accepted gap: each
+          # is a compile-time input of a `loom-daemon` test target, which the
+          # `scripts` group's jobs do not build, and the gap's failure mode is
+          # a red main (#7808, #14301).
+          # loom-daemon/tests/issue_effort_artifacts.rs
           - '.github/labels.yml'
+          # loom-daemon/tests/common/hub_image.rs, pulled into every
+          # Docker-backed integration test (`mod common;` / `mod hub_image;`)
+          - '.github/ci-images.txt'
+          # loom-daemon/src/runtime_preference/excluded_role_tests.rs
+          - '.loom/config.json'
+          # loom-daemon/src/init/credential_class_tests.rs, for both installers
+          - 'install.sh'
+          - 'scripts/install-loom.sh'
+          # loom-daemon/src/init/hook_wiring.rs, #[cfg(test)]
+          - 'scripts/install/provision-hooks.sh'
+          # loom-daemon/src/install_compat_harness/tests.rs
+          - 'scripts/check-daemon-subcommand-versions.sh'
           - 'Cargo.toml'
           - 'Cargo.lock'
           - 'rust-toolchain.toml'
           - '.config/nextest.toml'
+          # An input to every cargo invocation in this workflow (`rustflags`
+          # for all targets, the aarch64-apple-darwin runner, `[env]`) and
+          # `include_str!`-ed by loom-daemon/tests/agent_gh_front.rs. In no
+          # group before #16340: a config-only PR ran no Rust job on the PR.
+          - '.cargo/config.toml'
           - '.github/workflows/ci.yml'
           # Native workflow_identity_tests also read the release guards.
           - '.github/workflows/release.yml'
