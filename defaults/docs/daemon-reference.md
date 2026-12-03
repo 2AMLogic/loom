@@ -13809,9 +13809,13 @@ loom-daemon restart --abort-drain                 # cancel an in-progress drain,
     on the host (for example, `1073741824` for 1 GiB). The daemon reads the
     setting at startup. An omitted or zero threshold disables RSS restarts.
     On each update tick (`autonomous.autoUpdate.intervalSecs`, default 900 s),
-    a local reading strictly above the threshold requests a supervised restart
-    onto the running version. This works with telemetry export and release
-    updates disabled. A missing sample skips the request. An active drain keeps
+    a local reading strictly above the threshold requests a supervised restart.
+    If the tick selects an upgrade for the fleet floor or a workspace, that
+    upgrade also relieves memory pressure in one restart. Otherwise, when no
+    roll is due, the daemon restarts onto the running version. A standalone
+    host with release checks disabled samples RSS without looking up releases.
+    The check works with telemetry export disabled. A missing sample skips the
+    RSS request. An active drain keeps
     its deadline and exit intent. Leave the threshold disabled when observing
     memory growth over the lifetime of one daemon PID.
   - **What it does (H4).** It sets the same dispatch-pause flag, with origin

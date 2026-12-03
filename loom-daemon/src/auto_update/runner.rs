@@ -491,13 +491,27 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     let is_idle = idle.is_some();
     state.freshness.set_tuning(tuning.freshness, started_at);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(summary) = rss_restart_tick(state, status, probe, trigger, tuning) {
-            return summary;
-        }
-        match idle {
+        let mut summary = match idle {
             Some(note) => idle_tick(state, status, note),
             None => run_tick(state, status, probe, trigger, tuning.settle, tuning.defer_deadline),
+        };
+        // A version or config roll already supplies the supervised restart.
+        // Only a tick that would otherwise skip or defer needs its own RSS roll.
+        let restart = match summary.decision {
+            TickDecisionKind::Skip | TickDecisionKind::Defer | TickDecisionKind::StaleRepo => {
+                request_rss_restart(state, probe, trigger, tuning)
+            }
+            _ => None,
+        };
+        if let Some(note) = restart {
+            summary.decision = TickDecisionKind::RssRestart;
+            summary.roll_armed = true;
+            summary.note = format!("{note}. {}", summary.note);
+            let mut snapshot = status.snapshot();
+            snapshot.note = Some(summary.note.clone());
+            status.publish(snapshot);
         }
+        summary
     }));
     let mut summary = result.unwrap_or_else(|payload| {
         let note = format!(
@@ -534,15 +548,14 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     summary
 }
 
-/// Check before any release lookup. The pause path arbitrates a concurrent drain
-/// and refuses an unsupervised restart. A refusal leaves ordinary update checks running.
-fn rss_restart_tick(
+/// Request a same-version restart when RSS alone calls for one. The pause path
+/// arbitrates a concurrent drain and refuses an unsupervised restart.
+fn request_rss_restart(
     state: &AutoUpdateState,
-    status: &AutoUpdateStatus,
     probe: &impl AutoUpdateProbe,
     trigger: &impl RollTrigger,
     tuning: &TickTuning,
-) -> Option<TickSummary> {
+) -> Option<String> {
     let threshold = tuning.restart_above_rss_bytes?;
     if trigger.roll_in_progress() {
         return None;
@@ -556,11 +569,7 @@ fn rss_restart_tick(
     let note =
         format!("daemon RSS {rss} bytes exceeds {threshold} bytes; requested a supervised restart");
     log::warn!("auto_update: {note}");
-    let unchecked = ArtifactResolution::Unresolved("not checked".to_string());
-    status.publish(state.snapshot(true, Utc::now(), note.clone(), &unchecked));
-    let mut summary = TickSummary::new(None);
-    summary.roll_armed = true;
-    Some(summary.finish(TickDecisionKind::RssRestart, note, &unchecked, None))
+    Some(note)
 }
 
 /// A tick that checks nothing (#10954, [`loop_mode::idle_reason`]): no

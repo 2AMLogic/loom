@@ -502,9 +502,11 @@ fn running_plus(by: u64) -> String {
 fn floor_only_tick(
     feed: &FloorFeed,
     artifact: ArtifactResolution,
+    restart_above_rss_bytes: Option<u64>,
 ) -> (TickSummary, Vec<RollTarget>, usize) {
     let dir = tempfile::tempdir().unwrap();
     let mut probe = ScriptedProbe::new(artifact);
+    probe.rss = Some(101);
     let resolves = probe.resolves.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let trigger = Trigger {
@@ -513,6 +515,7 @@ fn floor_only_tick(
     };
     let tune = TickTuning {
         chase_enabled: false,
+        restart_above_rss_bytes,
         ..tuning(Duration::from_secs(900), Duration::from_secs(600))
     };
     let status = AutoUpdateStatus::new(true);
@@ -533,15 +536,21 @@ fn set_floor(version: &str) -> FloorFeed {
 fn a_fleet_host_with_autoupdate_off_below_the_floor_rolls_on_that_tick() {
     let running = env!("CARGO_PKG_VERSION");
     // The newest release (with its assets) is above the floor: it is the target.
-    let (summary, arms, _) =
-        floor_only_tick(&set_floor(&running_plus(1)), newer(&running_plus(2), running));
-    assert_eq!(summary.decision, TickDecisionKind::Fetch, "{}", summary.note);
-    assert!(summary.roll_armed, "{}", summary.note);
-    let [target] = arms.as_slice() else {
-        panic!("one trigger_pause_roll, got {arms:?}");
-    };
-    assert_eq!(target.source, pause_manifest::TargetSource::Floor);
-    assert_eq!(target.to_version.as_deref(), Some(running_plus(2).as_str()));
+    for threshold in [None, Some(100)] {
+        let (summary, arms, resolves) = floor_only_tick(
+            &set_floor(&running_plus(1)),
+            newer(&running_plus(2), running),
+            threshold,
+        );
+        assert_eq!(summary.decision, TickDecisionKind::Fetch, "{}", summary.note);
+        assert!(summary.roll_armed, "{}", summary.note);
+        let [target] = arms.as_slice() else {
+            panic!("one trigger_pause_roll, got {arms:?}");
+        };
+        assert_eq!(target.source, pause_manifest::TargetSource::Floor);
+        assert_eq!(target.to_version.as_deref(), Some(running_plus(2).as_str()));
+        assert_eq!(resolves, 1);
+    }
 }
 
 #[test]
@@ -551,7 +560,7 @@ fn a_fleet_host_with_autoupdate_off_at_the_floor_ignores_a_newer_release() {
     // the running version).
     for floor in [running, "0.1.0"] {
         let (summary, arms, _) =
-            floor_only_tick(&set_floor(floor), newer(&running_plus(3), running));
+            floor_only_tick(&set_floor(floor), newer(&running_plus(3), running), None);
         assert_eq!(summary.decision, TickDecisionKind::Skip, "{}", summary.note);
         assert!(!summary.roll_armed);
         assert!(arms.is_empty(), "{arms:?}");
@@ -562,7 +571,8 @@ fn a_fleet_host_with_autoupdate_off_at_the_floor_ignores_a_newer_release() {
 fn a_fleet_host_with_autoupdate_off_and_an_unknown_floor_does_nothing() {
     let running = env!("CARGO_PKG_VERSION");
     let unknown = crate::fleet_sync::FloorKnowledge::Unknown("no pass yet".to_string());
-    let (summary, arms, _) = floor_only_tick(&feed(unknown).0, newer(&running_plus(3), running));
+    let (summary, arms, _) =
+        floor_only_tick(&feed(unknown).0, newer(&running_plus(3), running), None);
     assert!(!summary.roll_armed, "{}", summary.note);
     assert!(arms.is_empty(), "{arms:?}");
     assert!(summary.note.contains("not known"), "{}", summary.note);
@@ -576,12 +586,18 @@ fn a_fleet_host_with_autoupdate_off_rolls_for_a_workspace_that_needs_a_newer_dae
         version: running_plus(1),
         workspace: "acme/app".to_string(),
     });
-    let (summary, arms, _) = floor_only_tick(&feed, newer(&running_plus(2), running));
-    assert!(summary.roll_armed, "{}", summary.note);
-    let [target] = arms.as_slice() else {
-        panic!("one trigger_pause_roll, got {arms:?}");
-    };
-    assert_eq!(target.source, pause_manifest::TargetSource::RepoAhead);
+    for threshold in [None, Some(100)] {
+        let (summary, arms, resolves) =
+            floor_only_tick(&feed, newer(&running_plus(2), running), threshold);
+        assert_eq!(summary.decision, TickDecisionKind::Fetch, "{}", summary.note);
+        assert!(summary.roll_armed, "{}", summary.note);
+        let [target] = arms.as_slice() else {
+            panic!("one trigger_pause_roll, got {arms:?}");
+        };
+        assert_eq!(target.source, pause_manifest::TargetSource::RepoAhead);
+        assert_eq!(target.to_version.as_deref(), Some(running_plus(2).as_str()));
+        assert_eq!(resolves, 1);
+    }
 }
 
 /// A host with no fleet store and autoUpdate off spawns no loop at all
@@ -593,7 +609,8 @@ fn a_non_fleet_host_with_autoupdate_off_never_rolls() {
     let mode = loop_mode::LoopMode::decide(&crate::fleet_sync::FloorKnowledge::NoStore, false);
     assert!(!mode.spawns());
 
-    let (summary, arms, resolves) = floor_only_tick(&no_store(), newer(&running_plus(3), running));
+    let (summary, arms, resolves) =
+        floor_only_tick(&no_store(), newer(&running_plus(3), running), None);
     assert_eq!(summary.decision, TickDecisionKind::Skip);
     assert!(!summary.roll_armed);
     assert!(arms.is_empty(), "{arms:?}");
@@ -791,6 +808,21 @@ mod host_observation {
 }
 
 #[test]
+fn rss_restart_keeps_the_running_version_when_no_release_meets_the_floor() {
+    let running = env!("CARGO_PKG_VERSION");
+    let (summary, arms, resolves) =
+        floor_only_tick(&set_floor(&running_plus(2)), newer(&running_plus(1), running), Some(100));
+    assert_eq!(summary.decision, TickDecisionKind::RssRestart, "{}", summary.note);
+    assert!(summary.floor_stall.is_some(), "{}", summary.note);
+    let [target] = arms.as_slice() else {
+        panic!("one trigger_pause_roll, got {arms:?}");
+    };
+    assert_eq!(target.source, pause_manifest::TargetSource::RssRestart);
+    assert_eq!(target.to_version.as_deref(), Some(running));
+    assert_eq!(resolves, 1);
+}
+
+#[test]
 fn rss_restart_runs_without_version_updates() {
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path().join(".loom");
@@ -843,28 +875,27 @@ fn rss_restart_respects_the_threshold_and_active_drains() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let state = state(&dir);
+    let mut state = state(&dir);
     let status = AutoUpdateStatus::new(true);
+    let floor = no_store();
     let mut probe = ScriptedProbe::new(newer("1.1.0", "1.0.0"));
     let mut tune = tuning(Duration::from_secs(30), NOW);
+    tune.chase_enabled = false;
+    let mut tick = |rss, threshold, trigger: &TestSupervisor| {
+        probe.rss = rss;
+        tune.restart_above_rss_bytes = threshold;
+        guarded_tick(&mut state, &status, &mut probe, trigger, &tune, &floor)
+    };
     let supervisor = TestSupervisor::default();
-    probe.rss = Some(101);
-    assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
-    tune.restart_above_rss_bytes = Some(100);
+    assert!(!tick(Some(101), None, &supervisor).roll_armed);
     for sample in [None, Some(99), Some(100)] {
-        probe.rss = sample;
-        assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
+        assert!(!tick(sample, Some(100), &supervisor).roll_armed);
     }
     assert!(!supervisor.drain.is_draining());
 
-    probe.rss = Some(101);
-    assert!(
-        rss_restart_tick(&state, &status, &probe, &supervisor, &tune)
-            .unwrap()
-            .roll_armed
-    );
+    assert!(tick(Some(101), Some(100), &supervisor).roll_armed);
     let deadline = supervisor.drain.snapshot().deadline;
-    assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
+    assert!(!tick(Some(101), Some(100), &supervisor).roll_armed);
     assert_eq!(supervisor.starts.load(Ordering::SeqCst), 1);
     assert_eq!(supervisor.drain.snapshot().deadline, deadline);
 
@@ -875,7 +906,7 @@ fn rss_restart_respects_the_threshold_and_active_drains() {
             .begin(Duration::from_secs(90), true, then_exit);
         let generation = operator.drain.generation();
         let before = operator.drain.snapshot();
-        assert!(rss_restart_tick(&state, &status, &probe, &operator, &tune).is_none());
+        assert!(!tick(Some(101), Some(100), &operator).roll_armed);
         let after = operator.drain.snapshot();
         assert_eq!(operator.starts.load(Ordering::SeqCst), 0);
         assert_eq!(operator.drain.generation(), generation);
