@@ -123,10 +123,69 @@ fn guide_conflict_work_finder(
     }))
 }
 
+/// Whether `body` carries only dated role-authored reason-only park record(s)
+/// eligible for direct Doctor conflict routing (#14810).
+///
+/// Mirrors `defaults/docs/park-record.md`'s `pr_has_reason_only_park`: every
+/// record must name no blocker, be authored by `judge`/`doctor`/`curator`/
+/// `guide`, carry an `at=` timestamp, not be `--transient`, and state a
+/// non-empty reason that is not a machine `ci-gate` park; the body must also
+/// carry no capability marker or operator decision block.
+#[must_use]
+pub(crate) fn is_reason_only_conflict_park(body: &str) -> bool {
+    let records = crate::park_record::parse(body);
+    if records.is_empty() {
+        return false;
+    }
+    let all_role_reason_only = records.iter().all(|r| {
+        r.blocker.is_none()
+            && matches!(r.by.as_deref(), Some("judge" | "doctor" | "curator" | "guide"))
+            && r.at.as_deref().is_some_and(|a| !a.trim().is_empty())
+            && r.transient.is_none()
+            && r.reason.as_deref().is_some_and(|x| {
+                !x.trim().is_empty() && !x.to_ascii_lowercase().contains("ci-gate")
+            })
+    });
+    if !all_role_reason_only {
+        return false;
+    }
+    let caps = crate::capability::extract_capability_markers(body);
+    caps.required.is_empty()
+        && caps.unknown.is_empty()
+        && !crate::operator_decision::render::has_decision_block(body)
+}
+
 #[cfg(test)]
 mod guide_conflict_policy_tests {
-    use super::guide_conflict_work_finder;
+    use super::{guide_conflict_work_finder, is_reason_only_conflict_park};
     use serde_json::json;
+
+    #[test]
+    fn reason_only_conflict_park_matches_role_parks_and_refuses_holds() {
+        assert!(is_reason_only_conflict_park(
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"Actions logs 401\" -->"
+        ));
+        assert!(is_reason_only_conflict_park(
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"first\" -->\n\
+             <!-- loom:park Blocked by: (unstated) by=doctor at=2026-10-30T07:03:17Z reason=\"second\" -->"
+        ));
+        for refused in [
+            "",
+            "<!-- loom:park Blocked by: #520 by=doctor at=2026-10-29T22:50:42Z reason=\"named\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=human at=2026-10-29T22:50:42Z reason=\"wait\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=champion at=2026-10-29T22:50:42Z reason=\"merge-risk\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=sweep at=2026-10-29T22:50:42Z reason=\"doctor cycle exhausted\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge reason=\"undated\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"ci-gate\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z transient=capacity:batch attempt=1 until=2026-10-30T00:00:00Z reason=\"capacity\" -->",
+            "<!-- loom:capability=host-sudo -->\n<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"missing cap\" -->",
+            "<!-- loom:operator-decision:start -->\n<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"decision\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"first\" -->\n\
+             <!-- loom:park Blocked by: (unstated) by=human at=2026-10-30T07:03:17Z reason=\"hold\" -->",
+        ] {
+            assert!(!is_reason_only_conflict_park(refused), "must refuse: {refused}");
+        }
+    }
 
     #[test]
     fn guide_conflict_policy_preserves_explicit_role_opt_out_and_step_switch() {
