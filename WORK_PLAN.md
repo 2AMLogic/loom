@@ -7,23 +7,57 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-01T04:42:40Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T19:09:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#15101**: fix: refuse writer seat jobs before lease when no writer is published *(held: champion merge-risk hold)*
+- **#14384**: fix: require native ownership before handing a fresh worktree to a Builder *(held: champion merge-risk hold)*
 - **#16121**: fix: stamp loom_source_remote in canonical form at install time *(held: champion merge-risk hold)*
-- **#16133**: fix: admit double-quoted bare variables in the post-verdict.sh heredoc opener *(held: champion merge-risk hold)*
-- **#16135**: refactor: consolidate git rev-parse --git-common-dir onto git_utils helpers *(held: champion merge-risk hold)*
-- **#16169**: fix: match spaced parens and any separator-free name in rm-scope function headers *(held: champion merge-risk hold)*
-- **#16181**: fix: record withheld-title closed issues as redacted WORK_LOG rows *(held: champion merge-risk hold)*
+- **#16192**: fix: replace bash-4-only ${var,,} in sync-labels and staleness guard *(held: champion merge-risk hold)*
+- **#16294**: feat(telemetry): launcher-drawn Claude seat on the preflight span *(held: champion merge-risk hold)*
+- **#16297**: fix: make the guard's awk and the shell suites macOS-portable *(held: champion merge-risk hold)*
+- **#16310**: fix(guard): walk command text by split() arrays and fail closed on a silent masker awk *(held: champion merge-risk hold)*
+- **#16327**: ci: notify once per failure streak when version bump fails *(held: champion merge-risk hold)*
+- **#16328**: ci: note why the release decode step is not a duplicate of ci.yml's otlp-collector job *(held: champion critical-file hold)*
+- **#16342**: feat(ci): add workflow pruning superseded rust-cache generations *(held: champion merge-risk hold)*
+- **#16344**: fix: prove labels.yml and .gitignore as the resync's own rewrites in the waiver *(held: champion merge-risk hold)*
+- **#16349**: ci: partition Rust Unit Tests three ways instead of five *(held: champion critical-file hold)*
+- **#16355**: ci: gate lint, macOS check and OTLP on a rust-only path group *(held: champion merge-risk hold)*
+- **#16356**: ci: run the OTLP collector test inside backend-tests and release-build *(held: champion critical-file hold)*
+- **#16361**: ci: add .cargo/config.toml and six test-only include_str! targets to the backend paths-filter *(held: champion critical-file hold)*
+- **#16366**: fix(guard): carry rm-scope attribution across function-body statements and plain groups *(held: champion merge-risk hold)*
+- **#16367**: fix: break an aged unreadable worktree-add lock only under the break guard *(held: champion merge-risk hold)*
+- **#16369**: fix: read a symlinked upstream entry through to its target in the resync waiver proof *(held: champion merge-risk hold)*
+- **#16378**: fix(guard): rebind fn_tok on redefinition and record the enclosing body cd for a nested definition *(held: champion merge-risk hold)*
+- **#16380**: fix(guard): deny masker-failed when a generic-guard awk pass fails *(held: champion merge-risk hold)*
+- **#16386**: fix: extend jq reserved-word guard to YAML and rename ci-daily's $label *(held: champion critical-file hold)*
+- **#16388**: fix: gate the primary-checkout mutation guard on LOOM_WORKSPACE so role-runner steps are covered *(held: champion merge-risk hold)*
+- **#16400**: fix: prove .loom dated guides as re-renders in the resync waiver *(held: champion merge-risk hold)*
+- **#16411**: fix(install): never delete through symlinked managed directories *(held: champion merge-risk hold)*
+- **#16416**: feat: rotate the per-host OpenCode session store into a verified archive *(held: champion merge-risk hold)*
+- **#16417**: fix: never write through symlinked managed dirs in init or resync *(held: champion merge-risk hold)*
+- **#16418**: fix(champion): word-bound the workflow_run capability regex *(held: champion merge-risk hold)*
+- **#16419**: fix: deny on a dangling .loom/hooks link and move hook logs to the consumer root *(held: champion merge-risk hold)*
+- **#16421**: fix: resolve the project root from LOOM_PROJECT_ROOT or the cwd, never from the script's location *(held: champion merge-risk hold)*
+- **#16426**: refactor: drop install date and link rebase from .loom guides *(held: champion merge-risk hold)*
+- **#16435**: docs: document the out-of-band:none whole-item AC exemption *(held: champion merge-risk hold)*
+- **#16460**: fix(guard): forward-port peer-worktree and opaque-heredoc denies into the generic guard *(held: champion merge-risk hold)*
+- **#16465**: refactor: drop unused TrustPolicy::sources_consulted and admins_state *(held: champion merge-risk hold)*
+- **#16471**: fix(tokens_pool): name the host-sandbox-blocked Codex seat in the no-healthy error *(held: champion merge-risk hold)*
+- **#16479**: fix: override ws to ^8.23.0 in webapp quickstart to clear npm audit *(held: champion critical-file hold)*
+- **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip *(held: champion merge-risk hold)*
+- **#16489**: fix: port the primary-checkout guard and four suites to BSD userland *(held: champion merge-risk hold)*
+- **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes *(held: champion merge-risk hold)*
+- **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login *(held: champion merge-risk hold)*
+- **#16508**: fix: verify dispatcher identity before deferring merge cleanup *(held: champion merge-risk hold)*
+- **#16536**: chore: move rusqlite functions/limits features to dev-dependencies *(held: champion critical-file hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#16140**: Stale .loom/.judge-N-started marker is not gitignored and makes check-main-clean exit 3 for every role on the host
+_None._
 
 ## Important
 
@@ -32,27 +66,26 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(held)*
 - **#12909**: ci_telemetry: 2amlogic owner discovery times out every cycle since Oct 17 (no loom-ui CI facts; 478 consecutive failures) *(held)*
 - **#12993**: Shadow evaluation of the new Champion (2026-10-20): 1/95 holds cleared — ranked remaining causes + fixtures *(held)*
-- **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans
+- **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans *(held)*
 - **#14566**: Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row *(held)*
 - **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(held)*
-- **#16127**: canonicalize_source_remote fails open to the clone's stale origin, re-introducing cross-host loom_source_remote churn
-- **#16137**: Builder still draws tracker-marker issues: forge check-claim has no tracker leg and the finding-work listing is label-only (#13244 closed the daemon path only)
-- **#16140**: Stale .loom/.judge-N-started marker is not gitignored and makes check-main-clean exit 3 for every role on the host
-- **#16145**: Codex seat workspaces: evict private clones a seat has not used recently
-- **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join
-- **#16149**: Usage spans for Z.ai models carry no price or plan-credit estimate, and llm.billing is inconsistent for glm-5.4
-- **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode
+- **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(held)*
+- **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(held)*
 - **#16156**: agy runtime: a write-capable worker (worktree isolation, Loom control, role completion) so Antigravity can run Builder and Judge *(held)*
-- **#16163**: A sandbox-unavailable Judge step still writes a no-verdict record, holding the PR for the seat's fault
+- **#16159**: agy: role completion, live Builder/Judge verification, then lift the roleDraw restriction *(held)*
+- **#16270**: Contain every role run in a per-step scope with a memory ceiling: an uncontained OpenCode process froze two hosts (2026-12-01) *(held)*
+- **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude
+- **#16276**: OpenCode Builder processes grew to 17 and 26 GiB within minutes on loom-crew-1 (2026-12-01): find the cause; shared opencode.db is 10 to 21 GB *(held)*
+- **#16371**: A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch
+- **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
+- **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#15828**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
-- **#16032**: operator-decision resolve: a trusted client that shows a prepared slate and signs the attestation (#15384 slice 2)
-- **#16140**: Stale .loom/.judge-N-started marker is not gitignored and makes check-main-clean exit 3 for every role on the host
-- **#16145**: Codex seat workspaces: evict private clones a seat has not used recently
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -65,43 +98,63 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 
 Issues currently being built (`loom:building`).
 
-- **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans
 - **#14376**: Refuse a peer-owned claim before handing a new worktree to a Builder
-- **#14936**: Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing
 - **#15033**: Remove 7 superseded pub functions (and GraphqlReading) in loom-daemon kept alive only by self-tests
-- **#15246**: rm-scope guard: function-definition header still fails open for 'name ( )' spacing and non-allowlisted bash function names
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied
-- **#15463**: rm-scope: brace-bodied function admits a relative rm operand that its top-level twin denies
-- **#15490**: Docs: SANDBOX_UNAVAILABLE no longer leaves effective Codex account health untouched for sweep steps
 - **#15583**: Consolidate duplicate gh argv and gh api parsers in gh_invocation onto route::split_with and api_request
 - **#15652**: Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
-- **#15824**: Consolidate duplicated Codex provider-health feedback between sweep_registry and role_runner
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR
-- **#16098**: Primary-checkout guard: the judge.md verdict spelling with "$REVIEW_STARTED" is still denied (follow-up to #15504)
+- **#15975**: Telemetry: llm.account on loom.runtime.preflight for an unpinned Claude launch
 - **#16118**: resync: loom_source_remote still churns per host (scp form + stale owner) on the native resync path
-- **#16124**: Consolidate 13 duplicated git rev-parse --git-common-dir helpers in loom-daemon into git_utils
-- **#16127**: canonicalize_source_remote fails open to the clone's stale origin, re-introducing cross-host loom_source_remote churn
-- **#16129**: Three more role-log readers run past the next tick's header (failure detail, hook_denied, toolless_launch)
-- **#16131**: Resync waiver: upstream_path map lacks the top-level .claude/.github/.loom single-file surfaces, so every resync touching .claude/README.md or .claude/settings.json is held
-- **#16132**: resync: the #15745 installed_files extension writes manifest entries for paths on .loom-retired.list (8 phantom entries in one v0.20.59 resync)
-- **#16137**: Builder still draws tracker-marker issues: forge check-claim has no tracker leg and the finding-work listing is label-only (#13244 closed the daemon path only)
-- **#16138**: Guard: pcm_blank() is quadratic in a single-line substitution body (20KB+ adds seconds to the PreToolUse Bash hook)
-- **#16139**: Resync opens a PR on a stale version branch after a non-fast-forward push
-- **#16142**: Resync waiver: carve out installer-written .claude/settings.json hook-wiring diffs
-- **#16143**: bug(ratification-lane): bound_verdict drops the review past MAX_VERDICT_CHARS (4000) — a long key review posts partial, with no split, no refusal and no stored copy
+- **#16144**: merge-pr.sh --release-hold merges a long-held PR on checks that predate main's movement: two consumer mains went red on 2026-11-30
 - **#16146**: defaults/scripts: three live ${var,,} expansions are bash-4-only, violating the bash 3.2 target (#7749)
-- **#16147**: render_plan_body: PRs Awaiting Review is search-backed, so a PR missing from GitHub's search index silently vanishes from the plan and its count
-- **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join
-- **#16149**: Usage spans for Z.ai models carry no price or plan-credit estimate, and llm.billing is inconsistent for glm-5.4
-- **#16151**: Guide: WORK_LOG drops the whole row when a closed issue's title is unsafe to publish, so the omission never terminates
-- **#16155**: Share per-seat directory, mount-overlap, lifecycle, and pre-exec binding helpers between Claude and OpenCode seats
-- **#16157**: agy: live-verify path-scoped writes, MCP enforcement and sandbox on the pinned build (verdict for the write-capable worker)
-- **#16161**: fleet drain prints a 'repo:remote --down <ssh-host>' teardown command that no longer exists (/repo:remote removed in Repo Skills 0.27.0)
-- **#16162**: Suppress or attribute loom:issue label writes onto tracker-marker issues (split from #16137)
-- **#16163**: A sandbox-unavailable Judge step still writes a no-verdict record, holding the PR for the seat's fault
 - **#16165**: pricing card: agy effort-variant model ids (gemini-4-neon-medium) are unpriced, so a usage row carrying the variant gets no USD estimate
-- **#16167**: observability: pick.decision chunk count scales with the draw pool per role tick and invoke github is one span per forge call — bound the sustained OTLP queue load
+- **#16172**: ci-daily macOS leg: 4 shell suites fail on macos-latest only (keeps #15828 open)
+- **#16191**: rm-scope: multi-statement function bodies, `&>` after a body, and a plain brace group still admit a relative rm their top-level twin denies
+- **#16249**: Remove TrustPolicy::sources_consulted: no production caller
+- **#16267**: awk forward-compat: guard-loom-workflow.sh answers nothing for 52 cases, and the 100 KB pcm row is quadratic, under the one-true-awk 20261106 (green on Apple's awk today)
+- **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude
+- **#16312**: worktree-add lock: unreadable-owner recovery skips break guard (two-waiter read-then-remove race, #15836/#15838 follow-up)
+- **#16314**: CI compiles the Rust test binaries five times per run: build once and share, or reduce the legs
+- **#16315**: OTLP collector test does its own release-profile compile on every PR: reuse a build that already exists
+- **#16316**: 38% of full PR runs touch no Rust but run clippy, the macOS check and the OTLP job: split the backend path group
+- **#16318**: release.yml repeats 'Decode released binary telemetry' that the gating CI run already ran on the same commit
+- **#16319**: Rust cache is over the 10 GB cap and about 60% stale generations
+- **#16320**: Version Bump on Merge failed 47 times on 2026-11-30: find the cause
+- **#16325**: Resync waiver fails closed on .github/labels.yml and .gitignore — files resync-installed.sh writes itself
+- **#16331**: Guard hooks: the shared ERR trap still exits 0 with no decision on any non-awk internal error
+- **#16338**: Resync waiver holds on every changed symlinked role: it compares the installed file to the symlink blob, not the symlink's target
+- **#16340**: ci: .cargo/config.toml is in no PR path group, and six test-only include_str! targets sit outside backend
+- **#16365**: rm-scope: fn_tok replay misjudges a nested definition after a body cd (false allow) and a redefined function (false deny)
+- **#16368**: Resync waiver holds on .loom/AGENTS.md: the strict proof has no upstream counterpart for it
+- **#16371**: A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch
+- **#16376**: Rotate the per-host OpenCode database: 12.8 GB after three days, 88% is message.updated event snapshots, nothing prunes it
+- **#16382**: jq reserved-word --arg guard only scans *.sh, missing inline jq in workflow YAML
+- **#16390**: Linked install mode: init and resync must not write through directory symlinks
+- **#16391**: Linked install mode: uninstall, stale sweep and verify-install must not delete through symlinks
+- **#16394**: Linked install mode: hook logs outside the install and fail-closed on dangling hooks link
+- **#16396**: Linked install mode: move consumer files out of .loom/hooks and managed dirs
+- **#16397**: Linked install mode: repo-root resolution independent of script location
+- **#16398**: Linked install mode: make rendered .loom/CLAUDE.md and AGENTS.md install-independent
+- **#16404**: Document the whole-item `out-of-band: none` exemption in champion-pr-merge.md Step 4
+- **#16412**: Champion treats the read-only `.workflow_runs[]` API field as a privileged workflow trigger
+- **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
+- **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source
+- **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
+- **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
+- **#16473**: [ci-daily] Supply Chain
+- **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping)
+- **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
+- **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup
+- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter
+- **#16533**: Scope rusqlite functions and limits to loom-daemon tests
+- **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope)
+- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC)
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
+- **#16541**: Share is_launch_log_path between pi_usage and agy_usage via launch_record
 
 ## PRs Awaiting Review
 
@@ -111,29 +164,55 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16174**: fix: print provider-neutral teardown guidance in fleet drain
-- **#16176**: fix: derive the Guide work plan's review list from the open-PR inventory, not a labelled query
-- **#16178**: fix: post long ratification-lane reviews in parts instead of truncating
-- **#16180**: fix: admit the single-file resync surfaces to the strict waiver proof
-- **#16183**: docs(agy): record the 1.5.18 write-capable policy verdict
-- **#16184**: fix(resync): preserve tracked loom_source_remote on no-answer lookup
-- **#16185**: perf: make substitution blanking and trim linear in checkout guard
-- **#16186**: fix: reap a sandbox-unavailable step's PR lease with its own reason, not exited
-- **#16187**: fix(fleet-sync): open a resync PR for a retained branch only when it contains the current base
+- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof
+- **#16545**: refactor: share is_launch_log_path via launch_record
+- **#16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957
-- **#14384**: fix: require native ownership before handing a fresh worktree to a Builder — closes #14376
-- **#15101**: fix: refuse writer seat jobs before lease when no writer is published — closes #14936 *(held: champion merge-risk hold)*
+- **#14384**: fix: require native ownership before handing a fresh worktree to a Builder — closes #14376 *(held: champion merge-risk hold)*
 - **#16121**: fix: stamp loom_source_remote in canonical form at install time — closes #16118 *(held: champion merge-risk hold)*
-- **#16133**: fix: admit double-quoted bare variables in the post-verdict.sh heredoc opener — closes #16098 *(held: champion merge-risk hold)*
-- **#16135**: refactor: consolidate git rev-parse --git-common-dir onto git_utils helpers — closes #16124 *(held: champion merge-risk hold)*
-- **#16169**: fix: match spaced parens and any separator-free name in rm-scope function headers — closes #15246 *(held: champion merge-risk hold)*
-- **#16175**: feat: name the launched model on role_attempt and dispatch_step spans — closes #16148
-- **#16181**: fix: record withheld-title closed issues as redacted WORK_LOG rows — closes #16151 *(held: champion merge-risk hold)*
+- **#16192**: fix: replace bash-4-only ${var,,} in sync-labels and staleness guard — closes #16146 *(held: champion merge-risk hold)*
+- **#16294**: feat(telemetry): launcher-drawn Claude seat on the preflight span — closes #15975 *(held: champion merge-risk hold)*
+- **#16297**: fix: make the guard's awk and the shell suites macOS-portable — closes #16172 *(held: champion merge-risk hold)*
+- **#16310**: fix(guard): walk command text by split() arrays and fail closed on a silent masker awk — closes #16267 *(held: champion merge-risk hold)*
+- **#16327**: ci: notify once per failure streak when version bump fails — closes #16320 *(held: champion merge-risk hold)*
+- **#16328**: ci: note why the release decode step is not a duplicate of ci.yml's otlp-collector job — closes #16318 *(held: champion critical-file hold)*
+- **#16342**: feat(ci): add workflow pruning superseded rust-cache generations — closes #16319 *(held: champion merge-risk hold)*
+- **#16344**: fix: prove labels.yml and .gitignore as the resync's own rewrites in the waiver — closes #16325 *(held: champion merge-risk hold)*
+- **#16349**: ci: partition Rust Unit Tests three ways instead of five — closes #16314 *(held: champion critical-file hold)*
+- **#16355**: ci: gate lint, macOS check and OTLP on a rust-only path group — closes #16316 *(held: champion merge-risk hold)*
+- **#16356**: ci: run the OTLP collector test inside backend-tests and release-build — closes #16315 *(held: champion critical-file hold)*
+- **#16361**: ci: add .cargo/config.toml and six test-only include_str! targets to the backend paths-filter — closes #16340 *(held: champion critical-file hold)*
+- **#16366**: fix(guard): carry rm-scope attribution across function-body statements and plain groups — closes #16191 *(held: champion merge-risk hold)*
+- **#16367**: fix: break an aged unreadable worktree-add lock only under the break guard — closes #16312 *(held: champion merge-risk hold)*
+- **#16369**: fix: read a symlinked upstream entry through to its target in the resync waiver proof — closes #16338 *(held: champion merge-risk hold)*
+- **#16378**: fix(guard): rebind fn_tok on redefinition and record the enclosing body cd for a nested definition — closes #16365 *(held: champion merge-risk hold)*
+- **#16380**: fix(guard): deny masker-failed when a generic-guard awk pass fails — closes #16331 *(held: champion merge-risk hold)*
+- **#16386**: fix: extend jq reserved-word guard to YAML and rename ci-daily's $label — closes #16382 *(held: champion critical-file hold)*
+- **#16388**: fix: gate the primary-checkout mutation guard on LOOM_WORKSPACE so role-runner steps are covered — closes #16371 *(held: champion merge-risk hold)*
+- **#16400**: fix: prove .loom dated guides as re-renders in the resync waiver — closes #16368 *(held: champion merge-risk hold)*
+- **#16411**: fix(install): never delete through symlinked managed directories — closes #16391 *(held: champion merge-risk hold)*
+- **#16416**: feat: rotate the per-host OpenCode session store into a verified archive — closes #16376 *(held: champion merge-risk hold)*
+- **#16417**: fix: never write through symlinked managed dirs in init or resync — closes #16390 *(held: champion merge-risk hold)*
+- **#16418**: fix(champion): word-bound the workflow_run capability regex — closes #16412 *(held: champion merge-risk hold)*
+- **#16419**: fix: deny on a dangling .loom/hooks link and move hook logs to the consumer root — closes #16394 *(held: champion merge-risk hold)*
+- **#16421**: fix: resolve the project root from LOOM_PROJECT_ROOT or the cwd, never from the script's location — closes #16397 *(held: champion merge-risk hold)*
+- **#16426**: refactor: drop install date and link rebase from .loom guides — closes #16398 *(held: champion merge-risk hold)*
+- **#16435**: docs: document the out-of-band:none whole-item AC exemption — closes #16404 *(held: champion merge-risk hold)*
+- **#16460**: fix(guard): forward-port peer-worktree and opaque-heredoc denies into the generic guard *(held: champion merge-risk hold)*
+- **#16465**: refactor: drop unused TrustPolicy::sources_consulted and admins_state — closes #16249 *(held: champion merge-risk hold)*
+- **#16471**: fix(tokens_pool): name the host-sandbox-blocked Codex seat in the no-healthy error — closes #16458 *(held: champion merge-risk hold)*
+- **#16479**: fix: override ws to ^8.23.0 in webapp quickstart to clear npm audit — closes #16473 *(held: champion critical-file hold)*
+- **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip — closes #16144 *(held: champion merge-risk hold)*
+- **#16489**: fix: port the primary-checkout guard and four suites to BSD userland *(held: champion merge-risk hold)*
+- **#16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes — closes #16482 *(held: champion merge-risk hold)*
+- **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login — closes #16486 *(held: champion merge-risk hold)*
+- **#16508**: fix: verify dispatcher identity before deferring merge cleanup — closes #16507 *(held: champion merge-risk hold)*
+- **#16536**: chore: move rusqlite functions/limits features to dev-dependencies — closes #16533 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -174,7 +253,7 @@ Issues carrying `loom:curated`.
 - **#13378**: Scope trust for github-actions[bot] to ci-daily tracker authorship instead of repo-wide trustedCommenters (alternative to #13340) *(curated)* *(held)*
 - **#13486**: Champion resync waiver: a byte-identical test under .loom/scripts/tests/ is not a merge-gate path — every release shipping test-champion-resync-waiver.sh holds all resync PRs *(curated)* *(held)*
 - **#13521**: Builder: ~11% of fleet sweeps still end without an outcome line after #13447 (worker-3 29%, worker-4 0%) *(curated)* *(held)*
-- **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans *(curated)*
+- **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans *(curated)* *(held)*
 - **#13590**: Observe convert_awaiting_revision_parks on a live Guide tick (#10936 follow-up) *(curated)* *(held)*
 - **#13640**: ci_telemetry: owner-kind probe users/2amlogic hangs 120s every cycle in the daemon (0.3s by hand) and a timeout never fails over — 2AMLogic CI dropped 20+ days *(curated)* *(held)*
 - **#13668**: Replay strict resync waiver on recent fasterhenry resync PRs (follow-up to #13665) *(curated)* *(held)*
@@ -208,57 +287,86 @@ Issues carrying `loom:curated`.
 - **#14859**: Live verification: stale loom:curating recovery after the #14816 reconciler rolls out (gf180-pll#753, klayout-tools#6731/#6845, fleet count) *(curated)* *(held)*
 - **#14884**: Session-only mode: publish the gateway relay profiles so attended hosts keep Worker access *(curated)* *(held)*
 - **#14935**: Fetch private-seat clones through the configured fleet Git read relay *(curated)* *(held)*
-- **#14936**: Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing *(curated)*
+- **#14936**: Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing *(curated)* *(held)*
 - **#14947**: Live baseline: record one real off-tick seat-reclaim walk (per-seat elapsed and outcome) *(curated)* *(held)*
 - **#14952**: Per-ticket agent scratch roots on /Volumes/Stripe are never cleaned up (~300 new dirs/day, volume fills) *(curated)* *(held)*
 - **#15054**: Live verification: private-seat /tmp stays flat with caches on /workspace/cache (AC from #14929) *(curated)* *(held)*
 - **#15070**: Gitea qualification: record the numbered Judge/Doctor gate outcomes (#14939 AC4) *(curated)* *(held)*
 - **#15105**: lease pr check answers PR_LEASE_STATE=unknown for every PR/role on a host, silently blocking every Judge approval *(curated)* *(held)*
-- **#15161**: Gitea reads use curl's %header{} write-out, which needs curl >= 7.84 *(curated)*
-- **#15246**: rm-scope guard: function-definition header still fails open for 'name ( )' spacing and non-allowlisted bash function names *(curated)*
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered) *(curated)*
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied *(curated)*
-- **#15463**: rm-scope: brace-bodied function admits a relative rm operand that its top-level twin denies *(curated)*
 - **#15486**: Live-verify the private seat image roll on a fleet host (#14112) *(curated)* *(held)*
-- **#15490**: Docs: SANDBOX_UNAVAILABLE no longer leaves effective Codex account health untouched for sweep steps *(curated)*
 - **#15692**: Triage remaining hand-rolled Command::new("git") sites in test code after the test_git_helpers consolidation *(curated)* *(held)*
 - **#15713**: resync: prune_stale_manifest_entries() cannot prune retired .claude/commands/loom/* entries (#14012 gap) *(curated)* *(held)*
 - **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)* *(held)*
-- **#15828**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR *(curated)*
 - **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span) *(curated)* *(held)*
+- **#15975**: Telemetry: llm.account on loom.runtime.preflight for an unpinned Claude launch *(curated)*
 - **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(curated)* *(held)*
-- **#16032**: operator-decision resolve: a trusted client that shows a prepared slate and signs the attestation (#15384 slice 2) *(curated)*
 - **#16084**: Live verification: a daemon Judge step settles a mid-run red on a slow-CI PR (#15946) *(curated)* *(held)*
-- **#16098**: Primary-checkout guard: the judge.md verdict spelling with "$REVIEW_STARTED" is still denied (follow-up to #15504) *(curated)*
 - **#16118**: resync: loom_source_remote still churns per host (scp form + stale owner) on the native resync path *(curated)*
-- **#16127**: canonicalize_source_remote fails open to the clone's stale origin, re-introducing cross-host loom_source_remote churn *(curated)*
-- **#16129**: Three more role-log readers run past the next tick's header (failure detail, hook_denied, toolless_launch) *(curated)*
-- **#16131**: Resync waiver: upstream_path map lacks the top-level .claude/.github/.loom single-file surfaces, so every resync touching .claude/README.md or .claude/settings.json is held *(curated)*
-- **#16132**: resync: the #15745 installed_files extension writes manifest entries for paths on .loom-retired.list (8 phantom entries in one v0.20.59 resync) *(curated)*
-- **#16137**: Builder still draws tracker-marker issues: forge check-claim has no tracker leg and the finding-work listing is label-only (#13244 closed the daemon path only) *(curated)*
-- **#16138**: Guard: pcm_blank() is quadratic in a single-line substitution body (20KB+ adds seconds to the PreToolUse Bash hook) *(curated)*
-- **#16139**: Resync opens a PR on a stale version branch after a non-fast-forward push *(curated)*
-- **#16140**: Stale .loom/.judge-N-started marker is not gitignored and makes check-main-clean exit 3 for every role on the host *(curated)*
-- **#16142**: Resync waiver: carve out installer-written .claude/settings.json hook-wiring diffs *(curated)*
-- **#16143**: bug(ratification-lane): bound_verdict drops the review past MAX_VERDICT_CHARS (4000) — a long key review posts partial, with no split, no refusal and no stored copy *(curated)*
-- **#16145**: Codex seat workspaces: evict private clones a seat has not used recently *(curated)*
+- **#16144**: merge-pr.sh --release-hold merges a long-held PR on checks that predate main's movement: two consumer mains went red on 2026-11-30 *(curated)*
 - **#16146**: defaults/scripts: three live ${var,,} expansions are bash-4-only, violating the bash 3.2 target (#7749) *(curated)*
-- **#16147**: render_plan_body: PRs Awaiting Review is search-backed, so a PR missing from GitHub's search index silently vanishes from the plan and its count *(curated)*
-- **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(curated)*
-- **#16149**: Usage spans for Z.ai models carry no price or plan-credit estimate, and llm.billing is inconsistent for glm-5.4 *(curated)*
-- **#16150**: Resync lane re-proposes a closed, conflicting head unchanged: branch is reused, never recut from the default branch *(curated)*
-- **#16151**: Guide: WORK_LOG drops the whole row when a closed issue's title is unsafe to publish, so the omission never terminates *(curated)*
-- **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(curated)*
-- **#16154**: resync-installed.sh records retired files in install-metadata.json installed_files *(curated)*
-- **#16157**: agy: live-verify path-scoped writes, MCP enforcement and sandbox on the pinned build (verdict for the write-capable worker) *(curated)*
-- **#16161**: fleet drain prints a 'repo:remote --down <ssh-host>' teardown command that no longer exists (/repo:remote removed in Repo Skills 0.27.0) *(curated)*
-- **#16162**: Suppress or attribute loom:issue label writes onto tracker-marker issues (split from #16137) *(curated)*
-- **#16163**: A sandbox-unavailable Judge step still writes a no-verdict record, holding the PR for the seat's fault *(curated)*
-- **#16164**: pi_usage: is_launch_log_path refuses the step log a step-dispatched Pi launch writes, so its usage is always unattributable *(curated)*
+- **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(curated)* *(held)*
+- **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(curated)* *(held)*
+- **#16159**: agy: role completion, live Builder/Judge verification, then lift the roleDraw restriction *(curated)* *(held)*
 - **#16165**: pricing card: agy effort-variant model ids (gemini-4-neon-medium) are unpriced, so a usage row carrying the variant gets no USD estimate *(curated)*
-- **#16167**: observability: pick.decision chunk count scales with the draw pool per role tick and invoke github is one span per forge call — bound the sustained OTLP queue load *(curated)*
-- **#16179**: Say why a Champion role tick ended in failure, in its pick.decision record *(curated)*
+- **#16172**: ci-daily macOS leg: 4 shell suites fail on macos-latest only (keeps #15828 open) *(curated)*
+- **#16173**: Telemetry: live-verify #16148's 24 h model table after deploy (opencode rows carry a model; usage_missing split) *(curated)* *(held)*
+- **#16182**: agy: measure --sandbox availability on the worker host class for the 1.5.18 pin *(curated)* *(held)*
+- **#16191**: rm-scope: multi-statement function bodies, `&>` after a body, and a plain brace group still admit a relative rm their top-level twin denies *(curated)*
+- **#16216**: Live verification: whole-clone removal in the seat pass removes one 30d-idle tree-evicted clone (#16145) *(curated)* *(held)*
+- **#16220**: Verify glm-5.4 usage spans carry the plan-credit estimate and unpriced marker once #16149 deploys *(curated)* *(held)*
+- **#16267**: awk forward-compat: guard-loom-workflow.sh answers nothing for 52 cases, and the 100 KB pcm row is quadratic, under the one-true-awk 20261106 (green on Apple's awk today) *(curated)*
+- **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude *(curated)*
+- **#16276**: OpenCode Builder processes grew to 17 and 26 GiB within minutes on loom-crew-1 (2026-12-01): find the cause; shared opencode.db is 10 to 21 GB *(curated)* *(held)*
+- **#16295**: Live-verify the memory-ceiling failure class on a real OOM-killed step (#16273 follow-up) *(curated)* *(held)*
+- **#16312**: worktree-add lock: unreadable-owner recovery skips break guard (two-waiter read-then-remove race, #15836/#15838 follow-up) *(curated)*
+- **#16314**: CI compiles the Rust test binaries five times per run: build once and share, or reduce the legs *(curated)*
+- **#16315**: OTLP collector test does its own release-profile compile on every PR: reuse a build that already exists *(curated)*
+- **#16316**: 38% of full PR runs touch no Rust but run clippy, the macOS check and the OTLP job: split the backend path group *(curated)*
+- **#16318**: release.yml repeats 'Decode released binary telemetry' that the gating CI run already ran on the same commit *(curated)*
+- **#16319**: Rust cache is over the 10 GB cap and about 60% stale generations *(curated)*
+- **#16320**: Version Bump on Merge failed 47 times on 2026-11-30: find the cause *(curated)*
+- **#16325**: Resync waiver fails closed on .github/labels.yml and .gitignore — files resync-installed.sh writes itself *(curated)*
+- **#16331**: Guard hooks: the shared ERR trap still exits 0 with no decision on any non-awk internal error *(curated)*
+- **#16338**: Resync waiver holds on every changed symlinked role: it compares the installed file to the symlink blob, not the symlink's target *(curated)*
+- **#16340**: ci: .cargo/config.toml is in no PR path group, and six test-only include_str! targets sit outside backend *(curated)*
+- **#16365**: rm-scope: fn_tok replay misjudges a nested definition after a body cd (false allow) and a redefined function (false deny) *(curated)*
+- **#16368**: Resync waiver holds on .loom/AGENTS.md: the strict proof has no upstream counterpart for it *(curated)*
+- **#16371**: A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch *(curated)*
+- **#16376**: Rotate the per-host OpenCode database: 12.8 GB after three days, 88% is message.updated event snapshots, nothing prunes it *(curated)*
+- **#16382**: jq reserved-word --arg guard only scans *.sh, missing inline jq in workflow YAML *(curated)*
+- **#16385**: Champion reopens completed issues when a criterion explicitly says all verification runs in CI *(curated)* *(held)*
+- **#16390**: Linked install mode: init and resync must not write through directory symlinks *(curated)*
+- **#16391**: Linked install mode: uninstall, stale sweep and verify-install must not delete through symlinks *(curated)*
+- **#16394**: Linked install mode: hook logs outside the install and fail-closed on dangling hooks link *(curated)*
+- **#16396**: Linked install mode: move consumer files out of .loom/hooks and managed dirs *(curated)*
+- **#16397**: Linked install mode: repo-root resolution independent of script location *(curated)*
+- **#16398**: Linked install mode: make rendered .loom/CLAUDE.md and AGENTS.md install-independent *(curated)*
+- **#16404**: Document the whole-item `out-of-band: none` exemption in champion-pr-merge.md Step 4 *(curated)*
+- **#16410**: Confirm #16307's fix on the fleet: Champion loom.runtime.usage rows with runtime=opencode + glm-* should be 0 over 7 days *(curated)* *(held)*
+- **#16412**: Champion treats the read-only `.workflow_runs[]` API field as a privileged workflow trigger *(curated)*
+- **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to *(curated)*
+- **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source *(curated)*
+- **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH *(curated)*
+- **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)*
+- **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)* *(held)*
+- **#16469**: Port residual core fixes upstream and make source-coupled guard suites behavioural *(curated)* *(held)*
+- **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)*
+- **#16473**: [ci-daily] Supply Chain *(curated)*
+- **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
+- **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping) *(curated)*
+- **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator) *(curated)*
+- **#16495**: Carry rm operand and call-site directory scope into the Repo Skills guard *(curated)* *(held)*
+- **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)* *(held)*
+- **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)* *(held)*
+- **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
+- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(curated)*
+- **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope) *(curated)*
+- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC) *(curated)*
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -269,7 +377,8 @@ Issues carrying `loom:curated`.
 - **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC) *(hermit)* *(held)*
 - **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
 - **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
-- **#16113**: Remove unused forge_gh_repo_safe wrong-repo escalation ladder and test-repo-mismatch-fallback.sh (~495 LOC) *(hermit)* *(held)*
+- **#16546**: Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon *(hermit)*
+- **#16547**: Remove stale per-repo token pool provisioning instructions from the daemon reference *(hermit)*
 
 ## Epics
 
@@ -285,15 +394,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 6 |
-| Very important | 1 |
-| Important | 15 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
-| In Progress (`loom:building`) | 37 |
-| Held, no other bucket | 67 |
-| PRs awaiting review | 13 |
-| Approved PRs awaiting merge | 9 |
-| Curated | 120 |
-| Architect / Hermit proposals | 8 |
+| Operator merge-risk holds | 40 |
+| Very important | 0 |
+| Important | 17 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 57 |
+| Held, no other bucket | 87 |
+| PRs awaiting review | 7 |
+| Approved PRs awaiting merge | 41 |
+| Curated | 149 |
+| Architect / Hermit proposals | 9 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

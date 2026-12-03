@@ -40,7 +40,33 @@ fn zai_coding_plan_is_subscription_and_cerebras_is_api() {
     assert_eq!(cerebras["llm.billing"], "api");
     assert_eq!(cerebras["llm.credential.kind"], "api-key");
     let gateway = attrs(&LlmBilling::native(Some("x"), Some("subscription"), true, "gateway"));
-    assert_eq!(gateway["llm.billing"], "api");
+    assert_eq!(gateway["llm.billing"], "subscription");
+    assert_eq!(gateway["llm.credential.kind"], "api-key");
+    let undeclared = attrs(&LlmBilling::native(Some("x"), None, true, "gateway"));
+    assert_eq!(undeclared["llm.billing"], "api");
+    assert_eq!(undeclared["llm.credential.kind"], "api-key");
+}
+
+/// #16194 (operator ruling 2026-12-01, reversing #10749's gateway rule): the
+/// profile's declaration wins and the gateway is only the default. Only a
+/// declared `subscription` crosses the gateway unchanged; every other input
+/// is `api`/`api-key` exactly as before.
+#[test]
+fn gateway_route_defaults_to_api_unless_the_profile_declares_subscription() {
+    for declared in [
+        None,
+        Some("api"),
+        Some("local"),
+        Some("unknown"),
+        Some("garbage"),
+    ] {
+        let b = LlmBilling::native(Some("x"), declared, true, "gateway");
+        assert_eq!(b.billing, "api", "{declared:?}");
+        assert_eq!(b.credential_kind.as_deref(), Some("api-key"), "{declared:?}");
+    }
+    let b = LlmBilling::native(Some("x"), Some("subscription"), false, "gateway");
+    assert_eq!(b.billing, "subscription");
+    assert_eq!(b.credential_kind, None);
 }
 
 #[test]

@@ -14,7 +14,7 @@ Applies only when **your environment** cannot run a command you need to reach a 
 Declining to approve is not enough: left alone the PR stays `loom:review-requested` and waits silently for an attended session. Route it:
 
 1. **Comment** on the PR naming the missing tool or failing command and the observed error, quoted verbatim (e.g. `tests/test_sim_batch.py`: "no Python executable"; `ruff`: "Exec format error"; `post-verdict.sh` exit 5), ending the note with `<!-- loom:judge-note -->` (#13222).
-2. **Park** it: `loom-daemon park-record apply --pr <N> --reason "<missing tool>" --by judge` (body park record plus `loom:blocked`; `pr-queue` drops parked PRs, so it leaves the Judge queue). Use `--dry-run` first if unsure.
+2. **Park** it: for a capability another fleet host may hold, attach the named `<!-- loom:capability=<name> -->` marker and link the capability request, then use `loom-daemon park-record apply --pr <N> --reason "<missing capability>" --by judge` per `.loom/docs/label-state-machine.md`. For a specific open prerequisite, record it with `--blocked-by`.
 3. **Release** `loom:reviewing` and the PR lease as on any stand-down (`loom-daemon lease pr release <n> --role judge --watch-pid …`).
 
 **This never relaxes approval.** Write no verdict label, no `loom:pr` and no approval comment on the strength of code inspection alone; approve only after the tests have run. The operator or Guide removes `loom:blocked` once the environment is fixed.

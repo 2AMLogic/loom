@@ -352,21 +352,8 @@ pub fn read_at_ref(repo_root: &Path, git_ref: &str) -> anyhow::Result<Option<Ins
 }
 
 fn default_branch_ref(repo_root: &Path) -> Option<String> {
-    let head = git(
-        repo_root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .ok()?;
-    if head.status.success() {
-        let name = String::from_utf8_lossy(&head.stdout).trim().to_string();
-        if !name.is_empty() {
-            return Some(name);
-        }
+    if let Some(short) = crate::git_utils::remote_head_short(repo_root, "origin") {
+        return Some(short);
     }
     let main = git(
         repo_root,

@@ -53,11 +53,11 @@ It prints `KEY=VALUE` lines and exits with a code that names the decision:
 
 | Exit | `DECISION` | Meaning |
 |------|------------|---------|
-| `0`  | `EVALUATE` | No skip condition matched — proceed with fallback-mode review |
+| `0`  | `EVALUATE` | Use the guard's `HEAD_SHA` as `REVIEW_HEAD_SHA` for checkout and the fallback comment. Continue in review-only mode. |
 | `10` | `SKIP` | PR author is a bot (`is_bot: true` — Dependabot, Renovate, `github-actions[bot]`, …). Outside the Loom label workflow by construction: the fallback path never labels it, so it can never leave this query's result set through any Loom-side action. Skipped **permanently**, checked **before** the cap. |
 | `11` | `SKIP` | **Lifetime cap reached** — `MARKER_COUNT` (total `loom:fallback-evaluated` markers across the PR's *entire* comment history, **not scoped to the current head SHA**) has reached `--cap` (default 20). See "Why the cap is per-PR-lifetime, not per-SHA" below. |
 | `12` | `SKIP` | SHA dedup (#5058) — the most recent marker's SHA already equals the current head SHA; nothing changed since the last evaluation. |
-| `1`  | — | Environment/`gh` error — treat exactly like any other fallback-queue `gh` failure (see the Pre-Iteration Environment Check above); **never** interpret this as "no work available". |
+| `1`  | — | Environment/`gh` error — treat exactly like any other fallback-queue `gh` failure (see the [Pre-Iteration Environment Check](../loom-judge/SKILL.md#pre-iteration-environment-check)); **never** interpret this as "no work available". |
 
 Also read `VELOCITY_ALERT` from the output — **independent of `DECISION`**: if
 `VELOCITY_ALERT=1` (the PR's marker-comment count within the trailing
@@ -93,7 +93,7 @@ printf '%s\n' "$QUEUE" | jq -r '.[] | [.number, .mode, .origin, .priorityReason]
 ```
 
 For each `workflow` row, run the normal claim, CI, evaluation and verdict
-workflow above. For each `fallback` row, re-run `judge-fallback-guard.sh <PR>`
+workflow in [Primary Queue](../loom-judge/SKILL.md#primary-queue-priority). For each `fallback` row, re-run `judge-fallback-guard.sh <PR>`
 immediately before evaluation. The queue already uses this guard for discovery;
 the fresh check closes the intervening head/comment race. Exit 10/11/12 means
 continue to the next row, exit 1 is an environment failure. Surface its velocity
@@ -102,12 +102,3 @@ alert as described above. Evaluate in a PR worktree and post a comment containin
 labels, change the contributor branch, or call the normal verdict-label path**.
 The same restrictions apply to interactive agent PRs. If a preferred PR needs
 a human response or cannot advance, continue to the next candidate.
-
-**Benefits of fallback queue**:
-- Maximizes Judge utilization during low-activity periods
-- Provides proactive code evaluation on external contributor PRs
-- Catches issues before they accumulate
-- Respects external PRs by not adding workflow labels
-- Bounded: a bot-authored PR (e.g. Dependabot) is excluded structurally, and
-  any other PR the queue cannot advance is bounded by a per-PR-lifetime cap
-  rather than re-evaluated indefinitely (#5455)

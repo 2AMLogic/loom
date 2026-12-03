@@ -341,14 +341,7 @@ impl SweepRegistry {
         }
         let rows = self
             .read_roll_role_lease_rows(number)
-            .ok_or("could not read step role leases")?
-            .into_iter()
-            .map(|row| pr_lease::Row {
-                id: row.id,
-                updated_at: row.updated_at,
-                body: row.body,
-            })
-            .collect::<Vec<_>>();
+            .ok_or("could not read step role leases")?;
         let key = match role {
             StepRole::Curator => Role::Curator,
             StepRole::Judge => Role::Judge,

@@ -1,1 +1,0 @@
-../.claude/commands/loom/judge-live-verification.md

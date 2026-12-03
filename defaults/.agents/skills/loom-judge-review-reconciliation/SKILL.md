@@ -22,9 +22,7 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 ## Formal Review & Inline Thread Reconciliation (REQUIRED Before Approval, #7647)
 
 Issue comments are not the whole review record. A PR carries **three**
-independent feedback surfaces, and Loom's own approval convention (a
-`gh pr comment` + label, never `gh pr review --approve`) lives on only one of
-them. The gate below covers formal reviews, inline threads, **and** the
+independent feedback surfaces, and Loom’s `post-verdict.sh` approval comment lives on one of them. The gate below covers formal reviews, inline threads, **and** the
 `changes-requested` verdicts posted as comments on surface 1 (#12475):
 
 | Surface | Endpoint | What Loom writes there |
@@ -99,7 +97,8 @@ disposition:
 
 ```bash
 ./.loom/scripts/post-verdict.sh <PR> approved "$VERDICT_SHA" \
-  --body "…" \
+  --review-started "$REVIEW_STARTED" "${ISSUE_BODY_ARGS[@]}" \
+  --body-file "$VERDICT_BODY" \
   --reviews-reconciled "Review 5202931719 (DFM coverage) was addressed in $VERDICT_SHA — tests/test_dfm_coverage.py exercises both modules; nothing deferred."
 ```
 

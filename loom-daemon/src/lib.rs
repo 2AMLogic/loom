@@ -277,7 +277,6 @@ pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;
 pub mod health;
-pub mod health_monitor;
 pub mod hooks_home;
 pub mod host_affinity;
 pub mod host_identity;
@@ -292,6 +291,11 @@ pub mod host_status;
 /// single-sourced (#14861). Each pass owns its own instance — a shared
 /// timestamp would let one pass suppress the other two.
 pub(crate) mod host_wide_cooldown;
+/// HTTP/1.1 request framing for the daemon's hand-rolled `TcpStream`
+/// listeners (the OTLP relay receiver and the egress proxy): one bounded head
+/// reader and one `Content-Length`/`chunked` body reader, so no listener's
+/// copy can drift behind another's (#16519).
+pub(crate) mod http1_frame;
 /// The daemon's one bridge from synchronous code to async HTTP (#15661): the
 /// runtime that synchronous callers of its outbound HTTP clients (fleet
 /// dispatch, the forge mirror) spawn their requests onto, and the class those

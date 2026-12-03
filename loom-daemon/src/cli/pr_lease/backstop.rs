@@ -19,7 +19,7 @@ use crate::judge_backstop::{self as backstop, CiRead, CiState};
 use crate::step_role::StepRole;
 use chrono::{DateTime, Utc};
 
-use super::{parse_rows, Ctx, Gh, Role, Row};
+use super::{parse_role_lease_rows, Ctx, Gh, Role, RoleLeaseRow};
 
 /// `claim` or `check`: a Judge held by the backstop. Like 4 and 5, the prompt's
 /// `[[ $? =~ ^[02]$ ]]` reads it as "stand down; next PR".
@@ -133,7 +133,7 @@ impl Gh {
 
     /// The trusted hold comments on `pr` (`loom:no-change-hold` records,
     /// #15967) as rows; `None` when unreadable.
-    pub(crate) fn hold_comments(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<Row>> {
+    pub(crate) fn hold_comments(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
         let jq = format!(
             r#".[] | select(.body != null and (.body | contains("{HOLD_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#,
             HOLD_PREFIX = backstop::HOLD_PREFIX,
@@ -156,7 +156,7 @@ impl Gh {
             ])
             .run();
         let trusted = policy.trusted_ndjson(&out.ok_output()?.stdout);
-        Some(parse_rows(&String::from_utf8_lossy(&trusted)))
+        Some(parse_role_lease_rows(&trusted))
     }
 
     /// The open PRs carrying `label`, by number, newest first: one paged
@@ -336,7 +336,7 @@ pub(crate) fn format_champion_outcome(word: &str, reason: Option<&str>) -> Strin
 /// and its live `(open, head, labels)`; `None` when not held. Pure.
 #[cfg(test)]
 pub(crate) fn hold(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     state: Option<(bool, String, Vec<String>)>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
@@ -346,7 +346,7 @@ pub(crate) fn hold(
 /// [`hold`] plus the gate-refusal token behind it, when the hold is the
 /// short cool-down of a gate-refused pass (#13135).
 pub(crate) fn hold_with_reason(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     state: Option<(bool, String, Vec<String>)>,
     now: DateTime<Utc>,
 ) -> Option<(DateTime<Utc>, Option<String>)> {
@@ -368,7 +368,7 @@ pub(crate) fn hold_with_reason(
 /// its labels reverted). A record at another head, or out of window, is left
 /// alone. Pure.
 #[must_use]
-pub(crate) fn clearable(rows: &[Row], head: &str, now: DateTime<Utc>) -> Vec<u64> {
+pub(crate) fn clearable(rows: &[RoleLeaseRow], head: &str, now: DateTime<Utc>) -> Vec<u64> {
     let head = head.to_ascii_lowercase();
     let window = chrono::Duration::hours(backstop::WINDOW_HOURS);
     rows.iter()
@@ -382,7 +382,7 @@ pub(crate) fn clearable(rows: &[Row], head: &str, now: DateTime<Utc>) -> Vec<u64
 /// `held-backstop`: an active no-verdict hold and no live Judge lease (a
 /// live lease takes precedence over the hold). Pure.
 pub(crate) fn held_backstop(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     state: Option<(bool, String, Vec<String>)>,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -586,7 +586,10 @@ pub(crate) fn backstop_clear(args: &super::BackstopClearArgs) -> i32 {
 
 impl Ctx {
     /// Active hold for an enabled Judge. Callers consult this when the role's lease is free.
-    pub(super) fn backstop_hold(&self, rows: &[Row]) -> Option<(DateTime<Utc>, Option<String>)> {
+    pub(super) fn backstop_hold(
+        &self,
+        rows: &[RoleLeaseRow],
+    ) -> Option<(DateTime<Utc>, Option<String>)> {
         if self.me.role != Role::Judge || !backstop::enabled() {
             return None;
         }
@@ -594,7 +597,7 @@ impl Ctx {
     }
 
     /// `claim`'s backstop check: `Some(exit)` when this Judge must stand down.
-    pub(crate) fn backstop_refusal(&self, rows: &[Row]) -> Option<i32> {
+    pub(crate) fn backstop_refusal(&self, rows: &[RoleLeaseRow]) -> Option<i32> {
         let (until, refused) = self.backstop_hold(rows)?;
         let why = match refused {
             Some(token) => format!(
@@ -651,8 +654,8 @@ mod tests {
         Some((true, HEAD.into(), labels.iter().map(|l| (*l).to_string()).collect()))
     }
 
-    fn row(id: u64, at: DateTime<Utc>, fields: &str) -> Row {
-        Row {
+    fn row(id: u64, at: DateTime<Utc>, fields: &str) -> RoleLeaseRow {
+        RoleLeaseRow {
             id,
             updated_at: at,
             body: format!("<!-- loom:pr-lease-released role=judge host=h sweep=s{id}{fields} -->"),

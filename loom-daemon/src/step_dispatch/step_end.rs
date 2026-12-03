@@ -412,6 +412,24 @@ mod tests {
     }
 
     #[test]
+    fn builder_rescope_requires_a_real_handoff_to_triage() {
+        let role = StepRole::Builder;
+        let line = outcome_ledger::parse_outcome_line(
+            "LOOM_STEP_OUTCOME role=builder target=42 class=verdict reason=rescoped",
+            role,
+            42,
+        )
+        .unwrap();
+        let classify = |ls: &[&str]| {
+            outcome_ledger::classify(Some(&line), Some(post_state(role, &labels(ls), false)))
+        };
+
+        assert_eq!(classify(&["loom:triage"]), line);
+        assert_eq!(classify(&["loom:triage", "loom:building"]).class, OutcomeClass::Failed);
+        assert_eq!(classify(&["loom:issue"]).class, OutcomeClass::Failed);
+    }
+
+    #[test]
     fn each_role_moves_only_to_its_advanced_labels() {
         let moved = |role, ls: &[&str]| post_state(role, &labels(ls), false).moved;
         assert!(moved(StepRole::Curator, &["loom:curated"]));

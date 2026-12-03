@@ -409,7 +409,13 @@ type Forward<'a> = Option<(&'a dyn Fn() -> Option<i32>, Duration)>;
 /// `cargo nextest` (CI) runs one process per test and cannot see the window,
 /// and production never execs a file it just wrote, so only test builds wait:
 /// production keeps the fail-fast spawn.
-fn spawn(cmd: &mut Command) -> io::Result<Child> {
+///
+/// Besides this module's own bounded runs it is the spawn of a detached child
+/// the caller keeps and reaps itself, under no deadline: the registry's
+/// `spawn_bin` script through `crate::observability::lifecycle::spawn_child`
+/// (#16375), the same #15013 window `run_bounded` waits out. Production
+/// keeps `Command::spawn`.
+pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(test)]
     {
         crate::exec_test_support::retry_while_executable_busy(|| cmd.spawn())

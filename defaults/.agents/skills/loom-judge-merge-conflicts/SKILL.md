@@ -27,7 +27,7 @@ This catches merge conflicts early in the evaluation cycle, preventing wasted ef
 
 > ### ⛔ NEVER mutate the main checkout's real git index, run a throwaway test-merge, or touch the stash stack during a merge simulation or inspection
 >
-> **Your session starts in the shared main checkout**; per "PR Branch Isolation" above you move into an isolated worktree before touching PR code, never `gh pr checkout` in place. You do **not** own a disposable git index, a disposable branch, or a disposable stash stack **in the main checkout itself**. Writing its real index, creating a throwaway test-merge branch, or popping/dropping/clearing its stash destroys shared state for every role after you.
+> **Your session starts in the shared main checkout**; per [PR Branch Isolation](../loom-judge/SKILL.md#critical-pr-branch-isolation-always-use-a-worktree) you move into an isolated worktree before touching PR code, never `gh pr checkout` in place. You do **not** own a disposable git index, a disposable branch, or a disposable stash stack **in the main checkout itself**. Writing its real index, creating a throwaway test-merge branch, or popping/dropping/clearing its stash destroys shared state for every role after you.
 >
 > **NEVER run any of these against the main checkout** to "simulate a merge", preview a tree, or inspect conflicts:
 >
@@ -96,9 +96,7 @@ installed tree against the release the PR pins, so a clean merge is an
 unchecked one. The guard below takes it straight to the fallback for Doctor,
 whose push path runs the drift gate (#16126).
 
-**Both `gh pr edit` fallback writes below are verdict-label writes** — run the
-Verdict-Time CAS Recheck immediately before each (see above) and abort instead
-of writing if your claim is lost or another Judge's verdict already landed.
+Before publishing a conflict verdict, run the Verdict-Time CAS Recheck. Stand down if the claim or the reviewed head changed. After the verdict succeeds, add only the `loom:merge-conflict` companion label.
 
 ```bash
 PR_NUMBER=<number>
@@ -153,7 +151,7 @@ if [ "$MERGE_STATE" = "DIRTY" ]; then
         [[ $? =~ ^[02]$ ]] || exit 1  # lost: stand down, no verdict
     fi
     if [ "$GATE_OK" = true ] && if [ "$BRANCH_UPDATE" = rebase ]; then git push --force-with-lease="$BRANCH:$PUSH_LEASE_SHA"; else git push origin "HEAD:$BRANCH"; fi; then
-        gh pr comment $PR_NUMBER --body "🔀 Automatically updated the branch from main ($BRANCH_UPDATE) to resolve merge conflicts. Proceeding with code evaluation."
+        gh pr comment $PR_NUMBER --body "🔀 Automatically updated the branch from main ($BRANCH_UPDATE) to resolve merge conflicts. Proceeding with code evaluation. <!-- loom:judge-note -->"
     else
         echo "Update, gate or push failed - falling back to change request"
         git rebase --abort 2>/dev/null || git merge --abort 2>/dev/null || true
@@ -167,7 +165,7 @@ Please bring the branch up to date and resolve them: `git fetch origin && git me
 Will re-evaluate once conflicts are resolved, or the Doctor role will handle this.
 EOF
 )" && \
-        gh pr edit $PR_NUMBER --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:changes-requested" --add-label "loom:merge-conflict"
+        gh pr edit $PR_NUMBER --add-label "loom:merge-conflict"
     fi
 fi
 ```
@@ -237,7 +235,7 @@ RG=0; loom-daemon forge rebase-guard --base origin/main || RG=$?
 loom-daemon lease pr fence <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 [[ $? =~ ^[02]$ ]] || exit 1  # lease lost: stand down
 if [ "$BRANCH_UPDATE" = rebase ]; then git push --force-with-lease="$BRANCH:$PUSH_LEASE_SHA"; else git push origin "HEAD:$BRANCH"; fi
-gh pr comment <number> --body "🔀 Updated the branch from main and resolved a merge conflict (both sides added entries to config)"
+gh pr comment <number> --body "🔀 Updated the branch from main and resolved a merge conflict (both sides added entries to config) <!-- loom:judge-note -->"
 ```
 
 ### Version-Bearing-File-Only Conflicts: superseded (#7743)
@@ -263,7 +261,7 @@ for a rebase, do **not** treat it as a violation of the new invariant.
 
 ### For Complex Conflicts (Request Changes)
 
-Run the Verdict-Time CAS Recheck immediately before the `gh pr edit` below.
+Run the Verdict-Time CAS Recheck immediately before calling `post-verdict.sh` below.
 
 ```bash
 git rebase --abort 2>/dev/null || git merge --abort
@@ -280,7 +278,7 @@ Please merge main into your branch (rebase only where `loom-daemon branch-update
 I'll evaluate the code once conflicts are resolved.
 FEEDBACK
 )" && \
-  gh pr edit <number> --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:changes-requested"
+  gh pr edit <number> --add-label "loom:merge-conflict"
 ```
 
 ### Edge Cases

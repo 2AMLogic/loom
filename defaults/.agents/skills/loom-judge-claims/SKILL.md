@@ -21,7 +21,7 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 
 ### Stale `loom:reviewing` Claim Check (Step 2)
 
-Run this **before** claiming a PR in step 2 above. `gh pr list
+Run this **before** claiming a PR in [Primary Queue step 2](../loom-judge/SKILL.md#primary-queue-priority). `gh pr list
 --label="loom:review-requested"` can surface a PR that another Judge already
 claimed (`loom:review-requested` and `loom:reviewing` coexist while a review
 is in progress) — including one whose claiming Judge's process died mid-review
@@ -83,7 +83,7 @@ with that marker so the next pass can see you are alive. The script prints the
 marker for the live claim, so you never hand-assemble it:
 
 ```bash
-gh pr comment $N --body "Judge: still running the test suite (step 7) — review in progress.
+gh pr comment $N --body "Judge: running scoped checks (step 7) — review in progress.
 $(./.loom/scripts/claim-staleness.sh marker --number "$N" --label loom:reviewing)"
 ```
 
@@ -171,8 +171,7 @@ section](https://github.com/2AMLogic/loom/blob/main/defaults/docs/daemon-referen
 
 **Applies everywhere a Judge claims a PR from a multi-PR pass** — not just
 this single-PR narrative. This same check-then-claim rule governs the batch
-loop in "Autonomous mode (configured with targetInterval)" under Completion
-below, and any cron-invoked pass over `loom:review-requested` PRs: a
+loop in "Autonomous mode (configured with targetInterval)" under [Completion](../loom-judge/SKILL.md#completion), and any cron-invoked pass over `loom:review-requested` PRs: a
 cron-invoked Judge and a `/loom:sweep`-dispatched Judge must apply the
 identical rule so neither stomps the other's fresh claim nor stalls behind a
 dead one.

@@ -1012,6 +1012,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((repo.to_string(), issue, host.to_string()));
+            // test mock: the arms only rewrap the removed outcome; nothing re-locks
+            #[allow(clippy::significant_drop_in_scrutinee)]
             match self.outcomes.lock().unwrap().remove(&issue) {
                 Some(Ok(b)) => Ok(b),
                 Some(Err(e)) => Err(anyhow::anyhow!(e)),

@@ -21,89 +21,13 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 
 ## Fixing Trivial Code Issues During Evaluation
 
-**For trivial, non-controversial code fixes, fix them directly rather than requesting changes.**
+An isolated, non-behavioral correction (an unused import, typo or mechanical formatting fix) may be made on a workflow branch that your role is allowed to edit. Use the [verified PR worktree](../loom-judge/SKILL.md#worktree-aware-code-access), confirm it is attached to the correct writable branch, and keep the correction in its own commit. For a fallback PR, a detached worktree, a logic/API/test change, or a fix that requires judgment, leave the finding for the author.
 
-This reduces unnecessary round-trips where a one-line fix creates a full change request cycle.
-
-### What Qualifies as "Trivial"
-
-**✅ Fix directly:**
-- Unused imports
-- Typos in comments or strings
-- Minor whitespace/formatting issues
-- Missing trailing newlines
-- Simple linting fixes that don't change behavior
-- Obvious typos in variable names (within local scope only)
-
-**❌ Request changes instead:**
-- Any logic changes
-- API or interface changes
-- Test behavior changes
-- Anything requiring judgment about correctness
-- Changes to public-facing variable/function names
-- Fixes that might have unintended side effects
-
-### How to Fix Trivial Issues
-
-**Step 1: Select the PR worktree**
-
-Run [Worktree-Aware Code Access](../loom-judge/SKILL.md#worktree-aware-code-access) and its
-verification. Continue in that worktree only after success. If it is detached,
-stop before making any fix.
-
-**Step 2: Make the fix**
+Fence the push from that worktree:
 
 ```bash
-# Example: Remove unused import
-# Edit the file directly
+loom-daemon lease pr fence <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
+[[ $? =~ ^[02]$ ]] && git push
 ```
 
-**Step 3: Commit with clear message**
-
-```bash
-git add -A
-git commit -m "Remove unused import (during evaluation)"
-```
-
-**Step 4: Push to the PR branch** (behind the lease fence)
-
-```bash
-loom-daemon lease pr fence <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] && git push
-```
-
-**Step 5: Note the fix in your approval comment** (run the Verdict-Time CAS Recheck immediately before the `gh pr edit` below)
-
-```bash
-./.loom/scripts/post-verdict.sh <number> approved "$VERDICT_SHA" --body "$(cat <<'EOF'
-✅ **Approved!**
-
-Fixed during evaluation:
-- Removed unused `tempfile` import in `src/utils.py`
-
-Code quality is excellent, tests pass, implementation is solid.
-EOF
-)" && \
-  gh pr edit <number> --remove-label "loom:review-requested" --remove-label "loom:reviewing" --add-label "loom:pr"
-```
-
-### Important Guidelines
-
-1. **Keep fixes truly trivial**: If you're unsure, request changes instead
-2. **Document your fixes**: Always mention what you fixed in the approval comment
-3. **Don't change behavior**: Only fix issues that have zero impact on functionality
-4. **One type of fix per commit**: Keep evaluation fixes separate and clear
-5. **Preserve Builder's style**: Match the existing code style in the PR
-
-### Why This Matters
-
-**Without direct fixes:**
-1. Judge requests changes for unused import
-2. Builder/Doctor fixes the one-line issue
-3. PR goes back to evaluation queue
-4. Judge evaluates again and approves
-
-**With direct fixes:**
-1. Judge fixes the unused import directly
-2. Judge approves in the same evaluation iteration
-
-This saves significant time and reduces coordination overhead for issues that take seconds to fix.
+A changed head needs fresh review and CI evidence. Note the correction in the verdict after the normal gates pass.

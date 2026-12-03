@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::super::lease_renewer::{self, Key, Store};
-use super::{claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, Row, GH_TIMEOUT};
+use super::{
+    claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, RoleLeaseRow, GH_TIMEOUT,
+};
 
 /// Renewal cadence, shared with the issue renewer's knob.
 const INTERVAL_ENV: &str = "SWEEP_LEASE_RENEW_INTERVAL_SECS";
@@ -180,7 +182,7 @@ pub(crate) fn pre_patch_guard(
 /// claimant's own earliest lease must also be live against `TTL - margin`,
 /// or it reads [`ClaimState::Free`]. Pure.
 pub(crate) fn forge_state(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,

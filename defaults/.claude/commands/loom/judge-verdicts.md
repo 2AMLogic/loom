@@ -12,14 +12,14 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 **Standing down** (claim lost or raced):
 
 ```bash
-gh pr comment $N --body "Standing down: re-checked labels immediately before writing my verdict and found <loom:reviewing removed | loom:pr or loom:changes-requested already present> — another Judge's verdict raced mine. Discarding my review; not writing any label."
+gh pr comment $N --body "Standing down: re-checked labels immediately before writing my verdict and found <loom:reviewing removed | loom:pr or loom:changes-requested already present> — another Judge's verdict raced mine. Discarding my review; not writing any label. <!-- loom:judge-note -->"
 ```
 
 **Standing down** (tree moved — do NOT stamp a verdict marker on this note; it
 is not a verdict):
 
 ```bash
-gh pr comment $N --body "Standing down: the PR head moved from \`$REVIEW_HEAD_SHA\` to \`$VERDICT_SHA\` while I was reviewing. A review verdict is a statement about a specific tree, so I am discarding mine rather than labelling a tree I did not evaluate. Leaving the PR on \`loom:review-requested\` for a fresh pass."
+gh pr comment $N --body "Standing down: the PR head moved from \`$REVIEW_HEAD_SHA\` to \`$VERDICT_SHA\` while I was reviewing. A review verdict is a statement about a specific tree, so I am discarding mine rather than labelling a tree I did not evaluate. Leaving the PR on \`loom:review-requested\` for a fresh pass. <!-- loom:judge-note -->"
 gh pr edit $N --remove-label "loom:reviewing"
 ```
 

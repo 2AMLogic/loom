@@ -5,7 +5,6 @@
 //! an unsafe one gets a comment instead, a mixed set splits, the #8010 item-2
 //! snapshot preference) lived in `test-merge-pr-auto-reconcile.sh` until #14905
 //! retired the script's post-merge reconcile; they are now carried by
-//! `stacked_reconcile/tests.rs` (the verb) and
 //! `claim_reconciliation/merged_stack_tests.rs` (the daemon tick, on real git
 //! checkouts). What is here is the per-predicate detail, plus the fidelity
 //! properties the module's own docs claim.

@@ -3,12 +3,26 @@
 //! Claude pool, the walk chooses Codex until a no-op arms the hold, then
 //! Claude until the hold ages out or is cleared.
 use super::*;
+use crate::env_test_support::EnvGuard;
 use std::fs;
+
+const GUARDED_ENV: [&str; 10] = [
+    "LOOM_RUNTIME",
+    "LOOM_RUNTIME_CURATOR",
+    "LOOM_CODEX_PROFILE_ROOT",
+    "LOOM_CODEX_PROFILE",
+    "LOOM_CODEX_HOME",
+    "CODEX_HOME",
+    "LOOM_SPAWN_NO_EXPORT",
+    "LOOM_CODEX_NO_EXEC",
+    sandbox_hold::HOLD_SECS_ENV,
+    ceiling::MAX_CONCURRENT_ENV,
+];
 
 /// The second field only keeps the profile root alive for the guard's scope;
 /// the third holds the crate-wide `LOOM_CODEX_PROFILE_ROOT` lock (#9964).
 struct Env(
-    Vec<(&'static str, Option<String>)>,
+    #[allow(dead_code)] EnvGuard,
     #[allow(dead_code)] tempfile::TempDir,
     #[allow(dead_code)] crate::tokens_pool::profile_root_env::ProfileRootLock,
     #[allow(dead_code)] crate::tokens_pool::codex_home_env::CodexHomeLock,
@@ -17,38 +31,17 @@ impl Env {
     fn new() -> Self {
         let codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let lock = crate::tokens_pool::profile_root_env::lock();
-        let keys = [
-            "LOOM_RUNTIME",
-            "LOOM_RUNTIME_CURATOR",
-            "LOOM_CODEX_PROFILE_ROOT",
-            "LOOM_CODEX_PROFILE",
-            "LOOM_CODEX_HOME",
-            "CODEX_HOME",
-            "LOOM_SPAWN_NO_EXPORT",
-            "LOOM_CODEX_NO_EXEC",
-            sandbox_hold::HOLD_SECS_ENV,
-            ceiling::MAX_CONCURRENT_ENV,
-        ];
-        let prior = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
-        for key in keys {
-            std::env::remove_var(key);
-        }
         let profiles = tempfile::tempdir().unwrap();
         fs::create_dir_all(profiles.path().join("seat")).unwrap();
-        std::env::set_var("LOOM_CODEX_PROFILE_ROOT", profiles.path());
+        let env = EnvGuard::clear(&GUARDED_ENV)
+            .and_set("LOOM_CODEX_PROFILE_ROOT", Some(profiles.path().as_os_str()));
         sandbox_hold::clear("codex");
-        Self(prior, profiles, lock, codex_home_lock)
+        Self(env, profiles, lock, codex_home_lock)
     }
 }
 impl Drop for Env {
     fn drop(&mut self) {
         sandbox_hold::clear("codex");
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
     }
 }
 
