@@ -396,6 +396,15 @@ pub(crate) enum ForgeAction {
         /// closed.
         #[arg(long)]
         force_claim: bool,
+
+        /// The caller is an ATTENDED Builder that has just written its own
+        /// claim label (#14376): the claim label and this host's own lease
+        /// are not blockers, but another host's fresh lease, an open linked
+        /// PR and every never-overridable leg still are. Narrower than
+        /// `--force-claim` (which skips the lease leg entirely). Pair it with
+        /// `lease ensure --require-ownership`: a label alone carries no owner.
+        #[arg(long)]
+        attended_claim: bool,
     },
 
     /// `forge check-branch <issue>` — the #9447 branch-collision hard-stop
@@ -1087,6 +1096,29 @@ pub(crate) enum ForgeAction {
         nonce: String,
     },
 
+    /// `forge verdict-proof <pr> --repo R [--sha S]` (#16709) — read-only:
+    /// do trusted approvals from at least two different runtimes stand at the
+    /// PR's live head? Each verdict comment `post-verdict.sh` posts records
+    /// `<!-- loom:verdict-runtime runtime=R session=S -->`; approvals posted
+    /// after the newest same-head changes-requested count, one per session,
+    /// and a comment with no (or an `unknown`) runtime counts for nothing.
+    /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
+    /// (keep waiting for review: the line names what is missing) or 1.
+    /// `--sha` is the head the caller means; a PR that has moved off it is
+    /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
+    /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).
+    #[command(name = "verdict-proof", visible_alias = "distinct-runtime-approvals")]
+    VerdictProof {
+        /// The PR number.
+        pr: u64,
+        /// `owner/name` (default: this checkout's vetted origin).
+        #[arg(long)]
+        repo: Option<String>,
+        /// The head the caller expects the approvals to be for.
+        #[arg(long, visible_alias = "head")]
+        sha: Option<String>,
+    },
+
     /// `forge verdict-lock acquire|release <pr> --repo R` (#10581) — the
     /// per-PR host lock `post-verdict.sh` holds across its gate read, comment
     /// post and label transition, so a rival verdict cannot land in between
@@ -1352,6 +1384,9 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         ForgeAction::VerdictLock { action, pr, repo } => {
             return super::forge_verdict_cmd::verdict_lock(&action, pr, &repo);
         }
+        ForgeAction::VerdictProof { pr, repo, sha } => {
+            return super::forge_verdict_cmd::verdict_proof(pr, repo.as_deref(), sha.as_deref());
+        }
         ForgeAction::VerdictReconcile {
             pr,
             repo,
@@ -1487,9 +1522,15 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             max_open,
             max_points,
         },
-        ForgeAction::CheckClaim { issue, force_claim } => {
-            ForgeCmd::CheckClaim { issue, force_claim }
-        }
+        ForgeAction::CheckClaim {
+            issue,
+            force_claim,
+            attended_claim,
+        } => ForgeCmd::CheckClaim {
+            issue,
+            force_claim,
+            attended_claim,
+        },
         ForgeAction::CheckBranch {
             issue,
             branch,

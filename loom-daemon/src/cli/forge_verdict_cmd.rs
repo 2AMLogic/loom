@@ -224,6 +224,10 @@ pub(crate) fn verdict_gate(
     };
     let labels = read_labels(repo, pr, &root);
     let own_sweep = std::env::var("LOOM_SWEEP_ID").ok();
+    // #16709: the runtime this caller's comment records (the same env value
+    // `post-verdict.sh` writes), so a same-head approval from another runtime
+    // is not deduped as a repeat.
+    let own_runtime = gate::independent::own_runtime();
     let decision = gate::decide(&GateInput {
         verdict: kind,
         sha,
@@ -236,6 +240,7 @@ pub(crate) fn verdict_gate(
         issues: issues.as_deref(),
         own_sweep: own_sweep.as_deref(),
         acknowledged: acknowledged_comment,
+        own_runtime: own_runtime.as_deref(),
     });
     if matches!(decision, Decision::Proceed(_)) && (comments.is_none() || labels.is_none()) {
         eprintln!(
@@ -323,6 +328,57 @@ pub(crate) fn verdict_reconcile(
     let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
+}
+
+/// `forge verdict-proof` (#16709, read-only): are there approvals from two
+/// different runtimes at the PR's live head, read from its trusted comments?
+/// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
+pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+    // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
+    // checkout's own vetted origin, as `doctor-handback` resolves it.
+    let cwd = std::env::current_dir()?;
+    let repo = match crate::write_scope::may_write_from(&cwd, repo) {
+        crate::write_scope::Verdict::Allow(nwo) => nwo,
+        crate::write_scope::Verdict::Deny(why) => {
+            println!(
+                "{} UNREAD pr={pr} the repository could not be resolved: {why}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+    };
+    let repo = repo.as_str();
+    let root = super::forge_identity_cmd::workspace();
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
+        .ok_output()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    let head = pull.as_ref().and_then(|d| {
+        d.pointer("/head/sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let comments =
+        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
+    let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+    // The proof never claims more than the labels do: an approval whose label
+    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
+    let (line, code) = proof.render(repo, pr);
+    println!("{line}");
+    std::process::exit(code)
+}
+
+/// The label names on a REST pull object (`labels[].name`).
+fn pull_labels(pull: &Value) -> Vec<String> {
+    pull.get("labels")
+        .and_then(Value::as_array)
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `forge verdict-labels`.
