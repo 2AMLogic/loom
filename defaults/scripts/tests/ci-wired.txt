@@ -290,6 +290,7 @@ test-worktree-hookspath.sh
 test-worktree-refused-claim-no-lease.sh
 test-worktree-root-override.sh
 test-worktree-sentinel.sh
+test-worktree-unclaimed-recovery.sh
 
 # tests/hooks/ (repo root) — Claude-path guard suites, wired since #4769.
 tests/hooks/test-guard-cross-tool-champion.sh
