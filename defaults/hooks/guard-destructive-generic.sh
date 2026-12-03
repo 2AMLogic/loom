@@ -12797,6 +12797,15 @@ cargo_clean_scope_match() {
 # `target-dir = "..."` line is inside the literal `[build]` table (not
 # `[build.foo]` or an unrelated table), matching the one key cargo's own
 # resolution needs here.
+#
+# Exit status (#16393): 0 = parsed (the value is printed, or nothing when the
+# file sets none); 1 = no such file; $_CARGO_TOML_AWK_FAILED = the awk pass
+# failed, so the file could not be read at all. Every caller below runs inside
+# a command substitution, where nothing a `_mask_failed` record sets would
+# survive, so the failure leaves as THAT status instead -- up through the two
+# walk-up functions, out of cargo_clean_effective_target_dir -- to the one
+# main-shell assignment that records it.
+_CARGO_TOML_AWK_FAILED=3
 _cargo_toml_target_dir_value() {
     local f="$1"
     [[ -f "$f" ]] || return 1
@@ -12821,7 +12830,7 @@ _cargo_toml_target_dir_value() {
             print strip(val)
             exit
         }
-    ' "$f" 2>/dev/null
+    ' "$f" 2>/dev/null || return "$_CARGO_TOML_AWK_FAILED"
 }
 
 # Walks up from $1 to the filesystem root looking for `.cargo/config.toml` /
@@ -12829,13 +12838,16 @@ _cargo_toml_target_dir_value() {
 # CLOSEST ancestor that sets `build.target-dir` wins. A relative value is
 # resolved against the directory the config file itself was found in (cargo's
 # documented behavior: relative target-dir paths are relative to the config
-# file's own location, not the invocation cwd).
+# file's own location, not the invocation cwd). Returns 1 when no ancestor
+# sets it, $_CARGO_TOML_AWK_FAILED when one could not be read.
 _cargo_config_walk_up_target_dir() {
-    local dir="$1" f val
+    local dir="$1" f val rc
     while [[ -n "$dir" ]]; do
         for f in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
             if [[ -f "$f" ]]; then
-                val=$(_cargo_toml_target_dir_value "$f")
+                rc=0
+                val=$(_cargo_toml_target_dir_value "$f") || rc=$?
+                [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
                 if [[ -n "$val" ]]; then
                     [[ "$val" != /* ]] && val="$dir/$val"
                     printf '%s' "$val"
@@ -12851,12 +12863,15 @@ _cargo_config_walk_up_target_dir() {
 
 # Lowest-precedence fallback: the user-global $CARGO_HOME/config.toml (default
 # ~/.cargo/config.toml) — this is the actual file the #6684 incident hit.
+# Same status contract as _cargo_config_walk_up_target_dir.
 _cargo_home_config_target_dir() {
-    local home="${CARGO_HOME:-$HOME/.cargo}" f val
+    local home="${CARGO_HOME:-$HOME/.cargo}" f val rc
     [[ -n "$home" ]] || return 1
     for f in "$home/config.toml" "$home/config"; do
         if [[ -f "$f" ]]; then
-            val=$(_cargo_toml_target_dir_value "$f")
+            rc=0
+            val=$(_cargo_toml_target_dir_value "$f") || rc=$?
+            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
             if [[ -n "$val" ]]; then
                 [[ "$val" != /* ]] && val="$home/$val"
                 printf '%s' "$val"
@@ -12872,10 +12887,13 @@ _cargo_home_config_target_dir() {
 # default) then the resolved absolute path. Only a "config" source is ever
 # compared against the repo root by the caller — see the block header above
 # for why an explicit CARGO_TARGET_DIR (env) is never treated as the hazard.
+# Returns $_CARGO_TOML_AWK_FAILED, printing nothing, when a config file's
+# target-dir could not be read (#16393): a value nobody could parse is neither
+# proven shared nor proven repo-local.
 cargo_clean_effective_target_dir() {
     local repo_root="$1" cwd="$2" same_cmd_env="$3"
     local base_cwd="${cwd:-$repo_root}"
-    local resolved="" source=""
+    local resolved="" source="" rc
     if [[ -n "$same_cmd_env" ]]; then
         resolved="$same_cmd_env"
         source="env"
@@ -12892,10 +12910,14 @@ cargo_clean_effective_target_dir() {
             fi
         fi
         if [[ -z "$resolved" ]]; then
-            resolved=$(_cargo_config_walk_up_target_dir "$base_cwd") || resolved=""
+            rc=0
+            resolved=$(_cargo_config_walk_up_target_dir "$base_cwd") || rc=$?
+            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
         fi
         if [[ -z "$resolved" ]]; then
-            resolved=$(_cargo_home_config_target_dir) || resolved=""
+            rc=0
+            resolved=$(_cargo_home_config_target_dir) || rc=$?
+            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
         fi
         if [[ -z "$resolved" ]]; then
             # No config anywhere sets target-dir — cargo's own default.
@@ -12915,7 +12937,12 @@ if echo "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo[[:space:]]+cle
     _CARGO_CLEAN_FLAG=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '1p')
     if [[ "$_CARGO_CLEAN_FLAG" == "1" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
         _CARGO_CLEAN_ENV=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '2p')
-        _CARGO_TD_INFO=$(cargo_clean_effective_target_dir "$REPO_ROOT" "$CWD" "$_CARGO_CLEAN_ENV")
+        # #16393: the status of the target-dir read is this assignment's to
+        # see. The awk pass itself runs two command substitutions deeper, where
+        # a `_mask_failed` record would be lost, and a read that failed prints
+        # nothing -- so SOURCE below is empty, this site stays quiet, and the
+        # final ALLOW refuses masker-failed (#16331).
+        _CARGO_TD_INFO=$(cargo_clean_effective_target_dir "$REPO_ROOT" "$CWD" "$_CARGO_CLEAN_ENV") || _mask_failed _cargo_toml_target_dir_value "$?"
         _CARGO_TD_SOURCE=$(printf '%s\n' "$_CARGO_TD_INFO" | sed -n '1p')
         _CARGO_TD_PATH=$(printf '%s\n' "$_CARGO_TD_INFO" | sed -n '2p')
         if [[ "$_CARGO_TD_SOURCE" == "config" ]] && [[ -n "$_CARGO_TD_PATH" ]] && \
@@ -13783,6 +13810,16 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
     if [[ "${LOOM_WORKSPACE:-}" == /* && "$(git -C "$LOOM_WORKSPACE" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _pcm_ws_common=$(primary_checkout_common_dir "$LOOM_WORKSPACE") || _pcm_ws_common=""
     fi
+    # #16393: the records are captured rather than piped in through a process
+    # substitution, which discards the pass's exit status -- an awk that
+    # rejected this one program left the loop nothing to read and the deny
+    # below never fired (a silent allow; the unconditional passes kept
+    # working, so nothing recorded a failure either). The status is now this
+    # assignment's: a failed pass is recorded and the final ALLOW refuses
+    # (#16331). `<<<` on an empty capture yields one empty line, which the
+    # `_pcm_sub` guard skips, so a pass that simply found NO mutation -- it
+    # prints nothing -- still allows.
+    _pcm_records=$(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD") || _mask_failed resolve_primary_mutations "$?"
     while IFS=$'\037' read -r _pcm_cwd _pcm_sub _pcm_args; do
         [[ -z "$_pcm_sub" ]] && continue
         if [[ "$_pcm_cwd" == *"'"* || "$_pcm_cwd" == *'"'* ]]; then
@@ -13875,7 +13912,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
         if [[ "$_pcm_deny" == true ]]; then
             deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
-    done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
+    done <<< "$_pcm_records"
 fi
 
 # =============================================================================
