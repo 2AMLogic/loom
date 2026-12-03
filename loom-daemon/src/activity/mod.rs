@@ -59,7 +59,6 @@ pub mod transcript_archive;
 pub mod transcript_ingest;
 pub mod transcript_parse;
 mod usage_report;
-pub mod weekly_point_calibration;
 pub mod weekly_point_history;
 
 // Re-export public types from models
@@ -148,14 +147,6 @@ pub use models::{ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
 
 // Token/cost usage report types (Issue #8062) — `loom-daemon usage-report`.
 pub use usage_report::{UsageReportGroupBy, UsageReportRow};
-
-// $-eq-per-weekly-limit-point calibration (Issue #8348, part of #8063) — the
-// pure join + step-change detector; its `loom-daemon health` wiring is a
-// separate sub-issue.
-pub use weekly_point_calibration::{
-    calibrate, CalibrationSeries, DailyValue, DayCalibration, StepChangeDirection, BASELINE_DAYS,
-    STEP_CHANGE_FOLD_THRESHOLD,
-};
 
 // Daily weekly-limit-point history (Issue #8347, part of #8063) — the sampling
 // side is written best-effort by `loom-daemon tokens check --ranking`; the read
