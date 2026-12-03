@@ -20,10 +20,10 @@
 #     every guard suite stayed green on ubuntu.
 #
 # A lexer cannot be shadowed faithfully from PATH, so the second shape is
-# pinned here on the SOURCE instead: every awk regex literal in the guard is
-# read (after `~`, as a regex argument, and in pattern position), and a
-# bracket expression carrying an unescaped `/` fails the suite. Escaping it
-# (`\/`) is the same character set in gawk, mawk and the one-true-awk, so the
+# pinned here on the SOURCE instead: scan the guard for regex literals in
+# awk patterns and expressions. A bracket expression carrying an unescaped
+# `/` fails the suite. Escaping it (`\/`) preserves the character set in
+# gawk, mawk and the one-true-awk, so the
 # repair is neutral on ubuntu. A shell comment that happens to spell the shape
 # trips the check too; reword the comment rather than loosening this.
 #
@@ -57,28 +57,33 @@ check() {   # <description> <expected> <actual>
   fi
 }
 
-[[ -r "$GUARD" ]] || { echo "guard not readable: $GUARD" >&2; exit 1; }
-
 # A regex literal is a run of: an ordinary character that is neither `/` nor
 # `\`, a backslash pair (`\/`, `\(`, `\\`...), or a COMPLETE earlier bracket
 # expression (so only the bracket under test is entered). The defect is an
-# OPEN `[` whose content -- ordinary characters and backslash pairs, never
-# `]` -- is followed by a bare `/`. Written for `grep -E`, one line at a time:
-# an awk regex literal cannot span lines.
-#
-# Positions (a `/` there is never division):
-#   - after `~` (`x ~ /re/`, `x !~ /re/`);
-#   - after the `(` / `,` that opens a regex argument (`sub(/`, `gsub(/`,
-#     `match($0, /`, `split(s, a, /`);
-#   - in pattern position, where a rule starts with its own regex: at the
-#     start of a line, or after `!`, `&&` or `||` (`/re/ { ... }`,
-#     `in_build && /^[ \t]*target-dir/ { ... }`).
-# The open bracket may be `[` or `[^`, its content may include POSIX classes
-# (`[:alpha:]`), and a bare `/` directly after the `[`, `[^` or a class counts.
+# OPEN bracket followed by a bare `/`. A leading `]` (after an optional
+# negation) is a member, including in complete brackets before the bad one.
 ITEM='(\[:[a-z]+:\]|[^]/\\]|\\.)'
-INTRO='(^[[:space:]]*|(~|[(,]|&&|\|\||!)[[:space:]]*)/'
-BODY='([^/\\[]|\\.|\[\^?'"${ITEM}"'*\])*'
-BAD_LITERAL="${INTRO}${BODY}"'\[\^?'"${ITEM}"'*/'
+CLASS_START='\[\^?]?'
+# A rule can start on the same line as the shell's opening quote. Within
+# awk, a literal can also be an operand, e.g. after =, return, ? or :.
+KEYWORD='(^|[^[:alnum:]_])(return|print|printf|exit)'
+INTRO="(^|['~(,!=?:;{]|&&|\|\||awk[[:space:]]+\"|$KEYWORD)[[:space:]]*/"
+BODY='([^/\\[]|\\.|'"${CLASS_START}${ITEM}"'*\])*'
+BAD_LITERAL="${INTRO}${BODY}${CLASS_START}${ITEM}*/"
+
+# Keep grep's output (count or numbered lines). Only exit 1 means no match.
+scan() {
+    local format="$1" file="$2" status=0
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        echo "expected a readable regular file: $file" >&2
+        return 2
+    fi
+    LC_ALL=C grep -E "$format" "$BAD_LITERAL" "$file" || status=$?
+    if (( status > 1 )); then
+        echo "could not scan $file (grep exited $status)" >&2
+        return "$status"
+    fi
+}
 
 echo ""
 echo -e "=== Testing guard-destructive.sh awk portability (static) ==="
@@ -93,8 +98,9 @@ cat >"$FIXTURE/fixture.awk" <<'EOF'
                     if (seg ~ /^[A-Za-z0-9_./+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) lead++
                     sub(/^function[ \t]+[A-Za-z0-9_./+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
 EOF
+count=$(scan -c "$FIXTURE/fixture.awk")
 check "the pattern finds the bracketed-/ literal that broke the macOS leg (#16172)" \
-    "2" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/fixture.awk" || true)"
+    "2" "$count"
 # One form per line, each rejected by the one-true-awk on its own (Judge, #16297),
 # so each line must match by itself.
 cat >"$FIXTURE/forms.awk" <<'EOF'
@@ -107,9 +113,18 @@ cat >"$FIXTURE/forms.awk" <<'EOF'
     in_build && /^[ \t]*[/]/ { n++ }
     /^[/]/ || $1 == "x" { n++ }
     ! /^[/]/ { n++ }
+    awk '/[a/b]/ { print }'
+    awk "/[a/b]/ { print }"
+    { x = /[a/b]/ }
+    function f() { return /[a/b]/ }
+    { x = $1 ? /[a/b]/ : 0 }
+    { x = $1 ? 0 : /[a/b]/ }
+    $0 ~ /[]a/b]/
+    $0 ~ /[^]a/b]/
+    $0 ~ /[]a][b/c]/
 EOF
-check "the pattern finds a bare / right after [, after [^, after a POSIX class, in match()/split() literals, and in pattern position" \
-    "9" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/forms.awk" || true)"
+count=$(scan -c "$FIXTURE/forms.awk")
+check "the pattern finds every unsafe literal in the shell and awk forms" "18" "$count"
 cat >"$FIXTURE/fixed.awk" <<'EOF'
                     if (seg ~ /^[A-Za-z0-9_.\/+@%,:?~-]+[ \t]*\(\)[ \t]*[\{(]/) lead++
                     sub(/^function[ \t]+[A-Za-z0-9_.\/+@%,:?~-]+([ \t]*\(\))?[ \t]*[\{(][ \t]*/, "", seg)
@@ -123,19 +138,29 @@ cat >"$FIXTURE/fixed.awk" <<'EOF'
                     if ($0 ~ /[[:alpha:]]\/x/) y++
     /^[ \t]*[\/]/ { n++ }
     in_build && /^[ \t]*target-dir[ \t]*=/ {
+    awk '/[a\/b]/ { print }'
+    awk "/[a\/b]/ { print }"
+    { x = /[a\/b]/ }
+    function f() { return /[a\/b]/ }
+    { x = $1 ? /[a\/b]/ : /[c\/d]/ }
+    $0 ~ /[]a\/b]/
+    $0 ~ /[^]a\/b]/
+    $0 ~ /[]a][b\/c]/
+    $0 ~ /[]a]/
+    { print "/[a/b]" }
 EOF
+count=$(scan -c "$FIXTURE/fixed.awk")
 check "and accepts the escaped form, a bracket that closes before the slash, escaped slashes outside brackets, and a pattern-position rule" \
-    "0" "$(grep -cE "$BAD_LITERAL" "$FIXTURE/fixed.awk" || true)"
+    "0" "$count"
 
 for file in "$GUARD" "$MIRROR"; do
-    [[ -r "$file" ]] || continue
-    hits="$(grep -nE "$BAD_LITERAL" "$file" || true)"
+    hits=$(scan -n "$file")
     if [[ -z "$hits" ]]; then
         PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: ${file#$REPO_ROOT/}: no regex literal carries a bare / inside a bracket expression"
+        echo -e "  ${GREEN}PASS${NC}: ${file#"$REPO_ROOT"/}: no regex literal carries a bare / inside a bracket expression"
     else
         FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: ${file#$REPO_ROOT/}: a regex literal carries a bare / inside a bracket expression -- the one-true-awk (macOS) ends the literal there"
+        echo -e "  ${RED}FAIL${NC}: ${file#"$REPO_ROOT"/}: a regex literal carries a bare / inside a bracket expression -- the one-true-awk (macOS) ends the literal there"
         echo "$hits" | sed 's/^/       /' | cut -c1-160
     fi
 done
