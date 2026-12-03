@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T15:33:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-02T19:09:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -79,6 +79,7 @@ _None._
 - **#16371**: A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
 
 ## Ready
 
@@ -141,13 +142,19 @@ Issues currently being built (`loom:building`).
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16473**: [ci-daily] Supply Chain
 - **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **#16482**: libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping)
 - **#16486**: merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup
+- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter
 - **#16533**: Scope rusqlite functions and limits to loom-daemon tests
+- **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope)
+- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC)
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
+- **#16541**: Share is_launch_log_path between pi_usage and agy_usage via launch_record
 
 ## PRs Awaiting Review
 
@@ -157,6 +164,9 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
+- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof
+- **#16545**: refactor: share is_launch_log_path via launch_record
+- **#16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter
 
 ## Approved (Awaiting Merge)
 
@@ -341,7 +351,7 @@ Issues carrying `loom:curated`.
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source *(curated)*
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH *(curated)*
 - **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
-- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)* *(held)*
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)*
 - **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16469**: Port residual core fixes upstream and make source-coupled guard suites behavioural *(curated)* *(held)*
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)*
@@ -353,6 +363,10 @@ Issues carrying `loom:curated`.
 - **#16496**: Resolve proven worktree paths in Repo Skills force-operation checks *(curated)* *(held)*
 - **#16497**: Explain safe stash recovery in main and linked worktrees *(curated)* *(held)*
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
+- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(curated)*
+- **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope) *(curated)*
+- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC) *(curated)*
+- **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -363,7 +377,8 @@ Issues carrying `loom:curated`.
 - **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC) *(hermit)* *(held)*
 - **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
 - **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
-- **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(hermit)* *(held)*
+- **#16546**: Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon *(hermit)*
+- **#16547**: Remove stale per-repo token pool provisioning instructions from the daemon reference *(hermit)*
 
 ## Epics
 
@@ -381,13 +396,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 40 |
 | Very important | 0 |
-| Important | 16 |
+| Important | 17 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 51 |
+| In Progress (`loom:building`) | 57 |
 | Held, no other bucket | 87 |
-| PRs awaiting review | 4 |
+| PRs awaiting review | 7 |
 | Approved PRs awaiting merge | 41 |
-| Curated | 145 |
-| Architect / Hermit proposals | 8 |
+| Curated | 149 |
+| Architect / Hermit proposals | 9 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
