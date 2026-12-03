@@ -36,10 +36,10 @@ check_dispatch() {
     local role=$1 task_model=$2 expected=$3 brief actual
     brief=$(task_model="$task_model" session_coauthor="$session_coauthor" bash -eu -c "$recipe")
     [[ "$brief" == "$expected" ]]
-    git commit -qm "$role fixture" -m "$(printf 'Loom-Issue: example/repo#1\n%s' "$brief")" --allow-empty
+    git commit -qm "$role fixture" -m "$(printf 'Loom-Issue: owner/repo#1\n%s' "$brief")" --allow-empty
     actual=$(git log -1 --format='%(trailers:key=Co-authored-by,valueonly)')
     [[ "$actual" == "${expected#*: }" ]]
-    [[ $(git log -1 --format='%(trailers:key=Loom-Issue,valueonly)') == example/repo#1 ]]
+    [[ $(git log -1 --format='%(trailers:key=Loom-Issue,valueonly)') == owner/repo#1 ]]
     printf '%s -> %s\n' "$role" "$actual"
 }
 
