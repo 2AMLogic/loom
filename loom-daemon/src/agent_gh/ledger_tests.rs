@@ -260,9 +260,7 @@ fn fake_git(dir: &Path, body: &str) -> String {
 
 #[test]
 fn the_remote_read_names_the_origin_repo() {
-    // The read goes through the shared per-checkout cache (#16638), whose
-    // `git` children are pointed away from the host's own config for this
-    // thread, like the fixture's `git` is.
+    // Read the same isolated Git configuration as the fixture.
     crate::git_utils::checkout_facts::set_test_git_env(&[
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -283,11 +281,8 @@ fn the_remote_read_names_the_origin_repo() {
     // No origin, an unparseable URL, no git at all: no repository, no error.
     assert_eq!(bounded_remote("git", &repo("no-origin", None), budget), None);
     assert_eq!(bounded_remote("git", &repo("odd", Some("not a url")), budget), None);
-    // A cold root, so the read has to reach `git`: a warm one is served
-    // from the cache without one.
     let missing = tmp.path().join("no-such-git");
-    let cold = repo("cold", Some("git@github.com:acme/app.git"));
-    assert_eq!(bounded_remote(&missing.to_string_lossy(), &cold, budget), None);
+    assert_eq!(bounded_remote(&missing.to_string_lossy(), &app, budget), None);
     crate::git_utils::checkout_facts::set_test_git_env(&[]);
 }
 

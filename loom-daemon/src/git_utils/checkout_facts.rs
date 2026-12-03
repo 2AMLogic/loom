@@ -33,9 +33,8 @@
 //! running daemon, and other conditional includes (`gitdir:`, `hasconfig:`)
 //! change only with the files already watched.
 //!
-//! Lookups are keyed by the checkout as given, so two spellings of one
-//! checkout hold two entries (a few `stat`s each, never a wrong answer), and
-//! linked worktrees sharing a common directory keep distinct URLs.
+//! Each lookup resolves its directory before consulting the cache. A retargeted
+//! symlink follows the new checkout, and linked worktrees keep distinct URLs.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -184,7 +183,7 @@ enum Git<'a> {
     Checkout { site: &'static str },
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
     dir: PathBuf,
     repository_overrides: [Option<OsString>; 3],
@@ -226,23 +225,25 @@ fn remember(cache: &mut Cache) {
     }
 }
 
-/// The key: `dir` as given, or anchored at the current directory when
-/// relative, so a later `chdir` is a different key rather than a stale answer.
-fn key(git: Git<'_>, dir: &Path) -> CacheKey {
-    let dir = if dir.is_absolute() {
-        dir.to_path_buf()
+/// Resolve the directory on every lookup: Git cannot discover a checkout from
+/// a missing directory, and follows a symlink through its physical ancestors.
+fn key(git: Git<'_>, dir: &Path) -> Option<CacheKey> {
+    // Git treats an empty `-C` as the current directory.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
     } else {
-        std::env::current_dir().map_or_else(|_| dir.to_path_buf(), |cwd| cwd.join(dir))
+        dir
     };
+    let dir = dir.canonicalize().ok()?;
     // Both policies can use the same entry unless the ambient repository differs.
     let repository_overrides = match git {
         Git::Ambient(_) => ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].map(git_env),
         Git::Checkout { .. } => Default::default(),
     };
-    CacheKey {
+    Some(CacheKey {
         dir,
         repository_overrides,
-    }
+    })
 }
 
 /// The common git directory of the checkout at `dir`, as an absolute path,
@@ -256,13 +257,16 @@ pub(crate) fn common_dir_as(
     timeout: Option<Duration>,
 ) -> Option<PathBuf> {
     let (program, dir) = (program.to_string(), dir.to_path_buf());
-    run_within(timeout, move || layout_lookup(Git::Ambient(&program), &dir, timeout))
-        .map(|l| l.common_dir.clone())
+    run_within(timeout, move || {
+        let git = Git::Ambient(&program);
+        layout_lookup(git, &key(git, &dir)?, timeout)
+    })
+    .map(|l| l.common_dir.clone())
 }
 
-fn layout_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
-    let key = key(git, dir);
-    if let Some(hit) = live(with_cache(|c| c.layouts.get(&key).cloned())) {
+fn layout_lookup(git: Git<'_>, key: &CacheKey, timeout: Option<Duration>) -> Option<Arc<Layout>> {
+    let dir = &key.dir;
+    if let Some(hit) = live(with_cache(|c| c.layouts.get(key).cloned())) {
         return Some(hit);
     }
     let started = Instant::now();
@@ -275,6 +279,7 @@ fn layout_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<
         .ancestors()
         .map(|a| Watched::new(a.join(".git")))
         .collect();
+    watched.push(Watched::new(key.dir.clone()));
     // One path per child: with two on one stdout a newline inside a path is
     // indistinguishable from the separator (`rev-parse -z` is newer than the
     // git this runs on).
@@ -291,7 +296,7 @@ fn layout_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<
     });
     with_cache(|c| {
         remember(c);
-        c.layouts.insert(key, Arc::clone(&entry));
+        c.layouts.insert(key.clone(), Arc::clone(&entry));
     });
     Some(entry)
 }
@@ -351,7 +356,6 @@ pub(crate) fn origin_url_bounded_as(
 fn origin_url_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<String> {
     let (program, dir) = (program.to_string(), dir.to_path_buf());
     run_within(timeout, move || origin_lookup(Git::Ambient(&program), &dir, timeout))
-        .and_then(|o| o.url.clone())
 }
 
 /// Effective origin of the given checkout, ignoring inherited repository overrides.
@@ -365,7 +369,6 @@ pub(crate) fn checkout_origin_url(
     run_within(Some(timeout), move || {
         origin_lookup(Git::Checkout { site }, &dir, Some(timeout))
     })
-    .and_then(|o| o.url.clone())
 }
 
 /// Run `f` and return its answer. With a budget, bounded callers must not be
@@ -380,6 +383,20 @@ fn run_within<T: Send + 'static>(
     let Some(budget) = budget else {
         return f();
     };
+    // A worker stuck in a filesystem call cannot be cancelled. Its permit
+    // stays with it after a timeout, limiting all three bounded entry points
+    // together without growing a queue of retries.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    bounded_worker(&WORKERS, budget, f)
+}
+
+fn bounded_worker<T: Send + 'static>(
+    workers: &'static tokio::sync::Semaphore,
+    budget: Duration,
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let started = Instant::now();
+    let permit = workers.try_acquire().ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(test)]
     let env = GIT_ENV.with(|g| g.borrow().clone());
@@ -389,6 +406,7 @@ fn run_within<T: Send + 'static>(
             #[cfg(test)]
             GIT_ENV.with(|g| *g.borrow_mut() = env);
             let found = f();
+            drop(permit);
             #[cfg(test)]
             let forks = git_spawns();
             #[cfg(not(test))]
@@ -396,7 +414,9 @@ fn run_within<T: Send + 'static>(
             let _ = tx.send((found, forks));
         })
         .ok()?;
-    let (found, forks) = rx.recv_timeout(budget).ok()?;
+    let (found, forks) = rx
+        .recv_timeout(budget.saturating_sub(started.elapsed()))
+        .ok()?;
     #[cfg(test)]
     SPAWNS.with(|c| c.set(c.get() + forks));
     #[cfg(not(test))]
@@ -404,70 +424,101 @@ fn run_within<T: Send + 'static>(
     found
 }
 
-fn origin_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
-    let key = key(git, dir);
-    if let Some(hit) = live(with_cache(|c| c.origins.get(&key).cloned())) {
-        return Some(hit);
-    }
+fn origin_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<String> {
     let started = Instant::now();
-    let layout = layout_lookup(git, dir, timeout)?;
-    let mut watched = layout.watched.clone();
-    // Stamped before the URL is asked for, so an edit made while git runs is
-    // a mismatch on the next call rather than being hidden.
-    let listed = spawn(git, dir, CONFIG_ARGS, timeout, started)?;
-    if !listed.status.success() {
+    let key = key(git, dir)?;
+    if let Some(hit) = live(with_cache(|c| c.origins.get(&key).cloned())) {
+        return hit.url.clone();
+    }
+    let dir = &key.dir;
+    let layout = layout_lookup(git, &key, timeout)?;
+    let watched = config_watches(git, dir, &layout, timeout, started);
+    let out = spawn(git, dir, ORIGIN_ARGS, timeout, started)?;
+    // Only exit 2 establishes absence. A transient fatal error is retried.
+    let url = if out.status.code() == Some(2) {
+        None
+    } else {
+        Some(url_from_output(&out)?)
+    };
+    if let Some(mut watched) = watched {
+        watched.extend_from_slice(&layout.watched);
+        let entry = Arc::new(Origin {
+            url: url.clone(),
+            watched,
+            at: Instant::now(),
+        });
+        with_cache(|c| {
+            remember(c);
+            c.origins.insert(key, entry);
+        });
+    }
+    url
+}
+
+/// A process about to exec cannot reuse cache discovery. Ask the same Git
+/// command for its effective URL once, within the caller's deadline.
+pub(crate) fn origin_url_once(program: &str, dir: &Path, budget: Duration) -> Option<String> {
+    let out = spawn(Git::Ambient(program), dir, ORIGIN_ARGS, Some(budget), Instant::now())?;
+    url_from_output(&out)
+}
+
+fn url_from_output(out: &Output) -> Option<String> {
+    if !out.status.success() {
         return None;
     }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let url = text.trim();
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// Only trust a list collected while every file that could change its
+/// contents was watched. A first encounter with an include needs another
+/// pass: it may have gained its own include just after Git read it.
+fn config_watches(
+    git: Git<'_>,
+    dir: &Path,
+    layout: &Layout,
+    timeout: Option<Duration>,
+    started: Instant,
+) -> Option<Vec<Watched>> {
     let mut files = BTreeSet::from([
         layout.common_dir.join("config"),
         layout.git_dir.join("config.worktree"),
-        // Rewritten on every branch switch: an `includeIf "onbranch:"` that
-        // was inactive (so unlisted) can activate on it.
         layout.git_dir.join("HEAD"),
     ]);
-    let root = worktree_root(&layout, &key.dir);
-    files.extend(
-        ambient_config_files()
-            .into_iter()
-            .map(|path| root.join(path)),
-    );
-    for (file, k, value) in config_entries(&listed.stdout, &root) {
-        let is_include =
-            k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path"));
-        if is_include {
-            if let Some(target) = include_target(&file, &value) {
-                files.insert(target);
-            }
-        }
-        files.insert(file);
-    }
-    watched.extend(files.into_iter().map(Watched::new));
-    let out = spawn(git, dir, ORIGIN_ARGS, timeout, started)?;
-    // Absence is an answer only when git says so: `remote get-url` exits 2 for
-    // an unknown remote. Any other failure (128: a transient fatal) is not one,
-    // and caches nothing, so the next call asks again.
-    let url = if out.status.success() {
-        let url = String::from_utf8_lossy(&out.stdout);
-        let url = url.trim();
-        if url.is_empty() {
+    let ambient = ambient_config_files();
+    files.extend(ambient.iter().filter(|p| p.is_absolute()).cloned());
+    // On sustained churn return the fresh get-url answer without caching it.
+    for _ in 0..3 {
+        let watched: Vec<_> = files.iter().cloned().map(Watched::new).collect();
+        // Git's prefix is relative to the directory it actually switched to.
+        // It is empty for a bare repo or when Git stayed in the invocation
+        // directory. This also handles separate git dirs and repository overrides.
+        let prefix = spawn(git, dir, &["rev-parse", "--show-prefix"], timeout, started)?;
+        if !prefix.status.success() {
             return None;
         }
-        Some(url.to_owned())
-    } else if out.status.code() == Some(2) {
-        None
-    } else {
-        return None;
-    };
-    let entry = Arc::new(Origin {
-        url,
-        watched,
-        at: Instant::now(),
-    });
-    with_cache(|c| {
-        remember(c);
-        c.origins.insert(key, Arc::clone(&entry));
-    });
-    Some(entry)
+        let bytes = prefix.stdout.strip_suffix(b"\n")?;
+        let prefix = path_from_raw_bytes(bytes.to_vec());
+        let root = dir.ancestors().nth(prefix.components().count())?;
+        files.extend(ambient.iter().map(|p| root.join(p)));
+        let listed = spawn(git, dir, CONFIG_ARGS, timeout, started)?;
+        if !listed.status.success() {
+            return None;
+        }
+        for (file, k, value) in config_entries(&listed.stdout, root) {
+            if k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path")) {
+                if let Some(target) = include_target(&file, &value) {
+                    files.insert(target);
+                }
+            }
+            files.insert(file);
+        }
+        if files.len() == watched.len() && watched.iter().all(Watched::unchanged) {
+            return Some(watched);
+        }
+    }
+    None
 }
 
 fn git_env(name: &str) -> Option<OsString> {
@@ -522,30 +573,11 @@ fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Where git anchors the relative paths it prints for config files: the
-/// root of the working tree it `chdir`s to before reading them. Read from
-/// the layout, without another fork: a linked worktree's `gitdir` names its
-/// `.git` file, a main checkout's git dir is its root's `.git`, and a bare
-/// repository has no root beyond `dir`.
-fn worktree_root(layout: &Layout, dir: &Path) -> PathBuf {
-    if let Ok(bytes) = std::fs::read(layout.git_dir.join("gitdir")) {
-        let path = path_from_raw_bytes(bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec());
-        if let Some(root) = layout.git_dir.join(path).parent() {
-            return root.to_path_buf();
-        }
-    }
-    match layout.git_dir.file_name() {
-        Some(name) if name == ".git" => layout.git_dir.parent().unwrap_or(dir).to_path_buf(),
-        _ => dir.to_path_buf(),
-    }
-}
-
 /// The file an `include.path` / `includeIf.*.path` value names: `~/` is the
 /// home directory, a relative path is relative to the including file.
 fn include_target(including: &Path, value: &[u8]) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix(b"~/") {
-        return std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(path_from_raw_bytes(rest.to_vec())));
+        return git_env("HOME").map(|h| PathBuf::from(h).join(path_from_raw_bytes(rest.to_vec())));
     }
     let p = path_from_raw_bytes(value.to_vec());
     if p.is_absolute() {
@@ -762,7 +794,7 @@ mod tests {
         assert_eq!(warm.0, Some(expected_common.clone()));
         assert_eq!(warm.1.as_deref(), Some(URL));
         assert_eq!(warm.2, Some(expected_common.clone()));
-        assert_eq!(forks, 4, "two rev-parse, one config list, one get-url");
+        assert_eq!(forks, 5, "two layout reads, one prefix, one config list, one get-url");
 
         let (again, forks) = spawns_of(|| {
             (0..5)
@@ -797,7 +829,7 @@ mod tests {
 
         let (url, forks) = spawns_of(|| origin_url(&root));
         assert_eq!(url.as_deref(), Some("https://github.com/newco/app.git"));
-        assert_eq!(forks, 2, "the config list and get-url again; the layout is still warm");
+        assert_eq!(forks, 3, "the prefix, config list and get-url again; the layout is warm");
         assert_eq!(spawns_of(|| origin_url(&root)).1, 0);
     }
 
@@ -1125,6 +1157,108 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn both_facts_follow_a_retargeted_lookup_symlink() {
+        use std::os::unix::fs::symlink;
+        let _iso = isolated();
+        let a = checkout(true);
+        let b = checkout(true);
+        let link = a.path().join("lookup");
+        for (tree, url) in [(&a, URL), (&b, "https://b.invalid/app")] {
+            let root = main_of(tree.path());
+            git(&root, &["remote", "set-url", "origin", url]);
+            let sub = root.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            symlink(sub, &link).unwrap();
+            assert_eq!(origin_url(&link).as_deref(), Some(url));
+            assert_eq!(
+                common_dir_as("git", &link, None),
+                Some(root.canonicalize().unwrap().join(".git"))
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn neither_fact_survives_a_missing_lookup_directory() {
+        let _iso = isolated();
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(origin_url(&sub).as_deref(), Some(URL));
+        assert_eq!(
+            common_dir_as("git", &sub, None),
+            Some(root.canonicalize().unwrap().join(".git"))
+        );
+        std::fs::rename(&sub, root.join("moved")).unwrap();
+        assert_eq!(origin_url(&sub), None);
+        assert_eq!(common_dir_as("git", &sub, None), None);
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_separate_git_dir_tracks_relative_config_at_the_worktree_root() {
+        let _iso = Isolated;
+        let tree = tempfile::tempdir().unwrap();
+        git(tree.path(), &["init", "-q", "--separate-git-dir", "metadata", "work"]);
+        let root = tree.path().join("work");
+        git(&root, &["remote", "add", "origin", URL]);
+        let sub = root.join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        set_test_git_env(&[
+            ("GIT_CONFIG_GLOBAL", "relative.cfg"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        assert_eq!(origin_url(&sub).as_deref(), Some(URL));
+        std::fs::write(
+            root.join("relative.cfg"),
+            instead_of("https://global.invalid/", "https://github.com/acme/"),
+        )
+        .unwrap();
+        assert_eq!(origin_url(&sub).as_deref(), Some("https://global.invalid/app.git"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn an_include_added_during_discovery_is_tracked_on_the_next_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        let _iso = isolated();
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        // Change an already-included file just after Git lists it. Even a
+        // pre-list stamp of the repository config alone cannot catch this.
+        git(&root, &["config", "include.path", "../parent.cfg"]);
+        std::fs::write(root.join("parent.cfg"), "").unwrap();
+        let child = root.join("child.cfg");
+        let rewrite = |base| instead_of(base, "https://github.com/acme/");
+        std::fs::write(&child, rewrite("https://first.invalid/")).unwrap();
+        let stub = tree.path().join("git-once");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+if [ "$3" = config ] && [ "$4" = --list ] && [ ! -s "$2/parent.cfg" ]; then
+    git "$@" || exit $?
+    printf '[include]\n path = child.cfg\n' > "$2/parent.cfg"
+else
+    exec git "$@"
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            origin_url_as(stub.to_str().unwrap(), &root, None).as_deref(),
+            Some("https://first.invalid/app.git")
+        );
+        std::fs::write(&child, rewrite("https://second.invalid/")).unwrap();
+        assert_eq!(origin_url(&root).as_deref(), Some("https://second.invalid/app.git"));
+    }
+
     /// Finding 2: a nearer checkout appearing between the lookup directory
     /// and the one found takes over, for the common dir and the URL.
     #[test]
@@ -1286,18 +1420,44 @@ mod tests {
         );
     }
 
-    /// Keep the metadata read open on a FIFO until after the public bounded
+    #[test]
+    fn timed_out_workers_keep_their_slots_until_the_blocked_operation_finishes() {
+        use std::sync::mpsc;
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, blocked) = mpsc::channel::<()>();
+        let (finished, done) = mpsc::channel();
+        let first = bounded_worker(&SLOT, Duration::from_millis(20), move || {
+            blocked.recv().unwrap();
+            finished.send(()).unwrap();
+            Some(1)
+        });
+        assert_eq!(first, None);
+        for _ in 0..8 {
+            assert_eq!(bounded_worker(&SLOT, Duration::from_secs(1), || Some(2)), None);
+        }
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        while SLOT.available_permits() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "worker retained its slot");
+            std::thread::yield_now();
+        }
+        assert_eq!(bounded_worker(&SLOT, Duration::from_secs(1), || Some(3)), Some(3));
+    }
+
+    /// Keep a config read open on a FIFO until after the public bounded
     /// lookup has returned. Dropping the writer also releases a regressed reader.
     #[cfg(unix)]
     #[test]
     #[parallel(loom_config_env)]
-    fn a_blocked_gitdir_file_read_costs_the_caller_only_its_budget() {
+    fn a_blocked_config_read_costs_the_caller_only_its_budget() {
         use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::mpsc;
         let tree = checkout(true);
         let root = main_of(tree.path());
-        let fifo = root.join(".git/gitdir");
+        let fifo = root.join("blocked-config");
+        git(&root, &["config", "include.path", "../blocked-config"]);
         assert!(Command::new("mkfifo")
             .arg(&fifo)
             .status()
@@ -1327,7 +1487,7 @@ mod tests {
                     {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    Err(e) => panic!("gitdir reader failed to arrive: {e}"),
+                    Err(e) => panic!("config reader failed to arrive: {e}"),
                 }
             };
             let result = rx.recv_timeout(Duration::from_secs(3));

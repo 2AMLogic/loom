@@ -68,12 +68,10 @@ const ROLE_MAX: usize = 32;
 /// read takes a few milliseconds.
 const REMOTE_BUDGET: Duration = Duration::from_millis(500);
 
-/// `cwd`'s `origin` remote as `owner/repo`, through the shared cached read
-/// under `budget` (#16638): a warm checkout costs no `git` child at all, and
-/// a `git` that outlives the budget is killed and the answer is `None`.
-/// Local only — never a forge call.
+/// The front is about to exec: one bounded Git read identifies the checkout
+/// without paying to populate a process-local cache it cannot reuse.
 fn bounded_remote(git: &str, cwd: &Path, budget: Duration) -> Option<String> {
-    crate::git_utils::checkout_facts::origin_url_bounded_as(git, cwd, budget)
+    crate::git_utils::checkout_facts::origin_url_once(git, cwd, budget)
         .and_then(|url| crate::forge_etag_store::parse_remote_url(&url).map(|(_, nwo)| nwo))
 }
 
