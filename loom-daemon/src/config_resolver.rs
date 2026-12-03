@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
@@ -330,15 +330,23 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
     let stamp = resolution_stamp(repo_root);
     let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(entry) = map.get(repo_root) {
-            if entry.stamp == stamp && entry.at.elapsed() < RESOLVE_CACHE_TTL {
-                return entry.value.clone();
-            }
-        }
+    // Take a reference under the lock and deep-clone outside it, so worker
+    // threads never serialise on the copy.
+    let hit = cache.lock().ok().and_then(|map| {
+        map.get(repo_root)
+            .filter(|e| e.stamp == stamp && e.at.elapsed() < RESOLVE_CACHE_TTL)
+            .map(|e| Arc::clone(&e.value))
+    });
+    if let Some(value) = hit {
+        return Value::clone(&value);
     }
-    let value = resolve_effective_config_uncached(repo_root);
+    let value = Arc::new(resolve_effective_config_uncached(repo_root));
     if let Ok(mut map) = cache.lock() {
+        // Evict expired roots (a finished worktree never resolves again), so
+        // the cache holds only roots resolved in the last TTL.
+        if map.len() >= RESOLVE_CACHE_SWEEP_AT {
+            map.retain(|_, e| e.at.elapsed() < RESOLVE_CACHE_TTL);
+        }
         if map.len() >= RESOLVE_CACHE_MAX_ROOTS {
             map.clear();
         }
@@ -347,25 +355,28 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
             ResolveCacheEntry {
                 stamp,
                 at: Instant::now(),
-                value: value.clone(),
+                value: Arc::clone(&value),
             },
         );
     }
-    value
+    Value::clone(&value)
 }
 
 /// Upper bound on how long a cached resolution is trusted, as a backstop for
 /// any input [`resolution_stamp`] does not see.
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Roots kept before the cache is emptied; a daemon has on the order of a
-/// hundred workspaces plus their worktrees.
+/// Size at which an insert first drops expired entries. A daemon resolves on
+/// the order of a hundred workspaces plus their live worktrees.
+const RESOLVE_CACHE_SWEEP_AT: usize = 256;
+
+/// Hard ceiling: if this many roots are all live at once, empty the cache.
 const RESOLVE_CACHE_MAX_ROOTS: usize = 4096;
 
 struct ResolveCacheEntry {
     stamp: Vec<FileStamp>,
     at: Instant,
-    value: Value,
+    value: Arc<Value>,
 }
 
 static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>> =
@@ -404,7 +415,17 @@ fn resolution_stamp(repo_root: &Path) -> Vec<FileStamp> {
         .map(file_stamp)
         .collect();
     let dot_git = repo_root.join(".git");
-    stamp.push(file_stamp(dot_git.clone()));
+    // A `.git` directory's own mtime moves on every index write, which would
+    // only cause needless misses: stamp just that it is a directory. A `.git`
+    // file (linked worktree) is stamped in full, since its `gitdir:` matters.
+    if std::fs::metadata(&dot_git).is_ok_and(|m| m.is_dir()) {
+        stamp.push(FileStamp {
+            path: dot_git.clone(),
+            meta: Some((SystemTime::UNIX_EPOCH, 0)),
+        });
+    } else {
+        stamp.push(file_stamp(dot_git.clone()));
+    }
     let Some((git_dir, common_dir)) = git_dirs(&dot_git, repo_root) else {
         return stamp;
     };
@@ -424,6 +445,9 @@ fn resolution_stamp(repo_root: &Path) -> Vec<FileStamp> {
         }
     }
     stamp.push(file_stamp(common_dir.join("packed-refs")));
+    // Reftable repos keep every ref in `reftable/`; its table list is
+    // rewritten on each ref update. Absent (and constant) in files-backend repos.
+    stamp.push(file_stamp(common_dir.join("reftable/tables.list")));
     stamp
 }
 
@@ -1250,6 +1274,39 @@ mod tests {
         GIT_CALLS.with(std::cell::Cell::get)
     }
 
+    fn rev(root: &Path, name: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rev-parse {name}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_resolve_cache_evicts_expired_roots() {
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dirs: Vec<_> = (0..RESOLVE_CACHE_SWEEP_AT + 8)
+            .map(|_| tempdir().unwrap())
+            .collect();
+        for d in &dirs {
+            let _ = resolve_effective_config(d.path());
+        }
+        // Age every entry past the TTL, then one more insert sweeps them.
+        let cache = RESOLVE_CACHE.get().unwrap();
+        for e in cache.lock().unwrap().values_mut() {
+            e.at = Instant::now().checked_sub(RESOLVE_CACHE_TTL * 2).unwrap();
+        }
+        let fresh = tempdir().unwrap();
+        let _ = resolve_effective_config(fresh.path());
+        let len = cache.lock().unwrap().len();
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(len, 1, "expired roots must be evicted on insert");
+    }
+
     #[test]
     #[serial(loom_config_env)]
     fn test_resolve_cache_hit_spawns_no_git_and_git_moves_invalidate() {
@@ -1288,19 +1345,31 @@ mod tests {
         }
         assert_eq!(git_calls(), before, "a cache hit must not spawn git");
 
-        // Moving HEAD behind origin/HEAD invalidates: the #10352 rule now
-        // reads origin/HEAD's copy even though the working copy says v=1.
+        // Lag the checkout with the working copy left alone, then publish
+        // origin/HEAD at the same commit: the working copy (v=1) is read.
         git(&["reset", "-q", "--hard", "HEAD~1"]);
-        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
-        assert!(git_calls() > before, "a HEAD move must miss the cache");
-
-        // Moving origin/HEAD back to HEAD invalidates too: working copy again.
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        let one = rev(root, "HEAD");
+        let two = rev(root, "HEAD@{1}");
 
-        // A tier edit invalidates.
+        // Only origin/HEAD moves ahead (no file in the tree changes): the
+        // #10352 rule now reads origin/HEAD's copy, so this must miss.
+        git(&["update-ref", "refs/remotes/origin/main", &two]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+        assert!(git_calls() > before, "an origin/HEAD move must miss the cache");
+
+        // Only HEAD moves (branch ref, no checkout): HEAD == origin/HEAD, so
+        // the working copy (still v=1) is read again.
+        git(&["update-ref", "refs/heads/main", &two]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 1}));
+        git(&["update-ref", "refs/heads/main", &one]);
+        assert_eq!(resolve_effective_config(root), json!({"v": 2}));
+
+        // A tier edit invalidates (the checkout is still behind and clean, so
+        // the tracked tier stays origin/HEAD's v=2).
         write(&root.join(LOCAL_CONFIG_REL), r#"{"local": true}"#);
-        assert_eq!(resolve_effective_config(root), json!({"v": 1, "local": true}));
+        assert_eq!(resolve_effective_config(root), json!({"v": 2, "local": true}));
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
     }
 
@@ -1350,11 +1419,22 @@ mod tests {
             ],
         );
 
+        // The worktree's working copy says v=2 and HEAD == origin/HEAD.
         assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
-        // Detached HEAD in the worktree moves behind: read origin/HEAD's copy.
-        git(&wt, &["checkout", "-q", "--detach", "HEAD~1"]);
+        // Move only the worktree's detached HEAD back one commit (working copy
+        // untouched, still v=2 but now a local edit against HEAD): the rule
+        // still reads the working copy, so the answer is unchanged...
+        let one = rev(&main, "HEAD~1");
+        git(&wt, &["update-ref", "--no-deref", "HEAD", &one]);
+        // ...and rewriting the working copy to HEAD's own content (v=1) makes
+        // the checkout clean and strictly behind: origin/HEAD's v=2 is read.
+        write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
         assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
-        // Locally edit the tier: the working copy wins, as before.
+        // Now move only origin/main back to HEAD in the shared common dir
+        // (no file in the worktree changes): the working copy (v=1) is read.
+        git(&main, &["update-ref", "refs/remotes/origin/main", &one]);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        // A local edit wins, as before.
         write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 7}"#);
         assert_eq!(resolve_effective_config(&wt), json!({"v": 7}));
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
