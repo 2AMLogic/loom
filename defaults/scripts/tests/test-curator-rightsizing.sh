@@ -225,13 +225,25 @@ sweep_case() (
     : > writes
     export N=42 ISSUE="$1" CURATOR_OUTCOME="$2" CHECKPOINT_PHASE="$3" RUN_ID=fixture
     export CLAIM_OWNED="${4:-}" LOOM_SWEEP_CLAIM_OWNED="${5:-}"
-    gh() { [[ "$*" = 'issue view 42 --json state,labels' ]] && printf '%s\n' "$ISSUE"; }
+    # EVENTS: the issue's events JSON for a claim hand-back; the real --jq filter runs on it.
+    gh() {
+        case "$*" in
+            'issue view 42 --json state,labels') printf '%s\n' "$ISSUE" ;;
+            'api repos/{owner}/{repo}/issues/42/events --paginate --jq '*)
+                [[ -n "${EVENTS:-}" ]] || return 1
+                printf '%s\n' "$EVENTS" | jq -r "$5" ;;
+            'issue edit 42 '*) echo "edit ${*:4}" >> writes; return "${EDIT_RC:-0}" ;;
+            *) echo "unexpected forge call: $*" >> writes; return 1 ;;
+        esac
+    }
+    loom-daemon() { echo "daemon $*" >> writes; return "${LEASE_RC:-0}"; }
     source ./route
     cat writes
 )
 needed_case() (
     cd "$scratch" || exit 1
     export N=42 ISSUE="$1" CHECKPOINT_PHASE="$2"
+    export CLAIM_OWNED="${3:-}" LOOM_SWEEP_CLAIM_OWNED="${4:-}"
     gh() { [[ "$*" = 'issue view 42 --json state,labels' ]] && printf '%s\n' "$ISSUE"; }
     source ./needed
 )
@@ -285,6 +297,38 @@ assert_eq '' "$(cat "$scratch/writes")" 'first sweep writes no checkpoint'
 assert_eq curate "$(needed_case "$deferred_approved" '')" 'second sweep re-curates after the filer replies'
 assert_eq $'ready\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$reproduced" 'LOOM_STEP_OUTCOME role=curator target=42 class=verdict reason=curated' '')" 'second sweep advances once the reproduction is supplied'
 expect 'pre-flight passes a TRIAGE token on to the Curator pass' "$(cat "$wave")" '**Exit 0 with `TRIAGE` — continue pre-flight.**'
+
+# Daemon dispatch of a triaged issue swaps loom:issue for loom:building and owns the claim (#16566 review).
+owned_triage='{"state":"OPEN","labels":[{"name":"loom:triage"},{"name":"loom:building"}]}'
+owned_curated_triage='{"state":"OPEN","labels":[{"name":"loom:curated"},{"name":"loom:triage"},{"name":"loom:building"}]}'
+ev() { printf '{"event":"%s","label":{"name":"%s"},"created_at":"%s"}' "$1" "$2" "$3"; }
+flip_events="[$(ev labeled loom:issue 2026-12-01T10:00:00Z),$(ev labeled loom:building 2026-12-02T18:38:39Z),$(ev unlabeled loom:issue 2026-12-02T18:38:39Z)]"
+flip_events_reversed="[$(ev labeled loom:issue 2026-12-01T10:00:00Z),$(ev unlabeled loom:issue 2026-12-02T16:04:11Z),$(ev labeled loom:building 2026-12-02T16:04:12Z)]"
+never_approved_events="[$(ev labeled loom:building 2026-12-02T18:38:39Z)]"
+demoted_events="[$(ev labeled loom:issue 2026-12-01T10:00:00Z),$(ev unlabeled loom:issue 2026-12-01T11:00:00Z),$(ev labeled loom:building 2026-12-02T18:38:39Z)]"
+handback_restore=$'release\nedit --remove-label loom:building --add-label loom:issue\ndaemon lease release 42'
+handback_plain=$'release\nedit --remove-label loom:building\ndaemon lease release 42'
+assert_eq curate "$(needed_case "$owned_triage" '' 42 42)" 'an owned claim still in triage gets a Curator pass'
+assert_eq curate "$(needed_case "$owned_curated_triage" '' 42 '')" 'the --claim-owned signal alone re-curates an owned triage claim'
+assert_eq curate "$(needed_case "$owned_curated_triage" curator-done '' 42)" 'an owned triage claim outranks a stale curation checkpoint'
+assert_eq skip "$(needed_case "$owned_triage" '')" 'triage beside another session'"'"'s claim still skips Curator'
+assert_eq skip "$(needed_case "$owned_triage" '' 41 41)" 'ownership of another issue cannot pull this claim back to Curator'
+assert_eq skip "$(needed_case "$owned_claim" '' 42 42)" 'an owned claim without triage still skips Curator'
+assert_eq skip "$(needed_case "$owned_triage" builder-done 42 42)" 'an owned claim past the build is not re-curated'
+# Curator completes: triage comes off, so the owned claim dispatches its Builder.
+assert_eq $'owned\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$owned_claim" 'LOOM_STEP_OUTCOME role=curator target=42 class=verdict reason=curated' '' 42 42)" 'owned claim proceeds to its Builder once Curator is ready'
+# Curator defers again: hand the claim back exactly as the dispatch took it.
+assert_eq "$handback_restore" "$(EVENTS="$flip_events" sweep_case "$owned_triage" "$outcome" '' 42 42)" 'a second deferral restores loom:issue, removes the claim and releases the lease'
+assert_eq "$handback_restore" "$(EVENTS="$flip_events_reversed" sweep_case "$owned_curated_triage" "$outcome" '' '' 42)" 'either write order of the dispatch flip is recognised'
+assert_eq $'release\ndelete 42\nedit --remove-label loom:building --add-label loom:issue\ndaemon lease release 42' "$(EVENTS="$flip_events" sweep_case "$owned_curated_triage" "$outcome" curator-done 42 42)" 'a hand-back also clears a stale curation checkpoint'
+assert_eq "$handback_restore" "$(EVENTS="$flip_events" sweep_case "$owned_claim" "$outcome" '' 42 42)" 'an owned needs_reproduction outcome hands the claim back'
+assert_eq "$handback_plain" "$(EVENTS="$never_approved_events" sweep_case "$owned_triage" "$outcome" '' 42 42)" 'a never-approved issue is handed back without approval'
+assert_eq "$handback_plain" "$(EVENTS="$demoted_events" sweep_case "$owned_triage" "$outcome" '' 42 42)" 'an approval removed before the claim is not restored'
+assert_eq "$handback_plain" "$(sweep_case "$owned_triage" "$outcome" '' 42 42)" 'an unreadable history restores no approval'
+assert_eq $'unreadable\nedit --remove-label loom:building --add-label loom:issue' "$(EDIT_RC=1 EVENTS="$flip_events" sweep_case "$owned_triage" "$outcome" '' 42 42)" 'a failed label write stops before the lease release'
+assert_eq $'unreadable\nedit --remove-label loom:building --add-label loom:issue\ndaemon lease release 42' "$(LEASE_RC=1 EVENTS="$flip_events" sweep_case "$owned_triage" "$outcome" '' 42 42)" 'a failed lease release is reported'
+assert_eq building "$(EVENTS="$flip_events" sweep_case "$owned_triage" "$outcome" '')" 'another session'"'"'s claim beside triage is left in place'
+assert_eq building "$(EVENTS="$flip_events" sweep_case "$owned_triage" "$outcome" '' 41 41)" 'ownership of another issue hands nothing back'
 
 echo "================================"
 echo "Tests run:    $TESTS_RUN"
