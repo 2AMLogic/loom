@@ -469,19 +469,30 @@ fn adopter(
         if let Some(known) = seen.borrow().get(login) {
             return known.clone();
         }
-        let out = promotion_permission_invocation(repo, login, root)?.run();
-        let access = out.ok_output().and_then(|out| {
-            matches!(String::from_utf8_lossy(&out.stdout).trim(), "admin" | "maintain" | "write")
-                .then(|| "COLLABORATOR".to_string())
-        });
+        let access = collaborator_permission("promotion_author.permission", repo, login, root)
+            .as_deref()
+            .and_then(crate::comment_trust::collaborator_association);
         seen.borrow_mut().insert(login.to_string(), access.clone());
         access
     })
 }
 
+/// The login's permission on this repository, or no evidence if GitHub cannot answer.
+pub(crate) fn collaborator_permission(
+    operation: &'static str,
+    repo: &str,
+    login: &str,
+    root: &Path,
+) -> Option<String> {
+    permission_invocation(operation, repo, login, root)?
+        .run()
+        .ok_stdout_trimmed()
+}
+
 /// GitHub evaluates this endpoint under the asking credential. Keep only
 /// this permission probe on the writer, following `write_scope::GhProbe`.
-fn promotion_permission_invocation(
+fn permission_invocation(
+    operation: &'static str,
     repo: &str,
     login: &str,
     root: &Path,
@@ -490,7 +501,7 @@ fn promotion_permission_invocation(
     let path = format!("repos/{repo}/collaborators/{login}/permission");
     Some(
         GhInvocation::new(
-            Operation::new("promotion_author.permission"),
+            Operation::new(operation),
             AccessIntent::Read,
             GhTarget::repo(repo).ok()?,
             crate::cmd_out::DEFAULT_TIMEOUT,
@@ -556,7 +567,7 @@ fn body_edits(repo: &str, number: u64, root: &Path) -> Option<Vec<serde_json::Va
 
 #[cfg(test)]
 mod tests {
-    use super::{body_edits_args, gh_comment, promotion_permission_invocation, real_repo};
+    use super::{body_edits_args, gh_comment, permission_invocation, real_repo};
     use serde_json::json;
 
     #[cfg(unix)]
@@ -581,8 +592,13 @@ printf 'write\n'
         )
         .expect("write stub");
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("executable stub");
-        let inv = promotion_permission_invocation("acme/widget", "maintainer", temp.path())
-            .expect("valid repository target");
+        let inv = permission_invocation(
+            "promotion_author.permission",
+            "acme/widget",
+            "maintainer",
+            temp.path(),
+        )
+        .expect("valid repository target");
         assert_eq!(inv.intent(), AccessIntent::Read);
         assert_eq!(inv.target().slug().as_deref(), Some("acme/widget"));
         assert!(!inv.is_reader_only(), "the asker's permission would be shed");
