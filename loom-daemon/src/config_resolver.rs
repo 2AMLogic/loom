@@ -1302,9 +1302,15 @@ mod tests {
         }
         let fresh = tempdir().unwrap();
         let _ = resolve_effective_config(fresh.path());
-        let len = cache.lock().unwrap().len();
+        // Assert on our own keys only: tests outside this serial group may
+        // insert into the same process-wide cache concurrently.
+        let map = cache.lock().unwrap();
+        let survivors = dirs.iter().filter(|d| map.contains_key(d.path())).count();
+        let fresh_cached = map.contains_key(fresh.path());
+        drop(map);
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
-        assert_eq!(len, 1, "expired roots must be evicted on insert");
+        assert_eq!(survivors, 0, "expired roots must be evicted on insert");
+        assert!(fresh_cached, "the inserting root must be cached");
     }
 
     #[test]
@@ -1421,14 +1427,15 @@ mod tests {
 
         // The worktree's working copy says v=2 and HEAD == origin/HEAD.
         assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
-        // Move only the worktree's detached HEAD back one commit (working copy
-        // untouched, still v=2 but now a local edit against HEAD): the rule
-        // still reads the working copy, so the answer is unchanged...
         let one = rev(&main, "HEAD~1");
-        git(&wt, &["update-ref", "--no-deref", "HEAD", &one]);
-        // ...and rewriting the working copy to HEAD's own content (v=1) makes
-        // the checkout clean and strictly behind: origin/HEAD's v=2 is read.
+        // Make the worktree's working copy match the older commit (v=1) while
+        // HEAD still equals origin/HEAD: the working copy is read.
         write(&wt.join(LEGACY_CONFIG_REL), r#"{"v": 1}"#);
+        assert_eq!(resolve_effective_config(&wt), json!({"v": 1}));
+        // Move only the worktree's own detached HEAD (no file changes): now
+        // clean and strictly behind, so origin/HEAD's v=2 must be read. This
+        // proves the worktree HEAD stamp (through `gitdir:`) invalidates.
+        git(&wt, &["update-ref", "--no-deref", "HEAD", &one]);
         assert_eq!(resolve_effective_config(&wt), json!({"v": 2}));
         // Now move only origin/main back to HEAD in the shared common dir
         // (no file in the worktree changes): the working copy (v=1) is read.
