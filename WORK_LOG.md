@@ -19,6 +19,82 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-03
 
+- **Issue #16475** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **PR #16489**: fix: port the primary-checkout guard and four suites to BSD userland
+- **Issue #16146** (closed): defaults/scripts: three live ${var,,} expansions are bash-4-only, violating the bash 3.2 target (#7749)
+- **PR #16192**: fix: replace bash-4-only ${var,,} in sync-labels and staleness guard
+- **Issue #16371** (closed): A review-style role step runs git checkout in the workspace's primary checkout and strands it on a PR branch
+- **PR #16388**: fix: gate the primary-checkout mutation guard on LOOM_WORKSPACE so role-runner steps are covered
+- **Issue #15364** (closed): Remove unused Autoprefixer from the desktop quickstart
+- **PR #16607**: chore: drop unused autoprefixer devDependency from desktop quickstart
+- **Issue #16486** (closed): merge-pr.sh --release-hold accepts a gh error body as the releasing operator's login (audit comment names the 403, not the operator)
+- **PR #16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login
+- **Issue #16458** (closed): accounts_cli: two tokens-select tests fail on a host with codex on PATH
+- **PR #16471**: fix(tokens_pool): name the host-sandbox-blocked Codex seat in the no-healthy error
+- **Issue #16391** (closed): Linked install mode: uninstall, stale sweep and verify-install must not delete through symlinks
+- **PR #16411**: fix(install): never delete through symlinked managed directories
+- **Issue #13845** (closed): Live-verify quickstart toast flow: load webapp /login and desktop /notes in a dev build after #13834
+- **Issue #16338** (closed): Resync waiver holds on every changed symlinked role: it compares the installed file to the symlink blob, not the symlink's target
+- **PR #16369**: fix: read a symlinked upstream entry through to its target in the resync waiver proof
+- **Issue #8698** (closed): Live end-to-end verification of the credential egress proxy (AC5 of #8674)
+- **Issue #16316** (closed): 38% of full PR runs touch no Rust but run clippy, the macOS check and the OTLP job: split the backend path group
+- **PR #16355**: ci: gate lint, macOS check and OTLP on a rust-only path group
+- **Issue #15975** (closed): Telemetry: llm.account on loom.runtime.preflight for an unpinned Claude launch
+- **PR #16294**: feat(telemetry): launcher-drawn Claude seat on the preflight span
+- **Issue #15989** (closed): Verify pool cooldown and fallback end-to-end after a nested Google 402 classifies Exhausted
+- **Issue #16390** (closed): Linked install mode: init and resync must not write through directory symlinks
+- **PR #16417**: fix: never write through symlinked managed dirs in init or resync
+- **Issue #15136** (closed): chore: correlate direct-read rows with gateway withdrawals on the consumer fleet of #15098
+- **Issue #14000** (closed): Live check: Claude Code kills a stalled SessionStart gh-front-env.sh at the wired timeout (10 s)
+- **Issue #16331** (closed): Guard hooks: the shared ERR trap still exits 0 with no decision on any non-awk internal error
+- **PR #16380**: fix(guard): deny masker-failed when a generic-guard awk pass fails
+- **Issue #13668** (closed): Replay strict resync waiver on recent fasterhenry resync PRs (follow-up to #13665)
+- **Issue #16533** (closed): Scope rusqlite functions and limits to loom-daemon tests
+- **PR #16536**: chore: move rusqlite functions/limits features to dev-dependencies
+- **Issue #12993** (closed): Shadow evaluation of the new Champion (2026-10-20): 1/95 holds cleared — ranked remaining causes + fixtures
+- **Issue #12314** (closed): Quarantine reconciliation reads the discovery snapshot; delete its `loom:blocked` listing
+- **Issue #16404** (closed): Document the whole-item `out-of-band: none` exemption in champion-pr-merge.md Step 4
+- **PR #16435**: docs: document the out-of-band:none whole-item AC exemption
+- **Issue #16385** (closed): Champion reopens completed issues when a criterion explicitly says all verification runs in CI
+- **Issue #16340** (closed): ci: .cargo/config.toml is in no PR path group, and six test-only include_str! targets sit outside backend
+- **PR #16361**: ci: add .cargo/config.toml and six test-only include_str! targets to the backend paths-filter
+- **Issue #16255** (closed): 22 open PRs are red from the 2026-12-01 broken-main window (#16228); a CI rerun cannot clear them
+- **Issue #14975** (closed): [title redacted]
+- **Issue #16482** (closed): libtest parallel runs flake on the process-global LOOM_GH_BIN mutated by StubGh::install (merge_pr::consolidate, post_merge_bookkeeping)
+- **PR #16492**: fix: pin gh stubs per call in merge_pr tests, drop LOOM_GH_BIN writes
+- **Issue #14974** (closed): [title redacted]
+- **Issue #14936** (closed): Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing
+- **Issue #14808** (closed): A PR that says "Part of #<operator-held tracker>" inherits the hold and is never drawn by Judge or Doctor, with no visible reason (three chip PRs stalled 6 to 27 days; a fourth held with no visible reason)
+- **Issue #14636** (closed): Live verification: correlate the next natural loom-ui queue admission with the trusted status route (#14632)
+- **Issue #14566** (closed): Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row
+- **Issue #14232** (closed): Spike: does regenerating CODEX_HOME/config.toml with inline hooks per launch avoid the private-clone hook-trust prompt?
+- **Issue #16249** (closed): Remove TrustPolicy::sources_consulted: no production caller
+- **PR #16465**: refactor: drop unused TrustPolicy::sources_consulted and admins_state
+- **Issue #13661** (closed): Live-verify credential_startup extraction (boot smoke) from #13648
+- **Issue #13378** (closed): Scope trust for github-actions[bot] to ci-daily tracker authorship instead of repo-wide trustedCommenters (alternative to #13340)
+- **Issue #15713** (closed): resync: prune_stale_manifest_entries() cannot prune retired .claude/commands/loom/* entries (#14012 gap)
+- **Issue #13078** (closed): Operator: measure ETag share and standalone discovery telemetry (live standalone install)
+- **Issue #9136** (closed): main ruleset: bypass_actors 'RepositoryRole:always' makes pull_request and required_status_checks advisory
+- **Issue #16314** (closed): CI compiles the Rust test binaries five times per run: build once and share, or reduce the legs
+- **PR #16349**: ci: partition Rust Unit Tests three ways instead of five
+- **Issue #16312** (closed): worktree-add lock: unreadable-owner recovery skips break guard (two-waiter read-then-remove race, #15836/#15838 follow-up)
+- **PR #16367**: fix: break an aged unreadable worktree-add lock only under the break guard
+- **Issue #16394** (closed): Linked install mode: hook logs outside the install and fail-closed on dangling hooks link
+- **PR #16419**: fix: deny on a dangling .loom/hooks link and move hook logs to the consumer root
+- **Issue #16267** (closed): awk forward-compat: guard-loom-workflow.sh answers nothing for 52 cases, and the 100 KB pcm row is quadratic, under the one-true-awk 20261106 (green on Apple's awk today)
+- **PR #16310**: fix(guard): walk command text by split() arrays and fail closed on a silent masker awk
+- **Issue #15601** (closed): Reuse the reaper’s send_group_signal in role timeouts
+- **PR #16613**: refactor: reuse reaper send_group_signal for role_runner timeouts
+- **Issue #16608** (closed): test flake: test_create_terminal fails on Rust Unit Tests (3/5)
+- **PR #16632**: test: raise daemon IPC read timeout to 30s and blank LOOM_HOOKS_HOME
+- **Issue #16616** (closed): docs: repoint three guide.md references to guide-documents.md after #16569
+- **PR #16625**: docs: repoint three guide.md references to guide-documents.md
+- **Issue #15410** (closed): Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC)
+- **PR #16618**: refactor: remove unused SQLite issue_claims registry and IPC requests
+- **Issue #16568** (closed): Stop the install-scope test suite when fixture allocation fails
+- **PR #16584**: fix: stop the install-scope tests when fixture allocation fails
+- **Issue #16624** (closed): Shell suites exit 0 without running when loom-daemon is not built from the checkout
+- **PR #16610**: feat(observability): export loom.daemon.rss_bytes per host from the status tick
 - **Issue #16603** (closed): config_resolver: cache the effective config; uncached tier reads spawn ~2,000 git processes/s per daemon
 - **PR #16606**: fix(config): cache the effective config per root; one rev-parse on a miss (#16603)
 - **Issue #15212** (closed): Remove superseded parse_queue_ref and members_for from group_authz.rs
