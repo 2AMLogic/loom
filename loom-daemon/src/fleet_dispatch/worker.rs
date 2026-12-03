@@ -236,6 +236,9 @@ pub fn refusal_token(reason: RefusalReason) -> &'static str {
         // worker still reads an older captain in a mixed-version fleet.
         RefusalReason::Cap => "captain_cap",
         RefusalReason::Cooldown => "captain_cooldown",
+        // #16722: the item's inputs equal those of the last no-progress run
+        // of its kind; no session launches.
+        RefusalReason::Unchanged => "skipped_unchanged",
         RefusalReason::Other => "captain_refused",
     }
 }
@@ -390,6 +393,8 @@ pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
         repo: repo_of(root),
         item: u64::from(item),
         step: role.as_str().to_string(),
+        fingerprint: None,
+        kind: None,
     };
     // The captain already granted this item in answer to a `next`: the grant
     // stands in for the claim, and the step goes on through the same gates,
@@ -440,7 +445,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole) -> Ask {
             facts.server_epoch = Some(epoch);
             facts.held_by.clone_from(&refusal.held_by);
             facts.retry_after_s = refusal.retry_after_s;
-            facts.hold = reason == RefusalReason::Cooldown;
+            facts.hold = matches!(reason, RefusalReason::Cooldown | RefusalReason::Unchanged);
             if reason == RefusalReason::NotEligible {
                 if let Some(until) = refusal
                     .retry_after_s
@@ -630,6 +635,8 @@ fn send_release(grant: &Grant, outcome: &str, root: Option<PathBuf>) {
         host_id: host_id(),
         assignment_id: grant.assignment_id.clone(),
         outcome: outcome.to_string(),
+        fingerprint: None,
+        kind: None,
     };
     let facts = CallFacts {
         endpoint: proto::RELEASE_PATH,

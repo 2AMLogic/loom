@@ -345,6 +345,10 @@ pub mod mcp_tool_guard;
 pub mod merge_group_ci;
 pub mod merge_pr;
 pub mod observability;
+/// Rotation of the per-host Loom-managed OpenCode session store (#16376):
+/// `VACUUM INTO` an archive, verify it, and replace the live file only in a
+/// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
+pub mod opencode_db_rotation;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
@@ -419,6 +423,9 @@ pub mod runtime_launch;
 pub mod runtime_preference;
 #[cfg(test)]
 pub(crate) mod runtime_selection_test_support;
+/// Test-only gate for the Rust cache prune plan (#16319).
+#[cfg(test)]
+mod rust_cache_prune_tests;
 pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
