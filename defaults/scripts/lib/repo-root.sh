@@ -46,9 +46,13 @@
 #
 #   1. $LOOM_PROJECT_ROOT — the worktree-aware workspace root the hook wiring
 #      hands every hook (defaults/hooks/hook-wiring.sh, init/hook_wiring.rs).
-#   2. `git rev-parse --show-toplevel` from the cwd — the caller's own git
-#      root. Inside a linked worktree that is the worktree itself, which is
-#      what a copy-mode install already yielded from `<worktree>/.loom/scripts/..`.
+#   2. The MAIN checkout of the cwd's repo: `git rev-parse --path-format=absolute
+#      --git-common-dir`, then its parent — the same rule hook-wiring.sh uses.
+#      NOT `--show-toplevel`: inside a linked worktree that is the worktree
+#      itself, an agent-writable tree, and guards resolving their own
+#      replacement (`<root>/.claude/skills/repo/hooks/guard-destructive.sh`)
+#      or toggles (`<root>/.loom/config.json`) from it could be supplied by the
+#      agent they are meant to constrain.
 #
 # Takes no argument on purpose: a caller that passes its own script directory
 # is reintroducing the location-dependence this function exists to remove.
@@ -57,8 +61,11 @@ _find_repo_root() {
         echo "$LOOM_PROJECT_ROOT"
         return 0
     fi
-    local root
-    root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+    local common root
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+    [[ -n "$common" ]] || return 1
+    # A bare repo's common dir has no checkout above it; its own path is the root.
+    root="$(cd "$common/.." 2>/dev/null && pwd -P)" || return 1
     [[ -n "$root" ]] || return 1
     echo "$root"
 }
