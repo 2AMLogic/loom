@@ -10292,6 +10292,13 @@ set, else every `~/.loom/opt/opencode-<ver>` store; the operator's own XDG
 store and the per-launch guarded stores are not touched. On a host with no
 `/proc` nothing is ever rotated.
 
+**Opt-in (default OFF).** The swap is not undone by a `git revert`, and the
+snapshot plus integrity check of a 10-21 GB store runs inside the reaper tick,
+so the pass is inert until an operator enables it
+(`autonomous.worktreeReaper.opencodeDbRotation.enabled: true` or
+`LOOM_OPENCODE_DB_ROTATION=1`) after the live verification in #16415. Try
+`dryRun: true` first.
+
 ```json
 {
   "autonomous": {
@@ -10308,7 +10315,7 @@ store and the per-launch guarded stores are not touched. On a host with no
 
 | Env var | Config key | Precedence | Default |
 |---------|-----------|------------|---------|
-| `LOOM_OPENCODE_DB_ROTATION` | `autonomous.worktreeReaper.opencodeDbRotation.enabled` | env > config > default | `true` (on) |
+| `LOOM_OPENCODE_DB_ROTATION` | `autonomous.worktreeReaper.opencodeDbRotation.enabled` | env > config > default | `false` (off; opt-in, enable only after the live verification in #16415) |
 | `LOOM_OPENCODE_DB_ROTATION_INTERVAL_SECS` | `autonomous.worktreeReaper.opencodeDbRotation.intervalSecs` | env > config > default | `86400` (24 h; floor 900) |
 | `LOOM_OPENCODE_DB_ROTATION_DRY_RUN` | `autonomous.worktreeReaper.opencodeDbRotation.dryRun` | env > config > default | `false` (live) |
 

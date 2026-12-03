@@ -687,16 +687,26 @@ fn the_archive_name_is_a_store_to_the_reader_and_the_partial_is_not() {
 
 #[test]
 #[serial]
-fn enabled_defaults_on_and_the_env_wins() {
+fn enabled_defaults_off_config_opts_in_and_the_env_wins() {
     let _env = crate::env_test_support::EnvGuard::clear(&[ENABLE_ENV]);
-    assert!(resolve_enabled(&RotationConfig::default()));
+    assert!(!resolve_enabled(&RotationConfig::default()));
+    assert!(resolve_enabled(&RotationConfig {
+        enabled: Some(true),
+        ..RotationConfig::default()
+    }));
     assert!(!resolve_enabled(&RotationConfig {
         enabled: Some(false),
         ..RotationConfig::default()
     }));
     for value in ["0", "false", "no", "off"] {
         std::env::set_var(ENABLE_ENV, value);
-        assert!(!resolve_enabled(&RotationConfig::default()), "{value}");
+        assert!(
+            !resolve_enabled(&RotationConfig {
+                enabled: Some(true),
+                ..RotationConfig::default()
+            }),
+            "{value}"
+        );
     }
     std::env::set_var(ENABLE_ENV, "1");
     assert!(resolve_enabled(&RotationConfig {

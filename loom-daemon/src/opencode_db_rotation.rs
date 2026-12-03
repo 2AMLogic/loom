@@ -102,7 +102,7 @@
 //! (reclaimed by [`crate::native_state_reclaim`]) are not touched. Precedence
 //! is **env > config > default**, like every sibling pass:
 //! `LOOM_OPENCODE_DB_ROTATION` / `autonomous.worktreeReaper.opencodeDbRotation.enabled`
-//! (default on), `LOOM_OPENCODE_DB_ROTATION_INTERVAL_SECS` / `…intervalSecs`,
+//! (default **off**: opt-in until the live verification of #16415), `LOOM_OPENCODE_DB_ROTATION_INTERVAL_SECS` / `…intervalSecs`,
 //! `LOOM_OPENCODE_DB_ROTATION_DRY_RUN` / `…dryRun` (default off; a dry run
 //! runs the cheap gates only and writes nothing).
 
@@ -118,8 +118,9 @@ use crate::opencode_usage::{
     archives_beside, loom_managed_store_dirs, ARCHIVE_SUFFIX, LIVE_DB_FILE, OPENCODE_DB_ENV,
 };
 
-/// Master on/off env override. Default-on: `0`/`false`/`no`/`off` disables,
-/// `1`/`true`/`yes`/`on` force-enables even when config disables it.
+/// Master on/off env override. Default-off (opt-in, #16415): `1`/`true`/`yes`/`on`
+/// enables even when config disables it; `0`/`false`/`no`/`off` disables even
+/// when config enables it.
 pub const ENABLE_ENV: &str = "LOOM_OPENCODE_DB_ROTATION";
 
 /// Env override for the rotation interval (seconds).
@@ -164,7 +165,7 @@ const SQLITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// resolution — precedence **env > config > default**.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RotationConfig {
-    /// `…opencodeDbRotation.enabled` (default **true**).
+    /// `…opencodeDbRotation.enabled` (default **false**, opt-in).
     pub enabled: Option<bool>,
     /// `…opencodeDbRotation.intervalSecs` — rotate a store whose newest
     /// archive is at least this old.
@@ -192,13 +193,13 @@ pub fn read_config(repo_root: &Path) -> RotationConfig {
     }
 }
 
-/// Resolve whether the pass runs — **env > config > default(true)**.
+/// Resolve whether the pass runs — **env > config > default(false)**.
 #[must_use]
 pub fn resolve_enabled(config: &RotationConfig) -> bool {
     if let Ok(v) = std::env::var(ENABLE_ENV) {
         return crate::env_flag::parse_truthy(&v);
     }
-    config.enabled.unwrap_or(true)
+    config.enabled.unwrap_or(false)
 }
 
 /// Resolve the interval (seconds) — **env > config > default**, never below
