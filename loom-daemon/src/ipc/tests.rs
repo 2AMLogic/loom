@@ -108,113 +108,71 @@ fn test_handle_request_list_terminals_empty() {
     }
 }
 
-// ===== GetCurrentCommit =====
+// ===== Retired terminal requests (Issue #15568) =====
 
+/// `GetTerminalOutput`, `GetTerminalActivity` and `GetCurrentCommit` have no
+/// in-repo sender (#15568). Each retired tag, sent with its former payload,
+/// must fall through serde's ordinary unknown-variant path — the per-request
+/// protocol error `handle_connection` answers any unrecognized `type` tag
+/// with — rather than deserialize into a live `Request`.
 #[test]
-fn test_handle_request_get_current_commit_nonexistent_dir() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetCurrentCommit {
-        working_dir: "/nonexistent/path".to_string(),
-    });
-    match response {
-        Response::CurrentCommit { commit } => {
-            assert!(commit.is_none());
-        }
-        other => panic!("Expected CurrentCommit, got: {other:?}"),
+fn retired_terminal_requests_are_unknown_variants() {
+    let retired = [
+        (
+            "GetTerminalOutput",
+            r#"{"type":"GetTerminalOutput","payload":{"id":"t1","start_byte":null}}"#,
+        ),
+        (
+            "GetTerminalActivity",
+            r#"{"type":"GetTerminalActivity","payload":{"id":"t1","limit":10}}"#,
+        ),
+        (
+            "GetCurrentCommit",
+            r#"{"type":"GetCurrentCommit","payload":{"working_dir":"/tmp"}}"#,
+        ),
+    ];
+    for (tag, wire) in retired {
+        let err = serde_json::from_str::<Request>(wire)
+            .expect_err(format!("{tag} is retired and must not deserialize").as_str());
+        assert!(
+            err.to_string()
+                .contains(&format!("unknown variant `{tag}`")),
+            "{tag}: expected an unknown-variant error, got: {err}"
+        );
     }
 }
 
-// ===== GetTerminalActivity =====
+// ===== SendInput input recording =====
 
+/// `SendInput` records the `agent_inputs` row before delivery is attempted
+/// (#15568 kept that write while retiring the `GetTerminalOutput` poll that
+/// used to correlate against it). `id` is not a registered terminal, so
+/// delivery fails — but the row is already written, mirroring production
+/// where the two are decoupled.
 #[test]
-fn test_handle_request_get_terminal_activity_empty() {
+fn test_send_input_records_the_input_before_delivery() {
+    use crate::activity::StatsQueries;
+
     let ctx = setup_test_context();
-    let response = ctx.request(Request::GetTerminalActivity {
-        id: "nonexistent".to_string(),
-        limit: 10,
-    });
-    match response {
-        Response::TerminalActivity { entries } => {
-            assert!(entries.is_empty());
-        }
-        other => panic!("Expected TerminalActivity, got: {other:?}"),
-    }
-}
-
-// ===== SendInput / GetTerminalOutput input correlation (Issue #4554) =====
-
-/// End-to-end proof that a `SendInput` turn's `agent_inputs.id` is threaded
-/// through to the `resource_usage` and `prompt_github` rows written by the
-/// following `GetTerminalOutput` call, so `get_cost_by_issue` — which joins
-/// `resource_usage -> agent_inputs -> prompt_github` on `input_id` — returns
-/// a non-empty result for the turn's issue. Before the #4554 fix, both
-/// writes hardcoded `input_id: None` and this join could never match in
-/// production.
-#[test]
-fn test_send_input_then_get_terminal_output_correlates_cost_by_issue() {
-    let ctx = setup_test_context();
-    let terminal_id = format!("ipc-test-4554-{}", std::process::id());
-
-    // Seed the terminal's output file directly: `get_terminal_output` reads
-    // from `/tmp/loom-<id>.out` unconditionally, regardless of whether `id`
-    // is a live, registered terminal (see `TerminalManager::get_terminal_output`),
-    // so this test doesn't need a real tmux-backed terminal.
-    let output_path = format!("/tmp/loom-{terminal_id}.out");
-    let output_body = "Creating pull request...\n\
-             https://github.com/rjwalters/loom/issues/4554\n\
-             Tokens: 1,234 in / 567 out\n\
-             Model: claude-3-5-sonnet\n";
-    std::fs::write(&output_path, output_body).unwrap();
-
-    // Cleanup guard so a failing assertion below still removes the fixture
-    // file rather than leaking it into later test runs.
-    struct CleanupGuard(String);
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = CleanupGuard(output_path.clone());
-
-    // `SendInput` records the `agent_inputs` row and, via the #4554 fix,
-    // tracks its id for this terminal. `id` isn't a real, registered
-    // terminal, so delivery itself fails — that's fine: the DB write and
-    // the correlation tracking both happen unconditionally before delivery
-    // is attempted (mirrors production, where the two are also decoupled).
-    let send_response = ctx.request(Request::SendInput {
-        id: terminal_id.clone(),
+    let response = ctx.request(Request::SendInput {
+        id: format!("ipc-test-15568-{}", std::process::id()),
         data: "some command".to_string(),
     });
     assert!(
-        matches!(send_response, Response::StructuredError(_)),
-        "expected delivery to fail for an unregistered terminal id, got: {send_response:?}"
+        matches!(response, Response::StructuredError(_)),
+        "expected delivery to fail for an unregistered terminal id, got: {response:?}"
     );
 
-    // `GetTerminalOutput` reads the seeded file and, with the fix,
-    // correlates its forge-event/resource-usage writes to the input
-    // recorded above instead of writing `input_id: None`.
-    let output_response = ctx.request(Request::GetTerminalOutput {
-        id: terminal_id.clone(),
-        start_byte: None,
-    });
-    assert!(
-        matches!(output_response, Response::TerminalOutput { .. }),
-        "expected TerminalOutput, got: {output_response:?}"
-    );
-
-    let cost = ctx
+    let summary = ctx
         .db
         .lock()
         .unwrap()
-        .get_cost_by_issue(Some(4554))
+        .get_summary_metrics(None, "all")
         .unwrap();
-    assert!(
-        !cost.is_empty(),
-        "expected a non-empty cost-by-issue rollup for issue #4554 after a recorded turn \
-             (the resource_usage -> agent_inputs -> prompt_github join must match)"
+    assert_eq!(
+        summary.total_prompts, 1,
+        "SendInput must record its agent_inputs row even when delivery fails"
     );
-    assert_eq!(cost[0].issue_number, 4554);
-    assert!(cost[0].total_cost > 0.0);
 }
 
 // ===== get_git_branch tests =====

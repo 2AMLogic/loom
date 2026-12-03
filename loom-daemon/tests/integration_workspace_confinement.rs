@@ -188,6 +188,7 @@ async fn test_daemon_child_env_is_fail_closed_and_temp_dir_confined() {
         "LOOM_WORKSPACE",
         "LOOM_WORKSPACES_PATH",
         "LOOM_WORKTREE_ROOT",
+        "LOOM_PID_FILE",
     ] {
         let value = env
             .get(key)
