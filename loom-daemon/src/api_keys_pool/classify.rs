@@ -621,7 +621,7 @@ fn is_transcript_event(line: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EventKind {
+pub(crate) enum EventKind {
     Error,
     ModelOutput,
     Metadata,
@@ -637,7 +637,12 @@ fn event_kind(line: &str) -> Option<EventKind> {
             .eq_ignore_ascii_case("error")
             .then_some(EventKind::Error);
     }
-    let event = serde_json::from_str::<Value>(line).ok()?;
+    json_event_kind(&serde_json::from_str::<Value>(line).ok()?)
+}
+
+/// Which native events can end a run, show the model recovered, or only
+/// describe lifecycle activity. Shared by pool feedback and runtime spans.
+pub(crate) fn json_event_kind(event: &Value) -> Option<EventKind> {
     match event.get("type").and_then(Value::as_str) {
         Some("error") => Some(EventKind::Error),
         Some(
