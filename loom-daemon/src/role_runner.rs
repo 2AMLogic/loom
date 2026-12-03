@@ -1093,7 +1093,7 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
@@ -1102,20 +1102,22 @@ fn terminate_timed_out(
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
+    };
+    if observed_exit {
+        crate::observability::lifecycle::role_child_exited("timeout");
     }
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
@@ -1527,8 +1529,7 @@ pub fn resolve_enabled(config: &RoleRunnerConfig) -> bool {
 /// it is.
 #[must_use]
 pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledSource) {
-    if let Ok(v) = std::env::var(ROLE_RUNNER_ENABLE_ENV) {
-        let enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV) {
         return (enabled, EnabledSource::Env);
     }
     match config.enabled {
@@ -1551,8 +1552,7 @@ pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledS
 /// WARN in this module) name the true cause instead.
 #[must_use]
 pub fn host_env_override() -> Option<bool> {
-    let v = std::env::var(ROLE_RUNNER_ENABLE_ENV).ok()?;
-    Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV)
 }
 
 /// Compute which [`DEFAULT_ROLES`] entries are absent from an explicit

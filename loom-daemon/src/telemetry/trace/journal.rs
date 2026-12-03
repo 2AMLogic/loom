@@ -274,7 +274,7 @@ impl Journal {
         record.status = status;
         record.attributes.extend(attributes);
         if active.record.name == SpanName::RoleAttempt {
-            Self::carry_launched_model(&mut record, &role_model::by_parent(&entries));
+            Self::carry_launched(&mut record, &role_model::by_parent(&entries));
         }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
@@ -428,27 +428,36 @@ impl Journal {
             record.status = SpanStatus::Unset;
             record.attributes.extend(attributes.clone());
             if record.name == SpanName::RoleAttempt {
-                Self::carry_launched_model(&mut record, &launched);
+                Self::carry_launched(&mut record, &launched);
             }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
         Ok(())
     }
-    /// #16148: a closing `loom.role_attempt` carries `loom.model`, the one
-    /// model its own `loom.runtime.run` spans agree on, read off the entries
-    /// the close already holds — so whichever code closes the attempt (the
-    /// role runner, a step's sweep close, a rejected launch, recovery) the
-    /// model lands, with no second read of the journal. `launched` is
-    /// [`role_model::by_parent`] over those entries, taken before a fold
-    /// consumes them. A close that already names one keeps its own; a launch
-    /// that named none leaves the key absent. Every other span closes as it
-    /// was.
-    fn carry_launched_model(record: &mut SpanRecord, launched: &BTreeMap<String, String>) {
-        if let Some(model) = launched.get(record.context.span_id.as_str()) {
+    /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
+    /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`
+    /// beside it — read off the entries the close already holds, so whichever
+    /// code closes the attempt (the role runner, a step's sweep close, a
+    /// rejected launch, recovery) the facts land, with no second read of the
+    /// journal. `launched` is [`role_model::by_parent`] over those entries,
+    /// taken before a fold consumes them. Each key is copied on its own
+    /// terms: a close that already names one keeps its own, and a launch that
+    /// named none leaves that key absent. Every other span closes as it was.
+    fn carry_launched(record: &mut SpanRecord, launched: &BTreeMap<String, role_model::Launched>) {
+        let Some(launched) = launched.get(record.context.span_id.as_str()) else {
+            return;
+        };
+        if let Some(model) = &launched.model {
             record
                 .attributes
                 .entry(role_model::MODEL.to_owned())
-                .or_insert(model.clone());
+                .or_insert_with(|| model.clone());
+        }
+        if let Some(label) = &launched.pool_key {
+            record
+                .attributes
+                .entry(role_model::POOL_KEY.to_owned())
+                .or_insert_with(|| label.clone());
         }
     }
     fn drain_lock(&self) -> Result<File> {
