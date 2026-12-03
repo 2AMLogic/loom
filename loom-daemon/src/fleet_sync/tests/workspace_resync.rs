@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::git::{resync_message, WORKTREE_PREFIX};
@@ -1255,6 +1256,173 @@ fn a_retained_resync_branch_that_contains_the_base_still_gets_its_pull_request()
     assert_eq!(fx.origin_head(), main, "main is untouched");
     assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
     assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+}
+
+/// A closed daemon resync PR on the forge, as Judge leaves one it closed as
+/// a duplicate: it proposed `sha` from `branch` into `base`.
+fn closed_pr(fx: &Fixture, number: u64, branch: &str, sha: &str, base: &str) {
+    let message = resync_message("another-host", RUNNING);
+    let (title, body) = message.split_once("\n\n").unwrap();
+    fx.forge.closed_pulls.borrow_mut().push((
+        branch.to_string(),
+        json!({
+            "number": number,
+            "html_url": format!("https://forge.test/pull/{number}"),
+            "title": title,
+            "body": body,
+            "state": "closed",
+            "head": {"ref": branch, "sha": sha},
+            "base": {"ref": base},
+        }),
+    ));
+}
+
+/// Whether the pass asked the forge to create a pull request.
+fn asked_to_create(fx: &Fixture) -> bool {
+    fx.forge
+        .writes()
+        .iter()
+        .any(|c| c.starts_with("POST repos/acme/app/pulls"))
+}
+
+#[test]
+fn a_closed_pull_request_at_the_retained_head_prevents_another_on_every_pass() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try built its resync on the base this pass reads too, and
+    // the PR for it was closed unmerged. Nothing newer is open.
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    let text = reason(report);
+    for want in ["pull-request route: ", "#5", &retained[..12], "was closed"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!asked_to_create(&fx), "{:?}", fx.forge.writes());
+    assert!(fx.forge.pulls.borrow().is_empty(), "no second PR");
+    assert!(fx.forge.labels.borrow().is_empty(), "no review label");
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty(), "no landing");
+    assert!(fx.forge.comments.borrow().is_empty());
+    assert_eq!(pass.alerts.len(), 1, "a person is told once per repo");
+    assert_eq!(pass.alerts[0].kind, "branch-protection");
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+    // Past the backoff the same commit gets the same answer, and no alert
+    // twice.
+    host.now
+        .set(t0() + ChronoDuration::hours(6) + ChronoDuration::seconds(1));
+    let again = host.pass();
+    let text = reason(only(&again));
+    assert!(text.contains("#5") && text.contains(&retained[..12]), "{text}");
+    assert!(!asked_to_create(&fx));
+    assert!(fx.forge.pulls.borrow().is_empty(), "still no PR");
+    assert!(fx.forge.labels.borrow().is_empty());
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty());
+    assert!(again.alerts.is_empty(), "alerted once per repo");
+    assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "still never forced");
+    assert_eq!(fx.origin_head(), main);
+}
+
+#[test]
+fn a_closed_pull_request_at_another_commit_leaves_the_retained_head_eligible() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    // The PR that was closed proposed some other commit from this branch.
+    closed_pr(&fx, 5, &branch, &"b".repeat(40), "main");
+    let host = Host::new(&fx, "host-a");
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1, "a head never proposed opens, once");
+    assert_eq!(*fx.forge.labels.borrow(), vec![(1, "loom:review-requested".to_string())]);
+    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1)]);
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+    // Past the backoff the PR is open: reused, never a second one.
+    host.now.set(t0() + ChronoDuration::hours(7));
+    let again = host.pass();
+    assert!(reason(only(&again)).contains("resync pull request open: #1 "), "{again:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+}
+
+#[test]
+fn a_closed_pull_request_on_a_later_page_prevents_another() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    // A hundred closed PRs from the branch fill the first page; the one that
+    // proposed the retained head is behind them.
+    for n in 1..=100 {
+        closed_pr(&fx, n, &branch, &format!("{n:040x}"), "main");
+    }
+    closed_pr(&fx, 101, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+
+    let pass = host.pass();
+    let text = reason(only(&pass));
+    assert!(text.contains("#101") && text.contains(&retained[..12]), "{text}");
+    assert!(!asked_to_create(&fx));
+    assert!(fx.forge.pulls.borrow().is_empty());
+    assert!(fx.forge.labels.borrow().is_empty());
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty());
+    assert!(
+        fx.forge
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.contains("state=closed") && c.contains("page=2")),
+        "the history was read to its second page: {:?}",
+        fx.forge.calls
+    );
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+}
+
+#[test]
+fn an_unreadable_closed_pull_request_history_skips_creation_and_the_next_pass_reads_it() {
+    // A 200 with a JSON object instead of the PR array is also an unreadable page.
+    for fault in [Fault::Status(503), Fault::Status(200), Fault::Unreachable] {
+        let fx = Fixture::new(STALE);
+        let branch = format!("chore/loom-resync-v{RUNNING}");
+        let retained = retain_resync_branch(&fx, &branch);
+        refuse_main_only(&fx);
+        closed_pr(&fx, 5, &branch, &retained, "main");
+        fx.forge.fault("state=closed", fault);
+        let host = Host::new(&fx, "host-a");
+
+        let pass = host.pass();
+        let text = reason(only(&pass));
+        assert!(text.contains("listing closed PRs for "), "{text}");
+        assert!(!asked_to_create(&fx), "nothing is opened on an unreadable history");
+        assert!(fx.forge.pulls.borrow().is_empty());
+        assert!(fx.forge.labels.borrow().is_empty());
+        assert!(
+            host.memory.borrow().backoff.is_empty(),
+            "not a failure: the next tick reads it again"
+        );
+        assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+        host.now.set(t0() + ChronoDuration::seconds(60));
+        let retry = host.pass();
+        let text = reason(only(&retry));
+        assert!(text.contains("#5") && text.contains(&retained[..12]), "{text}");
+        assert!(!asked_to_create(&fx));
+        assert!(fx.forge.pulls.borrow().is_empty(), "still no second PR");
+    }
 }
 
 #[test]
