@@ -5,17 +5,13 @@
 # only when the base branch's required check is a DCO gate on EVIDENCE — a run
 # of that required context served by the DCO App, or one that failed on a commit
 # with no `Signed-off-by:` trailer while naming the sign-off — never on a name
-# like `signoff`. In the chip-design repos `signoff` is the GitHub Actions job
-# that re-runs DRC / LVS, and it passes commits with no trailer; routing on the
-# name parked every changes-requested PR there on `loom:operator` with Judge's
-# finding unfixed (2AMLogic/gf180-buck#313).
+# like `signoff`. In a chip-design project this job runs DRC and LVS checks.
 #
-# Runs the decision block shipped in defaults/docs/commit-signoff.md against
-# the issue's two fixtures in their real API shapes (gf180-buck: required
-# `signoff` passed at 11a4ab8, no trailer -> proceed; safehouse: required
-# `sign-off check` failed at 4edf5ac on step "Verify Signed-off-by on every
-# commit" -> operator), plus every other row the guide's evidence table
-# promises. The forge read is replaced by a `gh` function that serves fixture
+# Replays the two cases from #16732 with synthetic IDs in the GitHub API
+# response shapes. The chip-design `signoff` job passed on a commit without a
+# trailer. The `sign-off check` job failed at "Verify Signed-off-by on every
+# commit". The suite also covers the remaining rows of the guide's evidence
+# table. The forge read is replaced by a `gh` function that serves fixture
 # files and runs the block's own `--jq` program over them. Hermetic: file
 # reads, jq, one temp dir. No `set -o pipefail` on purpose (#7790).
 #
@@ -118,7 +114,7 @@ commit() { # <sha> <parents> <message>
 runs() { # <name> <app-slug> <conclusion|-> <run-id>   ("-" = not concluded yet)
     jq -nc --arg name "$1" --arg app "$2" --arg c "$3" --argjson id "$4" \
         '{check_runs:[{name:$name, app:{slug:$app}, conclusion:(if $c=="-" then null else $c end), id:$id,
-          details_url:("https://github.com/2AMLogic/x/actions/runs/1/job/" + ($id|tostring))}]}'
+          details_url:("https://github.com/example-org/tool-repo/actions/runs/1/job/" + ($id|tostring))}]}'
 }
 put() { # <route-key> <json> — a fixture must parse: a typo would otherwise read as a failed forge call
     jq -e . >/dev/null 2>&1 <<<"${2-}" || { echo "invalid fixture JSON for '$1': ${2-}" >&2; exit 1; }
@@ -126,17 +122,17 @@ put() { # <route-key> <json> — a fixture must parse: a typo would otherwise re
 }
 scenario() { rm -rf "$FX"; mkdir -p "$FX"; }
 
-GF_HEAD=11a4ab8fdd271a69a925f8fb1148bfd09afda260
-GF_HEAD_RUN=144514337380
-GF_BASE1=69166f64f644083bd93a0eb5308636538c357753
-GF_BASE2=b68e804d8ba1d3a0b899d7f27ed046a82a024e03
-GF_BASE1_RUN=144164022787
-GF_MSG="Check the docs staging helper introduced by the Loom resync"
-GF_STEPS='{"steps":[{"name":"Run actions/checkout@v4","conclusion":"success"},{"name":"Re-run klt signoff and compare against the committed record","conclusion":"failure"}]}'
+GF_HEAD=1111111111111111111111111111111111111111
+GF_HEAD_RUN=101
+GF_BASE1=2222222222222222222222222222222222222222
+GF_BASE2=3333333333333333333333333333333333333333
+GF_BASE1_RUN=102
+GF_MSG="Update design checks"
+GF_STEPS='{"steps":[{"name":"Run actions/checkout@v4","conclusion":"success"},{"name":"Run DRC and compare against the committed report","conclusion":"failure"}]}'
 EXIT_ONE='[{"annotation_level":"warning","message":"Node.js 20 is deprecated."},{"annotation_level":"failure","message":"Process completed with exit code 1."}]'
-SH_HEAD=4edf5ac6f331a7c73b6a5a1cb1b0acd121dfd73d
-SH_RUN=142405022375
-SH_MSG="feat(tts): speak an agent's reply as a voice message via a local [tts] engine"
+SH_HEAD=4444444444444444444444444444444444444444
+SH_RUN=201
+SH_MSG="Update documentation"
 SH_STEPS='{"steps":[{"name":"Set up job","conclusion":"success"},{"name":"Verify Signed-off-by on every commit","conclusion":"failure"}]}'
 MERGE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SIGNED=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -155,8 +151,8 @@ put "commits/$GF_HEAD" "$(commit "$GF_HEAD" 1 "$GF_MSG")"
 put "runs/$GF_HEAD" "$(runs signoff github-actions success "$GF_HEAD_RUN")"
 put base '[]'
 out="$(HEAD_SHA="$GF_HEAD" run_block)"
-assert_eq proceed "$(verdict "$out")" "gf180-buck #313, Doctor time: required 'signoff' PASSED at a trailer-less head -> not routed"
-case "$out" in *"passed on $GF_HEAD"*) pass "gf180-buck: the verdict cites the passing trailer-less commit" ;; *) fail "gf180-buck: verdict lacks the pass evidence: $out" ;; esac
+assert_eq proceed "$(verdict "$out")" "chip-design job, Doctor time: required 'signoff' PASSED at a trailer-less head -> not routed"
+case "$out" in *"passed on $GF_HEAD"*) pass "chip-design job: the verdict cites the passing trailer-less commit" ;; *) fail "chip-design job: verdict lacks the pass evidence: $out" ;; esac
 [[ "$(grep -c '^DCO_GATE=' <<<"$out")" -eq 1 ]] && pass "the block prints exactly one DCO_GATE line" || fail "expected one DCO_GATE line: $out"
 
 scenario
@@ -167,8 +163,8 @@ put "jobs/$SH_RUN" "$SH_STEPS"
 put "annotations/$SH_RUN" "$EXIT_ONE"
 put base '[]'
 out="$(HEAD_SHA="$SH_HEAD" run_block)"
-assert_eq operator "$(verdict "$out")" "safehouse, Doctor time: required 'sign-off check' FAILED on a trailer-less commit -> routed"
-case "$out" in *"failed on $SH_HEAD"*"Verify Signed-off-by"*) pass "safehouse: the verdict cites the failed commit and the step that names the trailer" ;; *) fail "safehouse: verdict lacks its evidence: $out" ;; esac
+assert_eq operator "$(verdict "$out")" "trailer check, Doctor time: required 'sign-off check' FAILED on a trailer-less commit -> routed"
+case "$out" in *"failed on $SH_HEAD"*"Verify Signed-off-by"*) pass "trailer check: the verdict cites the failed commit and the step that names the trailer" ;; *) fail "trailer check: verdict lacks its evidence: $out" ;; esac
 
 echo "Builder time (the PR's own checks have not run yet):"
 scenario
@@ -177,7 +173,7 @@ put base "$(jq -nc --arg a "$GF_BASE1" --arg b "$GF_BASE2" '[$a,$b] | map({sha:.
 put "runs/$GF_BASE1" "$(runs signoff github-actions success "$GF_BASE1_RUN")"
 put "runs/$GF_BASE2" "$(runs signoff github-actions success 1)"
 out="$(run_block)"
-assert_eq proceed "$(verdict "$out")" "gf180-buck, Builder time: base history carries a trailer-less pass -> not routed"
+assert_eq proceed "$(verdict "$out")" "chip-design job, Builder time: base history carries a trailer-less pass -> not routed"
 case "$out" in *"passed on $GF_BASE1"*) pass "Builder time: the base branch's most recent trailer-less commit is the evidence" ;; *) fail "Builder time: expected the base pass: $out" ;; esac
 
 scenario
@@ -263,7 +259,7 @@ case "$out" in *"no required check on main is named"*) pass "the verdict says wh
 
 scenario
 put rules '[]'
-put protection '{"strict":false,"contexts":["DCO"],"checks":[{"context":"DCO","app_id":12345}],"url":"https://api.github.com/repos/2AMLogic/x/branches/main/protection/required_status_checks"}'
+put protection '{"strict":false,"contexts":["DCO"],"checks":[{"context":"DCO","app_id":12345}],"url":"https://api.github.com/repos/example-org/tool-repo/branches/main/protection/required_status_checks"}'
 put "commits/$GF_HEAD" "$(commit "$GF_HEAD" 1 "An unsigned commit")"
 put "runs/$GF_HEAD" "$(runs DCO dco failure 5)"
 put base '[]'

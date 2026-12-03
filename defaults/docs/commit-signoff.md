@@ -3,8 +3,8 @@
 Some repositories require a [Developer Certificate of Origin](https://developercertificate.org/)
 (DCO) sign-off on **every** commit: a `Signed-off-by: Name <email>` trailer,
 produced by `git commit --signoff`. It is enforced by a required status check:
-the DCO App's own `DCO` check, or a GitHub Actions job such as safehouse's
-historical `sign-off check` (`.github/workflows/dco.yml`).
+the DCO App's own `DCO` check, or a GitHub Actions job that verifies commit
+trailers.
 
 ## Policy (operator ruling 2026-10-25, #13089)
 
@@ -27,12 +27,9 @@ still sets `commit.signoff` gets no behavior change from it.
 ## A required check is a DCO gate only on evidence, never on its name
 
 A required check **named** `dco` or `sign-?off` (case-insensitive) is only a
-*candidate*. In the chip-design repos `signoff` is the GitHub Actions job that
-re-runs DRC / LVS and the signoff report, and it passes on commits that carry no
-trailer at all. Routing on the name parked every `changes-requested` PR there on
-`loom:operator` with Judge's finding unfixed: on 2AMLogic/gf180-buck#313
-(2026-12-03) the required `signoff` check passed at `11a4ab8`, whose two commits
-have no `Signed-off-by`.
+*candidate*. In one chip-design project, the required `signoff` job ran DRC
+and LVS checks and passed on commits without a trailer. Routing on its name
+sent the PR to `loom:operator` and left Judge's finding unresolved.
 
 A candidate is tied to DCO only by a **run of that required context** on a commit
 with no `Signed-off-by:` trailer:
@@ -40,8 +37,8 @@ with no `Signed-off-by:` trailer:
 | The run | What it shows | Verdict |
 |---|---|---|
 | is served by the DCO App (`app.slug` `dco`) | the DCO App itself | **DCO gate** — route |
-| **failed**, and its failure names the sign-off: a failed step or annotation matching `signed-off-by` or the word `dco` (safehouse: step "Verify Signed-off-by on every commit") | the job enforces the trailer | **DCO gate** — route |
-| **passed** (gf180-buck: `signoff` at `11a4ab8`) | the check passes without a trailer | not a DCO gate — proceed |
+| **failed**, and its failure names the sign-off: a failed step or annotation matching `signed-off-by` or the word `dco` (for example, a step named "Verify Signed-off-by on every commit") | the job enforces the trailer | **DCO gate** — route |
+| **passed** (for example, the chip-design `signoff` job) | the check passes without a trailer | not a DCO gate — proceed |
 | anything else: no run yet, runs only on commits that carry a trailer, or a failure that never names the sign-off | no tie established | not a DCO gate — proceed |
 
 A pass outranks a failure: a DCO check cannot pass a commit with no trailer, so a
