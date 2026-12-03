@@ -7650,6 +7650,44 @@ ask() {
 }
 
 # =============================================================================
+# FAIL-CLOSED BOOKKEEPING FOR THIS HOOK'S awk PASSES (#16331)
+#
+# Every deny()/ask() site below reads either a masked copy of $COMMAND
+# (COMMAND_NO_LITERAL_TEXT, COMMAND_NO_COMMENT, COMMAND_ASK_SCAN, ...) or a
+# segmented parse of it (_LIFECYCLE_CLOUD_REASONS, RM_TARGETS, WRITE_TARGETS,
+# _FORCE_OPS, ...), and every one of those is produced by an awk program. An
+# awk that exits non-zero -- a parse error on a stricter awk than the one this
+# hook was written against (BSD awk ends the program at a newline in a -v
+# value or at a bare / inside a bracket expression, #16172), a kill, an OOM --
+# produces NO output. That failure used to surface only as the non-zero status
+# of the top-level `VAR=$(...)` assignment that ran the pass, which the ERR
+# trap above turns into exit-0-with-no-decision: a silent ALLOW for every site
+# downstream. Measured under a stub awk exiting 2 (the #16331 enumeration):
+# `sudo halt`, `mysql -e 'DROP TABLE users'`, `git reset --hard`,
+# `git commit -m x && git push --force origin main` were ALL silently allowed.
+# Where a composite extractor swallowed the status with a `return 0`, the copy
+# was simply empty -- the same silent allow, without even a trap log entry.
+#
+# So each such assignment records the failure here instead of letting its
+# status reach the trap (`... || _mask_failed <pass> "$?"`), and the final
+# ALLOW at the end of this file refuses to fire while any pass is recorded: a
+# failed pass means no check saw the whole command, so none could prove it
+# safe. Same contract as guard-loom-workflow.sh's masker-failed deny
+# (#16267/#16310). The ERR trap itself is deliberately untouched: whether a
+# NON-awk internal error should fail closed is an operator policy call
+# (.loom/docs/fail-closed.md), not this file's. The #3687 read-only fast path
+# runs no awk, so `git status` / `ls` / `grep` keep flowing on a broken-awk
+# host; everything else that reaches a pass is denied with a reason that names
+# the cause, so the operator fixes awk rather than the hook.
+# =============================================================================
+_MASKER_FAILED=""
+_mask_failed() {  # <pass-name> <exit-status> -- record a failed awk pass; ALWAYS returns 0
+    _MASKER_FAILED="${_MASKER_FAILED}${_MASKER_FAILED:+,}$1"
+    log_hook_error "awk pass '$1' exited $2 with no output; the command is denied masker-failed (#16331)" || true
+    return 0
+}
+
+# =============================================================================
 # ALWAYS BLOCK - Catastrophic commands that should never execute
 # =============================================================================
 
@@ -7827,7 +7865,7 @@ COMMAND_NO_LITERAL_TEXT="$COMMAND"  # scan-contract: COMMAND_NO_LITERAL_TEXT=cat
 # is whole-command rather than per-block. Anything else returns the buffer
 # unchanged. Cheap substring gate keeps the awk call off the hot path.
 if [[ "$COMMAND" == *"<<"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_filesink_heredocs "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_filesink_heredocs "$COMMAND_NO_LITERAL_TEXT") || _mask_failed mask_catastrophic_filesink_heredocs "$?"
 fi
 # #6002: mask a fully-closed `for <var> in "<lit>" ...; do ... done` word
 # list's OWN quoted literals BEFORE every other pass below, so a phrase like
@@ -7845,7 +7883,7 @@ fi
 # substring gate keeps the awk call off the hot path for the vast majority
 # of commands that never contain a for-loop.
 if [[ "$COMMAND" == *"for "* && "$COMMAND" == *" in "* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_forloop_wordlist "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_forloop_wordlist "$COMMAND_NO_LITERAL_TEXT") || _mask_failed mask_catastrophic_forloop_wordlist "$?"
 fi
 # #5158: mask a leading grep/egrep/fgrep/rg invocation's own quoted pattern
 # argument BEFORE the flag-keyed strip below, so introspecting the guard's
@@ -7870,7 +7908,7 @@ fi
 if [[ "$COMMAND" == *"grep"* || "$COMMAND" == *"rg "* || \
       "$COMMAND" == *"check-duplicate"* || "$COMMAND" == *"jq"* || \
       "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_positional_args "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_positional_args "$COMMAND_NO_LITERAL_TEXT") || _mask_failed mask_catastrophic_positional_args "$?"
 fi
 # #6269: mask a bare `NAME='...'`/`NAME="..."` shell variable assignment
 # whose value is never read (via `$NAME`/`${NAME}`) anywhere else in the
@@ -7880,7 +7918,7 @@ fi
 # vast majority of commands that never assign a quoted literal to a
 # variable.
 if [[ "$COMMAND" == *"='"* || "$COMMAND" == *'="'* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_var_assignment "$COMMAND_NO_LITERAL_TEXT" "$COMMAND")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_var_assignment "$COMMAND_NO_LITERAL_TEXT" "$COMMAND") || _mask_failed mask_catastrophic_var_assignment "$?"
 fi
 # #5797: "--arg" as a substring gate also covers "--argjson" (a superset
 # spelling of "--arg"), so no separate "--argjson" check is needed here.
@@ -7888,7 +7926,7 @@ if [[ "$COMMAND" == *"--body"* || "$COMMAND" == *"--message"* || \
       "$COMMAND" == *"--title"* || "$COMMAND" == *"--notes"* || \
       "$COMMAND" == *"--comment"* || "$COMMAND" == *"-m"* || \
       "$COMMAND" == *"--search"* || "$COMMAND" == *"--arg"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(strip_literal_text "$COMMAND_NO_LITERAL_TEXT") || _mask_failed strip_literal_text "$?"
 fi
 # #6394: mask any WHOLE-LINE `#`-prefixed shell comment last, so a comment
 # that merely quotes a catastrophic-tier phrase for documentation/forensic
@@ -7902,7 +7940,7 @@ fi
 # only). Cheap substring gate keeps the awk call off the hot path for the
 # vast majority of commands that never contain a `#`.
 if [[ "$COMMAND" == *"#"* ]]; then
-    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_comment_lines "$COMMAND_NO_LITERAL_TEXT")
+    COMMAND_NO_LITERAL_TEXT=$(mask_catastrophic_comment_lines "$COMMAND_NO_LITERAL_TEXT") || _mask_failed mask_catastrophic_comment_lines "$?"
 fi
 
 for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
@@ -8099,7 +8137,7 @@ if [[ "$COMMAND" == *"@"* ]]; then
     if [[ "$COMMAND" == *"<<"* ]]; then
         COMMAND_HEREDOC_MASKED=$(printf '%s' "$COMMAND" | awk "$_MASKHEREDOC_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", mask_heredoc_bodies_selective(buf) }')
+        END { printf "%s", mask_heredoc_bodies_selective(buf) }') || _mask_failed mask_heredoc_bodies_selective "$?"
     else
         COMMAND_HEREDOC_MASKED="$COMMAND"
     fi
@@ -8133,13 +8171,13 @@ if [[ "$COMMAND" == *"@"* ]]; then
     # widens" regression tests in tests/hooks/test-guard-destructive.sh.
     COMMAND_GH_API_RAWFIELD_SCAN="$COMMAND_HEREDOC_MASKED"  # scan-contract: COMMAND_GH_API_RAWFIELD_SCAN=deny-safe from=COMMAND_HEREDOC_MASKED
     if [[ "$COMMAND_GH_API_RAWFIELD_SCAN" == *"check-duplicate.sh"* ]]; then
-        COMMAND_GH_API_RAWFIELD_SCAN=$(mask_ask_positional_args "$COMMAND_GH_API_RAWFIELD_SCAN")
+        COMMAND_GH_API_RAWFIELD_SCAN=$(mask_ask_positional_args "$COMMAND_GH_API_RAWFIELD_SCAN") || _mask_failed mask_ask_positional_args "$?"
     fi
     if [[ "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--body"* || "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--message"* || \
           "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--title"* || "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--notes"* || \
           "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--comment"* || "$COMMAND_GH_API_RAWFIELD_SCAN" == *"-m"* || \
           "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--search"* || "$COMMAND_GH_API_RAWFIELD_SCAN" == *"--arg"* ]]; then
-        COMMAND_GH_API_RAWFIELD_SCAN=$(strip_literal_text "$COMMAND_GH_API_RAWFIELD_SCAN")
+        COMMAND_GH_API_RAWFIELD_SCAN=$(strip_literal_text "$COMMAND_GH_API_RAWFIELD_SCAN") || _mask_failed strip_literal_text "$?"
     fi
     GH_API_RAWFIELD_BODY_AT_PATTERN="(^|[;&|[:space:]])gh[[:space:]]+api[^;&]*[[:space:]](-f|--raw-field)[[:space:]]*=?[[:space:]]*[\"']?body=[\"']?$GH_AT_PATHISH"
     if echo "$COMMAND_GH_API_RAWFIELD_SCAN" | grep -qE "$GH_API_RAWFIELD_BODY_AT_PATTERN"; then
@@ -8179,7 +8217,7 @@ fi
 if [[ "$COMMAND" == *"#"* ]]; then
     COMMAND_NO_COMMENT=$(printf '%s' "$COMMAND" | awk "$_MASKCOMMENT_AWK"'
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_comment(buf) }')
+    END { printf "%s", mask_comment(buf) }') || _mask_failed mask_comment "$?"
 else
     COMMAND_NO_COMMENT="$COMMAND"
 fi
@@ -8266,7 +8304,7 @@ if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
     COMMAND_ASK_SCAN=$(printf '%s' "$COMMAND_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" awk "$_MASKHEREDOC_AWK"'
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }')
+    END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?"
 fi
 
 # COMMAND_CLOUD_ASK_SCAN (#6002): a SEPARATE, further-redacted copy branched
@@ -8298,22 +8336,22 @@ fi
 # safety check depends on seeing, causing it to fail closed for no reason.
 COMMAND_CLOUD_ASK_SCAN="$COMMAND_ASK_SCAN"  # scan-contract: COMMAND_CLOUD_ASK_SCAN=ask-only from=COMMAND_ASK_SCAN
 if [[ "$COMMAND" == *"for "* && "$COMMAND" == *" in "* ]]; then
-    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_forloop_wordlist "$COMMAND_CLOUD_ASK_SCAN")
+    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_forloop_wordlist "$COMMAND_CLOUD_ASK_SCAN") || _mask_failed mask_catastrophic_forloop_wordlist "$?"
 fi
 if [[ "$COMMAND" == *"grep"* || "$COMMAND" == *"rg "* || \
       "$COMMAND" == *"check-duplicate"* || "$COMMAND" == *"jq"* ]]; then
-    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_positional_args "$COMMAND_CLOUD_ASK_SCAN")
+    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_positional_args "$COMMAND_CLOUD_ASK_SCAN") || _mask_failed mask_catastrophic_positional_args "$?"
 fi
 # #6269: same NAME='...'/NAME="..." dead-assignment masking as the
 # catastrophic-tier COMMAND_NO_LITERAL_TEXT copy above, applied here so a
 # CLOUD_ASK_PATTERNS phrase quoted the same way no longer false-asks either.
 if [[ "$COMMAND" == *"='"* || "$COMMAND" == *'="'* ]]; then
-    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_var_assignment "$COMMAND_CLOUD_ASK_SCAN" "$COMMAND")
+    COMMAND_CLOUD_ASK_SCAN=$(mask_catastrophic_var_assignment "$COMMAND_CLOUD_ASK_SCAN" "$COMMAND") || _mask_failed mask_catastrophic_var_assignment "$?"
 fi
 
 if [[ "$COMMAND_NO_COMMENT" == *"check-duplicate.sh"* ]]; then
-    COMMAND_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_ASK_SCAN")
-    COMMAND_CLOUD_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_CLOUD_ASK_SCAN")
+    COMMAND_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_ASK_SCAN") || _mask_failed mask_ask_positional_args "$?"
+    COMMAND_CLOUD_ASK_SCAN=$(mask_ask_positional_args "$COMMAND_CLOUD_ASK_SCAN") || _mask_failed mask_ask_positional_args "$?"
 fi
 # #5797: "--arg" as a substring gate also covers "--argjson" (a superset
 # spelling of "--arg"), so no separate "--argjson" check is needed here.
@@ -8321,8 +8359,8 @@ if [[ "$COMMAND_NO_COMMENT" == *"--body"* || "$COMMAND_NO_COMMENT" == *"--messag
       "$COMMAND_NO_COMMENT" == *"--title"* || "$COMMAND_NO_COMMENT" == *"--notes"* || \
       "$COMMAND_NO_COMMENT" == *"--comment"* || "$COMMAND_NO_COMMENT" == *"-m"* || \
       "$COMMAND_NO_COMMENT" == *"--search"* || "$COMMAND_NO_COMMENT" == *"--arg"* ]]; then
-    COMMAND_ASK_SCAN=$(strip_literal_text "$COMMAND_ASK_SCAN")
-    COMMAND_CLOUD_ASK_SCAN=$(strip_literal_text "$COMMAND_CLOUD_ASK_SCAN")
+    COMMAND_ASK_SCAN=$(strip_literal_text "$COMMAND_ASK_SCAN") || _mask_failed strip_literal_text "$?"
+    COMMAND_CLOUD_ASK_SCAN=$(strip_literal_text "$COMMAND_CLOUD_ASK_SCAN") || _mask_failed strip_literal_text "$?"
 fi
 
 # COMMAND_ASK_SCAN_PRINTENV (#7355) was a THIRD branched copy here, built
@@ -8360,7 +8398,7 @@ fi
 # completely unaffected by this branch.
 COMMAND_STASH_SCAN="$COMMAND_ASK_SCAN"  # scan-contract: COMMAND_STASH_SCAN=deny-safe from=COMMAND_ASK_SCAN
 if [[ "$COMMAND" == *"grep"* || "$COMMAND" == *"awk"* || "$COMMAND" == *"rg "* ]]; then
-    COMMAND_STASH_SCAN=$(mask_stash_scan_positional_args "$COMMAND_STASH_SCAN")
+    COMMAND_STASH_SCAN=$(mask_stash_scan_positional_args "$COMMAND_STASH_SCAN") || _mask_failed mask_stash_scan_positional_args "$?"
 fi
 
 # =============================================================================
@@ -8456,7 +8494,7 @@ lifecycle_or_cloud_reason() {
 # The literal-redacted copy blanks only that quoted-value text; a real
 # `… ; halt` outside a flag value, or a `bash -c 'halt'` payload (never
 # redacted), still reaches this check and still denies.
-_LIFECYCLE_CLOUD_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_ASK_SCAN")
+_LIFECYCLE_CLOUD_REASONS=$(lifecycle_or_cloud_reason "$COMMAND_ASK_SCAN") || _mask_failed lifecycle_or_cloud_reason "$?"
 _LIFECYCLE_DENY=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^system lifecycle command:' | head -1)
 if [[ -n "$_LIFECYCLE_DENY" ]]; then
     deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN
@@ -8577,7 +8615,7 @@ sql_ddl_exec_match() {
 }
 # Cheap grep first so the awk and the config read stay off the hot path.
 if echo "$COMMAND_ASK_SCAN" | grep -qiE 'DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'; then
-    matched=$(sql_ddl_exec_match "$COMMAND_ASK_SCAN")
+    matched=$(sql_ddl_exec_match "$COMMAND_ASK_SCAN") || _mask_failed sql_ddl_exec_match "$?"
     if [[ -n "$matched" ]] && sql_guard_enabled; then
         deny "BLOCKED: Command matches dangerous pattern: $matched. Editing source that contains this statement? Use the Edit/Write tools." "sql-ddl"  # scan-reads: COMMAND_ASK_SCAN
     fi
@@ -8665,8 +8703,14 @@ _RM_CD_MARK=$'\037'
 _RM_CDUNRES_MARK=$'\035'
 
 extract_rm_targets() {
-    _extract_rm_targets_scan "$1" "" "$CWD"
-    heredoc_subst_span_text "$1"
+    # Propagate the FIRST awk pass's non-zero exit (#16331). The `return 0`
+    # that used to end this function swallowed it, handing the caller an empty
+    # target list with a clean status -- a silent allow for every rm-scope
+    # deny site below. The caller records the failure with `|| _mask_failed`,
+    # and the final ALLOW at the end of this file refuses to fire.
+    local _rm_rc=0
+    _extract_rm_targets_scan "$1" "" "$CWD" || _rm_rc=$?
+    heredoc_subst_span_text "$1" || _rm_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         # An unquoted heredoc body's `$( … )` runs in whatever directory the
         # OUTER command had reached by then. The span pass cannot see that
@@ -8675,9 +8719,9 @@ extract_rm_targets() {
         # the session cwd (#15169 review).
         local _span_unres=0
         printf '%s' "$1" | grep -qE '(^|[;&|({[:space:]])cd([[:space:]]|$)' && _span_unres=1
-        _extract_rm_targets_scan "$_HD_SPAN_TEXT" "$_RM_SPAN_MARK" "$CWD" "$_span_unres"
+        _extract_rm_targets_scan "$_HD_SPAN_TEXT" "$_RM_SPAN_MARK" "$CWD" "$_span_unres" || _rm_rc=$?
     fi
-    return 0
+    return "$_rm_rc"
 }
 
 _extract_rm_targets_scan() {
@@ -10183,10 +10227,17 @@ rm_scope_literal_same_command_resolve() {
 # shape), pays nothing at all.
 # =============================================================================
 extract_write_targets() {
-    _extract_write_targets_scan "$1" "$2"
-    heredoc_subst_span_text "$1"
-    [[ -n "$_HD_SPAN_TEXT" ]] && _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2"
-    return 0
+    # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
+    # extract_rm_targets() just above; a `return 0` here used to hand the
+    # caller an empty list with a clean status (silent allow for every
+    # worktree-write-confinement deny site).
+    local _wt_rc=0
+    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    heredoc_subst_span_text "$1" || _wt_rc=$?
+    if [[ -n "$_HD_SPAN_TEXT" ]]; then
+        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+    fi
+    return "$_wt_rc"
 }
 
 _extract_write_targets_scan() {
@@ -11086,10 +11137,14 @@ if [[ "$COMMAND_RM_SCAN" == *"<<"* ]]; then
     COMMAND_RM_SCAN=$(printf '%s' "$COMMAND_RM_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" awk "$_MASKHEREDOC_AWK"'
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_heredoc_bodies_selective(buf, 1, origcmd) }')
+    END { printf "%s", mask_heredoc_bodies_selective(buf, 1, origcmd) }') || _mask_failed rm_scan_heredoc_mask "$?"
 fi
 if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
-    RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN" | head -20)
+    # Split from `| head -20` (#16331): the pipe handed the guard head's exit
+    # status, so a failed awk pass inside extract_rm_targets was invisible
+    # even once that function propagated it. Truncate separately below.
+    RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN") || _mask_failed extract_rm_targets "$?"
+    RM_TARGETS=$(printf '%s\n' "$RM_TARGETS" | head -20)
 
     for target in $RM_TARGETS; do
         # Strip the #8217 provenance mark (0x1E) the span pass prefixes onto
@@ -11311,7 +11366,7 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
                         if [[ "$COMMAND_RM_MKTEMP_SCAN" == *"<<"* ]]; then
                             COMMAND_RM_MKTEMP_SCAN=$(printf '%s' "$COMMAND_RM_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
                             { buf = buf (NR > 1 ? "\n" : "") $0 }
-                            END { printf "%s", mask_heredoc_bodies(buf) }')
+                            END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
                         fi
                     fi
                     if rm_scope_mktemp_same_command_safe "$target" "$COMMAND_RM_MKTEMP_SCAN"; then
@@ -11769,7 +11824,9 @@ if worktree_isolation_guard_enabled && \
         fi
     }
 
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" | head -20)
+    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
+    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
@@ -11899,7 +11956,7 @@ if worktree_isolation_guard_enabled && \
                             if [[ "$COMMAND_WT_MKTEMP_SCAN" == *"<<"* ]]; then
                                 COMMAND_WT_MKTEMP_SCAN=$(printf '%s' "$COMMAND_WT_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
                                 { buf = buf (NR > 1 ? "\n" : "") $0 }
-                                END { printf "%s", mask_heredoc_bodies(buf) }')
+                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
                             fi
                         fi
                         if wt_write_mktemp_same_command_safe "$_wtarget" "$COMMAND_WT_MKTEMP_SCAN"; then
@@ -11958,7 +12015,7 @@ if worktree_isolation_guard_enabled && \
                             if [[ "$COMMAND_WT_MKTEMP_SCAN" == *"<<"* ]]; then
                                 COMMAND_WT_MKTEMP_SCAN=$(printf '%s' "$COMMAND_WT_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
                                 { buf = buf (NR > 1 ? "\n" : "") $0 }
-                                END { printf "%s", mask_heredoc_bodies(buf) }')
+                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
                             fi
                         fi
                         _wcombined="\$${_WT_WRITE_VARNAME}${_WT_WRITE_SUFFIX}/${_wtarget}"
@@ -12163,7 +12220,7 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
    echo "$COMMAND_ASK_SCAN" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard)'; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
-        _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD")
+        _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed parse_force_ops "$?"
         if [[ -n "$_FORCE_OPS" ]]; then
             if [[ "$_FORCE_MODE" == "all" ]]; then
                 # Preserve pre-#3674 behaviour byte-for-byte: any force op asks.
@@ -12491,7 +12548,8 @@ systemctl_ask_reason() {
         }
     }'
 }
-_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT" | head -1)
+_SYSTEMCTL_ASK=$(systemctl_ask_reason "$COMMAND_NO_COMMENT") || _mask_failed systemctl_ask_reason "$?"
+_SYSTEMCTL_ASK="${_SYSTEMCTL_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SYSTEMCTL_ASK" ]]; then
     ask "Command requires confirmation: $COMMAND" "ask:$_SYSTEMCTL_ASK"  # scan-reads: COMMAND_NO_COMMENT
 fi
@@ -12569,7 +12627,8 @@ ssh_cat_ask_reason() {
         }
     }'
 }
-_SSH_CAT_ASK=$(ssh_cat_ask_reason "$COMMAND_ASK_SCAN" | head -1)
+_SSH_CAT_ASK=$(ssh_cat_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed ssh_cat_ask_reason "$?"
+_SSH_CAT_ASK="${_SSH_CAT_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_SSH_CAT_ASK" ]]; then
     ask "Command requires confirmation: $COMMAND" "ask:$_SSH_CAT_ASK"  # scan-reads: COMMAND_ASK_SCAN
 fi
@@ -12642,7 +12701,8 @@ printenv_ask_reason() {
         }
     }'
 }
-_PRINTENV_ASK=$(printenv_ask_reason "$COMMAND_ASK_SCAN" | head -1)
+_PRINTENV_ASK=$(printenv_ask_reason "$COMMAND_ASK_SCAN") || _mask_failed printenv_ask_reason "$?"
+_PRINTENV_ASK="${_PRINTENV_ASK%%$'\n'*}"   # first line only (was `| head -1`; the pipe hid awk's exit status, #16331)
 if [[ -n "$_PRINTENV_ASK" ]]; then
     ask "Command requires confirmation: $COMMAND" "ask:$_PRINTENV_ASK"  # scan-reads: COMMAND_ASK_SCAN
 fi
@@ -12847,7 +12907,7 @@ cargo_clean_effective_target_dir() {
 }
 
 if echo "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo[[:space:]]+clean'; then
-    _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN")
+    _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN") || _mask_failed cargo_clean_scope_match "$?"
     _CARGO_CLEAN_FLAG=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '1p')
     if [[ "$_CARGO_CLEAN_FLAG" == "1" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
         _CARGO_CLEAN_ENV=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '2p')
@@ -14035,7 +14095,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
    && stash_scope_guard_enabled; then
     _stash_effective_cwd="$CWD"
     if [[ -n "$CWD" ]]; then
-        _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_NO_COMMENT" "$CWD")
+        _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_NO_COMMENT" "$CWD") || _mask_failed resolve_stash_cwd "$?"
         [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
     fi
     # Shell-accurate quote removal for cwd RESOLUTION (#5372, mirrors
@@ -14251,6 +14311,18 @@ done
 # file is the generic repository-hygiene guard, on its way to Repo Skills
 # (rjwalters/repo#13); the Loom-specific pair stays Loom-owned.
 # =============================================================================
+
+# =============================================================================
+# FAIL CLOSED ON A FAILED awk PASS (#16331) -- see _mask_failed() for the full
+# rationale. Every deny()/ask() site above has now had its chance to decide on
+# whatever text its passes produced; reaching here with a recorded failure
+# means no check saw the whole command, so none of them could prove it safe and
+# the ALLOW below must not fire. Reads only the recorded flag, never a masked
+# copy of $COMMAND.
+# =============================================================================
+if [[ -n "$_MASKER_FAILED" ]]; then
+    deny "BLOCKED [masker-failed]: an awk pass of this hook (${_MASKER_FAILED}) exited without output, so the masked copies and segment parses every check in this guard reads are incomplete and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (a stricter awk than the one it was written against); the command is denied rather than allowed unchecked (#16331)." "masker-failed"  # scan-reads: none
+fi
 
 # =============================================================================
 # ALLOW - Everything else passes through
