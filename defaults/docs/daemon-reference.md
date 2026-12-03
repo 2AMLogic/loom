@@ -10208,7 +10208,8 @@ preserves (fail closed):
    or file-backed mapping under the root. Linux checks procfs, including each
    userspace process’s memory maps even after it closes the file descriptor.
    Incomplete process visibility preserves the root. macOS checks the full
-   `lsof` listing against the process table.
+   `lsof` listing against the process table. On a shared Linux worker an
+   unprivileged daemon cannot clear any candidate; see the next paragraph.
 4. the idle walk finds no writes in the last 24 h. An unreadable subtree
    preserves the root. The walk stops descending after 50,000 directories,
    so a recent write in an unexamined subtree can be missed.
@@ -10224,6 +10225,17 @@ preserves (fail closed):
    (`git rev-list --count --all --not --remotes` equals zero), and the store
    must have no stash.
 6. the root itself is at least `scratchReclaim.maxAgeHours` old.
+
+**Gate 3 on a shared Linux worker.** The Linux scan reads `/proc/<pid>/cwd`
+for every PID, and a daemon running without root gets `EACCES` for each
+process another user owns. One such PID leaves the scan unable to clear any
+candidate: every candidate that reaches gate 3 is preserved and the preview
+reports zero planned roots and zero planned bytes, with
+`process activity under the root could not be verified` as each preserved
+root's reason in the summary. That is the normal result on a shared host.
+Such a preview supplies no evidence that an otherwise eligible root passed
+gate 3; read the per-root reasons to tell an inconclusive scan from one that
+cleared the gate.
 
 During live removal the reaper opens each directory without following symlinks,
 rechecks its mount and grants owner write access to read-only directories.
