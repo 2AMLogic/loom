@@ -91,6 +91,7 @@ pub const REFUSE_REASONS: [&str; 22] = [
     "spawn_failed",
     "label_flip_failed",
     "workspace_commands_missing",
+    "install_incompatible",
     "token_selection_failed",
     "no_token_pool",
     "pool_exhausted",
