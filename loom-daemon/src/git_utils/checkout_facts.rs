@@ -21,10 +21,17 @@
 //!
 //! Git rewrites config through a lock file and a rename, so an edit moves the
 //! inode even when length and mtime do not change; the stamp carries all
-//! three. Two limits: a conditional include that is not active is not listed,
-//! so one that activates on a branch move is seen at [`TTL`]; and the answer
-//! depends on the process environment (`GIT_DIR`, `GIT_CONFIG_*`), which no
-//! stamp sees and which is constant for a running daemon.
+//! three. The layout also watches every ancestor's `.git`, so a nearer
+//! checkout appearing above the lookup directory is seen; the origin watches
+//! the git dir's `HEAD` (an `includeIf "onbranch:"` can activate on a branch
+//! switch) and the user and system config paths whether or not they exist yet.
+//! Git's output is read as raw bytes (non-UTF-8 and newline-bearing paths), a
+//! failed `git` is never cached (only exit 2 from `remote get-url` means "no
+//! origin"), and a bounded lookup runs on a worker so a stalled filesystem
+//! costs its caller at most the budget. Limit: the answer depends on the
+//! process environment (`GIT_DIR`, `GIT_CONFIG_*`), which is constant for a
+//! running daemon, and other conditional includes (`gitdir:`, `hasconfig:`)
+//! change only with the files already watched.
 //!
 //! Lookups are keyed by the checkout as given, so two spellings of one
 //! checkout hold two entries (a few `stat`s each, never a wrong answer), and
@@ -51,12 +58,8 @@ const SWEEP_AT: usize = 256;
 /// Hard ceiling: at this many roots in either map, both are emptied.
 const MAX_ROOTS: usize = 4096;
 
-const LAYOUT_ARGS: &[&str] = &[
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-common-dir",
-    "--git-dir",
-];
+const COMMON_DIR_ARGS: &[&str] = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
+const GIT_DIR_ARGS: &[&str] = &["rev-parse", "--path-format=absolute", "--git-dir"];
 const CONFIG_ARGS: &[&str] = &["config", "--list", "--show-origin", "-z"];
 const ORIGIN_ARGS: &[&str] = &["remote", "get-url", "origin"];
 
@@ -233,17 +236,29 @@ pub(crate) fn common_dir_as(
 }
 
 fn layout_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
+    let (program, dir) = (program.to_string(), dir.to_path_buf());
+    run_within(timeout, move || layout_lookup(&program, &dir, timeout))
+}
+
+fn layout_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
     let key = key(dir);
     if let Some(hit) = live(with_cache(|c| c.layouts.get(&key).cloned())) {
         return Some(hit);
     }
     let started = Instant::now();
     // Stamped before git runs, so a change made during the lookup shows up
-    // as a mismatch on the next call rather than being hidden.
-    let dot_git = Watched::new(key.join(".git"));
-    let out = spawn(program, dir, LAYOUT_ARGS, timeout, started)?;
-    let (common_dir, git_dir) = two_paths(&out.stdout)?;
-    let mut watched = vec![dot_git];
+    // as a mismatch on the next call rather than being hidden. Every ancestor's
+    // `.git` is watched, not only the lookup directory's own: a nearer
+    // checkout initialised between `dir` and the one found changes the answer.
+    let mut watched: Vec<Watched> = key
+        .ancestors()
+        .map(|a| Watched::new(a.join(".git")))
+        .collect();
+    // One path per child: with two on one stdout a newline inside a path is
+    // indistinguishable from the separator (`rev-parse -z` is newer than the
+    // git this runs on).
+    let common_dir = one_path(program, dir, COMMON_DIR_ARGS, timeout, started)?;
+    let git_dir = one_path(program, dir, GIT_DIR_ARGS, timeout, started)?;
     if git_dir != common_dir {
         watched.push(Watched::new(git_dir.join("commondir")));
     }
@@ -258,6 +273,25 @@ fn layout_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc
         c.layouts.insert(key, Arc::clone(&entry));
     });
     Some(entry)
+}
+
+/// One absolute path from a successful `git rev-parse` child: only the single
+/// trailing line terminator is stripped, the bytes are kept raw. `None` on a
+/// failed or timed-out child, or an empty answer.
+fn one_path(
+    program: &str,
+    dir: &Path,
+    args: &[&str],
+    timeout: Option<Duration>,
+    started: Instant,
+) -> Option<PathBuf> {
+    let out = spawn(program, dir, args, timeout, started)?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut bytes = out.stdout.as_slice();
+    bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    (!bytes.is_empty()).then(|| path_from_raw_bytes(bytes.to_vec()))
 }
 
 /// `git remote get-url origin` in `dir`: `origin`'s effective URL, with
@@ -298,12 +332,53 @@ fn origin_url_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
 }
 
 fn origin_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
+    let (program, dir) = (program.to_string(), dir.to_path_buf());
+    run_within(timeout, move || origin_lookup(&program, &dir, timeout))
+}
+
+/// Run `f` and return its answer. With a budget, bounded callers must not be
+/// held by a stalled filesystem (the `stat`s and file reads, not only the
+/// `git` children), so `f` runs on a worker and the caller waits at most
+/// `budget` for it: `None` when it is late. A late worker finishes, and caches,
+/// on its own.
+fn run_within<T: Send + 'static>(
+    budget: Option<Duration>,
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let Some(budget) = budget else {
+        return f();
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let env = GIT_ENV.with(|g| g.borrow().clone());
+    std::thread::Builder::new()
+        .name("checkout-facts".into())
+        .spawn(move || {
+            #[cfg(test)]
+            GIT_ENV.with(|g| *g.borrow_mut() = env);
+            let found = f();
+            #[cfg(test)]
+            let forks = git_spawns();
+            #[cfg(not(test))]
+            let forks = 0usize;
+            let _ = tx.send((found, forks));
+        })
+        .ok()?;
+    let (found, forks) = rx.recv_timeout(budget).ok()?;
+    #[cfg(test)]
+    SPAWNS.with(|c| c.set(c.get() + forks));
+    #[cfg(not(test))]
+    let _ = forks;
+    found
+}
+
+fn origin_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
     let key = key(dir);
     if let Some(hit) = live(with_cache(|c| c.origins.get(&key).cloned())) {
         return Some(hit);
     }
     let started = Instant::now();
-    let layout = layout_as(program, dir, timeout)?;
+    let layout = layout_lookup(program, dir, timeout)?;
     let mut watched = layout.watched.clone();
     // Stamped before the URL is asked for, so an edit made while git runs is
     // a mismatch on the next call rather than being hidden.
@@ -314,7 +389,11 @@ fn origin_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc
     let mut files = BTreeSet::from([
         layout.common_dir.join("config"),
         layout.git_dir.join("config.worktree"),
+        // Rewritten on every branch switch: an `includeIf "onbranch:"` that
+        // was inactive (so unlisted) can activate on it.
+        layout.git_dir.join("HEAD"),
     ]);
+    files.extend(ambient_config_files());
     let root = worktree_root(&layout, &key);
     for (file, k, value) in config_entries(&listed.stdout, &root) {
         let is_include =
@@ -328,11 +407,16 @@ fn origin_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc
     }
     watched.extend(files.into_iter().map(Watched::new));
     let out = spawn(program, dir, ORIGIN_ARGS, timeout, started)?;
-    let url = out
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .filter(|u| !u.is_empty());
+    // Absence is an answer only when git says so: `remote get-url` exits 2 for
+    // an unknown remote. Any other failure (128: a transient fatal) is not one,
+    // and caches nothing, so the next call asks again.
+    let url = if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|u| !u.is_empty())
+    } else if out.status.code() == Some(2) {
+        None
+    } else {
+        return None;
+    };
     let entry = Arc::new(Origin {
         url,
         watched,
@@ -345,17 +429,40 @@ fn origin_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc
     Some(entry)
 }
 
-/// Decode the two paths of one `--git-common-dir --git-dir` answer: `None`
-/// unless it holds exactly two. Only the line terminators are stripped; the
-/// bytes are kept raw on Unix, so a non-UTF-8 path survives intact.
-fn two_paths(stdout: &[u8]) -> Option<(PathBuf, PathBuf)> {
-    let mut lines = stdout
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .filter(|l| !l.is_empty());
-    let common = path_from_raw_bytes(lines.next()?.to_vec());
-    let own = path_from_raw_bytes(lines.next()?.to_vec());
-    lines.next().is_none().then_some((common, own))
+/// The user and system config files git may read, present or not: one that
+/// does not exist yet is not listed by `config --list`, but creating it
+/// changes the effective URL. Mirrors git's own lookup (`GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM`, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`).
+fn ambient_config_files() -> Vec<PathBuf> {
+    let var = |name: &str| -> Option<OsString> {
+        #[cfg(test)]
+        if let Some(v) = GIT_ENV.with(|g| {
+            g.borrow()
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| OsString::from(v))
+        }) {
+            return Some(v);
+        }
+        std::env::var_os(name)
+    };
+    let mut out = Vec::new();
+    match var("GIT_CONFIG_GLOBAL") {
+        Some(g) => out.push(PathBuf::from(g)),
+        None => {
+            if let Some(home) = var("HOME") {
+                out.push(PathBuf::from(&home).join(".gitconfig"));
+                match var("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+                    Some(x) => out.push(PathBuf::from(x).join("git/config")),
+                    None => out.push(PathBuf::from(&home).join(".config/git/config")),
+                }
+            }
+        }
+    }
+    out.push(
+        var("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from),
+    );
+    out
 }
 
 #[cfg(unix)]
@@ -388,40 +495,45 @@ fn worktree_root(layout: &Layout, dir: &Path) -> PathBuf {
 
 /// The file an `include.path` / `includeIf.*.path` value names: `~/` is the
 /// home directory, a relative path is relative to the including file.
-fn include_target(including: &Path, value: &str) -> Option<PathBuf> {
-    if let Some(rest) = value.strip_prefix("~/") {
-        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+fn include_target(including: &Path, value: &[u8]) -> Option<PathBuf> {
+    if let Some(rest) = value.strip_prefix(b"~/") {
+        return std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(path_from_raw_bytes(rest.to_vec())));
     }
-    let p = Path::new(value);
+    let p = path_from_raw_bytes(value.to_vec());
     if p.is_absolute() {
-        Some(p.to_path_buf())
+        Some(p)
     } else {
         including.parent().map(|d| d.join(p))
     }
 }
 
 /// Every entry of a `git config --list --show-origin -z` answer as the file
-/// it came from (absolute), its key and its value. The answer is a run of
-/// `origin\0key\nvalue\0` triples, and a `file:` origin is the path git
+/// it came from (absolute), its key and its raw value bytes. The answer is a
+/// run of `origin\0key\nvalue\0` triples, and a `file:` origin is the path git
 /// opened — absolute, except from a main checkout, where git prints its own
 /// files relative to the working tree root `root`. Entries from anywhere
 /// else (`command line:`) are skipped: there is nothing on disk to watch.
-fn config_entries(listed: &[u8], root: &Path) -> Vec<(PathBuf, String, String)> {
-    let text = String::from_utf8_lossy(listed);
-    let mut tokens = text.split('\0');
+/// Paths are kept as raw bytes, so a non-UTF-8 file name is watched under its
+/// real name.
+fn config_entries(listed: &[u8], root: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
+    let mut tokens = listed.split(|&b| b == 0);
     let mut out = Vec::new();
     while let (Some(origin), Some(kv)) = (tokens.next(), tokens.next()) {
-        let Some(path) = origin.strip_prefix("file:") else {
+        let Some(path) = origin.strip_prefix(b"file:") else {
             continue;
         };
-        let file = Path::new(path);
+        let file = path_from_raw_bytes(path.to_vec());
         let file = if file.is_absolute() {
-            file.to_path_buf()
+            file
         } else {
             root.join(file)
         };
-        let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
-        out.push((file, key.to_string(), value.to_string()));
+        let (key, value) = match kv.iter().position(|&b| b == b'\n') {
+            Some(i) => (&kv[..i], &kv[i + 1..]),
+            None => (kv, &kv[..0]),
+        };
+        out.push((file, String::from_utf8_lossy(key).into_owned(), value.to_vec()));
     }
     out
 }
@@ -595,7 +707,7 @@ mod tests {
         assert_eq!(warm.0, Some(expected_common.clone()));
         assert_eq!(warm.1.as_deref(), Some(URL));
         assert_eq!(warm.2, Some(expected_common.clone()));
-        assert_eq!(forks, 3, "one rev-parse, one config list, one get-url");
+        assert_eq!(forks, 4, "two rev-parse, one config list, one get-url");
 
         let (again, forks) = spawns_of(|| {
             (0..5)
@@ -874,23 +986,192 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                (PathBuf::from("/repo/.git/config"), "core.bare".to_string(), "false".to_string()),
+                (PathBuf::from("/repo/.git/config"), "core.bare".to_string(), b"false".to_vec()),
                 (
                     PathBuf::from("/home/u/.gitconfig"),
                     "include.path".to_string(),
-                    "~/inc.gitconfig".to_string()
+                    b"~/inc.gitconfig".to_vec()
                 ),
             ]
         );
+    }
+
+    /// Finding 4: a config file whose name is not UTF-8 is watched under its
+    /// real name, not a lossy one.
+    #[cfg(unix)]
+    #[test]
+    fn config_entries_keeps_non_utf8_paths_raw() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let listed = b"file:/r/\xff.cfg\0include.path\n/i/\xfe.cfg\0";
+        let entries = config_entries(listed, Path::new("/repo"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_os_str().as_bytes(), b"/r/\xff.cfg");
         assert_eq!(
-            two_paths(b"/a/.git\n/a/.git\n"),
-            Some((PathBuf::from("/a/.git"), PathBuf::from("/a/.git")))
+            include_target(&entries[0].0, &entries[0].2)
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"/i/\xfe.cfg"
+        );
+    }
+
+    /// Finding 1: a branch switch that activates an `includeIf onbranch:`
+    /// include changes the answer.
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_branch_switch_activating_an_onbranch_include_is_seen() {
+        let _iso = isolated();
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let inc = tree.path().join("release.gitconfig");
+        std::fs::write(&inc, instead_of("https://branch.invalid/", "https://github.com/acme/"))
+            .unwrap();
+        git(
+            &root,
+            &[
+                "config",
+                "includeIf.onbranch:release.path",
+                inc.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(origin_url(&root).as_deref(), Some(URL));
+
+        git(&root, &["switch", "-q", "-c", "release"]);
+        assert_eq!(origin_url(&root).as_deref(), Some("https://branch.invalid/app.git"));
+    }
+
+    /// Finding 1: a global config that did not exist when the answer was
+    /// taken is watched too.
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_global_config_created_later_is_seen() {
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let global = tree.path().join("absent.gitconfig");
+        set_test_git_env(&[
+            ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        let _iso = Isolated;
+        assert_eq!(origin_url(&root).as_deref(), Some(URL));
+
+        std::fs::write(&global, instead_of("git@github.com:g/", "https://github.com/acme/"))
+            .unwrap();
+        assert_eq!(origin_url(&root).as_deref(), Some("git@github.com:g/app.git"));
+    }
+
+    /// Finding 2: a nearer checkout appearing between the lookup directory
+    /// and the one found takes over, for the common dir and the URL.
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_nearer_checkout_appearing_above_the_lookup_directory_is_seen() {
+        let _iso = isolated();
+        let tree = checkout(true);
+        let outer = main_of(tree.path());
+        let inner = outer.join("inner");
+        let sub = inner.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            common_dir_as("git", &sub, None),
+            Some(outer.canonicalize().unwrap().join(".git"))
+        );
+        assert_eq!(origin_url(&sub).as_deref(), Some(URL));
+
+        git(&inner, &["init", "-q"]);
+        git(
+            &inner,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/inner/app.git",
+            ],
         );
         assert_eq!(
-            two_paths(b"/a/.git\r\n/b\r\n"),
-            Some((PathBuf::from("/a/.git"), PathBuf::from("/b")))
+            common_dir_as("git", &sub, None),
+            Some(inner.canonicalize().unwrap().join(".git"))
         );
-        assert_eq!(two_paths(b"/a/.git\n"), None, "one path is not a layout");
-        assert_eq!(two_paths(b"/a\n/b\n/c\n"), None, "nor three");
+        assert_eq!(origin_url(&sub).as_deref(), Some("https://github.com/inner/app.git"));
+    }
+
+    /// Finding 3: a failed `git` (exit 128) is not an answer, and nothing is
+    /// cached for it; a missing origin (exit 2) still is.
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_failed_git_read_is_retried_not_cached() {
+        use std::os::unix::fs::PermissionsExt;
+        let _iso = isolated();
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("failed-once");
+        let stub = dir.path().join("git");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'remote get-url'*) if [ ! -e '{f}' ]; then : > '{f}'; exit 128; fi;;\nesac\nexec git \"$@\"\n",
+                f = flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = stub.to_str().unwrap();
+
+        assert_eq!(origin_url_bounded_as(program, &root, Duration::from_secs(10)), None);
+        assert_eq!(
+            origin_url_bounded_as(program, &root, Duration::from_secs(10)).as_deref(),
+            Some(URL),
+            "the failure was cached"
+        );
+
+        let missing = checkout(false);
+        assert_eq!(origin_url(&main_of(missing.path())), None);
+        assert_eq!(spawns_of(|| origin_url(&main_of(missing.path()))).1, 0);
+    }
+
+    /// Finding 3: a failing layout command is not parsed.
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_failing_layout_command_is_not_parsed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("git");
+        std::fs::write(&stub, "#!/bin/sh\necho /bogus/.git\nexit 128\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(common_dir_as(stub.to_str().unwrap(), dir.path(), None), None);
+    }
+
+    /// Finding 4: a checkout whose path holds a newline still resolves.
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_checkout_path_with_a_newline_resolves() {
+        let _iso = isolated();
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().join("a\nb");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["remote", "add", "origin", URL]);
+        assert_eq!(
+            common_dir_as("git", &root, None),
+            Some(root.canonicalize().unwrap().join(".git"))
+        );
+        assert_eq!(origin_url(&root).as_deref(), Some(URL));
+    }
+
+    /// Finding 5: a lookup that stalls on the filesystem costs the caller its
+    /// budget and no more.
+    #[test]
+    fn a_stalled_lookup_costs_the_caller_its_budget() {
+        let started = Instant::now();
+        let got: Option<u8> = run_within(Some(Duration::from_millis(100)), || {
+            std::thread::sleep(Duration::from_secs(3));
+            Some(1)
+        });
+        assert_eq!(got, None);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(run_within(None, || Some(7u8)), Some(7));
     }
 }
