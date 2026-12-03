@@ -198,8 +198,60 @@ docs/telemetry-replay.md
 # #13118 (2026-10-24) — worktree-return.sh and worktree.sh --return-to are removed (PR #13160).
 scripts/worktree-return.sh
 
+# #15935 (2026-11-29) — merge-admission-telemetry.sh was built by #6978 to
+# persist _recheck_mergeable_before_refusal() outcomes from merge-pr.sh; that
+# producer and its `record` call were deleted in #12063 slice 2 (82c65485a),
+# leaving the script and its CI-wired suite with no caller. The operator
+# approved retiring the deliberate surface (option a); the suite leaves with it.
+scripts/merge-admission-telemetry.sh
+scripts/tests/test-merge-admission-telemetry.sh
+
 # #13148 (2026-10-27) — the forked installer sync-labels test is removed with the fork (PR #13213).
 scripts/tests/test-install-sync-labels.sh
 
 # #13628 (2026-11-06) — deprecated tmux `loom scale` verb removed.
 scripts/cli/loom-scale.sh
+
+# #13960 (2026-11-17) — the deprecated two-tier-daemon tombstone commands
+# stopped shipping: both carried DEPRECATED in their own descriptions, and
+# migrate-consumer.sh has been deleting them from migrated repos since v0.10.0
+# (#3372). This entry makes the removal reach already-installed repos on their
+# next resync too.
+commands/loom/loom-iteration.md
+commands/loom/loom-parent.md
+
+# #13911 (2026-11-17) — generate-agents-md.sh is source-tree-only tooling (it
+# resolves defaults/.loom/ from the repo root) and exited 1 in every consumer;
+# it moved to the upstream-only scripts/ and stopped shipping.
+scripts/generate-agents-md.sh
+
+# #13911 (2026-11-18) — #13910's two-layout test suite rode along when
+# test-generate-agents-md-layouts.sh shipped briefly (2026-11-17..18): it
+# copies defaults/scripts/generate-agents-md.sh, which no longer ships, so
+# consumers holding it carry a permanently-failing suite. Removed upstream
+# together with the generator it tested; this entry removes it from
+# already-installed repos on their next resync.
+scripts/tests/test-generate-agents-md-layouts.sh
+
+# #14710 (2026-11-20) — the Guide's per-dependency inline `gh issue view`
+# state loop is gone (replaced by resolve_dep_states over the daemon-side
+# binding-verified dep-states resolver), and with it the suite that extracted
+# that loop verbatim. Its #10040 pin (a MERGED PR dependency counts as
+# resolved) moved to test-dep-recheck-fingerprint.sh's dep-states section
+# (T38e) at the daemon boundary; the prompt boundary is pinned by
+# test-guide-unblock-open-crossrepo.sh.
+scripts/tests/test-guide-unblock-merged-blocker.sh
+
+# #14905 — merge observation took over stacked-child reconciliation, closed-issue
+# label cleanup and branch-derived issue closure.
+scripts/tests/test-merge-pr-auto-reconcile.sh
+scripts/tests/test-merge-pr-closed-issue-cleanup.sh
+scripts/tests/test-merge-pr-feature-branch-close.sh
+
+# #16113 (2026-12-02) — the wrong-repo GH_CONFIG_DIR escalation ladder
+# (forge_gh_repo_safe and its helpers) was removed from
+# scripts/lib/forge-helpers.sh together with its self-referential suite: the
+# ladder's only caller, the tier-2.5 issue-body fetch, was deleted in #11665,
+# and #6722 fixed the underlying cross-owner dispatch bug in loom-daemon's
+# credential preflight.
+scripts/tests/test-repo-mismatch-fallback.sh

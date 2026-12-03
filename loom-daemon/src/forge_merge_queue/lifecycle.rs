@@ -10,8 +10,9 @@
 //!
 //! Every entry point returns before its first forge call when
 //! `champion.mergeMode` is `direct` (the default): [`reconcile_pr`] →
-//! [`Reconciled::Direct`], [`revoke_for_transition`] → `None`, [`sweep`] →
-//! empty, [`handoff`] → the `NOT_QUEUE_MODE` gate refusal.
+//! [`Reconciled::Direct`], [`super::group_github::revoke_for_transition_groups`]
+//! → `None`, [`sweep`] → empty, [`handoff`] → the `NOT_QUEUE_MODE` gate
+//! refusal.
 //!
 //! # Enqueue is not merge
 //!
@@ -29,7 +30,7 @@ use super::authz::{
 };
 use super::events::{secs_between, EventKind, EventSink, QueueEvent};
 use super::forge::{read_facts, LifecycleForge, RemovalEvent};
-use super::grants::{marker_re, reason_token, CommentGrantStore, GrantRecord};
+use super::grants::{marker_re, CommentGrantStore, GrantRecord};
 use super::group_authz::StatusApi;
 use super::mode::MergeMode;
 use super::ops::{self, DequeueOutcome, EnqueueOutcome, PrState, QueueApi, QueueError};
@@ -258,6 +259,11 @@ fn confirm_merge(ctx: &Ctx<'_>, pr: u32, rec: &GrantRecord) -> Reconciled {
         at: merged_at,
         merged_after_revocation: after_revocation,
     });
+    if recorded && ctx.execution_enabled {
+        if let Err(e) = ctx.forge.confirmed_merge_issue_claims(pr) {
+            log::warn!("merge-queue: PR #{pr} could not reconcile closed issue claims: {e}");
+        }
+    }
     Reconciled::Merged {
         recorded,
         after_revocation,
@@ -500,6 +506,7 @@ pub fn handoff(
     required_checks: &dyn Fn() -> Result<Vec<String>, String>,
 ) -> Result<EnqueueOutcome, HandoffFailure> {
     ops::execution_gate(ctx.mode, ctx.execution_enabled).map_err(HandoffFailure::Gate)?;
+    ctx.statuses.begin_handoff(pr, approved_sha);
     let required = required_checks().map_err(HandoffFailure::Preflight)?;
     if !required.iter().any(|c| c == REQUIRED_CHECK_CONTEXT) {
         return Err(HandoffFailure::AuthzCheckNotRequired { required });
@@ -539,26 +546,6 @@ pub fn handoff(
         }
     }
     Ok(out)
-}
-
-/// Revoke and dequeue **before** a Loom-owned transition (verdict
-/// invalidation, a review claim, an operator hold). `None` in direct mode
-/// (nothing read or written). The caller may proceed with its transition
-/// when [`Revocation::safe_to_transition`]; even when it may not, the live
-/// check still denies the transition's new state.
-#[must_use]
-pub fn revoke_for_transition(ctx: &Ctx<'_>, pr: u32, reason: &str) -> Option<Revocation> {
-    if ctx.mode == MergeMode::Direct {
-        return None;
-    }
-    let token = format!("revoked-{}", reason_token(reason));
-    let store = ctx.store(&token);
-    let before = store.record(pr).unwrap_or(GrantRecord::None);
-    let rev = revoke_then_dequeue(ctx.mode, ctx.execution_enabled, ctx.queue, &store, pr);
-    if rev.grant_revoked.is_ok() {
-        ctx.removed_event(pr, &before, token, None);
-    }
-    Some(rev)
 }
 
 /// One audit line for a transition comment.

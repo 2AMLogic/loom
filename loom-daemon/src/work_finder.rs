@@ -16,8 +16,8 @@
 //!    --state open --json number,labels` via [`GhWorkSource`], the direct
 //!    analogue of [`crate::epic_supervisor::forge::GhEpicSource`].
 //! 2. Filters out issues that are **already in flight** (present in the
-//!    [`SweepRegistry`](crate::sweep_registry::SweepRegistry) as a `Running` /
-//!    `Pending` sweep) or that defensively carry any [`SKIP_LABELS`] entry
+//!    [`SweepRegistry`](crate::sweep_registry::SweepRegistry) as a `Running`
+//!    sweep) or that defensively carry any [`SKIP_LABELS`] entry
 //!    (`loom:building` / `loom:blocked` / `loom:operator`).
 //! 3. For each remaining issue, dispatches through the existing
 //!    [`SweepRegistry::dispatch`](crate::sweep_registry::SweepRegistry::dispatch)
@@ -60,7 +60,7 @@
 //!   a collision (e.g. a concurrent epic-supervisor sweep for the same child)
 //!   fails loudly and is logged, never double-dispatched.
 //! - **Registry dedup** — the authoritative "already in-flight" check is the
-//!   registry itself: an issue with a live `Running`/`Pending` entry is skipped
+//!   registry itself: an issue with a live `Running` entry is skipped
 //!   even if the forge still shows `loom:issue` (label-flip lag).
 //!
 //! A forge-query error aborts *that* tick only; the caller logs it and the next
@@ -84,7 +84,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -155,15 +155,16 @@ mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
+pub use tick_line::STALL_LINE_MARKER;
 mod tick_report;
 mod tick_summary;
+mod tick_watchdog;
 mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
 use crate::types::QueueDisposition as Qd;
 pub use labels::*;
 pub use main_red_fix::RedMainLane;
-pub use operator_priority::OverflowSlot;
 pub use ordering::{candidate_cmp, PriorityCandidate};
 use tick_report::record_dispatch_outcome;
 pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickReport};
@@ -415,8 +416,8 @@ pub trait WorkSource {
 /// query). Splitting it out keeps [`tick`] unit-testable without a real
 /// registry or `gh` credentials.
 pub trait WorkDispatcher {
-    /// The set of issue numbers that currently have a live (`Running` /
-    /// `Pending`) sweep — the authoritative "already in-flight" view.
+    /// The set of issue numbers that currently have a live (`Running`)
+    /// sweep — the authoritative "already in-flight" view.
     fn in_flight(&self) -> HashSet<u32>;
 
     /// The set of issue numbers currently **quarantined** for repeated
@@ -601,18 +602,6 @@ pub trait WorkDispatcher {
         0
     }
 
-    /// The set of issue numbers a **peer host** has advertised as in-flight over
-    /// the shared safehouse room and not yet expired (Issue #4028, Phase 1 soft
-    /// claim). The finder skips these — treating a peer's soft claim as an
-    /// additional TTL-bounded skip reason alongside [`SKIP_LABELS`] — so two
-    /// daemons on a shared backlog collide far less than the non-atomic forge
-    /// label flip alone permits. Defaults to empty so a dispatcher that does not
-    /// model peer claims (a test fake, or a registry with `safehouse.enabled`
-    /// false) opts out with zero boilerplate and **zero behavior change**.
-    fn peer_claimed(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
     /// Additional label names — beyond the hardcoded [`PARK_LABELS`] —
     /// this dispatcher's workspace wants treated as a skip/park signal
     /// (Issue #6685), resolved once per workspace via
@@ -678,24 +667,11 @@ pub trait WorkDispatcher {
     /// The caller logs and counts it; it is never fatal.
     fn dispatch(&mut self, issue: u32) -> Result<bool>;
 
-    /// [`dispatch`](Self::dispatch), additionally recording whether this is
-    /// the host's overflow sweep (#9244, inert since #11508) on the sweep
-    /// record. Defaults to plain `dispatch` (the flag dropped), so a
-    /// dispatcher that does not model overflow opts out with zero boilerplate.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`dispatch`](Self::dispatch).
-    fn dispatch_with(&mut self, issue: u32, overflow: bool) -> Result<bool> {
-        let _ = overflow;
-        self.dispatch(issue)
-    }
-
     /// The batched open-PR pre-filter (#8865, [`open_pr_prefilter`]): the
     /// issues in `candidates` with a VERIFIED open linked PR, each mapped to
     /// that PR. Asked at most once per workspace per tick; the multi-workspace
     /// tick skips those candidates without calling
-    /// [`dispatch_with`](Self::dispatch_with). It can only remove candidates:
+    /// [`dispatch`](Self::dispatch). It can only remove candidates:
     /// anything not verified (unreadable listing included) must be left out,
     /// and still meets `dispatch()`'s own open-PR guard. Defaults to empty.
     fn open_pr_blocked(&self, _candidates: &[u32]) -> HashMap<u32, u32> {
@@ -728,13 +704,6 @@ pub trait WorkDispatcher {
     /// treats them as not backed off. Defaults to empty.
     fn lift_landed_cooldowns(&self, _held: &[u32]) -> HashSet<u32> {
         HashSet::new()
-    }
-
-    /// Whether a live sweep on this host is already marked `overflow`
-    /// (#9244): the [`OverflowSlot`] is then taken for the whole tick.
-    /// Defaults to `false`.
-    fn overflow_in_flight(&self) -> bool {
-        false
     }
 
     /// Whether this workspace's `main` is red by its latest CI conclusion —
@@ -918,7 +887,6 @@ pub fn tick_with_lanes(
     // `noop_cooldown` / `declined` above. Empty until a dispatch actually
     // releases an issue without leaving a PR behind.
     let prless_retry = dispatcher.prless_retry();
-    let peer_claimed = dispatcher.peer_claimed();
     // Per-workspace additional skip-label list (#6685) — resolved once per
     // tick, mirroring every other dispatcher-supplied set above.
     let extra_skip_labels = dispatcher.extra_skip_labels();
@@ -1078,18 +1046,6 @@ pub fn tick_with_lanes(
             report.skipped_prless_retry += 1;
             continue;
         }
-        // 2c. Peer soft claim (#4028): a peer host advertised a live claim over
-        //     the safehouse room. Back off — treated like a skip label, before
-        //     the capacity gate so a peer-claimed issue never reserves a slot.
-        if peer_claimed.contains(&item.number) {
-            report.skipped_peer_claim += 1;
-            log::info!(
-                "work_finder: skipping issue #{} — a peer host advertised a soft claim \
-                 over safehouse (#4028)",
-                item.number
-            );
-            continue;
-        }
         // 3. Fixed concurrency cap — defer the rest to a future tick. No
         //    priority overflows it (#11508).
         if occupancy >= max_concurrent {
@@ -1099,7 +1055,7 @@ pub fn tick_with_lanes(
         // 4. Dispatch. The registry's idempotency key + claim lock make a
         //    double-dispatch of an already-running issue a no-op / loud error.
         let started = chrono::Utc::now();
-        let outcome = dispatcher.dispatch_with(item.number, false);
+        let outcome = dispatcher.dispatch(item.number);
         if record_dispatch_outcome(&mut report, item.number, 0, started, &outcome).0
             == Qd::Dispatched
         {
@@ -1170,33 +1126,7 @@ pub fn tick_with_lanes(
 /// concurrency budget is filled in that order, so a higher-priority tool repo
 /// is usually served first without a permanently-full tier starving the rest.
 /// The cap/budget mechanics are unchanged — this only orders the queue.
-/// Compute, per root (parallel to `roots`), whether the work-finder should hold
-/// new dispatch off that root this tick — the `halted` slice `tick_multi`
-/// consumes.
 ///
-/// A root is held when its `main` is verified-red (`is_halted`, #3930) **or**
-/// (#4084) a build-gate run against it is currently in flight and the
-/// `suppress_dispatch_during_gate` knob is on — the latter keeps a fresh sweep
-/// build from racing the gate's own build for cores. The suppression is strictly
-/// **per root**: a sibling root with no gate in flight is never held on account
-/// of another root's gate run, preserving the #3930 per-repo isolation contract.
-/// With `suppress_dispatch_during_gate = false` the in-flight term drops out
-/// entirely, so the result is byte-for-byte the pre-#4084 `is_halted`-only vector.
-#[must_use]
-pub fn dispatch_held_per_root(
-    health_states: &WorkspaceHealthStates,
-    roots: &[std::path::PathBuf],
-    suppress_dispatch_during_gate: bool,
-) -> Vec<bool> {
-    roots
-        .iter()
-        .map(|r| {
-            health_states.is_halted(r)
-                || (suppress_dispatch_during_gate && health_states.is_gate_in_flight(r))
-        })
-        .collect()
-}
-
 /// The plain multi-workspace tick: no halt causes, lanes or build back-off.
 /// See [`tick_multi_with_build_backoff`].
 pub fn tick_multi<S: WorkSource, D: WorkDispatcher>(
@@ -1248,8 +1178,6 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
     // The same-tick affected-files overlap gate (#9781): a scheduling signal,
     // not a cap.
     let mut overlap = affected_files::OverlapGate::default();
-    // The inert overflow slot (#11508) only reports a live legacy overflow sweep.
-    let overflow = OverflowSlot::for_workspaces(workspaces);
 
     // Snapshot each workspace's quarantined set (#3939) alongside its in-flight
     // set. Quarantined candidates are dropped in pass 1 *before* the global sort
@@ -1320,15 +1248,8 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
         .map(|(_, d)| d.prless_retry_expiry())
         .collect();
 
-    // Snapshot each workspace's peer-claim set (#4028) alongside its quarantined
-    // set. A peer's live soft claim drops the candidate in pass 1, before the
-    // global sort and slot fill, so a peer-claimed issue never reserves a shared
-    // dispatch slot.
-    let peer_claimed_sets: Vec<HashSet<u32>> =
-        workspaces.iter().map(|(_, d)| d.peer_claimed()).collect();
-
-    // Snapshot each workspace's additional skip-label list (#6685) alongside
-    // the peer-claim set — a per-workspace/per-repo configured list of extra
+    // Snapshot each workspace's additional skip-label list (#6685) — a
+    // per-workspace/per-repo configured list of extra
     // label names, beyond the hardcoded `PARK_LABELS`, this workspace wants
     // treated as a skip/park signal.
     let extra_skip_label_sets: Vec<Vec<String>> = workspaces
@@ -1581,18 +1502,6 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
                 skip(Qd::PrlessRetry, None, prless_retry_until[idx].get(&item.number).copied());
                 continue;
             }
-            // Peer soft claim (#4028): a peer host is already building it — drop
-            // before the global queue so it consumes no shared slot.
-            if peer_claimed_sets[idx].contains(&item.number) {
-                report.skipped_peer_claim += 1;
-                skip(Qd::PeerClaim, None, None);
-                log::info!(
-                    "work_finder: skipping issue #{} — a peer host advertised a soft claim \
-                     over safehouse (#4028)",
-                    item.number
-                );
-                continue;
-            }
             // One key feeds both the view and dispatch, so they cannot drift.
             ready_queue::record_candidate(q, &key, &item);
             candidates.push(key);
@@ -1642,7 +1551,7 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
         // A candidate with a verified open linked PR is resolved `OpenPr`
         // here without a dispatch attempt; every other one is dispatched and
         // counted (`record_dispatch_outcome`) exactly as before (#8865).
-        let (disposition, detail) = open_prs.dispatch(dispatcher, &cand, false, &mut report);
+        let (disposition, detail) = open_prs.dispatch(dispatcher, &cand, &mut report);
         ready_queue::resolve(&mut report.queue, &cand, disposition, detail);
         if disposition == Qd::Dispatched {
             occupancy += 1;
@@ -1652,7 +1561,6 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
 
     report.note_halts(halted, halt_causes, workspaces.len()); // #11649
     report.occupancy = Some(occupancy);
-    report.overflow_free = Some(overflow.is_free());
     // Sum the cumulative cross-host collision totals across every workspace's
     // dispatcher (#4085), read after pass 2 so this tick's collisions count.
     report.collisions = workspaces.iter().map(|(_, d)| d.collisions()).sum();
@@ -1666,19 +1574,13 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
 /// Env override for the tick interval — `None` when unset, zero, or
 /// unparseable (a zero-interval busy loop is never useful).
 fn env_interval_secs() -> Option<u64> {
-    std::env::var(WORK_FINDER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WORK_FINDER_INTERVAL_ENV)
 }
 
 /// Env override for the max-concurrency ceiling — `None` when unset, zero, or
 /// unparseable (a zero cap would dispatch nothing, defeating the loop).
 fn env_max_concurrent() -> Option<usize> {
-    std::env::var(WORK_FINDER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(WORK_FINDER_MAX_CONCURRENT_ENV)
 }
 
 /// Resolve the tick interval from [`WORK_FINDER_INTERVAL_ENV`], falling back to
@@ -1695,10 +1597,8 @@ pub fn resolve_interval() -> Duration {
 // ============================================================================
 //
 // WorkFinderConfig / read_work_finder_config / the deprecated-CPU-knob notice
-// live in their own file, `config.rs` (Issue #9034) — the same file-size-
-// ratchet reason as `configured_max` below (`work_finder.rs` is
-// frozen at its current size; see `.loom/docs/file-size-policy.md`). Pure
-// move, re-exported here so every existing `WorkFinderConfig` /
+// live in their own file, `config.rs` (Issue #9034), as `configured_max` below
+// does. Pure move, re-exported here so every existing `WorkFinderConfig` /
 // `read_work_finder_config` reference in this file and its siblings is
 // unchanged.
 pub mod config;
@@ -1893,6 +1793,11 @@ pub fn spawn_multi_work_finder_task(
     configured_max::log_loop_start(interval, configured_max);
     // #12222: about daemon start (spawned during `run_daemon` startup).
     let spawned_at = std::time::Instant::now();
+    let host_id = crate::sweep_registry::host_identity();
+    let process_id = crate::observability::ops::busy_slots::reporting_process_id();
+    // #16434: a dedicated thread watches the tick record from outside the
+    // loop's runtime and locks, so a tick that never completes is logged.
+    let watch = tick_watchdog::spawn(&host_id, process_id);
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
@@ -1944,10 +1849,24 @@ pub fn spawn_multi_work_finder_task(
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
         let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
+        let mut previous_published = None;
         loop {
+            let wait_started = Instant::now();
             ticker.tick().await;
-            // #12074: one INFO line per tick body, and its wall-clock deadline.
-            let tick_budget = crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
+            let began = Instant::now();
+            let (number, tick_budget) =
+                crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
+            let _tick = watch.begin(number, tick_budget, tick_watchdog::PRE_SPAN_ALLOWANCE);
+            let timing = tick_line::TickTiming {
+                number,
+                host_id: &host_id,
+                process_id,
+                began,
+            };
+            log::info!(
+                "{}",
+                timing.start_line(tick_budget, wait_started, previous_published.take())
+            );
 
             // #8121: reload the registry and provision any newly-registered
             // root's `SweepRegistry` BEFORE the rate-limit breaker check
@@ -1990,6 +1909,7 @@ pub fn spawn_multi_work_finder_task(
                     }
                     was_rate_limited = true;
                     tick_summary::publish_rate_limit_skip(now); // #12083
+                    log::info!("{}", timing.rate_limit_skip_line(now, Instant::now()));
                     continue;
                 }
                 was_rate_limited = false;
@@ -2021,7 +1941,6 @@ pub fn spawn_multi_work_finder_task(
             // Eager, out-of-cycle reclaim (#7512, #11192) for `fallback_root`,
             // due while free space is below the floor (#12406). Hygiene, not
             // admission: it never changes the cap.
-            crate::eager_reclaim::tick(&fallback_root).await;
             // Read the filtered CPU idle (#12114) — **observational only**
             // since #4512 (see the single-workspace loop above). It feeds the
             // `observed_idle=` figure in the axis line and `loom-daemon status`
@@ -2029,15 +1948,17 @@ pub fn spawn_multi_work_finder_task(
             // `maxConcurrent`; it no longer gates admission.
             // With no published record (observability off, so no sampler tick)
             // fall back to the memoized raw sample, as before #12114.
-            let idle = match crate::host_status::filtered_cpu_idle_fraction() {
-                Some(idle) => Some(idle),
-                None => {
+            let (idle, phases) = tick_line::sample_pre_span(
+                crate::eager_reclaim::tick(&fallback_root),
+                crate::host_status::filtered_cpu_idle_fraction,
+                async {
                     let _ =
                         tokio::task::spawn_blocking(crate::cpu_headroom::refresh_cpu_util_cache)
                             .await;
                     crate::cpu_headroom::cached_cpu_idle_fraction()
-                }
-            };
+                },
+            )
+            .await;
             // The cap, for the published summary and the tick span
             // (`ops::dispatch_facts`).
             tick_summary::record_cap(crate::types::CapView {
@@ -2108,18 +2029,13 @@ pub fn spawn_multi_work_finder_task(
             // guaranteed to kill every sweep dispatched into it at token
             // selection, ~30s in, after the claim label flip and the lease
             // comment have already landed on a real issue. See
-            // `pool_preflight::preflight_held_per_root` for why the two holds
+            // `pool_preflight::preflight_held_causes_per_root` for why the two holds
             // are computed together and why a pool hold outranks a #5030
             // recovery probe.
             let now_tick = chrono::Utc::now();
             let (preflight_held, preflight_causes, preflight_probe_roots) =
                 pool_preflight::preflight_held_causes_per_root(&pool, &roots, now_tick);
-            // #9017: compute the per-root CAUSE, then project the `halted`
-            // bool from it, so the slice the tick routes on and the causes
-            // its rows record are one fold and can never disagree — the same
-            // terms, same inputs, same instant as the pre-#9017 inline bool
-            // fold (a bool fold of `dispatch_held_per_root`, pre-flight and drain,
-            // which `causes_per_root` mirrors cause-for-cause).
+            // Derive dispatch holds from the same causes recorded in the tick's rows.
             let halt_causes = halt_cause::causes_per_root(
                 &health_states,
                 &roots,
@@ -2189,6 +2105,7 @@ pub fn spawn_multi_work_finder_task(
                 log::debug!("{axis_line}");
             }
 
+            let span_started = Instant::now();
             let tick_started = chrono::Utc::now();
             // #12256: the tick's forge calls are children of its span.
             let tick_parent = crate::gh_invocation::telemetry::enter_parent(Some(
@@ -2219,7 +2136,21 @@ pub fn spawn_multi_work_finder_task(
             // Publish before any logging so `loom-daemon health` sees the same
             // tick the log line describes (#4761).
             let plan = dispatch_plan::PlanInputs::new(max_concurrent, interval, &shard_decisions);
-            publish_tick(&report, max_concurrent, tick_started, &roots, Some(&plan));
+            let (completed_at, span_completed) =
+                publish_tick(&report, max_concurrent, tick_started, &roots, Some(&plan));
+            let published = Instant::now();
+            previous_published = Some(published);
+            log::info!(
+                "{}",
+                timing.completion_line(
+                    tick_started,
+                    completed_at,
+                    span_started,
+                    span_completed,
+                    published,
+                    phases,
+                )
+            );
 
             if report.halted && !was_halted {
                 // #9591: name the hold(s) actually active — a drain is not a red main.
@@ -2421,8 +2352,8 @@ fn publish_capacity_advisory(event_bus: &Arc<EventBus>, advisory: &CapacityAdvis
 
 /// Concrete [`WorkSource`] / [`WorkDispatcher`] implementations that wire the
 /// finder to the live forge (`gh`) and the daemon's [`SweepRegistry`]. Lives in
-/// its own file (#8572) for the same file-size-ratchet reason as
-/// [`registry_refresh`]; the move was pure, with no behavior change.
+/// its own file (#8572), like [`registry_refresh`]; the move was pure, with no
+/// behavior change.
 pub mod forge;
 
 // Re-export the concrete adapters at the module root for ergonomic wiring.
@@ -2431,21 +2362,19 @@ pub use forge::{GhWorkSource, RegistryDispatcher};
 pub mod pool_preflight;
 
 // Purely-local registry reload + workspace provisioning for the tick loop
-// (#8121). Lives in its own file because this one is over the file-size
-// ratchet threshold (.loom/docs/file-size-policy.md) and may not grow.
+// (#8121). Lives in its own file.
 mod registry_refresh;
 
 /// The bounded, non-spammy tmpfs-fraction warning (issue #8572, split from
-/// #8512) — logs, never gates dispatch. Lives in its own file for the same
-/// file-size-ratchet reason as [`registry_refresh`].
+/// #8512) — logs, never gates dispatch. Lives in its own file.
 mod tmpfs_warning;
 
 /// Cause-attributed wording for the "dispatch halted" transition line (#9591).
-/// Its own file for the same file-size-ratchet reason as [`registry_refresh`].
+/// Lives in its own file.
 mod halt_log;
 
 /// Per-tick hot-reload of the operator ceiling `configured_max` (#9060). Its
-/// own file for the same file-size-ratchet reason as [`registry_refresh`].
+/// own file.
 pub mod configured_max;
 pub use configured_max::{ConfiguredMax, ConfiguredMaxReloader};
 
@@ -2454,9 +2383,7 @@ pub use configured_max::{ConfiguredMax, ConfiguredMaxReloader};
 mod tests;
 
 /// Work-finder coverage for the #7972 PR-less retry skip set. Its own file
-/// (with its own minimal fakes) rather than part of `tests` above, for the
-/// same file-size-ratchet reason `registry_refresh` / `tmpfs_warning` are
-/// split out — `tests.rs` is over threshold and frozen.
+/// (with its own minimal fakes) rather than part of `tests` above.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod prless_retry_tests;

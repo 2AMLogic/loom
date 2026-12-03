@@ -4,7 +4,6 @@
 //! recording and querying agent activity data.
 //!
 //! Domain-specific operations are delegated to submodules:
-//! - [`super::claims`]: Issue claim registry
 //! - [`super::cost_analytics`]: Budget and cost analysis
 //! - [`super::prompts`]: Prompt tracking (git changes, forge event recording)
 //! - [`super::quality`]: Quality metrics parsing from terminal output
@@ -15,11 +14,10 @@ use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
 use super::models::{
-    ActivityEntry, AgentInput, AgentOutput, ClaimResult, ClaimType, CostByIssue, InputContext,
-    InputType, IssueClaim, PromptChanges, PromptForgeEvent,
+    ActivityEntry, AgentInput, AgentOutput, CostByIssue, InputContext, InputType, PromptForgeEvent,
 };
 use super::schema::init_schema;
-use super::{claims, cost_analytics, prompts, quality, usage_report, weekly_point_history};
+use super::{cost_analytics, prompts, quality, usage_report, weekly_point_history};
 
 /// Activity database for tracking agent inputs and results
 pub struct ActivityDb {
@@ -162,11 +160,6 @@ impl ActivityDb {
         entries.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Record git changes associated with a prompt.
-    pub fn record_prompt_changes(&self, changes: &PromptChanges) -> Result<i64> {
-        prompts::record_prompt_changes(&self.conn, changes)
-    }
-
     // ========================================================================
     // Quality Metrics Methods
     // Delegated to quality module
@@ -282,85 +275,6 @@ impl ActivityDb {
         since: NaiveDate,
     ) -> Result<Vec<weekly_point_history::WeeklyPointSample>> {
         weekly_point_history::get_weekly_point_series(&self.conn, since)
-    }
-
-    // ========================================================================
-    // Issue Claim Registry Methods (Issue #1159)
-    // Delegated to claims module
-    // ========================================================================
-
-    /// Attempt to claim an issue or PR for a terminal.
-    pub fn claim_issue(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: &str,
-        label: Option<&str>,
-        agent_role: Option<&str>,
-        stale_threshold_secs: Option<i64>,
-    ) -> Result<ClaimResult> {
-        claims::claim_issue(
-            &self.conn,
-            number,
-            claim_type,
-            terminal_id,
-            label,
-            agent_role,
-            stale_threshold_secs,
-        )
-    }
-
-    /// Release a claim on an issue or PR.
-    pub fn release_claim(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: Option<&str>,
-    ) -> Result<bool> {
-        claims::release_claim(&self.conn, number, claim_type, terminal_id)
-    }
-
-    /// Update the heartbeat for an active claim.
-    pub fn heartbeat_claim(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: &str,
-    ) -> Result<bool> {
-        claims::heartbeat_claim(&self.conn, number, claim_type, terminal_id)
-    }
-
-    /// Get a specific claim if it exists.
-    pub fn get_claim(&self, number: i32, claim_type: ClaimType) -> Result<Option<IssueClaim>> {
-        claims::get_claim(&self.conn, number, claim_type)
-    }
-
-    /// Get all active claims.
-    pub fn get_all_claims(&self) -> Result<Vec<IssueClaim>> {
-        claims::get_all_claims(&self.conn)
-    }
-
-    /// Get claims for a specific terminal.
-    pub fn get_claims_by_terminal(&self, terminal_id: &str) -> Result<Vec<IssueClaim>> {
-        claims::get_claims_by_terminal(&self.conn, terminal_id)
-    }
-
-    /// Release all stale claims and return the count of claims released.
-    pub fn release_stale_claims(&self, stale_threshold_secs: i64) -> Result<usize> {
-        claims::release_stale_claims(&self.conn, stale_threshold_secs)
-    }
-
-    /// Release all claims for a specific terminal.
-    pub fn release_terminal_claims(&self, terminal_id: &str) -> Result<usize> {
-        claims::release_terminal_claims(&self.conn, terminal_id)
-    }
-
-    /// Get a summary of all claims for visibility.
-    pub fn get_claims_summary(
-        &self,
-        stale_threshold_secs: i64,
-    ) -> Result<super::models::ClaimsSummary> {
-        claims::get_claims_summary(&self.conn, stale_threshold_secs)
     }
 }
 
@@ -691,5 +605,4 @@ test result: FAILED. 9 passed; 1 failed; 0 ignored
     }
 
     // Cost Analytics tests: see cost_analytics.rs
-    // Issue Claim Registry tests: see claims.rs
 }

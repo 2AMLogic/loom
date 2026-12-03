@@ -54,21 +54,7 @@ pub fn env_non_empty(name: &str) -> Option<String> {
 /// `command -v <name> >/dev/null 2>&1`.
 #[must_use]
 pub fn have(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(&candidate)
-                    .is_ok_and(|m| !m.is_dir() && m.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            {
-                candidate.is_file()
-            }
-        })
-    })
+    crate::fs_util::is_on_path(name)
 }
 
 /// `uname -s`, or `unknown` when the tool cannot be run — the script's own
@@ -136,15 +122,6 @@ pub fn realpath(target: &Path) -> String {
     }
 }
 
-/// [`realpath`] over a `&str`, with the empty string passing straight through.
-#[must_use]
-pub fn realpath_str(target: &str) -> String {
-    if target.is_empty() {
-        return String::new();
-    }
-    realpath(Path::new(target))
-}
-
 /// `extract_commit` — the first `commit <hex>` in `loom-daemon --version`
 /// output, or `""`.
 #[must_use]
@@ -210,12 +187,16 @@ pub fn version_output(bin: &Path) -> String {
 }
 
 /// `kill -0 <pid> 2>/dev/null` — is this pid alive and signalable by us?
+///
+/// A one-line delegate onto the crate's shared shell-parity probe (Issue
+/// #13862) rather than a private `kill(pid, 0)` copy that could drift. The
+/// name keeps the shell rule visible at every call site: `EPERM` reads as
+/// *not* running — the deliberate opposite of
+/// [`crate::sweep_registry::is_pid_alive`], whose callers authorize
+/// destruction and must fail safe.
 #[must_use]
 pub fn pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid, 0) == 0 }
+    crate::sweep_registry::pid_signalable(pid)
 }
 
 /// Run a command, returning `(exit code, stdout, stderr)` with stderr captured.
@@ -318,6 +299,5 @@ mod tests {
     #[test]
     fn realpath_of_a_nonexistent_path_is_empty_not_the_input() {
         assert_eq!(realpath(Path::new("/definitely/not/here/at/all")), "");
-        assert_eq!(realpath_str(""), "");
     }
 }

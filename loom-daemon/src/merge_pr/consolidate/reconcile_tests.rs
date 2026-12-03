@@ -2,12 +2,13 @@
 //! orchestration against a stub `gh` (state kept in files, every call logged)
 //! and a real git repository for the ancestry proof.
 //!
-//! The stub is installed as `LOOM_GH_BIN`: `reconcile` spawns `gh` only
-//! through the `gh_invocation` facade (#9985), which resolves the program
-//! itself and takes no per-call override. Every test that runs it is therefore
-//! `#[serial(loom_config_env)]` — the crate's one writer group for
-//! `LOOM_GH_BIN` (#8465/#8480) — and holds the variable only while the stub
-//! actually runs ([`StubGh`]).
+//! The stub is handed to `reconcile_with`, which pins it to every call with
+//! `GhInvocation::program` (#9985); nothing here writes `LOOM_GH_BIN`
+//! (#16482), so a sibling fixture in the same libtest process can neither
+//! resolve this stub nor restore the variable out from under it. The tests
+//! stay `#[serial(loom_config_env)]` for what they still do: the facade
+//! READS the process environment (`LOOM_REPO`, the per-root `GH_CONFIG_DIR`),
+//! and a read must not race another test's `set_var` (#4385, #8170).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -17,33 +18,11 @@ use crate::merge_pr::consolidate::{
     construct, mapping_body, remove_worktree, reservation_comment_body, reservation_marker,
     ComponentState,
 };
+use crate::merge_pr::post_merge_bookkeeping::tests as bookkeeping;
 use crate::proc_exec::ExecError;
 use serial_test::serial;
-use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
-
-/// `LOOM_GH_BIN` pointed at the stub while alive; the prior value is restored
-/// on drop, so a panicking assertion cannot leak the stub into a later test.
-struct StubGh(Option<OsString>);
-
-impl StubGh {
-    fn install(gh: &Path) -> Self {
-        let prior = std::env::var_os("LOOM_GH_BIN");
-        std::env::set_var("LOOM_GH_BIN", gh);
-        Self(prior)
-    }
-}
-
-impl Drop for StubGh {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(v) => std::env::set_var("LOOM_GH_BIN", v),
-            None => std::env::remove_var("LOOM_GH_BIN"),
-        }
-    }
-}
 
 const CANDIDATE: u32 = 99;
 const ATTEMPT: &str = "cons-ab12cd34";
@@ -119,15 +98,7 @@ impl Fixture {
         let state = tmp.path().join("state");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
+        let git = |args: &[&str]| crate::test_git_helpers::run(&repo, args);
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.email", "t@t"]);
         git(&["config", "user.name", "t"]);
@@ -162,28 +133,24 @@ impl Fixture {
         // write fd was open holds it until its exec, and Linux refuses to
         // exec the script meanwhile. Wait that out here, so the run under test
         // never sees "Text file busy". The probe's log line is cleared. It
-        // spawns through the facade too (#9985), which keeps the spawn error's
-        // `io::ErrorKind`.
-        {
-            let _stub = StubGh::install(&gh);
-            for _ in 0..100 {
-                let probe = GhInvocation::new(
-                    Operation::new("test.probe"),
-                    AccessIntent::Read,
-                    GhTarget::None,
-                    std::time::Duration::from_secs(10),
-                )
-                .parent(ParentContext::Missing)
-                .args(["--probe"])
-                .execute();
-                match probe {
-                    Err(ExecError::Spawn(e))
-                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    _ => break,
+        // spawns through the facade too (#9985), pinned to the stub with
+        // `program`, which keeps the spawn error's `io::ErrorKind`.
+        for _ in 0..100 {
+            let probe = GhInvocation::new(
+                Operation::new("test.probe"),
+                AccessIntent::Read,
+                GhTarget::None,
+                std::time::Duration::from_secs(10),
+            )
+            .program(&gh)
+            .parent(ParentContext::Missing)
+            .args(["--probe"])
+            .execute();
+            match probe {
+                Err(ExecError::Spawn(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                _ => break,
             }
         }
         let _ = std::fs::remove_file(state.join("log"));
@@ -246,8 +213,7 @@ impl Fixture {
     }
 
     fn try_run(&self) -> Result<ReconcileReport> {
-        let _stub = StubGh::install(&self.gh);
-        reconcile("git", &self.repo, CANDIDATE)
+        reconcile_with("git", &self.repo, CANDIDATE, &self.gh.display().to_string())
     }
 
     fn run(&self) -> ReconcileReport {
@@ -539,6 +505,75 @@ fn an_unanswered_step6_read_is_unread_not_complete() {
     assert!(!report.complete(), "{report:?}");
     assert_eq!(f.state_of("issue-510.state"), "OPEN");
     assert_eq!(f.state_of("issue-512.state"), "OPEN");
+}
+
+/// Hold the first reconcile request open, then install the accounting test's
+/// shell fixture and keep it alive through the rest of reconciliation. With
+/// the original global guards, subsequent reconcile calls go to the shell stub.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn an_overlapping_bookkeeping_run_and_reconcile_each_reach_their_own_stub() {
+    let mut fixture = Fixture::new();
+    fixture.seed(&[(10, &fixture.a), (12, &fixture.b)]);
+    let shell_dir = tempfile::tempdir().unwrap();
+
+    // All reconcile calls run in the fixture repo. The first one signals the test,
+    // then waits for the shell fixture to finish its calls before continuing.
+    fixture.gh = crate::gh_invocation::test_support::stub(
+        fixture.gh.parent().unwrap(),
+        "wait-for-shell",
+        r#"if [ ! -f shell-ready ]; then
+  touch reconcile-started
+  i=0
+  while [ ! -f shell-ready ] && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -f shell-ready ] || { echo 'shell fixture never became ready' >&2; exit 1; }
+fi
+exec "${0%/*}/fake-gh.sh" "$@""#,
+    );
+    let report = std::thread::scope(|scope| {
+        let reconcile = scope.spawn(|| fixture.try_run());
+        let started = fixture.repo.join("reconcile-started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(!reconcile.is_finished(), "reconcile exited before its first request");
+            assert!(std::time::Instant::now() < deadline, "reconcile never reached its stub");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        bookkeeping::with_shell_fixture(shell_dir.path(), |host, log| {
+            let exported = std::env::var_os("LOOM_GH_BIN").map(PathBuf::from);
+            bookkeeping::exercise(host);
+            std::fs::write(fixture.repo.join("shell-ready"), "").unwrap();
+            let result = reconcile.join().unwrap();
+            bookkeeping::assert_bookkeeping_calls(log, &std::env::current_dir().unwrap());
+            assert!(
+                exported.is_none_or(|bin| bin != fixture.gh && !bin.starts_with(shell_dir.path())),
+                "an active fixture published its stub through LOOM_GH_BIN"
+            );
+            result.unwrap()
+        })
+    });
+
+    // The reconcile run reached its own stub end to end: every step landed.
+    assert_eq!(
+        (report.statuses, report.closed_prs, report.closed_issues),
+        (2, 2, 2),
+        "{report:?}"
+    );
+    assert_eq!(report.branch, BranchCleanup::Deleted, "{report:?}");
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(fixture.state_of("pr-10.state"), "CLOSED");
+    assert_eq!(fixture.state_of("issue-512.state"), "CLOSED");
+    // ...and only its own: a bookkeeping call names `o/r`, no reconcile
+    // call does.
+    assert!(
+        !fixture.log().iter().any(|l| l.contains("o/r")),
+        "a bookkeeping call reached the reconcile stub: {:?}",
+        fixture.log()
+    );
 }
 
 #[test]

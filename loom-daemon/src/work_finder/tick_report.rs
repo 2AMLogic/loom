@@ -1,8 +1,7 @@
 //! [`TickReport`] and the per-candidate `dispatch()` outcome classification
-//! (Issue #8907), split out of `work_finder.rs`, which is frozen by the
-//! file-size ratchet. Both tick loops call [`record_dispatch_outcome`], so
-//! the single- and multi-workspace ticks cannot drift apart on how a typed
-//! refusal is counted, logged or exported.
+//! (Issue #8907), split out of `work_finder.rs`. Both tick loops call
+//! [`record_dispatch_outcome`], so the single- and multi-workspace ticks
+//! cannot drift apart on how a typed refusal is counted, logged or exported.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -110,14 +109,6 @@ pub struct TickReport {
     /// (#12298): `rate_limit_breaker` when the breaker tripped mid-tick.
     /// `None` when it never stopped.
     pub spawn_hold: Option<String>,
-    /// Issues skipped because a **peer host** advertised a live soft claim over
-    /// the safehouse room (Issue #4028, Phase 1). Counted under its **own**
-    /// distinct reason — never folded into [`collisions`](Self::collisions)
-    /// (#4085's post-hoc collision *count*) or the label/in-flight skips — so an
-    /// operator can see how many dispatches the soft claim actively prevented,
-    /// separate from the collisions it did not. Always `0` when
-    /// `safehouse.enabled` is false (the dispatcher's `peer_claimed()` is empty).
-    pub skipped_peer_claim: usize,
     /// Issues skipped because they are inside a per-issue dispatch-backoff
     /// window after a failed dispatch (Issue #4485) — either filtered out before
     /// the capacity gate via [`WorkDispatcher::backed_off`](super::WorkDispatcher::backed_off), or refused by the
@@ -241,13 +232,6 @@ pub struct TickReport {
     /// result keys on [`deferred_build_backoff`](Self::deferred_build_backoff)
     /// instead, so a repo that stays held cannot mask other outcomes.
     pub build_backoff_held: bool,
-    /// The subset of [`dispatched`](Self::dispatched) admitted through the
-    /// overflow slot (#9244, inert since #11508): an operator-starred issue that
-    /// only the global cap refused, dispatched as this host's
-    /// single over-limit sweep. At most one per tick, and none while an
-    /// earlier overflow sweep is still live. See
-    /// [`operator_priority::OverflowSlot`](super::operator_priority::OverflowSlot).
-    pub dispatched_overflow: usize,
     /// Per-issue outcomes behind the counters above (Issue #8852), recorded
     /// by the multi-workspace tick only. See [`ready_queue`](super::ready_queue).
     pub queue: Vec<ready_queue::TickQueueRow>,
@@ -288,10 +272,6 @@ pub struct TickReport {
     /// gate then deferred. The published plan's `position` is read from here
     /// and never re-derived. Empty for the single-workspace tick.
     pub plan_order: Vec<(usize, u32)>,
-    /// Whether the host's single overflow slot (#9244, inert since #11508)
-    /// was still unused when the tick finished, or `None` when the
-    /// tick did not record it (Issue #9288).
-    pub overflow_free: Option<bool>,
     /// The tick's workspace draws (#11103): seed, and each draw's candidates,
     /// weights, roll and pick, in order. `None` when nothing was drawn (an
     /// idle tick, and the single-workspace tick).
@@ -401,8 +381,8 @@ impl TickReport {
     }
 
     /// This report with no occupancy reading and none of the admission
-    /// context a multi-workspace tick records for its dispatch plan (#9288:
-    /// the overflow slot), for comparing an idle
+    /// context a multi-workspace tick records for its dispatch plan (#9288),
+    /// for comparing an idle
     /// tick against [`TickReport::default`] in tests. The shaped order itself
     /// (`plan_order`) is kept: an idle tick has none.
     #[cfg(test)]
@@ -410,7 +390,6 @@ impl TickReport {
     pub fn without_occupancy(self) -> Self {
         TickReport {
             occupancy: None,
-            overflow_free: None,
             workspace_draw: None,
             ..self
         }

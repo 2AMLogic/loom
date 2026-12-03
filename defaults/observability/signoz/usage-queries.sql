@@ -30,13 +30,17 @@
 --      `attempt` spans — never both. Sections 1, 2 and 6 resolve that per
 --      (trace, sweep) before aggregating; section 0 shows the mix.
 --
---   3. An unpriced model carries NO cost attributes at all. `Pricing::attributes`
+--   3. An unpriced model carries NO USD attributes. `Pricing::attributes`
 --      omits `loom.cost.usd_estimate` entirely for a model the rate card does
---      not know, deliberately, rather than fabricating a Sonnet-rate fallback.
---      ClickHouse `sum()` skips NULLs, so a spend total silently EXCLUDES those
---      models: every section that sums dollars also reports `unpriced_models`,
---      and a non-zero value there makes the total a LOWER BOUND, not a spend
---      figure. Section 4 names the models.
+--      not know, deliberately, rather than fabricating a Sonnet-rate fallback,
+--      and since #16149 stamps the span `loom.pricing.source = unpriced` so the
+--      gap is countable (GLM-5.4 is the live case: it has Z.ai plan-credit
+--      weights but no published list price). ClickHouse `sum()` skips NULLs, so
+--      a spend total silently EXCLUDES those models: every section that sums
+--      dollars also reports `unpriced_models`, and a non-zero value there makes
+--      the total a LOWER BOUND, not a spend figure. Section 4 names the models.
+--      `loom.cost.plan_credits_estimate` on those spans is a quota count in the
+--      vendor's credit unit, never dollars — never sum it into a spend figure.
 --
 --   4. Absence is not zero. A unit whose usage could not be determined has no
 --      `loom.runtime.usage` child span at all; a unit measured as having used
@@ -279,14 +283,19 @@ GROUP BY role
 ORDER BY usage_unknown DESC, role;
 
 -- 4. Unpriced models. A model the rate card does not know gets NO USD
---    attributes, so its tokens are real but its dollars are absent. This lists
+--    attributes, so its tokens are real but its dollars are absent. Since
+--    #16149 the span also says so: `loom.pricing.source = unpriced` (filter on
+--    it directly for the same rows; section 5's census keeps excluding them
+--    because it filters on the estimate key, not the source). This lists
 --    exactly which models the spend totals above exclude, so an incomplete
 --    total is never read as a cheap one. An empty result means every model in
 --    the window was priced and section 1's total is complete.
 --
 --    Fixing a row here is a rate-card change (`defaults/pricing.json` /
 --    the compiled card), not a query change — never paper over it by
---    substituting another model's rates.
+--    substituting another model's rates. A model with no PUBLISHED list price
+--    (GLM-5.4 as of 2026-12-01) stays here by design; read its quota burn from
+--    `loom.cost.plan_credits_estimate` instead.
 SELECT model,
        count() AS unpriced_spans,
        uniqExact(sweep_id) AS sweeps,
@@ -390,4 +399,49 @@ FROM (
     GROUP BY model
 )
 ORDER BY input_side_total DESC, model
+LIMIT {top:UInt32};
+
+-- 7. The per-run comparison (#14167), from `loom.runtime.run` ALONE — no join
+--    to any other span, which is the whole point of the identity facts the
+--    spawn point now stamps: runs, median duration and result counts grouped
+--    by runtime, model, effort, role and account pool kind, for the window.
+--    An EMPTY cell is an ABSENT attribute (a map subscript yields ''), never a
+--    measured empty value: a runtime that reported no launched model groups
+--    under model='' instead of being folded into the configured one, and a
+--    run with no effort groups under effort=''. `runs` is span rows, `repos`
+--    and `traces` the distinct repos and trace ids behind them, and
+--    `duration_p50_s` the median `duration_nano` of those spans. Read
+--    `credential_kind` beside the
+--    missing-account-name rule: the pool kind (`oauth-pool` | `chatgpt-seat`
+--    | `api-key`) is the finest attribution any span carries.
+WITH runs AS (
+    SELECT trace_id,
+           span_id,
+           any(attributes_string['loom.runtime']) AS runtime,
+           any(attributes_string['loom.model']) AS model,
+           any(attributes_string['loom.effort']) AS effort,
+           any(attributes_string['loom.role']) AS role,
+           any(attributes_string['loom.repo']) AS repo,
+           any(attributes_string['loom.result']) AS result,
+           any(attributes_string['llm.credential.kind']) AS credential_kind,
+           any(duration_nano) AS duration_nano
+    FROM signoz_traces.signoz_index_v3
+    WHERE name = 'loom.runtime.run'
+      AND timestamp >= {since:DateTime}
+    GROUP BY trace_id, span_id
+)
+SELECT runtime,
+       model,
+       effort,
+       role,
+       credential_kind,
+       count() AS runs,
+       uniqExact(repo) AS repos,
+       uniqExact(trace_id) AS traces,
+       round(quantileExact(0.5)(duration_nano) / 1e9, 1) AS duration_p50_s,
+       countIf(result = 'success') AS success,
+       countIf(result != 'success') AS not_success
+FROM runs
+GROUP BY runtime, model, effort, role, credential_kind
+ORDER BY runs DESC, runtime, model, effort, role
 LIMIT {top:UInt32};

@@ -29,8 +29,29 @@ struct Fake {
     rejected: Option<bool>,
     /// Answers for successive `rejected_at` calls, before falling back to `rejected`.
     rejected_seq: Vec<Option<bool>>,
+    /// What `rejected_precedes_claim` answers: the newest marker at the head
+    /// predates the claim and was never edited. `Some(false)` is the
+    /// conservative default, matching today's behaviour.
+    precedes_claim: Option<bool>,
+    /// Answers for successive `rejected_precedes_claim` calls, before falling
+    /// back to `precedes_claim`.
+    precedes_seq: Vec<Option<bool>>,
+    /// Comment records plus the claim time. When set, both rejection
+    /// questions are answered from these records by the production
+    /// predicates, the way `GhHandback` answers them, instead of from the
+    /// scripted fields above. Label writes never touch them.
+    comments: Option<(Vec<serde_json::Value>, DateTime<Utc>)>,
+    /// A rival's comment that lands right after `loom:changes-requested` is
+    /// removed (record-backed mode only).
+    comment_after_changes_removal: Option<serde_json::Value>,
+    /// The last `rejected_at` answer was "a marker is there".
+    marker_seen: bool,
     /// The head becomes this right after the hand-back's add.
     head_after_add: Option<&'static str>,
+    /// The head each successive read returns, before falling back to `head`.
+    head_by_read: Vec<&'static str>,
+    /// The heads [`Forge::pushed_head`] reported, in order.
+    confirmed: Vec<String>,
     reads: usize,
     reads_fail_from: Option<usize>,
     calls: Vec<String>,
@@ -42,6 +63,7 @@ impl Fake {
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
             head: head.to_string(),
             rejected: Some(false),
+            precedes_claim: Some(false),
             ..Self::default()
         }
     }
@@ -53,7 +75,11 @@ impl Fake {
     fn writes(&self) -> Vec<&str> {
         self.calls
             .iter()
-            .filter(|c| c.as_str() != "read" && c.as_str() != "rejected_at")
+            .filter(|c| {
+                c.as_str() != "read"
+                    && c.as_str() != "rejected_at"
+                    && c.as_str() != "rejected_precedes_claim"
+            })
             .map(String::as_str)
             .collect()
     }
@@ -66,10 +92,18 @@ impl Forge for Fake {
         if self.reads_fail_from.is_some_and(|n| self.reads >= n) {
             return None;
         }
+        let head_sha = if self.head_by_read.is_empty() {
+            self.head.clone()
+        } else {
+            self.head_by_read.remove(0).to_string()
+        };
         Some(Snapshot {
             labels: self.labels.clone(),
-            head_sha: self.head.clone(),
+            head_sha,
         })
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed.push(head.to_string());
     }
     fn add(&mut self, label: &str) -> bool {
         self.calls.push(format!("add {label}"));
@@ -98,6 +132,14 @@ impl Forge for Fake {
             return false;
         }
         self.labels.retain(|l| l != label);
+        // A label DELETE deletes no comment: the records only ever grow.
+        if label == CHANGES {
+            if let (Some((records, _)), Some(c)) =
+                (self.comments.as_mut(), self.comment_after_changes_removal.take())
+            {
+                records.push(c);
+            }
+        }
         for (_, lands) in self.after_remove.iter().filter(|(r, _)| *r == label) {
             if !self.labels.iter().any(|x| x == lands) {
                 self.labels.push((*lands).to_string());
@@ -105,12 +147,37 @@ impl Forge for Fake {
         }
         true
     }
-    fn rejected_at(&mut self, _head: &str) -> Option<bool> {
+    fn rejected_at(&mut self, head: &str) -> Option<bool> {
         self.calls.push("rejected_at".into());
-        if !self.rejected_seq.is_empty() {
-            return self.rejected_seq.remove(0);
+        let answer = if let Some((records, _)) = &self.comments {
+            let n =
+                crate::verdict_gate::count_markers(records, head, VerdictKind::ChangesRequested);
+            Some(n > 0)
+        } else if self.rejected_seq.is_empty() {
+            self.rejected
+        } else {
+            self.rejected_seq.remove(0)
+        };
+        // The forge cannot do this: a marker lives in a comment, and nothing
+        // the hand-back writes (label adds and removes) deletes a comment. A
+        // script that needs it is modelling a forge that does not exist
+        // (#13936: the same-sha test passed on exactly such a script).
+        assert!(
+            !(self.marker_seen && answer == Some(false)),
+            "fake scripted a marker that vanished between two reads"
+        );
+        self.marker_seen = answer == Some(true);
+        answer
+    }
+    fn rejected_precedes_claim(&mut self, head: &str) -> Option<bool> {
+        self.calls.push("rejected_precedes_claim".into());
+        if let Some((records, claimed_at)) = &self.comments {
+            return rejection_precedes_claim(records, head, *claimed_at);
         }
-        self.rejected
+        if !self.precedes_seq.is_empty() {
+            return self.precedes_seq.remove(0);
+        }
+        self.precedes_claim
     }
 }
 
@@ -317,6 +384,99 @@ fn a_rival_that_already_displaced_the_add_is_reported_not_failed() {
     let out = run(&mut f, PUSHED);
     assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
     assert!(f.labels.iter().any(|l| l == CHANGES));
+}
+
+// --- the CI-failure companion (#15020) ---------------------------------------
+
+/// The stall shape this closes: a Doctor treats a CI-failing verdict
+/// (`changes-requested` + `ci-failure`), and the hand-back must not leave the
+/// companion behind — `verdict_gate` refuses to approve that pair and
+/// `ci_gate_recovery` skips it.
+#[test]
+fn a_hand_back_clears_the_ci_failure_companion_with_changes() {
+    let mut f = Fake::new(&[CHANGES, CLAIM, CI_FAILURE], PUSHED);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::HandedBack);
+    assert_eq!(f.sorted(), names(&[QUEUE]));
+    assert!(f
+        .writes()
+        .contains(&format!("remove {CI_FAILURE}").as_str()));
+    assert_eq!(out.render().1, 0);
+    assert!(out.render().0.contains(CI_FAILURE));
+    // A concurrent pass already took it off: removing an absent label is a
+    // no-op, not an error.
+    let mut f = Fake::new(&[CHANGES, CLAIM, CI_FAILURE], PUSHED);
+    f.after_add_remove = vec![CI_FAILURE];
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert_eq!(f.sorted(), names(&[QUEUE]));
+}
+
+/// The companion without its rejection (a Doctor treating a CI failure whose
+/// `changes-requested` is already gone) is cleared the same way.
+#[test]
+fn a_hand_back_clears_a_lone_ci_failure_label() {
+    let mut f = Fake::new(&[CLAIM, CI_FAILURE], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert_eq!(f.sorted(), names(&[QUEUE]));
+}
+
+#[test]
+fn a_hand_back_without_ci_failure_writes_no_ci_failure_call() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert!(!f.writes().iter().any(|w| w.contains(CI_FAILURE)), "{:?}", f.writes());
+}
+
+/// The claim-only outcomes never touch the companion: only the full hand-back
+/// write path clears it.
+#[test]
+fn already_advanced_claim_lost_and_head_moved_never_touch_ci_failure() {
+    let mut f = Fake::new(&[CLAIM, QUEUE, CI_FAILURE], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::AlreadyAdvanced(vec![QUEUE.into()]));
+    assert!(!f.writes().iter().any(|w| w.contains(CI_FAILURE)));
+    let mut f = Fake::new(&[CHANGES, CI_FAILURE], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::ClaimLost);
+    assert!(!f.writes().iter().any(|w| w.contains(CI_FAILURE)));
+    let mut f = Fake::new(&[CHANGES, CLAIM, CI_FAILURE], OTHER);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HeadMoved(OTHER.into()));
+    assert!(!f.writes().iter().any(|w| w.contains(CI_FAILURE)));
+}
+
+/// A fresh rejection is kept, and so is its possible CI companion: the label
+/// may be the new verdict's own.
+#[test]
+fn a_fresh_rejection_keeps_the_ci_failure_companion() {
+    let mut f = Fake::new(&[CHANGES, CLAIM, CI_FAILURE], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = Some(false);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES, CI_FAILURE]));
+    assert!(!f
+        .writes()
+        .contains(&format!("remove {CI_FAILURE}").as_str()));
+}
+
+/// A head move during the write stands down and restores what it touched,
+/// the CI companion with the rejection it belongs to.
+#[test]
+fn a_head_move_during_the_write_restores_the_ci_failure_companion() {
+    let mut f = Fake::new(&[CHANGES, CLAIM, CI_FAILURE], PUSHED);
+    f.head_after_add = Some(OTHER);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::HeadMoved(OTHER.into()));
+    assert_eq!(f.sorted(), names(&[CHANGES, CI_FAILURE]), "pre-state restored minus the claim");
+}
+
+#[test]
+fn a_ci_failure_removal_that_does_not_hold_fails() {
+    let mut f = Fake::new(&[CLAIM, CI_FAILURE], PUSHED);
+    f.fail_remove = vec![CI_FAILURE];
+    let out = run(&mut f, PUSHED);
+    assert!(
+        matches!(&out, Outcome::Failed(why) if why.contains("still carries loom:ci-failure")),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -576,4 +736,393 @@ fn an_unverified_removal_whose_restore_fails_keeps_the_queue_label() {
     let out = run(&mut f, PUSHED);
     assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     assert!(f.sorted().contains(&QUEUE.to_string()), "{:?}", f.sorted());
+}
+
+// --- same-sha hand-back: the verdict being answered sits at the head (#13936)
+// ----------------------------------------------------------------------------
+
+/// The evidence reads a hand-back made, in order.
+fn evidence(f: &Fake) -> Vec<&str> {
+    f.calls
+        .iter()
+        .map(String::as_str)
+        .filter(|c| c.starts_with("rejected_"))
+        .collect()
+}
+
+/// The #13936 shape: the Judge's rejection sits at the head the Doctor never
+/// moved (the fix needed no commit) and predates the claim — it is the
+/// verdict being answered, so the hand-back completes with no new commit.
+/// The marker is there on every read: removing the label does not remove the
+/// Judge's comment.
+#[test]
+fn a_same_sha_verdict_that_predates_the_claim_is_handed_back() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = Some(true);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::HandedBack);
+    assert_eq!(f.sorted(), names(&[QUEUE]));
+    assert!(f.writes().contains(&format!("remove {CHANGES}").as_str()));
+    assert!(!f.writes().contains(&format!("add {CHANGES}").as_str()), "{:?}", f.writes());
+    assert_eq!(out.render().1, 0);
+    // The check after the removal repeats the claim-time question; asking
+    // "is there a marker?" again would only re-find the answered verdict.
+    assert_eq!(
+        evidence(&f),
+        vec![
+            "rejected_at",
+            "rejected_precedes_claim",
+            "rejected_precedes_claim"
+        ]
+    );
+}
+
+/// A marker at the unchanged head created during the claim is a fresh
+/// rejection: the race protection keeps its teeth (also covers "two markers
+/// at H, old plus fresh", where the newest one decides).
+#[test]
+fn a_same_sha_verdict_created_during_the_claim_still_races() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = Some(false);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES]));
+    assert!(!f.writes().contains(&format!("remove {CHANGES}").as_str()));
+    assert_eq!(out.render().1, EXIT_RACED);
+}
+
+/// A marker edited in place during the claim fails the unedited check and
+/// races, even though its `created_at` predates the claim.
+#[test]
+fn a_same_sha_verdict_edited_during_the_claim_still_races() {
+    let claim = chrono::DateTime::parse_from_rfc3339("2026-11-16T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let records = [json!({
+        "body": format!("review\n\n<!-- loom:verdict-sha sha={PUSHED} verdict=changes-requested -->"),
+        "created_at": "2026-11-16T10:00:00Z",
+        "updated_at": "2026-11-16T13:00:00Z",
+    })];
+    assert_eq!(rejection_precedes_claim(&records, PUSHED, claim), Some(false));
+}
+
+/// An unreadable claim-time or comment read fails closed: the marker is kept
+/// and the hand-back races rather than handing back a rejection it cannot
+/// vouch for.
+#[test]
+fn an_unreadable_claim_time_keeps_the_rejection() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = None;
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES]));
+    assert_eq!(out.render().1, EXIT_RACED);
+}
+
+/// Even a same-sha hand-back re-checks after the DELETE: a rejection that
+/// lands in the gap is newer than the claim, so the newest marker at the head
+/// no longer predates it. It is restored and reported as a race.
+#[test]
+fn a_new_rejection_landing_during_a_same_sha_hand_back_is_restored_and_races() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_seq = vec![Some(true), Some(false)];
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES]), "rejection restored");
+    assert_eq!(out.render().1, EXIT_RACED);
+}
+
+#[test]
+fn a_same_sha_rejection_that_cannot_be_restored_is_loud() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_seq = vec![Some(true), Some(false)];
+    f.fail_add_of = Some(CHANGES);
+    let out = run(&mut f, PUSHED);
+    assert!(
+        matches!(&out, Outcome::Failed(why) if why.contains("could not be restored")),
+        "{out:?}"
+    );
+}
+
+/// Unreadable evidence after the DELETE on a same-sha hand-back: the removal
+/// is undone like any other unverified removal.
+#[test]
+fn unreadable_recheck_after_a_same_sha_removal_restores_changes() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_seq = vec![Some(true), None];
+    let out = run(&mut f, PUSHED);
+    assert!(matches!(&out, Outcome::Failed(why) if why.contains("restored it")), "{out:?}");
+    assert_eq!(f.sorted(), names(&[CHANGES, CLAIM]));
+}
+
+// --- the same paths over comment records, answered by the production
+// predicates (`count_markers`, `rejection_precedes_claim`) as `GhHandback`
+// answers them. Label writes never change the records. ----------------------
+
+const CLAIMED_AT: &str = "2026-11-16T12:00:00Z";
+
+fn at(stamp: &str) -> DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn rejection(created: &str, updated: &str, sha: &str) -> serde_json::Value {
+    json!({
+        "body": format!("review\n\n<!-- loom:verdict-sha sha={sha} verdict=changes-requested -->"),
+        "created_at": created,
+        "updated_at": updated,
+    })
+}
+
+/// A PR whose rejection comments are `records` and whose claim landed at
+/// [`CLAIMED_AT`].
+fn with_comments(records: Vec<serde_json::Value>) -> Fake {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.comments = Some((records, at(CLAIMED_AT)));
+    f
+}
+
+/// #13936 end to end over records: one rejection at the unmoved head, written
+/// before the claim, still there after the label is gone. Exit 0.
+#[test]
+fn records_a_same_sha_rejection_older_than_the_claim_is_handed_back() {
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T10:00:00Z",
+        PUSHED,
+    )]);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::HandedBack);
+    assert_eq!(f.sorted(), names(&[QUEUE]));
+    assert_eq!(out.render().1, 0);
+    // The answered verdict's comment outlived the label removal.
+    assert_eq!(f.comments.as_ref().map(|(r, _)| r.len()), Some(1));
+    // Retrying is not needed, and a second Doctor pass on the same state
+    // (re-claimed, still no commit) completes the same way.
+    let mut again = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T10:00:00Z",
+        PUSHED,
+    )]);
+    assert_eq!(run(&mut again, PUSHED), Outcome::HandedBack);
+}
+
+/// A second rejection comment at the same head lands between the evidence
+/// read and the re-check: the newest marker is now younger than the claim.
+#[test]
+fn records_a_new_same_sha_rejection_landing_mid_hand_back_races() {
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T10:00:00Z",
+        PUSHED,
+    )]);
+    f.comment_after_changes_removal =
+        Some(rejection("2026-11-16T12:30:00Z", "2026-11-16T12:30:00Z", PUSHED));
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES]), "the new rejection's label is back");
+    assert_eq!(out.render().1, EXIT_RACED);
+}
+
+/// A same-sha rejection written during the claim is never removed at all.
+#[test]
+fn records_a_same_sha_rejection_younger_than_the_claim_races_untouched() {
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T12:30:00Z",
+        "2026-11-16T12:30:00Z",
+        PUSHED,
+    )]);
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert!(!f.writes().contains(&format!("remove {CHANGES}").as_str()));
+    // So is one edited in place, whenever it was created.
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T12:30:00Z",
+        PUSHED,
+    )]);
+    assert_eq!(run(&mut f, PUSHED), Outcome::Raced(vec![CHANGES.into()]));
+    assert!(!f.writes().contains(&format!("remove {CHANGES}").as_str()));
+}
+
+/// The pushed-head path is unchanged: the answered rejection sits at an older
+/// head, and one landing at the pushed head mid-write still races.
+#[test]
+fn records_the_pushed_head_path_still_hands_back_and_still_races() {
+    let old = rejection("2026-11-16T10:00:00Z", "2026-11-16T10:00:00Z", OTHER);
+    let mut f = with_comments(vec![old.clone()]);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert_eq!(evidence(&f), vec!["rejected_at", "rejected_at"]);
+    let mut f = with_comments(vec![old]);
+    f.comment_after_changes_removal =
+        Some(rejection("2026-11-16T12:30:00Z", "2026-11-16T12:30:00Z", PUSHED));
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    assert_eq!(f.sorted(), names(&[CHANGES]));
+}
+
+/// The pure claim-time predicate: predates-and-unedited answers the verdict
+/// being answered; at-claim, post-claim, edited, other-sha, approved-only and
+/// timestamp-less records all fail closed to "fresh" or unreadable.
+#[test]
+fn the_pure_claim_time_check_answers_the_edge_cases() {
+    let claim = chrono::DateTime::parse_from_rfc3339("2026-11-16T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let marker = |created: &str, updated: &str, sha: &str, verdict: &str| {
+        json!({
+            "body": format!("review\n\n<!-- loom:verdict-sha sha={sha} verdict={verdict} -->"),
+            "created_at": created,
+            "updated_at": updated,
+        })
+    };
+    let old = marker("2026-11-16T10:00:00Z", "2026-11-16T10:00:00Z", PUSHED, "changes-requested");
+    // Predates the claim, never edited: the verdict being answered.
+    assert_eq!(rejection_precedes_claim(std::slice::from_ref(&old), PUSHED, claim), Some(true));
+    // Created exactly at the claim time: not strictly before, so fresh.
+    let at_claim =
+        marker("2026-11-16T12:00:00Z", "2026-11-16T12:00:00Z", PUSHED, "changes-requested");
+    assert_eq!(rejection_precedes_claim(&[at_claim], PUSHED, claim), Some(false));
+    // Edited after creation: fresh even though it was created before the claim.
+    let edited =
+        marker("2026-11-16T10:00:00Z", "2026-11-16T13:00:00Z", PUSHED, "changes-requested");
+    assert_eq!(rejection_precedes_claim(&[edited], PUSHED, claim), Some(false));
+    // Two markers at the head, old then fresh: the newest one decides.
+    let fresh = marker("2026-11-16T14:00:00Z", "2026-11-16T14:00:00Z", PUSHED, "changes-requested");
+    assert_eq!(rejection_precedes_claim(&[old.clone(), fresh], PUSHED, claim), Some(false));
+    // A newer approval does not answer for the rejection, but does not make
+    // the older rejection unreadable either: the newest *rejection* decides.
+    let approval = marker("2026-11-16T15:00:00Z", "2026-11-16T15:00:00Z", PUSHED, "approved");
+    assert_eq!(rejection_precedes_claim(&[old.clone(), approval], PUSHED, claim), Some(true));
+    // A marker for another SHA is ignored: no marker at PUSHED is unreadable.
+    let other = marker("2026-11-16T10:00:00Z", "2026-11-16T10:00:00Z", OTHER, "changes-requested");
+    assert_eq!(rejection_precedes_claim(&[other], PUSHED, claim), None);
+    // A record without timestamps fails closed.
+    let bare = json!({
+        "body": format!("<!-- loom:verdict-sha sha={PUSHED} verdict=changes-requested -->"),
+    });
+    assert_eq!(rejection_precedes_claim(&[bare], PUSHED, claim), None);
+    // An unparsable timestamp fails closed.
+    let bad = marker("not-a-date", "2026-11-16T10:00:00Z", PUSHED, "changes-requested");
+    assert_eq!(rejection_precedes_claim(&[bad], PUSHED, claim), None);
+}
+
+// --- the pushed head (#16102): the forge-confirmed head the step's record
+// journals, reported through `Forge::pushed_head` --------------------------------
+
+/// The outcomes reached only past the head check report the head a read
+/// returned, in the forge's spelling: it string-equals the `--sha` a verdict
+/// journals, never the agent's `--expected-head-sha` casing.
+#[test]
+fn a_handed_back_pr_reports_the_re_read_head_as_the_pushed_one() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    assert_eq!(run(&mut f, &PUSHED.to_uppercase()), Outcome::HandedBack);
+    assert_eq!(f.confirmed, vec![PUSHED], "the forge's head, not the expected one's case");
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.after_add = vec!["loom:pr"];
+    let out = run(&mut f, PUSHED);
+    assert_eq!(out, Outcome::Raced(vec!["loom:pr".into()]));
+    assert_eq!(f.confirmed, vec![PUSHED], "a race is still past the head check");
+}
+
+/// `AlreadyAdvanced` passed the head check on the pre-read; the release's
+/// re-read only confirms the claim. A head that moved in between is a later
+/// push, never the repaired one.
+#[test]
+fn an_already_advanced_pr_reports_the_pre_read_head_however_the_release_read_moves() {
+    let mut f = Fake::new(&[CLAIM, QUEUE], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::AlreadyAdvanced(vec![QUEUE.into()]));
+    assert_eq!(f.confirmed, vec![PUSHED]);
+    let mut f = Fake::new(&[CLAIM, QUEUE], PUSHED);
+    f.head_by_read = vec![PUSHED, OTHER];
+    assert_eq!(run(&mut f, PUSHED), Outcome::AlreadyAdvanced(vec![QUEUE.into()]));
+    assert_eq!(f.confirmed, vec![PUSHED], "the confirmed head, not the later read's");
+}
+
+/// Nothing is a pushed head when none was confirmed: no head check ran
+/// (`ClaimLost`), the head is not the pushed SHA (`HeadMoved`, before or
+/// during the write), or the hand-back failed.
+#[test]
+fn no_pushed_head_is_reported_when_the_head_was_not_confirmed_or_nothing_held() {
+    let mut f = Fake::new(&[CHANGES], PUSHED);
+    assert_eq!(run(&mut f, PUSHED), Outcome::ClaimLost);
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], OTHER);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HeadMoved(OTHER.into()));
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.head_after_add = Some(OTHER);
+    assert!(matches!(run(&mut f, PUSHED), Outcome::HeadMoved(_)));
+    assert!(f.confirmed.is_empty(), "the re-read found another head");
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.fail_add = true;
+    assert!(matches!(run(&mut f, PUSHED), Outcome::Failed(_)));
+    assert!(f.confirmed.is_empty());
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.reads_fail_from = Some(1);
+    assert!(matches!(run(&mut f, PUSHED), Outcome::Failed(_)));
+    assert!(f.confirmed.is_empty());
+}
+
+/// A head the re-read confirmed on a hand-back that then did not hold: the
+/// forge is told the head (it was), and the `Failed` outcome alone keeps it
+/// out of the journal.
+#[test]
+fn a_confirmed_head_on_a_failed_hand_back_is_not_at_the_pushed_head() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.after_add = vec!["loom:pr"];
+    f.fail_remove = vec![CLAIM];
+    let out = run(&mut f, PUSHED);
+    assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+    assert_eq!(f.confirmed, vec![PUSHED], "the re-read did confirm the head");
+    assert!(!out.at_pushed_head());
+}
+
+/// #13936: a same-SHA hand-back pushed nothing, so there is no repaired head
+/// to name, even though the head check passed.
+#[test]
+fn a_same_sha_hand_back_reports_no_pushed_head() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.rejected = Some(true);
+    f.precedes_claim = Some(true);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert!(f.confirmed.is_empty(), "no push, no repaired head");
+    let mut f = with_comments(vec![rejection(
+        "2026-11-16T10:00:00Z",
+        "2026-11-16T10:00:00Z",
+        PUSHED,
+    )]);
+    assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
+    assert!(f.confirmed.is_empty());
+}
+
+/// The outcomes that journal a head, and the ones that never do.
+#[test]
+fn only_the_outcomes_past_the_head_check_are_at_the_pushed_head() {
+    for at in [
+        Outcome::HandedBack,
+        Outcome::HeldReview,
+        Outcome::AlreadyAdvanced(vec![QUEUE.into()]),
+        Outcome::Raced(vec!["loom:pr".into()]),
+    ] {
+        assert!(at.at_pushed_head(), "{at:?}");
+    }
+    let io = std::io::Error::other("read-only");
+    for not in [
+        Outcome::NoHeldReview,
+        Outcome::ClaimLost,
+        Outcome::HeadMoved(PUSHED.into()),
+        Outcome::Failed("x".into()),
+        lock_held_outcome(7, Some(std::time::Duration::from_secs(41)), std::time::Duration::ZERO),
+        lock_unavailable_outcome(7, std::path::Path::new("/x"), &io),
+    ] {
+        assert!(!not.at_pushed_head(), "{not:?}");
+    }
 }

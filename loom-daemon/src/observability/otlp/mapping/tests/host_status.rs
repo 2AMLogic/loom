@@ -1,5 +1,6 @@
 //! `host.status` gauges (#12112): names from the signal table, absent never
-//! zero, per-volume series labelled `volume`.
+//! zero, per-volume series labelled `volume`. The daemon's own RSS (#16592)
+//! is the one gauge outside the table.
 
 use super::*;
 use crate::telemetry::kinds::host_status::{HostStatusRecord, VolumeStatus};
@@ -11,6 +12,7 @@ fn record() -> HostStatusRecord {
         raw: BTreeMap::new(),
         filtered: BTreeMap::new(),
         volumes: Vec::new(),
+        daemon_rss_bytes: None,
     };
     r.raw.insert("cpu_utilisation".into(), 0.25);
     r.filtered.insert("cpu_utilisation".into(), 0.2);
@@ -92,4 +94,122 @@ fn an_empty_record_produces_no_gauges() {
             .all(|rm| rm.scope_metrics.iter().all(|sm| sm.metrics.is_empty()))
     });
     assert!(empty);
+}
+
+// ---- #16592: the daemon's own resident set size ----
+
+fn with_rss(bytes: u64) -> HostStatusRecord {
+    let mut r = record();
+    r.daemon_rss_bytes = Some(bytes);
+    r
+}
+
+/// The string value of `key` on one host's `Resource`.
+fn resource_string(resource: Option<&Resource>, key: &str) -> Option<String> {
+    resource?
+        .attributes
+        .iter()
+        .find(|kv| kv.key == key)
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|v| v.value.as_ref())
+        .and_then(|v| match v {
+            any_value::Value::StringValue(s) => Some(s.clone()),
+            _ => None,
+        })
+}
+
+/// The `loom.daemon.rss_bytes` gauge of a single-host request: its unit and
+/// its data point values in batch order.
+fn rss_gauge(request: &ExportMetricsServiceRequest) -> (String, Vec<f64>) {
+    let [host] = request.resource_metrics.as_slice() else {
+        panic!("one host per request under test: {}", request.resource_metrics.len())
+    };
+    let metric = host.scope_metrics[0]
+        .metrics
+        .iter()
+        .find(|m| m.name == "loom.daemon.rss_bytes")
+        .expect("the RSS gauge is exported");
+    let Some(metric::Data::Gauge(g)) = &metric.data else {
+        panic!("an instantaneous value is a gauge, not a sum or a histogram");
+    };
+    for point in &g.data_points {
+        assert!(
+            point.attributes.is_empty(),
+            "the series carries no label: the host identity rides the Resource, never a PID"
+        );
+        assert_eq!(point.time_unix_nano, nanos(ts()));
+    }
+    let values = g
+        .data_points
+        .iter()
+        .map(|p| match &p.value {
+            Some(number_data_point::Value::AsDouble(v)) => *v,
+            other => panic!("a double byte count expected, got {other:?}"),
+        })
+        .collect();
+    (metric.unit.clone(), values)
+}
+
+#[test]
+fn daemon_rss_is_an_instantaneous_byte_gauge_under_the_host_identity() {
+    let batch = vec![envelope(
+        "host-rss",
+        TelemetryRecord::HostStatus(with_rss(123_456_789)),
+    )];
+    let request = build_metrics_request(&batch).expect("host.status is a gauge kind");
+    // One series per host, keyed by the configured host identity every other
+    // host gauge rides: a restarted daemon (a new PID) continues the series.
+    let resource = request.resource_metrics[0].resource.as_ref();
+    for key in ["host.id", "host.name", "service.instance.id"] {
+        assert_eq!(resource_string(resource, key).as_deref(), Some("host-rss"), "{key}");
+    }
+    let (unit, values) = rss_gauge(&request);
+    assert_eq!(unit, "By");
+    assert_eq!(values, vec![123_456_789.0]);
+    // Instantaneous: no filtered twin of it, and the table signals are intact.
+    let names: Vec<&str> = request.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("loom.daemon.rss_bytes_")),
+        "no `_ewma_` twin: {names:?}"
+    );
+    for expected in ["system.cpu.utilization", "system.filesystem.usage"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+}
+
+#[test]
+fn a_failed_rss_read_leaves_a_gap_and_the_host_gauges_keep_flowing() {
+    let batch = vec![
+        envelope("host-rss", TelemetryRecord::HostStatus(with_rss(9_000_000))),
+        envelope("host-rss", TelemetryRecord::HostStatus(record())),
+        envelope("host-rss", TelemetryRecord::HostStatus(with_rss(4_000_000))),
+    ];
+    let request = build_metrics_request(&batch).expect("host.status is a gauge kind");
+    // Exactly the two successful reads, in order: the middle tick has no
+    // point (absent, never zero) and a later, lower value is exported as it is.
+    let (unit, values) = rss_gauge(&request);
+    assert_eq!(unit, "By");
+    assert_eq!(values, vec![9_000_000.0, 4_000_000.0]);
+    let cpu = request.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter()
+        .find(|m| m.name == "system.cpu.utilization")
+        .expect("the host signals are exported on every record");
+    let Some(metric::Data::Gauge(g)) = &cpu.data else {
+        panic!("gauge expected")
+    };
+    assert_eq!(g.data_points.len(), 3);
+}
+
+#[test]
+fn a_record_without_an_rss_reading_exports_no_rss_gauge() {
+    let metrics = metrics_of(record());
+    let names: Vec<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
+    assert!(!names.contains(&"loom.daemon.rss_bytes"), "{names:?}");
 }

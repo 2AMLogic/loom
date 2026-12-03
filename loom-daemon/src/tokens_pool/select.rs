@@ -43,8 +43,9 @@ use std::path::{Path, PathBuf};
 use super::account_registry::AccountProvider;
 use super::affinity::Affinity;
 use super::bad_tokens::{
-    blocking_entry, blocking_entry_in_dir, exhaustion_cooldown_secs, is_bad_for_class,
-    latest_block_was_session_limit, EXHAUSTION_COOLDOWN_ENV,
+    blocking_entry, blocking_entry_in_dir, blocking_entry_in_dir_for_class,
+    exhaustion_cooldown_secs, is_bad_for_class, latest_block_was_session_limit,
+    EXHAUSTION_COOLDOWN_ENV,
 };
 use super::bootstrap::{read_manifest_rows, ManifestRow};
 use super::paths::{has_token_files, resolve_tokens_dir, shared_tokens_dir};
@@ -79,8 +80,9 @@ fn is_healthy_status(status: &str) -> bool {
 /// retry.
 ///
 /// `exhausted` (a hit weekly/monthly ceiling) is unconditional — it comes
-/// straight from a probe's own 7d-utilization reading, not from
-/// `.bad_tokens`, so there is nothing further to check: handing it out
+/// from a probe's 7d-utilization reading or a carried prior row, not from
+/// `.bad_tokens`. The writer bounds header-less 2xx / `unknown` carry-forward;
+/// this selector does not check its reset. Handing an exhausted account out
 /// "because the pool would otherwise be empty" does not produce a working
 /// spawn, it produces a spawn that burns its retry budget and dies.
 ///
@@ -297,6 +299,51 @@ pub(crate) fn usable_account_count(dir: &Path) -> usize {
         .count()
 }
 
+/// [`usable_account_count`], scoped to one model class (#13873): `.ranking`
+/// hard exclusions stay account-wide (exactly as [`select_token_for_class`]
+/// treats them), while a `.bad_tokens` mark scoped to a *different* class no
+/// longer removes the account — the same narrowing
+/// [`select_token_for_class_and_role`] applies to a real selection, so a
+/// preflight count can never disagree with what a spawn would discover.
+pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> usize {
+    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    list_token_files(dir)
+        .into_iter()
+        .filter(|f| {
+            let name = stem(f);
+            !hard.contains_key(&name)
+                && blocking_entry_in_dir_for_class(dir, &name, Some(model_class)).is_none()
+        })
+        .count()
+}
+
+/// [`usable_account_count`] asking the **any-class** question (#13873): an
+/// account counts while *some* known model class
+/// ([`crate::script_helpers::model_tiers::TASK_TOOL_ALIASES`], the rung
+/// universe the fallback walks) has no blocking mark for it — so a
+/// class-scoped mark removes the account only from its own class, while an
+/// account marked for every class (or by a class-less/auth mark, either of
+/// which blocks every class) counts for none. This is the pool-level read
+/// the fallback-aware preflights use when no single model is in hand: it
+/// holds only when no known model class could spawn from this pool. Note
+/// this is 4× the per-account scans of [`usable_account_count`] — the
+/// same re-read-`.bad_tokens`-per-account shape that function already has,
+/// accepted because the model-less preflights run once per tick, not per
+/// spawn.
+pub(crate) fn usable_account_count_any_class(dir: &Path) -> usize {
+    let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
+    list_token_files(dir)
+        .into_iter()
+        .filter(|f| {
+            let name = stem(f);
+            !hard.contains_key(&name)
+                && crate::script_helpers::model_tiers::TASK_TOOL_ALIASES
+                    .iter()
+                    .any(|class| blocking_entry_in_dir_for_class(dir, &name, Some(class)).is_none())
+        })
+        .count()
+}
+
 // ---------------------------------------------------------------------------
 // Preflight spawnable-count snapshot (issue #7607)
 // ---------------------------------------------------------------------------
@@ -337,6 +384,36 @@ pub fn spawnable_pool_state(workspace_root: &Path) -> SpawnablePoolState {
     SpawnablePoolState { dir, total, usable }
 }
 
+/// [`spawnable_pool_state`] with the usable count scoped to one model class
+/// (#13873) — the pool a spawn of that class would actually select from, per
+/// [`usable_account_count_for_class`]. The selection-time model fallback's
+/// rung walk probes this per chain entry.
+#[must_use]
+pub fn spawnable_pool_state_for_class(
+    workspace_root: &Path,
+    model_class: &str,
+) -> SpawnablePoolState {
+    let dir = resolve_tokens_dir(workspace_root);
+    let total = list_token_files(&dir).len();
+    let usable = usable_account_count_for_class(&dir, model_class);
+    SpawnablePoolState { dir, total, usable }
+}
+
+/// [`spawnable_pool_state`] with the usable count asking the any-class
+/// question (#13873) — per [`usable_account_count_any_class`], an account
+/// counts while some known model class stays unmarked for it. The
+/// fallback-aware pool preflights read this when no single launch model is
+/// in hand, so a fable-exhausted pool with healthy opus capacity does not
+/// hold dispatch — while a pool whose every account is marked for every
+/// class holds exactly as the account-wide read would.
+#[must_use]
+pub fn spawnable_pool_state_any_class(workspace_root: &Path) -> SpawnablePoolState {
+    let dir = resolve_tokens_dir(workspace_root);
+    let total = list_token_files(&dir).len();
+    let usable = usable_account_count_any_class(&dir);
+    SpawnablePoolState { dir, total, usable }
+}
+
 // ---------------------------------------------------------------------------
 // Cross-host-stable pool identity (issue #8001)
 // ---------------------------------------------------------------------------
@@ -350,8 +427,8 @@ pub fn spawnable_pool_state(workspace_root: &Path) -> SpawnablePoolState {
 ///
 /// [`SpawnablePoolState::dir`] is a **local absolute path**, so it is the
 /// wrong shape for any cross-host key — exactly the reason
-/// [`crate::peer_claims::ClaimAd::repo`] carries a
-/// [`crate::peer_claims::repo_slug`] rather than the workspace root. A path
+/// [`crate::host_identity::repo_slug`] exists rather than keying on the
+/// workspace root. A path
 /// key is wrong in *both* directions here:
 ///
 /// - **False negative.** Two hosts sharing the same accounts resolve
@@ -529,7 +606,7 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
     )
 }
 
-fn read_token_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
     let raw = std::fs::read_to_string(path)?;
     Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
 }
@@ -1177,6 +1254,75 @@ pub fn select_token_for_class_and_role(
     Ok(selected)
 }
 
+/// The inputs of the one `tokens select` that draws a Claude launch's seat
+/// (#15975): `spawn-claude.sh`'s launch-time call and the launcher's own draw
+/// both build this, so the two cannot drift apart in what they ask for.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaunchSeatRequest<'a> {
+    /// Raw model alias or pinned ID this launch will run (`--model`, issue
+    /// #8058), narrowing the `.bad_tokens` skip to that model's class.
+    pub model: Option<&'a str>,
+    /// The spawning role (`LOOM_ROLE`), the prompt-cache affinity key's
+    /// second half (issue #8146).
+    pub role: Option<&'a str>,
+    /// `--pin-account` (issue #14981): the one Claude account a session
+    /// resume may run in; `None` selects as usual.
+    pub pin_account: Option<&'a str>,
+    /// `--auto-unpin`: clear a pinned allowlist first when every pinned
+    /// account has hit the failure-count threshold.
+    pub auto_unpin: bool,
+}
+
+/// Select the Claude seat a launch will run on, exactly as `tokens select`
+/// does for `spawn-claude.sh` (#15975): the launcher's own draw and the
+/// adapter's `tokens select` both come through here, so the two cannot drift
+/// apart in what they ask the pool for.
+///
+/// In the adapter's order:
+///
+/// - **`auto_unpin`** (#4228): when every account on the allowlist has reached
+///   the consecutive-failure threshold, the pin is cleared and the counters
+///   reset, so an operator pin cannot trap the spawner on a set of exhausted
+///   accounts. Its advisory is printed to stderr, never treated as a failure.
+/// - **Routine `.bad_tokens` hygiene** (#4643): best effort — a cleanup
+///   failure never blocks a spawn, and `is_bad` already ignores aged-out
+///   entries, so this only bounds the file.
+/// - **`pin_account`** (#14981) replaces the draw with one named account and
+///   fails closed when it cannot be used; it never falls back to another.
+/// - Otherwise two orthogonal narrowings in one call: `model` (#8058) narrows
+///   the `.bad_tokens` skip to one model class — `None` or an unrecognized
+///   model degrades to account-wide, never an error — and `role` (#8146) only
+///   ever *reorders* accounts the tiers already found eligible. Both `None`
+///   is bit-for-bit [`select_token`].
+///
+/// # Errors
+/// [`EmptyTokenPoolError`] when no account can be honoured — an empty pool,
+/// every account bad for the requested class, or a `pin_account` that cannot
+/// be used (never a fallback to another account).
+pub fn select_launch_seat(
+    workspace: &Path,
+    request: LaunchSeatRequest<'_>,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
+    if request.auto_unpin {
+        if let Some(msg) = super::maybe_auto_unpin(workspace) {
+            eprintln!("{msg}");
+        }
+    }
+    let _ = super::bad_tokens::cleanup_bad_tokens(
+        workspace,
+        super::bad_tokens::DEFAULT_CLEANUP_MAX_AGE_SECS,
+    );
+    match request.pin_account {
+        Some(pin) => {
+            let class = request
+                .model
+                .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
+            select_pinned_token(workspace, pin, class.as_deref())
+        }
+        None => select_token_for_model_and_role(workspace, None, request.model, request.role),
+    }
+}
+
 /// The 3-tier algorithm proper. Split out of
 /// [`select_token_for_class_and_role`] so the affinity record is written at
 /// exactly one place rather than at each of the five success returns below.
@@ -1322,8 +1468,13 @@ fn select_inner(
 mod tests;
 
 /// Integration tests for the cache-affinity preference tier (#8146). A sibling
-/// of [`tests`] rather than a section of it: that file is over the file-size
-/// ratchet, so new tests go in a new module instead of growing it.
+/// of [`tests`] rather than a section of it.
 #[cfg(test)]
 #[path = "select_affinity_tests.rs"]
 mod affinity_tests;
+
+/// Account-pinned selection for a session resume (#14981). A child module so
+/// it reuses this file's private eligibility helpers.
+#[path = "select_pin.rs"]
+mod pin;
+pub use pin::select_pinned_token;

@@ -6,7 +6,7 @@
 use super::*;
 use crate::observability::lifecycle::roll_interruption::{note_stopped, RollDisposition};
 use crate::sweep_registry::test_support::fixture_registry;
-use crate::sweep_registry::{SweepInfo, SweepKind, SweepState};
+use crate::sweep_registry::{SweepInfo, SweepKind};
 use crate::telemetry::trace::{
     journal::Journal, store::TraceStore, SpanName, SpanRecord, SpanStatus,
 };
@@ -24,7 +24,20 @@ fn line(class: StepOutcomeClass) -> StepOutcomeLine {
 
 fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttributes) {
     let outcome = super::super::capture::tick_outcome(StepRole::Judge, end, line);
-    sweep_close(end, line, &outcome, StepRole::Judge, Some("opus"), None, None, None)
+    sweep_close(
+        end,
+        line,
+        &outcome,
+        StepRole::Judge,
+        None,
+        Some("opus"),
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
 }
 
 /// #12957: a sized step's close carries its points; an unsized one has no
@@ -33,7 +46,21 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
 fn a_sized_steps_close_carries_its_story_points() {
     let outcome = super::super::capture::tick_outcome(StepRole::Judge, StepEnd::TimedOut, None);
     let close = |points| {
-        sweep_close(StepEnd::TimedOut, None, &outcome, StepRole::Judge, None, None, points, None).1
+        sweep_close(
+            StepEnd::TimedOut,
+            None,
+            &outcome,
+            StepRole::Judge,
+            None,
+            None,
+            None,
+            points,
+            None,
+            false,
+            None,
+            None,
+        )
+        .1
     };
     assert_eq!(close(Some(13))["loom.story_points"], "13");
     assert!(!close(None).contains_key("loom.story_points"));
@@ -48,6 +75,51 @@ fn a_clean_exit_closes_as_success_with_its_role_and_exit_code() {
     assert_eq!(close["loom.configured_model"], "opus");
     assert!(!close.contains_key("loom.effort"), "an unknown effort is absent");
     assert!(!close.contains_key("loom.failure_class"));
+}
+
+/// #14168: the step's own word on its work rides the close — class and
+/// reason for a parsed line, and `none` with no reason when the step wrote
+/// no parseable line, so "no outcome" is countable rather than an absence.
+#[test]
+fn a_close_carries_the_steps_outcome_class_and_reason() {
+    let verdict = line(StepOutcomeClass::Verdict);
+    let (_, with_line) = close_of(StepEnd::Exited(Some(0)), Some(&verdict));
+    assert_eq!(with_line["loom.step.outcome.class"], "verdict");
+    assert_eq!(with_line["loom.step.outcome.reason"], "r");
+    let (_, without) = close_of(StepEnd::Exited(Some(0)), None);
+    assert_eq!(without["loom.step.outcome.class"], "none");
+    assert!(
+        !without.contains_key("loom.step.outcome.reason"),
+        "no line, no reason: the absence is not a fabricated empty token"
+    );
+}
+
+/// #14168: the registry's runtime for the step rides the close, so
+/// "outcomes by runtime, model and role" is one query over the span. An
+/// unknown runtime is absent, never a fabricated name.
+#[test]
+fn a_close_carries_the_runtime_that_ran_the_step() {
+    let outcome = super::super::capture::tick_outcome(StepRole::Judge, StepEnd::TimedOut, None);
+    let close = |runtime| {
+        sweep_close(
+            StepEnd::TimedOut,
+            None,
+            &outcome,
+            StepRole::Judge,
+            runtime,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .1
+    };
+    assert_eq!(close(Some("codex"))["loom.runtime"], "codex");
+    assert!(!close(None).contains_key("loom.runtime"));
+    assert!(!close(Some("")).contains_key("loom.runtime"));
 }
 
 #[test]
@@ -98,24 +170,14 @@ fn insert_step(reg: &mut SweepRegistry, item: u32, role: StepRole, pid: u32) -> 
     reg.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Step { item, role },
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_step_log_path(item, role),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
             model: Some("opus".into()),
             effort: Some("high".into()),
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Step { item, role },
+                pid,
+                reg.compute_step_log_path(item, role),
+            )
         },
     );
     sweep_id
@@ -230,6 +292,125 @@ fn a_step_a_roll_stopped_closes_as_interrupted_by_roll() {
     assert!(!spans[0].attributes.contains_key("loom.failure_class"));
 }
 
+/// Open the step's `loom.sweep` root plus the `loom.phase` / `loom.role_attempt`
+/// that `sweep-checkpoint begin` leaves open under it (#14407).
+fn open_step_with_attempt(root: &Path, sweep_id: &str, pid: u32, role: &str) -> Journal {
+    let span = lifecycle::begin(
+        root,
+        sweep_id,
+        SpanName::Sweep,
+        lifecycle::attributes(&[("loom.sweep_id", sweep_id)]),
+    )
+    .expect("tracing is on");
+    let attrs = lifecycle::attributes(&[
+        ("loom.role", role),
+        ("loom.timing_source", lifecycle::CHECKPOINT_BEGIN_SOURCE),
+    ]);
+    let phase = span.child(SpanName::Phase, attrs.clone()).unwrap();
+    phase.child(SpanName::RoleAttempt, attrs).unwrap();
+    drop(span);
+    lifecycle::child_spawned(root, sweep_id, pid);
+    Journal::for_context(&TraceStore::new(root).path(root, sweep_id))
+}
+
+/// #14407: a step-dispatched attempt on codex whose end was observed carries
+/// the step's result and runtime on its attempt and phase, not `exit_unobserved`.
+#[test]
+fn a_steps_end_gives_its_attempt_and_phase_the_result_and_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    traced(dir.path());
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 14_407, StepRole::Builder, pid);
+    reg.entries.get_mut(&id).unwrap().runtime = "codex".into();
+    let journal = open_step_with_attempt(dir.path(), &id, pid, "builder");
+    assert_eq!(journal.active().unwrap().len(), 3);
+
+    reg.end_step(&id, 14_407, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)));
+
+    assert!(journal.active().unwrap().is_empty());
+    let spans = drained(&journal);
+    let sweep = spans.iter().find(|s| s.name == SpanName::Sweep).unwrap();
+    assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "exit-2");
+    for name in [SpanName::RoleAttempt, SpanName::Phase] {
+        let s = spans.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.attributes["loom.result"], sweep.attributes["loom.result"], "{name:?}");
+        assert_eq!(s.attributes["loom.result"], "failure", "{name:?}");
+        assert_eq!(s.attributes["loom.runtime"], "codex", "{name:?}");
+        assert_eq!(s.attributes["loom.engine"], "codex", "{name:?}");
+        assert_eq!(s.attributes["loom.timing_source"], "terminal_observed", "{name:?}");
+        assert_eq!(
+            s.attributes.get(lifecycle::FAILURE_CLASS),
+            (name == SpanName::RoleAttempt).then_some(&sweep.attributes[lifecycle::FAILURE_CLASS]),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn an_observed_failure_class_does_not_require_a_known_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    traced(dir.path());
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 14_737, StepRole::Judge, pid);
+    reg.entries.get_mut(&id).unwrap().runtime = "unknown".into();
+    let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
+
+    reg.end_step(&id, 14_737, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(2)));
+
+    let spans = drained(&journal);
+    let attempt = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(attempt.attributes["loom.result"], "failure");
+    assert_eq!(
+        attempt
+            .attributes
+            .get(lifecycle::FAILURE_CLASS)
+            .map(String::as_str),
+        Some("exit-2")
+    );
+    assert!(!attempt.attributes.contains_key("loom.runtime"));
+    assert!(!attempt.attributes.contains_key("loom.engine"));
+}
+
+/// #14407: a registry entry with no known runtime stamps none (never guessed),
+/// and a step a roll stopped was not observed to end, so it stays unobserved.
+#[test]
+fn an_unknown_runtime_is_not_stamped_and_a_roll_stopped_step_stays_unobserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    traced(dir.path());
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 14_408, StepRole::Judge, pid);
+    let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
+    reg.end_step(&id, 14_408, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+    let spans = drained(&journal);
+    let attempt = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(attempt.attributes["loom.result"], "success");
+    assert!(!attempt.attributes.contains_key("loom.runtime"));
+    assert!(!attempt.attributes.contains_key(lifecycle::FAILURE_CLASS));
+
+    let pid = dead_pid();
+    let id = insert_step(&mut reg, 14_409, StepRole::Doctor, pid);
+    reg.entries.get_mut(&id).unwrap().runtime = "codex".into();
+    let journal = open_step_with_attempt(dir.path(), &id, pid, "doctor");
+    note_stopped(Some(pid), "item-14409", RollDisposition::Paused);
+    reg.end_step(&id, 14_409, StepRole::Doctor, Utc::now(), StepEnd::Cancelled);
+    let spans = drained(&journal);
+    for name in [SpanName::RoleAttempt, SpanName::Phase] {
+        let s = spans.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.attributes["loom.result"], "exit_unobserved", "{name:?}");
+        assert!(!s.attributes.contains_key("loom.runtime"), "{name:?}");
+        assert!(!s.attributes.contains_key(lifecycle::FAILURE_CLASS), "{name:?}");
+    }
+}
+
 fn write_lock(root: &Path, dir: &str, item: u32, sweep_id: &str, pid: u32, pgid: Option<u32>) {
     let lock = root.join(".loom/locks").join(dir);
     std::fs::create_dir_all(&lock).unwrap();
@@ -299,7 +480,11 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             None,
+            None,
             pr,
+            false,
+            None,
+            None,
         )
         .1
     };
@@ -324,11 +509,381 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             None,
+            None,
             pr,
+            false,
+            None,
+            None,
         )
         .1[lifecycle::FAILURE_CLASS]
             .clone()
     };
     assert_eq!(class(Some(7)), "no-outcome-line-pr-opened");
     assert_eq!(class(None), "no-outcome-line");
+}
+
+/// #13966: a step whose provider feedback said its api-key seat was
+/// exhausted closes as `provider-exhausted`, not its exit shape — unless it
+/// was cancelled, where the operator's own act stays the class.
+#[test]
+fn a_provider_exhausted_step_closes_as_provider_exhausted() {
+    let outcome = RoleTickOutcome::Failure("step exited 1".to_string());
+    let class = |end, exhausted| {
+        sweep_close(
+            end,
+            None,
+            &outcome,
+            StepRole::Builder,
+            None,
+            None,
+            None,
+            None,
+            None,
+            exhausted,
+            None,
+            None,
+        )
+        .1[lifecycle::FAILURE_CLASS]
+            .clone()
+    };
+    assert_eq!(class(StepEnd::Exited(Some(1)), true), "provider-exhausted");
+    assert_eq!(class(StepEnd::Exited(Some(1)), false), "exit-1");
+    assert_eq!(class(StepEnd::Cancelled, true), "cancelled");
+    // A step that hit the limit and then hung to its timeout: the exhaustion
+    // wins here as it does on `role_tick.outcome` (`capture::step_failure`).
+    assert_eq!(class(StepEnd::TimedOut, true), "provider-exhausted");
+    assert_eq!(class(StepEnd::TimedOut, false), "timeout-ceiling");
+}
+
+/// #14234: a close with a line and a noted post-state records whether the
+/// forge agreed with the class the step claimed.
+mod agrees {
+    use super::*;
+    use crate::step_dispatch::outcome_ledger::PostState;
+
+    const KEY: &str = "loom.step.outcome.agrees";
+    const MOVED: PostState = PostState {
+        moved: true,
+        closed: false,
+        claim_held: false,
+        noop_marker: false,
+    };
+    const UNMOVED: PostState = PostState {
+        moved: false,
+        closed: false,
+        claim_held: false,
+        noop_marker: false,
+    };
+
+    fn close(
+        line: Option<&StepOutcomeLine>,
+        post: Option<PostState>,
+        exhausted: bool,
+    ) -> TraceAttributes {
+        let end = StepEnd::Exited(Some(0));
+        let outcome = super::super::super::capture::tick_outcome(StepRole::Judge, end, line);
+        sweep_close(
+            end,
+            line,
+            &outcome,
+            StepRole::Judge,
+            None,
+            None,
+            None,
+            None,
+            None,
+            exhausted,
+            post,
+            None,
+        )
+        .1
+    }
+
+    #[test]
+    fn a_verdict_the_forge_shows_agrees() {
+        let c = close(Some(&line(StepOutcomeClass::Verdict)), Some(MOVED), false);
+        assert_eq!(c[KEY], "true");
+    }
+
+    /// The step claimed `verdict`, the item did not move: the ledger says
+    /// `failed`, the claim is recorded as a disagreement, and nothing else
+    /// on the close changes.
+    #[test]
+    fn a_verdict_the_forge_does_not_show_disagrees() {
+        let verdict = line(StepOutcomeClass::Verdict);
+        let c = close(Some(&verdict), Some(UNMOVED), false);
+        assert_eq!(c[KEY], "false");
+        assert_eq!(c["loom.step.outcome.class"], "verdict");
+        let mut without = close(Some(&verdict), None, false);
+        let mut with = c;
+        with.remove(KEY);
+        without.remove(KEY);
+        assert_eq!(with, without, "the attribute is the only difference");
+    }
+
+    #[test]
+    fn a_noop_on_an_unmoved_item_agrees() {
+        let c = close(Some(&line(StepOutcomeClass::Noop)), Some(UNMOVED), false);
+        assert_eq!(c[KEY], "true");
+    }
+
+    #[test]
+    fn a_held_claim_disagrees_with_anything_but_failed() {
+        let held = PostState {
+            claim_held: true,
+            ..UNMOVED
+        };
+        assert_eq!(close(Some(&line(StepOutcomeClass::Verdict)), Some(held), false)[KEY], "false");
+        assert_eq!(close(Some(&line(StepOutcomeClass::Failed)), Some(held), false)[KEY], "true");
+    }
+
+    #[test]
+    fn absent_without_a_line_without_a_post_state_or_on_provider_exhaustion() {
+        assert!(!close(None, Some(MOVED), false).contains_key(KEY), "no line");
+        let verdict = line(StepOutcomeClass::Verdict);
+        assert!(!close(Some(&verdict), None, false).contains_key(KEY), "no post-state");
+        assert!(
+            !close(Some(&verdict), Some(MOVED), true).contains_key(KEY),
+            "provider exhausted"
+        );
+    }
+
+    /// The close reads the noted post-state without consuming it: the tick's
+    /// `take_post` still gets it.
+    #[test]
+    fn peeking_the_post_state_leaves_it_for_the_tick() {
+        use super::super::super::ended::{note_post, peek_post, take_post};
+        let root = std::path::Path::new("/tmp/peek-post-14234");
+        note_post(root, "step-judge-1-1", Some(MOVED));
+        assert_eq!(peek_post(root, "step-judge-1-1"), Some(Some(MOVED)));
+        assert_eq!(peek_post(root, "step-judge-1-1"), Some(Some(MOVED)), "peek twice");
+        assert_eq!(take_post(root, "step-judge-1-1"), Some(Some(MOVED)));
+        assert_eq!(peek_post(root, "step-judge-1-1"), None);
+    }
+}
+
+/// #14898: the Judge verdict of record rides the step's `loom.sweep` close,
+/// beside the raw line class — including when a posted verdict survived a
+/// missing line. The fixture registry has no `gh` on the step's PATH, so a
+/// close that passes this suite made no forge request under the registry
+/// lock.
+mod verdict {
+    use super::*;
+    use crate::observability::pick_journal::{self, JournalEntry};
+    use crate::observability::step_verdict::{judge_verdict_of_record, Projection};
+    use chrono::TimeZone;
+    use serial_test::serial;
+    use std::path::PathBuf;
+
+    const VERDICT: &str = "loom.step.outcome.verdict";
+    const REASON_SET: &str = "loom.step.outcome.reason_set";
+    const HEAD: &str = "loom.step.outcome.head_sha";
+
+    fn projection(reason: &str, set: &'static str, head: Option<&str>) -> Projection {
+        Projection {
+            class: "verdict",
+            reason: reason.to_string(),
+            reason_set: set,
+            head_sha: head.map(str::to_string),
+            ..Projection::default()
+        }
+    }
+
+    fn close_attrs(verdict: Option<&Projection>) -> TraceAttributes {
+        let line = StepOutcomeLine {
+            role: "judge".into(),
+            target: 31,
+            class: StepOutcomeClass::Verdict,
+            reason: "r".into(),
+        };
+        sweep_close(
+            StepEnd::Exited(Some(0)),
+            Some(&line),
+            &RoleTickOutcome::Success,
+            StepRole::Judge,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            verdict,
+        )
+        .1
+    }
+
+    #[test]
+    fn a_verdict_projection_rides_the_close_beside_the_raw_class() {
+        let p = projection("approved", "judge_v1", Some("aaa111"));
+        let c = close_attrs(Some(&p));
+        assert_eq!(c[VERDICT], "approved");
+        assert_eq!(c[REASON_SET], "judge_v1");
+        assert_eq!(c[HEAD], "aaa111");
+        assert_eq!(c["loom.step.outcome.class"], "verdict", "the raw class stays");
+        // A headless verdict carries no head attribute, never a fabricated one.
+        let p = projection("reviewed", "judge_step_v1", None);
+        let c = close_attrs(Some(&p));
+        assert_eq!(c[VERDICT], "reviewed");
+        assert_eq!(c[REASON_SET], "judge_step_v1");
+        assert!(!c.contains_key(HEAD));
+    }
+
+    #[test]
+    fn without_a_projection_no_verdict_attribute_is_fabricated() {
+        let c = close_attrs(None);
+        for key in [VERDICT, REASON_SET, HEAD] {
+            assert!(!c.contains_key(key), "{key} without a verdict");
+        }
+    }
+
+    /// The step's journal file, in a private dir of this test's own.
+    fn journal_file(root: &Path, sweep_id: &str, entries: &[JournalEntry]) -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::remove_var(pick_journal::PICK_JOURNAL_DIR_ENV);
+        std::env::set_var(pick_journal::PICK_JOURNAL_DIR_ENV, dir.path());
+        let path = pick_journal::step_path(root, sweep_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        // Keep the dir alive past the return: the journal must survive the
+        // close for the drain to take.
+        std::mem::forget(dir);
+        path
+    }
+
+    fn at(minute: u32) -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 21, 3, minute, 0).unwrap()
+    }
+
+    /// One ended judge step with `entries` in its journal and `lines` in its
+    /// log's own dispatch section: the drained close of its `loom.sweep`.
+    fn closed_step(item: u32, entries: &[JournalEntry], lines: &str) -> SpanRecord {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _) = fixture_registry(dir.path());
+        traced(dir.path());
+        let pid = dead_pid();
+        let id = insert_step(&mut reg, item, StepRole::Judge, pid);
+        let journal = journal_file(dir.path(), &id, entries);
+        let log = reg.compute_step_log_path(item, StepRole::Judge);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id} item={item} step=judge ====\n{lines}"
+            ),
+        )
+        .unwrap();
+        let span = open_sweep_span(dir.path(), &id, pid);
+
+        reg.end_step(&id, item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+
+        assert!(journal.is_file(), "the close peeked the journal, it never took it");
+        std::env::remove_var(pick_journal::PICK_JOURNAL_DIR_ENV);
+        drop(span);
+        // The closed root is drained from the store, not the live journal.
+        let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
+        drained(&journal)
+            .into_iter()
+            .find(|s| s.name == SpanName::Sweep)
+            .unwrap()
+    }
+
+    fn verdict_write(minute: u32, item: u32, action: &str, sha: &str) -> JournalEntry {
+        JournalEntry::Applied {
+            at: at(minute),
+            number: item,
+            is_pr: true,
+            action: action.to_string(),
+            by: "verdict-labels".to_string(),
+            head_sha: Some(sha.to_string()),
+        }
+    }
+
+    fn reviewed(minute: u32, item: u32, sha: &str) -> JournalEntry {
+        JournalEntry::Reviewed {
+            at: at(minute),
+            number: item,
+            head_sha: sha.to_string(),
+        }
+    }
+
+    const LINE: &str = "LOOM_STEP_OUTCOME role=judge target=31 class=verdict reason=x\n";
+
+    #[test]
+    #[serial]
+    fn an_approval_and_a_changes_request_close_with_their_written_verdicts() {
+        for (action, sha) in [("approved", "aaa111"), ("changes_requested", "bbb222")] {
+            let sweep = closed_step(31, &[verdict_write(1, 31, action, sha)], LINE);
+            assert_eq!(sweep.attributes[VERDICT], action, "{action}");
+            assert_eq!(sweep.attributes[REASON_SET], "judge_v1", "{action}");
+            assert_eq!(sweep.attributes[HEAD], sha, "{action}");
+            assert_eq!(sweep.attributes["loom.step.outcome.class"], "verdict");
+        }
+    }
+
+    /// The line-only fallback names `reviewed` under `judge_step_v1` with the
+    /// head captured at the evaluation — a PR that advanced between the
+    /// evaluation and the capture cannot change it (the close reads no PR
+    /// tip; the journaled head is the only one it can name).
+    #[test]
+    #[serial]
+    fn a_line_only_verdict_closes_reviewed_with_the_evaluated_head() {
+        let sweep = closed_step(31, &[reviewed(1, 31, "ccc333")], LINE);
+        assert_eq!(sweep.attributes[VERDICT], "reviewed");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_step_v1");
+        assert_eq!(sweep.attributes[HEAD], "ccc333");
+    }
+
+    /// A posted verdict that survived a missing line: the raw class stays
+    /// `none` (countable, #13521) with the verdict of record beside it, and
+    /// a step with neither line nor write stays bare `none`.
+    #[test]
+    #[serial]
+    fn a_missing_line_keeps_the_raw_none_class_with_the_verdict_beside_it() {
+        let sweep = closed_step(31, &[verdict_write(1, 31, "approved", "aaa111")], "");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
+        assert_eq!(sweep.attributes[VERDICT], "approved");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
+        assert_eq!(sweep.attributes[HEAD], "aaa111");
+
+        let sweep = closed_step(31, &[], "");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        for key in [VERDICT, REASON_SET, HEAD] {
+            assert!(!sweep.attributes.contains_key(key), "{key} with nothing recorded");
+        }
+    }
+
+    /// A judge step with no verdict-class projection (here a noop line)
+    /// closes without the verdict attributes, and a non-Judge role never
+    /// carries them.
+    #[test]
+    #[serial]
+    fn a_non_verdict_judge_step_and_other_roles_close_without_the_verdict() {
+        let sweep = closed_step(
+            31,
+            &[],
+            "LOOM_STEP_OUTCOME role=judge target=31 class=noop reason=already_judged\n",
+        );
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "noop");
+        for key in [VERDICT, REASON_SET, HEAD] {
+            assert!(!sweep.attributes.contains_key(key), "{key} on a noop");
+        }
+        // A doctor step with judge-shaped evidence projects nothing: the
+        // verdict of record is the Judge projection alone.
+        let root = tempfile::tempdir().unwrap();
+        let staged = crate::observability::step_verdict::StagedStep {
+            sweep_id: "step-doctor-31-1".into(),
+            step: StepRole::Doctor,
+            item: 31,
+            log: root.path().join("none.log"),
+            hold_auth_before: None,
+        };
+        assert_eq!(judge_verdict_of_record(staged, None), None);
+    }
 }

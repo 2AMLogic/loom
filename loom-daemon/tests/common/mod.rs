@@ -34,6 +34,19 @@ static TEST_PREFIX: LazyLock<String> =
 #[allow(dead_code)]
 const DAEMON_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long [`TestClient::send_request`] waits for the daemon to answer one
+/// request (#16608).
+///
+/// A **liveness** bound, like [`DAEMON_SOCKET_TIMEOUT`], not a latency
+/// assertion: a passing run never waits for it, because the response ends the
+/// read the moment it arrives. `CreateTerminal` is answered only once its
+/// handler has run its child spawns, so under process-per-test execution on a
+/// loaded runner (#4385) the earlier 2s budget failed
+/// `integration_basic::test_create_terminal` on CI with `Timeout reading
+/// response`. #4385 widened the other two bounds and missed this one.
+#[allow(dead_code)]
+pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Absolute path to the `loom-daemon` binary under test.
 ///
 /// Cargo builds the package's bin target before running an integration test and
@@ -65,6 +78,7 @@ pub fn daemon_bin() -> PathBuf {
 /// | Default sweep workspace | cwd | claim locks and worktree paths resolve inside the real checkout |
 /// | Session reconcile loop + its fallback-root record | `~/.loom/session-reconcile-fallback-root.json` | the real daemon's record points at a deleted temp dir (#10661); the loop itself acts on real Codex session containers |
 /// | Orphaned cargo target dir sweep | the host's real `/tmp`, `$TMPDIR`, `~/.cache` | a test daemon's first reaper tick `remove_dir_all`s directories on the developer's machine (#8370) |
+/// | Per-release hooks tree | `~/.local/share/loom-daemon/hooks-home/` | the first `CreateTerminal` unpacks this release's `defaults/` into the real home, outside the `TempDir` (#16608) |
 ///
 /// This is the confirmed mechanism behind the three #4275 dispatches that had
 /// no entry in the production daemon's log: a debug `loom-daemon` spawned by
@@ -110,6 +124,13 @@ pub fn isolate_daemon_state(cmd: &mut Command, fixture: &Path) {
         // apply to it. The env switch wins over config, so this is
         // unconditional: a test daemon never sweeps the host's shared dirs.
         .env("LOOM_TARGET_ORPHAN_RECLAIM", "0")
+        // #16608: blank, never unset and never inherited. Unset, the
+        // `not(test)` binary unpacks this release's `defaults/` into the
+        // host's real `~/.local/share/loom-daemon/hooks-home/` during the
+        // first `CreateTerminal`; inherited from a sweep, it is a pin to that
+        // session's copy. Either way the daemon reaches outside its
+        // `TempDir`. Blank, `hooks_home::resolve` yields no home at all.
+        .env("LOOM_HOOKS_HOME", "")
         .env(
             "LOOM_SESSION_FALLBACK_ROOT_FILE",
             fixture.join("session-reconcile-fallback-root.json"),
@@ -431,7 +452,7 @@ impl TestClient {
 
         // Read response
         let mut response_line = String::new();
-        timeout(Duration::from_secs(2), self.reader.read_line(&mut response_line))
+        timeout(IPC_RESPONSE_TIMEOUT, self.reader.read_line(&mut response_line))
             .await
             .context("Timeout reading response")?
             .context("Failed to read response")?;

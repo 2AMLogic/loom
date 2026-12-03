@@ -42,6 +42,11 @@
 //!   account is marked down. A running container with stale mounts is not
 //!   down. An account the operator stopped (`accounts session stop`) is
 //!   reported as held, with no hint to start it.
+//! - **A host-direct seat** (#14455) needs a working host sandbox. A confirmed
+//!   Linux sandbox failure excludes that seat from both preflight and selection.
+//!   A seat held by its own
+//!   `SANDBOX_UNAVAILABLE` step (`tokens_pool::sandbox_seat_hold`) is a
+//!   cooldown like any other and is named in the skip text.
 //!
 //! An inventory or health-state read error is the one fail-closed case: the
 //! selector reads the same files and fails the same way (exit `78`).
@@ -60,7 +65,8 @@
 use super::*;
 use crate::role_runner::outcome::{PoolHold, PoolStateFile};
 use crate::runtime_admission::{ResolvedRuntime, RuntimeRejection};
-use crate::tokens_pool::{account_inventory_quiet, health_snapshot, AccountProvider, HealthReason};
+use crate::tokens_pool::health::inventory_health_snapshot;
+use crate::tokens_pool::{account_inventory_quiet, AccountProvider, HealthReason};
 
 /// Environment variables under which `spawn-codex.sh` never reaches the
 /// provider-aware account selector: the three explicit profile pins (auth
@@ -170,8 +176,17 @@ pub(crate) fn check(
     else {
         // No preference list applies to this role, an operator pin is in
         // force (a pin disables fall-through by design), or the preference
-        // config itself is malformed: byte-identical to before #8554.
+        // config itself is malformed. There is no fall-through, but a
+        // host-admitted Codex launch still needs to reserve its seat.
         gate(admission)?;
+        if let Some(Ok(admitted)) = admission {
+            containment
+                .reserve_seat(admitted, None)
+                .map_err(|rejection| {
+                    note_pre_spawn_skip(logs, role, rejection.refusal_line());
+                    RoleTickOutcome::RuntimeRejected(rejection)
+                })?;
+        }
         return Ok(crate::runtime_preference::DispatchAdmission::none());
     };
     // #11726: a role draw's record rides on the marker, the diagnostic and
@@ -182,6 +197,11 @@ pub(crate) fn check(
     }
     let exhausted =
         crate::runtime_preference::exhausted_with_draw(&resolution, draw.as_deref(), role);
+    // #14026: the one-line candidate rendering the refusal line carries —
+    // computed before `resolution.chosen` is moved out below, alongside the
+    // multi-line diagnostic it mirrors.
+    let exhausted_summary_line =
+        crate::runtime_preference::exhausted_summary_with_draw(&resolution, draw.as_deref(), role);
     // #8599: the stamp the chosen admission carries to the launch surfaces —
     // computed before `resolution.chosen` is moved out below. `None` in the
     // fail-closed case, which has no chosen tier to report.
@@ -205,6 +225,7 @@ pub(crate) fn check(
             source: crate::runtime_admission::RuntimeSource::Preference,
             unmet_capabilities: vec![],
             reason: exhausted,
+            exhausted_summary_line: Some(exhausted_summary_line.into_boxed_str()),
         }));
     };
     log::info!(
@@ -259,7 +280,12 @@ pub(crate) fn static_check(
 }
 
 /// The #4642 / #7607 Claude token-pool gate. Behaviour, skip text, and
-/// counters are byte-identical to the pre-#8408 preflight.
+/// counters are byte-identical to the pre-#8408 preflight. With
+/// `autonomous.modelFallback` enabled (#13873), the #7607 exhaustion read
+/// is scoped to the class of the model this role's launch would actually
+/// run — the configured model, or the rung the selection-time fallback
+/// would pick — so a pool whose accounts are all bad-marked for one model
+/// class does not skip a launch a lower rung can serve.
 fn claude_gate(root: &Path, logs: &Path, role: &str) -> Option<RoleTickOutcome> {
     if crate::tokens::token_pool_size(root) == 0 {
         NO_TOKEN_POOL_SKIP_COUNT.record();
@@ -271,35 +297,44 @@ fn claude_gate(root: &Path, logs: &Path, role: &str) -> Option<RoleTickOutcome> 
         );
         return Some(RoleTickOutcome::NoTokenPool);
     }
-    // Do not launch a known exhausted Claude pool (#7607).
-    let pool = crate::tokens_pool::select::spawnable_pool_state(root);
-    if pool.total > 0 && pool.usable == 0 {
-        POOL_EXHAUSTED_SKIP_COUNT.record();
-        let next_clear_at = crate::tokens_pool::select::pool_clear_estimate(&pool.dir);
-        note_pre_spawn_skip(
-            logs,
-            role,
-            &format!(
-                "token pool exhausted: 0/{} spawnable in {} (every account bad-marked or \
-                 hard-excluded by .ranking); next check ~{} — run `loom-daemon tokens \
-                 check --ranking` or `loom-daemon tokens unblock <name>` — #7607",
-                pool.total,
-                pool.dir.display(),
-                next_clear_at.to_rfc3339()
-            ),
-        );
-        return Some(RoleTickOutcome::PoolExhausted {
-            total: pool.total,
-            next_clear_at,
-            pool: CredentialPool::ClaudeTokens,
-            // `pool.total > 0` is the guard above, and an unreadable Claude
-            // pool is not a state this gate can observe, so the Claude arm
-            // only ever reports the self-healing hold — the "no pool at all"
-            // case is `RoleTickOutcome::NoTokenPool`, checked before it.
-            hold: PoolHold::SelfHealing,
-        });
-    }
-    None
+    // Do not launch a known exhausted Claude pool (#7607) — fallback-aware
+    // (#13873): the hint is the role's own resolved model, the same chain
+    // the launch below resolves. A drawn model that later overrides the hint
+    // is still served: the launch site applies the same fallback, and the
+    // walk's rung probe is what this gate consulted either way.
+    let hold = crate::sweep_registry::model_fallback::exhausted_for_launch(root, || {
+        Some(super::model_resolution::resolve_role_runner_model(root, role).0)
+    })?;
+    POOL_EXHAUSTED_SKIP_COUNT.record();
+    let next_clear_at = crate::tokens_pool::select::pool_clear_estimate(&hold.pool.dir);
+    let class_note = hold
+        .class
+        .as_ref()
+        .map(|c| format!(" for model class {c}"))
+        .unwrap_or_default();
+    note_pre_spawn_skip(
+        logs,
+        role,
+        &format!(
+            "token pool exhausted: 0/{} spawnable{} in {} (every account bad-marked or \
+             hard-excluded by .ranking); next check ~{} — run `loom-daemon tokens \
+             check --ranking` or `loom-daemon tokens unblock <name>` — #7607",
+            hold.pool.total,
+            class_note,
+            hold.pool.dir.display(),
+            next_clear_at.to_rfc3339()
+        ),
+    );
+    Some(RoleTickOutcome::PoolExhausted {
+        total: hold.pool.total,
+        next_clear_at,
+        pool: CredentialPool::ClaudeTokens,
+        // `pool.total > 0` is the guard inside the read, and an unreadable
+        // Claude pool is not a state this gate can observe, so the Claude arm
+        // only ever reports the self-healing hold — the "no pool at all"
+        // case is `RoleTickOutcome::NoTokenPool`, checked before it.
+        hold: PoolHold::SelfHealing,
+    })
 }
 
 /// Snapshot of the codex account pool as the gate reads it.
@@ -315,6 +350,8 @@ pub(crate) struct CodexPoolState {
     /// release — see the module doc for why class-scoped holds and
     /// session-managed re-auth holds are not counted as blocking.
     pub spawnable: usize,
+    /// Enabled profiles excluded from this role's draw by hook readiness.
+    pub untrusted: Vec<String>,
     /// Enabled session-managed accounts whose `loom-codex-session-<name>`
     /// container the published session snapshot shows as down — stopped,
     /// restarting or missing (#10454, reason `SessionDown`). Never counted
@@ -325,6 +362,13 @@ pub(crate) struct CodexPoolState {
     /// How many of `session_down` the operator holds down (`accounts session
     /// stop`, #10453). Only changes the skip text (#10660).
     pub session_held: usize,
+    /// Enabled host-direct seats excluded because the host sandbox refused a command.
+    pub bare_sandbox_blocked: usize,
+    /// Enabled seats held by a `SANDBOX_UNAVAILABLE` tick of their own
+    /// (`sandbox_seat_hold`, #14455), a subset of the seats in cooldown.
+    pub sandbox_held: usize,
+    /// Enabled accounts excluded because their profile's sandbox hold could not be read.
+    pub unreadable_sandbox_holds: Vec<String>,
     /// Earliest account-wide cooldown deadline (epoch seconds) among the
     /// blocked accounts, when any has one.
     pub earliest_clear: Option<u64>,
@@ -335,19 +379,34 @@ pub(crate) struct CodexPoolState {
     pub read_error: Option<(PoolStateFile, String)>,
 }
 
-/// Read the codex account pool for `root` at `now` (epoch seconds). Pure file
-/// reads — no selection cursor is advanced and no probe is run.
+/// Read the codex account pool for `root` at `now` (epoch seconds). The read leaves
+/// the selection cursor untouched.
 ///
 /// `account-health.json` is read and parsed **once** per call (#8444). The
 /// per-account read this replaced re-parsed the file for every enabled
 /// account and left a window in which an account observed early and one
 /// observed late could disagree about the same tick's state.
-pub(crate) fn codex_pool_state(root: &Path, now: u64) -> CodexPoolState {
+pub(crate) fn codex_pool_state(root: &Path, now: u64, require_hook: bool) -> CodexPoolState {
+    codex_pool_state_for(root, now, require_hook, |_| true)
+}
+
+/// Restrict the pool read to profiles that can serve this launch. A role
+/// needing private-clone containment cannot recover on a shared profile.
+pub(crate) fn codex_pool_state_for(
+    root: &Path,
+    now: u64,
+    require_hook: bool,
+    include: impl Fn(&Path) -> bool,
+) -> CodexPoolState {
     let mut state = CodexPoolState {
         enabled: 0,
         spawnable: 0,
+        untrusted: Vec::new(),
         session_down: 0,
         session_held: 0,
+        bare_sandbox_blocked: 0,
+        sandbox_held: 0,
+        unreadable_sandbox_holds: Vec::new(),
         earliest_clear: None,
         read_error: None,
     };
@@ -362,12 +421,15 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64) -> CodexPoolState {
             return state;
         }
     };
-    let health_state = match health_snapshot(root) {
+    let enabled = inventory
+        .iter()
+        .filter(|account| account.enabled && include(&account.credential_reference));
+    let health_state = match inventory_health_snapshot(root, &inventory, now) {
         Ok(health) => health,
         Err(e) => {
             // Count the pool first: `enabled` is what the skip reports as
             // `0/N`, and the inventory read that produced it did succeed.
-            state.enabled = inventory.iter().filter(|account| account.enabled).count();
+            state.enabled = enabled.count();
             state.read_error = Some((PoolStateFile::HealthState, format!("{e:#}")));
             return state;
         }
@@ -375,7 +437,7 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64) -> CodexPoolState {
     // #10454/#10660: the session watch's published snapshot — a mutex read,
     // never a `docker` process on this per-tick path. Fail open on `None`.
     let liveness = crate::tokens_pool::session_lifecycle::liveness::published();
-    for account in inventory.iter().filter(|account| account.enabled) {
+    for account in enabled {
         state.enabled += 1;
         // Before the no-health-entry `continue` below: an account the health
         // file has never heard of is still unspawnable if its container is down.
@@ -388,11 +450,28 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64) -> CodexPoolState {
                 usize::from(crate::tokens_pool::session_lifecycle::liveness::is_held(account));
             continue;
         }
+        if require_hook
+            && !crate::runtime_preference::codex_guard::ready(root, &account.credential_reference)
+        {
+            state.untrusted.push(account.id.name.clone());
+            continue;
+        }
+        if crate::tokens_pool::session_lifecycle::liveness::bare_sandbox_blocked(account) {
+            state.bare_sandbox_blocked += 1;
+            continue;
+        }
         let Some(health) = health_state.get(&account.id) else {
             state.spawnable += 1;
             continue;
         };
+        if health.reason == HealthReason::SandboxHoldUnreadable {
+            state.unreadable_sandbox_holds.push(account.id.name.clone());
+            continue;
+        }
         if let Some(deadline) = health.cooldown_until.filter(|deadline| *deadline > now) {
+            state.sandbox_held += usize::from(
+                health.signal_provenance == crate::tokens_pool::sandbox_seat_hold::PROVENANCE,
+            );
             state.earliest_clear = Some(
                 state
                     .earliest_clear
@@ -415,9 +494,58 @@ pub(crate) fn codex_pool_state(root: &Path, now: u64) -> CodexPoolState {
 /// pre-spawn skip and `runtime_preference::availability`'s Exhausted detail so
 /// both name `SessionDown` (#10454) the same way.
 pub(crate) fn codex_exhausted_reason(state: &CodexPoolState) -> String {
+    if state.untrusted.is_empty() {
+        return codex_health_exhausted_reason(state);
+    }
+    let hook = format!(
+        "guard hook not ready on Codex profile(s) {}; run `provision-codex-hooks.sh verify \
+         --all-profiles --workspace <repo>` (#9390)",
+        state.untrusted.join(", ")
+    );
+    if state.untrusted.len() == state.enabled {
+        hook
+    } else {
+        format!("{hook}; {}", codex_health_exhausted_reason(state))
+    }
+}
+
+fn codex_health_exhausted_reason(state: &CodexPoolState) -> String {
     use crate::tokens_pool::session_hold::HOLD_REASON_OPERATOR_STOP;
+    // #14455: seats the pool passes over before any claim, each named so the
+    // skip line says why, in the form the write-role `not-admitted(...)` line
+    // has.
+    let mut named = Vec::new();
+    if state.bare_sandbox_blocked > 0 {
+        named.push(format!(
+            "{}/{} not-admitted(sessionSeat: the host Codex sandbox cannot run a command for bare-metal seats; #14455)",
+            state.bare_sandbox_blocked, state.enabled
+        ));
+    }
+    if !state.unreadable_sandbox_holds.is_empty() {
+        named.push(format!(
+            "unreadable sandbox hold on {}",
+            state.unreadable_sandbox_holds.join(", ")
+        ));
+    }
+    if state.sandbox_held > 0 {
+        named.push(format!(
+            "{}/{} held(sandbox-unavailable: its last step ran no tool call; re-tested when the hold ages out; #14455)",
+            state.sandbox_held, state.enabled
+        ));
+    }
+    let named = if named.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", named.join("; "))
+    };
+
+    let subject = if state.untrusted.is_empty() {
+        "every enabled account"
+    } else {
+        "every remaining enabled account"
+    };
     if state.session_down == 0 {
-        return "every enabled account is cooling down or needs re-auth".to_string();
+        return format!("{subject} is cooling down or needs re-auth{named}");
     }
     // #10660: never tell the operator to start a container they stopped.
     let (down, held) = (state.session_down, state.session_held);
@@ -433,14 +561,14 @@ pub(crate) fn codex_exhausted_reason(state: &CodexPoolState) -> String {
         )
     };
     format!(
-        "every enabled account is cooling down, needs re-auth, or is {} ({down}/{} session \
-         container(s) not running{remedy}; #10454)",
+        "{subject} is cooling down, needs re-auth, or is {} ({down}/{} session \
+         container(s) not running{remedy}; #10454){named}",
         crate::tokens_pool::session_lifecycle::liveness::SESSION_DOWN,
         state.enabled
     )
 }
 
-/// The account provider `spawn-codex.sh` will select from for `admitted`'s
+/// The account provider `spawn-codex.sh` will select from for the
 /// runtime — the same manifest lookup, in the same order, as that script's
 /// `_loom_account_provider_for_runtime`: the workspace's installed manifest,
 /// else the one beside the adapter, else (missing file or key) `claude`.
@@ -454,10 +582,14 @@ pub(crate) fn codex_exhausted_reason(state: &CodexPoolState) -> String {
 /// test of it — depend on a tool that is a de-facto prerequisite of the whole
 /// `.loom/scripts/` surface anyway: a host missing `jq` cannot run a Loom
 /// spawn adapter at all, so the divergence is unreachable in practice.
-fn adapter_account_provider(root: &Path, admitted: &ResolvedRuntime) -> String {
-    let file = format!("{}.json", admitted.runtime);
-    let beside_adapter = admitted
-        .adapter
+///
+/// `pub(crate)` since #15975: `worker_spawn` asks the same question to decide
+/// whether the Claude pool is the one an unpinned launch draws from, so the
+/// launcher's draw and the adapter's `tokens select --provider` read the
+/// manifest through one lookup.
+pub(crate) fn adapter_account_provider(root: &Path, runtime: &str, adapter: &Path) -> String {
+    let file = format!("{runtime}.json");
+    let beside_adapter = adapter
         .parent()
         .and_then(Path::parent)
         .map(|dir| dir.join("runtimes").join(&file));
@@ -485,7 +617,11 @@ fn adapter_account_provider(root: &Path, admitted: &ResolvedRuntime) -> String {
 /// that [`codex_gate`] asks, rather than re-deriving a second answer that
 /// could drift from this one.
 pub(crate) fn codex_pool_is_the_wall(root: &Path, admitted: &ResolvedRuntime) -> bool {
-    if adapter_account_provider(root, admitted) != "codex" {
+    adapter_uses_codex_pool(root, &admitted.runtime, &admitted.adapter)
+}
+
+pub(crate) fn adapter_uses_codex_pool(root: &Path, runtime: &str, adapter: &Path) -> bool {
+    if adapter_account_provider(root, runtime, adapter) != "codex" {
         return false;
     }
     let pinned = CODEX_EXPLICIT_CREDENTIAL_ENV
@@ -505,7 +641,11 @@ fn codex_gate(
     }
     let now = chrono::Utc::now();
     let now_epoch = u64::try_from(now.timestamp()).unwrap_or(0);
-    let state = codex_pool_state(root, now_epoch);
+    let state = codex_pool_state(
+        root,
+        now_epoch,
+        admitted.execution.is_none() && crate::runtime_preference::codex_guard::guarded(role),
+    );
     if state.spawnable > 0 {
         return None;
     }
@@ -527,6 +667,9 @@ fn codex_gate(
         ),
         None if state.enabled == 0 => {
             (PoolHold::Unprovisioned, "no enabled codex account is provisioned".to_string())
+        }
+        None if state.untrusted.len() == state.enabled => {
+            (PoolHold::Unprovisioned, codex_exhausted_reason(&state))
         }
         None => (PoolHold::SelfHealing, codex_exhausted_reason(&state)),
     };

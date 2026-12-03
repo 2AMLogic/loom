@@ -2,7 +2,6 @@ use crate::activity::{ActivityDb, AgentInput, AgentOutput, InputContext, InputTy
 use crate::config_resolver;
 use crate::errors::DaemonError;
 use crate::event_bus::EventBus;
-use crate::git_parser;
 use crate::git_utils;
 use crate::issue_state_read;
 use crate::main_health_gate::WorkspaceHealthStates;
@@ -258,8 +257,8 @@ pub use drain_status::{DrainRollStatus, PauseRollStatus, MAX_DRAIN_PENDING_BUDGE
 /// The drain state machine (#4090 … #10831) — see the module doc.
 pub mod drain_state;
 pub use drain_state::{
-    evaluate_drain_tick, AbortOutcome, DrainBegin, DrainDescriptor, DrainOrigin, DrainState,
-    DrainTick, MaintenanceBegin, PauseOwnership, ResumeHold, TookOver,
+    evaluate_drain_tick, AbortOutcome, DispatchHold, DrainBegin, DrainDescriptor, DrainOrigin,
+    DrainState, DrainTick, MaintenanceBegin, PauseOwnership, ResumeHold, TookOver,
 };
 /// `DrainAndRestartDaemon` handling and the drain supervisor — see the module doc.
 pub mod drain_supervisor;
@@ -268,7 +267,7 @@ pub use drain_supervisor::{
     list_in_flight_sweeps,
 };
 
-/// Count non-terminal (`Pending` / `Running`) sweeps across **every** managed
+/// Count non-terminal (`Running`) sweeps across **every** managed
 /// root (Issue #4090, Finding 5). Mirrors [`build_daemon_status`]'s cross-root
 /// accounting so a drain never reads only the primary registry and restarts
 /// while a secondary managed repo still has live sweeps.
@@ -751,6 +750,21 @@ async fn handle_client(
             continue;
         }
 
+        // GetPrimaryWorkspaceRoot (#14534) needs `fallback_root`, the root the
+        // daemon registered as its primary at startup, which the synchronous
+        // `handle_request` dispatcher does not receive. A managed-workspace
+        // list is deliberately not consulted: its order does not say which
+        // root the credential refresh publishes into.
+        if matches!(request, Request::GetPrimaryWorkspaceRoot) {
+            let response = Response::PrimaryWorkspaceRoot {
+                path: fallback_root.display().to_string(),
+            };
+            let response_json = serde_json::to_string(&response)?;
+            writer.write_all(response_json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
         // DaemonStatus (Issue #3891) is handled here rather than in the
         // synchronous `handle_request` dispatcher because it reads the per-repo
         // `health_states` halt flags, which the dispatcher does not receive.
@@ -787,7 +801,9 @@ async fn handle_client(
         // before `handle_request` runs, so the request never reaches the
         // registry/headroom/model-resolution machinery at all.
         if let Request::DispatchSweep { kind, force, .. } = &request {
-            if let Some(refusal) = drain_dispatch_refusal(kind, drain_state.is_draining(), *force) {
+            if let Some(refusal) =
+                drain_dispatch_refusal(kind, &drain_state.dispatch_hold(), *force)
+            {
                 let response_json = serde_json::to_string(&refusal)?;
                 writer.write_all(response_json.as_bytes()).await?;
                 writer.write_all(b"\n").await?;
@@ -1214,12 +1230,16 @@ async fn cancel_sweep_nonblocking(
 /// concurrent `ListSweeps`/`GetSweepStatus` is not starved on the same mutex
 /// for that duration.
 ///
-/// The breaker checks, registry resolution, headroom advisory, and model
-/// resolution ahead of the split are unchanged from the previous
-/// `handle_request` arm (still lock-scoped exactly as before — none of them
-/// is the hazard this issue targets; see the module doc above
-/// `assess_dispatch_headroom` for why they are safe to hold the lock
-/// through). `PrSet` dispatch has no long poll to split around
+/// The breaker check + registry resolution
+/// ([`resolve_dispatch_target_with_breaker`]), the headroom advisory
+/// ([`record_dispatch_headroom_advisory`]) and the result mapping
+/// ([`dispatch_result_to_response`]) are the helpers `handle_request`'s
+/// synchronous `DispatchSweep` fallback also runs (#15850), so the two paths
+/// cannot drift. They and the model resolution ahead of the split are
+/// unchanged from the previous `handle_request` arm and stay lock-scoped
+/// exactly as before — none of them is the hazard this issue targets; see
+/// the module doc above `assess_dispatch_headroom` for why they are safe to
+/// hold the lock through. `PrSet` dispatch has no long poll to split around
 /// ([`SweepRegistry::dispatch_prset_inner`]'s doc comment) and is fully
 /// handled inside `begin_issue_dispatch`, returned as `BeginIssueDispatch::Done`
 /// — unchanged behavior for that kind.
@@ -1227,10 +1247,72 @@ async fn cancel_sweep_nonblocking(
 mod private_dispatch;
 use private_dispatch::dispatch_sweep_nonblocking;
 
+/// Pre-dispatch gate shared by both `DispatchSweep` entry points — the
+/// production [`dispatch_sweep_nonblocking`] and `handle_request`'s
+/// synchronous fallback (#15850) — so the two cannot drift. The daemon's own
+/// internal polling loops already pause against the GitHub rate-limit
+/// circuit breaker (#4429/#4440/#4666) during cooldown; this gives an
+/// explicit `dispatch_sweep` the same pause, hard-blocking by default and
+/// yielding to `force: true`. Then dispatch-only registry resolution (Issue
+/// #4299), ahead of any lock on the resolved registry. `Err` carries the
+/// refusal [`Response`] verbatim for the caller to return (same
+/// `result_large_err` allowance as [`resolve_dispatch_registry`]).
+#[allow(clippy::result_large_err)]
+fn resolve_dispatch_target_with_breaker(
+    sweep_registry: &Arc<Mutex<SweepRegistry>>,
+    workspace_pool: &Arc<WorkspacePool>,
+    workspace_root: Option<&str>,
+    kind: &crate::types::SweepKind,
+    force: bool,
+) -> Result<Arc<Mutex<SweepRegistry>>, Response> {
+    if let Some(refusal) = rate_limit_dispatch_refusal(
+        kind,
+        crate::rate_limit_breaker::global_snapshot().as_ref(),
+        force,
+    ) {
+        return Err(refusal);
+    }
+    resolve_dispatch_registry(sweep_registry, workspace_pool, workspace_root)
+}
+
+/// Headroom advisory (#4234, Gap 1 of #4231's decomposition), shared by both
+/// `DispatchSweep` entry points (#15850): consult the same dynamic
+/// concurrency cap the autonomous work finder applies to its own dispatches,
+/// advise — never gate — a dispatch that would push occupancy at/over it,
+/// and log the attempt's headroom summary. See the module docs above
+/// [`assess_dispatch_headroom`] for the full rationale and the "never the
+/// blocking refresh under this lock" hazard.
+///
+/// Takes the **already-locked** registry so each caller keeps its own lock
+/// boundary: `handle_request` holds the lock from here through its
+/// synchronous dispatch, while [`dispatch_sweep_nonblocking`] takes it for
+/// this call alone, ahead of `begin_issue_dispatch`.
+fn record_dispatch_headroom_advisory(
+    sr: &mut SweepRegistry,
+    event_bus: &Arc<EventBus>,
+    kind: &crate::types::SweepKind,
+) {
+    let repo_root = sr.config().workspace_root.clone();
+    let headroom = assess_dispatch_headroom(sr, &repo_root);
+    let low_headroom = dispatch_would_meet_or_exceed_headroom(&headroom);
+    emit_dispatch_headroom_advisory_on_change(event_bus, &repo_root, low_headroom, &headroom, kind);
+    log::info!(
+        "dispatch_sweep: {:?}; \
+         headroom occupancy={} dynamic_cap={} (tokens={} [informational \
+         only, not capacity-limiting since #5270])",
+        kind,
+        headroom.occupancy,
+        headroom.dynamic_cap,
+        headroom.token_axis_limit
+    );
+}
+
 /// Shared `Result<DispatchOutcome> -> Response` mapping for `DispatchSweep`
-/// (Issue #6592) — used by both `dispatch_sweep_nonblocking` and (via
-/// `dispatch_error_response`) its `begin_issue_dispatch` error path. Mirrors
-/// the mapping the previous single `handle_request` arm inlined.
+/// (Issue #6592), used by every path that runs a dispatch: both
+/// [`dispatch_sweep_nonblocking`] and `handle_request`'s synchronous
+/// `DispatchSweep` fallback (#15850, which retired that arm's drifted inline
+/// copy), plus — via `dispatch_error_response` — its `begin_issue_dispatch`
+/// error path.
 fn dispatch_result_to_response(
     kind: &crate::types::SweepKind,
     result: Result<crate::sweep_registry::DispatchOutcome>,
@@ -1265,6 +1347,12 @@ fn dispatch_error_response(kind: &crate::types::SweepKind, e: anyhow::Error) -> 
             // reproducing it.
             log::log!(level, "dispatch_sweep: {kind:?} failed: {e:#}");
             Response::Error {
+                // #5210: `{e:#}` (anyhow's alternate Display) walks the full
+                // `.context()` chain instead of printing only the outermost
+                // context, so a specific inner failure (e.g.
+                // `resolve_spawn_bin`'s "spawn-worker.sh not found under
+                // ...") reaches the MCP client instead of being silently
+                // collapsed into "failed to spawn sweep child".
                 message: format!("dispatch_sweep failed: {e:#}"),
             }
         }
@@ -1436,7 +1524,7 @@ pub fn build_daemon_status_for(
                 REGISTRY_LOCK_DEADLINE
             );
         }
-        // In-flight = sweeps still live (Pending / Running). Terminal sweeps
+        // In-flight = sweeps still live (Running). Terminal sweeps
         // (Exited / Crashed) linger in the registry but are not "in flight".
         let live: Vec<crate::types::SweepInfo> = snapshot
             .as_ref()
@@ -1605,6 +1693,7 @@ pub fn build_daemon_status_for(
         per_repo.push(crate::types::RepoStatus {
             root: root.clone(),
             maintain_only: workspace_registry.maintain_only_of(root),
+            installed_behind: crate::workspace_hold::installed_behind_for(root),
             weight: workspace_registry.weight_of(root),
             in_flight_count,
             health_gate_halted: health_states.is_halted(root),
@@ -1828,15 +1917,9 @@ pub fn build_daemon_status_for(
         // no pool is held, which is the steady state.
         pool_exhaustion_holds: crate::work_finder::pool_preflight::active_hold_statuses(),
         // Live safehouse connection state (#4345) — the pool's shared cell is
-        // updated by the narration sink / peer-coordination tasks
-        // `start_safehouse_narration`/`start_peer_coordination` spawn, and
+        // updated by the merged-PR reporter `start_merge_reporter` spawns, and
         // read back here on every status call (no second connection).
         safehouse: Some(workspace_pool.safehouse_status()),
-        // Peer-claim view + transport counters (Issue #5921) — same
-        // process-global-cell read-back pattern as `safehouse` above. `None`
-        // when peer-claim coordination was never established (see
-        // `WorkspacePool::peer_claim_status`'s doc comment).
-        peer_claims: workspace_pool.peer_claim_status(),
         // Whether the work-finder loop is enabled for THIS running daemon
         // process (#4693) — read from this process's own env/config, the same
         // `wf_config` already resolved above for the dynamic-cap fields, so it
@@ -2025,26 +2108,45 @@ fn rate_limit_dispatch_refusal(
 /// through during a drain (e.g. an urgent hotfix) can.
 fn drain_dispatch_refusal(
     kind: &crate::types::SweepKind,
-    is_draining: bool,
+    hold: &DispatchHold,
     force: bool,
 ) -> Option<Response> {
-    if !is_draining || force {
+    if force {
         return None;
     }
-    log::warn!(
-        "dispatch_sweep: refused {kind:?} — an active drain (`restart --drain`) is pausing new \
-         dispatch pending a supervised restart (#4090/#5340). Wait for the drain to finish, \
-         check progress with `loom-daemon status`, cancel it with `loom-daemon restart \
-         --abort-drain` to resume normal dispatch immediately, or re-run with force to \
-         override."
-    );
-    Some(Response::Error {
-        message: "dispatch_sweep refused: an active drain (`restart --drain`) is pausing new \
-             dispatch pending a supervised restart (#4090/#5340). Check progress with \
-             `loom-daemon status`, cancel the drain with `loom-daemon restart --abort-drain` \
-             to resume normal dispatch immediately, or re-run with force to override."
+    // #15300: name the hold's real source. Only a genuine drain mentions
+    // `restart --drain`/`--abort-drain`; a fleet or operator-stop hold must not
+    // advertise remedies that would override (or misdiagnose) it.
+    let message = match hold {
+        DispatchHold::None => return None,
+        DispatchHold::Drain => "dispatch_sweep refused: an active drain (`restart --drain`) is \
+             pausing new dispatch pending a supervised restart (#4090/#5340). Check progress \
+             with `loom-daemon status`, cancel the drain with `loom-daemon restart \
+             --abort-drain` to resume normal dispatch immediately, or re-run with force to \
+             override."
             .to_string(),
-    })
+        DispatchHold::FleetHold(note) => {
+            format!("dispatch_sweep refused: host is paused in the fleet store: {note}")
+        }
+        DispatchHold::OperatorStop(note) => {
+            format!("dispatch_sweep refused: an operator stop is on record: {note}")
+        }
+        DispatchHold::RollResume(note) => {
+            format!("dispatch_sweep refused: dispatch is held while a roll resumes: {note}")
+        }
+    };
+    if matches!(hold, DispatchHold::Drain) {
+        log::warn!(
+            "dispatch_sweep: refused {kind:?} — an active drain (`restart --drain`) is pausing \
+             new dispatch pending a supervised restart (#4090/#5340). Wait for the drain to \
+             finish, check progress with `loom-daemon status`, cancel it with `loom-daemon \
+             restart --abort-drain` to resume normal dispatch immediately, or re-run with force \
+             to override."
+        );
+    } else {
+        log::warn!("dispatch_sweep: refused {kind:?} — {message}");
+    }
+    Some(Response::Error { message })
 }
 
 /// Resolve which per-repo [`SweepRegistry`] a sweep request targets (Issue
@@ -2398,6 +2500,12 @@ fn handle_request(
     match request {
         Request::Ping => Response::Pong,
 
+        // Structurally unreachable: `handle_client` answers it from
+        // `fallback_root` before dispatching here (#14534).
+        Request::GetPrimaryWorkspaceRoot => Response::Error {
+            message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
+        },
+
         Request::CreateTerminal {
             config_id,
             name,
@@ -2443,14 +2551,11 @@ fn handle_request(
             let terminal_info = tm.list_terminals().into_iter().find(|t| t.id == id);
 
             // Extract context from terminal info
-            let (raw_role, working_dir, worktree_path) = if let Some(info) = terminal_info {
-                (info.role, info.working_dir, info.worktree_path)
+            let (raw_role, workspace_path) = if let Some(info) = terminal_info {
+                (info.role, info.working_dir)
             } else {
-                (None, None, None)
+                (None, None)
             };
-
-            // Determine workspace path (prefer worktree, fallback to working_dir)
-            let workspace_path = worktree_path.or(working_dir.clone());
 
             // Resolve the real Loom role (e.g. "judge", "curator") from the
             // terminal's own `roleConfig.roleFile` in `.loom/config.json`,
@@ -2618,64 +2723,6 @@ fn handle_request(
                                     }
                                 }
                             }
-
-                            // Parse terminal output for git commits and record changes
-                            // This enables automatic prompt-to-commit correlation
-                            if git_parser::contains_git_commit(&output_str) {
-                                let git_commits = git_parser::parse_git_commits(&output_str);
-                                for commit_event in git_commits {
-                                    log::info!(
-                                        "Detected git commit: {} ({:?})",
-                                        commit_event.commit_hash,
-                                        commit_event.commit_message
-                                    );
-
-                                    // Record the commit correlation if we have the terminal's workspace
-                                    if let Some(ref info) = terminal_info {
-                                        let workspace_path = info
-                                            .worktree_path
-                                            .as_ref()
-                                            .or(info.working_dir.as_ref());
-
-                                        if let Some(ws) = workspace_path {
-                                            // Create a prompt_changes record linking to the commit
-                                            // We use the commit hash as after_commit
-                                            // The input_id would ideally link to the most recent input
-                                            // but we don't have that context here, so we record
-                                            // the commit with metrics from the parsed output
-                                            let changes = crate::activity::PromptChanges {
-                                                id: None,
-                                                input_id: 0, // Will be correlated by timestamp
-                                                before_commit: None,
-                                                after_commit: Some(
-                                                    commit_event.commit_hash.clone(),
-                                                ),
-                                                files_changed: commit_event
-                                                    .files_changed
-                                                    .unwrap_or(0),
-                                                lines_added: commit_event.lines_added.unwrap_or(0),
-                                                lines_removed: commit_event
-                                                    .lines_removed
-                                                    .unwrap_or(0),
-                                                tests_added: 0, // Not available from commit output
-                                                tests_modified: 0,
-                                            };
-
-                                            if let Err(e) = db.record_prompt_changes(&changes) {
-                                                log::warn!(
-                                                    "Failed to record git commit correlation: {e}"
-                                                );
-                                            } else {
-                                                log::debug!(
-                                                    "Recorded git commit {} in workspace {}",
-                                                    commit_event.commit_hash,
-                                                    ws
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
 
@@ -2693,60 +2740,12 @@ fn handle_request(
             }
         }
 
-        Request::ResizeTerminal { id, cols, rows } => {
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.resize_terminal(&id, cols, rows) {
-                Ok(()) => Response::Success,
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
         Request::CheckSessionHealth { id } => {
             let tm = terminal_manager
                 .lock()
                 .expect("Terminal manager mutex poisoned");
             match tm.has_tmux_session(&id) {
                 Ok(has_session) => Response::SessionHealth { has_session },
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::ListAvailableSessions => {
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            let sessions = tm.list_available_sessions();
-            Response::AvailableSessions { sessions }
-        }
-
-        Request::AttachToSession { id, session_name } => {
-            let mut tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.attach_to_session(&id, session_name) {
-                Ok(()) => Response::Success,
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::KillSession { session_name } => {
-            let tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.kill_session(&session_name) {
-                Ok(()) => Response::Success,
-                Err(e) => Response::StructuredError(DaemonError::from(e)),
-            }
-        }
-
-        Request::SetWorktreePath { id, worktree_path } => {
-            let mut tm = terminal_manager
-                .lock()
-                .expect("Terminal manager mutex poisoned");
-            match tm.set_worktree_path(&id, &worktree_path) {
-                Ok(()) => Response::Success,
                 Err(e) => Response::StructuredError(DaemonError::from(e)),
             }
         }
@@ -2768,233 +2767,10 @@ fn handle_request(
             }
         }
 
-        Request::CaptureGitChanges {
-            input_id,
-            working_dir,
-            before_commit,
-        } => {
-            let working_path = std::path::Path::new(&working_dir);
-
-            // Capture git changes
-            if let Some(changes) =
-                git_utils::capture_prompt_changes(working_path, input_id, before_commit)
-            {
-                // Record to database
-                if let Ok(db) = activity_db.lock() {
-                    match db.record_prompt_changes(&changes) {
-                        Ok(_) => Response::GitChangesCaptured {
-                            files_changed: changes.files_changed,
-                            lines_added: changes.lines_added,
-                            lines_removed: changes.lines_removed,
-                        },
-                        Err(e) => {
-                            log::error!("Failed to record prompt changes: {e}");
-                            Response::StructuredError(DaemonError::activity_query_failed(
-                                "record prompt changes",
-                                &e.to_string(),
-                            ))
-                        }
-                    }
-                } else {
-                    Response::StructuredError(DaemonError::activity_db_locked())
-                }
-            } else {
-                // No changes detected or not a git repo
-                Response::GitChangesCaptured {
-                    files_changed: 0,
-                    lines_added: 0,
-                    lines_removed: 0,
-                }
-            }
-        }
-
         Request::GetCurrentCommit { working_dir } => {
             let working_path = std::path::Path::new(&working_dir);
             let commit = git_utils::get_current_commit(working_path);
             Response::CurrentCommit { commit }
-        }
-
-        // ====================================================================
-        // Issue Claim Registry Handlers (Issue #1159)
-        // ====================================================================
-        Request::ClaimIssue {
-            number,
-            claim_type,
-            terminal_id,
-            label,
-            agent_role,
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.claim_issue(
-                    number,
-                    claim_type,
-                    &terminal_id,
-                    label.as_deref(),
-                    agent_role.as_deref(),
-                    stale_threshold_secs,
-                ) {
-                    Ok(result) => Response::ClaimResult(result),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "claim issue",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseClaim {
-            number,
-            claim_type,
-            terminal_id,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.release_claim(number, claim_type, terminal_id.as_deref()) {
-                    Ok(released) => {
-                        if released {
-                            Response::Success
-                        } else {
-                            Response::StructuredError(
-                                DaemonError::new(
-                                    crate::errors::ErrorDomain::Activity,
-                                    crate::errors::ErrorCode::ACTIVITY_QUERY_FAILED,
-                                    "Claim not found or not owned",
-                                )
-                                .recoverable(false),
-                            )
-                        }
-                    }
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release claim",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::HeartbeatClaim {
-            number,
-            claim_type,
-            terminal_id,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.heartbeat_claim(number, claim_type, &terminal_id) {
-                    Ok(updated) => {
-                        if updated {
-                            Response::Success
-                        } else {
-                            Response::StructuredError(
-                                DaemonError::new(
-                                    crate::errors::ErrorDomain::Activity,
-                                    crate::errors::ErrorCode::ACTIVITY_QUERY_FAILED,
-                                    "Claim not found or not owned",
-                                )
-                                .recoverable(false),
-                            )
-                        }
-                    }
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "update heartbeat",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetClaim { number, claim_type } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_claim(number, claim_type) {
-                    Ok(claim) => Response::Claim(claim),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get claim",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetTerminalClaims { terminal_id } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_claims_by_terminal(&terminal_id) {
-                    Ok(claims) => Response::Claims(claims),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get terminal claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetAllClaims => {
-            if let Ok(db) = activity_db.lock() {
-                match db.get_all_claims() {
-                    Ok(claims) => Response::Claims(claims),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get all claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::GetClaimsSummary {
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                let threshold = stale_threshold_secs.unwrap_or(3600);
-                match db.get_claims_summary(threshold) {
-                    Ok(summary) => Response::ClaimsSummary(summary),
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "get claims summary",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseStaleCliams {
-            stale_threshold_secs,
-        } => {
-            if let Ok(db) = activity_db.lock() {
-                let threshold = stale_threshold_secs.unwrap_or(3600);
-                match db.release_stale_claims(threshold) {
-                    Ok(count) => Response::ClaimsReleased { count },
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release stale claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
-        }
-
-        Request::ReleaseTerminalClaims { terminal_id } => {
-            if let Ok(db) = activity_db.lock() {
-                match db.release_terminal_claims(&terminal_id) {
-                    Ok(count) => Response::ClaimsReleased { count },
-                    Err(e) => Response::StructuredError(DaemonError::activity_query_failed(
-                        "release terminal claims",
-                        &e.to_string(),
-                    )),
-                }
-            } else {
-                Response::StructuredError(DaemonError::activity_db_locked())
-            }
         }
 
         // ====================================================================
@@ -3008,7 +2784,9 @@ fn handle_request(
         // (mirrors the #3807 `CancelSweep` split above). This synchronous
         // fallback (holding the lock across the full guard chain + spawn +
         // poll) remains for direct/unit-test callers where lock contention is
-        // irrelevant.
+        // irrelevant. Its pre-dispatch gate, headroom advisory and result
+        // mapping are the helpers it shares with `dispatch_sweep_nonblocking`
+        // (#15850), so the two paths cannot drift.
         Request::DispatchSweep {
             kind,
             idempotency_key,
@@ -3019,33 +2797,14 @@ fn handle_request(
             force,
             dispatch_origin,
         } => {
-            // GitHub rate-limit circuit breaker (#4429/#4440, gap closed by
-            // #4666): the daemon's own internal polling loops (work-finder,
-            // claim/quarantine reconciliation, epic supervisor, role-runner)
-            // already pause against this breaker during cooldown — but until
-            // now an explicit `dispatch_sweep` never consulted it, so a
-            // brand-new sweep/judge/champion session could still be
-            // dispatched while the shared forge rate-limit budget was in a
-            // known cooldown. See [`rate_limit_dispatch_refusal`]'s doc
-            // comment for why the decision itself is a pure, `force`-aware
-            // helper rather than inlined here. Hard-blocks by default;
-            // `force: true` overrides it.
-            if let Some(refusal) = rate_limit_dispatch_refusal(
-                &kind,
-                crate::rate_limit_breaker::global_snapshot().as_ref(),
-                force,
-            ) {
-                return refusal;
-            }
-            // Dispatch-only resolution (Issue #4299): consults the workspace
-            // registry for the explicit-param-absent case instead of always
-            // trusting the daemon's own cwd. See `resolve_dispatch_registry`'s
-            // doc comment for the full precedence and why this differs from
-            // `resolve_registry` (used by the read paths below).
-            let target = match resolve_dispatch_registry(
+            // Shared with `dispatch_sweep_nonblocking` (#15850): the
+            // rate-limit breaker, then dispatch-only registry resolution.
+            let target = match resolve_dispatch_target_with_breaker(
                 sweep_registry,
                 workspace_pool,
                 workspace_root.as_deref(),
+                &kind,
+                force,
             ) {
                 Ok(target) => target,
                 Err(response) => return response,
@@ -3053,80 +2812,25 @@ fn handle_request(
             let mut sr = target
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            record_dispatch_headroom_advisory(&mut sr, event_bus, &kind);
             // Model resolution (issue #3944): an explicit `model` param still
             // wins, but an ABSENT one falls back to `autonomous.model` in
             // `.loom/config.json` and then the shipped non-premium default —
             // never the operator's interactive CLI default. This mirrors the
             // autonomous work-finder / epic-supervisor dispatch paths so every
-            // daemon-dispatched child is pinned to an explicit model.
-            let repo_root = sr.config().workspace_root.clone();
-
-            // Headroom advisory (#4234, Gap 1 of #4231's decomposition): consult
-            // the same dynamic concurrency cap the autonomous work finder
-            // applies to its own dispatches, and advise — never gate — an
-            // explicit `dispatch_sweep` call that would push occupancy at/over
-            // it. See the module docs above this arm for the full rationale and
-            // the "never the blocking refresh under this lock" hazard.
-            let headroom = assess_dispatch_headroom(&mut sr, &repo_root);
-            let low_headroom = dispatch_would_meet_or_exceed_headroom(&headroom);
-            emit_dispatch_headroom_advisory_on_change(
-                event_bus,
-                &repo_root,
-                low_headroom,
-                &headroom,
+            // daemon-dispatched child is pinned to an explicit model. Model
+            // intent survives until the shared runtime-admission boundary.
+            dispatch_result_to_response(
                 &kind,
-            );
-
-            // Model intent survives until the shared runtime-admission boundary.
-            log::info!(
-                "dispatch_sweep: {:?}; \
-                 headroom occupancy={} dynamic_cap={} (tokens={} [informational \
-                 only, not capacity-limiting since #5270])",
-                kind,
-                headroom.occupancy,
-                headroom.dynamic_cap,
-                headroom.token_axis_limit
-            );
-            match sr.dispatch_with_model(
-                &kind,
-                idempotency_key,
-                crate::sweep_registry::DispatchModel::Request(model.as_deref()),
-                effort.as_deref(),
-                depends_on,
-                crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
-            ) {
-                Ok(outcome) => Response::SweepDispatched {
-                    sweep_id: outcome.sweep_id,
-                    pid: outcome.pid,
-                    token_name: outcome.token_name,
-                    log_path: outcome.log_path,
-                },
-                Err(e) => match e.downcast::<crate::runtime_admission::RuntimeRejection>() {
-                    Ok(rejection) => Response::RuntimeRejected(rejection),
-                    Err(e) => {
-                        // Issue #5236: the pre-dispatch `log::info!` above only
-                        // ever logs the *attempt*, never the failure — until
-                        // now, the daemon's own log had no record of why a
-                        // dispatch failed at all, only the caller's response
-                        // did (#5210/#5218 fixed the caller-facing half). Log
-                        // the same full error chain at WARN so an operator
-                        // reading `loom-daemon`'s log (not just the MCP/CLI
-                        // response) can diagnose a dispatch failure without
-                        // reproducing it.
-                        log::warn!("dispatch_sweep: {kind:?} failed: {e:#}");
-                        Response::Error {
-                            // #5210: `{e:#}` (anyhow's alternate Display) walks
-                            // the full `.context()` chain instead of printing
-                            // only the outermost context, so a specific inner
-                            // failure (e.g. `resolve_spawn_bin`'s
-                            // "spawn-worker.sh not found under ...") reaches
-                            // the MCP client instead of being silently
-                            // collapsed into "failed to spawn sweep child".
-                            message: format!("dispatch_sweep failed: {e:#}"),
-                        }
-                    }
-                },
-            }
+                sr.dispatch_with_model(
+                    &kind,
+                    idempotency_key,
+                    crate::sweep_registry::DispatchModel::Request(model.as_deref()),
+                    effort.as_deref(),
+                    depends_on,
+                    crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
+                ),
+            )
         }
 
         Request::ListSweeps {
@@ -3378,7 +3082,10 @@ fn handle_request(
                 );
             }
             sr.record_noop_release(issue, reason);
-            let consecutive = sr.noop_release_count(issue);
+            // Issue #13861: report the durable hold streak — the count that
+            // actually drives parking (#10156) — not a cooldown-record
+            // counter. `0` when the hold could not read the issue (fail-open).
+            let consecutive = sr.noop_streak_count(issue);
             let cooldown_secs = sr
                 .noop_cooldown_remaining(issue, Utc::now())
                 .map(|d| d.as_secs());
@@ -3400,8 +3107,8 @@ fn handle_request(
             //
             // Issue #4466: the two documented child-published topics
             // (`sweep.issue.{N}.phase` / `.blocker`) are upgraded to their
-            // typed variants here so the narration sink can emit the documented
-            // room lines — an `Event::Generic` is never narrated. Unknown
+            // typed variants here so subscribers match the documented
+            // phase/blocker payloads instead of a raw `Event::Generic`. Unknown
             // topics and malformed payloads fall through to `Event::Generic`
             // unchanged (publish is fire-and-forget advisory).
             let topic_ack = topic.clone();

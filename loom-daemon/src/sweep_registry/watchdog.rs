@@ -464,7 +464,7 @@ pub struct StaleSweepFinding {
     pub sweep_id: SweepId,
     /// PID of the (confirmed alive) sweep process.
     pub pid: u32,
-    /// How long the sweep has been `Running`/`Pending`.
+    /// How long the sweep has been `Running`.
     pub elapsed: Duration,
     /// How long the sweep's log file has gone un-appended, when readable.
     pub log_idle: Option<Duration>,
@@ -589,10 +589,7 @@ pub fn resolve_watchdog_enabled(config: &StartupRaceConfig) -> bool {
 /// default** (Issue #3887).
 #[must_use]
 pub fn resolve_watchdog_timeout(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(WATCHDOG_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(WATCHDOG_TIMEOUT_ENV)
         .or(config.watchdog_timeout_secs)
         .unwrap_or(DEFAULT_WATCHDOG_TIMEOUT_SECS);
     Duration::from_secs(secs)
@@ -602,10 +599,7 @@ pub fn resolve_watchdog_timeout(config: &StartupRaceConfig) -> Duration {
 /// (Issue #3887).
 #[must_use]
 pub fn resolve_watchdog_interval(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(WATCHDOG_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(WATCHDOG_INTERVAL_ENV)
         .or(config.watchdog_interval_secs)
         .unwrap_or(DEFAULT_WATCHDOG_INTERVAL_SECS);
     Duration::from_secs(secs)
@@ -627,10 +621,7 @@ pub fn resolve_review_stall_enabled(config: &StartupRaceConfig) -> bool {
 /// config > default** (Issue #3910).
 #[must_use]
 pub fn resolve_review_stall_timeout(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(REVIEW_STALL_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(REVIEW_STALL_TIMEOUT_ENV)
         .or(config.review_stall_timeout_secs)
         .unwrap_or(DEFAULT_REVIEW_STALL_TIMEOUT_SECS);
     Duration::from_secs(secs)
@@ -640,10 +631,7 @@ pub fn resolve_review_stall_timeout(config: &StartupRaceConfig) -> Duration {
 /// config > default** (Issue #4003).
 #[must_use]
 pub fn resolve_startup_proof_grace(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(STARTUP_PROOF_GRACE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(STARTUP_PROOF_GRACE_ENV)
         .or(config.startup_proof_grace_secs)
         .unwrap_or(DEFAULT_STARTUP_PROOF_GRACE_SECS);
     Duration::from_secs(secs)
@@ -666,10 +654,7 @@ pub fn resolve_stale_sweep_enabled(config: &StartupRaceConfig) -> bool {
 /// default** (Issue #7529).
 #[must_use]
 pub fn resolve_stale_sweep_age(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(STALE_SWEEP_AGE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(STALE_SWEEP_AGE_ENV)
         .or(config.stale_sweep_age_secs)
         .unwrap_or(DEFAULT_STALE_SWEEP_AGE_SECS);
     Duration::from_secs(secs)
@@ -815,7 +800,7 @@ pub(crate) fn scan_stale_sweep_findings<'a>(
     let now = Utc::now();
     entries
         .filter(|(id, info)| {
-            matches!(info.state, SweepState::Running | SweepState::Pending)
+            matches!(info.state, SweepState::Running)
                 // The kind is matched exhaustively below (#11898).
                 // The complement of the other two watchdogs' eligibility
                 // gate: ONLY sweeps this daemon instance did not itself
@@ -935,7 +920,7 @@ impl SweepRegistry {
         }
     }
 
-    /// Issue numbers of `Running`/`Pending` Issue sweeps that count toward the
+    /// Issue numbers of `Running` Issue sweeps that count toward the
     /// work-finder's admission budget (Issue #4003).
     ///
     /// A sweep counts while it is inside its [`startup_proof_grace`]
@@ -962,7 +947,7 @@ impl SweepRegistry {
         let candidates: Vec<(SweepId, u32, PathBuf, Duration)> = self
             .entries
             .iter()
-            .filter(|(_, info)| matches!(info.state, SweepState::Running | SweepState::Pending))
+            .filter(|(_, info)| matches!(info.state, SweepState::Running))
             .filter_map(|(id, info)| {
                 // A step holds its item's slot like a sweep holds its issue's
                 // (#11898): both draw from the same `maxConcurrent`.
@@ -985,7 +970,7 @@ impl SweepRegistry {
     }
 
     /// For status/observability only (Issue #4003): for each currently live
-    /// (`Running`/`Pending`) Issue sweep that has not yet proven startup,
+    /// (`Running`) Issue sweep that has not yet proven startup,
     /// return `(issue, time_since_dispatch)`. Empty once a sweep proves
     /// progress (checked against the same `watchdog_progressed` latch
     /// [`has_proven_start`](Self::has_proven_start) maintains, so this can
@@ -997,7 +982,7 @@ impl SweepRegistry {
         let now = Utc::now();
         self.entries
             .iter()
-            .filter(|(_, info)| matches!(info.state, SweepState::Running | SweepState::Pending))
+            .filter(|(_, info)| matches!(info.state, SweepState::Running))
             .filter_map(|(id, info)| {
                 let issue = match info.kind {
                     SweepKind::Issue(n) | SweepKind::Step { item: n, .. } => n,
@@ -1036,7 +1021,7 @@ impl SweepRegistry {
             .entries
             .iter()
             .filter(|(id, info)| {
-                matches!(info.state, SweepState::Running | SweepState::Pending)
+                matches!(info.state, SweepState::Running)
                     // Only sweeps we spawned (own the Child handle) are cancelable.
                     && self.children.contains_key(*id)
             })
@@ -1130,10 +1115,10 @@ impl SweepRegistry {
                         continue;
                     }
 
-                    match self.dispatch_from(
+                    match self.dispatch_with_model(
                         &SweepKind::Issue(issue),
                         idempotency_key,
-                        model.as_deref(),
+                        DispatchModel::Retry(model.as_deref()),
                         effort.as_deref(),
                         depends_on,
                         DispatchOrigin::Watchdog,
@@ -1501,14 +1486,13 @@ impl SweepRegistry {
         }
     }
 
-    /// Whether an active (Running/Pending) sweep already exists for `issue` —
+    /// Whether an active (Running) sweep already exists for `issue` —
     /// used to avoid racing a re-dispatch the work-finder may have already
     /// issued after the reaper restored `loom:issue` (Issue #3895).
     pub(crate) fn issue_has_active_sweep(&self, issue: u32) -> bool {
         self.entries.values().any(|i| {
             // A live issue step on it is as good as a sweep (#11898).
-            i.kind.issue_number() == Some(issue)
-                && matches!(i.state, SweepState::Running | SweepState::Pending)
+            i.kind.issue_number() == Some(issue) && matches!(i.state, SweepState::Running)
         })
     }
 
@@ -1817,10 +1801,10 @@ impl SweepRegistry {
                     // it is released here rather than left to wedge dispatch.
                     let _ = self.release_lock_owned(issue, &watchdog_lock_id);
 
-                    match self.dispatch_from(
+                    match self.dispatch_with_model(
                         &SweepKind::Issue(issue),
                         None,
-                        model.as_deref(),
+                        DispatchModel::Retry(model.as_deref()),
                         effort.as_deref(),
                         depends_on,
                         DispatchOrigin::Watchdog,
@@ -1914,7 +1898,7 @@ impl SweepRegistry {
             .entries
             .iter()
             .filter(|(id, info)| {
-                matches!(info.state, SweepState::Running | SweepState::Pending)
+                matches!(info.state, SweepState::Running)
                     // Only sweeps we spawned (own the Child handle) are cancelable.
                     && self.children.contains_key(*id)
             })
@@ -2025,10 +2009,10 @@ impl SweepRegistry {
                         continue;
                     }
 
-                    match self.dispatch_from(
+                    match self.dispatch_with_model(
                         &SweepKind::Issue(issue),
                         idempotency_key,
-                        model.as_deref(),
+                        DispatchModel::Retry(model.as_deref()),
                         effort.as_deref(),
                         depends_on,
                         DispatchOrigin::Watchdog,
@@ -2192,7 +2176,7 @@ impl SweepRegistry {
     /// `loom:issue`, exactly like every other watchdog's cancel path) and post
     /// a forge comment explaining why. Unlike the other three watchdogs there
     /// is no bounded retry/give-up pair: the cancel itself transitions the
-    /// entry out of `Running`/`Pending`, so it can never match
+    /// entry out of `Running`, so it can never match
     /// `stale_sweep_findings` again — a single reap per issue is inherent to
     /// the state machine, not a separate latch.
     ///
@@ -2248,8 +2232,7 @@ impl SweepRegistry {
 )]
 mod tests;
 
-// #8413's own cases, in a sibling file because `tests.rs` is at its file-size
-// ratchet baseline (`.loom/docs/file-size-policy.md`).
+// #8413's own cases, in a sibling file beside `tests.rs`.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -2260,7 +2243,7 @@ mod tests;
 mod liveness_tests;
 
 // #9533: the shared-liveness + drain-gate cases, beside (not inside)
-// `tests.rs`, which is at its file-size ratchet baseline.
+// `tests.rs`.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

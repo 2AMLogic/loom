@@ -1,13 +1,14 @@
 //! Curator recovery for the `validate-phase` contract (#11787).
 //!
-//! Split out of [`super::validate_phase`] (a file-size-ratchet-frozen module):
-//! the `loom:curated` label is applied *only* by `curation-complete`, never bare.
+//! Split out of [`super::validate_phase`]: the `loom:curated` label is applied *only* by `curation-complete`, never bare.
 
 use std::path::Path;
 use std::process::Command;
 
-use super::run_gh;
+use super::gh_read;
+use super::gh_write;
 use super::validate_phase::{report_milestone, ValidationResult, ValidationStatus};
+use crate::self_spawn_log::output_tracked;
 
 /// Recovery branch of [`validate_curator`], split out so the policy is testable:
 /// the label is applied *only* by `complete`; when it fails the issue is left
@@ -53,13 +54,14 @@ pub(super) fn recover_curator_with(
 /// Best-effort: a 404 (label already absent) or any failure is tolerated.
 pub(super) fn release_curating_claim(repo_root: &Path, issue: i64) {
     let path = format!("repos/{{owner}}/{{repo}}/issues/{issue}/labels/loom%3Acurating");
-    let _ = run_gh(&["api", "-X", "DELETE", &path], repo_root, false);
+    let _ = gh_write("curator.release_claim", &["api", "-X", "DELETE", &path], repo_root, false);
 }
 
 /// Run `loom-daemon curation-complete` for `issue` with the session's
 /// provenance (`LOOM_CURATION_MODEL` / `LOOM_CURATION_RUNTIME`, else `unknown`).
 pub(super) fn run_curation_complete(repo_root: &Path, issue: i64) -> Result<(), String> {
-    let nwo = run_gh(
+    let nwo = gh_read(
+        "curator.repo_view",
         &[
             "repo",
             "view",
@@ -82,22 +84,22 @@ pub(super) fn run_curation_complete(repo_root: &Path, issue: i64) -> Result<(), 
             .unwrap_or_else(|| "unknown".to_string())
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let out = Command::new(exe)
-        .args([
-            "curation-complete",
-            "--repo",
-            &repo,
-            "--issue",
-            &issue.to_string(),
-        ])
-        .args(["--model", &env_or("LOOM_CURATION_MODEL")])
-        .args(["--runtime", &env_or("LOOM_CURATION_RUNTIME")])
-        .args(["--completion-id", &uuid::Uuid::new_v4().to_string()])
-        .arg("--workspace-root")
-        .arg(repo_root)
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "curation-complete",
+        "--repo",
+        &repo,
+        "--issue",
+        &issue.to_string(),
+    ])
+    .args(["--model", &env_or("LOOM_CURATION_MODEL")])
+    .args(["--runtime", &env_or("LOOM_CURATION_RUNTIME")])
+    .args(["--completion-id", &uuid::Uuid::new_v4().to_string()])
+    .arg("--workspace-root")
+    .arg(repo_root)
+    .current_dir(repo_root);
+    let out =
+        output_tracked("validate_phase_curation_complete", &mut cmd).map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {

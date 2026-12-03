@@ -35,6 +35,26 @@
 //! definition of "this script calls the daemon". A pair the file marks
 //! `optional` is skipped: the script probes for it and degrades.
 //!
+//! A pair may carry a verb path, not just the subcommand (#14985): for a
+//! call whose subcommand the file hard-floors (`# requires-daemon: <sub> >=
+//! <version>`) the detector emits `<sub> <verb>…` (`session-exec
+//! claude-seat`) and the probe runs `<daemon> <sub> <verb> --help`. A floor
+//! naming a release that lacks the verb — the number a PR must guess before
+//! its merge, and which goes stale every time `main` releases first — then
+//! fails direction B as soon as a release at or above the floor publishes,
+//! instead of surviving to a review finding. Unfloored calls keep the single
+//! token, and the `optional` skip matches a path's first token, the level
+//! the marker grammar floors.
+//!
+//! Direction B also covers the shipped Markdown prompts (#15644,
+//! `prompt_calls`): the role and command prompts under
+//! `defaults/.claude/commands/loom/` call `loom-daemon <verb>` directly, in
+//! prose examples as much as in pasted shell, and the shell detector cannot
+//! see them. Every call they make is resolved against the NEW daemon's
+//! command tree and the resolved path is probed on the floor binary through
+//! the same cache, so a prompt that adopts a verb newer than
+//! `REQUIRES_DAEMON` fails direction B and names the prompt.
+//!
 //! A violated claim is a [`Report::violations`] entry, and the CLI exits 1.
 //!
 //! A sibling of [`crate::install_compat`], not a child of it, on purpose:
@@ -49,6 +69,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+mod prompt_calls;
+pub use prompt_calls::CommandTree;
 
 /// Where the release's own copy of this module lives, for reading an old
 /// daemon's invoked-file list out of git.
@@ -75,6 +98,9 @@ pub struct CheckOptions {
     pub requires_daemon: Version,
     /// The installed files the new daemon executes.
     pub invoked_files: Vec<String>,
+    /// The new daemon's command tree. It decides how deep a prompt's
+    /// `loom-daemon …` call goes before the floor binary is probed (#15644).
+    pub command_tree: CommandTree,
 }
 
 /// Where direction B's old daemon comes from.
@@ -222,11 +248,12 @@ pub fn run(opts: &CheckOptions) -> Result<Report> {
 
     let new_tree = opts.repo_root.join("defaults");
     let new_scripts = installed_shell_files(&new_tree)?;
+    let new_prompts = shipped_prompts(&new_tree)?;
     check_claims(opts, ships_as, &new_tree, &new_scripts, &mut report);
 
     let mut probe = Probe::default();
     direction_a(opts, version, &mut probe, &mut report)?;
-    direction_b(opts, &new_tree, &new_scripts, &mut probe, &mut report)?;
+    direction_b(opts, &new_tree, &new_scripts, &new_prompts, &mut probe, &mut report)?;
     Ok(report)
 }
 
@@ -308,7 +335,7 @@ fn direction_a(
     let scripts = installed_shell_files(&prev_tree)?;
     let label = format!("A ({prev_ref} installed files vs new daemon)");
     let gaps = probe.missing_subcommands(&opts.repo_root, &opts.new_daemon, &scripts)?;
-    record_gaps(&label, &gaps, &prev_tree, report);
+    record_gaps(&label, &opts.new_daemon, &gaps, &prev_tree, report);
     record_absent_files(&label, &opts.invoked_files, &prev_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
     Ok(())
@@ -318,6 +345,7 @@ fn direction_b(
     opts: &CheckOptions,
     new_tree: &Path,
     scripts: &[PathBuf],
+    prompts: &[PathBuf],
     probe: &mut Probe,
     report: &mut Report,
 ) -> Result<()> {
@@ -393,9 +421,15 @@ fn direction_b(
         (label, opts.new_daemon.clone(), opts.invoked_files.clone())
     };
     let gaps = probe.missing_subcommands(&opts.repo_root, &daemon, scripts)?;
-    record_gaps(&label, &gaps, new_tree, report);
+    record_gaps(&label, &daemon, &gaps, new_tree, report);
     record_absent_files(&label, &invoked, new_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
+    if !prompts.is_empty() {
+        let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
+        let gaps = probe.gaps(&daemon, calls.pairs.clone());
+        record_gaps(&label, &daemon, &gaps, new_tree, report);
+        report.notes.push(calls.summary(&label, &gaps));
+    }
     Ok(())
 }
 
@@ -518,11 +552,12 @@ fn old_invoked_files(
     }
 }
 
-fn record_gaps(label: &str, gaps: &Gaps, tree: &Path, report: &mut Report) {
+fn record_gaps(label: &str, daemon: &Path, gaps: &Gaps, tree: &Path, report: &mut Report) {
     for (sub, files) in &gaps.missing {
         let users: Vec<String> = files.iter().map(|f| display(f, tree)).collect();
         report.violations.push(format!(
-            "{label}: daemon has no `{sub}` subcommand, called by {}",
+            "{label}: daemon {} has no `{sub}` subcommand, called by {}",
+            daemon.display(),
             users.join(", ")
         ));
     }
@@ -544,7 +579,8 @@ fn record_absent_files(label: &str, invoked: &[String], tree: &Path, report: &mu
     }
 }
 
-/// What `<daemon> <sub> --help` says about one subcommand (#10868).
+/// What `<daemon> <sub> [<verb> …] --help` says about one subcommand or verb
+/// path (#10868; verb paths: #14985).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probed {
     /// The daemon has it.
@@ -600,8 +636,14 @@ struct Gaps {
 
 impl Gaps {
     fn summary(&self, label: &str, scripts: usize) -> String {
-        let line =
-            format!("{label}: {scripts} shell files, {} subcommand gaps", self.missing.len());
+        self.with_probes(format!(
+            "{label}: {scripts} shell files, {} subcommand gaps",
+            self.missing.len()
+        ))
+    }
+
+    /// `line` with the probes that proved nothing counted after it.
+    fn with_probes(&self, line: String) -> String {
         if self.broken.is_empty() {
             line
         } else {
@@ -610,7 +652,9 @@ impl Gaps {
     }
 }
 
-/// `<daemon> <sub> --help` results, cached per binary and subcommand.
+/// `<daemon> <sub> [<verb> …] --help` results, cached per binary and
+/// subcommand-or-verb-path (`sub` is the detector's path string; its tokens
+/// become separate argv entries, #14985).
 #[derive(Default)]
 struct Probe {
     seen: HashMap<(PathBuf, String), Probed>,
@@ -630,10 +674,11 @@ impl Probe {
         if let Some(known) = self.seen.get(&key) {
             return known.clone();
         }
-        let outcome = Command::new(daemon)
-            .args([sub, "--help"])
-            .stdin(Stdio::null())
-            .output();
+        let mut cmd = Command::new(daemon);
+        cmd.args(sub.split_whitespace())
+            .arg("--help")
+            .stdin(Stdio::null());
+        let outcome = crate::proc_exec::output(&mut cmd);
         let result = classify_probe(&outcome);
         match (&outcome, &result) {
             (Err(_), Probed::Broken(why)) => {
@@ -694,7 +739,9 @@ pub fn subcommand_unrecognized(stderr: &str) -> bool {
 }
 
 /// Every `(file, subcommand)` the detector finds in `scripts`, minus the
-/// subcommands a file marks `optional`.
+/// subcommands a file marks `optional`. A pair's subcommand may be a verb
+/// path (`session-exec claude-seat`, #14985); the marker grammar floors the
+/// SUBCOMMAND, so the skip matches the path's first token.
 fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf, String)>> {
     if scripts.is_empty() {
         return Ok(BTreeSet::new());
@@ -719,7 +766,8 @@ fn hard_pairs(repo_root: &Path, scripts: &[PathBuf]) -> Result<BTreeSet<(PathBuf
                 .map(|t| optional_subs(&t))
                 .unwrap_or_default()
         });
-        if !skip.contains(&sub) {
+        let root = sub.split_whitespace().next().unwrap_or_default();
+        if !root.is_empty() && !skip.contains(root) {
             pairs.insert((file, sub));
         }
     }
@@ -820,6 +868,38 @@ pub fn installed_shell_files(tree: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The shipped Markdown prompts under `tree` (a `defaults/` directory): the
+/// command prompts, which `defaults/roles/*.md` symlink to and which call the
+/// daemon directly (#15644). Sorted; symlinks are not followed. Empty where
+/// none ship.
+///
+/// # Errors
+/// A directory under the prompt directory could not be read.
+pub fn shipped_prompts(tree: &Path) -> Result<Vec<PathBuf>> {
+    let root = tree.join(prompt_calls::PROMPT_DIR);
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+        {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "md") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Unpack `<git_ref>:defaults` into `dest/defaults`.
 fn extract_defaults(repo_root: &Path, git_ref: &str, dest: &Path) -> Result<()> {
     let out = Command::new("git")
@@ -867,11 +947,9 @@ fn newest_tag_at_or_below(repo_root: &Path, version: Version) -> Result<String> 
 
 /// The version a daemon binary reports: `loom-daemon <version>…` on stdout.
 fn binary_version(bin: &Path) -> Option<Version> {
-    let out = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = crate::proc_exec::output(&mut cmd).ok()?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .find_map(Version::parse)

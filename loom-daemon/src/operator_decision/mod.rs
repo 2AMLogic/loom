@@ -29,8 +29,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod attest;
 pub mod cli;
 pub mod render;
+pub mod resolution;
+pub mod resolve;
 pub mod validate;
 
 #[cfg(test)]

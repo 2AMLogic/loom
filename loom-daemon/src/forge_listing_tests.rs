@@ -1,13 +1,13 @@
 //! Unit tests for [`crate::forge_listing`], extracted to a sibling file
-//! (#9251/#9252) so the production module stays under its file-size ratchet.
+//! (#9251/#9252) from the production module.
 
 use super::*;
 use crate::forge_etag_store::{
     cache_key, disk_cache_path, read_disk_entry, repo_scope, resolve_target,
 };
+use crate::test_git_helpers::run as git;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::Command;
 
 thread_local! {
     /// Test hook run by `list_issues_cached_once` between the request and the
@@ -471,23 +471,16 @@ esac
 /// `git init` + an `origin` remote pointing at `owner_repo`, so
 /// [`crate::credential_preflight::nwo_from_git_remote`] resolves it.
 fn init_git_repo_with_remote(dir: &Path, owner_repo: &str) {
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
+    git(dir, &["init", "-q"]);
+    git(
+        dir,
+        &[
             "remote",
             "add",
             "origin",
-            &format!("https://github.com/{owner_repo}.git")
-        ])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
+            &format!("https://github.com/{owner_repo}.git"),
+        ],
+    );
 }
 
 #[test]
@@ -786,9 +779,13 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     let script_dir = workspace_root.path().join(".loom/scripts/lib");
     std::fs::create_dir_all(&script_dir).unwrap();
     let app_script = script_dir.join("github-app-token.sh");
+    let mint_log = workspace_root.path().join("mint.log");
     std::fs::write(
         &app_script,
-        "#!/bin/sh\necho '{\"status\":\"ok\",\"token\":\"ghs_retry\",\"installation_id\":\"1\",\"app_id\":\"2\",\"expires_at\":\"2099-01-01T00:00:00Z\"}'\n",
+        format!(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{}'\necho '{{\"status\":\"ok\",\"token\":\"ghs_retry\",\"installation_id\":\"1\",\"app_id\":\"2\",\"expires_at\":\"2099-01-01T00:00:00Z\"}}'\n",
+            mint_log.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -801,24 +798,17 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     crate::credential_preflight::register_primary_workspace_root(workspace_root.path());
 
     let repo_root = tempfile::tempdir().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(repo_root.path())
-        .status()
-        .unwrap()
-        .success());
+    git(repo_root.path(), &["init", "-q"]);
     let owner_repo = format!("test-owner-{}/retry-repo", std::process::id());
-    assert!(Command::new("git")
-        .args([
+    git(
+        repo_root.path(),
+        &[
             "remote",
             "add",
             "origin",
-            &format!("https://github.com/{owner_repo}.git")
-        ])
-        .current_dir(repo_root.path())
-        .status()
-        .unwrap()
-        .success());
+            &format!("https://github.com/{owner_repo}.git"),
+        ],
+    );
 
     let calls_log = repo_root.path().join("calls.log");
     let fake_gh = repo_root.path().join("fake-gh-then-recovers.sh");
@@ -858,6 +848,52 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
         2,
         "exactly one retry after the forced refresh, never a loop: {calls:?}"
     );
+
+    // Pinned reads of the same registered root still recover in place. The
+    // owner registration established by the ordinary retry points at the
+    // same config file as an explicit refresh of that owner.
+    std::fs::write(&calls_log, "").unwrap();
+    let pin = resolve_target(Some(repo_root.path()), None);
+    let issues = list_issues_cached_all_for_target_as(
+        "t",
+        &fake_gh,
+        repo_root.path(),
+        &pin,
+        "loom:issue",
+        "open",
+    )
+    .expect("same-root pinned listing should retry once after refreshing");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(std::fs::read_to_string(&calls_log).unwrap().lines().count(), 2);
+    let prior_mints = std::fs::read_to_string(&mint_log).unwrap();
+    assert_eq!(prior_mints.lines().count(), 2);
+    assert!(prior_mints.lines().all(|mint| mint.contains(&owner_repo)));
+
+    std::fs::write(&calls_log, "").unwrap();
+    let root = repo_root.path().to_path_buf();
+    set_after_send_hook(Some(Box::new(move || {
+        git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/other-owner/retargeted",
+            ],
+        );
+    })));
+    let result = list_issues_cached_all_for_target_as(
+        "t",
+        &fake_gh,
+        repo_root.path(),
+        &pin,
+        "loom:issue",
+        "open",
+    );
+    set_after_send_hook(None);
+    assert!(result.unwrap_err().to_string().contains("HTTP 404"));
+    assert_eq!(std::fs::read_to_string(calls_log).unwrap().lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(mint_log).unwrap(), prior_mints);
 }
 
 // Resolved-identity key + disk persistence for the daemon cache (#9252) and
@@ -964,6 +1000,62 @@ fn the_paged_listing_reads_past_page_one_through_the_same_cache_entry() {
     assert!(!calls[1].contains("&page="), "{calls:?}");
     assert!(calls[1].contains(r#"If-None-Match: W/"p1""#), "{calls:?}");
     assert!(calls[2].contains(&format!("{plain}&page=2")), "{calls:?}");
+}
+
+#[test]
+fn a_pinned_listing_keeps_its_host_and_repo_after_a_mid_walk_retarget() {
+    crate::forge_repo_facts::set_test_enabled(true);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge-one.invalid/acme/pinned-listing",
+        ],
+    );
+    let pin = resolve_target(Some(root), None);
+    assert_eq!(pin.host.as_deref(), Some("forge-one.invalid"));
+    assert_eq!(pin.repo.as_deref(), Some("acme/pinned-listing"));
+    std::fs::write(root.join("p1.json"), page_json(1..101)).unwrap();
+    std::fs::write(root.join("pages.json"), page_json(101..106)).unwrap();
+    let gh = paging_stub(root);
+    let mut to_move = Some(root.to_path_buf());
+    set_after_send_hook(Some(Box::new(move || {
+        if let Some(root) = to_move.take() {
+            git(
+                &root,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://forge-two.invalid/other/retargeted",
+                ],
+            );
+        }
+    })));
+    let rows = list_issues_cached_all_for_target_as("t", &gh, root, &pin, "loom:triage", "open");
+    set_after_send_hook(None);
+    let updated = resolve_target(Some(root), None);
+    crate::forge_repo_facts::set_test_enabled(false);
+
+    assert_eq!(updated.host.as_deref(), Some("forge-two.invalid"));
+    assert_eq!(updated.repo.as_deref(), Some("other/retargeted"));
+    assert_eq!(rows.unwrap().len(), 105);
+    let calls = calls(root);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[1].contains("&page=2"), "{calls:?}");
+    assert!(calls[2].contains(r#"If-None-Match: W/"p1""#), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.contains("--hostname forge-one.invalid")
+                && call.contains("repos/acme/pinned-listing/issues?")),
+        "{calls:?}"
+    );
 }
 
 /// An incomplete walk is an error, never a partial set: a later page

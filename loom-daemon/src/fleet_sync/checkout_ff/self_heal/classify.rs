@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 
-use super::super::{git, Env};
-use super::managed;
+use super::super::{git, CheckoutState, Env};
+use super::{managed, Held};
 
 /// How old an operation or an `index.lock` must be before it is called stale.
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -63,6 +63,10 @@ pub(super) struct Plan {
     /// [`managed::detached_after`] (#11989): the repair puts it back on the
     /// branch.
     pub detached: bool,
+    /// `dirty` holds a change that is not Loom's, and the hold has stood long
+    /// enough to save it rather than keep it (#16000): a patch outside the
+    /// work tree is written before the stash.
+    pub rescue_dirty: bool,
 }
 
 #[derive(Debug)]
@@ -140,6 +144,46 @@ fn stale(touched: Option<SystemTime>, now: DateTime<Utc>) -> bool {
     now.signed_duration_since(then)
         .to_std()
         .is_ok_and(|age| age >= STALE_AFTER)
+}
+
+/// `touched` in whole minutes before `now`; a time in the future, or unknown,
+/// is 0.
+fn age_min(touched: Option<SystemTime>, now: DateTime<Utc>) -> u64 {
+    touched.map_or(0, |t| {
+        now.signed_duration_since(DateTime::<Utc>::from(t))
+            .num_minutes()
+            .max(0) as u64
+    })
+}
+
+/// The `index.lock` in `gd` a repair may remove (#16000): the path and its age
+/// in minutes, when it is empty and [`STALE_AFTER`] old — no live `git` holds
+/// it, and nothing else ever will. `Ok(None)`: there is none. `Err`: one is
+/// there that may be somebody's, young or not empty.
+fn stale_lock(gd: &Path, now: DateTime<Utc>) -> Result<Option<(PathBuf, u64)>, String> {
+    let path = gd.join("index.lock");
+    let Ok(meta) = path.metadata() else {
+        return Ok(None);
+    };
+    if meta.len() != 0 || !stale(meta.modified().ok(), now) {
+        return Err("index.lock is young or not empty".to_string());
+    }
+    Ok(Some((path, age_min(meta.modified().ok(), now))))
+}
+
+/// May a tracked change that is not Loom's be saved and moved (#16000)? Only
+/// once the hold in `state` — the one this checkout is reported in while that
+/// change is its blocker — has stood for [`super::escalate_after`], by the
+/// last pass's record. So nothing is saved on a first sight, after a restart,
+/// or on a hold that changed shape since the last pass.
+fn dirt_due(held: Held, state: CheckoutState, now: DateTime<Utc>) -> bool {
+    held.is_some_and(|(seen, since)| {
+        seen == state
+            && now
+                .signed_duration_since(since)
+                .to_std()
+                .is_ok_and(|stood| stood >= super::escalate_after())
+    })
 }
 
 /// The Loom-managed paths: `installed_files` of the install metadata at every
@@ -242,6 +286,8 @@ fn rebase_commits(gd: &Path) -> Result<Vec<String>, String> {
 
 /// Is a `git` process running with its working directory inside `root`?
 /// Fails closed: a process whose directory cannot be read counts as live.
+/// A zombie (`unreaped`) is skipped first: it matches `pgrep` and answers
+/// `kill(pid, 0)` but is not running anything (#13887).
 pub(super) fn live_git(root: &Path) -> bool {
     let Ok(out) = Command::new("pgrep").args(["-x", "git"]).output() else {
         return true;
@@ -255,15 +301,36 @@ pub(super) fn live_git(root: &Path) -> bool {
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .filter_map(|p| p.parse::<i32>().ok())
-        .any(|pid| match cwd_of(pid) {
-            Some(cwd) => cwd.starts_with(&root),
-            None => process_exists(pid),
+        .any(|pid| match unreaped(pid) {
+            Some(true) => false,
+            _ => match cwd_of(pid) {
+                Some(cwd) => cwd.starts_with(&root),
+                None => crate::sweep_registry::pid_signalable(pid),
+            },
         })
 }
 
-fn process_exists(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 }
+/// Is `pid` an exited process its parent has not reaped? Such a process is
+/// running nothing, yet it still matches `pgrep` and still answers
+/// `kill(pid, 0)`, and its working directory is gone, so the cwd check below
+/// cannot tell it from a live one (#13887). `Some(true)` when it is a
+/// zombie, `Some(false)` when it is alive or gone, `None` when the state
+/// cannot be read: the caller keeps its fail-closed fallback.
+fn unreaped(pid: i32) -> Option<bool> {
+    if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The process name sits in parens and may itself close with `)`;
+        // every field after it is numeric, so the state follows the last one.
+        let state = text.rsplit(')').next()?.trim_start().chars().next()?;
+        return Some(state == 'Z');
+    }
+    let out = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().starts_with('Z'))
 }
 
 fn cwd_of(pid: i32) -> Option<PathBuf> {
@@ -317,21 +384,32 @@ pub(super) struct Strand {
     pub from: Option<String>,
     /// HEAD, for the rescue ref and the log.
     pub head: String,
-    /// Commits on HEAD that are not on `origin/<branch>` (all of them a merged
-    /// pull request's).
+    /// Commits on HEAD that are not on `origin/<branch>` (all of them a pull
+    /// request's — open or merged, #14973).
     pub unique: usize,
+    /// Tracked paths with a change to save before the checkout moves (#16000).
+    pub dirty: Vec<String>,
+    /// A stale, empty `index.lock` to remove before the checkout, and its
+    /// age in minutes for the log (#16000).
+    pub lock: Option<(PathBuf, u64)>,
 }
 
 /// Is `root` stranded off `branch` with everything on its HEAD safe elsewhere?
 /// `Ok(None)`: HEAD is on `branch`. `Err(why)`: stranded, but not provably
 /// safe, or in doubt; the hold stays. Every doubt, including a failed forge
 /// lookup, is an `Err`.
+///
+/// Two things that used to be refusals are carried instead (#16000): an empty
+/// `index.lock` 30 minutes old, which `rehome` removes, and a tracked change
+/// on a hold that has stood for `escalate_after`, which it saves.
 pub(super) fn stranded(
     env: &Env<'_>,
     root: &Path,
     branch: &str,
     gd: &Path,
+    held: Held,
 ) -> Result<Option<Strand>, String> {
+    let now = (env.clock)();
     let current = git::current_branch(root, local(env))?;
     if current.as_deref() == Some(branch) {
         return Ok(None);
@@ -342,10 +420,13 @@ pub(super) fn stranded(
     {
         return Err("an operation is in progress".to_string());
     }
-    if gd.join("index.lock").exists() {
-        return Err("index.lock exists".to_string());
-    }
-    if !dirty_paths(env, root)?.is_empty() {
+    // Before the age check, so a young lock is named and not read past.
+    let lock = stale_lock(gd, now)?;
+    // A tracked change is a person's or an agent's work: the hold stays until
+    // it has stood long enough to save (#16000). Until then this is the cheap
+    // local refusal it always was, costing no forge lookup.
+    let dirty = dirty_paths(env, root)?;
+    if !dirty.is_empty() && !dirt_due(held, CheckoutState::WrongBranch, now) {
         return Err("the working tree has a tracked change".to_string());
     }
     let tracking = git::tracking(branch);
@@ -375,35 +456,44 @@ pub(super) fn stranded(
     if !old_enough {
         return Err("HEAD moved recently".to_string());
     }
-    if live_git(root) {
-        return Err("a git process is running in the repository".to_string());
-    }
     // Last, because it is the only forge read on this path (#13835): every
     // cheaper local check above has already agreed, so this lookup is the one
     // answer that can still change the outcome. Before the reorder a checkout
     // parked on an unmerged branch spent one `commits/<sha>/pulls` read per
-    // pass that a local refusal then threw away.
-    if unique > 0 && (env.pr_merged)(root, &head) != Some(true) {
+    // pass that a local refusal then threw away. It also covers a stale lock:
+    // a `git` alive in the repository may be the one that wrote it.
+    if live_git(root) {
+        return Err("a git process is running in the repository".to_string());
+    }
+    if unique > 0 && (env.pr_head)(root, &head) != Some(true) {
         return Err(format!(
-            "{unique} commit(s) are not on {tracking} and HEAD is not a merged pull request's head"
+            "{unique} commit(s) are not on {tracking} and HEAD is not a pull request's head"
         ));
     }
     Ok(Some(Strand {
         from: current,
         head,
         unique,
+        dirty,
+        lock,
     }))
 }
 
 /// Classify what blocks `root`'s fast-forward to `origin/<branch>`.
-pub(super) fn classify(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Verdict {
-    match classify_inner(env, root, branch, gd) {
+pub(super) fn classify(env: &Env<'_>, root: &Path, branch: &str, gd: &Path, held: Held) -> Verdict {
+    match classify_inner(env, root, branch, gd, held) {
         Ok(v) => v,
         Err(why) => Verdict::Leave(why),
     }
 }
 
-fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result<Verdict, String> {
+fn classify_inner(
+    env: &Env<'_>,
+    root: &Path,
+    branch: &str,
+    gd: &Path,
+    held: Held,
+) -> Result<Verdict, String> {
     let now = (env.clock)();
     let op =
         operation(gd).map_err(|()| "an operation this repair does not handle is in progress")?;
@@ -451,15 +541,21 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
         return Err(format!("{} local commits are more than are read", commits.len()));
     }
 
-    // Whose is it? Fail closed on the metadata.
+    // Whose is it? Fail closed on the metadata where a commit is judged: an
+    // unreadable one there leaves the checkout. A dirty path is not held to
+    // it (#16000) — nothing is then taken for Loom's, so every change is the
+    // rescue's, which saves it whatever it is.
     let revs = ["HEAD".to_string(), own_ref.clone(), tracking.clone()];
-    let listed = owned_paths(env, root, &revs)?;
+    let listed = owned_paths(env, root, &revs);
     let pins = managed::pins(root);
     // `rev` is the commit the path was changed in; `None` is the working tree.
     // A skill the payload ships is the resync's only while it carries the
     // generation marker (`resync_agent_skills`); a consumer's own, or one
     // detached from generation by stripping it, is not.
     let owned = |rev: Option<&str>, p: &str| {
+        let Some(listed) = listed.as_ref().ok() else {
+            return false;
+        };
         if listed.contains(p) {
             return true;
         }
@@ -510,6 +606,11 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
         let brought = read(env, root, &["rev-list", "HEAD..MERGE_HEAD", "--not", &tracking])?;
         judged.extend(brought.lines().map(str::to_string));
     }
+    if !judged.is_empty() {
+        if let Err(why) = &listed {
+            return Err(why.clone());
+        }
+    }
     for sha in &judged {
         if let Some(path) = commit_paths(env, root, sha)?
             .into_iter()
@@ -518,7 +619,18 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
             return Err(format!("commit {sha} changes `{path}`, which Loom does not manage"));
         }
     }
-    if let Some(path) = dirty.iter().find(|p| !owned(None, p)) {
+    // A tracked change that is not Loom's is a person's or an agent's work,
+    // and holds the checkout like any other. Once the hold has stood for
+    // `escalate_after` it is saved rather than kept (#16000): the repair
+    // writes a patch outside the work tree and stashes before it resets. Not
+    // during an operation, whose abort would discard what the stash step
+    // skips, and not where the dirt blocks nothing.
+    let foreign = dirty.iter().find(|p| !owned(None, p));
+    let rescue_dirty = foreign.is_some()
+        && op.is_none()
+        && blocking_dirt
+        && dirt_due(held, CheckoutState::Dirty, now);
+    if let Some(path) = foreign.filter(|_| !rescue_dirty) {
         return Err(format!("`{path}` has an uncommitted change and Loom does not manage it"));
     }
 
@@ -556,7 +668,8 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
             return Err("HEAD is detached and moved recently".to_string());
         }
     }
-    if (op.is_some() || lock.is_some() || reattach) && live_git(root) {
+    // A rescue stashes under nobody's eyes, so it too waits for a quiet tree.
+    if (op.is_some() || lock.is_some() || reattach || rescue_dirty) && live_git(root) {
         return Err("a git process is running in the repository".to_string());
     }
     if let Some(path) = untracked_in_the_way(env, root, branch)? {
@@ -565,12 +678,8 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
 
     let lock_age_min = lock
         .as_ref()
-        .and_then(|l| l.metadata().ok()?.modified().ok())
-        .map_or(0, |t| {
-            now.signed_duration_since(DateTime::<Utc>::from(t))
-                .num_minutes()
-                .max(0) as u64
-        });
+        .and_then(|l| l.metadata().ok())
+        .map_or(0, |m| age_min(m.modified().ok(), now));
     let head = read(env, root, &["rev-parse", "HEAD"])?;
     let tip = read(env, root, &["rev-parse", "--verify", "--quiet", &own_ref]).unwrap_or_default();
     Ok(Verdict::Repair(Plan {
@@ -582,5 +691,39 @@ fn classify_inner(env: &Env<'_>, root: &Path, branch: &str, gd: &Path) -> Result
         dirty,
         branch_differs: !tip.is_empty() && tip != head,
         detached: reattach,
+        rescue_dirty,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #13887: a zombie (exited, not yet reaped) still matches
+    /// `pgrep -x git` and still answers `kill(pid, 0)`, but nothing is
+    /// running in it: its working directory died with it. One dropped
+    /// `Child` anywhere on the host — on the nightly run, another test's —
+    /// must not hold every checkout's self-heal.
+    #[test]
+    fn a_zombie_git_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("git")
+            .args(["hash-object", "/dev/null"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let mut zombied = false;
+        for _ in 0..100 {
+            if unreaped(child.id() as i32) == Some(true) {
+                zombied = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(zombied, "the child never exited unreaped");
+        assert!(!live_git(dir.path()), "a zombie is not a running git");
+        child.wait().unwrap();
+    }
 }

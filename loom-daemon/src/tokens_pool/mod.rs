@@ -69,12 +69,17 @@ pub mod allowlist;
 pub mod bad_tokens;
 pub mod bootstrap;
 pub mod check;
+pub mod claude_seat;
 pub mod codex_check;
+#[cfg(test)]
+pub(crate) mod codex_home_env;
 pub mod codex_hooks;
 pub mod codex_probe;
 pub mod codex_reset;
+pub mod codex_reset_credit;
 pub mod docker_cli;
 pub mod failure_counts;
+pub mod fleet_probe;
 pub mod health;
 pub mod locking;
 pub mod monitor;
@@ -83,6 +88,9 @@ pub mod monitor_db;
 pub mod monitor_dir;
 pub mod monitor_ranking_json;
 pub mod monitor_stale;
+#[cfg(test)]
+pub(crate) mod opencode_db_env;
+pub mod opencode_seat;
 pub mod operator_interrupt;
 pub mod paths;
 pub mod private_workspace;
@@ -96,12 +104,15 @@ pub mod ranking_weekly;
 pub mod rng;
 pub mod rotation;
 pub mod round_summary;
+pub mod sandbox_seat_hold;
+pub(super) mod seat;
 pub mod select;
 pub mod session_dispatch_lock;
 pub mod session_drift_removal;
 pub mod session_drift_report;
 pub mod session_hold;
 pub mod session_hold_roots;
+pub mod session_image;
 pub mod session_lifecycle;
 pub mod session_mount_gate;
 pub mod session_seats;
@@ -115,11 +126,11 @@ pub use account_registry::{
 pub use health::{
     account_health, clear_reauth, health_snapshot, provider_capacity_at, record_availability_at,
     record_probe_at, record_terminal, record_terminal_for_class_at,
-    record_terminal_for_class_with_reset_at, record_terminal_for_model,
-    record_terminal_for_model_at, record_terminal_for_model_with_reset, select_healthy_at,
-    select_healthy_for_class_at, select_healthy_for_model_at, AccountHealth, AvailabilityEffect,
-    AvailabilityOutcome, HealthReason, NoHealthyAccountError, ProbeEffect, ProbeOutcome,
-    ProviderCapacity, TerminalClassification,
+    record_terminal_for_class_with_reset_at, record_terminal_for_model_at,
+    record_terminal_for_model_with_reset, select_healthy_at, select_healthy_for_class_at,
+    select_healthy_for_model_at, AccountHealth, AvailabilityEffect, AvailabilityOutcome,
+    HealthReason, NoHealthyAccountError, ProbeEffect, ProbeOutcome, ProviderCapacity,
+    TerminalClassification,
 };
 pub use select::{EmptyTokenPoolError, SelectedToken, EX_CONFIG};
 

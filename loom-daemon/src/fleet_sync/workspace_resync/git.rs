@@ -1,7 +1,8 @@
 //! The git half of the workspace resync (#10718): everything it runs in a
 //! registered workspace's clone. Reads go through the clone's object store
 //! and remote-tracking refs; the only writes are a `fetch` of the default
-//! branch (when its head moved), a throwaway detached worktree under
+//! branch (when its head moved) or of the retained resync branch (to read
+//! what it contains), a throwaway detached worktree under
 //! `.loom/worktrees/`, and a push that is never forced. The operator's
 //! checkout (its index, working tree and `FETCH_HEAD`) is not touched by
 //! anything here.
@@ -19,6 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::fleet_sync::git_spawn_log::{memory_config_for, run_logged};
+use crate::init::payload::linked_roots::LinkSeen;
 use crate::install_compat::INSTALL_METADATA_PATH;
 use crate::proc_exec::Completion;
 
@@ -293,6 +295,25 @@ pub(super) fn fetch(root: &Path, branch: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("origin/{branch} is missing after a successful fetch"))
 }
 
+/// Whether `commit` is `head` or one of its ancestors. Local: both must be
+/// in the clone's object store, so a commit the remote retains is [`fetch`]ed
+/// first.
+///
+/// # Errors
+///
+/// git could not run, or a name is not a commit in the clone.
+pub(super) fn is_ancestor(root: &Path, commit: &str, head: &str) -> Result<bool> {
+    let out = run(root, root, &["merge-base", "--is-ancestor", "--", commit, head], QUICK)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base --is-ancestor failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 /// A daemon resync commit found on the default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PastResync {
@@ -470,6 +491,52 @@ fn linked_surface(root: &Path, commit: &str, surface: &str) -> Result<Option<Lin
         }));
     }
     Ok(None)
+}
+
+/// What `commit` records at `rel`, for a linked consumer's `links`
+/// (#16392): the tree's own entry, so a link that is a real directory, a
+/// file or missing is told apart from a symlink, and a symlink's target is
+/// read as committed. Whether it dangles is asked of this host, where the
+/// target's absolute path resolves.
+///
+/// # Errors
+/// `git` cannot run, times out, or fails.
+pub(super) fn link_seen(root: &Path, commit: &str, rel: &str) -> Result<LinkSeen> {
+    let listing = run(root, root, &["ls-tree", commit, "--", rel], QUICK)?;
+    if !listing.status.success() {
+        bail!(
+            "git ls-tree {commit} -- {rel} failed: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        );
+    }
+    let line = String::from_utf8_lossy(&listing.stdout);
+    let line = line.lines().next().unwrap_or_default();
+    // `<mode> <type> <sha>\t<path>`. The pathspec is the link itself, so a
+    // directory lists as one entry too, never its children.
+    let Some((head, path)) = line.split_once('\t') else {
+        return Ok(LinkSeen::Missing);
+    };
+    if path != rel {
+        return Ok(LinkSeen::Missing);
+    }
+    match head.split(' ').next().unwrap_or_default() {
+        "120000" => {
+            let blob = run(root, root, &["cat-file", "-p", &format!("{commit}:{rel}")], QUICK)?;
+            if !blob.status.success() {
+                bail!(
+                    "git cat-file {commit}:{rel} failed: {}",
+                    String::from_utf8_lossy(&blob.stderr).trim()
+                );
+            }
+            let target = String::from_utf8_lossy(&blob.stdout).trim_end().to_string();
+            Ok(LinkSeen::Symlink {
+                dangling: target.starts_with('/') && !Path::new(&target).exists(),
+                target,
+            })
+        }
+        "040000" => Ok(LinkSeen::Dir),
+        _ => Ok(LinkSeen::File),
+    }
 }
 
 /// The subset of `paths` the workspace's ignore rules exclude. A file the
@@ -666,6 +733,33 @@ mod fetch_headroom_tests {
         // Above the floor git really runs (and, in a non-repo, fails).
         let err = with_free_gb(10_000, || fetch(tmp.path(), "main")).unwrap_err();
         assert!(!format!("{err:#}").contains("skipped git fetch"), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod is_ancestor_tests {
+    use super::*;
+    use crate::test_git_helpers::run as git;
+
+    #[test]
+    fn a_commit_is_an_ancestor_of_itself_and_of_its_descendants_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "--quiet", "-b", "main"]);
+        git(&root, &["commit", "--quiet", "--allow-empty", "-m", "a"]);
+        let a = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["commit", "--quiet", "--allow-empty", "-m", "b"]);
+        let b = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--quiet", "-b", "side", &a]);
+        git(&root, &["commit", "--quiet", "--allow-empty", "-m", "s"]);
+        let s = git(&root, &["rev-parse", "HEAD"]);
+
+        assert!(is_ancestor(&root, &a, &b).unwrap());
+        assert!(is_ancestor(&root, &b, &b).unwrap(), "of itself");
+        assert!(!is_ancestor(&root, &b, &a).unwrap());
+        assert!(!is_ancestor(&root, &s, &b).unwrap(), "a side branch");
+        assert!(is_ancestor(&root, &"0".repeat(40), &a).is_err(), "not a commit in the clone");
     }
 }
 

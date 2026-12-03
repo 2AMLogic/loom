@@ -46,7 +46,7 @@ impl SweepRegistry {
     // Stacked-PR block-the-subtree (issue #3729, v1 item 4)
     // ------------------------------------------------------------------------
 
-    /// Return the issue numbers of every still-live (`Running`/`Pending`)
+    /// Return the issue numbers of every still-live (`Running`)
     /// sweep whose `depends_on` names `parent`. Terminal children are
     /// excluded — they no longer need blocking. Because `depends_on` is a
     /// single optional parent, this only ever returns the *direct* children
@@ -56,8 +56,7 @@ impl SweepRegistry {
         self.entries
             .values()
             .filter(|info| {
-                matches!(info.state, SweepState::Running | SweepState::Pending)
-                    && info.depends_on == Some(parent)
+                matches!(info.state, SweepState::Running) && info.depends_on == Some(parent)
             })
             .filter_map(|info| match &info.kind {
                 SweepKind::Issue(n) => Some(*n),
@@ -240,24 +239,13 @@ mod tests {
             registry.entries.insert(
                 sid.to_string(),
                 SweepInfo {
-                    pgid: None,
-                    sweep_id: sid.to_string(),
-                    kind: SweepKind::Issue(issue),
-                    pid: 2_147_483_640,
-                    token_name: "unknown".into(),
-                    runtime: "unknown".into(),
-                    runtime_source: None,
-                    log_path: registry.compute_log_path(issue),
-                    idempotency_key: None,
-                    started_at: Utc::now(),
-                    state: SweepState::Running,
-                    latest_phase: None,
-                    pr_number: None,
-                    model: None,
-                    effort: None,
                     depends_on: dep,
-                    repo: None,
-                    overflow: false,
+                    ..SweepInfo::test_fixture(
+                        sid.to_string(),
+                        SweepKind::Issue(issue),
+                        2_147_483_640,
+                        registry.compute_log_path(issue),
+                    )
                 },
             );
         }
@@ -288,24 +276,14 @@ mod tests {
 
         fn mk(issue: u32, dep: Option<u32>, state: SweepState) -> SweepInfo {
             SweepInfo {
-                pgid: None,
-                sweep_id: format!("s{issue}"),
-                kind: SweepKind::Issue(issue),
-                pid: 2_147_483_640,
-                token_name: "unknown".into(),
-                runtime: "unknown".into(),
-                runtime_source: None,
-                log_path: PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
-                idempotency_key: None,
-                started_at: Utc::now(),
                 state,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
                 depends_on: dep,
-                repo: None,
-                overflow: false,
+                ..SweepInfo::test_fixture(
+                    format!("s{issue}"),
+                    SweepKind::Issue(issue),
+                    2_147_483_640,
+                    PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
+                )
             }
         }
         registry

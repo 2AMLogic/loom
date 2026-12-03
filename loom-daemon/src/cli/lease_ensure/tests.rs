@@ -8,8 +8,9 @@
 //! test that does not observe the argv observes nothing.
 
 use super::*;
+use crate::exec_test_support::{reset_refused_execs, take_refused_execs, write_executable};
+use crate::worktree_ops::gh::OpenPrProbe;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -64,11 +65,6 @@ echo "$loop_pid"
 /// fixture's session identity is unreadable and publish keeps its own id.
 const NO_SUCH_PID: u32 = 4_999_999;
 
-fn write_script(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// A temp checkout that `resolve_repo_root` accepts: a `.git` directory and a
 /// `.loom/` directory, with both lease scripts in place.
 fn checkout(publish: &str, renew: &str) -> TempDir {
@@ -76,8 +72,8 @@ fn checkout(publish: &str, renew: &str) -> TempDir {
     fs::create_dir_all(dir.path().join(".git")).unwrap();
     let scripts = dir.path().join(".loom").join("scripts");
     fs::create_dir_all(&scripts).unwrap();
-    write_script(&scripts.join("sweep-lease-publish.sh"), publish);
-    write_script(&scripts.join("sweep-lease-renew.sh"), renew);
+    write_executable(&scripts.join("sweep-lease-publish.sh"), publish);
+    write_executable(&scripts.join("sweep-lease-renew.sh"), renew);
     dir
 }
 
@@ -297,12 +293,26 @@ fn starting_renewal_returns_before_the_detached_loop_exits() {
     );
 }
 
-/// A renew fake that records which fds above 2 it was handed. It probes each
-/// number with `-e /dev/fd/N` rather than globbing `/dev/fd`, because the glob
-/// opens a directory fd of its own (typically 3) and would report it.
+/// A renew fake that reports exactly the fds above 2 it was handed, one number
+/// per line in `renew-fds`. It probes each number with `-e /dev/fd/N` rather
+/// than globbing `/dev/fd`, because the glob opens a directory fd of its own
+/// and would report it.
+///
+/// Nothing here may be an fd the shell opens for itself, because the test
+/// compares bare numbers against the report: a script-reading bash keeps its
+/// script open on fd 255, and a redirected compound command makes it save
+/// stdout on fd 10. With the report written by `for ...; done > renew-fds`, a
+/// test process whose pipe happened to be allocated on fd 10 failed on bash's
+/// own saved stdout, not on an inherited fd (#15635: in all three captured
+/// failures the two pipes' `/proc/<pid>/fd/N` inodes differed). Hence `exec
+/// bash -c` (no script fd) and `exec > renew-fds` before the loop (no saved
+/// stdout).
 const RENEW_RECORDS_FDS: &str = r#"#!/usr/bin/env bash
-for ((f = 3; f < 1024; f++)); do [[ -e /dev/fd/$f ]] && echo "$f"; done > renew-fds
-echo 424242
+exec bash -c '
+    exec > renew-fds
+    for ((f = 3; f < 1024; f++)); do [[ -e /dev/fd/$f ]] && echo "$f"; done
+    exit 0
+'
 "#;
 
 /// #10203: `worktree.sh` calls `lease ensure` with its caller's stdout on fd 3,
@@ -317,7 +327,7 @@ fn the_renewal_script_inherits_no_fd_from_the_caller() {
     let dir = checkout(PUBLISH_OK, RENEW_RECORDS_FDS);
 
     let outcome = args(&dir).ensure(&in_session());
-    assert!(matches!(outcome, Outcome::Renewing { .. }));
+    assert!(matches!(outcome, Outcome::Renewing { .. }), "{outcome:?}");
 
     let seen = argv(&dir, "renew-fds").expect("the fake renew script ran");
     for fd in pipe_fds {
@@ -434,8 +444,24 @@ impl FakeTime {
 }
 
 fn run_loop(a: &LeaseEnsureArgs, alive: impl FnMut() -> bool) -> (deferred::DeferredEnd, FakeTime) {
+    run_loop_with_probe(a, alive, |_, _| OpenPrProbe::NoneOpen)
+}
+
+fn run_loop_with_probe(
+    a: &LeaseEnsureArgs,
+    alive: impl FnMut() -> bool,
+    mut probe: impl FnMut(&FakeTime, u64) -> OpenPrProbe,
+) -> (deferred::DeferredEnd, FakeTime) {
     let t = FakeTime::new();
-    let end = deferred::retry_loop(a, &in_session(), || t.elapsed(), |s| t.sleep(s), alive, |_| {});
+    let end = deferred::retry_loop(
+        a,
+        &in_session(),
+        || t.elapsed(),
+        |s| t.sleep(s),
+        alive,
+        |remaining| Ok(probe(&t, remaining)),
+        |_| {},
+    );
     (end, t)
 }
 
@@ -481,19 +507,123 @@ fn a_deferred_publisher_publishes_once_the_peer_lease_ages_out() {
     );
 }
 
+#[test]
+fn a_terminal_prerequisite_never_falls_through_to_publish() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let missing = Outcome::ScriptsMissing(dir.path().to_path_buf());
+    let time = FakeTime::new();
+    let end = deferred::retry_loop(
+        &args(&dir),
+        &in_session(),
+        || time.elapsed(),
+        |s| time.sleep(s),
+        || true,
+        |_| Err(missing.clone()),
+        |_| {},
+    );
+    assert_eq!(end, deferred::DeferredEnd::Settled(missing));
+    assert_eq!(argv(&dir, "publish-argv"), None);
+    assert_eq!(argv(&dir, "renew-argv"), None);
+}
+
+#[test]
+fn a_late_linked_pr_ends_the_retry_before_publication_or_renewal() {
+    let dir = checkout(PUBLISH_DECLINES_TWICE, RENEW_OK);
+    let a = args(&dir);
+    assert_eq!(a.ensure(&in_session()), Outcome::PublishDeclined(Some(4)));
+    let (end, t) = run_loop_with_probe(&a, || true, |_, _| OpenPrProbe::Open(79));
+    assert_eq!(end, deferred::DeferredEnd::LinkedPr(79));
+    assert!(end.describe(a.issue).contains("linked PR #79"));
+    assert_eq!(*t.sleeps.borrow(), vec![60]);
+    assert_eq!(attempts(&dir), 1);
+    assert_eq!(argv(&dir, "renew-argv"), None);
+}
+
+#[test]
+fn indeterminate_wake_does_not_publish_but_later_absence_can_settle() {
+    let dir = checkout(PUBLISH_DECLINES_TWICE, RENEW_OK);
+    let a = args(&dir);
+    assert_eq!(a.ensure(&in_session()), Outcome::PublishDeclined(Some(4)));
+    let (end, t) = run_loop_with_probe(
+        &a,
+        || true,
+        |time, _| match time.elapsed() {
+            60 => OpenPrProbe::ProbeFailed,
+            120 => {
+                assert_eq!(attempts(&dir), 1);
+                assert_eq!(argv(&dir, "renew-argv"), None);
+                OpenPrProbe::NoneOpen
+            }
+            _ => OpenPrProbe::NoneOpen,
+        },
+    );
+    assert!(matches!(end, deferred::DeferredEnd::Settled(Outcome::Renewing { .. })));
+    assert_eq!(attempts(&dir), 3);
+    assert_eq!(*t.sleeps.borrow(), vec![60, 60, 60]);
+}
+
+#[test]
+fn indeterminate_probe_and_in_flight_session_or_cap_end_cannot_publish() {
+    for (expected, cap, dies) in [
+        (deferred::DeferredEnd::CapReached, 180, false),
+        (deferred::DeferredEnd::CapReached, 61, false),
+        (deferred::DeferredEnd::SessionEnded, 180, true),
+    ] {
+        let dir = checkout(PUBLISH_DECLINES_TWICE, RENEW_OK);
+        let a = LeaseEnsureArgs {
+            max_age: cap,
+            ..args(&dir)
+        };
+        let alive = std::cell::Cell::new(true);
+        let (end, _) = run_loop_with_probe(
+            &a,
+            || alive.get(),
+            |t, _| {
+                if cap == 61 {
+                    t.now.set(61);
+                    return OpenPrProbe::NoneOpen;
+                }
+                if dies {
+                    alive.set(false);
+                    return OpenPrProbe::NoneOpen;
+                }
+                OpenPrProbe::ProbeFailed
+            },
+        );
+        assert_eq!(end, expected);
+        assert_eq!(attempts(&dir), 0);
+        assert_eq!(argv(&dir, "renew-argv"), None);
+    }
+}
+
+#[test]
+fn the_renewer_inherits_only_the_time_left_after_a_probe() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let a = args(&dir);
+    let (end, _) = run_loop_with_probe(
+        &a,
+        || true,
+        |t, remaining| {
+            assert_eq!(remaining, DEFAULT_MAX_AGE_SECS - 60);
+            t.now.set(80);
+            OpenPrProbe::NoneOpen
+        },
+    );
+    assert!(matches!(end, deferred::DeferredEnd::Settled(Outcome::Renewing { .. })));
+    assert!(argv(&dir, "renew-argv")
+        .unwrap()
+        .contains(&format!("--max-age {}", DEFAULT_MAX_AGE_SECS - 80)));
+}
+
 /// A dead session stops the publisher before another attempt: it must never
 /// publish a lease for a claim nobody is working.
 #[test]
 fn a_deferred_publisher_stops_when_the_session_dies() {
-    let dir = checkout(PUBLISH_PEER_HOLDS, RENEW_OK);
-    let mut calls = 0;
-    let (end, _) = run_loop(&args(&dir), || {
-        calls += 1;
-        calls < 2
-    });
+    let dir = checkout(PUBLISH_DECLINES_TWICE, RENEW_OK);
+    let (end, _) = run_loop(&args(&dir), || attempts(&dir) == 0);
 
     assert_eq!(end, deferred::DeferredEnd::SessionEnded);
-    assert!(argv(&dir, "publish-argv").is_some(), "one attempt while alive");
+    assert_eq!(attempts(&dir), 1, "one attempt while alive");
     assert!(argv(&dir, "renew-argv").is_none());
 }
 
@@ -538,6 +668,7 @@ fn a_deferred_publisher_backs_off_once_the_peer_is_provably_live() {
         || t.elapsed(),
         |s| t.sleep(s),
         || t.elapsed() < ttl + 1_000,
+        |_| Ok(OpenPrProbe::NoneOpen),
         |_| {},
     );
 
@@ -576,10 +707,10 @@ fn the_deferred_lock_admits_a_single_owner() {
     let held = deferred::try_lock(&lock).expect("first owner takes it");
     assert!(deferred::try_lock(&lock).is_none(), "second owner refused");
     drop(held);
-    // A flock belongs to the open file description. A concurrent fork from
-    // another test thread can briefly hold a duplicate until it execs, so
-    // poll rather than assert once (#11544).
-    assert!(eventually(10, || deferred::try_lock(&lock).is_some()), "released on drop");
+    // `FileLock`'s `Drop` issues `LOCK_UN` on the open file description, so a
+    // duplicate held by a concurrently forked child cannot delay the release
+    // (#11544, #15620). Assert once; no retry.
+    assert!(deferred::try_lock(&lock).is_some(), "released on drop");
 }
 
 /// Exit 4 (a peer's lease is fresh) until the test drops `peer-expired`, then
@@ -641,7 +772,9 @@ fn a_dead_owners_lock_never_orphans_another_sessions_declined_publish() {
             workspace: args.workspace.clone(),
             ..*args
         };
-        let handle = std::thread::spawn(move || deferred::run_with(&args, &in_session(), poll));
+        let handle = std::thread::spawn(move || {
+            deferred::run_with(&args, &in_session(), poll, |_, _| OpenPrProbe::NoneOpen)
+        });
         Ok::<_, std::io::Error>(handle)
     };
 
@@ -724,7 +857,9 @@ fn a_waiting_publisher_ends_with_its_own_session_while_the_owner_lives() {
         ..args(&dir)
     };
     let waiter = std::thread::spawn(move || {
-        deferred::run_with(&a, &in_session(), std::time::Duration::from_millis(50))
+        deferred::run_with(&a, &in_session(), std::time::Duration::from_millis(50), |_, _| {
+            OpenPrProbe::NoneOpen
+        })
     });
     std::thread::sleep(std::time::Duration::from_millis(300));
     session.kill().unwrap();
@@ -770,9 +905,17 @@ fn a_live_session_publishes_under_the_same_identity_every_time() {
     let mut a = args(&dir);
     a.watch_pid = std::process::id();
 
-    a.ensure(&in_session());
+    let first_outcome = a.ensure(&in_session());
+    assert!(
+        matches!(first_outcome, Outcome::Renewing { .. }),
+        "first ensure: {first_outcome:?}"
+    );
     let first = argv(&dir, "publish-argv").unwrap();
-    a.ensure(&in_session());
+    let second_outcome = a.ensure(&in_session());
+    assert!(
+        matches!(second_outcome, Outcome::Renewing { .. }),
+        "second ensure: {second_outcome:?}"
+    );
     let second = argv(&dir, "publish-argv").unwrap();
 
     assert!(first.contains("--sweep-id sweep-insession-s"), "{first}");
@@ -790,8 +933,49 @@ fn a_sweep_run_id_keeps_publish_on_its_own_identity() {
         ..in_session()
     };
 
-    a.ensure(&env);
+    let outcome = a.ensure(&env);
+    assert!(matches!(outcome, Outcome::Renewing { .. }), "{outcome:?}");
     assert_eq!(argv(&dir, "publish-argv").unwrap().trim(), "publish 8193");
+}
+
+/// #15013's window at `lease ensure`'s own spawn. Under plain `cargo test` a
+/// sibling test thread's `fork` briefly holds a copy of the write fd
+/// `write_executable` opened, and the kernel refuses to exec the publish
+/// script with `ETXTBSY` until that copy's `execve` closes it — which surfaced
+/// as a missing `publish-argv` (#15635: `PublishUnavailable("Text file busy")`
+/// in both captured failures). Holding the script open for writing stands in
+/// for that copy; `ensure()` must wait it out, not report the lease lost.
+#[test]
+fn a_publish_script_a_sibling_is_still_writing_is_waited_for() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(".loom/scripts/sweep-lease-publish.sh"))
+        .unwrap();
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(writer);
+    });
+
+    reset_refused_execs();
+    let outcome = args(&dir).ensure(&in_session());
+    let waited = started.elapsed();
+    releaser.join().unwrap();
+
+    assert!(
+        take_refused_execs() >= 1,
+        "the publish script was never refused, so no wait was exercised"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(30),
+        "the script ran before its writer closed: {waited:?}"
+    );
+    assert!(
+        matches!(&outcome, Outcome::Renewing { loop_pid: Some(pid), .. } if pid == "424242"),
+        "the waited-for script must run exactly once: {outcome:?}"
+    );
+    assert_eq!(argv(&dir, "publish-argv").unwrap(), "publish 8193\n");
 }
 
 fn lease_row(host: &str, sweep: &str, age_secs: i64) -> crate::cli::lease_co_occupancy::LeaseRow {
@@ -881,4 +1065,32 @@ fn the_reuse_decision_follows_the_lease_ttl_env() {
         assert_eq!(reuse_ttl(), chrono::Duration::minutes(15), "{bad:?} falls back");
     }
     std::env::remove_var(env_var);
+}
+
+// #14100: the detached deferred publisher is a long-lived `loom-daemon` child;
+// its pid must be matchable to a kernel OOM line. Start line only: the parent
+// returns at once, so there is deliberately no exit/`abandoned` line.
+#[test]
+fn spawning_the_deferred_publisher_logs_a_self_spawn_start_line_only() {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "exit 0"]).env("SECRET_TOKEN", "hunter2");
+    let mut pid = None;
+    let logs = crate::test_log_capture::capture_logs(|| {
+        pid = Some(deferred::spawn_detached(cmd).expect("spawns"));
+    });
+    let pid = pid.unwrap();
+    let starts: Vec<_> = logs
+        .iter()
+        .filter(|(_, m)| m.contains("site=lease_ensure_deferred"))
+        .collect();
+    assert_eq!(starts.len(), 1, "{logs:?}");
+    assert!(
+        starts[0]
+            .1
+            .starts_with(&format!("self_spawn start pid={pid} ")),
+        "{}",
+        starts[0].1
+    );
+    assert!(!starts[0].1.contains("hunter2"), "{}", starts[0].1);
+    assert!(!logs.iter().any(|(_, m)| m.starts_with("self_spawn exit")), "{logs:?}");
 }

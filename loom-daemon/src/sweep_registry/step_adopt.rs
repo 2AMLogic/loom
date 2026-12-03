@@ -36,7 +36,6 @@ impl SweepRegistry {
         sweep_id: &str,
         started_at: DateTime<Utc>,
     ) {
-        self.publish_step_claim(peer_claims::ClaimKind::Retract, item, role);
         // The step's end, as the reaper runs it for a step it saw die
         // (#11906): its listed leases reaped (a Judge's no-verdict record
         // included, and the lease file removed), its capture emitted.
@@ -52,7 +51,7 @@ impl SweepRegistry {
             );
             return;
         }
-        match self.restore_step_claim(item, role, sweep_id) {
+        match self.restore_step_claim(item, role, sweep_id, started_at) {
             Ok(release) => log::info!(
                 "reconstruct: {role} step {sweep_id} on #{item} died while no daemon ran — \
                  claim release: {release:?} (#11898)"
@@ -158,7 +157,6 @@ impl SweepRegistry {
                     effort: owner.effort.clone(),
                     depends_on: None,
                     repo: Some(self.config.workspace_root.display().to_string()),
-                    overflow: owner.overflow,
                 },
             );
             crate::observability::lifecycle::execution_adopted(

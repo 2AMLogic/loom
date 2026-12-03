@@ -478,13 +478,14 @@ mod tests {
         assert!(doctor.contains(r#"PUSH_LEASE_SHA="${PUSH_LEASE_SHA:-${CLAIM_HEAD_SHA:?}}""#));
         let re_pin = "{ PUSH_LEASE_SHA=$(git rev-parse HEAD); PUSH_LEASE_OK=$PUSH_LEASE_SHA; CLAIM_HEAD_SHA=$PUSH_LEASE_SHA; }";
         assert!(doctor.matches(re_pin).count() >= 2, "both rewrite recipes re-pin");
-        // Every fenced block that rebases onto main and pushes a pinned lease
-        // checks ancestry first — except the one that pins `git rev-parse HEAD`
-        // right before the rebase, where the check is a tautology.
+        // Every fenced block that updates the branch onto the PR base through
+        // `branch-update apply` (#15913) and pushes a pinned lease checks the
+        // verified pin first — except the one that pins `git rev-parse HEAD`
+        // right before the update, where the check is a tautology.
         let mut guarded = 0;
         for block in doctor.split("```").skip(1).step_by(2) {
-            let (Some(rebase), true) =
-                (block.find("git rebase origin/main"), block.contains("--force-with-lease=\"$"))
+            let (Some(update), true) =
+                (block.find("branch-update apply"), block.contains("--force-with-lease=\"$"))
             else {
                 continue;
             };
@@ -493,12 +494,13 @@ mod tests {
             }
             // Step 9's block only *asserts* the pin was verified at setup (an
             // ancestry check there rejects every amend); the conflicts recipe
-            // may verify inline. Either way it precedes the rebase.
+            // may verify inline. Either way it precedes the update, which may
+            // rebase.
             let verified = r#"[ "${PUSH_LEASE_OK:-}" = "$PUSH_LEASE_SHA" ]"#;
             let at = block
                 .find(verified)
-                .expect("pinned rebase recipe lacks the verified-pin check");
-            assert!(at < rebase, "the verified-pin check must run BEFORE the rebase");
+                .expect("pinned update recipe lacks the verified-pin check");
+            assert!(at < update, "the verified-pin check must run BEFORE the update");
             guarded += 1;
         }
         assert!(guarded >= 2, "found {guarded} guarded recipes, expected >= 2");
@@ -531,12 +533,12 @@ mod tests {
         let pin = step9
             .find("Pin the lease")
             .expect("step 9 names Pin the lease");
-        let main = step9
-            .find("origin/main")
-            .expect("step 9 names the #7668 rebase");
-        assert!(pin < main, "step 9 must send the Doctor to Pin the lease before any rebase");
+        let base = step9
+            .find("PR's verified base")
+            .expect("step 9 names the #7668 base update");
+        assert!(pin < base, "step 9 must send the Doctor to Pin the lease before any rebase");
         for line in step9.lines() {
-            if line.contains("origin/main") {
+            if line.contains("git fetch") || line.contains("git rebase origin/") {
                 assert!(line.contains("Pin the lease"), "standalone rebase in step 9: {line}");
             }
             if line.contains("PR Has Merge Conflicts") {
@@ -571,21 +573,56 @@ mod tests {
     }
 
     /// A `PATH` whose `loom-daemon` answers `branch-update strategy` with
-    /// `mode` (#10771). These flows exercise the rebase path's pinned lease;
-    /// the merge path, run against the real binary, is in
-    /// `tests/branch_update_cli.rs`.
+    /// `mode` (#10771), and `branch-update apply` (#15913) with the fetched
+    /// base tip. These flows exercise the rebase path's pinned lease; their
+    /// branch already contains the base, so the update verb has nothing to
+    /// do beyond handing back the tip. The real verb, merge and rebase, runs
+    /// in `tests/branch_update_cli.rs`.
     fn strategy_path(mode: &str) -> (tempfile::TempDir, String) {
         let bin = tempfile::tempdir().expect("tempdir");
         let stub = bin.path().join("loom-daemon");
+        let forge = bin.path().join("gh");
         std::fs::write(
             &stub,
-            format!("#!/bin/sh\ncase \"$1\" in forge) exit 1;; esac\necho {mode}\n"),
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+"branch-update apply")
+    while [ $# -gt 0 ]; do
+        case "$1" in --base) shift; base=$1;; esac
+        shift
+    done
+    git fetch -q --no-tags origin "refs/heads/$base" && git rev-parse --verify 'FETCH_HEAD^{{commit}}'
+    exit $?
+    ;;
+esac
+case "$1" in forge) exit 1;; esac
+echo {mode}
+"#
+            ),
         )
         .expect("write stub");
+        std::fs::write(
+            &forge,
+            r#"#!/bin/sh
+set -e
+case "$1 $2 $3" in
+"config get git_protocol") echo https; exit 0 ;;
+"repo view fixture.test/base/repo") git remote get-url origin; exit $? ;;
+esac
+[ "$1 $2 $3" = "pr view 1" ]
+head=$(git ls-remote origin refs/heads/feature/x | cut -f1)
+base=$(git ls-remote origin refs/heads/main | cut -f1)
+printf '1\tOPEN\tfeature/x\t%s\tmain\t%s\tfixture.test/base/repo\n' "$head" "$base"
+"#,
+        )
+        .expect("write fake forge");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
         }
         let path =
             format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
@@ -597,7 +634,9 @@ mod tests {
     /// Returns (exit status ok, stderr).
     fn doctor_flow(work: &Path, pushes: &[&str]) -> (bool, String) {
         let (_bin, path) = strategy_path("rebase");
-        let mut script = String::from("set -e\nCLAIM_HEAD_SHA=$(git rev-parse HEAD)\n");
+        let mut script = String::from(
+            "set -e\nN=1\nPR_REPO=fixture.test/base/repo\nCLAIM_HEAD_SHA=$(git rev-parse HEAD)\n",
+        );
         script.push_str(&prompt_block("### Verify the pin"));
         for step in pushes {
             script.push_str(step);
@@ -625,7 +664,7 @@ mod tests {
         std::fs::write(work.join("f.txt"), "f\n").expect("write");
         run(&work, &["add", "f.txt"]);
         run(&work, &["commit", "-q", "-m", "feature"]);
-        // Tracking set, as `gh pr checkout` leaves it (the recipe pushes without a refspec).
+        // Set tracking as a same-repository checkout would.
         run(&work, &["push", "-q", "-u", "origin", "feature/x"]);
         (tmp, origin, work)
     }

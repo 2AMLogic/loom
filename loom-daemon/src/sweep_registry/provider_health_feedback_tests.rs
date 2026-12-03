@@ -4,7 +4,7 @@
 //!
 //! Kept in a sibling file rather than an inline `mod tests`, matching the
 //! `*_empty_pool_tests.rs` precedent, so the production module stays small
-//! enough to hold in view (see `.loom/docs/file-size-policy.md`).
+//! enough to hold in view.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::sweep_registry::test_support::fixture_registry;
@@ -14,7 +14,7 @@ use tempfile::tempdir;
 /// Insert a `codex`-runtime entry with `token` already captured (so
 /// [`SweepRegistry::apply_provider_health_feedback`] does not bail on the
 /// `UNKNOWN_TOKEN_NAME` guard) and write `log_body` to its log path,
-/// anchored so `parse_terminal_result_after` finds it.
+/// under the same dispatch header that the spawner writes.
 fn insert_codex_entry_with_log(
     registry: &mut SweepRegistry,
     issue: u32,
@@ -41,33 +41,65 @@ fn insert_codex_entry_with_prefixed_log(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640,
             token_name: token.to_string(),
             runtime: "codex".into(),
-            runtime_source: None,
-            log_path: log_path.clone(),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                2_147_483_640,
+                log_path.clone(),
+            )
         },
     );
     std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
     std::fs::write(
         &log_path,
-        format!("{log_prefix}sweep_id={sweep_id} issue={issue} ====\n{log_body}"),
+        format!("{log_prefix}==== loom-daemon dispatch: t sweep_id={sweep_id} issue={issue} ====\n{log_body}"),
     )
     .unwrap();
     sweep_id
+}
+
+/// A later attempt on the same item and seat can neither create nor mask
+/// sandbox feedback for the dispatch being reaped.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_hold_reads_only_the_reaped_dispatch() {
+    use crate::tokens_pool::{
+        account_inventory, health::inventory_health_snapshot, profile_root_env::ProfileRootEnv,
+    };
+    let _window = crate::env_test_support::EnvGuard::set(
+        crate::runtime_preference::sandbox_hold::HOLD_SECS_ENV,
+        "600",
+    );
+    let profiles = tempdir().unwrap();
+    let _root = ProfileRootEnv::set(profiles.path());
+    std::fs::create_dir(profiles.path().join("seat")).unwrap();
+    let workspace = tempdir().unwrap();
+    let (mut registry, _) = fixture_registry(workspace.path());
+    let inventory = account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let failure = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=seat category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=seat category=SUCCESS exit_code=0 model=none\n";
+    let ran = format!("exec\n/bin/sh -c pwd in /w\n succeeded in 2ms:\n/w\n{success}");
+    for (earlier, later, held) in [
+        ("", failure, false),
+        (failure, success, true),
+        (success, ran.as_str(), true),
+        (ran.as_str(), failure, false),
+    ] {
+        let log =
+            format!("{earlier}==== loom-daemon dispatch: t sweep_id=later issue=74 ====\n{later}");
+        let sweep = insert_codex_entry_with_log(&mut registry, 74, "seat", &log);
+        registry.apply_provider_health_feedback(&sweep, Some(0));
+        let now = crate::script_helpers::now_epoch_secs();
+        let health = inventory_health_snapshot(workspace.path(), &inventory, now).unwrap();
+        assert_eq!(
+            health
+                .get(&inventory[0].id)
+                .is_some_and(|h| !h.is_eligible_at(now)),
+            held
+        );
+    }
 }
 
 /// A horizon `days` out from now, as the (instant, refusal-line) pair a test
@@ -135,6 +167,64 @@ fn provider_health_feedback_honours_the_refusals_own_reset_horizon() {
     );
 }
 
+/// Issue #14564: the refusal the CLI actually printed on the fleet used an
+/// abbreviated month and an ordinal day (`Nov 25th, 2026 7:44 AM`), which the
+/// parser used to reject — so the hold silently fell back to `now + 5h` and the
+/// account bounced back into the pool every few hours. End to end, the hold must
+/// now end at the provider's instant, not at the fallback cooldown.
+#[test]
+fn provider_health_feedback_honours_an_ordinal_abbreviated_month_horizon() {
+    use chrono::Datelike;
+
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    // Six days out, like the observed weekly-limit wall: far past the 5h fallback.
+    let instant = (Local::now() + chrono::Duration::days(6))
+        .with_minute(0)
+        .unwrap()
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let day = instant.day();
+    let ordinal = match (day % 10, day % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    let rendered =
+        format!("{} {day}{ordinal}, {}", instant.format("%b"), instant.format("%Y %-I:%M %p"));
+    let expected_epoch = u64::try_from(instant.timestamp()).unwrap();
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        75,
+        "profile-ordinal",
+        &format!(
+            "ERROR: You've hit your usage limit. Visit \
+             https://chatgpt.com/codex/settings/usage to purchase more credits or try again at \
+             {rendered}.\n# LOOM_TERMINAL_RESULT v=2 provider=codex account=profile-ordinal \
+             category=TOKEN_EXHAUSTED exit_code=1 model=none\n"
+        ),
+    );
+
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "profile-ordinal".into(),
+    };
+    let health = tokens_pool::account_health(dir.path(), &id)
+        .unwrap()
+        .expect("health record written");
+    assert_eq!(
+        health.cooldown_until,
+        Some(expected_epoch),
+        "the hold must end at the provider's own date ({rendered:?}), not now + the fallback cooldown"
+    );
+}
+
 /// The anchor argument at this call site is load-bearing: a refusal printed by
 /// an *earlier* run sharing the log file is outside this sweep's region and
 /// must not set its deadline. A call site that passed the whole file (or a
@@ -174,7 +264,7 @@ fn provider_health_feedback_ignores_a_horizon_outside_its_own_region() {
 /// AC #1: a v2 `MODEL_CREDITS_EXHAUSTED` record naming its model produces a
 /// `class_cooldowns` entry — not the account-wide `plan_exhausted`
 /// cooldown — end to end from the adapter's log line through
-/// `apply_provider_health_feedback` and `record_terminal_for_model`.
+/// `apply_provider_health_feedback` and `record_terminal_for_model_with_reset`.
 #[test]
 fn provider_health_feedback_threads_the_model_into_a_class_scoped_hold() {
     let dir = tempdir().unwrap();
@@ -351,6 +441,8 @@ fn a_persisted_codex_mark_emits_exactly_one_reason_classified_point() {
 /// A Codex outcome that records no hold (`SUCCESS`) emits no mark.
 #[test]
 fn a_codex_success_emits_no_mark() {
+    let profiles = tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let dir = tempdir().unwrap();
     let (mut registry, _record_log) = fixture_registry(dir.path());
     let sweep_id = insert_codex_entry_with_log(
@@ -430,6 +522,73 @@ fn a_claude_insta_crash_mark_emits_exactly_one_reason_classified_point() {
     assert_eq!(point.labels["reason"], "model_credits");
     let wire = serde_json::to_string(point).unwrap();
     assert!(!wire.contains("secret") && !wire.contains("usage credits"), "{wire}");
+}
+
+/// #13966: a **step** sweep whose exit-time feedback classified the launch's
+/// failure Exhausted notes that fact for its own end — so the release says
+/// `provider_exhausted` and the item is charged nothing — while an issue
+/// sweep's feedback notes nothing (an issue sweep has no step end). The
+/// provider line is SYNTHETIC (`insufficient balance`, the #8931 shape); the
+/// classifier's verbatim live captures are asserted in `classify.rs`/`ingest`
+/// tests, not here.
+#[test]
+fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::step_role::StepRole;
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let pool = paths::per_repo_api_keys_dir(&registry.config.workspace_root);
+    keys::add(&pool, "loomtest", "exhaust-seat", "LOOM_TEST_KEY_13966", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "exhaust-seat",
+    });
+    let log_body = format!(
+        "{LAUNCH_RECORD_PREFIX}{launch}\n# LOOM_CLI_START runtime=opencode\n\
+         Error: insufficient balance for this account\n"
+    );
+    let take =
+        |id: &str| crate::sweep_registry::step_spawn::capture::take_step_provider_exhaustion(id);
+    let insert = |registry: &mut SweepRegistry, sweep_id: String, kind, log_path| {
+        registry.entries.insert(
+            sweep_id.clone(),
+            SweepInfo {
+                token_name: UNKNOWN_TOKEN_NAME.to_string(),
+                runtime: "opencode".into(),
+                ..SweepInfo::test_fixture(sweep_id.clone(), kind, 2_147_483_640, log_path)
+            },
+        );
+    };
+
+    // A step sweep: the end is told the seat was exhausted.
+    let step_id = "step-builder-13966-1".to_string();
+    let step_log = registry.compute_step_log_path(13966, StepRole::Builder);
+    std::fs::create_dir_all(step_log.parent().unwrap()).unwrap();
+    std::fs::write(&step_log, format!("sweep_id={step_id} issue=13966 ====\n{log_body}")).unwrap();
+    insert(
+        &mut registry,
+        step_id.clone(),
+        SweepKind::Step {
+            item: 13966,
+            role: StepRole::Builder,
+        },
+        step_log,
+    );
+    assert!(!take(&step_id), "nothing noted before the feedback ran");
+    registry.apply_provider_health_feedback(&step_id, Some(1));
+    assert!(take(&step_id), "the step's end is told the seat was exhausted");
+    assert!(!take(&step_id), "taken once");
+
+    // An issue sweep with the same evidence notes nothing.
+    let issue_id = "sweep-issue-13967-exhaust".to_string();
+    let issue_log = registry.compute_log_path(13967);
+    std::fs::create_dir_all(issue_log.parent().unwrap()).unwrap();
+    std::fs::write(&issue_log, format!("sweep_id={issue_id} issue=13967 ====\n{log_body}"))
+        .unwrap();
+    insert(&mut registry, issue_id.clone(), SweepKind::Issue(13967), issue_log);
+    registry.apply_provider_health_feedback(&issue_id, Some(1));
+    assert!(!take(&issue_id), "an issue sweep has no step end to tell");
 }
 
 /// `IN_RUN_WATCHES` is process-global and `watch_in_run_exhaustion` prunes
@@ -584,4 +743,129 @@ fn an_exit_after_the_in_run_deadline_opens_no_fresh_hold() {
         });
     assert_eq!(after, vec![in_run], "the lapsed mark is not renewed");
     assert_eq!(exit_metrics, 0);
+}
+
+// ---- #15824: the shared Codex core covers this path too ----
+
+/// #15824: the v3 `requested_model` warning (#14121) and the v4
+/// `effort`/`tier` line (#14141) landed only in the role-tick copy of the
+/// Codex bridge, so sweeps and steps — which come through here — never logged
+/// them. Both now come from the shared core, under this path's own prefix.
+#[test]
+fn provider_health_feedback_logs_the_dropped_pin_and_the_applied_speed_settings() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        79,
+        "profile-pin",
+        "# LOOM_TERMINAL_RESULT v=3 provider=codex account=profile-pin \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none requested_model=gpt-5-codex\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let dropped: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Warn && msg.contains("dropped the pinned model")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(dropped.len(), 1, "{logs:?}");
+    assert!(
+        dropped[0].starts_with("sweep_registry: ") && dropped[0].contains("'gpt-5-codex'"),
+        "{}",
+        dropped[0]
+    );
+    // A v3 record carries no speed settings: nothing may claim it applied any.
+    assert!(logs.iter().all(|(_, msg)| !msg.contains("applied effort=")), "{logs:?}");
+
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        80,
+        "profile-speed",
+        "# LOOM_TERMINAL_RESULT v=4 provider=codex account=profile-speed \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none effort=high tier=fast\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let applied: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Info && msg.contains("applied effort=high tier=fast")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(applied.len(), 1, "{logs:?}");
+    assert!(
+        applied[0].starts_with("sweep_registry: ") && applied[0].contains(&sweep_id),
+        "{}",
+        applied[0]
+    );
+    assert!(
+        logs.iter()
+            .all(|(_, msg)| !msg.contains("dropped the pinned model")),
+        "{logs:?}"
+    );
+    // The record still lands as account health, as every other record does.
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "profile-speed".into(),
+    };
+    assert!(
+        tokens_pool::account_health(dir.path(), &id)
+            .unwrap()
+            .is_some_and(|health| health.cooldown_until.is_some()),
+        "a v4 TOKEN_EXHAUSTED record still holds the account"
+    );
+}
+
+/// The shared core's mismatch guard is this path's too: a record naming an
+/// account the sweep did not spawn against is ignored under the sweep prefix
+/// and writes no health for anyone.
+#[test]
+fn provider_health_feedback_ignores_a_record_for_another_account() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        81,
+        "profile-spawned",
+        "# LOOM_TERMINAL_RESULT v=2 provider=codex account=profile-other \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let ignored: Vec<&String> = logs
+        .iter()
+        .filter(|(_, msg)| msg.contains("ignored mismatched Codex terminal feedback"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(ignored.len(), 1, "{logs:?}");
+    assert!(
+        ignored[0].starts_with("sweep_registry: ") && ignored[0].contains(&sweep_id),
+        "{}",
+        ignored[0]
+    );
+    for name in ["profile-spawned", "profile-other"] {
+        let id = AccountId {
+            provider: AccountProvider::Codex,
+            name: name.into(),
+        };
+        assert!(
+            tokens_pool::account_health(dir.path(), &id)
+                .unwrap()
+                .is_none(),
+            "a mismatched record must write no health for {name}"
+        );
+    }
 }

@@ -36,8 +36,12 @@ pub enum ParentAction {
     /// Is `--parent` a split tracker whose children are all closed? Prints
     /// `SPLIT_ALL_CLOSED #a #b` and exits 0 when so (do NOT build it, do NOT
     /// promote it to `loom:issue`); exits 1 with `NOT_SPLIT` when there are no
-    /// children or one is still open; exits 2 when the children could not be
-    /// read (unanswered, never an all-clear for promotion). #13635.
+    /// children or one is still open, or when the parent body carries
+    /// `<!-- loom:split-rescoped -->` alone on a line outside a code fence (a
+    /// parent revised after the split to carry work the children do not
+    /// cover, #15242); exits 2 when the children (or, with all children
+    /// closed, the parent body) could not be read (unanswered, never an
+    /// all-clear for promotion). #13635.
     SplitState {
         /// The parent issue number.
         #[arg(long)]
@@ -103,14 +107,16 @@ pub fn handle(action: ParentAction) -> Result<()> {
         ParentAction::SplitState { parent, repo } => {
             // Fail closed: any failure (incl. an unresolvable repo) is exit 2,
             // never the startup-failure exit 1 that callers read as NOT_SPLIT.
-            let (root, slug) = match target(repo) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("loom-daemon forge parent split-state: {e}");
-                    std::process::exit(2);
+            let result = (|| -> Result<SplitState> {
+                let root = std::env::current_dir()?;
+                if crate::gitea_read::on_gitea(&root) {
+                    return crate::gitea_builder::Repository::resolve(&root, repo.as_deref())?
+                        .split_state(parent);
                 }
-            };
-            match split_state(&root, &slug, parent) {
+                let (root, slug) = target(repo)?;
+                split_state(&root, &slug, parent)
+            })();
+            match result {
                 Ok(SplitState::AllClosed(kids)) => {
                     let list: Vec<String> = kids.iter().map(|n| format!("#{n}")).collect();
                     println!("SPLIT_ALL_CLOSED {}", list.join(" "));

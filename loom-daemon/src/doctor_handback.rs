@@ -24,7 +24,13 @@
 //! consecutive API calls in one process and verifies afterwards; it does not
 //! close it.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
+
+use crate::claim_reconciliation::VerdictKind;
+use crate::verdict_gate::parse_verdict;
+
+pub(crate) mod held_review;
 
 /// The first token of every answer, so a caller accepts only a positive signal.
 pub const SENTINEL: &str = "LOOM-DOCTOR-HANDBACK";
@@ -34,6 +40,11 @@ pub const CLAIM: &str = "loom:treating";
 pub const QUEUE: &str = "loom:review-requested";
 /// The label the hand-back clears.
 pub const CHANGES: &str = "loom:changes-requested";
+/// The CI-failing-verdict companion of [`CHANGES`] (`.loom/roles/judge-ci-red.md`
+/// step 5). The hand-back clears it with `CHANGES` (#15020): left on after a
+/// hand-back, `verdict_gate` refuses every approval and `ci_gate_recovery`
+/// skips the pair, so the PR stalls with no automated exit.
+pub const CI_FAILURE: &str = "loom:ci-failure";
 /// Any of these present means a reviewer already has (or resolved) the PR.
 pub const ADVANCED: &[&str] = &[QUEUE, "loom:reviewing", "loom:pr"];
 /// Labels whose appearance during the write means a review raced the add.
@@ -83,8 +94,8 @@ pub fn snapshot_from_pull(doc: &Value) -> Option<Snapshot> {
 /// What the pre-write read says to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
-    /// Add `loom:review-requested`, then remove `loom:changes-requested` and
-    /// `loom:treating`.
+    /// Add `loom:review-requested`, then remove `loom:changes-requested`,
+    /// `loom:ci-failure` and `loom:treating`.
     HandBack,
     /// Remove only `loom:treating`; these advanced labels are already on.
     AlreadyAdvanced(Vec<String>),
@@ -130,22 +141,101 @@ pub fn decide(read: Option<&Snapshot>, expected_head: &str) -> Plan {
 pub trait Forge {
     /// A fresh (uncached) read of the PR's labels and head.
     fn read(&mut self) -> Option<Snapshot>;
+    /// Try the exact held-approval route where the ordinary decision sees an
+    /// advanced verdict label. Other shapes retain the ordinary handback.
+    fn held_approval(&mut self, _expected_head: &str) -> Option<Outcome> {
+        None
+    }
     /// Add one label.
     fn add(&mut self, label: &str) -> bool;
     /// Remove one label (absent is not an error the caller relies on).
     fn remove(&mut self, label: &str) -> bool;
     /// Whether a trusted `changes-requested` verdict marker exists for `head`.
-    /// The rejection this Doctor is answering was rendered against an older
-    /// head, so one at the pushed head is a new rejection. `None` when the
-    /// comments could not be read.
+    /// When the Doctor pushed, one at the pushed head is a new rejection (the
+    /// rejection this Doctor is answering was rendered against an older
+    /// head). When it did not push, the verdict being answered can itself sit
+    /// at this head, so a `Some(true)` answer is followed by
+    /// [`Forge::rejected_precedes_claim`] to tell the two apart. `None` when
+    /// the comments could not be read.
     fn rejected_at(&mut self, head: &str) -> Option<bool>;
+    /// Whether the newest trusted `changes-requested` marker at `head`
+    /// predates this Doctor's [`CLAIM`] and was never edited — i.e. it is the
+    /// verdict the Doctor is answering rather than one that landed mid-write.
+    /// Asked only after [`Forge::rejected_at`] reported a marker at `head`;
+    /// it is the same-sha case, where the fix needed no commit so the head
+    /// never moved past the verdict. Asked again after the label removal in
+    /// that case, because the answered marker's comment outlives the label
+    /// and [`Forge::rejected_at`] would only find it again. `None` when the
+    /// comments or the claim's `labeled` event could not be read: before the
+    /// removal the caller keeps the marker (today's behaviour), after it the
+    /// removal is undone.
+    fn rejected_precedes_claim(&mut self, head: &str) -> Option<bool>;
+    /// The PR is at `head`, the pushed SHA, as a read of the forge returned
+    /// it and the hand-back confirmed it against the expected head (#16102):
+    /// the head a Doctor step's record names as repaired. Reported once the
+    /// re-read after the write confirmed it, or — when nothing was written —
+    /// the pre-read did. Not reported for a same-SHA hand-back (#13936): no
+    /// commit was pushed, so there is no repaired head to name, nor for any
+    /// outcome that stood down. The value is the forge's spelling, never the
+    /// caller's `--expected-head-sha`, so it string-equals the `--sha` a
+    /// verdict journals.
+    fn pushed_head(&mut self, _head: &str) {}
+}
+
+/// Whether the newest trusted `changes-requested` marker for `head` among
+/// `records` (a comment listing, oldest first) predates this Doctor's claim
+/// (`claimed_at`, the `labeled` event for [`CLAIM`]) and its carrying comment
+/// was never edited (`created_at == updated_at`) — i.e. it is the verdict the
+/// Doctor is answering, not one that landed mid-write. A Judge that edits a
+/// marker in place during the claim fails the unedited check; a second
+/// marker created during the claim makes the *newest* one decide.
+///
+/// `None` fails closed: no trusted marker for `head`, a missing or
+/// unparsable timestamp on the newest one.
+#[must_use]
+pub fn rejection_precedes_claim(
+    records: &[Value],
+    head: &str,
+    claimed_at: DateTime<Utc>,
+) -> Option<bool> {
+    let re = regex::Regex::new(
+        r"<!-- loom:verdict-sha sha=([0-9a-f]{7,40}) verdict=(approved|changes-requested) -->",
+    )
+    .ok()?;
+    let newest = records.iter().rev().find(|r| {
+        r.get("body").and_then(Value::as_str).is_some_and(|body| {
+            re.captures_iter(body).any(|c| {
+                crate::verdict_gate::same_sha(&c[1], head)
+                    && parse_verdict(&c[2]) == Some(VerdictKind::ChangesRequested)
+            })
+        })
+    })?;
+    let stamp = |keys: &[&str]| -> Option<DateTime<Utc>> {
+        keys.iter()
+            .find_map(|k| newest.get(*k).and_then(Value::as_str))
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let created = stamp(&["created_at", "createdAt"])?;
+    let updated = stamp(&["updated_at", "updatedAt"])?;
+    if created != updated {
+        return Some(false);
+    }
+    // Both stamps are the forge's own (a comment's and a timeline event's), so
+    // no host clock, and no skew between hosts, enters this comparison.
+    Some(created < claimed_at)
 }
 
 /// The result of one hand-back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// `loom:review-requested` on; `loom:changes-requested`/`loom:treating` off.
+    /// `loom:review-requested` on; `loom:changes-requested`/`loom:ci-failure`/
+    /// `loom:treating` off.
     HandedBack,
+    /// The held stale approval was replaced by a fresh review request.
+    HeldReview,
+    /// A recovery-only request had no verified pending held repair.
+    NoHeldReview,
     /// The PR was already advanced; only the claim was released.
     AlreadyAdvanced(Vec<String>),
     /// The claim was gone; nothing written.
@@ -164,8 +254,21 @@ impl Outcome {
     pub fn render(&self) -> (String, i32) {
         match self {
             Self::HandedBack => (
-                format!("{SENTINEL} HANDED-BACK {QUEUE} added; {CHANGES} and {CLAIM} removed"),
+                format!(
+                    "{SENTINEL} HANDED-BACK {QUEUE} added; {CHANGES}, {CI_FAILURE} and {CLAIM} \
+                     removed"
+                ),
                 0,
+            ),
+            Self::HeldReview => (
+                format!(
+                    "{SENTINEL} HELD-REVIEW {QUEUE} on; stale approval off; Champion hold retained"
+                ),
+                0,
+            ),
+            Self::NoHeldReview => (
+                format!("{SENTINEL} NO-HELD-REVIEW no eligible held repair"),
+                EXIT_ALREADY_ADVANCED,
             ),
             Self::AlreadyAdvanced(on) => (
                 format!(
@@ -195,6 +298,62 @@ impl Outcome {
             Self::Failed(why) => (format!("{SENTINEL} FAILED {why}"), EXIT_FAILED),
         }
     }
+
+    /// Whether the run confirmed the PR is at the pushed head on its way
+    /// here (#16102): the four outcomes reached only past that check, so the
+    /// one case a journal entry names a head. A `Failed` that passed the
+    /// re-read and then found the write did not hold is still not one: the
+    /// PR is not on review at that head by this hand-back's account.
+    #[must_use]
+    pub fn at_pushed_head(&self) -> bool {
+        matches!(
+            self,
+            Self::HandedBack | Self::HeldReview | Self::AlreadyAdvanced(_) | Self::Raced(_)
+        )
+    }
+}
+
+/// The lock-wait expiry outcome (#14165): a *named* reason — lock held, plus
+/// the holder's age — printed before the wait gives up, instead of silence
+/// until a caller's shorter wrapper kills the verb. `holder_age` is the held
+/// directory's age when it could be read (`None` names that instead).
+#[must_use]
+pub fn lock_held_outcome(
+    pr: u64,
+    holder_age: Option<std::time::Duration>,
+    waited: std::time::Duration,
+) -> Outcome {
+    let age = holder_age
+        .map_or_else(|| "an unknown age".to_string(), |a| format!("{:.0}s", a.as_secs_f32()));
+    Outcome::Failed(format!(
+        "lock held: another verdict on PR #{pr} has held the per-PR verdict lock for {age} \
+         (waited {:.0}s); wrote nothing, retry",
+        waited.as_secs_f32()
+    ))
+}
+
+/// The lock-unavailable outcome (#14617): the per-PR lock directory could not
+/// be created at all (read-only filesystem, permission denied), so no verdict
+/// holds it and waiting cannot help. Names the path and the OS error instead of
+/// reporting contention.
+#[must_use]
+pub fn lock_unavailable_outcome(pr: u64, lock: &std::path::Path, err: &std::io::Error) -> Outcome {
+    Outcome::Failed(format!(
+        "lock unavailable: cannot create the per-PR verdict lock {} for PR #{pr}: {err}; no \
+         other verdict holds it; wrote nothing (set LOOM_VERDICT_LOCK_DIR to a writable directory)",
+        lock.display()
+    ))
+}
+
+/// The watchdog's line when the verb's own overall deadline passes before the
+/// hand-back answered (#14165), so it fails inside its budget — with a name —
+/// instead of being killed by a caller's shorter wrapper.
+#[must_use]
+pub fn deadline_exceeded_line(secs: u64) -> String {
+    format!(
+        "{SENTINEL} FAILED deadline of {secs}s exceeded before the hand-back answered; released \
+         the per-PR lock; a label write may still land in flight — re-run, it re-reads live state"
+    )
 }
 
 /// Remove only the claim, then confirm it is gone.
@@ -219,10 +378,25 @@ pub fn run(forge: &mut impl Forge, expected_head: &str) -> Outcome {
             Ok(()) => Outcome::HeadMoved(current),
             Err(why) => Outcome::Failed(why),
         },
-        Plan::AlreadyAdvanced(on) => match release_claim(forge) {
-            Ok(()) => Outcome::AlreadyAdvanced(on),
-            Err(why) => Outcome::Failed(why),
-        },
+        Plan::AlreadyAdvanced(on) => {
+            let Some(pre) = pre.as_ref() else {
+                return Outcome::Failed("unreachable: no pre-read".into());
+            };
+            if held_review::candidate(&pre.labels) {
+                if let Some(outcome) = forge.held_approval(expected_head) {
+                    return outcome;
+                }
+            }
+            match release_claim(forge) {
+                Ok(()) => {
+                    // `decide` confirmed this read's head; the release's own
+                    // re-read only confirms the claim is gone (#16102).
+                    forge.pushed_head(&pre.head_sha);
+                    Outcome::AlreadyAdvanced(on)
+                }
+                Err(why) => Outcome::Failed(why),
+            }
+        }
         Plan::HandBack => {
             let Some(pre) = pre else {
                 return Outcome::Failed("unreachable: no pre-read".into());
@@ -271,15 +445,18 @@ fn unverified_removal(forge: &mut impl Forge) -> Outcome {
 /// newer head. Undo our writes (the claim is already released) and stand down.
 /// The old rejection is restored only when nothing newer holds the PR: a
 /// verdict or review claim that landed on the newer head is not ours to
-/// contradict.
+/// contradict. Its CI companion (`restore_ci_failure`) is restored under the
+/// same terms, never beside a newer verdict.
 fn stand_down_head_moved(
     forge: &mut impl Forge,
     post: &Snapshot,
     restore_changes: bool,
+    restore_ci_failure: bool,
 ) -> Outcome {
     let newer_verdict = post.has(CHANGES) || post.has("loom:pr");
     let newer_state = newer_verdict || post.has("loom:reviewing");
-    let restored = !restore_changes || newer_state || forge.add(CHANGES);
+    let restored = (!restore_changes || newer_state || forge.add(CHANGES))
+        && (!restore_ci_failure || newer_state || forge.add(CI_FAILURE));
     // A review claim is an overlay on the queue label: without a verdict the
     // claim alone cannot bring the PR back if that review stands down.
     let keep_queue = !newer_verdict && post.has("loom:reviewing");
@@ -308,40 +485,76 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
         ));
     }
     // `pre` carrying CHANGES says nothing about *which* rejection: a Judge may
-    // have rejected the pushed head since. Labels carry no identity, so ask the
-    // verdict markers, and keep the label unless the evidence says it is the
-    // old one.
+    // have rejected the pushed head since. Labels carry no identity, so ask
+    // the verdict markers, and keep the label unless the evidence says it is
+    // the old one.
     let mut changes_removed = false;
     let mut fresh_rejection = false;
+    // Whether the verdict being answered sits at this head because the fix
+    // needed no commit (#13936): then no repaired head is there to name.
+    let mut same_sha_verdict = false;
     if pre.has(CHANGES) {
-        match forge.rejected_at(expected_head) {
-            Some(false) => {
-                changes_removed = forge.remove(CHANGES);
-                // The first answer predates the DELETE; a Judge on another host
-                // can land a rejection in between, and the DELETE took it.
-                if changes_removed {
-                    match forge.rejected_at(expected_head) {
-                        Some(false) => {}
-                        Some(true) => {
-                            if !forge.add(CHANGES) {
-                                return Outcome::Failed(format!(
-                                    "a new {CHANGES} landed before the old one was removed and \
-                                     the removal deleted it; {CHANGES} could not be restored"
-                                ));
-                            }
-                            changes_removed = false;
-                            fresh_rejection = true;
+        // No marker at the expected head: the verdict on the label is the old
+        // one. A marker at the expected head is a new rejection — unless it
+        // predates the claim, which is the same-sha case: the fix needed no
+        // commit, so the verdict being answered still sits at the head. An
+        // unreadable answer to that question keeps today's behaviour and
+        // treats the marker as new.
+        let answered = match forge.rejected_at(expected_head) {
+            Some(false) => true,
+            Some(true) => {
+                let old = forge.rejected_precedes_claim(expected_head) == Some(true);
+                same_sha_verdict = old;
+                old
+            }
+            None => return unverified_rejection(forge),
+        };
+        if answered {
+            changes_removed = forge.remove(CHANGES);
+            // The first answer predates the DELETE; a Judge on another host
+            // can land a rejection in between, and the DELETE took it.
+            if changes_removed {
+                // Repeat the question the first check asked. Removing a label
+                // deletes no comment, so in the same-sha case the answered
+                // verdict's marker is still at the head: "is there a marker?"
+                // would find it again and report every such hand-back as a
+                // race (#13936). There the question is "is the newest marker
+                // still the one that predates the claim?" — a rejection that
+                // landed meanwhile is newer (or an edit), so it answers no.
+                let landed = if same_sha_verdict {
+                    forge
+                        .rejected_precedes_claim(expected_head)
+                        .map(|still_the_old_one| !still_the_old_one)
+                } else {
+                    forge.rejected_at(expected_head)
+                };
+                match landed {
+                    Some(false) => {}
+                    Some(true) => {
+                        if !forge.add(CHANGES) {
+                            return Outcome::Failed(format!(
+                                "a new {CHANGES} landed before the old one was removed and \
+                                 the removal deleted it; {CHANGES} could not be restored"
+                            ));
                         }
-                        None => return unverified_removal(forge),
+                        changes_removed = false;
+                        fresh_rejection = true;
                     }
+                    None => return unverified_removal(forge),
                 }
             }
-            Some(true) => fresh_rejection = true,
-            None => {
-                return unverified_rejection(forge);
-            }
+        } else {
+            fresh_rejection = true;
         }
     }
+    // A CI-failing verdict's companion label rides with the rejection being
+    // answered: cleared in the same write (#15020), or the re-queued PR is
+    // left `loom:review-requested` + `loom:ci-failure` — a pair `verdict_gate`
+    // refuses to approve and `ci_gate_recovery` skips. Kept when a fresh
+    // rejection landed: there the label may be the new verdict's own
+    // companion. Absent means no call at all, not an error.
+    let clear_ci_failure = pre.has(CI_FAILURE) && !fresh_rejection;
+    let ci_failure_removed = clear_ci_failure && forge.remove(CI_FAILURE);
     forge.remove(CLAIM);
     let Some(post) = forge.read() else {
         return Outcome::Failed("the labels could not be re-read to verify the hand-back".into());
@@ -351,13 +564,19 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
     if !same_sha(&post.head_sha, expected_head) {
         if post.has(CLAIM) {
             // Same undo as a clean stand-down; the stuck claim makes it a failure.
-            stand_down_head_moved(forge, &post, changes_removed);
+            stand_down_head_moved(forge, &post, changes_removed, ci_failure_removed);
             return Outcome::Failed(format!(
                 "head moved to {} during the hand-back and {CLAIM} could not be removed",
                 post.head_sha
             ));
         }
-        return stand_down_head_moved(forge, &post, changes_removed);
+        return stand_down_head_moved(forge, &post, changes_removed, ci_failure_removed);
+    }
+    // The re-read confirmed the PR is at the pushed SHA (#16102); whether the
+    // write then held is the outcome's to say. A same-SHA hand-back pushed
+    // nothing, so it names no repaired head.
+    if !same_sha_verdict {
+        forge.pushed_head(&post.head_sha);
     }
     // A CHANGES that survives our own successful remove, or that we kept
     // because it is a new rejection, is a raced verdict, not a stuck label.
@@ -397,6 +616,11 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
         if post.has(l) && !rivals.iter().any(|r| r == l) {
             problems.push(format!("still carries {l}"));
         }
+    }
+    // A rival verdict that landed owns the PR: its own CI companion (or the
+    // raced old one) is not ours to flag.
+    if clear_ci_failure && rivals.is_empty() && post.has(CI_FAILURE) {
+        problems.push(format!("still carries {CI_FAILURE}"));
     }
     if !problems.is_empty() {
         return Outcome::Failed(format!("the hand-back did not hold: {}", problems.join("; ")));

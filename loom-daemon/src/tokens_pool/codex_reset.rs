@@ -119,9 +119,11 @@ const TRY_AGAIN_AT: &str = "try again at ";
 const HORIZON_TOKENS: usize = 5;
 
 /// Parse the horizon out of the text **following** `try again at ` — the
-/// captured form `<Month> <day>, <year> <h:mm AM/PM>`, read as host-local.
+/// captured form `<Month> <day>, <year> <h:mm AM/PM>`, read as host-local. The
+/// month may be abbreviated and the day may carry an ordinal suffix
+/// (`Nov 25th, 2026 7:44 AM`, issue #14564).
 ///
-/// Only that one form is recognised. A relative horizon ("try again in 3
+/// Only that form is recognised. A relative horizon ("try again in 3
 /// hours"), a bare time with no date ("try again at 3:00 PM" — today or
 /// tomorrow is not knowable), or any other shape returns `None`, which leaves
 /// the caller on its configured cooldown. That is the fail-safe direction: a
@@ -133,8 +135,15 @@ pub fn parse_reset_instant(after_try_again_at: &str) -> Option<DateTime<Utc>> {
     if tokens.len() < HORIZON_TOKENS {
         return None;
     }
+    // The CLI also prints `Nov 25th, 2026 7:44 AM` (abbreviated month, ordinal
+    // day; issue #14564). chrono's `%B` accepts the abbreviated month on
+    // input, but `%d` cannot consume `th`, so drop the suffix from the day
+    // token — only when it follows digits, so `th,` or `25xx,` stay refused.
+    let mut date_tokens = tokens[..HORIZON_TOKENS].to_vec();
+    let day = strip_ordinal_suffix(date_tokens[1]);
+    date_tokens[1] = &day;
     // Trailing sentence punctuation belongs to the prose, not to the date.
-    let candidate = tokens[..HORIZON_TOKENS]
+    let candidate = date_tokens
         .join(" ")
         .trim_end_matches(['.', ',', ';', ')', '"', '\''])
         .to_string();
@@ -146,6 +155,27 @@ pub fn parse_reset_instant(after_try_again_at: &str) -> Option<DateTime<Utc>> {
         .from_local_datetime(&naive)
         .single()
         .map(|local| local.with_timezone(&Utc))
+}
+
+/// `25th,` → `25,`; `1st,` → `1,`. Anything whose digits are not followed by
+/// exactly `st|nd|rd|th` (then the comma) is returned unchanged, so the date
+/// parse rejects it.
+fn strip_ordinal_suffix(day_token: &str) -> String {
+    let Some(without_comma) = day_token.strip_suffix(',') else {
+        return day_token.to_string();
+    };
+    let digits = without_comma.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let suffix = &without_comma[digits.len()..];
+    if !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && ["st", "nd", "rd", "th"]
+            .iter()
+            .any(|ord| suffix.eq_ignore_ascii_case(ord))
+    {
+        format!("{digits},")
+    } else {
+        day_token.to_string()
+    }
 }
 
 /// The reset horizon named by the **last** usage-limit refusal in `region`, or
@@ -172,27 +202,9 @@ pub fn usage_limit_reset_in(region: &str) -> Option<DateTime<Utc>> {
     })
 }
 
-/// [`usage_limit_reset_in`], scoped to the caller's own dispatch region — the
-/// text from the **last** occurrence of `anchor` onward.
-///
-/// The same region discipline `parse_terminal_result_after` and
-/// `api_keys_pool::ingest` already apply, and for the same reason: one sweep or
-/// role tick must never be attributed a horizon printed by an earlier run
-/// sharing the same log file.
-#[must_use]
-pub fn usage_limit_reset_after(contents: &str, anchor: &str) -> Option<DateTime<Utc>> {
-    usage_limit_reset_in(&contents[contents.rfind(anchor)?..])
-}
-
-/// The horizon as a Unix timestamp, ready for
-/// `health::record_terminal_for_class_with_reset_at`.
-#[must_use]
-pub fn usage_limit_reset_epoch_after(contents: &str, anchor: &str) -> Option<u64> {
-    u64::try_from(usage_limit_reset_after(contents, anchor)?.timestamp()).ok()
-}
-
 /// The one entry point a dispatch surface should call: the reset horizon for
-/// `category`, or `None` when this failure is not an exhaustion at all.
+/// `category` read from `region` — the caller's own already-bounded dispatch
+/// section — or `None` when this failure is not an exhaustion at all.
 ///
 /// **The classification gate lives here, not at each call site.** It is the
 /// property that makes module-docs point 1 true — the adapter's own
@@ -200,18 +212,22 @@ pub fn usage_limit_reset_epoch_after(contents: &str, anchor: &str) -> Option<u64
 /// is held, and the transcript is consulted only to refine *when* that hold
 /// ends. Both dispatch surfaces (`sweep_registry` and `role_runner`) call this
 /// rather than the raw scanner so neither can drift from that rule.
-#[must_use]
-pub fn exhaustion_reset_horizon(
-    contents: &str,
-    anchor: &str,
+///
+/// Bounding the region is the caller's job (#15491 retired the unbounded
+/// `*_after` readers): `sweep_registry::dispatch_terminal_result` returns the
+/// section beside the result, and `role_runner::model_resolution::role_log_section`
+/// is the role tick's.
+pub(crate) fn exhaustion_reset_horizon_in(
+    region: &str,
     category: TerminalClassification,
 ) -> Option<u64> {
-    matches!(
+    if !matches!(
         category,
         TerminalClassification::TokenExhausted | TerminalClassification::ModelCreditsExhausted
-    )
-    .then(|| usage_limit_reset_epoch_after(contents, anchor))
-    .flatten()
+    ) {
+        return None;
+    }
+    u64::try_from(usage_limit_reset_in(region)?.timestamp()).ok()
 }
 
 #[cfg(test)]

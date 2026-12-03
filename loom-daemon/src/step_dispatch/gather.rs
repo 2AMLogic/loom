@@ -9,7 +9,7 @@
 //!
 //! - **the items, and the PRs' head and author**: the tick's one discovery
 //!   snapshot ([`crate::discovery`], #12306); the gather lists nothing itself.
-//!   The Direct backend lists per repo ([`super::listing::list_all_open`]
+//!   The Direct backend lists per repo ([`super::listing::list_all_open_on`]
 //!   and the ETag-cached open-PR listing), the Mirror backend reads one
 //!   worklist for every repo. The last good copy of either stands in on a
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
@@ -25,7 +25,23 @@
 //!   the step path's copy of the #12003 role-runner gate (`pr_planning`'s
 //!   `has_judge_work`), with its rule (started under 6 h ago) and its per-head
 //!   60 s cache. At most [`MAX_CI_READS`] uncached heads are read per repo per
-//!   tick; the reads are conditional.
+//!   tick; the reads are conditional;
+//! - **the Judge no-verdict backstop** (#15097): a Judge step whose PR's
+//!   passes at its head and label set already ended without a verdict often
+//!   enough becomes a [`PassReason::BackstopHeld`] pass
+//!   ([`hold_judge_backstop`]), the step path's copy of `pr_planning`'s
+//!   `backstop_holds` rule — one rule, [`crate::judge_backstop`]'s
+//!   `hold_from_comments` — from the PR's trusted comments, cached per
+//!   `updated_at`, at most [`MAX_MARKER_READS`] reads per tick. The read
+//!   fails open: a held PR without its records is drawn, and the pre-claim
+//!   still stands it down.
+//! - **the per-head bound's release** (#15967, [`super::hold_release`]): the
+//!   trusted comments of the open PRs carrying `loom:operator` (the same
+//!   cache), and for one whose hold record names the PR's current head the
+//!   head's CI fingerprint, at most [`super::hold_release::MAX_HOLD_RELEASE_READS`]
+//!   fresh reads per repo per tick. A hold whose head moved, or whose CI
+//!   state changed, is lifted in place: the label comes off and the record
+//!   is marked, so the PR gets one more look.
 //!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
@@ -47,7 +63,12 @@ use super::item_draw::DrawInput;
 use super::stage_entry::{GhEventsReader, StageEntry, StageEntryProvider};
 use crate::discovery::{Target, TickSnapshot};
 use crate::forge_listing::RestIssue;
+use crate::forge_merge_queue::{
+    github::GhQueueApi,
+    mode::{resolve_merge_mode, MergeMode, MergeModeError},
+};
 use crate::forge_pull_listing::RestPull;
+use crate::host_affinity::HostConstraint;
 use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
@@ -83,6 +104,8 @@ pub struct IssueFacts {
 /// One workspace's draw inputs, and what else the tick reads from it.
 #[derive(Debug, Clone, Default)]
 pub struct Gathered {
+    /// The merge mode used to gather this tick, also used to size the merge lane.
+    pub queue_mode: bool,
     /// The forge slug.
     pub slug: String,
     pub inputs: Vec<DrawInput>,
@@ -99,6 +122,9 @@ pub struct Gathered {
     /// The item listing failed and the rows are the last good one
     /// ([`LAST_GOOD_TTL`] old at most).
     pub stale_listing: bool,
+    /// The repo's review lane is parked on this cause (#15971): its Judge
+    /// and Doctor steps leave the pool.
+    pub parked: Option<super::review_lane_park::Cause>,
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -211,6 +237,39 @@ pub fn has_tracker_marker(body: Option<&str>) -> bool {
     })
 }
 
+/// Whether the daemon writer `site` must NOT re-add `loom:issue` to `issue`
+/// in `root` (Issue #16162): a tracker is never work, so a restore that
+/// re-arms one buys a Builder draw and a Guide strip per pass, and the write
+/// on gf180-ldo#79 (2026-11-28) could not be attributed after the fact. So
+/// the one line this logs names the writer — site, issue, repo — and
+/// skipping the write is the suppression. A body the site could not read
+/// fails open: the write goes ahead, and that is logged too.
+#[must_use]
+pub(crate) fn tracker_restore_veto(
+    site: &str,
+    root: &Path,
+    issue: u32,
+    body: Option<&str>,
+) -> bool {
+    let Some(body) = body else {
+        log::warn!(
+            "{site}: the body of #{issue} in {} could not be read — re-adding `loom:issue` \
+             unchecked (fail-open, #16162)",
+            root.display()
+        );
+        return false;
+    };
+    if !has_tracker_marker(Some(body)) {
+        return false;
+    }
+    log::info!(
+        "{site}: NOT re-adding `loom:issue` to #{issue} in {} — the issue body carries the \
+         tracker marker, and a living tracker is never work (#16162)",
+        root.display()
+    );
+    true
+}
+
 /// A PR as the classifier reads it, from an issue-listing row alone: its
 /// body links it, its branch cannot (head unknown).
 #[must_use]
@@ -223,6 +282,7 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
         base_ref: None,
         same_repo: false,
         author_untrusted: false,
+        linkage_unverified: true,
         queued: false,
         draft: row.draft,
         markers,
@@ -316,6 +376,9 @@ pub fn draw_inputs(
                 .and_then(|(row, label)| entry(row, label));
             DrawInput {
                 labels: own.map(|r| r.labels.clone()).unwrap_or_default(),
+                host_constraint: own.map_or_else(HostConstraint::default, |r| {
+                    crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
+                }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
                 stage_entry,
                 item,
@@ -399,6 +462,54 @@ pub fn hold_ci_pending(
         });
         if pending {
             item.verdict = Verdict::Pass(PassReason::CiPending);
+            held += 1;
+        }
+    }
+    held
+}
+
+/// Turn every Judge step whose PR the no-verdict backstop holds (#11855,
+/// #15097) into a [`PassReason::BackstopHeld`] pass, and return how many it
+/// held — the step draw's copy of `pr_planning`'s `backstop_holds` rule, so
+/// a held PR stops spending the tick's draw slots and a pre-claim subprocess
+/// only to be refused `EXIT_BACKSTOP`. One rule, not a second: the hold is
+/// [`crate::judge_backstop::hold_from_comments`] over the PR's trusted
+/// comments. `heads` maps a PR to its head SHA and `labels` to its label
+/// set; `known` asks the cache for a PR's trusted comments (free), `read`
+/// asks the forge and is called at most `max_reads` times. Fails open: a PR
+/// with no head or labels, past the budget, or whose comments cannot be
+/// read is drawn — the pre-claim's own backstop still stands it down. Pure.
+pub fn hold_judge_backstop(
+    items: &mut [Item],
+    heads: &HashMap<u32, String>,
+    labels: &HashMap<u32, Vec<String>>,
+    max_reads: usize,
+    now: DateTime<Utc>,
+    mut known: impl FnMut(u32) -> Option<Vec<serde_json::Value>>,
+    mut read: impl FnMut(u32) -> Option<Vec<serde_json::Value>>,
+) -> usize {
+    let mut reads = 0usize;
+    let mut held = 0usize;
+    for item in items.iter_mut() {
+        if item.step() != Some(Step::Judge) {
+            continue;
+        }
+        let Some(pr) = item.target() else { continue };
+        let (Some(head), Some(labels)) = (heads.get(&pr), labels.get(&pr)) else {
+            continue;
+        };
+        let comments: Option<Vec<serde_json::Value>> = match known(pr) {
+            Some(cached) => Some(cached),
+            None if reads < max_reads => {
+                reads += 1;
+                read(pr)
+            }
+            None => None,
+        };
+        let Some(comments) = comments else { continue };
+        let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+        if crate::judge_backstop::hold_from_comments(&comments, head, &names, now).is_some() {
+            item.verdict = Verdict::Pass(PassReason::BackstopHeld);
             held += 1;
         }
     }
@@ -648,6 +759,50 @@ fn gate_stamps(
     out
 }
 
+type BackstopCache = HashMap<(String, u32), (Option<String>, Vec<serde_json::Value>)>;
+
+fn backstop_cache() -> &'static Mutex<BackstopCache> {
+    static CACHE: OnceLock<Mutex<BackstopCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The trusted comments of PR `pr` of `slug` cached for its row's
+/// `updated_at` ([`pull_markers`]' cache rule), for the backstop check
+/// (#15097); `None` when not cached. The lock is held for the lookup only.
+pub(super) fn backstop_comments_cached(
+    slug: &str,
+    pr: u32,
+    updated_at: &Option<String>,
+) -> Option<Vec<serde_json::Value>> {
+    backstop_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(slug.to_string(), pr))
+        .filter(|(at, _)| at == updated_at)
+        .map(|(_, comments)| comments.clone())
+}
+
+/// The trusted comments of PR `pr` of `slug`, read from the forge and cached
+/// for its row's `updated_at` (#15097); `None` when they cannot be read (the
+/// step is drawn). The lock is held for the insert only, never across the
+/// comment read.
+pub(super) fn backstop_comments_read(
+    slug: &str,
+    root: &Path,
+    pr: u32,
+    updated_at: &Option<String>,
+) -> Option<Vec<serde_json::Value>> {
+    // #12310: the backstop comment reads are discovery.
+    let _discovery = crate::gh_invocation::purpose::discovery();
+    let comments =
+        crate::comment_trust::records::fetch_trusted_comments(slug, &pr.to_string(), root, true)?;
+    backstop_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((slug.to_string(), pr), (updated_at.clone(), comments.clone()));
+    Some(comments)
+}
+
 /// One workspace's items, read from the forge (module docs). `Ok(None)` when
 /// the workspace has no forge target (a hermetic fixture). `main_red` gets
 /// the repo's red-main-fix issues (trusted or promoted) and answers whether
@@ -669,17 +824,64 @@ pub fn gather(
         .map(|l| finish(l, root, provider, now)))
 }
 
+/// Update the approved PRs from one tick's live queue entries, after the
+/// full-pull / issue-row join so both sources use the same lookup. Return
+/// the PRs still unknown: only a Champion merge needs to wait for proof of
+/// absence. Other work (including revocation) can proceed.
+fn read_queue_membership(
+    mode: Result<MergeMode, MergeModeError>,
+    gh: &Path,
+    slug: &str,
+    pulls: &mut [PullInput],
+) -> HashSet<u32> {
+    if matches!(mode, Ok(MergeMode::Direct)) {
+        return HashSet::new();
+    }
+    let approved_labels = crate::label_registry::embedded_aliases("loom:pr");
+    let approved: Vec<_> = pulls
+        .iter_mut()
+        .filter(|p| {
+            p.labels
+                .iter()
+                .any(|l| approved_labels.contains(&l.as_str()))
+        })
+        .collect();
+    if approved.is_empty() {
+        return HashSet::new();
+    }
+    let numbers: Vec<_> = approved.iter().map(|p| p.number).collect();
+    let known = mode
+        .map_err(|e| e.to_string())
+        .and_then(|_| GhQueueApi::new(&gh.to_string_lossy(), slug).map_err(|e| e.to_string()))
+        .map(|api| api.membership(&numbers))
+        .unwrap_or_else(|e| {
+            log::warn!("work_finder: {slug}: cannot read merge queue membership: {e}");
+            HashMap::new()
+        });
+    let mut unknown = HashSet::new();
+    for p in approved {
+        if let Some(&queued) = known.get(&p.number) {
+            p.queued = queued;
+        } else {
+            unknown.insert(p.number);
+        }
+    }
+    unknown
+}
+
 /// One workspace's forge half of [`gather`] (#12256): the listings, the
 /// facts and the classification, everything but the stage-entry lookups.
 /// It touches no state shared across repos but the process caches (each
 /// behind its own lock), so the driver runs it for several repos at once.
 #[derive(Debug, Clone)]
 pub struct Listed {
+    queue_mode: bool,
     pub slug: String,
     rows: Vec<RestIssue>,
     items: Vec<Item>,
     pulls_complete: bool,
     stale_listing: bool,
+    parked: Option<super::review_lane_park::Cause>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -731,17 +933,24 @@ pub fn list(
     let (pulls, pulls_complete) = pulls_or_last_good(&slug, pull_listing);
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
     let (markers, marker_reads) = pull_markers(&slug, root, &rows);
-    let pulls: Vec<PullInput> = rows
+    let mut pulls: Vec<PullInput> = rows
         .iter()
         .filter(|r| r.is_pull_request)
         .map(|r| {
             let m = markers.get(&r.number).cloned().unwrap_or_default();
             match full.get(&r.number) {
-                Some(p) => PullInput::from_rest(p, &slug, &policy, false, m),
+                Some(p) => {
+                    let mut pull = PullInput::from_rest(p, &slug, &policy, false, m);
+                    pull.linkage_unverified |= !pulls_complete || stale_listing;
+                    pull
+                }
                 None => pull_from_row(r, m),
             }
         })
         .collect();
+    let mode = resolve_merge_mode(root).map(|m| m.mode);
+    let queue_mode = matches!(mode, Ok(MergeMode::Queue));
+    let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
     let hold_heads: HashMap<u32, String> = pulls
         .iter()
         .filter_map(|p| p.markers.hold_head.clone().map(|h| (p.number, h)))
@@ -800,9 +1009,19 @@ pub fn list(
         RepoInput { main_red },
         HostInput {
             held_capabilities: held_capabilities.clone(),
+            extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
+                &crate::work_finder::read_work_finder_config(root),
+            ),
         },
     );
     let mut items = step_item::classify(&inputs);
+    for item in &mut items {
+        if item.step() == Some(Step::ChampionMerge)
+            && item.pr.is_some_and(|pr| queue_unknown.contains(&pr))
+        {
+            item.verdict = Verdict::Pass(PassReason::QueueMembershipUnknown);
+        }
+    }
     let heads: HashMap<u32, String> = full
         .iter()
         .filter_map(|(n, p)| p.head_sha.clone().map(|sha| (*n, sha)))
@@ -830,10 +1049,83 @@ pub fn list(
             crate::pr_planning::ci_pending_at_sha(&root_dir, &gh_bin, sha)
         },
     );
-    snapshot.note_live_reads(landed_reads, marker_reads, ci_fallbacks.get());
     if held > 0 {
         log::debug!("work_finder: {slug}: {held} Judge step(s) held while CI runs at the head");
     }
+    // #15097: the no-verdict backstop at the draw itself — the step path's
+    // copy of `pr_planning::listing`'s rule, so a held PR's Judge step stops
+    // spending a draw and a pre-claim only to be refused `EXIT_BACKSTOP`.
+    let judge_prs: Vec<u32> = items
+        .iter()
+        .filter(|i| i.step() == Some(Step::Judge))
+        .filter_map(Item::target)
+        .collect();
+    let backstop_reads = std::cell::Cell::new(0u64);
+    if !judge_prs.is_empty() && crate::judge_backstop::enabled() {
+        let rows_of: HashMap<u32, &RestIssue> = rows
+            .iter()
+            .filter(|r| judge_prs.contains(&r.number))
+            .map(|r| (r.number, r))
+            .collect();
+        let labels: HashMap<u32, Vec<String>> = rows_of
+            .values()
+            .map(|r| (r.number, r.labels.clone()))
+            .collect();
+        let backstop = hold_judge_backstop(
+            &mut items,
+            &heads,
+            &labels,
+            MAX_MARKER_READS,
+            Utc::now(),
+            |pr| {
+                rows_of
+                    .get(&pr)
+                    .and_then(|r| backstop_comments_cached(&slug, pr, &r.updated_at))
+            },
+            |pr| {
+                backstop_reads.set(backstop_reads.get() + 1);
+                rows_of
+                    .get(&pr)
+                    .and_then(|r| backstop_comments_read(&slug, root, pr, &r.updated_at))
+            },
+        );
+        if backstop > 0 {
+            log::debug!(
+                "work_finder: {slug}: {backstop} Judge step(s) held by the no-verdict backstop"
+            );
+        }
+    }
+    // #15967: the per-head bound's own `loom:operator` hold lifts on a new
+    // head or a change in the head's CI state — exactly one more look.
+    let (holds_lifted, hold_reads) = super::hold_release::release_holds(
+        &slug,
+        root,
+        &rows,
+        &heads,
+        Path::new(&gh_bin),
+        Instant::now(),
+    );
+    if holds_lifted > 0 {
+        log::debug!(
+            "work_finder: {slug}: {holds_lifted} no-change hold(s) released for one more look"
+        );
+    }
+    // #15971: the repo-level breaker over those holds — once one cause holds
+    // enough of the repo's PRs, its Judge and Doctor steps are parked and one
+    // operator item names the cause.
+    let parked = super::review_lane_park::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        main_red,
+        stale_listing,
+    );
+    snapshot.note_live_reads(
+        landed_reads,
+        marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
+        ci_fallbacks.get(),
+    );
     let released: HashSet<u32> = rows
         .iter()
         .filter(|r| r.is_pull_request && has(&r.labels, "loom:auto-merge-ok"))
@@ -878,11 +1170,13 @@ pub fn list(
         }
     }
     Ok(Some(Listed {
+        queue_mode,
         slug,
         rows,
         items,
         pulls_complete,
         stale_listing,
+        parked,
     }))
 }
 
@@ -897,11 +1191,13 @@ pub fn finish(
     now: DateTime<Utc>,
 ) -> Gathered {
     let Listed {
+        queue_mode,
         slug,
         rows,
         items,
         pulls_complete,
         stale_listing,
+        parked,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -911,6 +1207,7 @@ pub fn finish(
         provider.retain_present(&slug, &rows);
     }
     Gathered {
+        queue_mode,
         ladder: ladder_due(&rows, now),
         reevals: ladder_state(&rows, now),
         created_at: rows
@@ -921,6 +1218,7 @@ pub fn finish(
         inputs: draw,
         pulls_complete,
         stale_listing,
+        parked,
     }
 }
 

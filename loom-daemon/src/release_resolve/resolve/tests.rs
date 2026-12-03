@@ -26,21 +26,16 @@ fn inputs(root: &Path) -> Inputs<'_> {
 /// exercising [`host::repo_slug`]-backed tiers without touching a real one.
 fn git_checkout_with_origin(slug: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let run = |args: &[&str]| {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .status()
-            .expect("git");
-        assert!(status.success(), "git {args:?} failed");
-    };
-    run(&["init", "-q"]);
-    run(&[
-        "remote",
-        "add",
-        "origin",
-        &format!("https://github.com/{slug}.git"),
-    ]);
+    crate::test_git_helpers::run(dir.path(), &["init", "-q"]);
+    crate::test_git_helpers::run(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    );
     dir
 }
 
@@ -120,6 +115,12 @@ fn repo_override_wins_over_every_lower_tier() {
     i.machine_checkout = Some(machine.path().to_path_buf());
     i.build_time_repo = Some("build-owner/build-repo".to_string());
     assert_eq!(resolve_repo(&i).as_deref(), Some("override-owner/override-repo"));
+    // #14224: the source names the tier that won, so a log line can say which
+    // answer was taken.
+    assert_eq!(
+        resolve_repo_with_source(&i),
+        Some(("override-owner/override-repo".to_string(), RepoSource::EnvOverride))
+    );
 }
 
 #[test]
@@ -133,6 +134,10 @@ fn machine_checkout_origin_wins_over_build_time_and_workspace() {
     i.machine_checkout = Some(machine.path().to_path_buf());
     i.build_time_repo = Some("build-owner/build-repo".to_string());
     assert_eq!(resolve_repo(&i).as_deref(), Some("machine-owner/machine-repo"));
+    assert_eq!(
+        resolve_repo_with_source(&i),
+        Some(("machine-owner/machine-repo".to_string(), RepoSource::MachineCheckout))
+    );
 }
 
 #[test]
@@ -147,6 +152,10 @@ fn build_time_repo_wins_over_the_workspaces_own_origin() {
     let mut i = inputs(workspace.path());
     i.build_time_repo = Some("build-owner/build-repo".to_string());
     assert_eq!(resolve_repo(&i).as_deref(), Some("build-owner/build-repo"));
+    assert_eq!(
+        resolve_repo_with_source(&i),
+        Some(("build-owner/build-repo".to_string(), RepoSource::BuildTime))
+    );
 }
 
 #[test]
@@ -155,6 +164,26 @@ fn the_workspaces_own_origin_is_the_last_resort() {
     let workspace = git_checkout_with_origin("workspace-owner/workspace-repo");
     let i = inputs(workspace.path());
     assert_eq!(resolve_repo(&i).as_deref(), Some("workspace-owner/workspace-repo"));
+    assert_eq!(
+        resolve_repo_with_source(&i),
+        Some(("workspace-owner/workspace-repo".to_string(), RepoSource::WorkspaceOrigin))
+    );
+}
+
+#[test]
+fn resolve_repo_and_resolve_repo_with_source_agree_on_the_slug() {
+    // #14224: the variant delegates to one order — the slug and its source
+    // can never drift apart. Both entry points must answer identically on a
+    // full stack and on an empty one.
+    let workspace = git_checkout_with_origin("workspace-owner/workspace-repo");
+    let machine = git_checkout_with_origin("machine-owner/machine-repo");
+    let mut i = inputs(workspace.path());
+    i.machine_checkout = Some(machine.path().to_path_buf());
+    assert_eq!(resolve_repo(&i), resolve_repo_with_source(&i).map(|(repo, _)| repo));
+    let empty_root = std::env::temp_dir();
+    let empty = inputs(&empty_root);
+    assert_eq!(resolve_repo(&empty), None);
+    assert_eq!(resolve_repo_with_source(&empty), None);
 }
 
 #[test]
@@ -527,31 +556,19 @@ fn an_empty_version_file_yields_none() {
 }
 
 #[test]
-fn the_asset_scratch_directory_does_not_outlive_the_call() {
-    // Resolution runs on every auto-update tick; a leaked directory per tick
-    // is a real leak. The call fails (no such release) but must still clean up.
-    let before = count_scratch_dirs();
-    let _ = fetch_asset_sha256(
-        "v0.0.0-nonexistent",
-        "no-such-owner/no-such-repo",
-        "loom-daemon-x.sha256",
-        &std::env::temp_dir(),
-    );
-    assert_eq!(count_scratch_dirs(), before, "scratch directory leaked");
+fn checksum_paths_are_relative_and_encode_the_release_tag_as_one_segment() {
+    let (releases, tag) = checksum_paths("acme", "widget", "snapshots/v1.2.3").unwrap();
+    assert_eq!(releases, "repos/acme/widget/releases");
+    assert_eq!(tag, "repos/acme/widget/releases/tags/snapshots%2Fv1.2.3");
+    assert!(checksum_paths("acme", "..", "tag").is_none());
 }
 
-fn count_scratch_dirs() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .map(|d| {
-            d.filter_map(Result::ok)
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("loom-daemon-resolve-")
-                })
-                .count()
-        })
-        .unwrap_or(0)
+#[test]
+fn checksum_accepts_a_digest_line_and_refuses_an_asset_json_response() {
+    let digest = "A1".repeat(32);
+    assert_eq!(checksum_digest(&format!("{digest}  loom-daemon\n")), Some(digest.as_str()));
+    assert_eq!(checksum_digest(r#"{"name":"loom-daemon.sha256"}"#), None);
+    assert_eq!(checksum_digest(&format!("short\n{digest}")), None);
 }
 
 #[test]
@@ -810,6 +827,7 @@ fn secondary_limits_server_errors_and_shed_reads_are_unavailable() {
     }
     let shed: Query<u8> = Query::Unavailable(Unavailable::Shed {
         until: std::time::SystemTime::now(),
+        graphql_budget_exhausted: false,
     });
     assert!(is_unavailable(&shed));
 }
@@ -854,4 +872,17 @@ fn unavailable_of_only_reports_unreadable_failures() {
     assert!(unavailable_of(&unreadable).is_some());
     assert_eq!(unavailable_of(&missing), None);
     assert_eq!(unavailable_of(&Ok(1u8)), None);
+}
+
+/// #15134: the checksum download is a release read, and releases never use the
+/// forge gateway. Offered to it, the relay's refusal classifies as
+/// `Failure::Credential` and withdraws the gateway for the whole owner.
+#[test]
+fn the_checksum_reads_are_exempt_from_the_gateway_and_stays_reader_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    for op in ["release.checksum", "release.checksum_lookup"] {
+        let inv = checksum_read(op, GhTarget::repo("acme/loom").unwrap(), tmp.path());
+        assert!(inv.is_gateway_exempt());
+        assert!(inv.is_reader_only());
+    }
 }

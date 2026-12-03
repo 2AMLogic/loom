@@ -41,41 +41,13 @@
 //! way `build-gate.sh` calls `loom-daemon dispatch-backoff record` on a step
 //! timeout (Issue #6192).
 //!
-//! # Fleet-wide visibility (Issue #7477)
+//! # Host-local window
 //!
-//! The window armed here (and [`super::dispatch`]'s sibling dispatch-backoff
-//! window) used to live ONLY in this host's in-process [`NoopCooldownState`]
-//! map — invisible to every other host in the fleet. On a multi-dispatcher
-//! fleet that reintroduced the exact symptom this module was built to fix:
-//! host A dispatches, bails, and arms its own cooldown, but hosts B/C/D never
-//! see that and immediately re-dispatch the same freshly-released candidate,
-//! each bailing in turn — an N-host fleet round-robins the bail loop up to N×
-//! faster than a single-host cooldown was designed to prevent (confirmed via
-//! #7466/#7468's sub-minute `loom:issue`/`loom:building` flapping across four
-//! hosts). [`SweepRegistry::record_noop_release`] now also broadcasts the
-//! armed window over the peer-claim channel
-//! (`SweepRegistry::publish_peer_cooldown_claim`), and
-//! [`SweepRegistry::noop_cooldown_issues`] unions the local map with the
-//! peer-observed view before the work finder reads it. See
-//! `defaults/docs/safehouse.md` → "Fleet-wide no-op cooldown / dispatch
-//! backoff" for the full mechanism.
-//!
-//! Issue #9928 extended that union to the *dispatch-path* guard
-//! ([`SweepRegistry::noop_cooldown_dispatch_block`], step 2.75 of
-//! `begin_issue_dispatch`). #7477 made the work finder's advisory pre-filter
-//! fleet-aware but left the one guard EVERY dispatch route funnels through
-//! reading the host-local window only — so a peer host's direct
-//! `{"Issue": <N>}` re-dispatch (and a work-finder tick that had already
-//! selected the candidate before the peer's ad landed) sailed straight
-//! through a window #7477 had broadcast to it.
-//!
-//! That broadcast is **config-gated**: with no peer-claim publisher attached
-//! (`safehouse.enabled` false on this host) it is a byte-for-byte no-op and the
-//! window is host-local again. That is *one* of the two ways #8912's multi-host
-//! symptom arises — the other being a host whose peer-claim *receive* path is
-//! dead (#9294), which this module cannot observe. The arm path now logs the gated case
-//! rather than degrading silently; see `defaults/docs/safehouse.md` →
-//! "'Fleet-wide' has two preconditions" for the other one and how to check it.
+//! The window armed here lives in this host's in-process [`NoopCooldownState`]
+//! map. It used to be broadcast to peer hosts over the safehouse claims room
+//! (#7477, #9928); that channel was retired in #13945. Cross-host coordination
+//! is the captain's assignment plus the forge lease, and this local ledger is
+//! the fallback path's own (`docs/design/fleet-captain-dispatch.md` §8).
 //!
 //! # One release, one classification (Issue #8912)
 //!
@@ -96,9 +68,7 @@
 use super::*;
 
 mod fingerprint;
-mod fleet_streak;
 mod hold;
-mod peer_expiry;
 
 pub(crate) use fingerprint::ParkKind;
 pub(crate) use hold::NoopCooldownTable;
@@ -161,16 +131,8 @@ impl Default for NoopCooldownConfig {
 /// Per-issue no-op-cooldown bookkeeping (Issue #6670).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoopCooldownState {
-    /// When this cooldown window was (most recently) armed.
-    pub(crate) recorded_at: DateTime<Utc>,
     /// The instant at which the next dispatch attempt becomes allowed.
     pub(crate) until: DateTime<Utc>,
-    /// Consecutive no-op releases recorded for this issue without an
-    /// intervening real dispatch (cleared by [`SweepRegistry::clear_noop_cooldown`]
-    /// — including the automatic clear on a successful non-no-op dispatch, see
-    /// [`SweepRegistry::dispatch`]). Observability only; never affects the
-    /// (flat, non-exponential) cooldown duration.
-    pub(crate) consecutive: u32,
     /// Free-form context supplied by the recording caller, logged verbatim.
     pub(crate) reason: Option<String>,
     /// The dispatch this self-report belongs to (Issue #8912): the id of the
@@ -183,73 +145,31 @@ pub(crate) struct NoopCooldownState {
     pub(crate) released_by_sweep: Option<String>,
 }
 
-/// The subset of `.loom/config.json → autonomous.workFinder.noopCooldown`
-/// this module consumes (Issue #6670). Mirrors [`DispatchBackoffFileConfig`]'s
-/// shape: every field is `Option` so an absent key falls through to the
-/// env-var / built-in-default resolution — precedence **env > config >
-/// default**.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NoopCooldownFileConfig {
-    /// `autonomous.workFinder.noopCooldown.enabled`.
-    pub enabled: Option<bool>,
-    /// `autonomous.workFinder.noopCooldown.cooldownSecs` (zero/invalid dropped).
-    pub cooldown_secs: Option<u64>,
-    /// `autonomous.workFinder.noopCooldown.holdThreshold` (`0` disables).
-    pub hold_threshold: Option<u32>,
-}
-
-/// Read `.loom/config.json → autonomous.workFinder.noopCooldown` (Issue
-/// #6670), soft-failing every field to `None` on a missing file, malformed
-/// JSON, or an absent block — mirrors [`read_dispatch_backoff_file_config`].
-#[must_use]
-pub fn read_noop_cooldown_file_config(repo_root: &Path) -> NoopCooldownFileConfig {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
-    let Some(c) =
-        crate::config_resolver::get_path(&effective, "autonomous.workFinder.noopCooldown")
-    else {
-        return NoopCooldownFileConfig::default();
-    };
-    NoopCooldownFileConfig {
-        enabled: c.get("enabled").and_then(serde_json::Value::as_bool),
-        cooldown_secs: c
-            .get("cooldownSecs")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&s| s > 0),
-        hold_threshold: c
-            .get("holdThreshold")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok()),
-    }
-}
-
 /// Resolve the full [`NoopCooldownConfig`] for `repo_root` with precedence
 /// **env > config > default** for every knob (Issue #6670), mirroring
-/// [`resolve_dispatch_backoff_config`].
+/// [`resolve_dispatch_backoff_config`]: the
+/// `autonomous.workFinder.noopCooldown` block is read once, then each knob
+/// layers its env override on top. `holdThreshold` alone keeps zero — it
+/// disables the hold (#10156).
 #[must_use]
 pub fn resolve_noop_cooldown_config(repo_root: &Path) -> NoopCooldownConfig {
-    let file = read_noop_cooldown_file_config(repo_root);
-
-    let enabled = crate::env_flag::env_flag(NOOP_COOLDOWN_ENABLE_ENV)
-        .or(file.enabled)
-        .unwrap_or(true);
-
-    let cooldown_secs = std::env::var(NOOP_COOLDOWN_SECS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .or(file.cooldown_secs)
-        .unwrap_or(DEFAULT_NOOP_COOLDOWN_SECS);
-
-    let hold_threshold = std::env::var(NOOP_HOLD_THRESHOLD_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .or(file.hold_threshold)
-        .unwrap_or(DEFAULT_NOOP_HOLD_THRESHOLD);
+    let effective = crate::config_resolver::resolve_effective_config(repo_root);
+    let block = crate::config_resolver::get_path(&effective, "autonomous.workFinder.noopCooldown");
 
     NoopCooldownConfig {
-        enabled,
-        cooldown: Duration::from_secs(cooldown_secs),
-        hold_threshold,
+        enabled: env_or_config_bool(block, NOOP_COOLDOWN_ENABLE_ENV, "enabled", true),
+        cooldown: Duration::from_secs(env_or_config_positive_u64(
+            block,
+            NOOP_COOLDOWN_SECS_ENV,
+            "cooldownSecs",
+            DEFAULT_NOOP_COOLDOWN_SECS,
+        )),
+        hold_threshold: env_or_config_u32(
+            block,
+            NOOP_HOLD_THRESHOLD_ENV,
+            "holdThreshold",
+            DEFAULT_NOOP_HOLD_THRESHOLD,
+        ),
     }
 }
 
@@ -283,20 +203,45 @@ impl SweepRegistry {
     /// [`NOOP_COOLDOWN_ENABLE_ENV`]) — no state is written, mirroring
     /// [`Self::record_dispatch_failure`]'s disabled-path contract.
     pub(crate) fn record_noop_release(&mut self, issue: u32, reason: Option<String>) {
+        let released_by_sweep = self.live_issue_sweep_id(issue);
+        self.record_noop_release_by(issue, released_by_sweep, reason);
+    }
+
+    /// [`Self::record_noop_release`] on behalf of the dispatch `sweep_id`:
+    /// the step engine's own release of a Builder step that concluded with its
+    /// `.no-changes-needed` marker (#15818), doing what the sweep's Builder
+    /// does for itself through `record-noop-release.sh`. A self-report
+    /// attributes itself to the live sweep it finds; a release runs for a
+    /// dispatch it can name, which by then may no longer be `Running` (a
+    /// cancel) or known to this registry at all (startup adoption), and the
+    /// no-op hold counts a dispatch once by that id.
+    pub(crate) fn record_noop_release_for(
+        &mut self,
+        issue: u32,
+        sweep_id: &str,
+        reason: Option<String>,
+    ) {
+        self.record_noop_release_by(issue, Some(sweep_id.to_string()), reason);
+    }
+
+    /// [`Self::record_noop_release`] for the dispatch `released_by_sweep`
+    /// (`None`: none could be attributed).
+    fn record_noop_release_by(
+        &mut self,
+        issue: u32,
+        released_by_sweep: Option<String>,
+        reason: Option<String>,
+    ) {
         if !self.noop_cooldown_config.enabled {
             return;
         }
         let now = Utc::now();
-        let consecutive = self
-            .noop_cooldown
-            .get(&issue)
-            .map_or(1, |prev| prev.consecutive.saturating_add(1));
         let until = now
             + chrono::Duration::from_std(self.noop_cooldown_config.cooldown)
                 .unwrap_or_else(|_| chrono::Duration::zero());
         log::info!(
-            "sweep_registry: issue #{issue} no-op-release cooldown armed — {consecutive} \
-             consecutive no-op release(s), next dispatch allowed in {}s (#6670){}",
+            "sweep_registry: issue #{issue} no-op-release cooldown armed — \
+             next dispatch allowed in {}s (#6670){}",
             self.noop_cooldown_config.cooldown.as_secs(),
             reason
                 .as_deref()
@@ -307,14 +252,11 @@ impl SweepRegistry {
         // reaper can recognise its own terminal outcome as the deliberate
         // conclusion it is rather than classifying it a second time as a
         // PR-less failure — see `noop_release_covers_dispatch`.
-        let released_by_sweep = self.live_issue_sweep_id(issue);
         let reason_for_hold = reason.clone();
         self.noop_cooldown.insert(
             issue,
             NoopCooldownState {
-                recorded_at: now,
                 until,
-                consecutive,
                 reason,
                 released_by_sweep: released_by_sweep.clone(),
             },
@@ -329,31 +271,6 @@ impl SweepRegistry {
         // bound's `loom:blocked` hold, so clear that tally here. See
         // `super::prless_retry`'s module doc (the non-interference section).
         self.clear_prless_retry(issue);
-        // Issue #7477: broadcast the armed window fleet-wide so a peer host
-        // does not immediately re-offer the same candidate this host just
-        // self-reported "no actionable delta" on — see
-        // `SweepRegistry::publish_peer_cooldown_claim`'s doc comment for why
-        // this is one-shot rather than re-advertised.
-        self.publish_peer_cooldown_claim(
-            crate::peer_claims::ClaimKind::NoopCooldownArmed,
-            issue,
-            self.noop_cooldown_config.cooldown,
-        );
-        // Issue #8912: without a peer-claim publisher attached
-        // (`safehouse.enabled` false / no coordination on this host) the
-        // broadcast above is a byte-for-byte no-op and this window is
-        // HOST-LOCAL — a peer host will re-offer the same candidate inside it,
-        // which is exactly the multi-host symptom #8912 reports. Say so at the
-        // moment it matters instead of leaving the degradation invisible: the
-        // fleet-wide half of #7477 is config-gated, and nothing else in the log
-        // distinguishes "armed fleet-wide" from "armed on this host only".
-        if self.peer_claim_publisher.is_none() {
-            log::info!(
-                "sweep_registry: issue #{issue}'s no-op cooldown is HOST-LOCAL only — no \
-                 peer-claim publisher is attached on this host (safehouse peer coordination \
-                 disabled), so a peer host may re-dispatch inside the window (#7477/#8912)"
-            );
-        }
     }
 
     /// Re-arm the no-op cooldown from the outcome journal after a restart
@@ -400,9 +317,7 @@ impl SweepRegistry {
             self.noop_cooldown.insert(
                 issue,
                 NoopCooldownState {
-                    recorded_at: at,
                     until,
-                    consecutive: 1,
                     reason: Some("replayed from the outcome journal after a restart".into()),
                     released_by_sweep: None,
                 },
@@ -418,7 +333,7 @@ impl SweepRegistry {
         replayed
     }
 
-    /// The id of the live (`Running`/`Pending`) sweep this host has running for
+    /// The id of the live (`Running`) sweep this host has running for
     /// `issue`, if any (Issue #8912) — the most recently started one when more
     /// than one entry matches (a superseded claim leaves the older entry behind
     /// until its own reap).
@@ -433,7 +348,7 @@ impl SweepRegistry {
                     SweepKind::Issue(n)
                         | SweepKind::Step { item: n, role: crate::step_role::StepRole::Builder }
                         if n == issue
-                ) && matches!(info.state, SweepState::Running | SweepState::Pending)
+                ) && matches!(info.state, SweepState::Running)
             })
             .max_by_key(|info| info.started_at)
             .map(|info| info.sweep_id.clone())
@@ -536,11 +451,14 @@ impl SweepRegistry {
         true
     }
 
-    /// Clear `issue`'s no-op-cooldown record (Issue #6670) — called on any
-    /// dispatch that actually starts a sweep, so a genuine content change
-    /// before the cooldown elapses is never suppressed (a fresh dispatch is
-    /// itself proof the candidate is live again). Returns `true` when a record
-    /// existed. Mirrors [`Self::clear_dispatch_backoff`].
+    /// Clear `issue`'s no-op-cooldown record (Issue #6670). The only two
+    /// callers are the operator's `quarantine clear`
+    /// ([`Self::clear_quarantine`]) and the reaper's crashed-reap path
+    /// ([`Self::clear_noop_cooldown_unless_reported`] — a reap that made
+    /// checkpoint progress before dying); **no dispatch path clears it**, and
+    /// an expired window is never pruned — the record simply stays until one
+    /// of those fires. Returns `true` when a record existed. Mirrors
+    /// [`Self::clear_dispatch_backoff`].
     pub(crate) fn clear_noop_cooldown(&mut self, issue: u32) -> bool {
         self.noop_cooldown.remove(&issue).is_some()
     }
@@ -551,151 +469,35 @@ impl SweepRegistry {
     /// [`Self::dispatch_backoff_remaining`].
     #[must_use]
     pub fn noop_cooldown_remaining(&self, issue: u32, now: DateTime<Utc>) -> Option<Duration> {
-        if !self.noop_cooldown_config.enabled {
-            return None;
-        }
-        let state = self.noop_cooldown.get(&issue)?;
-        let remaining = state.until - now;
-        if remaining <= chrono::Duration::zero() {
-            return None;
-        }
-        remaining.to_std().ok().filter(|d| !d.is_zero())
-    }
-
-    /// Remaining no-op cooldown that must **block a dispatch** of `issue` at
-    /// `now` (Issue #9928): the longer of this host's own window
-    /// ([`Self::noop_cooldown_remaining`]) and any live window a **peer** host
-    /// broadcast (#7477), or `None` when neither is live.
-    ///
-    /// # Why the dispatch path needs its own accessor
-    ///
-    /// The two readers of this state had different scopes, and the narrower
-    /// one is the one that actually enforces:
-    ///
-    /// - The work finder's **advisory pre-filter** reads the fleet-unioned
-    ///   [`Self::noop_cooldown_issues`] (local ∪ peer-armed, since #7477). It
-    ///   runs a tick ahead of the dispatch it gates, so a peer ad arriving
-    ///   between selection and dispatch is already too late for it.
-    /// - The **step 2.75 dispatch guard** (#6917) is the seam every dispatch
-    ///   route funnels through — the work finder itself, the IPC/CLI
-    ///   `{"Issue": <N>}` RPC behind `loom-daemon dispatch <N>` /
-    ///   `mcp__loom__dispatch_sweep`, the epic supervisor, all three
-    ///   watchdogs, the reaper's runtime-handoff re-dispatch — and it read the
-    ///   HOST-LOCAL [`Self::noop_cooldown_remaining`].
-    ///
-    /// So a window armed by host A bound A's own dispatches and every peer's
-    /// *pre-filter*, but nothing that reached `begin_issue_dispatch` on a peer
-    /// by another route or a tick too early: hosts B/C/D re-claimed the same
-    /// issue inside the very cooldown A's sweep had just armed, which is the
-    /// fleet round-robin #7477 set out to stop (observed on
-    /// `2AMLogic/gf180-pll#127`: four hosts re-dispatching one tracker issue
-    /// inside ~10 minutes against byte-identical `origin/main`, two of them
-    /// *after* a self-reported no-op release). Reading the union here makes
-    /// the enforcing seam at least as fleet-aware as the advisory one, for
-    /// every route at once.
-    ///
-    /// Takes the **longer** of the two rather than preferring either: both are
-    /// statements that nothing has changed since a real check, and the later
-    /// expiry is the one that still holds. Empty peer view
-    /// (`safehouse.enabled` false, no coordination attached) degrades exactly
-    /// to [`Self::noop_cooldown_remaining`] — the pre-#9928 behaviour.
-    #[must_use]
-    pub fn noop_cooldown_dispatch_block(&self, issue: u32, now: DateTime<Utc>) -> Option<Duration> {
-        if !self.noop_cooldown_config.enabled {
-            return None;
-        }
-        let local = self.noop_cooldown_remaining(issue, now);
-        let fleet = self.fleet_noop_cooldown_remaining(issue);
-        match (local, fleet) {
-            (Some(l), Some(f)) => Some(l.max(f)),
-            (l, f) => l.or(f),
-        }
-    }
-
-    /// Remaining time on a live fleet-wide no-op cooldown a **peer** host
-    /// armed for `issue` (Issue #9928) — the per-issue read behind
-    /// [`Self::noop_cooldown_dispatch_block`], mirroring
-    /// [`Self::fleet_noop_cooldown_issues`]'s disabled-state contract (`None`
-    /// when no peer-claim view is attached).
-    #[must_use]
-    fn fleet_noop_cooldown_remaining(&self, issue: u32) -> Option<Duration> {
-        let view = self.peer_claims.as_ref()?;
-        let repo = peer_claims::repo_slug(&self.config.workspace_root);
-        match view.lock() {
-            Ok(v) => v.noop_cooldown_remaining_at(&repo, issue, Instant::now()),
-            Err(poisoned) => {
-                log::error!("sweep_registry: peer-claim view mutex poisoned ({poisoned:?})");
-                None
-            }
-        }
+        cooldown_window_remaining(
+            self.noop_cooldown_config.enabled,
+            self.noop_cooldown.get(&issue).map(|s| s.until),
+            now,
+        )
     }
 
     /// Absolute no-op-cooldown expiry for `issue` at `now` (Issue #9311), or
     /// `None` when it may be dispatched immediately. Mirrors
     /// [`Self::noop_cooldown_remaining`] but returns the instant itself rather
-    /// than the duration until it — this host's own local window only, not
-    /// the fleet-unioned [`Self::noop_cooldown_issues`]: a peer-armed window's
-    /// expiry is not available here.
+    /// than the duration until it.
     #[must_use]
     pub fn noop_cooldown_until(&self, issue: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        if !self.noop_cooldown_config.enabled {
-            return None;
-        }
-        let state = self.noop_cooldown.get(&issue)?;
-        (state.until > now).then_some(state.until)
-    }
-
-    /// Consecutive no-op releases recorded for `issue` (Issue #6670). `0` when
-    /// no release is on record. Test/inspection helper, mirroring
-    /// [`Self::dispatch_failure_count`].
-    #[must_use]
-    pub fn noop_release_count(&self, issue: u32) -> u32 {
-        self.noop_cooldown.get(&issue).map_or(0, |s| s.consecutive)
+        cooldown_window_until(
+            self.noop_cooldown_config.enabled,
+            self.noop_cooldown.get(&issue).map(|s| s.until),
+            now,
+        )
     }
 
     /// Every issue whose no-op cooldown is still in effect at `now` (Issue
     /// #6670) — the set the work finder skips *before* the capacity gate,
     /// mirroring [`Self::quarantined_issues`] / [`Self::dispatch_backoff_issues`].
     ///
-    /// Fleet-wide as of Issue #7477: unions this host's own local cooldown
-    /// state with any live cooldown window a **peer** host has broadcast (see
-    /// [`Self::fleet_noop_cooldown_issues`]) — this module's own doc comment
-    /// (top of file) describes the fleet-scope gap this closes: a plain
-    /// per-process `HashMap` let an N-host fleet round-robin a claim/release
-    /// bail loop up to N times faster than the single-host cooldown was
-    /// designed to prevent.
     #[must_use]
     pub fn noop_cooldown_issues(&self, now: DateTime<Utc>) -> HashSet<u32> {
-        if !self.noop_cooldown_config.enabled {
-            return HashSet::new();
-        }
-        let mut set: HashSet<u32> = self
-            .noop_cooldown
-            .iter()
-            .filter(|(_, s)| s.until > now)
-            .map(|(issue, _)| *issue)
-            .collect();
-        set.extend(self.fleet_noop_cooldown_issues());
-        set
-    }
-
-    /// Issues with a live fleet-wide no-op cooldown armed by a **peer** host
-    /// (Issue #7477) — empty when no peer-claim view is attached
-    /// (`safehouse.enabled` false), mirroring
-    /// [`Self::peer_claimed_issues`]'s disabled-state contract.
-    #[must_use]
-    fn fleet_noop_cooldown_issues(&self) -> HashSet<u32> {
-        let Some(view) = &self.peer_claims else {
-            return HashSet::new();
-        };
-        let repo = peer_claims::repo_slug(&self.config.workspace_root);
-        match view.lock() {
-            Ok(v) => v.noop_cooldown_issues_at(&repo, Instant::now()),
-            Err(poisoned) => {
-                log::error!("sweep_registry: peer-claim view mutex poisoned ({poisoned:?})");
-                HashSet::new()
-            }
-        }
+        active_cooldown_issues(self.noop_cooldown_config.enabled, &self.noop_cooldown, |s| {
+            s.until > now
+        })
     }
 }
 
@@ -718,24 +520,21 @@ mod tests {
     #[test]
     fn record_arms_cooldown_and_is_reflected_in_skip_set() {
         let mut reg = test_registry();
-        assert_eq!(reg.noop_release_count(4242), 0);
         assert!(reg.noop_cooldown_remaining(4242, Utc::now()).is_none());
 
         reg.record_noop_release(4242, Some("no delta since last survey".into()));
 
-        assert_eq!(reg.noop_release_count(4242), 1);
         let remaining = reg.noop_cooldown_remaining(4242, Utc::now());
         assert!(remaining.is_some_and(|d| d.as_secs() > 0));
         assert!(reg.noop_cooldown_issues(Utc::now()).contains(&4242));
     }
 
     #[test]
-    fn repeated_records_accumulate_consecutive_but_stay_flat() {
+    fn repeated_records_refresh_a_flat_window() {
         let mut reg = test_registry();
         reg.record_noop_release(99, None);
         reg.record_noop_release(99, None);
         reg.record_noop_release(99, None);
-        assert_eq!(reg.noop_release_count(99), 3);
         // Flat, non-exponential: the window is always exactly the configured
         // cooldown from the most recent record, never longer.
         let remaining = reg.noop_cooldown_remaining(99, Utc::now()).unwrap();
@@ -770,7 +569,6 @@ mod tests {
             ..NoopCooldownConfig::default()
         });
         reg.record_noop_release(1, None);
-        assert_eq!(reg.noop_release_count(1), 0);
         assert!(reg.noop_cooldown_remaining(1, Utc::now()).is_none());
         assert!(reg.noop_cooldown_issues(Utc::now()).is_empty());
     }
@@ -1142,204 +940,5 @@ mod tests {
         let cfg = resolve_noop_cooldown_config(dir.path());
         std::env::remove_var(NOOP_COOLDOWN_SECS_ENV);
         assert_eq!(cfg.cooldown.as_secs(), DEFAULT_NOOP_COOLDOWN_SECS);
-    }
-
-    // --- Fleet-wide visibility (Issue #7477) --------------------------------
-
-    /// Arming a LOCAL no-op cooldown must also broadcast it fleet-wide over
-    /// the same peer-claim channel dispatch claims use, so a peer host does
-    /// not immediately re-offer the same candidate this host just
-    /// self-reported "no actionable delta" on. This is the exact fleet-scope
-    /// gap #7477 reports: pre-fix, this state was a plain per-process
-    /// `HashMap`, invisible to any other host.
-    #[test]
-    fn record_noop_release_broadcasts_fleet_wide() {
-        let mut reg = test_registry();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        reg.set_peer_claim_publisher(tx);
-
-        reg.record_noop_release(7466, Some("still nothing to do".into()));
-
-        let ad = rx.try_recv().expect("a cooldown ad must be published");
-        assert_eq!(ad.kind, crate::peer_claims::ClaimKind::NoopCooldownArmed);
-        assert_eq!(ad.issue, 7466);
-        assert_eq!(ad.remaining_secs, Some(reg.noop_cooldown_config().cooldown.as_secs()));
-    }
-
-    /// A disabled mechanism must not broadcast either — mirrors
-    /// `disabled_mechanism_records_nothing`'s local-state contract.
-    #[test]
-    fn disabled_mechanism_does_not_broadcast() {
-        let mut reg = test_registry();
-        reg.set_noop_cooldown_config(NoopCooldownConfig {
-            enabled: false,
-            cooldown: Duration::from_secs(60),
-            ..NoopCooldownConfig::default()
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        reg.set_peer_claim_publisher(tx);
-
-        reg.record_noop_release(1, None);
-
-        assert!(rx.try_recv().is_err(), "a disabled mechanism must publish nothing");
-    }
-
-    /// `noop_cooldown_issues` must union this host's own local cooldown
-    /// state with a live window a PEER host has broadcast — the fleet-scope
-    /// fix. A registry with NO local record for an issue still must not
-    /// offer it while a peer's broadcast window is live.
-    #[test]
-    fn noop_cooldown_issues_reflects_a_peer_armed_window() {
-        let mut reg = test_registry();
-        assert!(!reg.noop_cooldown_issues(Utc::now()).contains(&7466));
-
-        let repo = peer_claims::repo_slug(&reg.config().workspace_root);
-        let view =
-            Arc::new(Mutex::new(PeerClaimView::new("self".into(), Duration::from_secs(120))));
-        {
-            let mut v = view.lock().unwrap();
-            v.observe_noop_cooldown_at(
-                &ClaimAd::noop_cooldown_armed(7466, repo, "peer".into(), 1, "ts".into(), 3600),
-                Instant::now(),
-            );
-        }
-        reg.set_peer_claims(view);
-        assert!(
-            reg.noop_cooldown_issues(Utc::now()).contains(&7466),
-            "a peer-armed no-op cooldown must suppress this host's dispatch too"
-        );
-    }
-
-    // --- Fleet-aware dispatch-path read (Issue #9928) -----------------------
-
-    /// Helper: attach a peer-claim view to `reg` carrying a live
-    /// `remaining_secs`-long no-op cooldown a PEER host armed for `issue`.
-    fn attach_peer_armed_cooldown(reg: &mut SweepRegistry, issue: u32, remaining_secs: u64) {
-        let repo = peer_claims::repo_slug(&reg.config().workspace_root);
-        let view =
-            Arc::new(Mutex::new(PeerClaimView::new("self".into(), Duration::from_secs(120))));
-        {
-            let mut v = view.lock().unwrap();
-            v.observe_noop_cooldown_at(
-                &ClaimAd::noop_cooldown_armed(
-                    issue,
-                    repo,
-                    "peer".into(),
-                    1,
-                    "ts".into(),
-                    remaining_secs,
-                ),
-                Instant::now(),
-            );
-        }
-        reg.set_peer_claims(view);
-    }
-
-    /// THE #9928 gap at the registry level: with NO local record but a live
-    /// peer-armed window, the host-local `noop_cooldown_remaining` reads
-    /// `None` (so the dispatch guard let a direct `--claim-owned N`
-    /// re-dispatch straight through) while the fleet-unioned
-    /// `noop_cooldown_issues` the work finder reads already said "skip".
-    /// `noop_cooldown_dispatch_block` is the dispatch path's fleet-aware read.
-    #[test]
-    fn dispatch_block_sees_a_peer_armed_window_that_the_local_read_misses() {
-        let mut reg = test_registry();
-        attach_peer_armed_cooldown(&mut reg, 9928, 3600);
-
-        assert!(
-            reg.noop_cooldown_remaining(9928, Utc::now()).is_none(),
-            "the host-local read sees nothing — this is the gap, not the fix"
-        );
-        assert!(
-            reg.noop_cooldown_issues(Utc::now()).contains(&9928),
-            "the work-finder pre-filter has been fleet-aware since #7477"
-        );
-
-        let remaining = reg
-            .noop_cooldown_dispatch_block(9928, Utc::now())
-            .expect("the dispatch path must see a peer-armed window too (#9928)");
-        assert!(remaining.as_secs() > 0);
-    }
-
-    /// With both windows live, the longer one holds — neither reader is
-    /// preferred, and a short local window can never shorten a peer's.
-    #[test]
-    fn dispatch_block_takes_the_longer_of_local_and_peer_windows() {
-        let mut reg = test_registry();
-        reg.set_noop_cooldown_config(NoopCooldownConfig {
-            enabled: true,
-            cooldown: Duration::from_secs(60),
-            ..NoopCooldownConfig::default()
-        });
-        reg.record_noop_release(9929, None);
-        attach_peer_armed_cooldown(&mut reg, 9929, 3600);
-
-        let remaining = reg.noop_cooldown_dispatch_block(9929, Utc::now()).unwrap();
-        assert!(
-            remaining.as_secs() > 60,
-            "the peer's longer window must win; got {}s",
-            remaining.as_secs()
-        );
-    }
-
-    /// No peer view attached (`safehouse.enabled` false) degrades exactly to
-    /// the host-local read — the pre-#9928 behaviour, unchanged.
-    #[test]
-    fn dispatch_block_degrades_to_the_local_window_with_no_peer_view() {
-        let mut reg = test_registry();
-        assert!(reg.noop_cooldown_dispatch_block(42, Utc::now()).is_none());
-        reg.record_noop_release(42, None);
-        // One fixed `now` for both reads — two `Utc::now()` calls differ by
-        // the microseconds between them.
-        let now = Utc::now();
-        assert_eq!(reg.noop_cooldown_dispatch_block(42, now), reg.noop_cooldown_remaining(42, now),);
-    }
-
-    /// An expired peer window never blocks — the `expiry > now` discipline
-    /// every other read in this lane uses.
-    #[test]
-    fn dispatch_block_ignores_an_expired_peer_window() {
-        let mut reg = test_registry();
-        // `remaining_secs: 0` is how a malformed/already-lapsed ad degrades.
-        attach_peer_armed_cooldown(&mut reg, 9930, 0);
-        assert!(reg.noop_cooldown_dispatch_block(9930, Utc::now()).is_none());
-    }
-
-    /// A disabled mechanism must ignore a peer-armed window on the dispatch
-    /// path too — mirrors `disabled_mechanism_ignores_peer_armed_window`.
-    #[test]
-    fn disabled_mechanism_dispatch_block_ignores_peer_armed_window() {
-        let mut reg = test_registry();
-        reg.set_noop_cooldown_config(NoopCooldownConfig {
-            enabled: false,
-            cooldown: Duration::from_secs(60),
-            ..NoopCooldownConfig::default()
-        });
-        attach_peer_armed_cooldown(&mut reg, 9928, 3600);
-        assert!(reg.noop_cooldown_dispatch_block(9928, Utc::now()).is_none());
-    }
-
-    /// A disabled mechanism must ignore even a live peer-armed window —
-    /// mirrors the local-state early return.
-    #[test]
-    fn disabled_mechanism_ignores_peer_armed_window() {
-        let mut reg = test_registry();
-        reg.set_noop_cooldown_config(NoopCooldownConfig {
-            enabled: false,
-            cooldown: Duration::from_secs(60),
-            ..NoopCooldownConfig::default()
-        });
-        let repo = peer_claims::repo_slug(&reg.config().workspace_root);
-        let view =
-            Arc::new(Mutex::new(PeerClaimView::new("self".into(), Duration::from_secs(120))));
-        {
-            let mut v = view.lock().unwrap();
-            v.observe_noop_cooldown_at(
-                &ClaimAd::noop_cooldown_armed(7466, repo, "peer".into(), 1, "ts".into(), 3600),
-                Instant::now(),
-            );
-        }
-        reg.set_peer_claims(view);
-        assert!(!reg.noop_cooldown_issues(Utc::now()).contains(&7466));
     }
 }

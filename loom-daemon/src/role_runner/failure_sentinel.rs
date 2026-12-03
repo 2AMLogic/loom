@@ -1,6 +1,5 @@
 //! Classification of a failed role invocation's `role-<role>.log`, split out
-//! of `role_runner.rs` so the over-threshold parent file shrinks rather than
-//! grows (`.loom/docs/file-size-policy.md`).
+//! of `role_runner.rs`.
 //!
 //! `defaults/scripts/claude-wrapper.sh` writes purpose-built, machine-readable
 //! `# SENTINEL` lines to stderr immediately before a child terminates for a
@@ -76,12 +75,15 @@ fn find_failure_sentinel(full_log: &str) -> Option<(&'static str, &'static str)>
 /// same (workspace, role) pair as pool exhaustion. `tick_anchor` is the
 /// timestamp written into this tick's header line immediately before the
 /// spawn — the same anchor `provider_health_feedback` and
-/// `toolless_launch::detect` scope to. Within the region the search still
-/// covers everything, not just the retained tail (the #6757 case). An empty
-/// or absent anchor falls back to the whole file, the pre-#9980 behaviour.
+/// `toolless_launch::detect` scope to. The region runs from that header to
+/// the next tick's (#16129, `model_resolution::role_log_section`), so a later
+/// tick's sentinel is not read as this one's either. Within the region the
+/// search still covers everything, not just the retained tail (the #6757
+/// case). An empty or absent anchor falls back to the whole file, the
+/// pre-#9980 behaviour.
 #[must_use]
 pub(super) fn describe_role_failure(full_log: &str, log_path: &Path, tick_anchor: &str) -> String {
-    let region = tick_region(full_log, tick_anchor);
+    let region = model_resolution::role_log_section(full_log, tick_anchor).unwrap_or(full_log);
     match find_failure_sentinel(region) {
         Some((sentinel, classification)) => {
             format!("{classification} ({sentinel}) — see the full log at {}", log_path.display())
@@ -290,5 +292,46 @@ mod tests {
             let detail = describe_role_failure(&log, log_path, anchor);
             assert!(detail.contains("ACCOUNT_POOL_EXHAUSTED"), "{anchor:?}: {detail:?}");
         }
+    }
+
+    /// One tick of the shape `launch.rs` writes: a header line carrying
+    /// `anchor`, then its `body`.
+    fn tick(anchor: &str, body: &str) -> String {
+        format!("\n==== loom-daemon role_runner: {anchor} role=curator ====\n{body}")
+    }
+
+    const THIS_TICK: &str = "2026-10-02T19:00:00Z";
+    const NEXT_TICK: &str = "2026-10-02T19:05:00Z";
+
+    /// #16129: the read stops at the next tick's header. A tick with no
+    /// sentinel of its own never reports the next tick's.
+    #[test]
+    fn describe_role_failure_does_not_read_the_next_ticks_sentinel() {
+        let own = "Error: no healthy Codex account is available: alice=reauth_required\n";
+        let log =
+            format!("{}{}", tick(THIS_TICK, own), tick(NEXT_TICK, "# ACCOUNT_POOL_EXHAUSTED\n"));
+        let log_path = Path::new("/tmp/ws/.loom/logs/role-curator.log");
+        let detail = describe_role_failure(&log, log_path, THIS_TICK);
+        assert!(!detail.contains("ACCOUNT_POOL_EXHAUSTED"), "{detail:?}");
+        assert!(!detail.contains("token pool exhausted"), "{detail:?}");
+        assert!(detail.contains("no healthy Codex account"), "{detail:?}");
+    }
+
+    /// #16129: a tick whose own sentinel differs from the next tick's keeps
+    /// its own. The sentinel table is scanned in fixed order, so a region
+    /// merged with the next tick's would have matched its
+    /// `ACCOUNT_POOL_EXHAUSTED` before this tick's `RATE_LIMIT_ABORT`.
+    #[test]
+    fn describe_role_failure_keeps_its_own_sentinel_beside_a_different_later_one() {
+        let log = format!(
+            "{}{}",
+            tick(THIS_TICK, "# RATE_LIMIT_ABORT\n"),
+            tick(NEXT_TICK, "# ACCOUNT_POOL_EXHAUSTED\n")
+        );
+        let log_path = Path::new("/tmp/ws/.loom/logs/role-curator.log");
+        let detail = describe_role_failure(&log, log_path, THIS_TICK);
+        assert!(detail.contains("RATE_LIMIT_ABORT"), "{detail:?}");
+        assert!(detail.contains("rate-limit abort"), "{detail:?}");
+        assert!(!detail.contains("ACCOUNT_POOL_EXHAUSTED"), "{detail:?}");
     }
 }

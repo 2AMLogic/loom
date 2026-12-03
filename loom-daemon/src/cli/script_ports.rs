@@ -8,8 +8,7 @@
 //!
 //! They are gathered into one flattened enum for two reasons. They are one
 //! family, added and reviewed together as the epic lands each port; and
-//! `main.rs` is over `.loom/docs/file-size-policy.md`'s threshold and frozen,
-//! so each new port must cost it nothing. Flattening keeps every subcommand
+//! each new port must cost `main.rs` nothing. Flattening keeps every subcommand
 //! top-level on the CLI (`loom-daemon classify-dependency-block`, not
 //! `loom-daemon script-ports classify-dependency-block`) while `main.rs` holds
 //! a single variant and a single dispatch arm for all of them.
@@ -110,12 +109,8 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     MergePrRefs(super::merge_pr_refs::MergePrRefsCommand),
 
-    /// `worktree.sh`'s repo-global worktree-add lock (#8195, slice 1) — the
-    /// lock every destructive path in that script stands behind, and which
-    /// #6014/#6017 showed could be released by a holder that no longer owned
-    /// it.
-    #[command(subcommand)]
-    WorktreeLock(super::worktree_lock::WorktreeLockCommand),
+    #[command(flatten)]
+    Worktree(super::worktree_commands::WorktreeCommands),
 
     /// `worktree.sh`/`spawn-claude.sh`/`lib/cargo-target-dir.sh`'s per-worktree
     /// cargo target dir (#8458): provision one and record its marker, derive
@@ -138,34 +133,6 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     WorktreeWip(super::worktree_wip::WorktreeWipCommand),
 
-    /// `worktree.sh remove <N>` (#8195, slice 3): the operator-facing
-    /// single-worktree removal verb, and the destructive half of that script —
-    /// `git worktree remove --force`, the #5177 `rm -rf` fallback, the #7239
-    /// cargo-target-dir reclaim and the squash-aware `git branch -D` all hang
-    /// off it. Exit 0 = removed or an idempotent no-op, 1 = refused (nothing
-    /// deleted) or the removal failed.
-    WorktreeRemove(super::worktree_remove::WorktreeRemoveArgs),
-
-    /// `worktree.sh`'s post-`git worktree add` symlink provisioning (#8195,
-    /// slice 4): root and nested `node_modules`, `worktree.linkPaths`,
-    /// `.mcp.json`, and the `info/exclude` entry each one needs so `git add
-    /// -A` cannot stage it (#3528/#5474). The part of the create path that is
-    /// all path interpolation — four `ln -s "$src" "$dst"` pairs and a
-    /// `find | read` loop — which is #7858's class. Exit 0 always: this is
-    /// best-effort by contract and the worktree already exists.
-    /// `--retire-aliases` instead unlinks the pnpm `node_modules` aliases
-    /// pre-#8944 worktrees still carry (#9152; exit 1 if an unlink failed).
-    WorktreeLink(super::worktree_link::WorktreeLinkArgs),
-
-    /// `worktree.sh`'s crash-debris pre-flight (#8195, slice 5): the stale
-    /// `index.lock`/`HEAD.lock`/`gitdir.lock` sweep and the **orphan guard**
-    /// that `rm -rf`s an `issue-<N>` dir `git worktree list` does not know
-    /// about. The guard whose false answer deleted a LIVE worktree twice over
-    /// (#7858/#7849 — a porcelain path split on whitespace, and a candidate
-    /// resolved logically instead of physically). Exit 0 always: both shell
-    /// call sites already discard the status with `|| true`.
-    WorktreeCleanup(super::worktree_cleanup::WorktreeCleanupArgs),
-
     /// `lib/worktree-race-rescue.sh`'s `loom_worktree_reset_or_rescue` (#8195,
     /// slice 6): the guard in front of `worktree.sh`'s stale-worktree
     /// `git reset --hard` — refuse while a live process holds the worktree
@@ -174,24 +141,6 @@ pub(crate) enum ScriptPortCommand {
     /// discarding them (#6706/#6334, the #6320 incident). Exit 0 = reset,
     /// 1 = refused and nothing changed, 2 = the reset itself failed.
     WorktreeReset(super::worktree_reset::WorktreeResetArgs),
-
-    /// `worktree.sh`'s `_handle_feature_branch_in_main_worktree` (#8195 slice
-    /// 7): the recovery `_try_worktree_add` falls into when `git worktree
-    /// add` refuses because the target branch is already checked out in the
-    /// main workspace. The one arm of the create path that is pure string
-    /// parsing of an arbitrary git error message — #7858's class again. Exit
-    /// 0 = handled (no retry), 1 = not this error, 2 = auto-recovered, retry.
-    WorktreeBranchConflict(super::worktree_branch_conflict::WorktreeBranchConflictArgs),
-
-    /// `worktree.sh`'s post-`git worktree add` submodule initialization
-    /// (#8195 slice 8): the `git submodule status | grep '^-' | awk '{print
-    /// $2}'` work list — #7858's whitespace-split-path class, on the string
-    /// that is then used as BOTH a `--reference` directory and a git
-    /// pathspec — plus a `timeout(1)` that does not exist on a stock macOS, a
-    /// `--reference` fast path that never once fired, and a `$$`-keyed
-    /// failure flag in world-writable `/tmp`. Exit 0 always: best-effort by
-    /// contract, and the worktree already exists.
-    WorktreeSubmodules(super::worktree_submodules::WorktreeSubmodulesArgs),
 
     /// `worktree.sh`'s upstream-tracking correction and stale-worktree drift
     /// report (#8195 slice 9) — which the script carried as TWO hand-
@@ -213,86 +162,9 @@ pub(crate) enum ScriptPortCommand {
     /// Exit 0 always; one line, four tokens.
     WorktreeStaleRef(super::worktree_stale_ref::WorktreeStaleRefArgs),
 
-    /// `worktree.sh`'s CLOSED-UNMERGED arm (#9083): the third state a pushed
-    /// `origin/feature/issue-N` can be in, next to the open-PR (#4823/#7765)
-    /// and merged-PR (#5657) arms that already had answers. A tip that is the
-    /// head of a PR closed WITHOUT merging carries work somebody decided not
-    /// to take, and reusing it silently seeded a worktree with a reverted
-    /// slice plus a rejected follow-up, tens of commits behind `main` (the
-    /// #8195 incident). Exit 0 = proceed and reuse as before, 1 = refuse; every
-    /// inability to decide is 0, because a forge outage must never block
-    /// worktree creation.
-    WorktreeClosedPrBranch(super::worktree_closed_pr_branch::WorktreeClosedPrBranchArgs),
-    /// `worktree.sh`'s `--sparse <paths...>` / `--full` family (#8195 slice
-    /// 10), on both arms it reaches: after `git worktree add --no-checkout`,
-    /// and the "worktree already exists" re-configure early exit. Retires a
-    /// silent exit 128 on any cone git rejects, an unescaped cone-to-JSON
-    /// builder, and a `git worktree list | grep -q` substring registration
-    /// check that could disagree with the orphan guard about the same
-    /// directory. Exit 0 applied, 1 refused/failed, 2 could not run.
-    WorktreeSparse(super::worktree_sparse::WorktreeSparseArgs),
-
-    /// `worktree.sh`'s base-ref preparation (#8195 slice 13): the fetch of
-    /// `origin/$DEFAULT_BRANCH` and the `--base <branch>` stacked-PR
-    /// resolution (validate, fetch, prefer `origin/<base>`, fall back to a
-    /// local branch, refuse when neither exists). Prints `TOKEN<TAB>text`
-    /// records the shell replays; `--json` refusal documents are built with
-    /// `serde_json` instead of spliced by hand. Exit 0 resolved, 1 refused.
-    WorktreeBase(super::worktree_base::WorktreeBaseArgs),
-
     /// Which open PR (if any) a Builder's committed work should be stacked on
     /// (#12759): one `STACK-PARENT …` line, exit 0 for every decision.
     StackParent(super::stack_parent::StackParentArgs),
-
-    /// `worktree.sh`'s in-worktree predicate and both decisions it gated
-    /// (#8195 slice 11): the `--check` verb, and the create path's
-    /// auto-navigation out of a worktree. The retired
-    /// `[[ "$(git rev-parse --git-common-dir)" != "$(git rev-parse
-    /// --show-toplevel)/.git" ]]` compared a path git answers RELATIVELY
-    /// against an absolute one, so it was constant-true from every position a
-    /// caller can stand in: `--check` reported the primary clone as a worktree
-    /// and its exit 1 was dead code, and every `worktree.sh <N>` printed four
-    /// spurious navigation lines. Exit 0/1 are the verb's two answers;
-    /// `--porcelain` (the create arm's record stream) is always 0.
-    WorktreeCheck(super::worktree_check::WorktreeCheckArgs),
-
-    /// `worktree.sh`'s "the worktree directory already exists" arm, whole
-    /// (#8195 slice 12): the registration probe, the preserve-vs-reset verdict,
-    /// the #3548 sentinel back-fill and the stale-worktree `git reset --hard`
-    /// behind its #6334 rescue guard. Retires the LAST unanchored
-    /// `git worktree list | grep -q "$WORKTREE_PATH"` in the script — a
-    /// substring match against symlink-RESOLVED paths, which refused a live
-    /// worktree on any repo reached through a symlink (every macOS `/tmp`
-    /// fixture) and accepted an unregistered `issue-4` beside a registered
-    /// `issue-44`, then wrote a sentinel into it. Exit 0 = the worktree is
-    /// usable, 1 = not a registered worktree (or the sentinel could not be
-    /// written).
-    WorktreeExisting(super::worktree_existing::WorktreeExistingArgs),
-
-    /// `worktree.sh`'s LOCAL-branch reuse arm, whole (#8195 slice 14): the
-    /// "already exists - reusing it" warning, the #6095/#6100 upstream
-    /// correction (reached in-process, retiring the shell's last
-    /// `_worktree_upstream_check` call site), the #8280 already-landed refusal
-    /// and its degenerate-tip guard, and the base-ref divergence warning. Four
-    /// steps whose ORDER is the contract, so they move as one unit. Retires a
-    /// hand-spliced `--json` refusal document that was not valid JSON for any
-    /// refname holding a quote — `git check-ref-format` permits one, and
-    /// `$BRANCH_NAME` is operator input via the custom-branch argument. Exit 0
-    /// = reuse, 1 = refuse; every inability to decide is 0, because a forge
-    /// outage must never block worktree creation.
-    WorktreeBranchReuse(super::worktree_branch_reuse::WorktreeBranchReuseArgs),
-
-    /// The forge round-trip behind `lib/worktree-forge-pr-check.sh`'s #7765
-    /// fresh-branch-shadow guard (#8195 slice 15) — the ORIGIN-branch sibling
-    /// of `WorktreeBranchReuse`'s LOCAL-branch arm. Answers whether an OPEN
-    /// PR already head-matches a branch `worktree.sh` is about to create
-    /// fresh, distinguishing "confirmed no PR" / "no forge remote at all,
-    /// nothing to shadow" from "the query itself failed" — the #7863
-    /// regression was exactly those last two collapsing into each other.
-    /// Prints a `TOKEN<TAB>text` record stream; always exits 0 (a query, not
-    /// a refusal — the shell library still builds the `jq -cn` refusal
-    /// documents itself).
-    WorktreeOpenPr(super::worktree_open_pr::WorktreeOpenPrArgs),
 
     /// `claude-wrapper.sh`'s retry/rotation classifiers (#8037): retry vs give
     /// up, rotate, mark a credential dead, and the backoff curve. Exit 0 when
@@ -426,6 +298,21 @@ pub(crate) enum ScriptPortCommand {
     /// `contract`-category script per the shell language policy.
     GitBlobLines(super::git_blob_lines::GitBlobLinesArgs),
 
+    /// `verify-proposal-refs.sh`'s generated-output declaration check
+    /// (#15387): a proposal cites an ABSENT generated report as
+    /// `` `build/verification/verify-fast.json` (generated by `Makefile:270`) ``
+    /// and this verb decides whether that is a valid citation or a miss, by
+    /// reading the CITED line of the TRACKED producer from the pinned
+    /// `--rev` (never the working tree) and requiring the output path to
+    /// appear on it as a complete argument or as an exact Make rule target.
+    /// Exit 0 verified; 1 disproof with a `BAD OUTPUT DECL: …` line on stdout
+    /// the caller splices into its miss list; 10 unreadable producer
+    /// (inconclusive, never a miss); 2 usage.
+    /// Shares git_blob_lines' symlink-aware blob reader. Not a port: the
+    /// shell never had this check — brand-new native verb per the shell
+    /// language policy.
+    VerifyOutputDecl(super::verify_output_decl::VerifyOutputDeclArgs),
+
     /// Curator's Affected-Files preflight (#9400): `affected-files check`
     /// classifies each listed path against the build base. Not a port: it
     /// replaces a bash loop inlined in the Curator prompt, which parked every
@@ -440,6 +327,17 @@ pub(crate) enum ScriptPortCommand {
     /// lost or duplicated. Not a port: brand-new native verb.
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
+
+    /// Guide Step 3's WORK_PLAN.md write path (#15219): `work-plan-receipt
+    /// record|reset|read` owns the `.loom-work-plan-receipt` file, and
+    /// `work-plan-splice` replaces the `guide:plan-body` marker region from
+    /// stdin. Behind a verb because the role prompt pastes Step 3 into a
+    /// Bash tool call verbatim: the inline `rm`/redirect/`mktemp` shapes it
+    /// used were denied by the default guard before execution, leaving the
+    /// #13923 provenance gate unreachable from a guarded shell. Not a port:
+    /// the shell it replaces lived inline in the role prompt.
+    #[command(subcommand)]
+    Guide(super::guide_work_plan::GuideCommand),
 
     /// The fleet singleton-job captain gate (#8848), shell-facing half: is
     /// THIS host the one declared to run `<job-name>`? Exit 0 arm, 3 another
@@ -655,6 +553,9 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     ForgeInventory(super::forge_inventory_cmd::ForgeInventoryCommand),
 
+    /// Classify the exact GitHub CI tree using the installed docs-only policy.
+    CiDocsOnly(super::ci_docs_only::CiDocsOnlyArgs),
+
     /// Combined-tree CI qualification for the merge queue (#10257): `audit`
     /// reports relied-on suites that do not validate the merge-group commit;
     /// `eligibility` decides whether a repository may pilot queue mode.
@@ -705,26 +606,14 @@ impl ScriptPortCommand {
             ScriptPortCommand::InstallCompat(cmd) => cmd.run(),
             ScriptPortCommand::MergePr(cmd) => cmd.run(),
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
-            ScriptPortCommand::WorktreeLock(cmd) => cmd.run(),
+            ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
-            ScriptPortCommand::WorktreeRemove(args) => args.run(),
-            ScriptPortCommand::WorktreeLink(args) => args.run(),
-            ScriptPortCommand::WorktreeCleanup(args) => args.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
-            ScriptPortCommand::WorktreeBranchConflict(args) => args.run(),
-            ScriptPortCommand::WorktreeSubmodules(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
             ScriptPortCommand::WorktreeStaleRef(args) => args.run(),
-            ScriptPortCommand::WorktreeClosedPrBranch(args) => args.run(),
-            ScriptPortCommand::WorktreeSparse(args) => args.run(),
-            ScriptPortCommand::WorktreeBase(args) => args.run(),
             ScriptPortCommand::StackParent(args) => args.run(),
-            ScriptPortCommand::WorktreeCheck(args) => args.run(),
             ScriptPortCommand::CodexHooks(cmd) => cmd.run(),
-            ScriptPortCommand::WorktreeExisting(args) => args.run(),
-            ScriptPortCommand::WorktreeBranchReuse(args) => args.run(),
-            ScriptPortCommand::WorktreeOpenPr(args) => args.run(),
             ScriptPortCommand::RetryClassify(cmd) => cmd.run(),
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
@@ -736,15 +625,19 @@ impl ScriptPortCommand {
             ScriptPortCommand::WorktreeState(cmd) => cmd.run(),
             ScriptPortCommand::DuplicateScan(args) => args.run(),
             ScriptPortCommand::PremiseCheck(args) => args.run(),
-            ScriptPortCommand::OperatorDecision(cmd) => cmd.run(),
+            ScriptPortCommand::OperatorDecision(cmd) => {
+                cmd.run(crate::operator_decision::cli::WorkflowWriter::Gh)
+            }
             ScriptPortCommand::ReconcileStack(args) => args.run(),
             ScriptPortCommand::OrphanReplace(cmd) => cmd.run(),
             ScriptPortCommand::PushLease(cmd) => cmd.run(),
             ScriptPortCommand::BranchUpdate(cmd) => cmd.run(),
             ScriptPortCommand::GenerateAgentSkills(args) => args.run(),
             ScriptPortCommand::GitBlobLines(args) => args.run(),
+            ScriptPortCommand::VerifyOutputDecl(args) => args.run(),
             ScriptPortCommand::AffectedFiles(cmd) => cmd.run(),
             ScriptPortCommand::WorkDocs(cmd) => cmd.run(),
+            ScriptPortCommand::Guide(cmd) => cmd.run(),
             ScriptPortCommand::FleetCaptain(args) => args.run(),
             ScriptPortCommand::RoleToolPolicy(cmd) => cmd.run(),
             ScriptPortCommand::CommandAnalysis(cmd) => cmd.run(),
@@ -757,7 +650,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckRenovateLabels(args) => args.run(),
             ScriptPortCommand::Guards(cmd) => cmd.run(),
             ScriptPortCommand::PrLatency(args) => args.run(),
-            ScriptPortCommand::ParkRecord(cmd) => cmd.run(),
+            ScriptPortCommand::ParkRecord(cmd) => {
+                cmd.run(crate::operator_decision::cli::WorkflowWriter::Gh)
+            }
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
@@ -765,6 +660,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
+            ScriptPortCommand::CiDocsOnly(args) => args.run(),
             ScriptPortCommand::MergeGroupCi(cmd) => cmd.run(),
             ScriptPortCommand::ForgeProbe(args) => args.run(),
             ScriptPortCommand::ResyncPin(cmd) => cmd.run(),
@@ -799,11 +695,6 @@ pub(crate) enum MergePrCommand {
     /// `--allow-red-required <ctx>` overrides named contexts with an audit
     /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
-
-    /// Read-only report of which required checks and paths forced the #8508
-    /// re-dates (#9746), from the trailers on the re-date commits reachable
-    /// from `--ref` (default origin/main) within `--since` (default 24h).
-    RedateReport(super::merge_pr_redate_report::RedateReportArgs),
 
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge
     /// whose current head does not carry `loom:pr`, unless
@@ -1003,13 +894,6 @@ pub(crate) enum MergePrCommand {
     /// decision — see `cli::merge_pr_closed_building`.
     ClosedBuilding(super::merge_pr_closed_building::ClosedBuildingArgs),
 
-    /// Did THIS PR's merge close `--issue` (#8942)? The gate in front of
-    /// Champion Step 4's negated-reference reopen. Facts on stdin (the
-    /// `--print-query` GraphQL response and/or REST issue + pull objects);
-    /// exit 0 = yes, 1 = no, 3 = could not answer, each with one
-    /// `LOOM-CLOSED-BY-MERGE` line — see `cli::merge_pr_closed_by_merge`.
-    ClosedByMerge(super::merge_pr_closed_by_merge::ClosedByMergeArgs),
-
     /// The post-merge stacked-child reconcile PLAN (#3747 item 1): the
     /// parent-branch gate, the `[{number, headRefName}]` children-rollup parse
     /// (on stdin) and each child's derived issue number. Prints
@@ -1097,12 +981,6 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
-
-    /// The whole post-merge stacked-child reconcile pass (#8191 slice 3): plan,
-    /// per-child route, deferral comment or `reconcile-stack.sh`. Snapshot on
-    /// stdin; `LEVEL<TAB>message` records ended by `LOOM-STACKED-RECONCILE DONE`
-    /// — see `cli::merge_pr_stacked_reconcile`.
-    StackedReconcile(super::merge_pr_stacked_reconcile::StackedReconcileArgs),
 }
 
 impl MergePrCommand {
@@ -1112,7 +990,6 @@ impl MergePrCommand {
             MergePrCommand::ReleaseHold(args) => args.run(),
             MergePrCommand::TreeChecks(args) => args.run(),
             MergePrCommand::RequiredChecks(args) => args.run(),
-            MergePrCommand::RedateReport(args) => args.run(),
             MergePrCommand::LoomPrGuard(args) => args.run(),
             MergePrCommand::LoomPrOverrideComment(args) => args.run(),
             MergePrCommand::HoldState(args) => args.run(),
@@ -1138,7 +1015,6 @@ impl MergePrCommand {
             MergePrCommand::PartialComment(args) => args.run(),
             MergePrCommand::ClassifyResponse(args) => args.run(),
             MergePrCommand::ClosedBuilding(args) => args.run(),
-            MergePrCommand::ClosedByMerge(args) => args.run(),
             MergePrCommand::ReconcilePlan(args) => args.run(),
             MergePrCommand::ReconcileChild(args) => args.run(),
             MergePrCommand::RetargetChildren(args) => args.run(),
@@ -1150,7 +1026,6 @@ impl MergePrCommand {
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
-            MergePrCommand::StackedReconcile(args) => args.run(),
         }
     }
 }

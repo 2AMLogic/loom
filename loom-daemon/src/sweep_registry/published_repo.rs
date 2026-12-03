@@ -56,26 +56,7 @@ impl SweepRegistry {
         let log_path = self.compute_log_path(issue);
         self.entries.insert(
             sweep_id.clone(),
-            SweepInfo {
-                pgid: None,
-                sweep_id,
-                kind: SweepKind::Issue(issue),
-                pid: 0,
-                token_name: "unknown".into(),
-                runtime: "unknown".into(),
-                runtime_source: None,
-                log_path,
-                idempotency_key: None,
-                started_at: Utc::now(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
-                overflow: false,
-            },
+            SweepInfo::test_fixture(sweep_id, SweepKind::Issue(issue), 0, log_path),
         );
     }
 }

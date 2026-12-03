@@ -86,8 +86,8 @@ impl ParkKind {
 
 /// The short, stable digest of a fingerprint (#12024): the first 16 hex
 /// characters of its SHA-256. It is what the streak, the persisted holds, the
-/// hold notice and the fleet-wide `NoopStreak` ad compare, so every host
-/// (and every daemon version from #12024 on) derives the same value.
+/// hold notice compare, so every host (and every daemon version from #12024
+/// on) derives the same value.
 #[must_use]
 pub(crate) fn digest(fingerprint: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -139,6 +139,10 @@ pub(super) struct IssueSnapshot {
     pub(super) linked_pr: String,
     /// `(reference, state)` per dependency the body names.
     pub(super) dependencies: Vec<(String, String)>,
+    /// The issue body the same read produced. Not part of the fingerprint
+    /// (a body matters through its dependencies); it is what the release
+    /// hands the tracker guard before restoring `loom:issue` (#16162).
+    pub(super) body: String,
 }
 
 impl IssueSnapshot {
@@ -237,6 +241,7 @@ mod tests {
             comments: vec!["1:2026-10-01T00:00:00Z".into()],
             linked_pr: "none".into(),
             dependencies: vec![("o/r#5".into(), "open".into())],
+            body: String::new(),
         }
     }
 

@@ -55,15 +55,18 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         return host(args);
     }
     let (config, dir) = lifecycle::resolve(&root, &name)?;
-    let selection = if std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none() {
+    let selection = if !leased {
+        // The manual, unleased path launches on the account it resolved and
+        // no other: a busy named seat refuses with its own reason, never a
+        // different seat a pool walk would hand back (#14627).
         Some(
-            dispatch::Selection::prepare(
+            dispatch::Selection::prepare_named(
                 &root,
-                "codex",
-                None,
+                &config,
                 JobKind::Role,
                 None,
                 &format!("manual-{}", uuid::Uuid::new_v4()),
+                dispatch::ForgeNeed::of_role(&std::env::var("LOOM_ROLE").unwrap_or_default()),
             )?
             .context("private profile was not selected")?,
         )
@@ -77,7 +80,14 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         .as_ref()
         .or_else(|| selection.as_ref().and_then(|s| s.lease()))
         .context("private dispatch has no owned account lease")?;
-    let job = lease::read(&dir)?.context("private dispatch lost its durable job identity")?;
+    if lease.dir != dir
+        || selection
+            .as_ref()
+            .is_some_and(|selection| selection.name != config.account)
+    {
+        bail!("{}", dispatch::WRONG_ACCOUNT);
+    }
+    let job = lease::read(&lease.dir)?.context("private dispatch lost its durable job identity")?;
     // The clone this job was prepared in, from the durable job the lease owns:
     // an empty repository is the legacy primary, anything else must still be a
     // registered clone of this account or the launch is refused.
@@ -243,6 +253,10 @@ fn authorize_unleased(
 /// so the step ends `refused claim_lost` on its own claim. Without
 /// `LOOM_SWEEP_LEASE_RENEW_DISPATCHED` it cannot know the dispatch already
 /// published and renews that lease, and tries to publish a second one.
+/// `LOOM_LEASE_PUBLISH_HOSTNAME` must agree with `LOOM_LEASE_HOST_ID`
+/// (#13998): a host that opts into raw publishing has its daemon publish
+/// `host=<raw>`, and a session without the opt-in derives the opaque id
+/// instead — it would read its own lease as a peer's (fails closed).
 ///
 /// The four `GIT_*` names are the commit identity. The session image has no
 /// global git config and the private clone no local one, so without them
@@ -257,6 +271,7 @@ const FORWARDED_CONTEXT: &[&str] = &[
     "LOOM_SWEEP_CLAIM_OWNED",
     "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
     "LOOM_LEASE_HOST_ID",
+    "LOOM_LEASE_PUBLISH_HOSTNAME",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
@@ -343,6 +358,9 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "sweep-7".into(),
@@ -400,6 +418,9 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "step-builder-20-1".into(),
@@ -417,6 +438,7 @@ mod tests {
             "LOOM_SWEEP_CLAIM_OWNED=20",
             "LOOM_SWEEP_LEASE_RENEW_DISPATCHED=20",
             "LOOM_LEASE_HOST_ID=fleet-host-7",
+            "LOOM_LEASE_PUBLISH_HOSTNAME=1",
             "GIT_AUTHOR_NAME=fleet-bot[bot]",
             "GIT_AUTHOR_EMAIL=1+fleet-bot[bot]@users.noreply.example.invalid",
             "GIT_COMMITTER_NAME=fleet-bot[bot]",
@@ -463,6 +485,9 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let id = identify("https://example.invalid/o/second").unwrap();
         config.repositories.push(Registered {
@@ -504,6 +529,9 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         }
     }
 
@@ -532,6 +560,11 @@ mod tests {
         let stale = forge_auth::published_owner_workspace(owner);
         let fresh_dir =
             crate::credential_preflight::github_app_gh_config_dir_for_owner(primary.path(), owner);
+        let stale_dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(stale.path(), owner);
+        let stale_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        forge_auth::stamp_hosts_yml(&stale_dir, stale_time);
+        forge_auth::stamp_hosts_yml(&fresh_dir, stale_time + std::time::Duration::from_secs(60));
         let checkout = primary.path().as_os_str().to_owned();
         let seen = std::cell::RefCell::new(None);
         let resolve = |root: &Path, repository: &str| {
@@ -640,6 +673,9 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            session_image: None,
+            extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "o".into(),

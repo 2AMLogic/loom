@@ -2,14 +2,29 @@ use super::*;
 use crate::activity::ActivityDb;
 use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
 use crate::types::SweepKind;
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
 
-type TestContext = (
-    Arc<Mutex<TerminalManager>>,
-    Arc<Mutex<ActivityDb>>,
-    Arc<Mutex<SweepRegistry>>,
-    Arc<EventBus>,
-);
+struct TestContext {
+    terminal_manager: Arc<Mutex<TerminalManager>>,
+    db: Arc<Mutex<ActivityDb>>,
+    registry: Arc<Mutex<SweepRegistry>>,
+    bus: Arc<EventBus>,
+    // Fields drop in declaration order. Keep the database and journal directory alive until last.
+    _dir: TempDir,
+}
+
+impl TestContext {
+    fn request(&self, request: Request) -> Response {
+        handle_request(
+            request,
+            &self.terminal_manager,
+            &self.db,
+            &self.registry,
+            &self.bus,
+            &test_pool(),
+        )
+    }
+}
 
 /// A process-wide leaked runtime handle so [`WorkspacePool`]s can be built in
 /// synchronous `#[test]` cases (Issue #3929). Reapers spawned onto it during
@@ -51,21 +66,28 @@ fn setup_test_context() -> TestContext {
     let db = Arc::new(Mutex::new(db));
     let mut sr_config = SweepRegistryConfig::new(dir.path().to_path_buf());
     sr_config.skip_label_flip = true;
+    // Confine the #3953 sweep journal to this fixture's tempdir — never the
+    // real machine-level `~/.loom/sweeps.json`.
+    sr_config.journal_path = Some(dir.path().join("test-sweeps-journal.json"));
     let bus = Arc::new(EventBus::new());
     let mut registry = SweepRegistry::new(sr_config);
     registry.set_event_bus(bus.clone());
     let sr = Arc::new(Mutex::new(registry));
-    // Keep dir alive so the temp directory isn't deleted
-    std::mem::forget(dir);
-    (tm, db, sr, bus)
+    TestContext {
+        terminal_manager: tm,
+        db,
+        registry: sr,
+        bus,
+        _dir: dir,
+    }
 }
 
 // ===== Ping/Pong =====
 
 #[test]
 fn test_handle_request_ping() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(Request::Ping, &tm, &db, &sr, &bus, &test_pool());
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::Ping);
     assert!(matches!(response, Response::Pong));
 }
 
@@ -73,10 +95,10 @@ fn test_handle_request_ping() {
 
 #[test]
 fn test_handle_request_list_terminals_empty() {
-    let (tm, db, sr, bus) = setup_test_context();
+    let ctx = setup_test_context();
     // Set LOOM_NO_RESTORE to prevent tmux restore attempts
     std::env::set_var("LOOM_NO_RESTORE", "1");
-    let response = handle_request(Request::ListTerminals, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::ListTerminals);
     std::env::remove_var("LOOM_NO_RESTORE");
     match response {
         Response::TerminalList { terminals } => {
@@ -90,17 +112,10 @@ fn test_handle_request_list_terminals_empty() {
 
 #[test]
 fn test_handle_request_get_current_commit_nonexistent_dir() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(
-        Request::GetCurrentCommit {
-            working_dir: "/nonexistent/path".to_string(),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::GetCurrentCommit {
+        working_dir: "/nonexistent/path".to_string(),
+    });
     match response {
         Response::CurrentCommit { commit } => {
             assert!(commit.is_none());
@@ -113,91 +128,16 @@ fn test_handle_request_get_current_commit_nonexistent_dir() {
 
 #[test]
 fn test_handle_request_get_terminal_activity_empty() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(
-        Request::GetTerminalActivity {
-            id: "nonexistent".to_string(),
-            limit: 10,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::GetTerminalActivity {
+        id: "nonexistent".to_string(),
+        limit: 10,
+    });
     match response {
         Response::TerminalActivity { entries } => {
             assert!(entries.is_empty());
         }
         other => panic!("Expected TerminalActivity, got: {other:?}"),
-    }
-}
-
-// ===== GetAllClaims =====
-
-#[test]
-fn test_handle_request_get_all_claims_empty() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(Request::GetAllClaims, &tm, &db, &sr, &bus, &test_pool());
-    match response {
-        Response::Claims(claims) => {
-            assert!(claims.is_empty());
-        }
-        other => panic!("Expected Claims, got: {other:?}"),
-    }
-}
-
-// ===== GetClaimsSummary =====
-
-#[test]
-fn test_handle_request_get_claims_summary() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(
-        Request::GetClaimsSummary {
-            stale_threshold_secs: Some(3600),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
-    match response {
-        Response::ClaimsSummary(summary) => {
-            assert_eq!(summary.total_claims, 0);
-        }
-        other => panic!("Expected ClaimsSummary, got: {other:?}"),
-    }
-}
-
-// ===== CaptureGitChanges with nonexistent dir =====
-
-#[test]
-fn test_handle_request_capture_git_changes_no_repo() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(
-        Request::CaptureGitChanges {
-            input_id: 1,
-            working_dir: "/nonexistent/path".to_string(),
-            before_commit: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
-    match response {
-        Response::GitChangesCaptured {
-            files_changed,
-            lines_added,
-            lines_removed,
-        } => {
-            assert_eq!(files_changed, 0);
-            assert_eq!(lines_added, 0);
-            assert_eq!(lines_removed, 0);
-        }
-        other => panic!("Expected GitChangesCaptured, got: {other:?}"),
     }
 }
 
@@ -212,7 +152,7 @@ fn test_handle_request_capture_git_changes_no_repo() {
 /// production.
 #[test]
 fn test_send_input_then_get_terminal_output_correlates_cost_by_issue() {
-    let (tm, db, sr, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let terminal_id = format!("ipc-test-4554-{}", std::process::id());
 
     // Seed the terminal's output file directly: `get_terminal_output` reads
@@ -241,17 +181,10 @@ fn test_send_input_then_get_terminal_output_correlates_cost_by_issue() {
     // terminal, so delivery itself fails — that's fine: the DB write and
     // the correlation tracking both happen unconditionally before delivery
     // is attempted (mirrors production, where the two are also decoupled).
-    let send_response = handle_request(
-        Request::SendInput {
-            id: terminal_id.clone(),
-            data: "some command".to_string(),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let send_response = ctx.request(Request::SendInput {
+        id: terminal_id.clone(),
+        data: "some command".to_string(),
+    });
     assert!(
         matches!(send_response, Response::StructuredError(_)),
         "expected delivery to fail for an unregistered terminal id, got: {send_response:?}"
@@ -260,23 +193,21 @@ fn test_send_input_then_get_terminal_output_correlates_cost_by_issue() {
     // `GetTerminalOutput` reads the seeded file and, with the fix,
     // correlates its forge-event/resource-usage writes to the input
     // recorded above instead of writing `input_id: None`.
-    let output_response = handle_request(
-        Request::GetTerminalOutput {
-            id: terminal_id.clone(),
-            start_byte: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let output_response = ctx.request(Request::GetTerminalOutput {
+        id: terminal_id.clone(),
+        start_byte: None,
+    });
     assert!(
         matches!(output_response, Response::TerminalOutput { .. }),
         "expected TerminalOutput, got: {output_response:?}"
     );
 
-    let cost = db.lock().unwrap().get_cost_by_issue(Some(4554)).unwrap();
+    let cost = ctx
+        .db
+        .lock()
+        .unwrap()
+        .get_cost_by_issue(Some(4554))
+        .unwrap();
     assert!(
         !cost.is_empty(),
         "expected a non-empty cost-by-issue rollup for issue #4554 after a recorded turn \
@@ -347,6 +278,26 @@ fn fake_headroom(occupancy: usize, dynamic_cap: usize) -> DispatchHeadroom {
         occupancy,
         dynamic_cap,
         token_axis_limit: 5,
+    }
+}
+
+/// Build an issue-kind [`Request::DispatchSweep`] carrying the repeated
+/// per-test option set (`idempotency_key`, `model`, `effort`, `depends_on`
+/// and `dispatch_origin` all `None`, `force: false`). Only the issue number
+/// and the workspace root — the routing inputs each test actually varies —
+/// are parameters; a supplied path keeps the lossy string conversion the
+/// replaced literals used. Tests exercising other contracts (PR-set kind,
+/// wire-format serde) keep their explicit request shapes.
+fn issue_dispatch(issue: u32, workspace_root: Option<&std::path::Path>) -> Request {
+    Request::DispatchSweep {
+        kind: SweepKind::Issue(issue),
+        idempotency_key: None,
+        model: None,
+        effort: None,
+        depends_on: None,
+        workspace_root: workspace_root.map(|root| root.to_string_lossy().into_owned()),
+        force: false,
+        dispatch_origin: None,
     }
 }
 
@@ -449,7 +400,7 @@ fn dispatch_headroom_advisory_dedups_on_state_change() {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_still_dispatches_under_synthetic_low_headroom() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
     // Absent `workspace_root` now consults the on-disk workspace registry
     // (#4299) — pin it to an empty temp registry so this test's outcome
@@ -460,20 +411,11 @@ fn test_dispatch_sweep_still_dispatches_under_synthetic_low_headroom() {
 
     let dispatch_issue = |n: u32| {
         handle_request(
-            Request::DispatchSweep {
-                kind: SweepKind::Issue(n),
-                idempotency_key: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                workspace_root: None,
-                force: false,
-                dispatch_origin: None,
-            },
-            &tm,
-            &db,
+            issue_dispatch(n, None),
+            &ctx.terminal_manager,
+            &ctx.db,
             &sr,
-            &bus,
+            &ctx.bus,
             &test_pool(),
         )
     };
@@ -500,20 +442,12 @@ fn test_dispatch_sweep_still_dispatches_under_synthetic_low_headroom() {
 
 #[test]
 fn test_handle_request_list_sweeps_empty() {
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::ListSweeps {
-            state_filter: None,
-            workspace_root: None,
-            all_workspaces: false,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::ListSweeps {
+        state_filter: None,
+        workspace_root: None,
+        all_workspaces: false,
+    });
     match response {
         Response::SweepList { sweeps } => {
             assert!(sweeps.is_empty());
@@ -529,7 +463,7 @@ fn test_handle_request_list_sweeps_empty() {
 #[test]
 #[serial_test::serial]
 fn test_sweep_requests_route_to_explicit_workspace_root() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
 
     // Default workspace (repo A) and a second managed repo (repo B), each a
     // fixture registry with a fake spawn bin + skip_label_flip.
@@ -552,20 +486,11 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
 
     // Dispatch issue #42 into repo B explicitly.
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(42),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(42, Some(dir_b.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     let sweep_id = match dispatched {
@@ -580,10 +505,10 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
             workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
             all_workspaces: false,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match listed_b {
@@ -606,10 +531,10 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
             workspace_root: None,
             all_workspaces: false,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match listed_default {
@@ -626,10 +551,10 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
             sweep_id: sweep_id.clone(),
             workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     assert!(
@@ -641,10 +566,10 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
             sweep_id,
             workspace_root: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     assert!(
@@ -661,20 +586,39 @@ fn test_sweep_requests_route_to_explicit_workspace_root() {
 // `REGISTRY_PATH_ENV` at a temp file (via `seed_temp_registry`) rather
 // than touching the real `~/.loom/workspaces.json`.
 
-/// `all_workspaces: true` aggregates sweeps from every registered root in
-/// one call — no caller-supplied `workspace_root` needed — and each
-/// returned `SweepInfo` still carries the `repo` field naming its owner,
-/// so a fleet-wide caller never needs to already know the individual repo
-/// roots (the issue's core acceptance criterion).
+/// One two-workspace fixture for the four `ListSweeps` routing cases
+/// (`all_workspaces` × `workspace_root`, Issue #6006 — deferred follow-up
+/// to #3930): the fan-out is strictly opt-in, the flag wins over an
+/// explicit root, and each `SweepInfo` still carries the `repo` field
+/// naming its owner, so a fleet-wide caller never needs to already know
+/// the individual repo roots. Seeding the two roots once (instead of one
+/// fixture per case) keeps every assertion on the complete
+/// owning-repository list, so a response carrying the wrong owner or a
+/// short count fails, not just the length check.
+///
+/// Routing matrix asserted, in order:
+///
+/// 1. Only repo B populated — with fan-out disabled, the default request
+///    sees nothing (byte-for-byte pre-#6006 behavior) and a request for B
+///    sees B alone.
+/// 2. While repo A is still empty, fan-out with an explicit root naming A
+///    must still see B alone: the flag wins over the requested root, which
+///    catches a handler that scopes to the explicitly requested root.
+/// 3. Both repos populated — with fan-out enabled, an explicit request for
+///    B (catching a handler that falls back to the default workspace) and
+///    a request with no explicit root must each return exactly one sweep
+///    from A and one from B.
 #[test]
 #[serial_test::serial]
-fn test_list_sweeps_all_workspaces_fans_out_across_registered_roots() {
-    let (tm, db, _, bus) = setup_test_context();
+fn test_list_sweeps_all_workspaces_routing_matrix() {
+    let ctx = setup_test_context();
 
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
     let root_a = crate::workspace_registry::normalize_path(dir_a.path());
     let root_b = crate::workspace_registry::normalize_path(dir_b.path());
+    let repo_a = dir_a.path().display().to_string();
+    let repo_b = dir_b.path().display().to_string();
 
     let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
     pool.seed(root_a, sr_default.clone());
@@ -683,43 +627,41 @@ fn test_list_sweeps_all_workspaces_fans_out_across_registered_roots() {
     // Register BOTH roots so `effective_roots` enumerates both.
     let _guard = seed_temp_registry(&[dir_a.path(), dir_b.path()]);
 
-    let dispatched_a = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(60_060),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_a.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
-    );
-    assert!(
-        matches!(dispatched_a, Response::SweepDispatched { .. }),
-        "expected SweepDispatched for repo A, got: {dispatched_a:?}"
-    );
+    // Issue a `ListSweeps` request and normalize the response to the
+    // sorted list of owning repositories — count-preserving and
+    // order-independent. The flag and requested root are echoed into every
+    // failure message.
+    let owning_repos = |all: bool, root: Option<&str>| -> Vec<Option<String>> {
+        let routing = format!("all_workspaces={all}, workspace_root={root:?}");
+        match handle_request(
+            Request::ListSweeps {
+                state_filter: None,
+                workspace_root: root.map(String::from),
+                all_workspaces: all,
+            },
+            &ctx.terminal_manager,
+            &ctx.db,
+            &sr_default,
+            &ctx.bus,
+            &pool,
+        ) {
+            Response::SweepList { sweeps } => {
+                let mut repos: Vec<Option<String>> =
+                    sweeps.iter().map(|s| s.repo.clone()).collect();
+                repos.sort();
+                repos
+            }
+            other => panic!("{routing}: expected SweepList, got: {other:?}"),
+        }
+    };
 
+    // Populate repo B only.
     let dispatched_b = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(60_061),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(60_060, Some(dir_b.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     assert!(
@@ -727,191 +669,61 @@ fn test_list_sweeps_all_workspaces_fans_out_across_registered_roots() {
         "expected SweepDispatched for repo B, got: {dispatched_b:?}"
     );
 
-    // Fleet-wide fan-out: no `workspace_root`, just `all_workspaces: true`.
-    let listed_all = handle_request(
-        Request::ListSweeps {
-            state_filter: None,
-            workspace_root: None,
-            all_workspaces: true,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
+    // Fan-out off: the default workspace (repo A) must not see repo B's
+    // sweep — the fan-out is strictly opt-in, never a reinterpretation of
+    // the `workspace_root: None` contract.
+    assert_eq!(
+        owning_repos(false, None),
+        Vec::<Option<String>>::new(),
+        "all_workspaces=false, workspace_root=None: default-only listing must ignore repo B's sweep"
     );
-    match listed_all {
-        Response::SweepList { sweeps } => {
-            assert_eq!(sweeps.len(), 2, "fan-out must see both repos' sweeps");
-            let repos: std::collections::BTreeSet<_> =
-                sweeps.iter().map(|s| s.repo.clone()).collect();
-            assert_eq!(
-                repos,
-                std::collections::BTreeSet::from([
-                    Some(dir_a.path().display().to_string()),
-                    Some(dir_b.path().display().to_string()),
-                ]),
-                "each SweepInfo must carry its owning repo, no repo omitted"
-            );
-        }
-        other => panic!("Expected SweepList, got: {other:?}"),
-    }
-}
-
-/// Regression guard: `all_workspaces` absent/`false` reproduces
-/// byte-for-byte pre-#6006 `workspace_root`-scoped (or
-/// default-workspace-only) behavior even when multiple workspaces are
-/// registered and populated — the fan-out is strictly opt-in, never a
-/// reinterpretation of the existing `None`/absent `workspace_root`
-/// contract. Also asserts an explicit `workspace_root` still scopes to
-/// that one repo when `all_workspaces` is left at its default.
-#[test]
-#[serial_test::serial]
-fn test_list_sweeps_all_workspaces_false_preserves_single_workspace_behavior() {
-    let (tm, db, _, bus) = setup_test_context();
-
-    let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
-    let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
-    let root_a = crate::workspace_registry::normalize_path(dir_a.path());
-    let root_b = crate::workspace_registry::normalize_path(dir_b.path());
-
-    let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
-    pool.seed(root_a, sr_default.clone());
-    pool.seed(root_b.clone(), sr_b.clone());
-
-    let _guard = seed_temp_registry(&[dir_a.path(), dir_b.path()]);
-
-    // Dispatch into repo B only.
-    let dispatched_b = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(60_062),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
+    // Fan-out off: an explicit root still scopes to that one repo.
+    assert_eq!(
+        owning_repos(false, Some(&repo_b)),
+        vec![Some(repo_b.clone())],
+        "all_workspaces=false, workspace_root={repo_b:?}: explicit root must scope to repo B alone"
     );
-    assert!(matches!(dispatched_b, Response::SweepDispatched { .. }));
 
-    // Default (`workspace_root: None`, `all_workspaces: false`) must NOT
-    // see repo B's sweep, exactly as before #6006 — even though repo B is
-    // now registered and populated.
-    let listed_default = handle_request(
-        Request::ListSweeps {
-            state_filter: None,
-            workspace_root: None,
-            all_workspaces: false,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
+    // Repo A is still empty: fan-out with an explicit root naming A must
+    // still see repo B's sweep — the flag wins, so a handler that scopes
+    // to the requested root (and returns nothing) fails here.
+    assert_eq!(
+        owning_repos(true, Some(&repo_a)),
+        vec![Some(repo_b.clone())],
+        "all_workspaces=true, workspace_root={repo_a:?}: fan-out must ignore the requested root and see repo B"
     );
-    match listed_default {
-        Response::SweepList { sweeps } => assert!(
-            sweeps.is_empty(),
-            "default-only listing must ignore repo B's sweep even though it exists"
-        ),
-        other => panic!("Expected SweepList, got: {other:?}"),
-    }
 
-    // An explicit `workspace_root` still scopes to that one repo when
-    // `all_workspaces` is left at its default.
-    let listed_b = handle_request(
-        Request::ListSweeps {
-            state_filter: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            all_workspaces: false,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
-    );
-    match listed_b {
-        Response::SweepList { sweeps } => {
-            assert_eq!(sweeps.len(), 1, "explicit workspace_root still scopes to repo B");
-        }
-        other => panic!("Expected SweepList, got: {other:?}"),
-    }
-}
-
-/// `all_workspaces: true` and an explicit `workspace_root` are mutually
-/// exclusive by design — the flag always wins. Repo A's sweep is still
-/// visible in the fan-out even though `workspace_root` names repo B.
-#[test]
-#[serial_test::serial]
-fn test_list_sweeps_all_workspaces_true_ignores_explicit_workspace_root() {
-    let (tm, db, _, bus) = setup_test_context();
-
-    let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
-    let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
-    let root_a = crate::workspace_registry::normalize_path(dir_a.path());
-    let root_b = crate::workspace_registry::normalize_path(dir_b.path());
-
-    let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
-    pool.seed(root_a, sr_default.clone());
-    pool.seed(root_b.clone(), sr_b.clone());
-
-    let _guard = seed_temp_registry(&[dir_a.path(), dir_b.path()]);
-
+    // Populate repo A as well.
     let dispatched_a = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(60_063),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_a.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(60_061, Some(dir_a.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
-    assert!(matches!(dispatched_a, Response::SweepDispatched { .. }));
+    assert!(
+        matches!(dispatched_a, Response::SweepDispatched { .. }),
+        "expected SweepDispatched for repo A, got: {dispatched_a:?}"
+    );
 
-    // `workspace_root` names repo B, but `all_workspaces: true` wins —
-    // repo A's sweep is still visible in the aggregated response.
-    let listed = handle_request(
-        Request::ListSweeps {
-            state_filter: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            all_workspaces: true,
-        },
-        &tm,
-        &db,
-        &sr_default,
-        &bus,
-        &pool,
+    let mut both_repos = vec![Some(repo_a.clone()), Some(repo_b.clone())];
+    both_repos.sort();
+
+    // Fan-out with an explicit root naming B, both roots populated:
+    // exactly one sweep per repo — a handler that falls back to the
+    // default workspace (repo A only) fails here.
+    assert_eq!(
+        owning_repos(true, Some(&repo_b)),
+        both_repos.clone(),
+        "all_workspaces=true, workspace_root={repo_b:?}: fan-out must aggregate one sweep from each repo"
     );
-    match listed {
-        Response::SweepList { sweeps } => {
-            assert_eq!(
-                sweeps.len(),
-                1,
-                "fan-out must include repo A's sweep despite workspace_root naming repo B"
-            );
-            assert_eq!(
-                sweeps[0].repo.as_deref(),
-                Some(dir_a.path().display().to_string().as_str())
-            );
-        }
-        other => panic!("Expected SweepList, got: {other:?}"),
-    }
+    // Fan-out with no explicit root: the same aggregation.
+    assert_eq!(
+        owning_repos(true, None),
+        both_repos,
+        "all_workspaces=true, workspace_root=None: fan-out must aggregate one sweep from each repo"
+    );
 }
 
 // ===== Dispatch-path workspace resolution (#4299) =====
@@ -948,7 +760,7 @@ fn seed_temp_registry(roots: &[&Path]) -> RegistryEnvGuard {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_absent_workspace_root_targets_single_registration() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
     let root_a = crate::workspace_registry::normalize_path(dir_a.path());
@@ -964,20 +776,11 @@ fn test_dispatch_sweep_absent_workspace_root_targets_single_registration() {
     let _guard = seed_temp_registry(&[dir_b.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(4299),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(4299, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     assert!(
@@ -992,10 +795,10 @@ fn test_dispatch_sweep_absent_workspace_root_targets_single_registration() {
             workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
             all_workspaces: false,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match listed_b {
@@ -1012,10 +815,10 @@ fn test_dispatch_sweep_absent_workspace_root_targets_single_registration() {
             workspace_root: None,
             all_workspaces: false,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match listed_default {
@@ -1034,7 +837,7 @@ fn test_dispatch_sweep_absent_workspace_root_targets_single_registration() {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_ambiguous_registry_errors_without_explicit_param() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
     let (sr_c, dir_c, _rec_c) = setup_sweep_registry_in_tempdir();
@@ -1050,20 +853,11 @@ fn test_dispatch_sweep_ambiguous_registry_errors_without_explicit_param() {
     let _guard = seed_temp_registry(&[dir_b.path(), dir_c.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(4299),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(4299, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match dispatched {
@@ -1088,7 +882,7 @@ fn test_dispatch_sweep_ambiguous_registry_errors_without_explicit_param() {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_unregistered_explicit_workspace_root_is_structured_error() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let dir_unregistered = tempdir().unwrap();
     let root_a = crate::workspace_registry::normalize_path(dir_a.path());
@@ -1101,20 +895,11 @@ fn test_dispatch_sweep_unregistered_explicit_workspace_root_is_structured_error(
     let _guard = seed_temp_registry(&[dir_a.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(5210),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_unregistered.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(5210, Some(dir_unregistered.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match dispatched {
@@ -1156,7 +941,7 @@ fn test_dispatch_sweep_unregistered_explicit_workspace_root_is_structured_error(
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_unregistered_delegated_target_hint_names_delegate() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let dir_unregistered = tempdir().unwrap();
     std::fs::create_dir_all(dir_unregistered.path().join(".loom")).unwrap();
@@ -1174,20 +959,11 @@ fn test_dispatch_sweep_unregistered_delegated_target_hint_names_delegate() {
     let _guard = seed_temp_registry(&[dir_a.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(5345),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_unregistered.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(5345, Some(dir_unregistered.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match dispatched {
@@ -1212,7 +988,7 @@ fn test_dispatch_sweep_unregistered_delegated_target_hint_names_delegate() {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_succeeds_into_a_registered_delegated_workspace() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr_default, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
     std::fs::write(
@@ -1231,20 +1007,11 @@ fn test_dispatch_sweep_succeeds_into_a_registered_delegated_workspace() {
     let _guard = seed_temp_registry(&[dir_b.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(5345),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(5345, Some(dir_b.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     assert!(
@@ -1262,7 +1029,7 @@ fn test_dispatch_sweep_succeeds_into_a_registered_delegated_workspace() {
 #[test]
 #[serial_test::serial]
 fn test_dispatch_sweep_registered_workspace_missing_spawn_bin_surfaces_inner_error() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let dir = tempdir().unwrap();
     // Deliberately do NOT create `.loom/scripts/spawn-worker.sh` (or
     // `defaults/scripts/spawn-worker.sh`), and leave `spawn_bin` unset —
@@ -1281,20 +1048,11 @@ fn test_dispatch_sweep_registered_workspace_missing_spawn_bin_surfaces_inner_err
     std::env::remove_var(crate::sweep_registry::SPAWN_BIN_ENV);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(5210),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: Some(dir.path().to_string_lossy().into_owned()),
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(5210, Some(dir.path())),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match dispatched {
@@ -1323,7 +1081,7 @@ fn test_dispatch_sweep_wedge_guard_names_resolved_workspace_not_cwd() {
     // session carries `LOOM_RUNTIME=opencode`) admission rejected this fixture
     // on an unmet `mcp` capability before the wedge guard was ever reached.
     let _runtime_env = crate::runtime_selection_test_support::ClearedRuntimeSelectionEnv::new();
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     // Runtime admission is the first dispatch decision. Install a valid
@@ -1353,20 +1111,11 @@ fn test_dispatch_sweep_wedge_guard_names_resolved_workspace_not_cwd() {
     let _guard = seed_temp_registry(&[dir_b.path()]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(4299),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(4299, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match dispatched {
@@ -1396,6 +1145,7 @@ fn runtime_rejection_response_is_structured_and_secret_free_on_the_wire() {
         source: crate::runtime_admission::RuntimeSource::DefaultConfig,
         unmet_capabilities: vec!["worktreeIsolation".into()],
         reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
     });
     let wire = serde_json::to_string(&response).unwrap();
     assert!(wire.contains("\"type\":\"RuntimeRejected\""));
@@ -1412,27 +1162,18 @@ fn runtime_rejection_response_is_structured_and_secret_free_on_the_wire() {
 #[test]
 #[serial_test::serial]
 fn test_handle_request_dispatch_sweep_happy_path() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
     // #4299: pin the registry to empty so `workspace_root: None` resolution
     // is deterministic regardless of the host's real registry.
     let _registry_guard = seed_temp_registry(&[]);
 
     let response = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(2024),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(2024, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     match response {
@@ -1460,10 +1201,10 @@ fn test_handle_request_dispatch_sweep_happy_path() {
             workspace_root: None,
             all_workspaces: false,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     match response {
@@ -1496,27 +1237,18 @@ fn test_handle_request_dispatch_sweep_happy_path() {
 #[test]
 #[serial_test::serial]
 fn test_handle_request_dispatch_sweep_exports_claim_ownership_marker() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, _dir, record_log) = setup_sweep_registry_in_tempdir();
     // #4299: pin the registry to empty so `workspace_root: None` resolution
     // is deterministic regardless of the host's real registry.
     let _registry_guard = seed_temp_registry(&[]);
 
     let response = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(3964),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(3964, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     assert!(
@@ -1551,67 +1283,164 @@ fn test_handle_request_dispatch_sweep_exports_claim_ownership_marker() {
     );
 }
 
+/// #15850: `handle_request`'s synchronous `Request::DispatchSweep` arm maps
+/// its failures through `dispatch_result_to_response` — the mapper
+/// `dispatch_sweep_nonblocking` already uses — so a dispatch refused into a
+/// held workspace is logged at the hold's own level (#11928): a
+/// `maintain-only` hold is policy, logged at `Info`; a fault-class hold stays
+/// at `Warn`. Until #15850 the arm inlined its own mapping and logged every
+/// failure at `Warn`.
+#[test]
+#[serial_test::serial]
+fn test_handle_request_dispatch_sweep_logs_a_held_workspace_at_the_hold_level() {
+    use crate::workspace_hold::{set_for_test, HeldCopy, HoldKind, WorkspaceHold};
+
+    let ctx = setup_test_context();
+    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let _registry_guard = seed_temp_registry(&[]);
+    let root = sr.lock().unwrap().config().workspace_root.clone();
+
+    for (hold_kind, level) in [
+        (HoldKind::MaintainOnly, log::Level::Info),
+        (HoldKind::InstallIncompatible, log::Level::Warn),
+    ] {
+        set_for_test(
+            &root,
+            Some(WorkspaceHold {
+                kind: hold_kind,
+                copy: HeldCopy::Registry,
+                since: Utc::now(),
+                detail: "test fixture hold (#15850)".to_string(),
+                verdict_at: Utc::now(),
+            }),
+        );
+
+        let mut response = None;
+        let logs = crate::test_log_capture::capture_logs(|| {
+            response = Some(handle_request(
+                issue_dispatch(15_850, None),
+                &ctx.terminal_manager,
+                &ctx.db,
+                &sr,
+                &ctx.bus,
+                &test_pool(),
+            ));
+        });
+        set_for_test(&root, None);
+
+        match response.expect("a response") {
+            Response::Error { message } => assert!(
+                message.starts_with("dispatch_sweep failed: refusing to dispatch"),
+                "{message}"
+            ),
+            other => panic!("expected the held workspace to refuse the dispatch, got {other:?}"),
+        }
+        let failure_line = format!("dispatch_sweep: {:?} failed: ", SweepKind::Issue(15_850));
+        let failures: Vec<_> = logs
+            .iter()
+            .filter(|(_, message)| message.starts_with(&failure_line))
+            .collect();
+        assert_eq!(failures.len(), 1, "exactly one failure line: {logs:?}");
+        assert_eq!(failures[0].0, level, "{hold_kind:?} hold: {logs:?}");
+    }
+}
+
 /// Issue #5340: `Request::DispatchSweep` — routed through `handle_client`,
 /// not `handle_request` — is the one dispatch producer whose admission was
 /// never actually gated on `DrainState`'s flag, unlike the work-finder,
 /// epic supervisor, and role runner, which all read it in-process each
 /// tick. These tests exercise [`drain_dispatch_refusal`] — the exact
 /// decision `handle_client` makes before ever calling `handle_request` —
-/// directly with a plain `bool`, matching the
+/// directly with a plain [`DispatchHold`], matching the
 /// [`rate_limit_dispatch_refusal_tests`] pattern just above (a real
 /// `DrainState` is a `Mutex`-guarded singleton per daemon process, not
 /// something a unit test wants to mutate to exercise one decision).
 mod drain_dispatch_refusal_tests {
     use super::*;
+    use crate::ipc::DispatchHold;
 
-    /// Not draining ⇒ never refuses, regardless of `force`. This is the
-    /// overwhelmingly common case (no drain in progress) and must be a
-    /// complete no-op.
-    #[test]
-    fn not_draining_never_refuses() {
-        let kind = SweepKind::Issue(5340);
-        assert!(drain_dispatch_refusal(&kind, false, false).is_none());
-        assert!(drain_dispatch_refusal(&kind, false, true).is_none());
-    }
+    /// The pre-#15300 drain refusal, byte for byte.
+    const DRAIN_MESSAGE: &str = "dispatch_sweep refused: an active drain (`restart --drain`) is \
+         pausing new dispatch pending a supervised restart (#4090/#5340). Check progress with \
+         `loom-daemon status`, cancel the drain with `loom-daemon restart --abort-drain` to \
+         resume normal dispatch immediately, or re-run with force to override.";
 
-    /// The core #5340 fix: an active drain refuses a plain (non-forced)
-    /// explicit dispatch, with a message that names the drain, points at
-    /// `loom-daemon status` to check progress, and `restart --abort-drain`
-    /// to resume dispatch immediately.
-    #[test]
-    fn draining_refuses_without_force() {
-        let kind = SweepKind::Issue(5340);
-        let response = drain_dispatch_refusal(&kind, true, false);
-        match response {
-            Some(Response::Error { message }) => {
-                assert!(
-                    message.contains("drain"),
-                    "expected the drain refusal message, got: {message}"
-                );
-                assert!(
-                    message.contains("loom-daemon status"),
-                    "expected a pointer to checking status, got: {message}"
-                );
-                assert!(
-                    message.contains("--abort-drain"),
-                    "expected the abort-drain escape hatch, got: {message}"
-                );
-            }
+    fn refusal_message(hold: &DispatchHold) -> String {
+        match drain_dispatch_refusal(&SweepKind::Issue(5340), hold, false) {
+            Some(Response::Error { message }) => message,
             other => panic!("Expected Some(Response::Error), got: {other:?}"),
         }
     }
 
-    /// `force: true` overrides the drain refusal independently of the
-    /// host-distress/rate-limit breakers' own `force` handling, even while
-    /// `is_draining` remains `true` throughout — an operator can still push
-    /// an urgent dispatch through a drain window.
+    /// No hold ⇒ never refuses, regardless of `force`. This is the
+    /// overwhelmingly common case and must be a complete no-op.
     #[test]
-    fn force_true_overrides_active_drain() {
+    fn not_draining_never_refuses() {
         let kind = SweepKind::Issue(5340);
-        assert!(
-            drain_dispatch_refusal(&kind, true, true).is_none(),
-            "force: true must bypass the drain refusal"
+        assert!(drain_dispatch_refusal(&kind, &DispatchHold::None, false).is_none());
+        assert!(drain_dispatch_refusal(&kind, &DispatchHold::None, true).is_none());
+    }
+
+    /// The #5340 fix, pinned by #15300: a genuine drain's refusal text is
+    /// unchanged byte for byte.
+    #[test]
+    fn draining_refuses_without_force() {
+        assert_eq!(refusal_message(&DispatchHold::Drain), DRAIN_MESSAGE);
+    }
+
+    /// #15300: a fleet hold names the fleet store and carries the hold note,
+    /// and never suggests the drain remedies (which would override the
+    /// operator's pause) or `force`.
+    #[test]
+    fn a_fleet_hold_names_the_fleet_store_not_a_drain() {
+        let note = "fleet-state hold: paused by op since 2026-10-13: maintenance; set it \
+                    running in the store";
+        let message = refusal_message(&DispatchHold::FleetHold(note.to_string()));
+        assert_eq!(
+            message,
+            format!("dispatch_sweep refused: host is paused in the fleet store: {note}")
         );
+        assert!(!message.contains("restart --drain"), "{message}");
+        assert!(!message.contains("--abort-drain"), "{message}");
+        assert!(!message.contains("force"), "{message}");
+    }
+
+    /// #15300: a local operator stop names the stop record (via its note).
+    #[test]
+    fn an_operator_stop_names_the_stop_record() {
+        let note = "dispatch HELD at startup: an operator stop is on record (/x/stop at t: r)";
+        let message = refusal_message(&DispatchHold::OperatorStop(note.to_string()));
+        assert_eq!(
+            message,
+            format!("dispatch_sweep refused: an operator stop is on record: {note}")
+        );
+        assert!(!message.contains("an active drain"), "{message}");
+    }
+
+    /// An H5 resume hold names itself, not a drain.
+    #[test]
+    fn a_roll_resume_hold_is_not_called_a_drain() {
+        let message = refusal_message(&DispatchHold::RollResume("verifying".to_string()));
+        assert!(message.contains("verifying"), "{message}");
+        assert!(!message.contains("an active drain"), "{message}");
+    }
+
+    /// `force: true` overrides every hold, including a fleet hold (unchanged
+    /// behaviour — #15300 is a wording fix, not a policy change).
+    #[test]
+    fn force_true_overrides_every_hold() {
+        let kind = SweepKind::Issue(5340);
+        for hold in [
+            DispatchHold::Drain,
+            DispatchHold::FleetHold("n".to_string()),
+            DispatchHold::OperatorStop("n".to_string()),
+            DispatchHold::RollResume("n".to_string()),
+        ] {
+            assert!(
+                drain_dispatch_refusal(&kind, &hold, true).is_none(),
+                "force: true must bypass {hold:?}"
+            );
+        }
     }
 }
 
@@ -1622,7 +1451,7 @@ mod drain_dispatch_refusal_tests {
 #[test]
 #[serial_test::serial]
 fn test_handle_request_dispatch_sweep_accepts_prset() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
     // #4299: pin the registry to empty so `workspace_root: None` resolution
     // is deterministic regardless of the host's real registry.
@@ -1639,10 +1468,10 @@ fn test_handle_request_dispatch_sweep_accepts_prset() {
             force: false,
             dispatch_origin: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     match response {
@@ -2294,20 +2123,13 @@ fn test_dispatch_sweep_serde_round_trip_with_depends_on() {
 
 #[tokio::test]
 async fn test_handle_request_publish_event_routes_to_subscribers() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let mut sub = bus.subscribe::<[&str; 0], &str>([]);
+    let ctx = setup_test_context();
+    let mut sub = ctx.bus.subscribe::<[&str; 0], &str>([]);
 
-    let response = handle_request(
-        Request::PublishEvent {
-            topic: "sweep.issue.123.phase".to_string(),
-            payload: serde_json::json!({"phase": "builder"}),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::PublishEvent {
+        topic: "sweep.issue.123.phase".to_string(),
+        payload: serde_json::json!({"phase": "builder"}),
+    });
 
     match response {
         Response::EventPublished { topic, receivers } => {
@@ -2319,8 +2141,7 @@ async fn test_handle_request_publish_event_routes_to_subscribers() {
 
     // Issue #4466: the documented child-published `sweep.issue.{N}.phase`
     // topic is upgraded to the typed `Event::SweepPhase` variant (was
-    // previously delivered as `Event::Generic`, which the narration sink
-    // never narrated).
+    // previously delivered as `Event::Generic`).
     let ev = sub.recv().await.unwrap();
     match ev {
         Event::SweepPhase {
@@ -2343,28 +2164,25 @@ async fn test_handle_request_publish_event_backfills_repo_from_dispatching_works
     // A child that omits `repo` would narrate under a bare `task_id` and
     // thread with issue #N of every other repo. The daemon dispatched it into
     // exactly one workspace, so it stamps that workspace's root.
-    let (tm, db, sr, bus) = setup_test_context();
-    let root = sr
+    let ctx = setup_test_context();
+    let root = ctx
+        .registry
         .lock()
         .unwrap()
         .config()
         .workspace_root
         .display()
         .to_string();
-    sr.lock().unwrap().seed_live_issue_sweep_for_test(321);
-    let mut sub = bus.subscribe::<[&str; 0], &str>([]);
+    ctx.registry
+        .lock()
+        .unwrap()
+        .seed_live_issue_sweep_for_test(321);
+    let mut sub = ctx.bus.subscribe::<[&str; 0], &str>([]);
 
-    handle_request(
-        Request::PublishEvent {
-            topic: "sweep.issue.321.phase".to_string(),
-            payload: serde_json::json!({"phase": "builder"}),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    ctx.request(Request::PublishEvent {
+        topic: "sweep.issue.321.phase".to_string(),
+        payload: serde_json::json!({"phase": "builder"}),
+    });
 
     match sub.recv().await.unwrap() {
         Event::SweepPhase { issue, repo, .. } => {
@@ -2379,24 +2197,17 @@ async fn test_handle_request_publish_event_backfills_repo_from_dispatching_works
 async fn test_handle_request_publish_event_upgrades_blocker_topic() {
     // Issue #4466: `sweep.issue.{N}.blocker` upgrades to `Event::SweepBlocker`
     // with the full documented payload (incl. the optional `repo`).
-    let (tm, db, sr, bus) = setup_test_context();
-    let mut sub = bus.subscribe::<[&str; 0], &str>([]);
+    let ctx = setup_test_context();
+    let mut sub = ctx.bus.subscribe::<[&str; 0], &str>([]);
 
-    handle_request(
-        Request::PublishEvent {
-            topic: "sweep.issue.456.blocker".to_string(),
-            payload: serde_json::json!({
-                "reason": "needs human decision",
-                "label_added": "loom:operator-only",
-                "repo": "/work/loom",
-            }),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    ctx.request(Request::PublishEvent {
+        topic: "sweep.issue.456.blocker".to_string(),
+        payload: serde_json::json!({
+            "reason": "needs human decision",
+            "label_added": "loom:operator-only",
+            "repo": "/work/loom",
+        }),
+    });
 
     match sub.recv().await.unwrap() {
         Event::SweepBlocker {
@@ -2418,24 +2229,17 @@ async fn test_handle_request_publish_event_upgrades_blocker_topic() {
 async fn test_handle_request_publish_event_phase_carries_pr_and_repo() {
     // Issue #4466: the optional `pr_number` + `repo` fields survive the
     // typed upgrade (the phase narration line appends ` · PR #M open`).
-    let (tm, db, sr, bus) = setup_test_context();
-    let mut sub = bus.subscribe::<[&str; 0], &str>([]);
+    let ctx = setup_test_context();
+    let mut sub = ctx.bus.subscribe::<[&str; 0], &str>([]);
 
-    handle_request(
-        Request::PublishEvent {
-            topic: "sweep.issue.789.phase".to_string(),
-            payload: serde_json::json!({
-                "phase": "judge",
-                "pr_number": 501,
-                "repo": "/work/loom",
-            }),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    ctx.request(Request::PublishEvent {
+        topic: "sweep.issue.789.phase".to_string(),
+        payload: serde_json::json!({
+            "phase": "judge",
+            "pr_number": 501,
+            "repo": "/work/loom",
+        }),
+    });
 
     match sub.recv().await.unwrap() {
         Event::SweepPhase {
@@ -2459,7 +2263,7 @@ async fn test_handle_request_publish_event_malformed_and_unknown_stay_generic() 
     // payload (missing required `phase`), an unknown sweep sub-topic, a
     // non-integer issue segment, and an entirely unrelated topic all stay
     // `Event::Generic` with the payload passed through UNCHANGED.
-    let (tm, db, sr, bus) = setup_test_context();
+    let ctx = setup_test_context();
 
     let cases: &[(&str, serde_json::Value)] = &[
         // Documented topic, but the required `phase` field is missing.
@@ -2475,18 +2279,11 @@ async fn test_handle_request_publish_event_malformed_and_unknown_stay_generic() 
     ];
 
     for (topic, payload) in cases {
-        let mut sub = bus.subscribe::<[&str; 0], &str>([]);
-        handle_request(
-            Request::PublishEvent {
-                topic: (*topic).to_string(),
-                payload: payload.clone(),
-            },
-            &tm,
-            &db,
-            &sr,
-            &bus,
-            &test_pool(),
-        );
+        let mut sub = ctx.bus.subscribe::<[&str; 0], &str>([]);
+        ctx.request(Request::PublishEvent {
+            topic: (*topic).to_string(),
+            payload: payload.clone(),
+        });
         match sub.recv().await.unwrap() {
             Event::Generic {
                 topic: got_topic,
@@ -2504,19 +2301,11 @@ async fn test_handle_request_publish_event_malformed_and_unknown_stay_generic() 
 
 #[test]
 fn test_handle_request_get_sweep_status_missing() {
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::GetSweepStatus {
-            sweep_id: "no-such-sweep".to_string(),
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::GetSweepStatus {
+        sweep_id: "no-such-sweep".to_string(),
+        workspace_root: None,
+    });
     match response {
         Response::SweepStatus { info } => assert!(info.is_none()),
         other => panic!("Expected SweepStatus, got: {other:?}"),
@@ -2525,20 +2314,12 @@ fn test_handle_request_get_sweep_status_missing() {
 
 #[test]
 fn test_handle_request_tail_sweep_log_missing_sweep_returns_error() {
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::TailSweepLog {
-            sweep_id: "no-such-sweep".to_string(),
-            lines: 10,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::TailSweepLog {
+        sweep_id: "no-such-sweep".to_string(),
+        lines: 10,
+        workspace_root: None,
+    });
     match response {
         Response::Error { message } => {
             assert!(
@@ -2554,19 +2335,11 @@ fn test_handle_request_tail_sweep_log_missing_sweep_returns_error() {
 fn test_handle_request_clear_quarantine_noop() {
     // Issue #3939/#3960: clearing an issue that is not quarantined is an
     // idempotent no-op success routed through the full IPC dispatcher.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::ClearQuarantine {
-            issue: 4242,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::ClearQuarantine {
+        issue: 4242,
+        workspace_root: None,
+    });
     match response {
         Response::QuarantineCleared {
             issue,
@@ -2583,24 +2356,16 @@ fn test_handle_request_clear_quarantine_noop() {
 fn test_handle_request_clear_quarantine_clears_existing() {
     // Seed a quarantine directly, then clear it via the IPC dispatcher and
     // assert the in-memory state was released (was_quarantined: true).
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
     {
-        let mut reg = sr.lock().unwrap();
+        let mut reg = ctx.registry.lock().unwrap();
         reg.seed_quarantine_for_test(808);
         assert!(reg.is_quarantined(808));
     }
-    let response = handle_request(
-        Request::ClearQuarantine {
-            issue: 808,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::ClearQuarantine {
+        issue: 808,
+        workspace_root: None,
+    });
     match response {
         Response::QuarantineCleared {
             issue,
@@ -2611,7 +2376,7 @@ fn test_handle_request_clear_quarantine_clears_existing() {
         }
         other => panic!("Expected QuarantineCleared, got: {other:?}"),
     }
-    assert!(!sr.lock().unwrap().is_quarantined(808));
+    assert!(!ctx.registry.lock().unwrap().is_quarantined(808));
 }
 
 // ===== RecordDispatchFailure (Issue #6192) =====
@@ -2622,20 +2387,12 @@ fn test_handle_request_record_dispatch_failure_arms_backoff() {
     // caller with no direct registry access) records a failed dispatch
     // via IPC and gets back the resulting consecutive count + window,
     // mirroring the reaper's own automatic bookkeeping (#4485).
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::RecordDispatchFailure {
-            issue: 6192,
-            reason: Some("build-gate timeout: cargo test (1800s elapsed)".to_string()),
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::RecordDispatchFailure {
+        issue: 6192,
+        reason: Some("build-gate timeout: cargo test (1800s elapsed)".to_string()),
+        workspace_root: None,
+    });
     match response {
         Response::DispatchFailureRecorded {
             issue,
@@ -2652,41 +2409,26 @@ fn test_handle_request_record_dispatch_failure_arms_backoff() {
         }
         other => panic!("Expected DispatchFailureRecorded, got: {other:?}"),
     }
-    assert_eq!(sr.lock().unwrap().dispatch_failure_count(6192), 1);
+    assert_eq!(ctx.registry.lock().unwrap().dispatch_failure_count(6192), 1);
 }
 
 #[test]
 fn test_handle_request_record_dispatch_failure_accumulates_consecutive() {
     // Two calls for the same issue accumulate — mirrors the reaper
     // calling `record_dispatch_failure` on repeated failed dispatches.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
     for _ in 0..2 {
-        handle_request(
-            Request::RecordDispatchFailure {
-                issue: 6193,
-                reason: None,
-                workspace_root: None,
-            },
-            &tm,
-            &db,
-            &sr,
-            &bus,
-            &test_pool(),
-        );
-    }
-    let response = handle_request(
-        Request::RecordDispatchFailure {
+        ctx.request(Request::RecordDispatchFailure {
             issue: 6193,
             reason: None,
             workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+        });
+    }
+    let response = ctx.request(Request::RecordDispatchFailure {
+        issue: 6193,
+        reason: None,
+        workspace_root: None,
+    });
     match response {
         Response::DispatchFailureRecorded { consecutive, .. } => {
             assert_eq!(consecutive, 3, "three calls -> three consecutive failures");
@@ -2701,26 +2443,18 @@ fn test_handle_request_record_dispatch_failure_disabled_is_noop() {
     // idempotent no-op: `consecutive` stays 0 and `backoff_secs` is None,
     // never a hard error — mirrors `record_dispatch_failure`'s own early
     // return when `dispatch_backoff_config.enabled` is false.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
     {
-        let mut reg = sr.lock().unwrap();
+        let mut reg = ctx.registry.lock().unwrap();
         let mut cfg = reg.dispatch_backoff_config();
         cfg.enabled = false;
         reg.set_dispatch_backoff_config(cfg);
     }
-    let response = handle_request(
-        Request::RecordDispatchFailure {
-            issue: 6194,
-            reason: None,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RecordDispatchFailure {
+        issue: 6194,
+        reason: None,
+        workspace_root: None,
+    });
     match response {
         Response::DispatchFailureRecorded {
             issue,
@@ -2743,20 +2477,12 @@ fn test_handle_request_record_noop_release_arms_cooldown() {
     // access) records a self-reported no-op release via IPC and gets back
     // the resulting consecutive count + window, mirroring
     // `RecordDispatchFailure`'s own contract.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::RecordNoopRelease {
-            issue: 6670,
-            reason: Some("no update needed — diff touched only tooling-resync".to_string()),
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::RecordNoopRelease {
+        issue: 6670,
+        reason: Some("no update needed — diff touched only tooling-resync".to_string()),
+        workspace_root: None,
+    });
     match response {
         Response::NoopReleaseRecorded {
             issue,
@@ -2773,41 +2499,31 @@ fn test_handle_request_record_noop_release_arms_cooldown() {
         }
         other => panic!("Expected NoopReleaseRecorded, got: {other:?}"),
     }
-    assert_eq!(sr.lock().unwrap().noop_release_count(6670), 1);
+    assert!(ctx
+        .registry
+        .lock()
+        .unwrap()
+        .noop_cooldown_remaining(6670, Utc::now())
+        .is_some());
 }
 
 #[test]
 fn test_handle_request_record_noop_release_accumulates_consecutive() {
     // Two calls for the same issue accumulate — mirrors the sweep
     // orchestrator reporting "still nothing to do" on repeated passes.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
     for _ in 0..2 {
-        handle_request(
-            Request::RecordNoopRelease {
-                issue: 6671,
-                reason: None,
-                workspace_root: None,
-            },
-            &tm,
-            &db,
-            &sr,
-            &bus,
-            &test_pool(),
-        );
-    }
-    let response = handle_request(
-        Request::RecordNoopRelease {
+        ctx.request(Request::RecordNoopRelease {
             issue: 6671,
             reason: None,
             workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+        });
+    }
+    let response = ctx.request(Request::RecordNoopRelease {
+        issue: 6671,
+        reason: None,
+        workspace_root: None,
+    });
     match response {
         Response::NoopReleaseRecorded { consecutive, .. } => {
             assert_eq!(consecutive, 3, "three calls -> three consecutive no-op releases");
@@ -2822,26 +2538,18 @@ fn test_handle_request_record_noop_release_disabled_is_noop() {
     // idempotent no-op: `consecutive` stays 0 and `cooldown_secs` is None,
     // never a hard error — mirrors `record_noop_release`'s own early
     // return when `noop_cooldown_config.enabled` is false.
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
     {
-        let mut reg = sr.lock().unwrap();
+        let mut reg = ctx.registry.lock().unwrap();
         let mut cfg = reg.noop_cooldown_config();
         cfg.enabled = false;
         reg.set_noop_cooldown_config(cfg);
     }
-    let response = handle_request(
-        Request::RecordNoopRelease {
-            issue: 6672,
-            reason: None,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RecordNoopRelease {
+        issue: 6672,
+        reason: None,
+        workspace_root: None,
+    });
     match response {
         Response::NoopReleaseRecorded {
             issue,
@@ -2892,7 +2600,7 @@ fn test_handle_request_record_noop_release_disabled_is_noop() {
 #[test]
 #[serial_test::serial]
 fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
 
     // Default workspace (repo A, e.g. `rjwalters/loom`) and a second
     // managed repo (repo B, e.g. the live report's `2AMLogic/gf180-usb2-phy`)
@@ -2926,8 +2634,8 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
             ),
             workspace_root: Some(dir_b.path().to_string_lossy().into_owned()),
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         // Note: the handler's own `sweep_registry` param (`sr_default`)
         // is deliberately the DEFAULT registry here, exactly like every
         // production IPC call — a single daemon process shares one
@@ -2935,7 +2643,7 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
         // `resolve_registry`'s explicit-workspace_root arm is what must
         // route away from it.
         &sr_default,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     match response {
@@ -2961,11 +2669,10 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
     assert!(
         sr_b.lock()
             .unwrap()
-            .noop_cooldown_issues(now)
-            .contains(&EPIC_PHASE_ISSUE),
+            .noop_cooldown_remaining(EPIC_PHASE_ISSUE, now)
+            .is_some(),
         "repo B's own registry must see the armed cooldown for its issue"
     );
-    assert_eq!(sr_b.lock().unwrap().noop_release_count(EPIC_PHASE_ISSUE), 1);
 
     // The WRONG registry (the daemon's cwd-seeded default, repo A) must
     // NOT see it — this is the exact failure mode #6957 reports: a
@@ -2979,13 +2686,11 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
             .contains(&EPIC_PHASE_ISSUE),
         "the default (wrong) registry must NOT see repo B's cooldown"
     );
-    assert_eq!(
-        sr_default
-            .lock()
-            .unwrap()
-            .noop_release_count(EPIC_PHASE_ISSUE),
-        0
-    );
+    assert!(sr_default
+        .lock()
+        .unwrap()
+        .noop_cooldown_remaining(EPIC_PHASE_ISSUE, now)
+        .is_none());
 }
 
 /// Issue #6957 (edge case from the acceptance criteria): a
@@ -2999,21 +2704,13 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
 /// `workspace_root` calls.
 #[test]
 fn test_record_noop_release_none_workspace_root_still_targets_default() {
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let ctx = setup_test_context();
 
-    let response = handle_request(
-        Request::RecordNoopRelease {
-            issue: 6959,
-            reason: None,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RecordNoopRelease {
+        issue: 6959,
+        reason: None,
+        workspace_root: None,
+    });
     assert!(matches!(
         response,
         Response::NoopReleaseRecorded {
@@ -3022,7 +2719,12 @@ fn test_record_noop_release_none_workspace_root_still_targets_default() {
             ..
         }
     ));
-    assert_eq!(sr.lock().unwrap().noop_release_count(6959), 1);
+    assert!(ctx
+        .registry
+        .lock()
+        .unwrap()
+        .noop_cooldown_remaining(6959, Utc::now())
+        .is_some());
 }
 
 // ===== ListQuarantines (Issue #4215) =====
@@ -3040,7 +2742,7 @@ fn test_record_noop_release_none_workspace_root_still_targets_default() {
 fn test_handle_request_list_quarantines_empty_registry() {
     use crate::workspace_registry::REGISTRY_PATH_ENV;
 
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
@@ -3053,10 +2755,10 @@ fn test_handle_request_list_quarantines_empty_registry() {
         Request::ListQuarantines {
             workspace_root: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     std::env::remove_var(REGISTRY_PATH_ENV);
@@ -3074,7 +2776,7 @@ fn test_handle_request_list_quarantines_empty_registry() {
 fn test_handle_request_list_quarantines_seeded_entries() {
     use crate::workspace_registry::REGISTRY_PATH_ENV;
 
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
@@ -3093,10 +2795,10 @@ fn test_handle_request_list_quarantines_seeded_entries() {
         Request::ListQuarantines {
             workspace_root: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     std::env::remove_var(REGISTRY_PATH_ENV);
@@ -3122,7 +2824,7 @@ fn test_handle_request_list_quarantines_seeded_entries() {
 fn test_handle_request_list_quarantines_ttl_clamps_to_zero() {
     use crate::workspace_registry::REGISTRY_PATH_ENV;
 
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
@@ -3146,10 +2848,10 @@ fn test_handle_request_list_quarantines_ttl_clamps_to_zero() {
         Request::ListQuarantines {
             workspace_root: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &pool,
     );
     std::env::remove_var(REGISTRY_PATH_ENV);
@@ -3166,20 +2868,12 @@ fn test_handle_request_list_quarantines_ttl_clamps_to_zero() {
 
 #[test]
 fn test_handle_request_cancel_sweep_unknown_returns_error() {
-    let (tm, db, _, bus) = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
-    let response = handle_request(
-        Request::CancelSweep {
-            sweep_id: "no-such-sweep".to_string(),
-            grace_secs: 1,
-            workspace_root: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::CancelSweep {
+        sweep_id: "no-such-sweep".to_string(),
+        grace_secs: 1,
+        workspace_root: None,
+    });
     match response {
         Response::Error { message } => {
             assert!(
@@ -3246,27 +2940,18 @@ fn test_cancel_sweep_cli_and_mcp_frames_are_identical_on_the_wire() {
 #[test]
 #[serial_test::serial]
 fn test_handle_request_cancel_sweep_from_cli_frame_runs_the_shared_path() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let _registry_guard = seed_temp_registry(&[]);
 
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(4980),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            // `None` resolves to the default registry `sr` — the same
-            // tempdir-rooted registry the cancel below targets.
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        // `None` resolves to the default registry `sr` — the same
+        // tempdir-rooted registry the cancel below targets.
+        issue_dispatch(4980, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     let sweep_id = match dispatched {
@@ -3285,7 +2970,8 @@ fn test_handle_request_cancel_sweep_from_cli_frame_runs_the_shared_path() {
     .unwrap();
     let request: Request = serde_json::from_str(&frame).expect("CLI frame must parse");
 
-    let response = handle_request(request, &tm, &db, &sr, &bus, &test_pool());
+    let response =
+        handle_request(request, &ctx.terminal_manager, &ctx.db, &sr, &ctx.bus, &test_pool());
     match response {
         Response::SweepCancelled {
             sweep_id: cancelled,
@@ -3315,7 +3001,7 @@ fn test_handle_request_cancel_sweep_from_cli_frame_runs_the_shared_path() {
 #[test]
 #[serial_test::serial]
 fn test_handle_request_get_sweep_status_returns_existing() {
-    let (tm, db, _, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
     // #4299: pin the registry to empty so `workspace_root: None` resolution
     // is deterministic regardless of the host's real registry.
@@ -3323,20 +3009,11 @@ fn test_handle_request_get_sweep_status_returns_existing() {
 
     // Dispatch a sweep to get a real entry in the registry.
     let dispatched = handle_request(
-        Request::DispatchSweep {
-            kind: SweepKind::Issue(444),
-            idempotency_key: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            workspace_root: None,
-            force: false,
-            dispatch_origin: None,
-        },
-        &tm,
-        &db,
+        issue_dispatch(444, None),
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     let sweep_id = match dispatched {
@@ -3349,10 +3026,10 @@ fn test_handle_request_get_sweep_status_returns_existing() {
             sweep_id: sweep_id.clone(),
             workspace_root: None,
         },
-        &tm,
-        &db,
+        &ctx.terminal_manager,
+        &ctx.db,
         &sr,
-        &bus,
+        &ctx.bus,
         &test_pool(),
     );
     match response {
@@ -3791,15 +3468,16 @@ fn a_host_short_of_disk_ram_and_cpu_still_gets_the_configured_cap() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_capacity_bound_tracks_occupancy() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::REGISTRY_PATH_ENV;
+    use std::ffi::OsStr;
 
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(REGISTRY_PATH_ENV, &empty_reg);
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     // Provision a two-token pool so the dynamic cap is > 0 (a real ceiling).
     let tokens_dir = root.join(".loom").join("tokens");
@@ -3836,12 +3514,6 @@ fn test_build_daemon_status_capacity_bound_tracks_occupancy() {
         report.capacity_bound,
         "{cap} in-flight against cap {cap} must be capacity-bound",
     );
-
-    if let Some(v) = prev_shared {
-        std::env::set_var("LOOM_SHARED_TOKENS_DIR", v);
-    } else {
-        std::env::remove_var("LOOM_SHARED_TOKENS_DIR");
-    }
 }
 
 /// #5305: `capacity.token_bound` must be reachable again — it was
@@ -3852,15 +3524,16 @@ fn test_build_daemon_status_capacity_bound_tracks_occupancy() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_token_bound_reflects_zero_healthy_accounts() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::REGISTRY_PATH_ENV;
+    use std::ffi::OsStr;
 
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(REGISTRY_PATH_ENV, &empty_reg);
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     let tokens_dir = root.join(".loom").join("tokens");
     std::fs::create_dir_all(&tokens_dir).unwrap();
@@ -3902,12 +3575,6 @@ fn test_build_daemon_status_token_bound_reflects_zero_healthy_accounts() {
         report.capacity.token_bound,
         "zero healthy accounts ⇒ genuinely starved, guidance branch must be reachable"
     );
-
-    if let Some(v) = prev_shared {
-        std::env::set_var("LOOM_SHARED_TOKENS_DIR", v);
-    } else {
-        std::env::remove_var("LOOM_SHARED_TOKENS_DIR");
-    }
 }
 
 /// `build_daemon_status` reflects the per-repo main-health halt flag and
@@ -3917,8 +3584,10 @@ fn test_build_daemon_status_token_bound_reflects_zero_healthy_accounts() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_reports_halt_and_in_flight() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::REGISTRY_PATH_ENV;
+    use std::ffi::OsStr;
 
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
@@ -3926,13 +3595,12 @@ fn test_build_daemon_status_reports_halt_and_in_flight() {
     // Point the workspace registry at a nonexistent file so effective_roots
     // falls back to [root] (single-workspace equivalence).
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(REGISTRY_PATH_ENV, &empty_reg);
 
     // Disable the shared machine-level pool fallback (#3940) so the
     // token-pool assertions see only the tempdir workspace, not the
     // host's real ~/.loom/tokens (empty value = operator opt-out).
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     // Seed the pool with the default registry keyed at `root`.
     let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
@@ -3959,8 +3627,7 @@ fn test_build_daemon_status_reports_halt_and_in_flight() {
         report.dynamic_cap, expected_configured_max,
         "the cap is configured_max regardless of the empty token pool (#12406)"
     );
-    // #4345: a pool that never called start_safehouse_narration /
-    // start_peer_coordination still reports a live safehouse state — the
+    // #4345: a pool that never called start_merge_reporter still reports a live safehouse state — the
     // cell's own default, not a missing/`None` field.
     let safehouse = report
         .safehouse
@@ -3987,7 +3654,7 @@ fn test_build_daemon_status_reports_halt_and_in_flight() {
     // This is the exact ambiguity the issue is about: `pending` and
     // `disabled` both still allow dispatch, but they must not be
     // confused with `clear` (verified green).
-    std::env::remove_var(crate::main_health_gate::MAIN_HEALTH_GATE_ENABLE_ENV);
+    let _health_gate = EnvGuard::clear(&[crate::main_health_gate::MAIN_HEALTH_GATE_ENABLE_ENV]);
     std::fs::write(
             root.join(".loom").join("config.json"),
             r#"{"autonomous": {"mainHealthGate": {"enabled": true}}, "buildGate": {"enabled": true, "command": "true"}}"#,
@@ -4055,12 +3722,6 @@ fn test_build_daemon_status_reports_halt_and_in_flight() {
             .as_deref(),
         Some(reason)
     );
-
-    match prev_shared {
-        Some(v) => std::env::set_var("LOOM_SHARED_TOKENS_DIR", v),
-        None => std::env::remove_var("LOOM_SHARED_TOKENS_DIR"),
-    }
-    std::env::remove_var(REGISTRY_PATH_ENV);
 }
 
 /// Regression test for Issue #4279 (the silent-EOF `status` incident): once
@@ -4074,15 +3735,16 @@ fn test_build_daemon_status_reports_halt_and_in_flight() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_recovers_from_poisoned_registry() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::REGISTRY_PATH_ENV;
+    use std::ffi::OsStr;
 
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(REGISTRY_PATH_ENV, &empty_reg);
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
     pool.seed(root.clone(), sr.clone());
@@ -4105,12 +3767,6 @@ fn test_build_daemon_status_recovers_from_poisoned_registry() {
     let report = build_daemon_status(&pool, &health, &root, &test_credential_preflight());
     assert_eq!(report.per_repo.len(), 1, "single-workspace report still built");
     assert_eq!(report.per_repo[0].root, root);
-
-    match prev_shared {
-        Some(v) => std::env::set_var("LOOM_SHARED_TOKENS_DIR", v),
-        None => std::env::remove_var("LOOM_SHARED_TOKENS_DIR"),
-    }
-    std::env::remove_var(REGISTRY_PATH_ENV);
 }
 
 /// Regression test for Issue #4214 (the "vanish window" incident): a sweep
@@ -4124,15 +3780,16 @@ fn test_build_daemon_status_recovers_from_poisoned_registry() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_surfaces_unregistered_locked_sweep() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::REGISTRY_PATH_ENV;
+    use std::ffi::OsStr;
 
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(REGISTRY_PATH_ENV, &empty_reg);
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
     pool.seed(root.clone(), sr.clone());
@@ -4194,12 +3851,6 @@ fn test_build_daemon_status_surfaces_unregistered_locked_sweep() {
     assert_eq!(back.unregistered_locked.len(), 1);
     assert_eq!(back.unregistered_locked[0].issue, 4201);
     assert_eq!(back.unregistered_locked[0].owner_pid, std::process::id());
-
-    match prev_shared {
-        Some(v) => std::env::set_var("LOOM_SHARED_TOKENS_DIR", v),
-        None => std::env::remove_var("LOOM_SHARED_TOKENS_DIR"),
-    }
-    std::env::remove_var(REGISTRY_PATH_ENV);
 }
 
 /// `build_daemon_status` with two registered workspaces returns one `per_repo`
@@ -4287,21 +3938,15 @@ fn test_build_daemon_status_multi_workspace_per_repo_breakdown() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_per_repo_ranking_reflects_each_repos_own_pool() {
+    use crate::env_test_support::EnvGuard;
     use crate::main_health_gate::WorkspaceHealthStates;
     use crate::workspace_registry::{normalize_path, WorkspaceRegistry, REGISTRY_PATH_ENV};
+    use std::ffi::OsStr;
 
     let (sr_a, dir_a, _rec_a) = setup_sweep_registry_in_tempdir();
     let (sr_b, dir_b, _rec_b) = setup_sweep_registry_in_tempdir();
     let root_a = dir_a.path().to_path_buf();
     let root_b = dir_b.path().to_path_buf();
-
-    // Disable the shared machine-level pool fallback so each repo's own
-    // per-repo `.loom/tokens/` is the only pool `resolve_tokens_dir` can
-    // find for it — otherwise a repo with no per-repo pool would silently
-    // fall through to the host's real `~/.loom/tokens` (or a stale value
-    // left by another `#[serial]` test) instead of reporting "absent".
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
 
     // A registry listing BOTH managed repos, exactly like the sibling
     // multi-workspace test above.
@@ -4310,7 +3955,14 @@ fn test_build_daemon_status_per_repo_ranking_reflects_each_repos_own_pool() {
     reg.add(&root_a, None).unwrap();
     reg.add(&root_b, None).unwrap();
     reg.save(&reg_path).unwrap();
-    std::env::set_var(REGISTRY_PATH_ENV, &reg_path);
+
+    // Disable the shared machine-level pool fallback so each repo's own
+    // per-repo `.loom/tokens/` is the only pool `resolve_tokens_dir` can
+    // find for it — otherwise a repo with no per-repo pool would silently
+    // fall through to the host's real `~/.loom/tokens` (or a stale value
+    // left by another `#[serial]` test) instead of reporting "absent".
+    let _env = EnvGuard::set(REGISTRY_PATH_ENV, &reg_path)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     let canon_a = normalize_path(&root_a);
     let canon_b = normalize_path(&root_b);
@@ -4380,12 +4032,6 @@ fn test_build_daemon_status_per_repo_ranking_reflects_each_repos_own_pool() {
         "repo B's own ranking must read as fresh, got {:?}",
         b.ranking_age_secs
     );
-
-    match prev_shared {
-        Some(v) => std::env::set_var("LOOM_SHARED_TOKENS_DIR", v),
-        None => std::env::remove_var("LOOM_SHARED_TOKENS_DIR"),
-    }
-    std::env::remove_var(REGISTRY_PATH_ENV);
 }
 
 /// Issue #4326: a registry entry whose root directory has been deleted
@@ -4449,8 +4095,8 @@ fn test_build_daemon_status_flags_missing_root() {
 /// be intercepted in `handle_client`), it returns a loud Error sentinel.
 #[test]
 fn test_handle_request_daemon_status_short_circuits_to_error() {
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(Request::DaemonStatus, &tm, &db, &sr, &bus, &test_pool());
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::DaemonStatus);
     match response {
         Response::Error { message } => {
             assert!(
@@ -4467,17 +4113,10 @@ fn test_handle_request_subscribe_events_short_circuits_to_error() {
     // SubscribeEvents must be handled by stream_events (not the
     // dispatcher). If it ever reaches handle_request, the dispatcher
     // returns an Error sentinel so the bug is visible.
-    let (tm, db, sr, bus) = setup_test_context();
-    let response = handle_request(
-        Request::SubscribeEvents {
-            topics: vec!["sweep".to_string()],
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::SubscribeEvents {
+        topics: vec!["sweep".to_string()],
+    });
     match response {
         Response::Error { message } => {
             assert!(
@@ -4497,7 +4136,7 @@ fn test_handle_request_subscribe_events_short_circuits_to_error() {
 #[test]
 #[serial_test::serial]
 fn test_workspace_registry_ipc_roundtrip() {
-    let (tm, db, sr, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let dir = tempdir().unwrap();
     let registry_path = dir.path().join("workspaces.json");
     let repo = dir.path().join("repo");
@@ -4507,24 +4146,17 @@ fn test_workspace_registry_ipc_roundtrip() {
     std::env::set_var("LOOM_WORKSPACES_PATH", &registry_path);
 
     // Empty registry: list returns no workspaces.
-    let response = handle_request(Request::ListWorkspaces, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::ListWorkspaces);
     match response {
         Response::WorkspaceList { workspaces } => assert!(workspaces.is_empty()),
         other => panic!("Expected WorkspaceList, got: {other:?}"),
     }
 
     // Register.
-    let response = handle_request(
-        Request::RegisterWorkspace {
-            root: repo.to_string_lossy().into_owned(),
-            config_overrides: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RegisterWorkspace {
+        root: repo.to_string_lossy().into_owned(),
+        config_overrides: None,
+    });
     match response {
         Response::WorkspaceRegistered {
             root,
@@ -4538,17 +4170,10 @@ fn test_workspace_registry_ipc_roundtrip() {
     }
 
     // Re-register is idempotent (already_present = true).
-    let response = handle_request(
-        Request::RegisterWorkspace {
-            root: repo.to_string_lossy().into_owned(),
-            config_overrides: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RegisterWorkspace {
+        root: repo.to_string_lossy().into_owned(),
+        config_overrides: None,
+    });
     match response {
         Response::WorkspaceRegistered {
             already_present, ..
@@ -4557,7 +4182,7 @@ fn test_workspace_registry_ipc_roundtrip() {
     }
 
     // List now shows exactly one.
-    let response = handle_request(Request::ListWorkspaces, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::ListWorkspaces);
     match response {
         Response::WorkspaceList { workspaces } => {
             assert_eq!(workspaces.len(), 1);
@@ -4567,32 +4192,18 @@ fn test_workspace_registry_ipc_roundtrip() {
     }
 
     // Deregister.
-    let response = handle_request(
-        Request::DeregisterWorkspace {
-            root: repo.to_string_lossy().into_owned(),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::DeregisterWorkspace {
+        root: repo.to_string_lossy().into_owned(),
+    });
     match response {
         Response::WorkspaceDeregistered { was_present, .. } => assert!(was_present),
         other => panic!("Expected WorkspaceDeregistered, got: {other:?}"),
     }
 
     // Deregister again is a no-op success.
-    let response = handle_request(
-        Request::DeregisterWorkspace {
-            root: repo.to_string_lossy().into_owned(),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::DeregisterWorkspace {
+        root: repo.to_string_lossy().into_owned(),
+    });
     match response {
         Response::WorkspaceDeregistered { was_present, .. } => assert!(!was_present),
         other => panic!("Expected WorkspaceDeregistered, got: {other:?}"),
@@ -4606,33 +4217,26 @@ fn test_workspace_registry_ipc_roundtrip() {
 fn test_watch_registry_ipc_roundtrip() {
     use crate::watch_registry::WatchKind;
 
-    let (tm, db, sr, bus) = setup_test_context();
+    let ctx = setup_test_context();
     let dir = tempdir().unwrap();
     let watches_path = dir.path().join("watches.json");
     std::env::set_var(crate::watch_registry::WATCHES_PATH_ENV, &watches_path);
 
     // Empty registry: list returns none.
-    let response = handle_request(Request::ListWatches, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::ListWatches);
     match response {
         Response::WatchList { watches } => assert!(watches.is_empty()),
         other => panic!("Expected WatchList, got: {other:?}"),
     }
 
     // Register a cross-repo issue watch (the motivating #6193 case).
-    let response = handle_request(
-        Request::RegisterWatch {
-            kind: WatchKind::Issue,
-            number: 6193,
-            repo: Some("rjwalters/vibesql".to_string()),
-            workspace_root: None,
-            note: Some("canary".to_string()),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RegisterWatch {
+        kind: WatchKind::Issue,
+        number: 6193,
+        repo: Some("rjwalters/vibesql".to_string()),
+        workspace_root: None,
+        note: Some("canary".to_string()),
+    });
     let watch_id = match response {
         Response::WatchRegistered {
             watch,
@@ -4647,20 +4251,13 @@ fn test_watch_registry_ipc_roundtrip() {
     };
 
     // Re-register the same target dedups (already_present = true).
-    let response = handle_request(
-        Request::RegisterWatch {
-            kind: WatchKind::Issue,
-            number: 6193,
-            repo: Some("rjwalters/vibesql".to_string()),
-            workspace_root: None,
-            note: None,
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RegisterWatch {
+        kind: WatchKind::Issue,
+        number: 6193,
+        repo: Some("rjwalters/vibesql".to_string()),
+        workspace_root: None,
+        note: None,
+    });
     match response {
         Response::WatchRegistered {
             already_present, ..
@@ -4670,7 +4267,7 @@ fn test_watch_registry_ipc_roundtrip() {
 
     // List shows exactly one, and it survives being re-loaded from disk
     // (the whole point — a watch outlives the registering session).
-    let response = handle_request(Request::ListWatches, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::ListWatches);
     match response {
         Response::WatchList { watches } => {
             assert_eq!(watches.len(), 1);
@@ -4680,24 +4277,16 @@ fn test_watch_registry_ipc_roundtrip() {
     }
 
     // Remove by id.
-    let response = handle_request(
-        Request::RemoveWatch {
-            id: watch_id.clone(),
-        },
-        &tm,
-        &db,
-        &sr,
-        &bus,
-        &test_pool(),
-    );
+    let response = ctx.request(Request::RemoveWatch {
+        id: watch_id.clone(),
+    });
     match response {
         Response::WatchRemoved { was_present, .. } => assert!(was_present),
         other => panic!("Expected WatchRemoved, got: {other:?}"),
     }
 
     // Removing again is a no-op success.
-    let response =
-        handle_request(Request::RemoveWatch { id: watch_id }, &tm, &db, &sr, &bus, &test_pool());
+    let response = ctx.request(Request::RemoveWatch { id: watch_id });
     match response {
         Response::WatchRemoved { was_present, .. } => assert!(!was_present),
         other => panic!("Expected WatchRemoved, got: {other:?}"),
@@ -5047,12 +4636,14 @@ fn test_daemon_status_backward_compat_missing_drain_fields() {
 #[test]
 #[serial_test::serial]
 fn test_build_daemon_status_with_drain_overlays_state() {
+    use crate::env_test_support::EnvGuard;
+    use std::ffi::OsStr;
+
     let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
     let root = dir.path().to_path_buf();
     let empty_reg = dir.path().join("no-such-workspaces.json");
-    std::env::set_var(crate::workspace_registry::REGISTRY_PATH_ENV, &empty_reg);
-    let prev_shared = std::env::var("LOOM_SHARED_TOKENS_DIR").ok();
-    std::env::set_var("LOOM_SHARED_TOKENS_DIR", "");
+    let _env = EnvGuard::set(crate::workspace_registry::REGISTRY_PATH_ENV, &empty_reg)
+        .and_set("LOOM_SHARED_TOKENS_DIR", Some(OsStr::new("")));
 
     let pool = Arc::new(WorkspacePool::new(Arc::new(EventBus::new()), test_runtime_handle()));
     pool.seed(root.clone(), sr);
@@ -5092,12 +4683,6 @@ fn test_build_daemon_status_with_drain_overlays_state() {
     let back: DaemonStatusReport = serde_json::from_str(&json).unwrap();
     assert!(back.draining);
     assert_eq!(back.drain_deadline, Some(deadline));
-
-    match prev_shared {
-        Some(v) => std::env::set_var("LOOM_SHARED_TOKENS_DIR", v),
-        None => std::env::remove_var("LOOM_SHARED_TOKENS_DIR"),
-    }
-    std::env::remove_var(crate::workspace_registry::REGISTRY_PATH_ENV);
 }
 
 /// Wire-compat (Finding 3): the new `DrainAndRestartDaemon` variant
@@ -5202,14 +4787,11 @@ fn test_abort_supersedes_running_supervisor_generation() {
 mod status_round_trip;
 
 // The #9194 burst-calibration helper lives in its own sibling module rather
-// than being appended here: this module is over the 1000-line ratchet
-// threshold and frozen at its current size (`.loom/docs/file-size-policy.md`
-// — "put the new code in a NEW sibling module").
+// than being appended here.
 mod dispatch_burst_calibration;
 
 // The #4666 rate-limit dispatch-refusal tests live in their own sibling
-// module (moved out of this over-threshold, frozen file, #9855):
-// `.loom/docs/file-size-policy.md` — "put the new code in a NEW sibling module".
+// module (moved out of this file, #9855).
 mod rate_limit_dispatch_refusal_tests;
 
 /// #13350: the removed `runtime` / `model_profile` fields are gone from the

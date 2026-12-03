@@ -223,6 +223,304 @@ assert_allow "rmScope config-permissive: rm -rf \"\$p\" allowed (unresolved-var 
     'rm -rf "$p"' "$RMSCOPE_UNRESOLVED_PERM_REPO"
 [[ -n "$RMSCOPE_UNRESOLVED_PERM_REPO" && "$RMSCOPE_UNRESOLVED_PERM_REPO" != "/" && -d "$RMSCOPE_UNRESOLVED_PERM_REPO/.loom" ]] && rm -rf "$RMSCOPE_UNRESOLVED_PERM_REPO"
 
+# ---- #15221: an rm hidden behind a function-definition header or a leading
+# ---- group/subshell opener is scored exactly like its top-level twin.
+# ---- extract_rm_targets() keys the rm on the segment COMMAND WORD, and
+# ---- qsplit() breaks only on ;/&/| — so `probe() { rm -f "$X/y"; }` kept
+# ---- the rm mid-segment behind the header and EVERY rm-scope check skipped
+# ---- it, while the identical rm at top level (or after any earlier ;
+# ---- statement in the body) denied. The scan now strips `name() {`,
+# ---- `name() (`, `function name [()] {` headers and leading `{ `/`( `
+# ---- openers before the ^rm test (mirroring the extract_write_targets()
+# ---- cd-tracker opener strip, #12082). `do`/`then`/`else`/`if` openers are
+# ---- deliberately out of scope (#15221; see the #9323/#9601 block comment
+# ---- at the loop-variable resolver for that measurement bar).
+# Rows 2/3/4/7 of the issue: same deny, same reason, as the top-level twin.
+assert_deny_reason_matches "rmScope default (#15221): rm as only statement of a function body denies unresolved-var (issue row 2)" \
+    'WT="$(echo /tmp)"; probe() { rm -f "$WT/.probe-receipt"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): two-var function-body rm target denies (issue row 3)" \
+    'WT="$(echo /tmp)"; NAME=".probe-receipt"; probe() { rm -f "$WT/$NAME"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): never-assigned root in function body denies (issue row 4)" \
+    'probe() { rm -f "$NOPE/.probe-receipt"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): \$HOME-rooted unresolvable target in function body denies (issue row 7)" \
+    'X="$HOME/probe"; probe() { rm -rf "$X/dir"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# Grouping openers in the same segment, and the other definition spellings.
+assert_deny_reason_matches "rmScope default (#15221): { rm … } group denies unresolved-var" \
+    '{ rm -f "$NOPE/.p"; }' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): ( rm … ) subshell denies unresolved-var" \
+    '( rm -f "$NOPE/.p" )' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): function keyword body denies unresolved-var" \
+    'function probe { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): function keyword + parens body denies unresolved-var" \
+    'function probe() { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): space before parens, name () { rm … } denies unresolved-var" \
+    'probe () { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): function keyword + space before parens denies unresolved-var" \
+    'function probe () { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): hyphenated bash function name my-probe() denies unresolved-var" \
+    'my-probe() { rm -f "$NOPE/.p"; }; my-probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): dotted bash function name my.probe() denies unresolved-var" \
+    'my.probe() { rm -f "$NOPE/.p"; }; my.probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): colon-namespaced bash function name ns:probe() denies unresolved-var" \
+    'ns:probe() { rm -f "$NOPE/.p"; }; ns:probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): function keyword + hyphenated bash name denies unresolved-var" \
+    'function my-probe { rm -f "$NOPE/.p"; }; my-probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): slash-namespaced bash function name pkg/clean() denies unresolved-var" \
+    'pkg/clean() { rm -f "$NOPE/.p"; }; pkg/clean' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): leading-dot bash function name .priv() denies unresolved-var" \
+    '.priv() { rm -f "$NOPE/.p"; }; .priv' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): subshell function body denies unresolved-var" \
+    'probe() ( rm -f "$NOPE/.p" ); probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# A definition that is never invoked is scanned the same way — defining it is
+# enough to make the rm visible to the tokenizer (fail closed).
+assert_deny_reason_matches "rmScope default (#15221): never-invoked function definition denies unresolved-var" \
+    'probe() { rm -f "$NOPE/.p"; }' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# The opener strip runs BEFORE the sudo strip, so a sudo inside a subshell
+# resolves too.
+assert_deny_reason_matches "rmScope default (#15221): ( sudo rm … ) denies unresolved-var" \
+    '( sudo rm -f "$NOPE/.p" )' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# Controls: a literal in-scope or ephemeral target in a single-statement
+# function body still allows, the same-command mktemp fast path (#6520) still
+# resolves a function-body rm, and only OPENERS are stripped — an `echo`
+# whose arguments merely contain the word rm stays invisible to the scan.
+assert_allow "rmScope default (#15221): function-body rm on literal ephemeral path allows" \
+    'probe() { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): function-body rm on literal in-repo path allows" \
+    "probe() { rm -rf $REPO_ROOT/.loom/tmp/x; }; probe" "$REPO_ROOT"
+assert_allow_env "rmScope repo (#15221): function-body rm on same-command mktemp -d var still allows (#6520)" \
+    "LOOM_RM_SCOPE=repo" 'D=$(mktemp -d); probe() { rm -rf "$D"; }; probe' "$REPO_ROOT"
+# A subshell close is shell syntax, even when it touches the last operand.
+assert_allow "rmScope default (#15221): spaced subshell close after an ephemeral target outside the repo cwd" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ); finish' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): adjacent subshell close after a proven mktemp target" \
+    'D=$(mktemp -d); finish() ( rm -rf "$D"); finish' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): nested subshell closes after a proven mktemp target" \
+    'D=$(mktemp -d); function finish { ( ( rm -rf "$D") ); }; finish' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): redirection on the subshell body follows the rm operands" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) >/dev/null; finish' "$REPO_ROOT"
+assert_allow "#15221: continued redirection follows the subshell close" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) \
+        2>/dev/null; finish' "$REPO_ROOT"
+assert_allow "#15221: continued AND-list follows the subshell close" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) \
+        && finish' "$REPO_ROOT"
+# Judge round 4: operands are what Bash passes to rm, and a function body's
+# relative operand resolves in the directory of the CALL, not the definition.
+assert_allow "#15221: quoted filename with spaces stays one operand in a function body" \
+    'cd /usr && finish() { rm -f "/tmp/loom judge note"; }; finish' "$REPO_ROOT"
+assert_allow "#15221: redirection attached to a function-body rm is not an operand" \
+    'cd /usr && finish() { rm -f /tmp/loom-judge-note 2>/dev/null; }; finish' "$REPO_ROOT"
+assert_allow "#15221: top-level quoted filename with spaces stays one operand" \
+    'rm -f "/tmp/loom judge note"' "$REPO_ROOT"
+assert_allow "#15221: top-level attached redirection is not an operand" \
+    'rm -f /tmp/loom-judge-note 2>/dev/null' "$REPO_ROOT"
+assert_allow "#15221: function defined under /usr but called after cd /tmp resolves in /tmp" \
+    'cd /usr && finish() { rm -f local-note; }; cd /tmp && finish' "$REPO_ROOT"
+assert_allow "#15221: same call-directory rule for a subshell body" \
+    'cd /usr && finish() ( rm -f local-note ); cd /tmp && finish' "$REPO_ROOT"
+assert_allow "#15221: same call-directory rule for the function keyword form" \
+    'cd /usr && function finish { rm -f local-note; }; cd /tmp && finish' "$REPO_ROOT"
+assert_deny_reason_matches "#15221: function called under /usr resolves its relative operand there" \
+    'cd /usr && finish() ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+# #15463: bash requires `;` before the `}` of a brace body, and qsplit() makes
+# that `;` a segment separator whose operator dropped the cd link before the
+# call site — so the brace-bodied spelling of the row above ALLOWED while its
+# subshell twin and the top-level `cd /usr && rm -f local-note` denied. A `}`
+# closing a definition opened on the line now restores the directory state its
+# header saw. The `;` AFTER the definition (the `;`-call rows) still breaks the
+# link exactly as before (#15169), and a call from inside the repo still allows.
+assert_deny_reason_matches "#15463: brace-bodied function called under /usr resolves its relative operand there" \
+    'cd /usr && finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword form" \
+    'cd /usr && function finish { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + parens form" \
+    'cd /usr && function finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: same for the function keyword + space before parens" \
+    'cd /usr && function finish () { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: redirection on the brace body does not hide its closing brace" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15463: nested brace-bodied definition keeps the call directory" \
+    'cd /usr && outer() { finish() { rm -f local-note; }; } && finish' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the shell-expanded literal repo path, like the #15221 in-repo
+# control above — a variable `cd "$REPO_ROOT"` is the unresolved-variable
+# dimension (#15221/#15224), whose top-level twin `cd "$REPO_ROOT" && rm -f x`
+# denies too.
+assert_allow "#15463: brace body defined and called from inside the repo still allows" \
+    "cd $REPO_ROOT && finish() { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: function keyword brace body inside the repo still allows" \
+    "cd $REPO_ROOT && function finish { rm -f x; } && finish" "$REPO_ROOT"
+assert_allow "#15463: a brace body on an ephemeral target still allows" \
+    'cd /usr && finish() { rm -f /tmp/x/foo; } && finish' "$REPO_ROOT"
+# The `;`-call rows keep their verdicts: the `;` AFTER the definition is a real
+# uncontinued separator and still drops the cd link (#15169).
+assert_allow "#15463: semicolon call after a brace body still allows" \
+    'cd /usr && finish() { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a function keyword brace body still allows" \
+    'cd /usr && function finish { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#15463: semicolon call after a brace body with a redirection still allows" \
+    'cd /usr && finish() { rm -f local-note; } 2>/dev/null; finish' "$REPO_ROOT"
+# Known gaps of the same family, tracked in #16191 (documented, not asserted
+# as correct — pinned so a future fix flips them deliberately, like the #9323
+# pins below). A multi-statement body loses `fname` after its first `;`, so its
+# rm is neither attributed to the function nor recorded for the call site; a
+# `}` closing a plain { …; } GROUP is not a restore point, so that `;` keeps
+# the #15169 rule.
+assert_allow "#15463 (out-of-scope pin, #16191): multi-statement brace body still allows today" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && finish' "$REPO_ROOT"
+assert_allow "#15463 (out-of-scope pin, #16191): brace GROUP close still drops the cd link (#15169 rule unchanged)" \
+    'cd /usr && { echo hi; } && finish() { rm -f local-note; } && finish' "$REPO_ROOT"
+assert_deny_reason_matches "#15221: redirection after a quoted-space operand does not hide the real target" \
+    'cd /usr && rm -f "local note" 2>/dev/null' '/usr/local note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15221: continued AND-list keeps the outer directory for the next rm" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) \
+        && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15221: a literal backslash at line end keeps the next rm separate" \
+    'printf %s \\
+rm -f /opt/loom-fixture' '/opt/loom-fixture$' "$REPO_ROOT"
+for fd_redirect in '{logfd}>/dev/null' '{logfd}>>/dev/null' '{logfd}</dev/null'; do
+    assert_allow "rmScope default (#15221): group redirection $fd_redirect follows the rm operands" \
+        "cd /usr && finish() ( rm -f /tmp/x/foo ) $fd_redirect; finish" "$REPO_ROOT"
+done
+assert_allow "rmScope default (#15221): quoted \$(...) filename plus redirected subshell close" \
+    "cd /usr && finish() ( rm -f '/tmp/loom-judge-15224-\$(template)' ) 2>/dev/null; finish" "$REPO_ROOT"
+assert_allow "rmScope default (#15221): quoted \${VAR:-x} filename plus redirected subshell close" \
+    'cd /usr && finish() ( rm -f "/tmp/loom-judge-15224-${USER:-unknown}" ) 2>/dev/null; finish' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): quoted closing paren belongs to the filename" \
+    'finish() ( rm -f "/opt/loom-fixture)"); finish' '/opt/loom-fixture\)$' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): escaped closing paren belongs to the filename" \
+    'finish() ( rm -f /opt/loom-fixture\)); finish' '/opt/loom-fixture\)$' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15221): an operand following a quoted paren is still checked" \
+    "finish() ( rm -f '/tmp/loom-fixture)' /opt/loom-second ); finish" '/opt/loom-second$' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): rm as a bare WORD after a non-opener command word allows" \
+    'probe() { echo rm -f "$NOPE/x"; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15221): (( arithmetic )) is not a subshell opener" \
+    'x=1; (( x++ )); rm -f /tmp/x/foo' "$REPO_ROOT"
+# The opt-out stays byte-for-byte permissive for the newly visible shapes.
+assert_allow_env "rmScope off (#15221): function-body unresolved rm allowed (unresolved-var check does not apply)" \
+    "LOOM_RM_SCOPE=off" 'probe() { rm -f "$NOPE/.probe-receipt"; }; probe' "$REPO_ROOT"
+# Out-of-scope openers keep their current verdicts (documented, not asserted
+# as correct): `then`/`do` still allow today — pinned here so a future fix
+# for #9323 flips these rows deliberately.
+assert_allow "rmScope default (#15221, out-of-scope pin): then-opener rm still allows today (#9323 family)" \
+    'if true; then rm -f "$NOPE/.p"; fi' "$REPO_ROOT"
+assert_allow "rmScope default (#15221, out-of-scope pin): do-opener rm still allows today (#9323 family)" \
+    'for d in a b; do rm -rf "$d"; done' "$REPO_ROOT"
+
+# ---- #16203: `&>` / `&>>` are REDIRECTIONS (combined stdout+stderr), not
+# ---- separators. qsplit() split on the `&` of `&>` and recorded a `&` op, so
+# ---- the operator test in scan_rm_line() dropped the cd link exactly as for a
+# ---- genuine background `&`: a relative rm after `&>/dev/null &&` was judged
+# ---- against the session cwd, while the same command with a plain `>` redirect
+# ---- denied. Both spellings (`&>`, `&>>`) are pinned for the subshell-bodied
+# ---- definition (the `&&` twin of the #15221 deny row above) and the
+# ---- plain-command shape. The brace-bodied `{ rm -f x; }` spelling is
+# ---- governed by #16191 / #15463 (the `;` before `}` drops the link on its
+# ---- own) and is deliberately not pinned here.
+assert_deny_reason_matches "#16203: function definition redirected with &> keeps the cd link to the call site" \
+    'cd /usr && finish() ( rm -f local-note ) &>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: function definition redirected with &>> keeps the cd link to the call site" \
+    'cd /usr && finish() ( rm -f local-note ) &>>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: plain command redirected with &> keeps the cd link to the next rm" \
+    'cd /usr && echo hi &>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203: plain command redirected with &>> keeps the cd link to the next rm" \
+    'cd /usr && echo hi &>>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+# Controls that already deny and must keep denying: `&&>` is an AND-list
+# followed by a redirect-only command (the cd stays in the foreground shell),
+# and an rm written BEFORE its own `&>` redirect already resolves in the
+# cd'd directory.
+assert_deny_reason_matches "#16203 (control): &&> is an AND-list then a redirect-only command, not a combined redirect" \
+    'cd /usr && echo hi &&>/dev/null && rm -f local-note' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16203 (control): rm written before its own &> redirect already denies" \
+    'cd /usr && rm -f local-note &>/dev/null && echo done' '/usr/local-note$' "$REPO_ROOT"
+# A genuine background `&` still splits: the cd'd list runs in a child shell,
+# so the following rm resolves in the session cwd and allows. Only an `&`
+# IMMEDIATELY followed by `>` is a redirection; a space (`& >`) or an fd-dup
+# (`2>&1`, whose `&` is followed by `1`) leaves the real background `&` live.
+assert_allow "#16203: bare background & still drops the cd link" \
+    'cd /usr && echo hi & rm -f local-note' "$REPO_ROOT"
+assert_allow '#16203: spaced `& >` is a background & then a redirect-only command, not &>' \
+    'cd /usr && echo hi & >/dev/null && rm -f local-note' "$REPO_ROOT"
+assert_allow "#16203: \`2>&1 &\` — the fd-dup & is not followed by >, the real background & still splits" \
+    'cd /usr && echo hi 2>&1 & rm -f local-note' "$REPO_ROOT"
+# The redirect now reaches rm_command_text() attached to the subshell close, so
+# that "redirection after )" test must know it: otherwise `)` leaks in as a
+# phantom operand, resolves under the cd'd directory and falsely denies an
+# ephemeral target (its `>` twin is the #15221 "redirection on the subshell
+# body" allow row above).
+assert_allow "#16203: &> after a subshell close is a redirection, not a phantom ) operand" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) &>/dev/null && finish' "$REPO_ROOT"
+assert_allow "#16203: &>> after a subshell close is a redirection, not a phantom ) operand" \
+    'cd /usr && finish() ( rm -f /tmp/x/foo ) &>>/dev/null && finish' "$REPO_ROOT"
+assert_allow "#16203: &> directly attached to a subshell close is a redirection, not a phantom ) operand" \
+    'finish() (rm -f /tmp/x/foo)&>/dev/null; finish' "$REPO_ROOT"
+assert_deny_reason_matches "#16203 (control): an out-of-repo operand before an attached close and &> is still checked" \
+    'finish() (rm -f /opt/loom-fixture)&>/dev/null; finish' '/opt/loom-fixture$' "$REPO_ROOT"
+
+# ---- #15246: the function-definition header must also be recognised when
+# ---- the parens are spaced (`name ( ) {`, the spelling POSIX's own grammar
+# ---- uses) and when the name holds a char outside the old allowlist (`!`,
+# ---- `[`, `#`, `*`, `^`). The `\(\)` literal plus the name allowlist left
+# ---- these eight spellings invisible to the scan: an rm that is the only
+# ---- statement of such a body allowed where the identical top-level rm
+# ---- denied. The header patterns now take any separator-free name and `( )`
+# ---- with whitespace, so each row denies like its top-level twin. All eight
+# ---- are valid bash 5.2 and delete when run. (`probe=x()` / `probe<>()` are
+# ---- not valid bash and are deliberately not asserted.)
+assert_deny_reason_matches "rmScope default (#15246): spaced parens, name ( ) { rm … } denies unresolved-var" \
+    'probe ( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): wide-spaced parens, name (  ) { rm … } denies unresolved-var" \
+    'probe (  ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): function keyword + spaced parens denies unresolved-var" \
+    'function probe( ) { rm -f "$NOPE/.p"; }; probe' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bang in bash function name probe!() denies unresolved-var" \
+    'probe!() { rm -f "$NOPE/.p"; }; probe!' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): bracket in bash function name probe[1]() denies unresolved-var" \
+    'probe[1]() { rm -f "$NOPE/.p"; }; probe[1]' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): glob char in bash function name pro*be() denies unresolved-var" \
+    'pro*be() { rm -f "$NOPE/.p"; }; pro*be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): caret in bash function name pro^be() denies unresolved-var" \
+    'pro^be() { rm -f "$NOPE/.p"; }; pro^be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+assert_deny_reason_matches "rmScope default (#15246): hash inside bash function name probe#x() denies unresolved-var" \
+    'probe#x() { rm -f "$NOPE/.p"; }; probe#x' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
+# The stripped name is also the fn_tok[] key for the call-site replay
+# (#15221): a relative operand in these definitions resolves at the directory
+# of the CALL only when the header strip extracted the name itself.
+assert_deny_reason_matches "#15246: spaced-paren function called under /usr resolves its relative operand there" \
+    'cd /usr && finish ( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: function keyword + spaced parens, called under /usr resolves there" \
+    'cd /usr && function finish( ) ( rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246: bracketed bash name called under /usr resolves its relative operand there" \
+    'cd /usr && probe[1]() ( rm -f local-note ) && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Intersection with the #15463 cd-link shape (brace body => push_fn, not a
+# subshell): the widened header spellings must keep the link across `}`.
+assert_deny_reason_matches "#15246+#15463: spaced-paren brace body keeps the cd link" \
+    'cd /usr && probe ( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: function keyword + spaced parens brace body keeps the cd link" \
+    'cd /usr && function probe( ) { rm -f local-note; } && probe' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#15246+#15463: metacharacter name brace body keeps the cd link" \
+    'cd /usr && probe[1]() { rm -f local-note; } && probe[1]' '/usr/local-note$' "$REPO_ROOT"
+# Controls: the widened patterns still strip only OPENERS — a literal in-scope
+# target in the body allows, the same-command mktemp fast path (#6520) still
+# resolves, a word that merely contains rm stays invisible, and `((` is never
+# a header or a subshell opener.
+assert_allow "rmScope default (#15246): function-body rm on literal ephemeral path allows" \
+    'probe() { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): echo rm inside a function body stays invisible" \
+    'probe() { echo rm -f "$NOPE/x"; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): (( arithmetic )) is not a header or a subshell opener" \
+    'x=1; (( x++ )); rm -f /tmp/x/foo' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): spaced-paren function-body rm on literal ephemeral path allows" \
+    'probe ( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): non-allowlisted name function-body rm on literal ephemeral path allows" \
+    'probe[1]() { rm -f /tmp/x/foo; }; probe[1]' "$REPO_ROOT"
+assert_allow "rmScope default (#15246): function keyword + spaced parens body rm on literal ephemeral path allows" \
+    'function probe( ) { rm -f /tmp/x/foo; }; probe' "$REPO_ROOT"
+assert_allow_env "rmScope repo (#15246): spaced-paren function-body rm on same-command mktemp -d var still allows (#6520)" \
+    "LOOM_RM_SCOPE=repo" 'D=$(mktemp -d); finish ( ) { rm -rf "$D"; }; finish' "$REPO_ROOT"
+# The opt-out stays byte-for-byte permissive for the newly visible shapes.
+assert_allow_env "rmScope off (#15246): spaced-paren function-body unresolved rm allowed (unresolved-var check does not apply)" \
+    "LOOM_RM_SCOPE=off" 'probe ( ) { rm -f "$NOPE/.p"; }; probe' "$REPO_ROOT"
+
 # ---- Same-command mktemp resolution (#6520) — a NARROW escape hatch inside
 # ---- the unresolved-var branch above: when the rm target variable is
 # ---- assigned earlier in the SAME command via the plain, default-rooted
@@ -1202,6 +1500,191 @@ assert_deny "#10422: cat heredoc piped to bash still denies" \
     "$RM10422_CAT_BASH" "$REPO_ROOT"
 assert_deny "#10422: live rm after a python3 heredoc still denies" \
     "$RM10422_LIVE_AFTER" "$REPO_ROOT"
+echo ""
+
+echo -e "${YELLOW}--- rm target resolved against an earlier cd in the same command (#15112) ---${NC}"
+# The scanner used to emit bare target tokens and the caller joined them to the
+# hook's session cwd, ignoring a `cd` earlier in the command: a false block when
+# the cd moved INTO scope's allowed area, a false allow when it moved OUT.
+# Default rmScope (repo); session cwd is the repo root throughout.
+#
+# Allowed direction: a relative target is judged against the cd directory.
+assert_allow "#15112: cd <abs tmp dir> && rm -f ../note.md resolves to /tmp/x/note.md (allowed)" \
+    "cd /tmp/x/work && rm -f ../note.md" "$REPO_ROOT"
+assert_allow "#15112: cd <abs tmp dir> && rm -rf relative target allowed" \
+    "cd /tmp/x && rm -rf sub/dir" "$REPO_ROOT"
+assert_allow "#15112: quoted cd arg and quoted relative target resolve the same way" \
+    "cd \"/tmp/x/work\" && rm -f '../note.md'" "$REPO_ROOT"
+assert_allow "#15112: cd with -- and a redirection still resolves" \
+    "cd -- /tmp/x/work >/dev/null 2>&1 && rm -f ../note.md" "$REPO_ROOT"
+assert_allow "#15112: relative cd chains join onto the previous directory" \
+    "cd /tmp/x && cd work && rm -f ../note.md" "$REPO_ROOT"
+assert_allow "#15112: cd into the repo makes an otherwise out-of-scope ../ target in scope" \
+    "cd $REPO_ROOT/.loom/tmp && rm -rf ../scratch" "$REPO_ROOT"
+assert_allow "#15112: a later absolute cd makes an earlier unresolved cd irrelevant" \
+    "cd \"\$UNKNOWN\" && cd /tmp/x && rm -f note.md" "$REPO_ROOT"
+# Blocked direction: the cd moves the target OUT of scope; the message names the
+# RESOLVED path, not $REPO_ROOT/<target>.
+assert_deny_reason_matches "#15112: cd to an outside dir then relative rm denies with the resolved path" \
+    "cd /opt/vendor && rm -rf important" "outside repo scope.*/opt/vendor/important" "$REPO_ROOT"
+assert_deny_reason_matches "#15112: ../ climbing out of the cd dir is normalized and denied" \
+    "cd /opt/vendor/sub && rm -f ../keep.txt" "outside repo scope.*/opt/vendor/keep.txt" "$REPO_ROOT"
+assert_deny "#15112: cd / then relative rm of a top-level dir denies (protected path)" \
+    "cd / && rm -rf tmp" "$REPO_ROOT"
+assert_deny "#15112: cd out of scope, then in-scope-looking relative target, still denies" \
+    "cd /opt/vendor && rm -rf .loom/tmp/x" "$REPO_ROOT"
+# Unresolvable cd: fail closed and say so; never print a $CWD-joined path.
+assert_deny_reason_matches "#15112: cd \"\$VAR\" && rm relative denies as unresolved directory" \
+    'cd "$WORK" && rm -f ../note.md' "could not resolve" "$REPO_ROOT"
+assert_deny_reason_matches "#15112: cd - denies as unresolved directory" \
+    "cd - && rm -rf scratch" "could not resolve" "$REPO_ROOT"
+assert_deny_reason_matches "#15112: bare cd denies as unresolved directory" \
+    "cd && rm -rf scratch" "could not resolve" "$REPO_ROOT"
+assert_deny_reason_matches "#15112: cd \$(cmd) denies as unresolved directory" \
+    'cd $(mktemp -d) && rm -rf scratch' "could not resolve" "$REPO_ROOT"
+assert_deny_reason_matches "#15112: unresolved cd then relative cd stays unresolved" \
+    'cd "$A" && cd sub && rm -rf x' "could not resolve" "$REPO_ROOT"
+assert_allow "#15112: unresolved cd does not affect an absolute in-scope rm target" \
+    'cd "$WORK" && rm -rf /tmp/x/file' "$REPO_ROOT"
+# No cd => verdicts unchanged (existing cases above/below cover the bulk).
+assert_allow "#15112: no cd, relative in-repo target still allowed" \
+    "rm -rf .loom/tmp/x" "$REPO_ROOT"
+assert_deny "#15112: no cd, relative target resolved against session cwd outside the repo still denies" \
+    "rm -rf important" "/opt/vendor"
+# rmScope off: an unresolved cd keeps today's behavior (no new deny).
+assert_allow_env "#15112 rmScope off: unresolved cd does not newly deny" "LOOM_RM_SCOPE=off" \
+    'cd "$WORK" && rm -rf ./scratch/x' "$REPO_ROOT"
+# Review findings (#15169): a cd that does not reliably move the shell that runs
+# the rm, or a session cwd that breaks the word split, must fail closed.
+assert_deny "#15112 review: relative cd from a cwd with whitespace fails closed" \
+    "cd .. && rm -rf outside_wt" "/opt/ven dor/sub"
+assert_deny "#15112 review: cd inside \$( ) does not leak to the outer rm" \
+    'x="$(true; cd /tmp/a/b/c/d/e && pwd)" && rm -rf ../../../../etc' "/a/b/c/d"
+assert_deny "#15112 review: cd inside a ( ) subshell does not leak to the outer rm" \
+    '(true; cd /tmp/a/b/c/d/e; true); rm -rf ../../../../etc' "/a/b/c/d"
+assert_deny "#15112 review: cd on the left of a pipe does not move the rm" \
+    'cd /tmp/a/b/c/d/e | rm -rf ../../../../etc' "/a/b/c/d"
+assert_deny "#15112 review: cd before & does not move the rm" \
+    'cd /tmp/a/b/c/d/e & rm -rf ../../../../etc' "/a/b/c/d"
+assert_deny "#15112 review: cd before || does not move the rm" \
+    'cd /tmp/a/b/c/d/e || rm -rf ../../../../etc' "/a/b/c/d"
+assert_deny "#15112 review: brace-group cd is honoured (rm lands out of scope)" \
+    '{ cd /opt/vendor && rm -rf important; }' "$REPO_ROOT"
+assert_deny "#15112 review: heredoc span rm after an outer cd is not judged against the session cwd" \
+    $'cd /opt/vendor && cat <<EOF\n$(rm -rf important)\nEOF' "$REPO_ROOT"
+assert_deny "#15112 review: cd -- -P /dir is not a plain cd (fails closed)" \
+    'cd -- -P /tmp/x; rm -rf important' "/opt/vendor"
+assert_deny "#15112 review: sudo cd does not move the shell" \
+    'sudo cd /tmp/x; rm -rf important' "/opt/vendor"
+assert_allow "#15112 review: ( cd dir && rm ) inside a subshell still resolves" \
+    '(cd /tmp/x && rm -rf note.md)' "$REPO_ROOT"
+# A cd moves a later rm only when every operator between them is `&&`; otherwise
+# the target keeps the session-cwd verdict (never looser than main) (#15169 review).
+assert_deny "#15112 review: cd && true ; rm - the ; drops the cd link" \
+    'cd /tmp/x && true ; rm -rf important' "/opt/vendor"
+assert_deny "#15112 review: cd <missing dir> ; rm does not trust the cd" \
+    'cd /tmp/x/missing-dir ; rm -rf important' "/opt/vendor"
+assert_deny "#15112 review: newline-separated cd does not move the rm" \
+    $'cd /tmp/x\nrm -rf important' "/opt/vendor"
+assert_allow "#15112 review: benign cd build ; rm keeps main's allow" \
+    'cd build ; rm -rf x' "$REPO_ROOT"
+# Literal cd args whose base/link is merely untrusted fall back to main's verdict
+# (bare token), not a deny blaming a non-literal cd (#15169 review, finding 5).
+assert_allow "#15112 review: cd build ; cd src && rm keeps main's allow" \
+    'cd build ; cd src && rm -rf x' "$REPO_ROOT"
+assert_allow "#15112 review: newline-separated cds then && rm keep main's allow" \
+    $'cd build\ncd src && rm -rf x' "$REPO_ROOT"
+assert_allow "#15112 review: true | cd dir && rm keeps main's allow" \
+    'true | cd /tmp/x && rm -rf x' "$REPO_ROOT"
+assert_deny "#15112 review: non-literal cd arg still denies" \
+    'cd $D && rm -rf x' "$REPO_ROOT"
+assert_allow "#15112 review: 2>&1 redirect after cd is not a background operator" \
+    'cd -- /tmp/x/work >/dev/null 2>&1 && rm -f ../note.md' "$REPO_ROOT"
+# Each subshell restores its own cwd, including nested groups in function bodies.
+assert_allow "#15221 merge: (cd /tmp) && rm -rf data keeps the subshell cd contained" \
+    '(cd /tmp) && rm -rf data' "$REPO_ROOT"
+assert_allow "#15221 merge: (cd \"\$HOME\") && rm -rf scratch keeps the subshell cd contained" \
+    '(cd "$HOME") && rm -rf scratch' "$REPO_ROOT"
+assert_allow "#15221 merge: { (cd /tmp) && rm -rf data; } keeps the subshell cd contained" \
+    '{ (cd /tmp) && rm -rf data; }' "$REPO_ROOT"
+assert_allow "#15221 merge: function-body (cd ...) keeps the subshell cd contained" \
+    'probe() { (cd /tmp) && rm -rf data; }; probe' "$REPO_ROOT"
+assert_allow "#15221 merge: name() ( cd ... ) body opener keeps the cd contained" \
+    'probe() ( cd /tmp ) && rm -rf data' "$REPO_ROOT"
+assert_allow "#15221: inner cd in a subshell function body leaves the cleanup in the repo" \
+    'finish() ( ( cd /usr ) && rm -f local-note ); finish' "$REPO_ROOT"
+assert_allow "#15221: escaped literal opener in the inner command leaves the cleanup in the repo" \
+    'finish() ( ( cd /usr && printf %s report\(draft ) && rm -f local-note ); finish' "$REPO_ROOT"
+assert_allow "#15221: escaped literal closer leaves the inner cwd active until the real close" \
+    'cd /usr && ( cd /tmp && printf %s report\)draft && rm -f local-note )' "$REPO_ROOT"
+assert_allow "#15221: inner cd in a function-keyword subshell body leaves the cleanup in the repo" \
+    'function finish ( ( cd /usr ) && rm -f local-note ); finish' "$REPO_ROOT"
+assert_allow "#15221: two nested groups in a brace body each restore the repo cwd" \
+    'finish() { ( ( cd /usr ) && rm -f inner-note ) && rm -f outer-note; }; finish' "$REPO_ROOT"
+assert_deny "#15221: non-subshell function-body cd DOES move the rm (true positive)" \
+    'probe() { cd /usr && rm -rf lib; }; probe' "$REPO_ROOT"
+
+# The unresolved-directory deny names the condition that actually fired (#15218):
+# the verdict and the rm-scope-unresolved-var tag are the same for every reason,
+# only the explaining sentence differs.
+_assert_reason_lacks() {
+    local description="$1" cmd="$2" pattern="$3" cwd="${4:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard "$cmd" "$cwd") || true
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       [[ -n "$reason" ]] && ! echo "$reason" | grep -qE "$pattern"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny whose reason does NOT match /$pattern/"
+        echo -e "       Got: $output"
+    fi
+}
+_NONLIT_PHRASE='has an argument that is not a plain literal path'
+assert_deny_reason_matches "#15218: non-literal cd arg (\$D) names the non-literal argument" \
+    'cd $D && rm -rf x' "$_NONLIT_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: cd - names the non-literal argument" \
+    'cd - && rm -rf y' "$_NONLIT_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: bare cd names the non-literal argument" \
+    'cd && rm -rf y' "$_NONLIT_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: a non-literal cd followed by a literal relative cd keeps the non-literal reason" \
+    'cd $D && cd sub && rm -rf x' "$_NONLIT_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: a quoted cd path with whitespace keeps the non-literal reason" \
+    'cd "/opt/my dir" && rm -f missing-file' "$_NONLIT_PHRASE" "$REPO_ROOT"
+_SYNTAX_PHRASE='could not determine the directory from this cd syntax'
+assert_deny_reason_matches "#15218: redirection after a literal path names unsupported cd syntax" \
+    'cd /opt/vendor > /dev/null && rm -f missing-file' "$_SYNTAX_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: redirection before a literal path names unsupported cd syntax" \
+    'cd > /dev/null /opt/vendor && rm -f missing-file' "$_SYNTAX_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: a variable in a leading redirection is not the cd path" \
+    'cd >"$log" /opt/vendor && rm -f missing-file' "$_SYNTAX_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: an unsupported cd option names unsupported syntax" \
+    'cd -Z /opt/vendor && rm -f missing-file' "$_SYNTAX_PHRASE" "$REPO_ROOT"
+_BASE_PHRASE='needs a plain absolute session working directory to resolve the relative cd path'
+assert_deny_reason_matches "#15218: literal relative cd + whitespace session cwd names the session cwd" \
+    'cd sub && rm -rf x' "$_BASE_PHRASE" "/tmp/loom 15218 cwd"
+assert_deny_reason_matches "#15218: a relative session cwd also lacks an absolute base" \
+    'cd sub && rm -f missing-file' "$_BASE_PHRASE" relative
+_assert_reason_lacks "#15218: whitespace session cwd does not blame a non-literal cd argument" \
+    'cd sub && rm -rf x' "$_NONLIT_PHRASE" "/tmp/loom 15218 cwd"
+_HEREDOC_PHRASE="command text contains the word 'cd', so the guard cannot establish the working directory of this heredoc command substitution"
+assert_deny_reason_matches "#15218: heredoc substitution after a literal cd names the heredoc" \
+    $'cd /opt/vendor && cat <<EOF\n$(rm -rf important)\nEOF' "$_HEREDOC_PHRASE" "$REPO_ROOT"
+_assert_reason_lacks "#15218: heredoc substitution after a literal cd does not blame a non-literal cd argument" \
+    $'cd /opt/vendor && cat <<EOF\n$(rm -rf important)\nEOF' "$_NONLIT_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: heredoc substitution (relative ../../etc) after a literal cd names the heredoc" \
+    $'cd /opt/vendor && cat <<EOF\n$(rm -rf ../../etc)\nEOF' "$_HEREDOC_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: cd after the heredoc is still a word in the command text" \
+    $'cat <<EOF\n$(rm -f missing-file)\nEOF\ncd /opt/vendor' "$_HEREDOC_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: the word cd as data also makes the heredoc directory unknown" \
+    $'echo cd && cat <<EOF\n$(rm -f missing-file)\nEOF' "$_HEREDOC_PHRASE" "$REPO_ROOT"
+assert_deny_reason_matches "#15218: a mark byte in a target with no cd gets the generic advice" \
+    $'rm -f missing\035file' 'could not resolve \(guards\.rmScope=repo\)\. Use an absolute rm target\.$' "$REPO_ROOT"
 echo ""
 
 # =========================================================================

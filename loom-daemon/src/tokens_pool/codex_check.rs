@@ -73,7 +73,9 @@ use chrono::{DateTime, TimeZone, Utc};
 
 use super::account_registry::{AccountDescriptor, AccountProvider};
 use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
+use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
+use super::session_lifecycle::is_session_managed;
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -403,6 +405,11 @@ pub fn extract_usage_snapshot(
 /// `(path, mtime)`. The walk is bounded by depth and entry count, like before.
 fn rollout_logs_newest_first(profile: &Path) -> Vec<(PathBuf, DateTime<Utc>)> {
     let sessions = profile.join("sessions");
+    // Provisioning links the default profile's sessions for resuming work.
+    // Those rollouts cannot establish which account consumed the quota.
+    if !sessions.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Vec::new();
+    }
     let mut stack = vec![(sessions, 0usize)];
     let mut visited = 0usize;
     let mut found: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
@@ -424,6 +431,9 @@ fn rollout_logs_newest_first(profile: &Path) -> Vec<(PathBuf, DateTime<Utc>)> {
             };
             if file_type.is_dir() {
                 stack.push((path, depth + 1));
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let name = entry.file_name();
@@ -472,8 +482,8 @@ fn read_tail(path: &Path) -> Option<String> {
     )
 }
 
-/// The freshest availability reading for one account's `CODEX_HOME`, or
-/// `None` when the profile carries no usable one.
+/// The freshest availability reading from the account's own session files.
+/// Linked history does not establish which account supplied a reading.
 #[must_use]
 pub fn latest_usage_snapshot(profile: &Path) -> Option<UsageSnapshot> {
     // The newest session often carries no `rate_limits` line at all (it ended
@@ -489,6 +499,29 @@ pub fn latest_usage_snapshot(profile: &Path) -> Option<UsageSnapshot> {
 
 /// How many rollout files, newest first, `latest_usage_snapshot` examines.
 const MAX_ROLLOUT_FILES_EXAMINED: usize = 8;
+
+/// The **weekly** (long-window) utilization in the freshest account-local
+/// snapshot at `now_epoch`, as a 0..1 fraction when usable (#14585).
+///
+/// Ranking uses the same window normalization as [`assess_account`]. It
+/// requires account-local history and a future reported reset or a reading
+/// younger than its known window. A measured `0.0` is a reading.
+#[must_use]
+pub fn weekly_utilization_at(profile: &Path, now_epoch: u64) -> Option<f64> {
+    let now = epoch_to_utc(now_epoch)?;
+    let snapshot = latest_usage_snapshot(profile)?;
+    let weekly = snapshot.secondary?;
+    let expiry = weekly.resets_at.or_else(|| {
+        if snapshot.observed_at > now {
+            return None;
+        }
+        let minutes = i64::try_from(weekly.window_minutes?).ok()?;
+        snapshot
+            .observed_at
+            .checked_add_signed(chrono::Duration::try_minutes(minutes)?)
+    })?;
+    (expiry > now && weekly.used_fraction.is_finite()).then_some(weekly.used_fraction)
+}
 
 // ---------------------------------------------------------------------------
 // Assessment
@@ -528,9 +561,11 @@ pub fn assess_account(
         row.error = Some("disabled".to_string());
         return row;
     }
-    if health.is_some_and(|h| h.reason == HealthReason::ReauthRequired) {
+    if let Some(entry) = health.filter(|h| {
+        matches!(h.reason, HealthReason::ReauthRequired | HealthReason::SandboxHoldUnreadable)
+    }) {
         let mut row = AccountResult::new(name, "blocked");
-        row.error = Some("reauth_required".to_string());
+        row.error = Some(health_hold_label(entry.reason).to_string());
         return row;
     }
 
@@ -599,6 +634,7 @@ fn health_hold_label(reason: HealthReason) -> &'static str {
     match reason {
         HealthReason::Healthy => "cooldown",
         HealthReason::ReauthRequired => "reauth_required",
+        HealthReason::SandboxHoldUnreadable => "sandbox_hold_unreadable",
         HealthReason::PlanExhausted => "plan_exhausted",
         HealthReason::TransientFailure => "transient_backoff",
         HealthReason::SessionLimit => "session_limit",
@@ -613,6 +649,8 @@ fn health_hold_label(reason: HealthReason) -> &'static str {
 /// What [`run_check`] did, beyond the report itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CheckEffects {
+    /// Host diagnostics for stderr, outside the JSON report and ranking.
+    pub probe_diagnostics: Vec<String>,
     /// Accounts newly held from selection by this probe.
     pub marked_exhausted: Vec<String>,
     /// Accounts whose exhaustion hold this probe released.
@@ -658,27 +696,65 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
     let inventory = super::account_registry::account_inventory(workspace, AccountProvider::Codex)?;
     let mut rows = Vec::with_capacity(inventory.len());
     let mut snapshots = Vec::with_capacity(inventory.len());
+    let mut effects = CheckEffects::default();
+    let needs_runtime = options.live
+        && inventory
+            .iter()
+            .any(|account| account.enabled && is_session_managed(&account.credential_reference));
+    let runtime_failure = if needs_runtime {
+        transport
+            .check_runtime()
+            .err()
+            .map(|err| super::codex_probe::session_error(&err, "version"))
+    } else {
+        None
+    };
+    let health = health::inventory_health_snapshot(
+        workspace,
+        &inventory,
+        u64::try_from(now.timestamp()).unwrap_or(0),
+    )?;
     for account in &inventory {
-        let stored = health::account_health(workspace, &account.id)?;
+        let stored = health.get(&account.id);
         let live_probe = account.enabled && options.live;
+        // What a live reply says about unused resets (#16308). `None` on
+        // every other path, so each JSON key stays absent, never `0`.
+        let mut reset_credits = None;
+        let mut reset_credit_expires_at = None;
         let (snapshot, probe_detail) = if !account.enabled {
             (None, None)
         } else if options.live {
-            match super::codex_probe::probe_account(
-                transport,
-                account.id.name.as_str(),
-                &account.credential_reference,
-                now,
-            ) {
+            let profile = &account.credential_reference;
+            let reading = match &runtime_failure {
+                Some(failure) if is_session_managed(profile) => {
+                    SeatReading::from_outcome(failure.clone())
+                }
+                _ => super::codex_probe::probe_account_reading(
+                    transport,
+                    account.id.name.as_str(),
+                    profile,
+                    now,
+                ),
+            };
+            if let Some(diagnostic) = reading.outcome.diagnostic() {
+                if !effects.probe_diagnostics.contains(&diagnostic) {
+                    effects.probe_diagnostics.push(diagnostic);
+                }
+            }
+            reset_credits = reading.reset_credits;
+            reset_credit_expires_at = reading.reset_credit_expires_at;
+            match reading.outcome {
                 super::codex_probe::ProbeOutcome::Measured(snapshot) => (Some(snapshot), None),
                 other => (None, other.detail()),
             }
         } else {
             (latest_usage_snapshot(&account.credential_reference), None)
         };
-        let mut row = assess_account(account, stored.as_ref(), snapshot.as_ref(), now);
+        let mut row = assess_account(account, stored, snapshot.as_ref(), now);
         // A live probe was attempted for this row (#8972's `probed` key).
         row.probed = live_probe;
+        row.reset_credits = reset_credits;
+        row.reset_credit_expires_at = reset_credit_expires_at;
         // A live probe that measured nothing says *why* (not logged in, no
         // session container, ...) instead of the snapshot-only detail.
         if let (Some(detail), true) = (probe_detail, row.status == STATUS_UNKNOWN) {
@@ -689,7 +765,6 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
     }
     let report = check::build_report(rows);
 
-    let mut effects = CheckEffects::default();
     if options.write_ranking {
         let path = ranking_path(workspace);
         check::write_ranking_atomic(&report, &path)?;
@@ -702,13 +777,9 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
 /// Feed each account's *measured* availability into the account-health state
 /// selection already filters on (issue #8407 AC3).
 ///
-/// Only a live measurement is conclusive, and only in the two directions a
-/// measurement can actually establish: at/over the ceiling (hold until the
-/// window rolls over) and demonstrably below it (release an exhaustion hold
-/// this measurement post-dates). Everything else — no snapshot, a snapshot
-/// whose window already rolled over, an account with no live reading — leaves
-/// the record untouched, exactly as #6927's auth probe leaves it untouched
-/// when it could not tell.
+/// An account-local snapshot or a live probe can establish a hold until
+/// the constrained window resets, or clear a hold older than its headroom
+/// reading. Missing or expired evidence leaves the health record unchanged.
 fn apply_health_feedback(
     workspace: &Path,
     inventory: &[AccountDescriptor],
@@ -738,7 +809,7 @@ fn apply_health_feedback(
                 if until <= now_epoch {
                     continue;
                 }
-                AvailabilityOutcome::Exhausted { until }
+                AvailabilityOutcome::Exhausted { until, observed_at }
             }
             None if snapshot.has_headroom_at(now) => AvailabilityOutcome::Available { observed_at },
             None => continue,
@@ -864,6 +935,17 @@ pub fn format_table_for(report: &ProbeReport, live: bool) -> String {
 /// simply has not written a rollout log yet — the fail-*closed* direction this
 /// module's header rules out. The honesty the issue asked for lives in the
 /// status word and the table footer, not in this exit code.
+///
+/// One divergence is accepted (issue #14349): this predicate reads the
+/// in-memory probe round, not the written `.ranking`. A round whose fresh
+/// status is `unknown` over a still-running weekly hold is **written** as the
+/// carried `exhausted` row (`check::carries_forward`, #14265), which
+/// `select::is_hard_excluded` refuses unconditionally — yet the in-memory
+/// report still says `unknown`, so this returns `true` for it. If every
+/// account is in that state, `accounts check` exits `0` while a codex dispatch
+/// finds nothing selectable. The predicate deliberately does not read the
+/// persisted row (no file I/O in an exit-code predicate), and the dangerous
+/// direction — readmitting a held account — is what the carry-forward fixes.
 #[must_use]
 pub fn has_usable_account(report: &ProbeReport) -> bool {
     report

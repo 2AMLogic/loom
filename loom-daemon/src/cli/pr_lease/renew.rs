@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::super::lease_renewer::{self, Key, Store};
-use super::{claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, Row, GH_TIMEOUT};
+use super::{
+    claim_state, lease_body, ClaimState, Ctx, Gh, Identity, Role, RoleLeaseRow, GH_TIMEOUT,
+};
 
 /// Renewal cadence, shared with the issue renewer's knob.
 const INTERVAL_ENV: &str = "SWEEP_LEASE_RENEW_INTERVAL_SECS";
@@ -98,6 +100,10 @@ pub(crate) struct RenewLoopArgs {
     /// guard ages from here. Default: the loop's own start.
     #[arg(long)]
     pub(crate) leased_at: Option<DateTime<Utc>>,
+    /// A Doctor lease's claim-time head (#15967): kept on the marker at every
+    /// renewal. Absent for every other role.
+    #[arg(long)]
+    pub(crate) head: Option<String>,
     #[arg(long)]
     pub(crate) workspace: PathBuf,
 }
@@ -176,7 +182,7 @@ pub(crate) fn pre_patch_guard(
 /// claimant's own earliest lease must also be live against `TTL - margin`,
 /// or it reads [`ClaimState::Free`]. Pure.
 pub(crate) fn forge_state(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -287,18 +293,16 @@ fn repo_of(root: &Path) -> String {
     lease_renewer::repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), root)
 }
 
-/// Start the detached loop; returns the line to report.
+/// Start the detached loop; returns the line to report. `head` is a Doctor
+/// lease's claim-time head (#15967), kept on the marker at every renewal.
 pub(crate) fn spawn(
     ctx: &Ctx,
     comment_id: u64,
     watch_pid: u32,
     leased_at: DateTime<Utc>,
+    head: Option<&str>,
 ) -> String {
-    let interval = std::env::var(INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_INTERVAL_SECS);
+    let interval = crate::env_flag::env_positive(INTERVAL_ENV).unwrap_or(DEFAULT_INTERVAL_SECS);
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return format!("renewer not started ({e}); the lease ages out at the TTL"),
@@ -316,6 +320,7 @@ pub(crate) fn spawn(
             "--leased-at",
             &leased_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ])
+        .args(head.map(|h| format!("--head={h}")))
         .arg("--workspace")
         .arg(&ctx.gh.root)
         .stdin(Stdio::null())
@@ -327,13 +332,28 @@ pub(crate) fn spawn(
     }
     super::super::lease_ensure::mark_inherited_fds_cloexec();
     match command.spawn() {
-        Ok(child) => format!(
-            "renewer {} keeps the lease fresh every {interval}s while pid {watch_pid} lives (log: \
-             .loom/logs/pr-lease/pr-{}-{}.log)",
-            child.id(),
-            ctx.common.pr,
-            ctx.me.role.as_str()
-        ),
+        Ok(child) => {
+            // #14100: attribute the renewer's pid — this is the per-step,
+            // long-lived self-spawn the issue's OOM line must be matchable
+            // to. Start line only: the parent returns immediately after the
+            // spawn, so a `Tracked` here would log a misleading `abandoned`
+            // exit at once and stop the sampler.
+            log::info!(
+                "{}",
+                crate::self_spawn_log::start_line(
+                    "pr_lease_renewer",
+                    child.id(),
+                    &crate::fleet_sync::git_spawn_log::argv_of(&command)
+                )
+            );
+            format!(
+                "renewer {} keeps the lease fresh every {interval}s while pid {watch_pid} lives (log: \
+                 .loom/logs/pr-lease/pr-{}-{}.log)",
+                child.id(),
+                ctx.common.pr,
+                ctx.me.role.as_str()
+            )
+        }
         Err(e) => format!("renewer not started ({e}); the lease ages out at the TTL"),
     }
 }
@@ -455,7 +475,7 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
                     say(&format!("renewer stopping: {why}"));
                     return;
                 }
-                let body = lease_body(&me, args.pr, Some(attempt));
+                let body = lease_body(&me, args.pr, Some(attempt), args.head.as_deref());
                 match gh.patch(args.comment_id, &body) {
                     Ok(()) => {
                         last_renewed = attempt;

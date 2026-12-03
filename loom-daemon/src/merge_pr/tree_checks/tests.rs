@@ -1,5 +1,5 @@
 use super::*;
-use std::process::Command;
+use crate::test_git_helpers::run;
 
 fn cfg(checks: &[&str], secs: u64) -> Config {
     Config {
@@ -70,42 +70,44 @@ fn run_checks_passes_and_stops_at_first_failure_in_order() {
 #[test]
 fn run_checks_timeout_is_a_failure_and_env_is_scrubbed() {
     let d = tempfile::tempdir().unwrap();
-    match run_checks(d.path(), &cfg(&["sleep 30"], 1)) {
+    let pidfile = d.path().join("grandchild.pid");
+    let script = format!("/bin/sleep 120 & echo $! > '{}'; exec /bin/sleep 120", pidfile.display());
+    match run_checks(d.path(), &cfg(&[&script], 1)) {
         Outcome::Failed { output, .. } => assert!(output.contains("timed out")),
         o => panic!("{o:?}"),
+    }
+    #[cfg(unix)]
+    {
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild must have recorded its pid")
+            .trim()
+            .parse()
+            .expect("pid must parse");
+        assert!(pid > 0, "fixture must capture a real pid");
+        let mut alive = true;
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < reap_deadline {
+            // SAFETY: signal 0 performs error checking only; it never delivers a signal.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            // Do not leak the process if the assertion is about to fail.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(
+            !alive,
+            "grandchild pid {pid} outlived the deadline — timeout killed only the immediate child"
+        );
     }
     std::env::set_var("LOOM_TREE_CHECKS_TEST_SECRET", "x");
     assert_eq!(
         run_checks(d.path(), &cfg(&["test -z \"$LOOM_TREE_CHECKS_TEST_SECRET\""], 10)),
         Outcome::Clean
     );
-}
-
-fn sh(dir: &Path, args: &[&str]) {
-    let st = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@t")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@t")
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?}");
-}
-
-fn rev(dir: &Path, r: &str) -> String {
-    String::from_utf8(
-        Command::new("git")
-            .current_dir(dir)
-            .args(["rev-parse", r])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string()
 }
 
 /// origin (bare) with main + refs/pull/7/head, and a clone to run from.
@@ -116,7 +118,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
     let origin = t.path().join("origin.git");
     let work = t.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    sh(
+    run(
         t.path(),
         &[
             "init",
@@ -127,22 +129,22 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
             origin.to_str().unwrap(),
         ],
     );
-    sh(&work, &["init", "-q", "-b", "main"]);
-    sh(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    run(&work, &["init", "-q", "-b", "main"]);
+    run(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
     std::fs::create_dir_all(work.join("migrations")).unwrap();
     std::fs::write(work.join("migrations/001.sql"), "a").unwrap();
-    sh(&work, &["add", "."]);
-    sh(&work, &["commit", "-qm", "base"]);
-    sh(&work, &["checkout", "-qb", "pr"]);
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-qm", "base"]);
+    run(&work, &["checkout", "-qb", "pr"]);
     std::fs::write(work.join("migrations/002_pr.sql"), "p").unwrap();
-    sh(&work, &["add", "."]);
-    sh(&work, &["commit", "-qm", "pr"]);
-    let head = rev(&work, "HEAD");
-    sh(&work, &["checkout", "-q", "main"]);
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-qm", "pr"]);
+    let head = run(&work, &["rev-parse", "HEAD"]);
+    run(&work, &["checkout", "-q", "main"]);
     std::fs::write(work.join("migrations/002_main.sql"), "m").unwrap();
-    sh(&work, &["add", "."]);
-    sh(&work, &["commit", "-qm", "sibling"]);
-    sh(
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-qm", "sibling"]);
+    run(
         &work,
         &[
             "push",

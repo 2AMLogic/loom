@@ -101,8 +101,7 @@ fn truncate_tail_falls_back_to_byte_cut_for_a_single_giant_token() {
 
 // `find_failure_sentinel` / `describe_role_failure` (#6757 AC1/AC2, #8123)
 // tests live with their implementation in `role_runner/failure_sentinel.rs`
-// (`.loom/docs/file-size-policy.md` — new code for an over-threshold parent
-// goes to a new sibling module, not inline here).
+// rather than inline here.
 
 // -- had_ever_succeeded / failure_history_note (#6757 AC4) --------------
 
@@ -161,31 +160,6 @@ fn had_ever_succeeded_is_independent_per_role_and_root() {
 // `LOOM_RUNTIME_<ROLE>` pins must go too.
 use crate::runtime_selection_test_support::ClearedRuntimeSelectionEnv as ClearedLoomRuntimeEnv;
 
-/// As [`ClearedLoomRuntimeEnv`] but for `GH_CONFIG_DIR` (#5508): the test
-/// process may itself be running under a `GH_CONFIG_DIR` (a developer
-/// shell, or the daemon's own #4458 process-global default), which would
-/// otherwise leak into a spawned child's environment and make the
-/// "unregistered root leaves GH_CONFIG_DIR untouched" test observe an
-/// ambient value instead of a genuine absence.
-struct ClearedGhConfigDirEnv(Option<String>);
-
-impl ClearedGhConfigDirEnv {
-    fn new() -> Self {
-        let prior = std::env::var("GH_CONFIG_DIR").ok();
-        std::env::remove_var("GH_CONFIG_DIR");
-        Self(prior)
-    }
-}
-
-impl Drop for ClearedGhConfigDirEnv {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(v) => std::env::set_var("GH_CONFIG_DIR", v),
-            None => std::env::remove_var("GH_CONFIG_DIR"),
-        }
-    }
-}
-
 #[test]
 #[serial]
 fn mixed_runtime_role_launch_is_admitted_and_pinned_before_spawn() {
@@ -228,7 +202,10 @@ fn mixed_runtime_role_launch_is_admitted_and_pinned_before_spawn() {
     let worker = root.join(".loom/scripts/spawn-worker.sh");
     fs::write(
         &worker,
-        format!("#!/bin/sh\nprintf '%s' \"$LOOM_RUNTIME\" > '{}'\n", observed.display()),
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$LOOM_RUNTIME\" > '{}'\nprintf '%s\\n' 'session id: 11111111-2222-3333-4444-555555555555'\n",
+            observed.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -239,6 +216,31 @@ fn mixed_runtime_role_launch_is_admitted_and_pinned_before_spawn() {
         .with_timeout(Duration::from_secs(5));
     assert_eq!(runner.invoke("curator", "/loom:curator"), RoleTickOutcome::Success);
     assert_eq!(fs::read_to_string(observed).unwrap(), "codex");
+    let session_id = |runner: &ScriptRoleInvocationRunner| {
+        runner
+            .resolved_launch()
+            .and_then(|launch| launch.output.codex_session_id)
+    };
+    assert_eq!(session_id(&runner).as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+
+    fs::write(
+        &worker,
+        concat!(
+            "#!/bin/sh\ncat <<'EOF'\n",
+            "session id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+            "quoted: ==== loom-daemon role_runner: prior invocation ====\n",
+            "session id: 11111111-2222-3333-4444-555555555555\n",
+            "EOF\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(runner.invoke("curator", "/loom:curator"), RoleTickOutcome::Success);
+    assert_eq!(session_id(&runner).as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+
+    // The executable still exists, but the OS refuses its missing interpreter.
+    fs::write(&worker, "#!/nonexistent-loom-test-interpreter\n").unwrap();
+    assert!(matches!(runner.invoke("curator", "/loom:curator"), RoleTickOutcome::Failure(_)));
+    assert!(session_id(&runner).is_none());
 }
 
 /// Issue #6507: regression test pinning the `LOOM_ROLE` env-var contract
@@ -272,8 +274,28 @@ fn invoke_sets_loom_role_env_on_admitted_spawn() {
     invoke_sets_loom_role_env_on_admitted_spawn_body();
 }
 
+// The default-key `#[serial]` is kept on a no-arg `_body` (#9548): serial_test
+// keys are independent mutexes, so dropping it would un-serialize this against
+// every bare-`#[serial]` test that also clears `LOOM_RUNTIME*`.
 #[serial]
 fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
+    let (_dir, observed) =
+        admitted_spawn_recording(r#"printf '%s' "${LOOM_ROLE:-unset}" > "$OBSERVED""#);
+    assert_eq!(
+        observed, "curator",
+        "role_runner's admission-success spawn must carry LOOM_ROLE (issue #6507)"
+    );
+}
+
+/// Runs `invoke("curator", …)` through the real admission path described on
+/// `invoke_sets_loom_role_env_on_admitted_spawn` — `spawn_bin` unset, so
+/// `resolve_spawn_bin()` falls through to the on-disk
+/// `.loom/scripts/spawn-worker.sh` fixture and admission runs for real on the
+/// built-in `claude` runtime — with that fixture replaced by a `/bin/sh`
+/// script that runs `snippet` with `$OBSERVED` naming a file under the root.
+/// Returns the tempdir (the caller keeps it alive) and that file's content.
+/// Callers hold both the `loom_shared_tokens_dir_env` lock and the default `#[serial]` key.
+fn admitted_spawn_recording(snippet: &str) -> (tempfile::TempDir, String) {
     use std::os::unix::fs::PermissionsExt;
 
     let _env_guard = ClearedLoomRuntimeEnv::new();
@@ -300,13 +322,10 @@ fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
     let claude_adapter = root.join(".loom/scripts/spawn-claude.sh");
     fs::write(&claude_adapter, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&claude_adapter, fs::Permissions::from_mode(0o755)).unwrap();
-    let observed = root.join("observed-role");
+    let observed = root.join("observed");
     let worker = root.join(".loom/scripts/spawn-worker.sh");
-    fs::write(
-        &worker,
-        format!("#!/bin/sh\nprintf '%s' \"${{LOOM_ROLE:-unset}}\" > '{}'\n", observed.display()),
-    )
-    .unwrap();
+    fs::write(&worker, format!("#!/bin/sh\nOBSERVED='{}'\n{snippet}\n", observed.display()))
+        .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
 
     let ws = crate::write_scope_test_support::WritableRoot::register(std::path::Path::new(&root));
@@ -314,10 +333,83 @@ fn invoke_sets_loom_role_env_on_admitted_spawn_body() {
         .with_gh_bin(ws.gh.clone())
         .with_timeout(Duration::from_secs(5));
     assert_eq!(runner.invoke("curator", "/loom:curator"), RoleTickOutcome::Success);
+    let content = fs::read_to_string(&observed).unwrap_or_default();
+    (dir, content)
+}
+
+/// Removes the two agent-step markers the primary-checkout mutation guard
+/// read before #16371 (`LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH`) from the test
+/// process's environment for its lifetime, restoring each on drop. A
+/// `Command` inherits its parent's environment, so a test run inside a
+/// dispatched sweep — which exports both — would otherwise read them in the
+/// child whatever the launch does or omits.
+struct ClearedStepMarkerEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl ClearedStepMarkerEnv {
+    fn new() -> Self {
+        Self(
+            ["LOOM_SWEEP_ID", "LOOM_WORKTREE_PATH"]
+                .iter()
+                .map(|key| {
+                    let prior = std::env::var_os(key);
+                    std::env::remove_var(key);
+                    (*key, prior)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for ClearedStepMarkerEnv {
+    fn drop(&mut self) {
+        for (key, prior) in self.0.drain(..) {
+            match prior {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// #16371: the primary-checkout mutation guard (`guard-destructive-generic.sh`)
+/// now reads `LOOM_WORKSPACE` as its third agent-step marker because THIS is
+/// the shape a role-runner tick has — started in the workspace root, which is
+/// the primary checkout, with `LOOM_WORKSPACE` exported and neither
+/// `LOOM_SWEEP_ID` nor `LOOM_WORKTREE_PATH`, the two markers it read before.
+/// That gap is why a ratification reviewer's `git fetch … :prN && git checkout
+/// prN` in the cwd it was given was allowed, and three fleet checkouts stayed
+/// parked on PR branches. Pins all three facts on the real admitted spawn, so
+/// a launch that drops the export, or a guard that goes back to the old pair,
+/// fails here rather than on a fleet host.
+#[test]
+#[serial(loom_shared_tokens_dir_env)]
+fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone() {
+    admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body();
+}
+
+// Same two-lock idiom as `invoke_sets_loom_role_env_on_admitted_spawn_body`.
+#[serial]
+fn admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone_body() {
+    let _markers = ClearedStepMarkerEnv::new();
+    let (dir, observed) = admitted_spawn_recording(
+        r#"{
+    printf 'LOOM_WORKSPACE=%s\n' "${LOOM_WORKSPACE:-unset}"
+    printf 'LOOM_SWEEP_ID=%s\n' "${LOOM_SWEEP_ID:-unset}"
+    printf 'LOOM_WORKTREE_PATH=%s\n' "${LOOM_WORKTREE_PATH:-unset}"
+    printf 'CWD=%s\n' "$(pwd -P)"
+} > "$OBSERVED""#,
+    );
+    let root = dir.path();
+    let physical = fs::canonicalize(root).unwrap();
+    let want = format!(
+        "LOOM_WORKSPACE={}\nLOOM_SWEEP_ID=unset\nLOOM_WORKTREE_PATH=unset\nCWD={}\n",
+        root.display(),
+        physical.display()
+    );
     assert_eq!(
-        fs::read_to_string(&observed).unwrap(),
-        "curator",
-        "role_runner's admission-success spawn must carry LOOM_ROLE (issue #6507)"
+        observed, want,
+        "a role tick must start in the workspace root with LOOM_WORKSPACE exported \
+         and no LOOM_SWEEP_ID / LOOM_WORKTREE_PATH (issue #16371)"
     );
 }
 
@@ -405,6 +497,8 @@ fn test_config_reads_enabled_roles_and_interval() {
             role_models: BTreeMap::new(),
             effort: None,
             role_efforts: BTreeMap::new(),
+            service_tier: None,
+            role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
             champion_mode: None,
@@ -456,6 +550,8 @@ fn test_config_project_tier_only_is_honored_like_legacy() {
             role_models: BTreeMap::new(),
             effort: None,
             role_efforts: BTreeMap::new(),
+            service_tier: None,
+            role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
             champion_mode: None,
@@ -508,18 +604,8 @@ fn test_resolve_roles_absent_is_the_interval_default_subset() {
 #[test]
 fn test_resolve_roles_empty_array_is_none() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec![]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     assert_eq!(resolve_roles(&config), Vec::new());
 }
@@ -527,18 +613,8 @@ fn test_resolve_roles_empty_array_is_none() {
 #[test]
 fn test_resolve_roles_filters_and_preserves_default_order() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["guide".to_string(), "champion".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion", "guide"]);
@@ -547,18 +623,8 @@ fn test_resolve_roles_filters_and_preserves_default_order() {
 #[test]
 fn test_resolve_roles_ignores_unknown_names() {
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["curator".to_string(), "not-a-role".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["curator"]);
@@ -579,18 +645,8 @@ fn test_missing_defaults_warns_for_default_absent_from_pinned_list() {
     assert!(missing.contains(&"doctor"), "expected \"doctor\" in {missing:?}");
     // And resolve_roles's actual output omits it, per the allowlist semantics.
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(names),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let resolved = resolve_roles(&config);
     assert!(!resolved.iter().any(|r| r.name == "doctor"));
@@ -616,18 +672,8 @@ fn test_resolve_roles_unknown_name_and_missing_default_fire_independently() {
     // paths in the same call without either suppressing the other —
     // asserted here via each function's independent, testable output.
     let config = RoleRunnerConfig {
-        enabled: None,
         roles: Some(vec!["curator".to_string(), "not-a-role".to_string()]),
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["curator"]);
@@ -965,17 +1011,7 @@ fn test_resolve_enabled_config_can_enable() {
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
     assert!(resolve_enabled(&RoleRunnerConfig {
         enabled: Some(true),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
 }
 
@@ -985,32 +1021,12 @@ fn test_resolve_enabled_env_overrides_config() {
     std::env::set_var(ROLE_RUNNER_ENABLE_ENV, "0");
     assert!(!resolve_enabled(&RoleRunnerConfig {
         enabled: Some(true),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
     std::env::set_var(ROLE_RUNNER_ENABLE_ENV, "1");
     assert!(resolve_enabled(&RoleRunnerConfig {
         enabled: Some(false),
-        roles: None,
-        interval_secs: None,
-        on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }));
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
 }
@@ -1233,18 +1249,8 @@ fn test_resolve_interval_for_role_precedence() {
         resolve_interval_for_role(
             &spec,
             &RoleRunnerConfig {
-                enabled: None,
-                roles: None,
                 interval_secs: Some(42),
-                on_idle: None,
-                model: None,
-                role_models: BTreeMap::new(),
-                effort: None,
-                role_efforts: BTreeMap::new(),
-                architect_max_proposals: None,
-                max_concurrent: None,
-                champion_mode: None,
-                on_idle_max_wait: None,
+                ..RoleRunnerConfig::default()
             }
         ),
         Duration::from_secs(42)
@@ -1256,18 +1262,8 @@ fn test_resolve_interval_for_role_precedence() {
         resolve_interval_for_role(
             &spec,
             &RoleRunnerConfig {
-                enabled: None,
-                roles: None,
                 interval_secs: Some(42),
-                on_idle: None,
-                model: None,
-                role_models: BTreeMap::new(),
-                effort: None,
-                role_efforts: BTreeMap::new(),
-                architect_max_proposals: None,
-                max_concurrent: None,
-                champion_mode: None,
-                on_idle_max_wait: None,
+                ..RoleRunnerConfig::default()
             }
         ),
         Duration::from_secs(7)
@@ -1419,7 +1415,11 @@ fn test_resolve_interval_for_role_with_source_tiers() {
 }
 
 // ===================================================================
-// Loop wiring — a scripted fake runner proves ticks + panics behave
+// Loop wiring — a scripted fake runner drives the production
+// multi-workspace loop (#13832) through its runner seam
+// (`spawn_multi_role_task_with`), so these tests exercise the drain
+// gate, admission, reaping and outcome handling the daemon actually
+// runs, not a second hand-maintained copy of the loop.
 // ===================================================================
 
 struct FakeRunner {
@@ -1439,6 +1439,78 @@ impl RoleInvocationRunner for FakeRunner {
     }
 }
 
+/// A [`concurrent_dispatch::RunnerFactory`] building a `FakeRunner` for
+/// whatever root the production loop dispatches.
+fn fake_runner_factory(
+    outcomes: Vec<RoleTickOutcome>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> concurrent_dispatch::RunnerFactory {
+    std::sync::Arc::new(move |_root| {
+        Box::new(FakeRunner {
+            outcomes: outcomes.clone(),
+            calls: calls.clone(),
+        })
+    })
+}
+
+/// The production loop re-reads two process-global paths every tick, so a
+/// test driving it points them at empty scratch state for its lifetime:
+/// [`crate::workspace_registry::REGISTRY_PATH_ENV`] at a registry file that
+/// does not exist (empty registry, so `effective_roots` reduces to the single
+/// `fallback_root`) and [`crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV`] at
+/// a scratch dir (the round-robin rotation cursor). Callers must be
+/// `#[serial]` with every other test that sets either variable.
+struct LoopEnv {
+    _scratch: tempfile::TempDir,
+    prior_registry: Option<std::ffi::OsString>,
+    prior_state_dir: Option<std::ffi::OsString>,
+}
+
+impl LoopEnv {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let prior_registry = std::env::var_os(crate::workspace_registry::REGISTRY_PATH_ENV);
+        std::env::set_var(
+            crate::workspace_registry::REGISTRY_PATH_ENV,
+            scratch.path().join("workspaces.json"),
+        );
+        let prior_state_dir = std::env::var_os(crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV);
+        std::env::set_var(
+            crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV,
+            scratch.path().join("state"),
+        );
+        Self {
+            _scratch: scratch,
+            prior_registry,
+            prior_state_dir,
+        }
+    }
+}
+
+impl Drop for LoopEnv {
+    fn drop(&mut self) {
+        match self.prior_registry.take() {
+            Some(v) => std::env::set_var(crate::workspace_registry::REGISTRY_PATH_ENV, v),
+            None => std::env::remove_var(crate::workspace_registry::REGISTRY_PATH_ENV),
+        }
+        match self.prior_state_dir.take() {
+            Some(v) => std::env::set_var(crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV, v),
+            None => std::env::remove_var(crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV),
+        }
+    }
+}
+
+/// A workspace root the production loop will actually tick: it exists on
+/// disk (a missing root is filtered out) and enables the role runner in its
+/// own `.loom/config.json` — the first gate `decide_root_tick_detailed`
+/// checks. Without it every tick would skip as "disabled" and a zero-invoke
+/// assertion would pass for the wrong reason, leaving the test vacuous.
+fn loop_ticked_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#);
+    dir
+}
+
 async fn wait_for_calls(calls: &std::sync::atomic::AtomicUsize, target: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1455,26 +1527,25 @@ async fn wait_for_calls(calls: &std::sync::atomic::AtomicUsize, target: usize, t
 }
 
 #[tokio::test]
+#[serial]
 async fn test_loop_ticks_repeatedly_skipping_first_tick() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runner = FakeRunner {
-        outcomes: vec![RoleTickOutcome::Success; 3],
-        calls: calls.clone(),
-    };
     let spec = RoleSpec {
         name: "curator",
         prompt: "/loom:curator",
         default_interval_secs: 1,
         interval_default: true,
     };
-    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = spawn_role_task(
-        runner,
+    let handle = spawn_multi_role_task_with(
         spec,
+        ws.path().to_path_buf(),
         Duration::from_millis(20),
-        drain,
-        PathBuf::from("/tmp/loom-test-root"),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         new_in_progress_guard(),
+        None,
+        fake_runner_factory(vec![RoleTickOutcome::Success; 3], calls.clone()),
     );
 
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
@@ -1496,28 +1567,30 @@ async fn test_loop_ticks_repeatedly_skipping_first_tick() {
 /// and it is what would fail if someone later added a
 /// failure-count-gated skip.
 #[tokio::test]
+#[serial]
 async fn failure_outcome_is_retried_on_the_very_next_tick_never_benched() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runner = FakeRunner {
-        // Every tick fails, forever (the `unwrap_or_else(last)` fallback in
-        // `FakeRunner::invoke` repeats the final entry).
-        outcomes: vec![RoleTickOutcome::Failure("codex 400 (RECOVERABLE)".into())],
-        calls: calls.clone(),
-    };
     let spec = RoleSpec {
         name: "curator",
         prompt: "/loom:curator",
         default_interval_secs: 1,
         interval_default: true,
     };
-    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = spawn_role_task(
-        runner,
+    let handle = spawn_multi_role_task_with(
         spec,
+        ws.path().to_path_buf(),
         Duration::from_millis(20),
-        drain,
-        PathBuf::from("/tmp/loom-test-root-6201-ac2"),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         new_in_progress_guard(),
+        None,
+        // Every tick fails, forever (the `unwrap_or_else(last)` fallback in
+        // `FakeRunner::invoke` repeats the final entry).
+        fake_runner_factory(
+            vec![RoleTickOutcome::Failure("codex 400 (RECOVERABLE)".into())],
+            calls.clone(),
+        ),
     );
 
     // Four consecutive failing ticks still produce four invocations: the
@@ -1534,7 +1607,10 @@ async fn failure_outcome_is_retried_on_the_very_next_tick_never_benched() {
 /// then the underlying condition is fixed) and asserts the very next tick
 /// succeeds.
 #[tokio::test]
+#[serial]
 async fn role_recovers_automatically_once_the_broken_runtime_works_again() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let outcomes = vec![
         RoleTickOutcome::Failure("codex: model not supported (RECOVERABLE)".into()),
@@ -1564,24 +1640,30 @@ async fn role_recovers_automatically_once_the_broken_runtime_works_again() {
         }
     }
 
+    let factory: concurrent_dispatch::RunnerFactory = {
+        let (outcomes, calls, observed) = (outcomes.clone(), calls.clone(), observed.clone());
+        std::sync::Arc::new(move |_root| {
+            Box::new(RecordingFake {
+                outcomes: outcomes.clone(),
+                calls: calls.clone(),
+                observed: observed.clone(),
+            })
+        })
+    };
     let spec = RoleSpec {
         name: "curator",
         prompt: "/loom:curator",
         default_interval_secs: 1,
         interval_default: true,
     };
-    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = spawn_role_task(
-        RecordingFake {
-            outcomes,
-            calls: calls.clone(),
-            observed: observed.clone(),
-        },
+    let handle = spawn_multi_role_task_with(
         spec,
+        ws.path().to_path_buf(),
         Duration::from_millis(20),
-        drain,
-        PathBuf::from("/tmp/loom-test-root-6201-ac4"),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         new_in_progress_guard(),
+        None,
+        factory,
     );
 
     wait_for_calls(&calls, 4, Duration::from_secs(5)).await;
@@ -1649,17 +1731,18 @@ fn pre_spawn_skip_is_recorded_in_the_roles_own_log() {
 }
 
 /// A drain in progress (#4090) stops role ticks from *starting*: with the
-/// drain flag set before the loop runs, `spawn_role_task` performs ZERO
-/// `invoke` calls even after several tick intervals elapse. This is the
-/// highest-value new role-runner coverage (Finding 2 — role ticks had no
-/// halt gate at all before this).
+/// drain flag set before the loop runs, the production multi-workspace loop
+/// performs ZERO `invoke` calls even after several tick intervals elapse.
+/// This is the highest-value role-runner coverage (Finding 2 — role ticks
+/// had no halt gate at all before this), and driving it through
+/// `spawn_multi_role_task_with` means it pins the drain check the daemon
+/// actually runs each tick, not a copy of it.
 #[tokio::test]
+#[serial]
 async fn test_drain_stops_role_ticks_from_starting() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runner = FakeRunner {
-        outcomes: vec![RoleTickOutcome::Success; 3],
-        calls: calls.clone(),
-    };
     let spec = RoleSpec {
         name: "champion",
         prompt: "/loom:champion",
@@ -1668,13 +1751,14 @@ async fn test_drain_stops_role_ticks_from_starting() {
     };
     // Drain already engaged before the loop starts.
     let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let handle = spawn_role_task(
-        runner,
+    let handle = spawn_multi_role_task_with(
         spec,
+        ws.path().to_path_buf(),
         Duration::from_millis(20),
         drain.clone(),
-        PathBuf::from("/tmp/loom-test-root"),
         new_in_progress_guard(),
+        None,
+        fake_runner_factory(vec![RoleTickOutcome::Success; 3], calls.clone()),
     );
 
     // Let several tick intervals elapse; not a single invoke may fire.
@@ -1692,31 +1776,61 @@ async fn test_drain_stops_role_ticks_from_starting() {
     handle.abort();
 }
 
+/// A panicking invocation is contained (#6201's neighborhood): the panicked
+/// run is reaped, its in-progress guard is released on the unwind, and the
+/// production multi-workspace loop **keeps ticking** — one bad run must not
+/// stop the role for every workspace (`RoleDispatcher::handle_joined` logs
+/// the panic and carries on; the retired single-workspace loop used to stop
+/// itself, which is exactly the divergence #13832 removed). The loop task
+/// itself must stay alive, not hang and not finish.
 #[tokio::test]
-async fn test_loop_stops_cleanly_when_runner_panics() {
-    struct PanicOnceRunner;
-    impl RoleInvocationRunner for PanicOnceRunner {
+#[serial]
+async fn test_loop_keeps_ticking_when_a_run_panics() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct PanicRunner {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl RoleInvocationRunner for PanicRunner {
         fn invoke(&mut self, _role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             panic!("boom");
         }
     }
+    let factory: concurrent_dispatch::RunnerFactory = {
+        let calls = calls.clone();
+        std::sync::Arc::new(move |_root| {
+            Box::new(PanicRunner {
+                calls: calls.clone(),
+            })
+        })
+    };
     let spec = RoleSpec {
         name: "curator",
         prompt: "/loom:curator",
         default_interval_secs: 1,
         interval_default: true,
     };
-    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = spawn_role_task(
-        PanicOnceRunner,
+    let handle = spawn_multi_role_task_with(
         spec,
+        ws.path().to_path_buf(),
         Duration::from_millis(20),
-        drain,
-        PathBuf::from("/tmp/loom-test-root"),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         new_in_progress_guard(),
+        None,
+        factory,
     );
-    let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
-    assert!(result.is_ok(), "loop task should finish (not hang) after the runner panics");
+
+    // The panicked run is reaped and later ticks dispatch again: the panic
+    // neither hangs nor ends the loop.
+    wait_for_calls(&calls, 3, Duration::from_secs(5)).await;
+    assert!(
+        !handle.is_finished(),
+        "the loop task must still be running after a panicked run"
+    );
+
+    handle.abort();
 }
 
 // ===================================================================
@@ -2248,18 +2362,8 @@ fn test_resolve_on_idle_roles_absent_is_empty() {
 #[test]
 fn test_resolve_on_idle_roles_parses_and_preserves_order() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec!["guide".to_string(), "champion".to_string()]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_on_idle_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion", "guide"]);
@@ -2268,22 +2372,12 @@ fn test_resolve_on_idle_roles_parses_and_preserves_order() {
 #[test]
 fn test_resolve_on_idle_roles_ignores_unknown_names() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec![
             "champion".to_string(),
             "builder".to_string(),
             "nope".to_string(),
         ]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let roles = resolve_on_idle_roles(&config);
     assert_eq!(roles.iter().map(|r| r.name).collect::<Vec<_>>(), vec!["champion"]);
@@ -2292,18 +2386,8 @@ fn test_resolve_on_idle_roles_ignores_unknown_names() {
 #[test]
 fn test_resolve_on_idle_roles_empty_array_is_empty() {
     let config = RoleRunnerConfig {
-        enabled: None,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(vec![]),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     assert_eq!(resolve_on_idle_roles(&config), Vec::new());
 }
@@ -2822,7 +2906,7 @@ fn test_collision_probe_wrapper_is_transparent_to_the_invocation() {
         Duration::from_secs(600),
     );
     std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
-    assert_eq!(outcome, RoleTickOutcome::Failure("boom".into()));
+    assert_eq!(outcome.outcome, RoleTickOutcome::Failure("boom".into()));
     assert_eq!(runner.calls, vec![("champion".to_string(), "/loom:champion".to_string())]);
 }
 
@@ -2867,17 +2951,8 @@ fn test_collision_probe_wrapper_records_the_self_run_window() {
 fn on_idle_config(enabled: Option<bool>, roles: Vec<&str>) -> RoleRunnerConfig {
     RoleRunnerConfig {
         enabled,
-        roles: None,
-        interval_secs: None,
         on_idle: Some(roles.into_iter().map(str::to_string).collect()),
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     }
 }
 
@@ -2978,17 +3053,8 @@ fn test_plan_idle_runs_disabled_without_on_idle_does_not_warn() {
     let root = Path::new("/tmp/loom-plan-no-onidle");
     let cfg = RoleRunnerConfig {
         enabled: Some(false),
-        roles: None,
-        interval_secs: None,
         on_idle: None,
-        model: None,
-        role_models: BTreeMap::new(),
-        effort: None,
-        role_efforts: BTreeMap::new(),
-        architect_max_proposals: None,
-        max_concurrent: None,
-        champion_mode: None,
-        on_idle_max_wait: None,
+        ..RoleRunnerConfig::default()
     };
     let now = Instant::now();
     assert!(plan_idle_runs(&mut t, &set, root, &cfg, false, false, now).is_empty());
@@ -3192,6 +3258,349 @@ fn test_observe_and_fire_idle_cross_config_disabled_target_root_warns_and_suppre
 }
 
 // ===================================================================
+// run_idle_invocation — the idle path closes its tick's telemetry (#15910)
+// ===================================================================
+
+/// A scripted idle tick standing in for `ScriptRoleInvocationRunner`. What
+/// `invoke` leaves behind is what a launched tick hands back from
+/// `lifecycle::role_invocation_classified`: a `RoleTrace` on the root's
+/// persisted `loom.role_attempt` context, with the role-keyed join entry that
+/// span's open wrote. An unlaunched tick is one refused before its launch —
+/// no trace, and the class its site noted instead.
+struct IdleTickRunner {
+    root: PathBuf,
+    launched: bool,
+    /// Whether `invoke` lands a Claude transcript, as a session does during
+    /// the tick — stamped inside `invoke`, so it falls in the tick's window.
+    transcript: bool,
+    /// The lines this invocation's "child" appends to the role log: the
+    /// runner's header and the launcher's markers, as a real launch writes
+    /// them. `invoke` reads them back the way `ScriptRoleInvocationRunner`
+    /// does (#13502), so the launch facts are the invocation's own (#16307) —
+    /// never the log's last marker from an earlier tick.
+    launch_output: Option<String>,
+    outcome: RoleTickOutcome,
+    trace: Option<crate::observability::lifecycle::RoleTrace>,
+    last_output: Option<String>,
+}
+
+impl IdleTickRunner {
+    fn launched(root: &Path, transcript: bool) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            launched: true,
+            transcript,
+            launch_output: None,
+            outcome: RoleTickOutcome::Success,
+            trace: None,
+            last_output: None,
+        }
+    }
+
+    fn unlaunched(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            launched: false,
+            transcript: false,
+            launch_output: None,
+            outcome: RoleTickOutcome::Failure("spawn-bin unresolved: spawn-claude.sh".to_string()),
+            trace: None,
+            last_output: None,
+        }
+    }
+
+    /// Have this runner's launch append `bytes` to the role log, as a child
+    /// writing its resolved-runtime marker and launch record would.
+    fn with_launch_output(mut self, bytes: &str) -> Self {
+        self.launch_output = Some(bytes.to_string());
+        self
+    }
+}
+
+/// The bytes appended to `log` after `start`, lossily decoded — the real
+/// runner's read-back (`invocation::read_log_since`), in miniature.
+fn appended_since(log: &Path, start: u64) -> Option<String> {
+    let bytes = fs::read(log).ok()?;
+    let start = usize::try_from(start).ok()?;
+    (bytes.len() > start).then(|| String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
+impl RoleInvocationRunner for IdleTickRunner {
+    fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+        use crate::observability::runtime_usage::join::{open_keyed_at, JoinKey};
+        let log = role_log_path(&self.root.join(".loom").join("logs"), role);
+        let log_start = fs::metadata(&log).map_or(0, |m| m.len());
+        self.last_output = None;
+        if self.transcript {
+            let projects = crate::transcript_tokens::claude_projects_dir()
+                .expect("CLAUDE_CONFIG_DIR names the staged projects dir");
+            let project = projects.join(crate::transcript_tokens::project_slug(&self.root));
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join("hermit-tick-session.jsonl"),
+                hermit_transcript(chrono::Utc::now()),
+            )
+            .unwrap();
+        }
+        if self.launched {
+            let started_at = chrono::Utc::now();
+            let execution = crate::observability::lifecycle::role_execution_id(role, started_at);
+            let context = crate::telemetry::trace::store::TraceStore::new(&self.root)
+                .load_or_create(&self.root, &execution)
+                .unwrap()
+                .context;
+            open_keyed_at(&self.root, &execution, JoinKey::Role(role), started_at).unwrap();
+            self.trace = Some(crate::observability::lifecycle::RoleTrace {
+                context,
+                execution,
+                started_at,
+                failure: None,
+                judge: None,
+            });
+        }
+        // The "child" writes its launch lines; the runner reads back what the
+        // invocation appended, exactly as the real one does after the child
+        // exits (#13502).
+        if let Some(bytes) = &self.launch_output {
+            use std::io::Write as _;
+            if let Some(dir) = log.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+                let _ = f.write_all(bytes.as_bytes());
+            }
+        }
+        self.last_output = appended_since(&log, log_start);
+        self.outcome.clone()
+    }
+
+    fn resolved_launch(&self) -> Option<crate::role_tick_telemetry::ResolvedLaunch> {
+        self.trace.as_ref().map(|_| {
+            let mut launch =
+                crate::role_tick_telemetry::ResolvedLaunch::new("claude-sonnet-5", "high");
+            launch.output =
+                crate::role_tick_telemetry::LaunchOutput::read(self.last_output.as_deref());
+            launch
+        })
+    }
+
+    fn trace_context(&self) -> Option<crate::observability::lifecycle::RoleTrace> {
+        self.trace.clone()
+    }
+
+    fn unlaunched_failure(&self) -> Option<crate::observability::lifecycle::RoleFailure> {
+        (!self.launched).then(|| {
+            let site = crate::observability::lifecycle::pre_launch::SPAWN_BIN_UNRESOLVED;
+            crate::observability::lifecycle::RoleFailure::new(site.class, None, site.message)
+        })
+    }
+}
+
+/// A `/loom:hermit` session transcript stamped at `at`: the head names the
+/// role, and one assistant record carries usage.
+fn hermit_transcript(at: chrono::DateTime<chrono::Utc>) -> String {
+    let ts = at.to_rfc3339();
+    format!(
+        "{{\"type\":\"user\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"user\",\"content\":\
+         \"<command-message>loom:hermit</command-message>\\n<command-name>/loom:hermit</command-name>\\n\
+         <command-args></command-args>\"}}}}\n\
+         {{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"message\":{{\"model\":\"claude-sonnet-5\",\
+         \"usage\":{{\"input_tokens\":900,\"output_tokens\":120}}}}}}\n"
+    )
+}
+
+/// Point the tick's reads at `dir`: a private Claude projects dir, and the
+/// role-tick journal at its default path under the root (no host override).
+fn stage_idle_tick_env(dir: &Path) -> crate::env_test_support::EnvGuard {
+    let config = dir.join("claude-config");
+    fs::create_dir_all(&config).unwrap();
+    crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", &config)
+        .and_set(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV, None)
+}
+
+/// The completed spans journalled under `trace`'s `loom.role_attempt` root.
+fn spans_under(
+    root: &Path,
+    trace: &crate::observability::lifecycle::RoleTrace,
+) -> Vec<crate::telemetry::trace::SpanRecord> {
+    crate::telemetry::trace::journal::Journal::for_context(
+        &crate::telemetry::trace::store::TraceStore::new(root).path(root, &trace.execution),
+    )
+    .completed()
+    .unwrap()
+}
+
+/// The `role_tick.outcome` records the idle tick wrote to `root`'s journal.
+fn idle_tick_records(root: &Path) -> Vec<crate::telemetry::RoleTickOutcomeRecord> {
+    crate::sweep_outcomes::read_all_role_tick_outcomes(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(root),
+    )
+}
+
+const HERMIT_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// #15910: a hermit tick fired on the idle edge closes its telemetry the way
+/// an interval tick does — a `role_tick.outcome` record joined to the tick's
+/// trace, a `loom.runtime.usage` span under its `loom.role_attempt` root, and
+/// the join entry the launch opened, closed. Before the fix the idle path kept
+/// only `.outcome` and dropped the trace, so hermit reached the store as roots
+/// and `loom.runtime.run` spans that no record of either kind ever named.
+#[test]
+#[serial]
+fn test_idle_invocation_emits_hermit_tick_outcome_and_usage_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    let mut runner = IdleTickRunner::launched(&root, true);
+
+    let outcome =
+        run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    assert_eq!(outcome, RoleTickOutcome::Success, "the caller still gets its outcome to log");
+    let trace = runner
+        .trace_context()
+        .expect("a launched tick hands back its trace");
+
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    let record = &records[0];
+    assert_eq!(record.role, "hermit");
+    assert_eq!(record.result, crate::telemetry::RoleTickResult::Success);
+    assert_eq!(record.model.as_deref(), Some("claude-sonnet-5"));
+    let usage = record
+        .tokens_by_model
+        .as_deref()
+        .expect("the tick's own tokens are attributed to it");
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input, usage[0].output), (900, 120));
+    let joined = crate::sweep_outcomes::read_all_outcome_telemetry(
+        &crate::sweep_outcomes::default_role_tick_telemetry_path(&root),
+    )
+    .into_iter()
+    .find_map(|envelope| match envelope.record {
+        crate::telemetry::TelemetryRecord::RoleTickOutcome(_) => envelope.trace_context,
+        _ => None,
+    });
+    assert_eq!(
+        joined,
+        Some(trace.context.clone()),
+        "the record is correlated to the tick's root span"
+    );
+
+    let usage_spans: Vec<_> = spans_under(&root, &trace)
+        .into_iter()
+        .filter(|span| span.name == crate::telemetry::trace::SpanName::RuntimeUsage)
+        .collect();
+    assert_eq!(usage_spans.len(), 1, "one loom.runtime.usage span under the tick root");
+    let span = &usage_spans[0];
+    assert_eq!(span.context.trace_id, trace.context.trace_id);
+    assert_eq!(span.parent_span_id.as_ref(), Some(&trace.context.span_id));
+    assert_eq!(span.attributes["loom.role"], "hermit");
+    assert_eq!(span.attributes["loom.sweep_id"], trace.execution);
+    assert_eq!(span.attributes["loom.tokens.total"], "1020");
+
+    let entry: crate::observability::runtime_usage::join::JoinEntry = serde_json::from_slice(
+        &fs::read(
+            root.join(crate::observability::runtime_usage::join::JOIN_DIR)
+                .join(format!(
+                    "{}-{}.json",
+                    trace.context.trace_id.as_str(),
+                    trace.context.span_id.as_str()
+                )),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry.role.as_deref(), Some("hermit"));
+    assert!(
+        entry.ended_at.is_some(),
+        "the same emit closes the join entry the launch opened"
+    );
+}
+
+/// #15910: the other half of the gap — `loom.runtime.usage_missing`, the
+/// record #14566 added so an unreadable usage read stays countable, never
+/// fired for hermit either. An idle hermit tick on a native-store runtime
+/// journals that span under the tick root, naming the reason: an OpenCode
+/// launch whose own output names no session id is `no_session_id` — its store
+/// is not even opened (#16307), so nothing it holds can be the tick's.
+#[test]
+#[serial]
+#[serial(opencode_db_env, codex_home_env)]
+fn test_idle_invocation_emits_hermit_usage_missing_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    // No store to read: pinned to a path that is not a file, so the host's
+    // own OpenCode databases are never consulted.
+    let _db = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(dir.path().join("absent.db"));
+    // An earlier invocation's marker stays in the append-only role log; the
+    // tick's runtime is named by its OWN launch's lines, which the runner
+    // reads back (#16307) — never by the log's last marker.
+    let logs = root.join(".loom").join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        role_log_path(&logs, "hermit"),
+        format!("{}codex\n", crate::launch_record::RUNTIME_RESOLVED_MARKER),
+    )
+    .unwrap();
+    let mut runner = IdleTickRunner::launched(&root, false).with_launch_output(&format!(
+        "\n==== loom-daemon role_runner: hermit ====\n\
+         spawn-worker: runtime=opencode (from config)\n{}opencode\n",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER
+    ));
+
+    run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    let trace = runner
+        .trace_context()
+        .expect("a launched tick hands back its trace");
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "hermit");
+    assert_eq!(records[0].tokens_by_model, None, "nothing was read, so nothing is claimed");
+    let missing: Vec<_> = spans_under(&root, &trace)
+        .into_iter()
+        .filter(|span| span.name == crate::telemetry::trace::SpanName::RuntimeUsageMissing)
+        .collect();
+    assert_eq!(missing.len(), 1, "one loom.runtime.usage_missing span under the tick root");
+    let span = &missing[0];
+    assert_eq!(span.context.trace_id, trace.context.trace_id);
+    assert_eq!(span.parent_span_id.as_ref(), Some(&trace.context.span_id));
+    assert_eq!(span.attributes["loom.role"], "hermit");
+    assert_eq!(span.attributes["loom.runtime"], "opencode");
+    assert_eq!(span.attributes["loom.usage.missing_reason"], "no_session_id");
+}
+
+/// #15910: a tick refused before its launch never opened a root span, so it
+/// has nothing to journal a usage span under — but its `role_tick.outcome`
+/// record still lands, carrying the class its site noted (#12028), and the
+/// idle path returns its failure to the caller without panicking.
+#[test]
+#[serial]
+fn test_idle_invocation_unlaunched_failure_still_emits_outcome_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let _env = stage_idle_tick_env(dir.path());
+    let mut runner = IdleTickRunner::unlaunched(&root);
+
+    let outcome =
+        run_idle_invocation(&mut runner, &root, "hermit", "/loom:hermit", HERMIT_INTERVAL);
+
+    assert_eq!(outcome, runner.outcome, "the failure reaches log_outcome_for_root");
+    let records = idle_tick_records(&root);
+    assert_eq!(records.len(), 1, "exactly one role_tick.outcome record");
+    assert_eq!(records[0].role, "hermit");
+    assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Failure);
+    assert_eq!(records[0].failure_class.as_deref(), Some("spawn-bin-unresolved"));
+    assert_eq!(records[0].model, None, "no launch was resolved");
+    assert_eq!(records[0].tokens_by_model, None);
+}
+
+// ===================================================================
 // #4377 — interval-path disabled-root warn-once dedup
 // ===================================================================
 
@@ -3273,38 +3682,37 @@ fn test_plan_idle_runs_skips_when_guard_already_held() {
 // Interval loop honors the shared in-progress guard (#4364)
 // ===================================================================
 
-/// A pre-held guard for (root, role) makes the interval loop skip every
-/// tick (0 invokes); clearing it resumes dispatch — proving the interval
-/// path also respects the shared guard, so an idle-triggered run in
-/// progress cannot be overlapped by an interval tick.
+/// A pre-held guard for (root, role) makes the production multi-workspace
+/// loop skip every tick (0 invokes); clearing it resumes dispatch — proving
+/// the interval path also respects the shared guard, so an idle-triggered
+/// run in progress cannot be overlapped by an interval tick.
 #[tokio::test]
+#[serial]
 async fn test_interval_loop_skips_while_guard_held() {
+    let _env = LoopEnv::new();
+    let ws = loop_ticked_workspace();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runner = FakeRunner {
-        outcomes: vec![RoleTickOutcome::Success; 3],
-        calls: calls.clone(),
-    };
     let spec = RoleSpec {
         name: "champion",
         prompt: "/loom:champion",
         default_interval_secs: 1,
         interval_default: true,
     };
-    let root = PathBuf::from("/tmp/loom-interval-guard");
+    let root = ws.path().to_path_buf();
     let in_progress = new_in_progress_guard();
     // Pre-hold the guard for (root, champion) so the loop cannot acquire it.
     in_progress
         .lock()
         .unwrap()
         .insert((root.clone(), "champion", 0));
-    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = spawn_role_task(
-        runner,
+    let handle = spawn_multi_role_task_with(
         spec,
-        Duration::from_millis(20),
-        drain,
         root.clone(),
+        Duration::from_millis(20),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         in_progress.clone(),
+        None,
+        fake_runner_factory(vec![RoleTickOutcome::Success; 3], calls.clone()),
     );
 
     // Several intervals elapse; not a single invoke may fire.
@@ -4363,8 +4771,11 @@ mod invoke;
 mod llm_gateway;
 mod model_resolution;
 mod prompt_cache_prefix;
+mod ratification_attempts;
 mod ratification_dispatch;
+mod ratification_gate;
 mod ratification_markers;
+mod ratification_settled;
 mod residue_teardown;
 mod roster_fence;
 mod run_target_dir;

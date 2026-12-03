@@ -64,11 +64,11 @@
 //!   explicitly ([`resolve_tool_path`]) rather than trusting a non-login ssh
 //!   `PATH`.
 
-use crate::fs_util::{is_executable, truncate_tail};
+use crate::fs_util::{find_executable_in, is_executable, truncate_tail};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::workspace_registry::WorkspaceRegistry;
@@ -111,9 +111,6 @@ pub const DEFAULT_RANKING_MAX_AGE_SECS: u64 = 3600;
 /// --ranking`). Generous headroom for a slow install without letting a hung
 /// repair wedge the loop.
 const DEFAULT_REPAIR_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Poll granularity while waiting for a repair subprocess to finish.
-const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Max bytes of captured subprocess output retained in a failure log line.
 const MAX_OUTPUT_TAIL_BYTES: usize = 2048;
@@ -624,7 +621,14 @@ fn repair_token_ranking(repo_root: &Path, ctx: &RepairContext) -> RepairOutcome 
         },
     };
     let argv = ["tokens", "check", "--ranking", "--workspace"];
-    match run_with_timeout(&bin, &argv, Some(repo_root), repo_root, ctx.timeout) {
+    match run_with_timeout(
+        &bin,
+        &argv,
+        Some(repo_root),
+        repo_root,
+        ctx.timeout,
+        Some("install_self_check"),
+    ) {
         Ok(()) => RepairOutcome::Repaired(format!(
             "re-probed token pool and rewrote .ranking via `{} tokens check --ranking`",
             bin.display()
@@ -662,10 +666,10 @@ fn repair_mcp_bundle(repo_root: &Path, ctx: &RepairContext) -> RepairOutcome {
             },
         };
 
-    if let Err(e) = run_with_timeout(&npm, &["ci"], None, &mcp_dir, ctx.timeout) {
+    if let Err(e) = run_with_timeout(&npm, &["ci"], None, &mcp_dir, ctx.timeout, None) {
         return RepairOutcome::Failed(format!("`npm ci` failed: {e}"));
     }
-    if let Err(e) = run_with_timeout(&npm, &["run", "build"], None, &mcp_dir, ctx.timeout) {
+    if let Err(e) = run_with_timeout(&npm, &["run", "build"], None, &mcp_dir, ctx.timeout, None) {
         return RepairOutcome::Failed(format!("`npm run build` failed: {e}"));
     }
     RepairOutcome::Repaired(format!(
@@ -712,13 +716,8 @@ pub fn resolve_tool_path(tool: &str) -> Option<PathBuf> {
 /// concurrently-running test that spawns a bare-name `git`/`gh` (#5961).
 #[must_use]
 fn resolve_tool_path_in(tool: &str, search_path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    if let Some(path) = search_path {
-        for dir in std::env::split_paths(path) {
-            let candidate = dir.join(tool);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
+    if let Some(found) = search_path.and_then(|path| find_executable_in(tool, path)) {
+        return Some(found);
     }
     for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(tool);
@@ -730,76 +729,49 @@ fn resolve_tool_path_in(tool: &str, search_path: Option<&std::ffi::OsStr>) -> Op
 }
 
 /// Run `bin arg… [maybe_workspace]` with `cwd` as the working directory,
-/// capturing combined output to a temp file (never a pipe — avoids the
-/// pipe-buffer deadlock) and killing it after `timeout`. `Ok(())` on a zero
-/// exit; `Err(reason)` (with an output tail) otherwise.
+/// through [`crate::proc_exec`] (concurrent pipe draining, and a deadline after
+/// `timeout` that kills the child's whole process group, the `node` an `npm`
+/// run forked included). `Ok(())` on a zero exit; `Err(reason)` (with an output
+/// tail) otherwise.
 fn run_with_timeout(
     bin: &Path,
     args: &[&str],
     trailing_workspace: Option<&Path>,
     cwd: &Path,
     timeout: Duration,
+    self_spawn_site: Option<&'static str>,
 ) -> Result<(), String> {
-    let log_path =
-        std::env::temp_dir().join(format!("loom-install-self-check-{}.log", uuid::Uuid::new_v4()));
-    let out_file = std::fs::File::create(&log_path)
-        .map_err(|e| format!("could not create output file: {e}"))?;
-    let stderr_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return Err(format!("could not clone output handle: {e}"));
-        }
-    };
+    use crate::proc_exec::{Completion, ExecError};
 
     let mut command = Command::new(bin);
     command.args(args);
     if let Some(ws) = trailing_workspace {
         command.arg(ws);
     }
-    let mut child = match command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return Err(format!("could not spawn `{}`: {e}", bin.display()));
-        }
+    command.current_dir(cwd).stdin(Stdio::null());
+    // #14100: when `bin` is the daemon's own binary, attribute its pid.
+    let result = match self_spawn_site {
+        Some(site) => crate::self_spawn_log::run_bounded_tracked(site, command, timeout),
+        None => crate::proc_exec::run_bounded(command, timeout),
     };
-
-    let start = Instant::now();
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break Ok(()),
-            Ok(Some(status)) => {
-                let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-                break Err(format!(
-                    "`{}` exited with {status}: {}",
-                    bin.display(),
-                    truncate_tail(&tail, MAX_OUTPUT_TAIL_BYTES)
-                ));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!(
-                        "`{}` timed out after {}s",
-                        bin.display(),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(PROBE_POLL_INTERVAL);
-            }
-            Err(e) => break Err(format!("could not poll `{}`: {e}", bin.display())),
+    match result {
+        Ok(Completion::Exited(out)) if out.status.success() => Ok(()),
+        Ok(Completion::Exited(out)) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            Err(format!(
+                "`{}` exited with {}: {}",
+                bin.display(),
+                out.status,
+                truncate_tail(&combined, MAX_OUTPUT_TAIL_BYTES)
+            ))
         }
-    };
-    let _ = std::fs::remove_file(&log_path);
-    result
+        Ok(Completion::TimedOut { .. }) => {
+            Err(format!("`{}` timed out after {}s", bin.display(), timeout.as_secs()))
+        }
+        Err(ExecError::Spawn(e)) => Err(format!("could not spawn `{}`: {e}", bin.display())),
+        Err(ExecError::Collect(e)) => Err(format!("could not poll `{}`: {e}", bin.display())),
+    }
 }
 
 // ============================================================================
@@ -1028,10 +1000,7 @@ pub fn resolve_repair(config: &InstallSelfCheckConfig) -> bool {
 /// Resolve the check cadence — **env > config > default**.
 #[must_use]
 pub fn resolve_interval(config: &InstallSelfCheckConfig) -> Duration {
-    std::env::var(INSTALL_SELF_CHECK_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(INSTALL_SELF_CHECK_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_INTERVAL_SECS), Duration::from_secs)
 }
@@ -1039,10 +1008,7 @@ pub fn resolve_interval(config: &InstallSelfCheckConfig) -> Duration {
 /// Resolve the token-ranking staleness threshold — **env > config > default**.
 #[must_use]
 pub fn resolve_ranking_max_age(config: &InstallSelfCheckConfig) -> Duration {
-    std::env::var(INSTALL_SELF_CHECK_RANKING_MAX_AGE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(INSTALL_SELF_CHECK_RANKING_MAX_AGE_ENV)
         .or(config.ranking_max_age_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_RANKING_MAX_AGE_SECS), Duration::from_secs)
 }

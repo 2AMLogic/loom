@@ -387,6 +387,15 @@ pub(crate) fn api_failure(
                 secondary,
                 retry_after: retry_after_secs.map(Duration::from_secs),
                 remaining: None,
+                graphql_primary_message: false,
+                // Already classified from `detail` (`classify`): the status
+                // it names, and the text that said so.
+                http_status: crate::forge_gateway::outage::http_status_in(detail),
+                evidence: if secondary {
+                    crate::forge_identity::Evidence::Secondary
+                } else {
+                    crate::forge_identity::Evidence::Text
+                },
             })
         }
         Err(ApiError::Http { status: 401, .. }) => Some(Failure::Credential),

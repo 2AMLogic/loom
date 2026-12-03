@@ -29,6 +29,15 @@
 //! asks the same probe ([`SweepRegistry::probe_open_linked_pr`]) itself
 //! before the shared release.
 //!
+//! A Builder that concluded "no changes needed" the way `builder.md` →
+//! "Signaling 'No Changes Needed'" prescribes writes its marker and exits,
+//! leaving the claim for orchestration. A step has no `/loom:sweep` around
+//! it, so the release is that orchestration (#15818): when the step's own
+//! marker is in its worktree ([`step_noop_marker`]) and the issue is open,
+//! unpaused and without an open PR, the release records the no-op release
+//! for the step, releases the claim through the shared restore, and notes a
+//! post-state with `noop_marker`, which classifies as `noop`.
+//!
 //! # The other claims
 //!
 //! One REST read of the item (an issue or a PR, through the issues endpoint)
@@ -54,6 +63,8 @@
 
 use super::*;
 use crate::step_role::StepRole;
+
+use crate::sweep_registry::step_reap::LABEL_CLOCK_SKEW_SECS;
 
 /// The labels `role` moves its item to on success. Seeing one at release means
 /// the step got that far. Champion promotion moves an issue to `loom:issue`
@@ -125,20 +136,61 @@ pub(crate) fn plan_step_release(
     StepReleasePlan::Restore
 }
 
+/// The issue worktree of `root` when it carries the `.no-changes-needed`
+/// marker that a Builder step which started at `started_at` wrote (#15818).
+/// The worktree is where `worktree.sh` made it: under the configured worktree
+/// root ([`crate::worktree_root::worktree_root_readable`]), which an override
+/// moves off the default base (#15881).
+///
+/// The marker is untracked and outlives its pass — the worktree persists
+/// between draws — so a file older than the step is an earlier pass's
+/// conclusion, not this one's: a later crash on the same issue must stay a
+/// crash. A marker written this step is at least as new as the step, give or
+/// take the clock slack of [`LABEL_CLOCK_SKEW_SECS`]. A marker whose time
+/// cannot be read is not taken for one.
+#[must_use]
+pub(crate) fn step_noop_marker(
+    root: &Path,
+    issue: u32,
+    started_at: DateTime<Utc>,
+) -> Option<PathBuf> {
+    let worktree =
+        crate::worktree_root::worktree_root_readable(root).join(format!("issue-{issue}"));
+    let written = std::fs::metadata(worktree.join(".no-changes-needed"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    (DateTime::<Utc>::from(written)
+        >= started_at - chrono::Duration::seconds(LABEL_CLOCK_SKEW_SECS))
+    .then_some(worktree)
+}
+
+/// Whether a Builder step's own no-changes marker speaks for the release of
+/// an issue in the state `signals` read (#15818): the issue is open and
+/// carries no hold, so releasing the claim is the whole of the Builder's
+/// conclusion. A closed or paused issue is another role's or the Builder's
+/// own verdict, and the shared restore handles it. Pure.
+fn marker_releases_claim(signals: &outcome_journal::complexity_signal::IssueSignals) -> bool {
+    signals.closed == Some(false)
+        && crate::work_finder::restore_veto(&signals.labels, &["loom:building"]).is_none()
+}
+
 impl SweepRegistry {
     /// Release a dead step's claim on `item` back to `role`'s ready stage
-    /// (#11898). `sweep_id` is the step's own, for the Builder no-op release.
+    /// (#11898). `sweep_id` is the step's own, for the Builder no-op release;
+    /// `started_at` is when the step started, which tells a Builder's own
+    /// no-changes marker from an earlier pass's (#15818).
     pub(crate) fn restore_step_claim(
-        &self,
+        &mut self,
         item: u32,
         role: StepRole,
         sweep_id: &str,
+        started_at: DateTime<Utc>,
     ) -> Result<ClaimRelease> {
         if self.config.skip_label_flip {
             return Ok(ClaimRelease::Released);
         }
         match role {
-            StepRole::Builder => self.restore_builder_step(item, sweep_id),
+            StepRole::Builder => self.restore_builder_step(item, sweep_id, started_at),
             StepRole::ChampionMerge => Ok(ClaimRelease::Released),
             StepRole::Curator | StepRole::ChampionPromote | StepRole::Judge | StepRole::Doctor => {
                 self.restore_role_step(item, role, sweep_id)
@@ -146,14 +198,25 @@ impl SweepRegistry {
         }
     }
 
-    fn restore_builder_step(&self, issue: u32, sweep_id: &str) -> Result<ClaimRelease> {
+    fn restore_builder_step(
+        &mut self,
+        issue: u32,
+        sweep_id: &str,
+        started_at: DateTime<Utc>,
+    ) -> Result<ClaimRelease> {
         let signals = self.release_issue_signals(issue);
-        let release = self.release_builder_step(issue, sweep_id, &signals);
+        // #15818: probed, like the read above, before anything is written.
+        let marker = step_noop_marker(&self.config.workspace_root, issue, started_at);
+        let released = self.release_builder_step(issue, sweep_id, &signals, marker.as_deref());
+        let (release, noop_marker) = match released {
+            Ok((release, noop_marker)) => (Ok(release), noop_marker),
+            Err(e) => (Err(e), false),
+        };
         // A Builder step moved its issue when its PR is open: the release's
         // own verdict, so the ledger and the release agree (#11909).
         let pr_open = matches!(release, Ok(ClaimRelease::HeldByOpenPr(_)));
         let post = signals.closed.map(|closed| {
-            Self::step_post_state(StepRole::Builder, &signals.labels, closed, pr_open)
+            Self::step_post_state(StepRole::Builder, &signals.labels, closed, pr_open, noop_marker)
         });
         crate::sweep_registry::step_spawn::ended::note_post(
             &self.config.workspace_root,
@@ -163,12 +226,15 @@ impl SweepRegistry {
         release
     }
 
+    /// The Builder step's release, and whether it was made on the Builder's
+    /// no-changes marker's behalf (#15818).
     fn release_builder_step(
-        &self,
+        &mut self,
         issue: u32,
         sweep_id: &str,
         signals: &outcome_journal::complexity_signal::IssueSignals,
-    ) -> Result<ClaimRelease> {
+        marker: Option<&Path>,
+    ) -> Result<(ClaimRelease, bool)> {
         // The same rule as `plan_step_release`, before the shared release
         // (which fails open to a restore on a failed read, as a sweep's crash
         // path wants): a Builder step that exited with `loom:building` gone
@@ -179,10 +245,10 @@ impl SweepRegistry {
                 "sweep_registry: Builder step on #{issue} ended; the issue could not be read — \
                  writing nothing, claim staleness is the backstop (#11898)"
             );
-            return Ok(ClaimRelease::Untouched);
+            return Ok((ClaimRelease::Untouched, false));
         }
         if !signals.labels.iter().any(|l| l == "loom:building") {
-            return Ok(ClaimRelease::Untouched);
+            return Ok((ClaimRelease::Untouched, false));
         }
         if !crate::release_veto::open_pr_veto_enabled() {
             if let OpenPrProbe::Open(pr) = self.probe_open_linked_pr(issue) {
@@ -191,20 +257,40 @@ impl SweepRegistry {
                      keeping `loom:building` (the step engine ignores the open-PR veto's \
                      off-switch, #11898)"
                 );
-                return Ok(ClaimRelease::HeldByOpenPr(pr));
+                return Ok((ClaimRelease::HeldByOpenPr(pr), false));
             }
         }
         if self.noop_release_covers_dispatch(issue, sweep_id) {
             self.restore_label_after_reap(issue, sweep_id)?;
-            return Ok(ClaimRelease::Released);
+            return Ok((ClaimRelease::Released, false));
         }
-        self.restore_label_to_ready_checked(issue)
+        // #15818: the step's own marker is its no-op conclusion. The shared
+        // restore releases the claim as the sweep orchestrator would, and the
+        // no-op release is recorded for this dispatch as
+        // `record-noop-release.sh` would, after the write so the carve-out
+        // above stays the self-reporting sweep's.
+        if let Some(worktree) = marker.filter(|_| marker_releases_claim(signals)) {
+            let release = self.restore_label_to_ready_checked(issue)?;
+            if matches!(release, ClaimRelease::HeldByOpenPr(_)) {
+                return Ok((release, false));
+            }
+            let note = crate::sweep_registry::step_outcome_notice::marker_excerpt(worktree);
+            self.record_noop_release_for(issue, sweep_id, note);
+            log::info!(
+                "sweep_registry: Builder step {sweep_id} on #{issue} left its own \
+                 `.no-changes-needed` marker — released `loom:building` for it and recorded \
+                 the no-op release (#15818)"
+            );
+            return Ok((release, true));
+        }
+        Ok((self.restore_label_to_ready_checked(issue)?, false))
     }
 
     /// The outcome ledger's post-state of a `role` step on an item with
     /// `labels` and `closed`, read before the release writes anything
     /// (#11909). `pr_open`: a Builder's linked PR is open (the release's
-    /// open-PR hold decided it). Pure.
+    /// open-PR hold decided it). `noop_marker`: the release released a
+    /// Builder's claim on its no-changes marker's behalf (#15818). Pure.
     ///
     /// Each claim label *replaces* its role's ready label, so "the ready
     /// label is gone" proves nothing: a crashed step leaves exactly that.
@@ -212,7 +298,9 @@ impl SweepRegistry {
     /// ([`advanced_labels`], the release's own rule), a Builder's PR is
     /// open, or a merge step's PR left `loom:pr` for a stage or a hold. A
     /// claim still on an item that did not move is held: the step died
-    /// mid-work.
+    /// mid-work. The one such claim that is not held is the one the release
+    /// let go on the Builder's marker: it was on the item when this was read,
+    /// and is the Builder's no-op conclusion, not a death.
     ///
     /// The merge step's "for a stage or a hold" is there for Champion's PR
     /// triage (#12499), which runs as the same role on a PR that never had
@@ -227,6 +315,7 @@ impl SweepRegistry {
         labels: &[String],
         closed: bool,
         pr_open: bool,
+        noop_marker: bool,
     ) -> crate::step_dispatch::outcome_ledger::PostState {
         let has = |l: &str| labels.iter().any(|x| x == l);
         let claim = role.claim_label().is_some_and(has);
@@ -253,7 +342,8 @@ impl SweepRegistry {
         crate::step_dispatch::outcome_ledger::PostState {
             moved,
             closed,
-            claim_held: claim && !moved && !closed,
+            claim_held: claim && !moved && !closed && !noop_marker,
+            noop_marker,
         }
     }
 
@@ -266,7 +356,7 @@ impl SweepRegistry {
         labels: &[String],
         closed: Option<bool>,
     ) {
-        let post = closed.map(|closed| Self::step_post_state(role, labels, closed, false));
+        let post = closed.map(|closed| Self::step_post_state(role, labels, closed, false, false));
         crate::sweep_registry::step_spawn::ended::note_post(
             &self.config.workspace_root,
             sweep_id,
@@ -285,6 +375,70 @@ impl SweepRegistry {
             "sweep_registry: {role} step on #{item} died — releasing `{claim}` ({plan:?}, \
              restore target `{ready}`, #11898)"
         );
+        self.apply_step_release_plan(item, role, plan)
+            .map(|()| match plan {
+                StepReleasePlan::Nothing if crate::work_finder::is_frozen(&signals.labels) => {
+                    ClaimRelease::Frozen
+                }
+                StepReleasePlan::Nothing => ClaimRelease::Untouched,
+                _ => ClaimRelease::Released,
+            })
+    }
+
+    pub(crate) fn plan_roll_step_release(
+        &self,
+        number: u32,
+        role: StepRole,
+        labels: &[String],
+        closed: bool,
+    ) -> Option<crate::auto_update::pause_manifest::RollStepLabelRelease> {
+        use crate::auto_update::pause_manifest::RollStepLabelRelease;
+        match plan_step_release(role, labels, Some(closed)) {
+            StepReleasePlan::Nothing => None,
+            StepReleasePlan::RemoveClaim => Some(RollStepLabelRelease::ClaimRemoved),
+            StepReleasePlan::Restore
+                if role
+                    .restore_label()
+                    .is_some_and(|ready| labels.iter().any(|label| label == ready))
+                    || role == StepRole::Builder
+                        && self.claim_took_ready_label(number) == Some(false) =>
+            {
+                Some(RollStepLabelRelease::ClaimRemoved)
+            }
+            StepReleasePlan::Restore => Some(RollStepLabelRelease::QueueRestored),
+        }
+    }
+
+    pub(crate) fn add_roll_ready_label(&self, item: u32, role: StepRole) -> Result<()> {
+        let ready = role
+            .restore_label()
+            .ok_or_else(|| anyhow::anyhow!("missing ready label for {role}"))?;
+        let kind = if role.acts_on_pr() { "pr" } else { "issue" };
+        self.run_claim_release_edit(
+            item,
+            vec![
+                kind.into(),
+                "edit".into(),
+                item.to_string(),
+                "--add-label".into(),
+                ready.into(),
+            ],
+        )
+    }
+
+    pub(crate) fn remove_roll_claim_label(&self, item: u32, role: StepRole) -> Result<()> {
+        self.apply_step_release_plan(item, role, StepReleasePlan::RemoveClaim)
+    }
+
+    fn apply_step_release_plan(
+        &self,
+        item: u32,
+        role: StepRole,
+        plan: StepReleasePlan,
+    ) -> Result<()> {
+        let (Some(claim), Some(ready)) = (role.claim_label(), role.restore_label()) else {
+            return Ok(());
+        };
         let kind = if role.acts_on_pr() { "pr" } else { "issue" };
         let mut args = vec![
             kind.to_string(),
@@ -294,17 +448,13 @@ impl SweepRegistry {
             claim.to_string(),
         ];
         match plan {
-            StepReleasePlan::Nothing if crate::work_finder::is_frozen(&signals.labels) => {
-                return Ok(ClaimRelease::Frozen)
-            }
-            StepReleasePlan::Nothing => return Ok(ClaimRelease::Untouched),
+            StepReleasePlan::Nothing => return Ok(()),
             StepReleasePlan::RemoveClaim => {}
             StepReleasePlan::Restore => {
                 args.extend(["--add-label".to_string(), ready.to_string()]);
             }
         }
         self.run_claim_release_edit(item, args)
-            .map(|()| ClaimRelease::Released)
     }
 }
 

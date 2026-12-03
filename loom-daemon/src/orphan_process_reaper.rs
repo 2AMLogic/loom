@@ -72,10 +72,9 @@
 //!   and is unrelated to a concurrently live, *re-dispatched* sweep for the
 //!   same issue is still reapable — the exact #5110 shape a blanket
 //!   issue-scoped gate could never reach. When the root **cannot** be resolved
-//!   (a stale lock, an unparseable owner, a claim tracked only through the
-//!   legacy spawn-loop-state union), the whole worktree is protected exactly as
-//!   before. The claim is re-checked immediately before each kill, and a claim
-//!   that *changed* since the plan was built fails closed;
+//!   (a stale lock, an unparseable owner), the whole worktree is protected
+//!   exactly as before. The claim is re-checked immediately before each kill,
+//!   and a claim that *changed* since the plan was built fails closed;
 //! - **no live agent runtime is working inside the worktree**
 //!   ([`looks_like_agent`]) — the incident's defining property is that the agent
 //!   was *gone*, so a live `claude`/`codex`/`/loom:…` process in the worktree
@@ -200,10 +199,7 @@ pub fn resolve_enabled(config: &OrphanProcessReaperConfig) -> bool {
 /// or unparseable env value falls through rather than disabling the age gate.
 #[must_use]
 pub fn resolve_min_age_secs(config: &OrphanProcessReaperConfig) -> u64 {
-    std::env::var(ORPHAN_PROCESS_REAPER_MIN_AGE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(ORPHAN_PROCESS_REAPER_MIN_AGE_ENV)
         .or(config.min_age_secs)
         .unwrap_or(DEFAULT_MIN_ORPHAN_AGE_SECS)
 }
@@ -982,10 +978,9 @@ pub enum OwnershipVerdict {
 /// where "who owns this worktree" becomes pid-scoped: when the claim's own root
 /// pid can be confirmed live, the verdict is [`OwnershipVerdict::LiveSweep`] and
 /// the discrimination happens per-pid in [`plan_orphan_trees`]. When it cannot
-/// (a stale lock, an unparseable owner, or a claim tracked only through the
-/// legacy spawn-loop-state union with no lock dir at all), there is nothing to
-/// compare a candidate against, so the verdict falls back to a whole-worktree
-/// [`OwnershipVerdict::Skip`] — exactly the pre-#5135 behaviour.
+/// (a stale lock, an unparseable owner, or no lock dir at all), there is
+/// nothing to compare a candidate against, so the verdict falls back to a
+/// whole-worktree [`OwnershipVerdict::Skip`] — exactly the pre-#5135 behaviour.
 ///
 /// The probes are injected so the gate chain is testable without a forge, a
 /// process table, or a live sweep.
@@ -2370,9 +2365,15 @@ mod tests {
                 wait_for(|| !alive(fixture.driver_pid), 10),
                 "the orphaned driver survived the production pass"
             );
-            std::thread::sleep(Duration::from_millis(2500));
-            let survivors = live_in_worktree(&wt);
-            assert!(survivors.is_empty(), "leftovers after the pass: {survivors:?}");
+            // Poll rather than sleep a fixed window: the escaped descendants
+            // are signalled in staged steps and may still be dying on a
+            // loaded runner (#15337). A real survivor still fails — the poll
+            // times out and the assert reports the pids.
+            assert!(
+                wait_for(|| live_in_worktree(&wt).is_empty(), 15),
+                "leftovers after the pass: {:?}",
+                live_in_worktree(&wt)
+            );
         }
 
         #[test]

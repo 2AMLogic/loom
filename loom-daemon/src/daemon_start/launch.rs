@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use super::render::{self, Mechanism};
 use super::{advisories, marker, out, platform, watchdog_job, Ctx};
+use crate::launchd_env_drift::is_secret_env_key;
+use crate::restart_verify::parse_launchctl_pid;
 
 /// `tail -n 20 "$START_LOG"` inside the `[[ -s ]]` guard, on stderr.
 fn dump_start_log(start_log: &Path) {
@@ -206,7 +208,7 @@ pub fn start_launchd(ctx: &Ctx) -> ! {
     std::thread::sleep(Duration::from_secs(2));
 
     let daemon_pid = launchctl_job_pid(&service);
-    if daemon_pid.is_none_or(|p| !pid_alive(p)) {
+    if daemon_pid.is_none_or(|p| !crate::sweep_registry::pid_signalable(p)) {
         out::err(&format!("loom-daemon did not stay running under launchd ({service})."));
         dump_start_log(&ctx.start_log);
         socket_busy_hint();
@@ -371,8 +373,11 @@ pub fn start_systemd(ctx: &Ctx) -> ! {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let alive =
-        !main_pid.is_empty() && main_pid != "0" && main_pid.parse::<i32>().is_ok_and(pid_alive);
+    let alive = !main_pid.is_empty()
+        && main_pid != "0"
+        && main_pid
+            .parse::<i32>()
+            .is_ok_and(crate::sweep_registry::pid_signalable);
     if !alive {
         out::err(&format!("loom-daemon did not stay running under systemd ({unit})."));
         dump_start_log(&ctx.start_log);
@@ -550,9 +555,9 @@ fn launchd_env_matches_plist(plist: &Path, print_output: &str) -> EnvVerdict {
             None => problems.push(format!(
                 "launchd env verification: key '{key}' is in the plist but missing from the running job's reported environment."
             )),
-            Some((_, got)) if got != &expected => problems.push(format!(
-                "launchd env verification: key '{key}' expected [{expected}] but the running job reports [{got}]."
-            )),
+            Some((_, got)) if got != &expected => {
+                problems.push(env_mismatch_message(&key, &expected, got));
+            }
             Some(_) => {}
         }
     }
@@ -563,8 +568,51 @@ fn launchd_env_matches_plist(plist: &Path, print_output: &str) -> EnvVerdict {
     }
 }
 
+/// Env keys whose values are safe to echo in a verification diagnostic:
+/// `PATH` and `HOME` (hard-coded by `render::launchd_plist`) plus every
+/// `LOOM_*` key whose name does not look secret-bearing — plain config (paths,
+/// booleans, small enums), the same classification
+/// `launchd_env_drift.rs::display_value` documents. `envh` forwards every
+/// `LOOM_*` var, so credentials such as `LOOM_PERSONAL_GH_TOKEN` or
+/// `LOOM_GITHUB_APP_KEY_PATH` stay withheld ([`is_secret_env_key`], the one
+/// classifier shared with the drift warning, #14393). Anything
+/// else (notably the forge tokens `GH_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN`
+/// that `envh` forwards into the plist) is reported by key only, and unknown
+/// keys fail closed (#14175 AC1, #14274).
+const NON_SECRET_ENV_KEYS: &[&str] = &["PATH", "HOME"];
+const NON_SECRET_ENV_KEY_PREFIX: &str = "LOOM_";
+
+fn env_key_printable(key: &str) -> bool {
+    (NON_SECRET_ENV_KEYS.contains(&key) || key.starts_with(NON_SECRET_ENV_KEY_PREFIX))
+        && !is_secret_env_key(key)
+}
+
+/// The mismatch line for one env key. Values are printed only for printable
+/// keys ([`env_key_printable`]); for every other key the message says the
+/// values differ and carries neither value (no fingerprint) so a credential
+/// never reaches stderr, scrollback or a support paste (#14175).
+fn env_mismatch_message(key: &str, expected: &str, got: &str) -> String {
+    if env_key_printable(key) {
+        format!(
+            "launchd env verification: key '{key}' expected [{expected}] but the running job reports [{got}]."
+        )
+    } else {
+        format!(
+            "launchd env verification: key '{key}' differs between the plist and the running job's reported environment (values withheld)."
+        )
+    }
+}
+
 /// `extract_launchd_print_env <print_output>` — the `environment = { K => V }`
 /// block launchd reports for a loaded job.
+///
+/// The one `launchctl print` env parser in the crate (#15853): the
+/// post-bootstrap verification below and the launchd drift check both read the
+/// block through it. It opens only on an exact `environment = {` header, so
+/// the sibling `inherited environment = { ... }` / `default environment = {
+/// ... }` blocks never match, and it splits each entry on `" => "` without
+/// trimming the value — whitespace can be significant, and the caller compares
+/// against the plist's own text.
 #[must_use]
 pub fn extract_launchd_print_env(print_output: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -572,7 +620,7 @@ pub fn extract_launchd_print_env(print_output: &str) -> Vec<(String, String)> {
     for line in print_output.lines() {
         let trimmed = line.trim_start();
         if !in_env {
-            if trimmed.starts_with("environment = {") {
+            if trimmed == "environment = {" {
                 in_env = true;
             }
             continue;
@@ -608,26 +656,8 @@ fn launchctl_job_pid(service: &str) -> Option<i32> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if !trimmed.starts_with("pid = ") {
-            continue;
-        }
-        // `-F'= '` splits on the FIRST occurrence for $2's purposes here; the
-        // digits-only squeeze then discards anything else on the field.
-        let field = line.split_once("= ").map_or("", |x| x.1);
-        let digits: String = field.chars().filter(char::is_ascii_digit).collect();
-        return digits.parse().ok();
-    }
-    None
-}
-
-fn pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid, 0) == 0 }
+    parse_launchctl_pid(&String::from_utf8_lossy(&output.stdout))
+        .and_then(|pid| i32::try_from(pid).ok())
 }
 
 fn is_eio(stderr: &str) -> bool {
@@ -730,6 +760,64 @@ mod tests {
     }
 
     #[test]
+    fn env_mismatch_message_withholds_secret_values() {
+        let msg = env_mismatch_message("GH_TOKEN", "ghp_fake_expected_123", "ghp_fake_got_456");
+        assert!(msg.contains("GH_TOKEN"), "key is still named: {msg}");
+        assert!(!msg.contains("ghp_fake_expected_123"), "expected leaked: {msg}");
+        assert!(!msg.contains("ghp_fake_got_456"), "actual leaked: {msg}");
+    }
+
+    #[test]
+    fn env_mismatch_message_keeps_values_for_loom_config_keys() {
+        let msg = env_mismatch_message("LOOM_DAEMON_SUPERVISOR", "step-1", "step-2");
+        assert!(msg.contains("[step-1]") && msg.contains("[step-2]"), "{msg}");
+        let msg = env_mismatch_message("LOOM_FOO", "/a", "/b");
+        assert!(msg.contains("[/a]") && msg.contains("[/b]"), "{msg}");
+    }
+
+    #[test]
+    fn env_mismatch_message_withholds_loom_prefixed_credential_values() {
+        for key in [
+            "LOOM_PERSONAL_GH_TOKEN",
+            "LOOM_OPENWEIGHTS_API_KEY",
+            "LOOM_GITHUB_APP_KEY_PATH",
+            "LOOM_SOME_SECRET",
+            "loom_db_password",
+            "LOOM_X_CREDENTIAL",
+            "LOOM_DB_PASSWD",
+        ] {
+            let msg = env_mismatch_message(key, "sekrit_expected", "sekrit_got");
+            assert!(msg.contains(key), "key is still named: {msg}");
+            assert!(!msg.contains("sekrit_expected"), "expected leaked: {msg}");
+            assert!(!msg.contains("sekrit_got"), "got leaked: {msg}");
+        }
+    }
+
+    #[test]
+    fn env_mismatch_message_withholds_unknown_and_token_values() {
+        for key in ["GITEA_TOKEN", "FORGE_TOKEN", "SOMETHING_ELSE"] {
+            let msg = env_mismatch_message(key, "sekrit_expected", "sekrit_got");
+            assert!(msg.contains(key), "key is still named: {msg}");
+            assert!(!msg.contains("sekrit_expected"), "expected leaked: {msg}");
+            assert!(!msg.contains("sekrit_got"), "actual leaked: {msg}");
+        }
+    }
+
+    #[test]
+    fn env_mismatch_message_stays_fail_closed_for_unknown_non_loom_keys() {
+        let msg = env_mismatch_message("SOME_OTHER_VAR", "expected_val", "got_val");
+        assert!(!msg.contains("expected_val") && !msg.contains("got_val"), "{msg}");
+    }
+
+    #[test]
+    fn env_mismatch_message_keeps_values_for_allowlisted_keys() {
+        let msg = env_mismatch_message("PATH", "/usr/bin", "/bin");
+        assert!(msg.contains("[/usr/bin]") && msg.contains("[/bin]"), "{msg}");
+        let msg = env_mismatch_message("HOME", "/Users/a", "/Users/b");
+        assert!(msg.contains("[/Users/a]") && msg.contains("[/Users/b]"), "{msg}");
+    }
+
+    #[test]
     fn the_launchd_env_block_parses_one_key_per_line() {
         let text = "\tstate = running\n\tenvironment = {\n\t\tPATH => /usr/bin\n\t\tLOOM_WORK_FINDER => 1\n\t}\n\tpid = 42\n";
         let env = extract_launchd_print_env(text);
@@ -740,5 +828,50 @@ mod tests {
                 ("LOOM_WORK_FINDER".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn the_launchd_env_block_ignores_sibling_environment_blocks() {
+        // `launchctl print` also emits `inherited environment` / `default
+        // environment` blocks; only the job's own `environment = {` is the
+        // plist it was bootstrapped with (#15853). Tracked-looking keys inside
+        // the siblings must not leak — the drift check is built on this parser.
+        let text = "\
+\tinherited environment = {
+\t\tGH_TOKEN => ghp_inherited_secret
+\t\tLOOM_WORKSPACE => /inherited
+\t}
+
+\tdefault environment = {
+\t\tFORGE_TOKEN => forge_default_secret
+\t}
+
+\tenvironment = {
+\t\tLOOM_WORKSPACE => /job
+\t}
+
+\tpid = 42
+";
+        assert_eq!(
+            extract_launchd_print_env(text),
+            vec![("LOOM_WORKSPACE".to_string(), "/job".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_launchd_env_block_keeps_value_whitespace_verbatim() {
+        let text = "\tenvironment = {\n\t\tLOOM_X =>  padded \n\t}\n";
+        assert_eq!(
+            extract_launchd_print_env(text),
+            vec![("LOOM_X".to_string(), " padded ".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_launchd_env_block_opens_only_on_an_exact_header_line() {
+        // Anything after the `{` means this is not the job's environment
+        // block, so no later line may be read as one of its entries.
+        let text = "\tenvironment = {}\n\tLOOM_WORKSPACE => /not-an-entry\n";
+        assert!(extract_launchd_print_env(text).is_empty());
     }
 }

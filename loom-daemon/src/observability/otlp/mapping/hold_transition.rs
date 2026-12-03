@@ -33,6 +33,12 @@ pub(super) fn log_parts(record: &TelemetryRecord) -> Option<LogParts> {
     if let Some(c) = r.confidence_pct {
         attributes.push(kv_int("loom.hold.confidence_pct", i64::from(c)));
     }
+    if let Some(role) = &r.role {
+        attributes.push(kv_string("loom.hold.role", role));
+    }
+    if let Some(n) = r.count {
+        attributes.push(kv_int("loom.hold.count", i64::from(n)));
+    }
     if let Some(at) = r.entered_at {
         attributes.push(kv_string("loom.hold.entered_at", at.to_rfc3339()));
     }
@@ -72,6 +78,8 @@ mod tests {
             entered_at: Some(at),
             entered_at_lower_bound: false,
             confidence_pct: Some(93),
+            role: Some("doctor".into()),
+            count: Some(3),
             event_at: at,
             observed_at: at + chrono::Duration::seconds(30),
             loom: Provenance {
@@ -112,15 +120,50 @@ mod tests {
         r.episode_id = None;
         r.entered_at = None;
         r.entered_at_lower_bound = true;
+        r.role = None;
+        r.count = None;
         let envelope = TelemetryEnvelope::new("host-1", TelemetryRecord::HoldTransition(r));
         let log = log_record_for(&envelope).unwrap();
-        for key in ["loom.hold.entered_at", "loom.hold.episode_id"] {
+        for key in [
+            "loom.hold.entered_at",
+            "loom.hold.episode_id",
+            "loom.hold.role",
+            "loom.hold.count",
+        ] {
             assert!(!log.attributes.iter().any(|kv| kv.key == key), "{key}");
         }
         assert!(log
             .attributes
             .iter()
             .any(|kv| kv.key == "loom.hold.entered_at_lower_bound"));
+    }
+
+    /// #15967: the per-head bound's trip carries the role and the count a
+    /// consumer counts it by.
+    #[test]
+    fn a_no_change_hold_carries_its_role_and_count() {
+        let mut r = record();
+        r.reason_code = "no-change-hold".into();
+        r.trigger = "lease_pr_release".into();
+        r.confidence_pct = None;
+        let envelope = TelemetryEnvelope::new("host-1", TelemetryRecord::HoldTransition(r));
+        let log = log_record_for(&envelope).unwrap();
+        let value = |key: &str| {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            log.attributes
+                .iter()
+                .find(|kv| kv.key == key)
+                .map(|kv| kv.value.clone().unwrap().value.unwrap())
+                .map(|v| match v {
+                    Value::StringValue(s) => s,
+                    Value::IntValue(i) => i.to_string(),
+                    other => panic!("{key} is not a scalar: {other:?}"),
+                })
+        };
+        assert_eq!(value("loom.hold.role").as_deref(), Some("doctor"));
+        assert_eq!(value("loom.hold.count").as_deref(), Some("3"));
+        assert_eq!(value("loom.hold.reason_code").as_deref(), Some("no-change-hold"));
+        assert!(value("loom.hold.confidence_pct").is_none());
     }
 
     #[test]

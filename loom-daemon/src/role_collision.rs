@@ -375,10 +375,7 @@ pub fn resolve_detection_enabled(repo_root: &Path) -> bool {
 /// reaching back into unrelated backlog churn.
 #[must_use]
 pub fn resolve_window(repo_root: &Path, role_interval: Duration) -> Duration {
-    let from_env = std::env::var(ROLE_COLLISION_WINDOW_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0);
+    let from_env = crate::env_flag::env_positive(ROLE_COLLISION_WINDOW_ENV);
     let secs = match from_env {
         Some(s) => Some(s),
         None => {
@@ -1315,8 +1312,7 @@ JSON
     ///
     /// - `LOOM_GH_BIN` — every writer is `#[serial(loom_config_env)]`, and per
     ///   the #8465 / #8480 invariants it must stay that way;
-    /// - `LOOM_REPO` — every *other* writer in the crate (`peer_claims`,
-    ///   `claim_reconciliation`, `quarantine_reconciliation`, and the
+    /// - `LOOM_REPO` — every *other* writer in the crate (`claim_reconciliation`, `quarantine_reconciliation`, and the
     ///   `sweep_registry` test modules) is on the crate-default,
     ///   unnamed key.
     ///
@@ -1335,9 +1331,15 @@ JSON
     ///
     /// # Lock order
     ///
-    /// `loom_config_env` outside, default inside. This is the crate's only
-    /// nested acquisition, so no cycle exists; any future test that needs both
-    /// MUST nest in this same order.
+    /// `loom_config_env` outside, default inside. Many other tests nest this
+    /// key pair, and every one nests in this same order. No cycle
+    /// exists because **no** site in the crate nests the pair in the reverse
+    /// order (a bare-`#[serial]` test calling a `#[serial(loom_config_env)]`
+    /// body); any future test that needs both MUST nest in this same order.
+    /// The invariant that makes this true — a function carrying
+    /// `loom_config_env` is always itself a `#[test]` — is enforced by
+    /// `lock_order_tests::loom_config_env_is_only_ever_the_outer_lock`
+    /// (#14404).
     #[serial]
     fn rest_queue_source_parses_the_live_listing_shape_body() {
         // Exercises the real production path (gh api --include -> forge_listing

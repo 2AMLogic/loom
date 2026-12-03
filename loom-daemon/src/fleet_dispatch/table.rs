@@ -95,7 +95,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use super::proto::{HeartbeatRequest, LiveStep, RefusalReason, REFUSE_CLAIM_LOST};
+use super::proto::{HeartbeatRequest, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST};
 use crate::step_role::StepRole;
 
 /// A reading of the server's monotonic clock: time since an arbitrary fixed
@@ -170,6 +170,48 @@ pub const CI_WAIT_OUTCOME: &str = "ci_wait";
 /// either: the row ends and nothing is held, so the next draw may take it.
 pub const HOST_LOST_OUTCOME: &str = "host_lost";
 
+/// The `release` outcome of a Builder step that failed fast for a reason that
+/// is the item's own (#13919): inside the fast-fail window, not an
+/// environmental class. A non-progress outcome like any other (it climbs the
+/// no-progress ladder), and in addition counted per `(repo, item)` across hosts
+/// toward the fast-fail park ([`FAST_FAIL_PARK_THRESHOLD`]).
+pub const FAST_FAIL_OUTCOME: &str = "fast_fail";
+
+/// Consecutive attributable fast-failure releases of one item, across hosts,
+/// at which the captain orders the park (the #11854 threshold).
+pub const FAST_FAIL_PARK_THRESHOLD: u32 = 3;
+
+/// How long a fast-fail streak that has not ordered a park stands without a
+/// new attributable release (`MAX_PEER_FAST_FAIL_STREAK_AGE`, 24 h).
+pub const FAST_FAIL_STREAK_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// The longest a park order refuses claims for its item: the default
+/// quarantine TTL, counted from the order. The hold stands for the park, not
+/// for the streak: a worker whose park ends sooner (TTL expiry, an operator's
+/// `quarantine clear`), or that made no park, says so
+/// ([`Table::end_fast_fail_park`]) and the hold ends then. This bound is the
+/// backstop for a park-ended call that never arrives, and a park that outlasts
+/// it (an escalated TTL) keeps the item ineligible on the forge. When it
+/// lapses the streak is forgotten with it, so the count starts again.
+pub const FAST_FAIL_PARK_HOLD: Duration =
+    Duration::from_secs(crate::sweep_registry::DEFAULT_QUARANTINE_TTL_SECS);
+
+/// The `release` outcome of a step that died because its api-key seat was
+/// exhausted (the provider refused the launch; #13966). Not progress, but
+/// not the item's fault either: the seat is marked to its reset and the
+/// draw falls through to the next runtime, so the row ends and nothing is
+/// held — the next draw may take the item at once.
+pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
+
+/// The `release` outcome of a step whose runtime sandbox refused every tool
+/// call (`SANDBOX_UNAVAILABLE`, #14455): the session ran nothing. Not
+/// progress, but not the item's fault either — the seat's sandbox is broken,
+/// and the seat is held for its own repair — so, like
+/// [`PROVIDER_EXHAUSTED_OUTCOME`], the row ends and nothing is held: no
+/// no-progress rung, and the item's fleet-wide fast-fail streak is left as it
+/// was (#14506).
+pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
+
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
@@ -195,7 +237,8 @@ pub struct Policy {
     /// after the `n+1`th consecutive no-progress release, the last rung
     /// repeating. A zero rung arms no hold.
     pub no_progress: [Duration; 4],
-    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551).
+    /// The flat hold after a [`CI_WAIT_OUTCOME`] release (#12551) or a
+    /// `ci_pending` refuse (#15981).
     pub ci_wait: Duration,
 }
 
@@ -347,7 +390,8 @@ pub enum RefuseOutcome {
     /// `claim_lost`: the row is now held for the forge lease TTL. `granted`
     /// says whether the captain had granted it.
     Held { granted: bool },
-    /// A stale reason: the row is gone.
+    /// A stale reason, or `ci_pending` (which also arms the `ci_wait`
+    /// hold): the row is gone.
     Dropped,
     /// No such assignment for this host.
     Unknown,
@@ -440,6 +484,40 @@ pub struct Cooldown {
     pub set_by_assignment_id: String,
 }
 
+/// One item's fleet-wide fast-fail streak (#13919).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FastFailTally {
+    /// Consecutive attributable fast-failure releases, across hosts.
+    count: u32,
+    /// When the latest one arrived.
+    last: Mono,
+    /// When the park was ordered (to the releasing worker of the threshold
+    /// release); no second order is made while this stands.
+    ordered: Option<Mono>,
+}
+
+impl FastFailTally {
+    /// Still counted at `now`: an ordered park for [`FAST_FAIL_PARK_HOLD`]
+    /// from the order, a streak without one for
+    /// [`FAST_FAIL_STREAK_MAX_AGE`] from its latest release.
+    fn stands(&self, now: Mono) -> bool {
+        match self.ordered {
+            Some(at) => at.plus(FAST_FAIL_PARK_HOLD) > now,
+            None => self.last.plus(FAST_FAIL_STREAK_MAX_AGE) > now,
+        }
+    }
+}
+
+/// What a `release` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Released {
+    /// The row was this host's and is now gone.
+    pub known: bool,
+    /// This release crossed the fast-fail threshold: the releasing worker is
+    /// to park the item. Set on exactly one release per streak.
+    pub park: bool,
+}
+
 /// The assignment table. See the module docs.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -452,6 +530,8 @@ pub struct Table {
     by_id: BTreeMap<String, (String, u64)>,
     hosts: BTreeMap<String, HostState>,
     cooldowns: BTreeMap<(String, u64, String), Cooldown>,
+    /// Fleet-wide fast-fail streaks by `(repo, item)` (#13919).
+    fast_fails: BTreeMap<(String, u64), FastFailTally>,
     lineage: BTreeMap<(String, u64, String), LineageRecord>,
     /// Assignment ids that ended here (released, refused or expired), with
     /// when. A heartbeat built before the end can still list the step; it
@@ -482,6 +562,7 @@ impl Table {
             by_id: BTreeMap::new(),
             hosts: BTreeMap::new(),
             cooldowns: BTreeMap::new(),
+            fast_fails: BTreeMap::new(),
             lineage: BTreeMap::new(),
             ended_ids: BTreeMap::new(),
             expired_rows: Vec::new(),
@@ -638,6 +719,7 @@ impl Table {
         // ladder's last rung (module docs), which also bounds the map.
         let forget = self.policy.no_progress[self.policy.no_progress.len() - 1];
         self.cooldowns.retain(|_, c| c.until.plus(forget) > now);
+        self.fast_fails.retain(|_, t| t.stands(now));
         expired
     }
 
@@ -837,6 +919,20 @@ impl Table {
             }
             replaces_own = true;
         }
+        // A park was ordered for this item (#13919): no host draws it while
+        // the park stands. The hold ends when the parking worker says the park
+        // ended (`end_fast_fail_park`: TTL expiry, an operator's clear, or no
+        // park made), and at the latest `FAST_FAIL_PARK_HOLD` after the order.
+        if let Some(until) = self
+            .fast_fails
+            .get(&(repo.to_string(), item))
+            .filter(|t| t.stands(now))
+            .and_then(|t| t.ordered)
+            .map(|at| at.plus(FAST_FAIL_PARK_HOLD))
+        {
+            let retry = now.secs_until(until, 1);
+            return refused(RefusalReason::Held, None, retry);
+        }
         // The fleet-wide no-progress hold (#12541): whoever asks.
         if let Some(c) = self.cooldown(now, repo, item, step) {
             let retry = now.secs_until(c.until, 1);
@@ -910,6 +1006,12 @@ impl Table {
     }
 
     /// Apply `host`'s `refuse` of `assignment_id` for `reason` at `now`.
+    /// [`REFUSE_CLAIM_LOST`] holds the row for the forge lease TTL. A
+    /// `ci_pending` refuse (a step the worker would not spawn while CI is
+    /// still running at its head, #15972) drops the row like any stale
+    /// reason and arms the flat [`Policy::ci_wait`] hold a
+    /// [`CI_WAIT_OUTCOME`] release arms (#15981), so the item is not
+    /// offerable again at once. Every other reason just drops the row.
     pub fn refuse(
         &mut self,
         now: Mono,
@@ -933,6 +1035,10 @@ impl Table {
         }
         if let Some(row) = self.remove(&key) {
             self.note_ended(&key, &row, PrevEnd::Released, now);
+            if reason == crate::sweep_registry::step_spawn::CI_PENDING_REASON {
+                let (repo, item) = key;
+                self.arm_ci_wait(now, (repo, item, row.step), assignment_id);
+            }
         }
         RefuseOutcome::Dropped
     }
@@ -958,13 +1064,111 @@ impl Table {
         assignment_id: &str,
         outcome: &str,
     ) -> bool {
+        self.release_ordered(now, host, assignment_id, outcome)
+            .known
+    }
+
+    /// [`Self::release_outcome`], also saying whether this release makes the
+    /// releasing worker park the item (#13919). An attributable fast-failure
+    /// release ([`FAST_FAIL_OUTCOME`]) adds to the item's fleet-wide streak,
+    /// whichever host sent it; the [`FAST_FAIL_PARK_THRESHOLD`]-th orders the
+    /// park, once. A progressing release, or any other non-progress outcome
+    /// (excluding neutral releases such as `ci_wait` and `seat_busy`),
+    /// ends the streak.
+    pub fn release_ordered(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+    ) -> Released {
+        let none = Released {
+            known: false,
+            park: false,
+        };
         let Some(key) = self.own_key(host, assignment_id) else {
-            return false;
+            return none;
         };
         let Some(row) = self.remove(&key) else {
-            return false;
+            return none;
         };
+        let park = self.note_fast_fail(&key, now, outcome);
+        Released {
+            known: self.finish_release(now, key, row, assignment_id, outcome),
+            park,
+        }
+    }
+
+    /// Fold `outcome` into `key`'s fast-fail streak; whether it orders the park.
+    fn note_fast_fail(&mut self, key: &(String, u64), now: Mono, outcome: &str) -> bool {
+        let outcome = outcome.trim();
+        // These outcomes leave the item's failure history intact.
+        if [
+            HOST_LOST_OUTCOME,
+            CI_WAIT_OUTCOME,
+            PROVIDER_EXHAUSTED_OUTCOME,
+            SANDBOX_UNAVAILABLE_OUTCOME,
+            crate::session_exec::refusal::SEAT_BUSY_REASON,
+        ]
+        .contains(&outcome)
+        {
+            return false;
+        }
+        if outcome != FAST_FAIL_OUTCOME {
+            self.fast_fails.remove(key);
+            return false;
+        }
+        let prior = self.fast_fails.get(key).copied().filter(|t| t.stands(now));
+        let count = prior.map_or(0, |t| t.count).saturating_add(1);
+        let ordered_at = prior.and_then(|t| t.ordered);
+        let park = ordered_at.is_none() && count >= FAST_FAIL_PARK_THRESHOLD;
+        self.fast_fails.insert(
+            key.clone(),
+            FastFailTally {
+                count,
+                last: now,
+                // A later release of a step that was already running does not
+                // extend the hold: it runs from the order.
+                ordered: ordered_at.or(park.then_some(now)),
+            },
+        );
+        park
+    }
+
+    /// The park of `(repo, item)` ended on a worker, or the ordered worker
+    /// made none (#13919): forget the item's fast-fail streak and its park
+    /// order, so the next claim is answered on its merits and a later streak
+    /// counts from zero. Sent on a quarantine's TTL expiry and on an
+    /// operator's `quarantine clear`, which is what keeps both true to the
+    /// park comment.
+    ///
+    /// The no-progress hold is the ladder's backoff for an item that keeps
+    /// failing, so only an explicit operator override lifts it (#14047):
+    /// [`ParkEndCause::Cleared`] drops the hold of every step of the item and
+    /// resets its streak (the same effect as a progressing release);
+    /// [`ParkEndCause::Expired`] leaves it standing. Whether there was a
+    /// streak or hold to forget.
+    pub fn end_fast_fail_park(&mut self, repo: &str, item: u64, cause: ParkEndCause) -> bool {
+        let mut known = self.fast_fails.remove(&(repo.to_string(), item)).is_some();
+        if cause == ParkEndCause::Cleared {
+            let before = self.cooldowns.len();
+            self.cooldowns
+                .retain(|(r, i, _), _| !(r == repo && *i == item));
+            known |= self.cooldowns.len() != before;
+        }
+        known
+    }
+
+    fn finish_release(
+        &mut self,
+        now: Mono,
+        key: (String, u64),
+        row: Row,
+        assignment_id: &str,
+        outcome: &str,
+    ) -> bool {
         let host_lost = outcome.trim() == HOST_LOST_OUTCOME;
+        let exhausted = outcome.trim() == PROVIDER_EXHAUSTED_OUTCOME;
         let end = if host_lost {
             PrevEnd::HostLost
         } else {
@@ -972,24 +1176,19 @@ impl Table {
         };
         self.note_ended(&key, &row, end, now);
         let (repo, item) = key;
-        if host_lost {
+        // Host or seat failures end the row without a fleet-wide hold, so
+        // another worker can pick the item on its next draw: a lost host
+        // (#12876), an exhausted seat (#13966) or a seat whose sandbox refused
+        // every tool call (#14506).
+        if host_lost
+            || exhausted
+            || outcome.trim() == SANDBOX_UNAVAILABLE_OUTCOME
+            || outcome.trim() == crate::session_exec::refusal::SEAT_BUSY_REASON
+        {
             return true;
         }
         if outcome.trim() == CI_WAIT_OUTCOME {
-            let triple = (repo, item, row.step);
-            let until = now.plus(self.policy.ci_wait);
-            let prior = self.cooldowns.get(&triple).cloned();
-            if !self.policy.ci_wait.is_zero() && prior.as_ref().is_none_or(|c| c.until < until) {
-                self.cooldowns.insert(
-                    triple,
-                    Cooldown {
-                        until,
-                        streak: prior.map_or(0, |c| c.streak),
-                        set_by_outcome: CI_WAIT_OUTCOME.to_string(),
-                        set_by_assignment_id: assignment_id.to_string(),
-                    },
-                );
-            }
+            self.arm_ci_wait(now, (repo, item, row.step), assignment_id);
             return true;
         }
         if release_progressed(outcome) {
@@ -1017,6 +1216,27 @@ impl Table {
             },
         );
         true
+    }
+
+    /// Arm the flat [`Policy::ci_wait`] hold on `(repo, item, step)` for the
+    /// assignment that waited on CI: a [`CI_WAIT_OUTCOME`] release, or a
+    /// `ci_pending` refuse ([`Self::refuse`], #15981). The hold never
+    /// climbs the ladder (the streak is kept as it was) and never shortens
+    /// a longer hold already in force; a zero `ci_wait` arms nothing.
+    fn arm_ci_wait(&mut self, now: Mono, triple: (String, u64, String), assignment_id: &str) {
+        let until = now.plus(self.policy.ci_wait);
+        let prior = self.cooldowns.get(&triple).cloned();
+        if !self.policy.ci_wait.is_zero() && prior.as_ref().is_none_or(|c| c.until < until) {
+            self.cooldowns.insert(
+                triple,
+                Cooldown {
+                    until,
+                    streak: prior.map_or(0, |c| c.streak),
+                    set_by_outcome: CI_WAIT_OUTCOME.to_string(),
+                    set_by_assignment_id: assignment_id.to_string(),
+                },
+            );
+        }
     }
 
     /// The assignment id of the repo's `champion_merge` row, if any (#13009):

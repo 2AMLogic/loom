@@ -1,9 +1,9 @@
 # `loom-worker-session` image
 
-`ghcr.io/rjwalters/loom-worker-session:<version>` (+ `:latest`) is the
+`ghcr.io/2amlogic/loom-worker-session:<version>` (+ `:latest`) is the
 **session-capable** image layer Epic #6896 Phase 2's per-account persistent
 Codex session containers run — published by `.github/workflows/release.yml`
-FROM the same-version `ghcr.io/rjwalters/loom-worker:<version>` base image, so
+FROM the same-version `ghcr.io/2amlogic/loom-worker:<version>` base image, so
 the two version in lockstep by construction: `<version>` always matches the
 loom version both images ship at.
 
@@ -14,7 +14,7 @@ Full architecture context: **ADR-0017**,
 
 ## What this image adds on top of `loom-worker`, and nothing else
 
-The base image's own `FROM` contract (Ubuntu 24.04, `loom-daemon`, Claude Code
+The base image's own `FROM` contract (Ubuntu 26.04, `loom-daemon`, Claude Code
 CLI, `git`/`gh`/`jq`/`tmux`/build-essential, non-root `loom` user uid/gid
 `1000`, `/workspace`) is unchanged — see
 [`docker/worker/README.md`](../worker/README.md) for that contract in full.
@@ -26,7 +26,7 @@ This layer adds exactly these things:
 | Node.js + npm | Codex CLI's only distribution channel is npm, so a Node runtime is a genuine transitive dependency — installed from the official upstream tarball (checksum-verified), not `apt-get install nodejs npm`, which pulls Ubuntu's entire Debian-packaged build-from-source dependency chain for a footprint this image never uses. |
 | tmux-server entrypoint | `tini` (PID 1) → a thin entrypoint script that starts (or resumes) a detached tmux session named `session`, then blocks forever. This is what makes the container *persistent* — see "Entrypoint behavior" below. |
 | `CODEX_HOME` convention | `ENV CODEX_HOME=/home/loom/.codex-profile` — an empty, read-write directory owned by uid `1000` at build time. A per-account Codex profile volume binds over this path at container-start time (Phase 2's session lifecycle); it is never baked with content. |
-| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is chosen because private-workspace containers run `--read-only --user 1000:1000` with only `/tmp` and the workspace volume writable. The env dir is shared by all projects in the container, so uv recreates it when switching repos. |
+| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is chosen because private-workspace containers run `--read-only --user 1000:1000` with only `/tmp` and the workspace volume writable. The env dir is shared by all projects in the container, so uv recreates it when switching repos. These image defaults serve the non-private shape; a private-workspace seat overrides `UV_CACHE_DIR` (plus `GH_CACHE_DIR` and the Loom state dirs) to `/workspace/cache/*` at container create (#14929) — the seat's 512 MB `/tmp` tmpfs otherwise filled with multi-day caches. Only the per-container venv stays on `/tmp`. |
 
 **Zero secrets in this image**, same guarantee as the base image — verified
 by [`test-image.sh`](test-image.sh)'s `docker history` scan (extended with
@@ -160,8 +160,9 @@ time:
 
 ```bash
 docker run -d --name codex-session-<account> \
+  --restart unless-stopped \
   -v "/path/to/codex-profiles/<account>:/home/loom/.codex-profile" \
-  ghcr.io/rjwalters/loom-worker-session:<version>
+  ghcr.io/2amlogic/loom-worker-session:<version>
 ```
 
 The volume, not the image, is what makes a session container
@@ -174,6 +175,88 @@ existing `loom-daemon accounts` profile store
 adopted by `session start`, it refuses further host-direct `CODEX_HOME` use
 (`accounts reauth`/`status` on that profile) — the container is the sole
 process allowed to touch the volume from then on.
+
+## Derived session images and extra read-only mounts (issue #14019)
+
+A repo whose checks need a domain toolchain (EDA tools, a Rust toolchain,
+simulators) runs its contained sessions from a **derived image** built on
+top of this one, named by two config keys (`accounts.session.image`,
+`accounts.session.extraMounts` — full semantics in
+[`defaults/docs/daemon-reference.md`](../../defaults/docs/daemon-reference.md)):
+
+```dockerfile
+# Dockerfile for the derived image
+FROM ghcr.io/2amlogic/loom-worker-session:<version>
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gdsci-yosys ngspice \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Build it, read its digest, and pin that digest in the consuming repo's
+`.loom/config.json` (or the host-shared defaults tier):
+
+```bash
+docker build -t ghcr.io/example/loom-worker-session-eda:2026-11-01 -f Dockerfile .
+docker push ghcr.io/example/loom-worker-session-eda:2026-11-01
+docker inspect --format '{{index .RepoDigests 0}}' \
+  ghcr.io/example/loom-worker-session-eda:2026-11-01
+# → ghcr.io/example/loom-worker-session-eda@sha256:0123abcd…  ← this is what
+#   accounts.session.image must carry: a tag alone is refused at parse.
+```
+
+**Layers that must not be touched.** The derived image may install
+packages and files anywhere **except**:
+
+* `/opt/loom/private-control/` — the sealed control bundle. The daemon
+  verifies, before any container is created from the configured image, that
+  the manifest's protocol, control version, forced guard policy, managed
+  registration and per-asset digests still match what the running daemon
+  enforces ([`private-control-bundle.md`](../../defaults/docs/private-control-bundle.md));
+  an image that alters or drops them is refused with a diagnostic naming
+  the asset.
+* `CODEX_HOME` (`/home/loom/.codex-profile`) — a mount point by contract,
+  never baked content.
+* the entrypoint chain (`tini` → `loom-session-entrypoint.sh`) and the
+  `session` tmux session it creates — the dispatch and stop-safety
+  contracts observe them.
+
+A daemon roll **refuses** a derived image that is not rebuilt: the
+version-skew reconciler never recreates an override seat (not from its own
+digest pin and never from the stock tag), and a create-time verification
+against the new daemon's enforced constants fails closed. The fix is always
+"rebuild FROM the new base, push, update the digest pin, stop and start the
+seat" — never pointing the pin back at the stock image.
+
+**`accounts.session.extraMounts` is for data, not tools.** System-package
+tools are linked against shared libraries across `/usr`; no per-path mount
+carries that. A read-only mount of host data (`{"host": "/opt/pdk",
+"container": "/opt/pdk"}`) is refused when its source touches the home
+directory or a firewalled repository, or when its container target shadows
+the workspace, the profile, the bundle or a credential path — see the
+daemon reference for the full denylist. Track the derived image's
+repository in `autonomous.dockerImageRetention.trackedRepos` so its old
+tags are pruned per `keepLastN`.
+
+**OpenCode seats need the CLI in the derived image (issue #14370).** This
+image installs the Codex CLI and inherits Claude Code from the base; it
+installs **no** OpenCode CLI. `loom-daemon accounts session start <name>
+--provider opencode` therefore refuses the stock image, and the plumbing never
+installs the CLI for you. A derived image serving OpenCode seats installs it at
+the version `.loom/docs/guardrail-parity-native.md` records as tested — the
+same pin `docker/native/Dockerfile` and `.github/workflows/harness-pins.yml`
+carry — under the user-owned npm prefix this image sets:
+
+```dockerfile
+FROM ghcr.io/2amlogic/loom-worker-session:<version>
+RUN npm install -g "opencode-ai@<OPENCODE_VERSION>" \
+    && npm cache clean --force && rm -rf /home/loom/.npm
+```
+
+`start` runs `opencode --version` in a throwaway container from the image and
+refuses a CLI that is missing or outside the guarded range; the container runs
+with `OPENCODE_DISABLE_AUTOUPDATE=1`. Seat mounts: `/home/loom/.loom-opencode-seat/data`
+and `/home/loom/.loom-opencode-seat/config` are the seat's own directories —
+treat them like `CODEX_HOME`, as mount points rather than baked content.
 
 ## Security posture of a host-mode session container (issue #9979)
 
@@ -225,6 +308,63 @@ The Claude token pool and the operator's `~/.config/gh` are no longer mounted.
 [`defaults/docs/guardrail-parity-codex.md`](../../defaults/docs/guardrail-parity-codex.md#session-containers-the-container-is-the-boundary-issue-9979)
 has the full reach audit, the residual exposures (cloud metadata, host
 services) and the rollout steps.
+
+## Seat restart policy and engine-restart recovery (issue #14912)
+
+Every persistent seat container is created `--restart unless-stopped` —
+host-mounted seats since #10452, private-clone seats since #14912. Before
+that, the private-clone `docker run` omitted the flag, so on a host with no
+`loom-daemon` (session-only mode, #12708) — where no reconcile pass runs —
+a Docker engine restart left every seat `Exited` until someone ran
+`docker start` on each by hand. `unless-stopped`, not `always`, because
+`accounts session stop` writes the operator hold and then removes the
+container: the policy returns a seat after an engine restart or host reboot
+and never resurrects one an operator retired. The disposable `--rm` helpers
+of a private-clone create (control provisioning, the fresh-volume `chown`
+initializer, the image bundle probe) carry no policy and stay ephemeral.
+
+**One-time migration of a running legacy seat.** A binary upgrade does not
+change an existing container's policy: both start paths reuse a running
+seat or resume a stopped one as-is, so a seat created before #14912 keeps
+its old `no` policy until it is recreated or migrated. For each account on
+a session-only host, while its seat is running and not held:
+
+```bash
+seat="loom-codex-session-ACCOUNT"
+docker inspect -f '{{.Id}} {{.HostConfig.RestartPolicy.Name}} {{.State.Running}}' "$seat"
+# policy "no" → migrate in place (same container, no workspace churn):
+docker update --restart unless-stopped "$seat"
+docker inspect -f '{{.Id}} {{.HostConfig.RestartPolicy.Name}} {{.State.Running}}' "$seat"
+```
+
+The re-inspect must show the **same container ID** with the new policy. An
+account deliberately stopped (`accounts session stop`, which holds it) or a
+missing seat needs no migration: the next `accounts session start` recreates
+the container with the policy. ([Docker restart
+policies](https://docs.docker.com/engine/containers/start-containers-automatically/).)
+
+**What an attended host recovers through Docker alone.** On a session-only
+host Docker's policy is the whole recovery story:
+
+- A healthy running seat returns after a Docker engine restart or host
+  reboot with no Loom command.
+- An account deliberately stopped through `accounts session stop` stays
+  held and down — the container is removed and the hold stands until an
+  operator `start`.
+- A **missing** container is not something Docker can recover: recreating
+  one is a separate lifecycle operation — the daemon's reconcile pass on a
+  daemon host
+  ([daemon-reference](../../defaults/docs/daemon-reference.md#codex-session-container-reconciler-10453)),
+  the operator's `accounts session start` on a session-only host.
+
+**Check on a disposable host** (the acceptance check for this issue): start
+a healthy seat and let it run at least 10 s; deliberately stop a second
+account with `accounts session stop`; restart Docker with no Loom daemon
+running; then, before invoking any Loom start or shell command, inspect
+each seat with the `docker inspect` line above. Expect the healthy seat's
+original container ID, `unless-stopped`, and `running=true`; the stopped
+account stays held and down. Repeat the healthy-seat check once more on a
+pre-existing seat after the one-time migration.
 
 ## Re-authenticating a session-managed account (the ownership rule, issue #7389)
 
@@ -278,7 +418,7 @@ docker build -f docker/session/Dockerfile \
 ./docker/session/test-image.sh loom-worker-session:dev
 ```
 
-`BASE_IMAGE` defaults to `ghcr.io/rjwalters/loom-worker:latest` if omitted,
+`BASE_IMAGE` defaults to `ghcr.io/2amlogic/loom-worker:latest` if omitted,
 for a quick pull-and-build without a local base image.
 
 Manual smoke check beyond what `test-image.sh` automates:
@@ -294,11 +434,11 @@ docker rm -f session-dev
 ## Versioning and publishing
 
 `.github/workflows/release.yml`'s `build-session-image` job builds and
-pushes `ghcr.io/rjwalters/loom-worker-session:<version>` and `:latest` on
+pushes `ghcr.io/2amlogic/loom-worker-session:<version>` and `:latest` on
 every GitHub Release, immediately after (and depending on) the
 `build-worker-image` job — `<version>` is the same `scripts/version.sh`
 value the base image and every other version-bearing file in the repo share,
-passed as `--build-arg BASE_IMAGE=ghcr.io/rjwalters/loom-worker:<version>` so
+passed as `--build-arg BASE_IMAGE=ghcr.io/2amlogic/loom-worker:<version>` so
 the pair is always built against each other's exact matching version, never
 `:latest`-to-`:latest` drift.
 
@@ -308,7 +448,7 @@ manifest under the same tags, mirroring `docker/worker/README.md`'s own
 from the already-published multi-arch `loom-worker` manifest rather than a
 locally-built, single-arch one, so each platform's session layer builds FROM
 the matching platform's base layer. Verify post-release with `docker
-manifest inspect ghcr.io/rjwalters/loom-worker-session:<version>`. As with
+manifest inspect ghcr.io/2amlogic/loom-worker-session:<version>`. As with
 the base image, CI's own smoke test only runs natively against the
 `linux/amd64` leg (no native arm64 GitHub Actions runner here); verify an
 arm64 build/run manually on an Apple Silicon or other arm64 host if you need
@@ -345,6 +485,31 @@ Local-path/SSH remotes and URL credentials are unsupported and fail before
 creation. The account's existing persistent authentication profile remains its
 single refresh owner.
 
+**The seat image follows the daemon's release (#14112).** A private-clone
+seat started without `--image` is created from
+`ghcr.io/2amlogic/loom-worker-session:<daemon version>` — the tag this
+release publishes, never the mutable `:latest` (which a seat created from an
+older daemon still runs). `accounts.session.image` wins when it is
+configured, and an explicit `--image` wins over both. The daemon's session
+reconcile pass keeps a seat on the stock image in step with the daemon: when
+a running seat's image is not the running daemon's release image, an **idle**
+seat moves to the release image using its existing volume, clones and profile.
+A busy seat waits. The reconciler obtains the image, checks mounts and rechecks
+the seat and holds under the account lease. It keeps the original container
+stopped while it provisions and verifies the replacement. If the replacement
+fails, it restores the original container's name, controls and running state
+before returning the error. If Docker also refuses restoration, the error
+identifies the original container for recovery. Failed pulls back off because
+the session image follows a release by about 25 minutes.
+`accounts session status` reports the running and expected images when they differ.
+
+An explicit `--image` selects the starting image. A tag or digest in the
+current or legacy stock repository still follows the daemon's release once
+idle, unless the seat is already on a newer release. The reconciler keeps
+images from other repositories and any recorded `accounts.session.image`
+digest pin. To move a derived image to a new release, rebuild it `FROM` the
+new base, update its configured digest, then stop and start the seat.
+
 **Several repositories per account (#10795).** The first `--private-clone`
 repository stays at `/workspace/repo` (an existing single-repository volume,
 container and unfinished work are untouched). Repeating `session start
@@ -357,8 +522,61 @@ into place only when complete, so an interrupted clone is retried, never
 treated as ready. A repository the fleet roster marks `firewall: true`
 (notebook, corporate) is refused before any clone, and a job for an
 unregistered repository is refused. The account-wide lease still admits one
-job at a time across all of the account's clones. Dispatch admission remains
-primary-repository-only until #10796.
+job at a time across all of the account's clones, and every additional
+registration is HTTPS only (like the primary) and keeps the base chosen when
+it was registered: re-registering an existing repository with a different
+base is refused until its clone is resolved deliberately. Dispatch is no
+longer primary-repository-only (#10796): it resolves the workspace's
+repository exactly as `session job --repository` does, so a seat holding
+several repositories serves each of them. A launch admitted on private-clone
+containment (#8787) draws only accounts whose registrations (primary or
+additional) cover the workspace's repository; when no such account exists,
+the refusal is one line naming the repository and any host-mode accounts,
+which cannot provide containment (#14110).
+
+**Declaring the repositories instead of starting each by hand (#14111).** The
+per-account, per-host `session start --private-clone` step can be replaced by a
+config key, `autonomous.sessionReconcile.privateClones`, in the machine or fleet
+tier (or any other config tier):
+
+```json
+{ "autonomous": { "sessionReconcile": { "privateClones": {
+  "ACCOUNT": [
+    { "repository": "https://github.com/OWNER/REPO", "base": "main" }
+  ]
+} } } }
+```
+
+`base` defaults to `main`. The daemon's session reconcile pass registers each
+declared repository that is missing, exactly as repeating `session start
+--private-clone URL` would while the account is idle (still lazy: the clone is
+made by the first job). A busy account is retried on a later pass and never
+interrupted, and an operator `session stop` hold is never lifted. An account
+with no binding behaves as before. Removing a binding never deletes a clone or
+unfinished work: the pass WARNs that the repository is registered but no longer
+declared, and keeps it. An unknown account, a non-HTTPS URL, a repository the
+fleet roster marks `firewall: true`, a base that differs from the registered one,
+or an account running a host-mounted session is refused with a log line naming
+the key. A binding does not convert a host-mounted session. Edits apply on the
+next pass (every `autonomous.sessionReconcile.intervalSecs`, default 60 s)
+without a daemon restart. The full table is in
+[daemon-reference](../../defaults/docs/daemon-reference.md) (session reconcile).
+
+Several accounts serving the same repositories can share one named list
+(#14699): declare it once under `autonomous.sessionReconcile.privateCloneSets`
+and reference it per account instead of repeating the list for every seat —
+
+```json
+{ "autonomous": { "sessionReconcile": {
+  "privateCloneSets": { "fleet": [ { "repository": "https://github.com/OWNER/REPO" } ] },
+  "privateClones": { "seat-1": { "set": "fleet" }, "seat-2": { "set": "fleet" } }
+} } }
+```
+
+— the reference resolves into exactly the bindings the inline list form yields
+(same registration, drift and fail-closed rules; both forms can be mixed per
+account). A reference naming an undefined or malformed set fails closed for
+that account only.
 
 `session job` is the explicit lease-consuming primitive for future dispatch.
 `--kind role|sweep|interactive` shares one exclusion domain. It prepares the

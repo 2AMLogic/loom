@@ -21,13 +21,11 @@ use loom_daemon::daemon_startup_reconciliation;
 use loom_daemon::epic_supervisor;
 use loom_daemon::event_bus::EventBus;
 use loom_daemon::extract_configured_terminal_ids;
-use loom_daemon::health_monitor;
 use loom_daemon::hyperparams;
 use loom_daemon::idle_exit;
 use loom_daemon::install_self_check;
 use loom_daemon::ipc::IpcServer;
 use loom_daemon::main_health_gate;
-use loom_daemon::metrics_collector;
 use loom_daemon::orphan_process_reaper;
 use loom_daemon::primary_checkout_reaper;
 use loom_daemon::quarantine_stash_status;
@@ -86,11 +84,8 @@ fn gh_token_needs_update(current: Option<&str>, minted: &str) -> bool {
     current != Some(minted)
 }
 
-// Extracted to a sibling file (#9596) rather than left inline: this file is a
-// frozen over-threshold ratchet entry, and `.loom/docs/file-size-policy.md`
-// names extracting a test module as the sanctioned way to make room — "the
-// parent shrinks, and the extracted file is measured on its own terms". Moved
-// verbatim; the tests themselves are unchanged.
+// Extracted to a sibling file (#9596) rather than left inline. Moved verbatim;
+// the tests themselves are unchanged.
 #[cfg(test)]
 #[path = "daemon_service/gh_token_guard_tests.rs"]
 mod gh_token_guard_tests;
@@ -121,13 +116,6 @@ pub(crate) async fn run_daemon() -> Result<()> {
             // for the queue-depth/throughput sections.
             Commands::Health { since, json } => {
                 cli::health::handle_health_command(since, json).await
-            }
-            // `peer-claims` connects to the running daemon over its Unix
-            // socket for the same `DaemonStatus` round-trip `status` performs
-            // (Issue #5921), so it needs the async runtime for the same
-            // reason.
-            Commands::PeerClaims { json } => {
-                cli::peer_claims_cmd::handle_peer_claims_command(json).await
             }
             // `queue` (#8852) reads the same `DaemonStatus` round-trip.
             Commands::Queue { json } => cli::ready_queue_cmd::handle_queue_command(json).await,
@@ -251,27 +239,6 @@ pub(crate) async fn run_daemon() -> Result<()> {
     let activity_db = ActivityDb::new(db_path.clone())?;
     log::info!("Activity database initialized");
 
-    // Crash recovery: Release stale claims on startup (Issue #1159)
-    // Claims older than 1 hour without heartbeat are considered stale
-    let stale_threshold_secs = std::env::var("LOOM_CLAIM_TTL_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3600); // Default: 1 hour
-
-    match activity_db.release_stale_claims(stale_threshold_secs) {
-        Ok(count) if count > 0 => {
-            log::warn!(
-                "Crash recovery: Released {count} stale claims (older than {stale_threshold_secs}s)"
-            );
-        }
-        Ok(_) => {
-            log::debug!("No stale claims to release on startup");
-        }
-        Err(e) => {
-            log::warn!("Failed to release stale claims on startup: {e}");
-        }
-    }
-
     let activity_db = Arc::new(Mutex::new(activity_db));
 
     // Load configured terminal IDs for config-based session filtering (Issue #1952)
@@ -286,30 +253,12 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
     // Restore surviving tmux sessions and sweep stale ones — both skipped
     // together when LOOM_NO_RESTORE=1, which this startup path used to ignore
-    // (issue #8463). Lives in `terminal_restore` rather than inline here
-    // because both this file and `terminal.rs` are frozen at their current
-    // size by the File Size Ratchet; see that module's docs for the full
-    // rationale of the gate and of why the cleanup sweep must be skipped too.
+    // (issue #8463). Lives in `terminal_restore` rather than inline here; see
+    // that module's docs for the full rationale of why the cleanup sweep must
+    // be skipped too.
     loom_daemon::terminal_restore::restore_and_clean_at_startup(&mut tm, configured_ids.as_ref())?;
 
     let tm = Arc::new(Mutex::new(tm));
-
-    // Start health monitoring (enabled by default)
-    if let Some(interval) = health_monitor::check_env_enabled() {
-        let (_health_handle, _health_state) = health_monitor::start_tmux_health_monitor(interval);
-        log::info!("tmux health monitoring enabled (interval: {interval}s)");
-        // Note: health_handle is dropped here, but the thread keeps running
-        // health_state could be stored for querying crash status if needed
-    }
-
-    // Start GitHub metrics collection (if workspace is set)
-    // Workspace can be set via LOOM_WORKSPACE environment variable (reuse variable from above)
-    let db_str = db_path.to_str().map(std::string::ToString::to_string);
-
-    if let (Some(workspace), Some(db)) = (workspace_from_env.as_deref(), db_str) {
-        let _metrics_handle = metrics_collector::try_init_metrics_collector(Some(workspace), &db);
-        // Note: metrics_handle is dropped here, but the thread keeps running if enabled
-    }
 
     // Initialize the sweep registry (Issue #3452 — Phase A of #3449).
     // The registry tracks `/loom:sweep` children dispatched via the
@@ -375,7 +324,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
     }
 
     // Unified operational hyperparameters (Issue #9683): resolve the vector
-    // down its tier chain (single-knob env > $LOOM_HYPERPARAMS vector >
+    // down its tier chain (single-knob env >
     // "hyperparameters" config block > legacy autonomous.* keys > defaults),
     // fail fast on any out-of-range/unknown/contradictory value on the
     // hyperparameters surface, and capture the resolved vector + digest into
@@ -394,6 +343,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
     let event_bus = Arc::new(EventBus::new());
     log::info!("event_bus: started in-memory pub/sub (capacity={})", event_bus.capacity());
     loom_daemon::agent_residue_reaper::install_event_bus(event_bus.clone());
+    loom_daemon::scratch_root_reaper::install_event_bus(event_bus.clone());
 
     // #10832: a live pause manifest must hold restart recovery off its paused
     // agents BEFORE the first registry is reconstructed (design §7 H5).
@@ -428,6 +378,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
         minted_token,
         credential_preflight,
         cross_owner_retry,
+        startup_roots,
     } = credential_startup::run_startup(&sweep_workspace);
 
     // Fleet-store sync (#9596). HERE, and not earlier or later, for two hard
@@ -461,6 +412,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
             minted_token,
             github_app_gh_config_dir_active,
             cross_owner_retry,
+            startup_roots,
         );
     }
 
@@ -644,38 +596,12 @@ pub(crate) async fn run_daemon() -> Result<()> {
         }
     }
 
-    // Optional cross-host soft-claim coordination (#4028): a dedicated safehouse
-    // connection that advertises this daemon's dispatch claims and consumes peer
-    // advertisements into a shared TTL-bounded view, so peer daemons back off
-    // before the non-atomic `loom:building` label flip would let them race.
-    // Byte-for-byte no-op when `safehouse.enabled` is false/absent. Injected into
-    // the seeded default registry here (the IPC `DispatchSweep` path); every other
-    // provisioned registry is injected in `get_or_provision`.
-    //
-    // Deliberately started **before** `start_safehouse_narration` below (Issue
-    // #6352): the narration sink reads back this call's publisher + view
-    // synchronously (`WorkspacePool::start_safehouse_narration` locks
-    // `peer_coord`) to build its fleet-wide completion-dedup handle, so peer
-    // coordination must already be established by the time narration starts
-    // — reversing this order would silently leave completion dedup
-    // per-host-only even with `safehouse.enabled` true.
-    workspace_pool.start_peer_coordination(&sweep_workspace);
-    {
-        let mut reg = sweep_registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        workspace_pool.inject_peer_coordination(&mut reg);
-    }
-
-    // Optional safehouse fleet-comms narration (#3997): subscribe the shared
-    // event bus and narrate sweep-lifecycle transitions into an E2E Matrix room.
-    // Byte-for-byte no-op when `safehouse.enabled` is false/absent. The activity
-    // DB handle (#4497) is the same `Arc` the IPC server gets, shared so the
-    // public-feed `completion` envelope can carry a best-effort per-issue token
-    // total; the sink only ever reads, on the blocking pool. Started after peer
-    // coordination above (Issue #6352) so it can pick up the fleet-wide
-    // completion-dedup handle.
-    workspace_pool.start_safehouse_narration(&sweep_workspace, Some(activity_db.clone()));
+    // Optional safehouse merged-PR report (#13946, part of #13920): the one line
+    // Loom still posts in the fleet room per merged PR. The host that ran a merge
+    // posts it; on the fleet captain a bounded catch-up scan posts the merges no
+    // host reported. Best effort, with a room read-back before any retry.
+    // Byte-for-byte no-op when `safehouse.enabled` is false/absent.
+    workspace_pool.start_merge_reporter(&sweep_workspace);
 
     // Restart-survivorship capacity seed (Issue #6262). A daemon restart leaves
     // in-flight sweeps running but rebuilds capacity accounting from scratch, so

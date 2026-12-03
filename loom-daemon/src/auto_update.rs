@@ -161,6 +161,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::release_resolve::RepoSource;
 use crate::workspace_pool::WorkspacePool;
 
 mod dirty_paths;
@@ -243,9 +244,6 @@ const SETTLE_CEILING_MULTIPLIER: u32 = 6;
 /// provision step is minutes, not seconds; this is generous headroom without
 /// letting a wedged build pin the loop forever.
 const DEFAULT_REBUILD_TIMEOUT: Duration = Duration::from_secs(1800);
-
-/// Poll granularity while waiting for the rebuild subprocess.
-const REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The clean-tree gate's base refusal reason (Issue #7608), shared between
 /// [`AutoUpdateState::decide`] (which has no path detail) and [`run_tick`]
@@ -343,10 +341,7 @@ pub fn resolve_enabled(config: &AutoUpdateConfig) -> bool {
 /// producing a busy loop.
 #[must_use]
 pub fn resolve_interval(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_AUTO_UPDATE_INTERVAL_SECS), Duration::from_secs)
 }
@@ -354,10 +349,7 @@ pub fn resolve_interval(config: &AutoUpdateConfig) -> Duration {
 /// Resolve the settle window with precedence **env > config > default**.
 #[must_use]
 pub fn resolve_settle(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_SETTLE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_SETTLE_ENV)
         .or(config.settle_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_AUTO_UPDATE_SETTLE_SECS), Duration::from_secs)
 }
@@ -369,10 +361,7 @@ pub fn resolve_settle(config: &AutoUpdateConfig) -> Duration {
 /// load, set a very large value.
 #[must_use]
 pub fn resolve_defer_deadline(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_DEFER_DEADLINE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_DEFER_DEADLINE_ENV)
         .or(config.defer_deadline_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_AUTO_UPDATE_DEFER_DEADLINE_SECS),
@@ -586,9 +575,8 @@ impl ArtifactResolution {
 }
 
 /// The verdict types and the pure classification that produces them —
-/// extracted to a sibling module (#8513) both because this file is over
-/// `.loom/docs/file-size-policy.md`'s threshold and because the new
-/// wrong-repo verdict belongs next to the comparison that derives it.
+/// extracted to a sibling module (#8513) because the new wrong-repo verdict
+/// belongs next to the comparison that derives it.
 mod artifact_verdict;
 
 pub use artifact_verdict::{classify_artifact, ArtifactVerdict};
@@ -750,6 +738,14 @@ pub trait AutoUpdateProbe: Send {
         ArtifactResolution::Unresolved("this probe does not resolve release artifacts".to_string())
     }
 
+    /// The repo this tick's resolution queries and which tier supplied it
+    /// (#14224), so a below-floor tick that resolves no release can name what
+    /// it asked. Defaults to `None` — a probe that does not resolve artifacts
+    /// has nothing to name.
+    fn resolved_repo(&self) -> Option<(String, RepoSource)> {
+        None
+    }
+
     /// Fetch + verify + provision the resolved release artifact (Issue #7609)
     /// — `loom-daemon-update.sh --fetch --no-restart`, i.e. with the source
     /// rebuild fallback **disabled**: this path never runs `cargo build`. A
@@ -907,6 +903,11 @@ impl AutoUpdateProbe for ScriptAutoUpdateProbe {
         native_probe::native_resolution(&root)
     }
 
+    fn resolved_repo(&self) -> Option<(String, RepoSource)> {
+        let root = self.script_root()?;
+        native_probe::fetch_repo_with_source(&root)
+    }
+
     fn fetch_artifact(&mut self, tag: &str, low_priority: bool) -> RebuildOutcome {
         let Some(root) = self.script_root() else {
             return RebuildOutcome::Retryable(format!(
@@ -1037,28 +1038,12 @@ fn run_update_script_with(
     extra_args: &[&str],
     repo: Option<&str>,
 ) -> RebuildOutcome {
-    let log_path =
-        std::env::temp_dir().join(format!("loom-auto-update-{}.log", uuid::Uuid::new_v4()));
-    let out_file = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => return RebuildOutcome::Retryable(format!("could not create output file: {e}")),
-    };
-    let stderr_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RebuildOutcome::Retryable(format!("could not clone output handle: {e}"));
-        }
-    };
-
     let mut command = Command::new(script);
     command
         .arg("--no-restart")
         .args(extra_args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(stderr_file));
+        .stdin(Stdio::null());
     if let Some(repo) = repo {
         command.env("LOOM_DAEMON_UPDATE_GH_REPO", repo);
     }
@@ -1072,43 +1057,24 @@ fn run_update_script_with(
     // #10869: the script verifies its build against this checkout's HEAD, so
     // fleet-sync's fast-forward must not move it until the script has exited.
     let _checkout = crate::fleet_sync::checkout_ff::hold_for_self_update(cwd);
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RebuildOutcome::Retryable(format!(
-                "could not spawn `{}`: {e}",
-                script.display()
-            ));
-        }
-    };
-
-    let start = Instant::now();
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break classify_exit(status.code(), &log_path),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break RebuildOutcome::Retryable(format!(
-                        "`{}` timed out after {}s",
-                        script.display(),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(REBUILD_POLL_INTERVAL);
+    match crate::proc_exec::run_bounded_to_file(command, timeout, "loom-auto-update-") {
+        Ok(out) => match out.completion() {
+            crate::proc_exec::FileCompletion::Exited(status) => {
+                classify_exit(status.code(), out.path())
             }
-            Err(e) => {
-                break RebuildOutcome::Retryable(format!(
-                    "could not poll `{}`: {e}",
-                    script.display()
-                ))
-            }
+            crate::proc_exec::FileCompletion::TimedOut => RebuildOutcome::Retryable(format!(
+                "`{}` timed out after {}s",
+                script.display(),
+                timeout.as_secs()
+            )),
+        },
+        Err(crate::proc_exec::ExecError::Spawn(e)) => {
+            RebuildOutcome::Retryable(format!("could not spawn `{}`: {e}", script.display()))
         }
-    };
-    let _ = std::fs::remove_file(&log_path);
-    outcome
+        Err(crate::proc_exec::ExecError::Collect(e)) => {
+            RebuildOutcome::Retryable(format!("could not poll `{}`: {e}", script.display()))
+        }
+    }
 }
 
 /// Map a `loom-daemon-update.sh` exit code to a [`RebuildOutcome`], attaching a
@@ -1143,7 +1109,8 @@ pub enum TickDecision {
     /// `loom-daemon status`.
     Skip(String),
     /// Do nothing, but at WARN rather than [`Self::Skip`]'s INFO: a
-    /// [`ArtifactVerdict::StaleRepo`] tick (#8513), where "nothing to do" is
+    /// [`ArtifactVerdict::StaleRepo`] tick (#8513) or a below-floor host
+    /// with no release resolved (#11029, #14224), where "nothing to do" is
     /// itself the symptom rather than a healthy host.
     SkipWarn(String),
     /// All gates passed — run the rebuild.
@@ -1195,6 +1162,9 @@ pub struct TickInputs<'a> {
     pub tree_clean: bool,
     /// Cross-root in-flight (non-terminal) sweep count (gate 4).
     pub in_flight: usize,
+    /// The repo the tick's resolution asked and the tier that supplied it
+    /// (#14224), so a below-floor host with no release names both at WARN.
+    pub repo_source: Option<(&'a str, RepoSource)>,
 }
 
 /// The loop's mutable bookkeeping: settle-window tracking, backoff, and the
@@ -1318,6 +1288,7 @@ impl AutoUpdateState {
             check,
             tree_clean,
             in_flight,
+            repo_source,
         } = *inputs;
         match artifact {
             ArtifactResolution::Resolved(info) => {
@@ -1337,12 +1308,29 @@ impl AutoUpdateState {
                     self.clear_tracking();
                     let unchased = (check.update_available == Some(true))
                         .then_some("the source checkout's newer HEAD (no source rebuilds)");
+                    // #14224: "below the floor with no release to roll to" is
+                    // WARN from the FIRST such tick, not only after #11029's
+                    // streak — and it names the repo it asked and the tier
+                    // that supplied it, or a stale repo pin stays invisible
+                    // behind a generic wait line. `Unresolved` is exactly the
+                    // below-floor-with-no-comparable-release verdict:
+                    // `floor_verdict` answers `Satisfied` before it can
+                    // return `Unresolved`.
+                    let below_floor_no_release =
+                        matches!(self.floor.verdict(), floor_roll::FloorVerdict::Unresolved { .. });
+                    let asked = match (below_floor_no_release, repo_source) {
+                        (true, Some((repo, source))) => {
+                            format!(" (asked {repo}, from {})", source.label())
+                        }
+                        _ => String::new(),
+                    };
                     let note =
                         format!("no artifact ({reason}) → {}", self.floor.hold_reason(unchased));
-                    // #11029: a below-floor host that stays unresolved is not
-                    // an INFO-level wait for long.
-                    return if self.floor.unresolved_escalated() {
-                        TickDecision::SkipWarn(note)
+                    return if below_floor_no_release {
+                        // #11029: `hold_reason` swaps in the escalated
+                        // STILL-BELOW-THE-FLEET-FLOOR wording once the streak
+                        // is old enough; the level is WARN from the start.
+                        TickDecision::SkipWarn(format!("{note}{asked}"))
                     } else {
                         TickDecision::Skip(note)
                     };
@@ -1612,6 +1600,20 @@ impl AutoUpdateState {
             self.backoff = None;
             self.terminal_reason = None;
         }
+    }
+
+    /// Time left on a retryable-failure backoff as of `now`, or `None` when
+    /// the loop may retry (Issue #14016). The run loop schedules the next
+    /// tick at `min(interval, this)`, so the retry lands when the "backing
+    /// off Ns" log line said it would instead of a full interval later. An
+    /// ELAPSED backoff is `None`, not zero: the gates past the backoff gate
+    /// (settle, the failed-roll hold, the unsupervised hold) can keep a tick
+    /// from retrying, and an immediate wake against such a hold would spin.
+    #[must_use]
+    pub fn backoff_remaining(&self, now: Instant) -> Option<Duration> {
+        self.backoff_until
+            .filter(|until| *until > now)
+            .map(|until| until.saturating_duration_since(now))
     }
 
     /// Terminal-state and backoff gates, shared by both paths.
@@ -1932,7 +1934,7 @@ fn backoff_delay(failures: u32) -> Duration {
 
 // `run_tick` and the spawned loop live in the `runner` sibling (Issue #10414),
 // which added panic recovery, a tick watchdog, liveness and `auto_update.tick`
-// telemetry; this file is over the file-size ratchet threshold.
+// telemetry.
 mod runner;
 mod stall_recheck;
 mod tick_telemetry;

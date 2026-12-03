@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_git_helpers::run as git;
+use crate::test_git_helpers::{git_out, run as git};
 
 // --- select_pr_status / rows_to_status / classify_pr_row (#6746) ------
 //
@@ -176,67 +176,6 @@ fn grace_period_passed_reports_zero_remaining() {
 fn dir_size_human_handles_missing_dir() {
     // A missing directory contributes 0 bytes, not an error.
     assert_eq!(dir_size_human(Path::new("/does/not/exist/at/all")), "0B");
-}
-
-// --- reclaim_worktree_artifacts (#5187) ------------------------------
-
-#[test]
-fn reclaim_removes_target_and_node_modules_but_nothing_else() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join("target/debug")).unwrap();
-    std::fs::write(tmp.path().join("target/debug/binary"), b"x").unwrap();
-    std::fs::create_dir_all(tmp.path().join("node_modules/.bin")).unwrap();
-    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
-    std::fs::write(tmp.path().join("src/main.rs"), b"fn main() {}").unwrap();
-    std::fs::write(tmp.path().join("Cargo.lock"), b"lockfile").unwrap();
-
-    let reclaimed = reclaim_worktree_artifacts(tmp.path(), false);
-    let names: Vec<_> = reclaimed.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(
-        names.into_iter().collect::<std::collections::HashSet<_>>(),
-        std::collections::HashSet::from(["target", "node_modules"])
-    );
-    assert!(!tmp.path().join("target").exists());
-    assert!(!tmp.path().join("node_modules").exists());
-    // Everything else — git history stand-ins, source, lockfiles — is untouched.
-    assert!(tmp.path().join("src/main.rs").is_file());
-    assert!(tmp.path().join("Cargo.lock").is_file());
-}
-
-#[test]
-fn reclaim_never_removes_a_same_named_file() {
-    // `Cargo.lock` and `pnpm-lock.yaml` are both entries in
-    // BUILD_ARTIFACT_PATTERNS, but they are files, not directories — the
-    // reclaim pass must never `remove_dir_all` a file.
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("Cargo.lock"), b"lockfile").unwrap();
-    std::fs::write(tmp.path().join("pnpm-lock.yaml"), b"lockfile").unwrap();
-    std::fs::write(tmp.path().join(".loom-in-use"), b"{}").unwrap();
-
-    let reclaimed = reclaim_worktree_artifacts(tmp.path(), false);
-    assert!(reclaimed.is_empty(), "{reclaimed:?}");
-    assert!(tmp.path().join("Cargo.lock").is_file());
-    assert!(tmp.path().join("pnpm-lock.yaml").is_file());
-    assert!(tmp.path().join(".loom-in-use").is_file());
-}
-
-#[test]
-fn reclaim_dry_run_reports_without_removing() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
-
-    let reclaimed = reclaim_worktree_artifacts(tmp.path(), true);
-    assert_eq!(reclaimed.len(), 1);
-    assert_eq!(reclaimed[0].name, "target");
-    assert!(tmp.path().join("target").is_dir(), "dry-run must not remove");
-}
-
-#[test]
-fn reclaim_with_no_artifact_dirs_is_a_clean_no_op() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("README.md"), b"hi").unwrap();
-    let reclaimed = reclaim_worktree_artifacts(tmp.path(), false);
-    assert!(reclaimed.is_empty());
 }
 
 // --- sweep_primary_checkout_artifacts (#5919) ------------------------
@@ -526,12 +465,7 @@ fn cleanup_worktree_removes_untracked_orphan_directory() {
 
     // A real git repo so `git worktree remove` produces the genuine
     // "is not a working tree" error rather than "not a git repository".
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    git(&repo_root, &["init", "-q"]);
 
     // An orphan worktree directory under the resolved (override-aware)
     // managed root, carrying the `.loom-managed` sentinel — but with no
@@ -542,13 +476,22 @@ fn cleanup_worktree_removes_untracked_orphan_directory() {
     std::fs::write(orphan.join("some-build-artifact"), "junk").unwrap();
     assert!(orphan.is_dir());
 
-    let result = cleanup_worktree(&repo_root, &orphan, 999, false, "test");
+    let result = cleanup_worktree(&repo_root, &orphan, 999, &CleanOptions::default(), "test");
     assert_eq!(
         result,
         Ok(CleanupOutcome::Removed),
         "orphan removal should succeed and report Removed: {result:?}"
     );
     assert!(!orphan.exists(), "orphan directory should be gone");
+}
+
+/// A real repo on `branch` holding one commit, so `git worktree add` has
+/// something to branch from.
+fn init_repo_with_commit(dir: &Path, branch: &str) {
+    git(dir, &["init", "-q", "-b", branch]);
+    std::fs::write(dir.join("README.md"), "x").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
 }
 
 // --- redirected cargo target dir (#7239) ------------------------------
@@ -574,37 +517,12 @@ fn cleanup_worktree_reclaims_a_redirected_cargo_target_dir() {
     let base = tmp.path().canonicalize().unwrap();
     let repo_root = base.join("repo");
     std::fs::create_dir_all(&repo_root).unwrap();
-    for args in [
-        vec!["init", "-q", "-b", "main"],
-        vec!["config", "user.email", "t@t"],
-        vec!["config", "user.name", "t"],
-    ] {
-        assert!(Command::new("git")
-            .args(&args)
-            .current_dir(&repo_root)
-            .status()
-            .unwrap()
-            .success());
-    }
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-qm", "init"]] {
-        assert!(Command::new("git")
-            .args(&args)
-            .current_dir(&repo_root)
-            .status()
-            .unwrap()
-            .success());
-    }
+    init_repo_with_commit(&repo_root, "main");
 
     let worktree = crate::worktree_root::worktree_root(&repo_root).join("issue-7239");
     std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-q", "-b", "feature/issue-7239"])
-        .arg(&worktree)
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = worktree.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "-q", "-b", "feature/issue-7239", wt_str]);
     std::fs::write(worktree.join(".loom-managed"), "test").unwrap();
 
     // A minimal cargo workspace inside the worktree whose build output is
@@ -636,7 +554,7 @@ fn cleanup_worktree_reclaims_a_redirected_cargo_target_dir() {
         return;
     }
 
-    let result = cleanup_worktree(&repo_root, &worktree, 7239, false, "test");
+    let result = cleanup_worktree(&repo_root, &worktree, 7239, &CleanOptions::default(), "test");
     assert_eq!(result, Ok(CleanupOutcome::Removed), "{result:?}");
     assert!(!worktree.exists(), "worktree should be gone");
     assert!(
@@ -658,27 +576,7 @@ fn cleanup_worktree_keeps_a_target_dir_a_live_worktree_still_shares() {
     let base = tmp.path().canonicalize().unwrap();
     let repo_root = base.join("repo");
     std::fs::create_dir_all(&repo_root).unwrap();
-    for args in [
-        vec!["init", "-q", "-b", "main"],
-        vec!["config", "user.email", "t@t"],
-        vec!["config", "user.name", "t"],
-    ] {
-        assert!(Command::new("git")
-            .args(&args)
-            .current_dir(&repo_root)
-            .status()
-            .unwrap()
-            .success());
-    }
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-qm", "init"]] {
-        assert!(Command::new("git")
-            .args(&args)
-            .current_dir(&repo_root)
-            .status()
-            .unwrap()
-            .success());
-    }
+    init_repo_with_commit(&repo_root, "main");
 
     // One shared target dir for the whole machine — the host-optimize
     // convention, and the case where an over-eager reclaim is data loss.
@@ -690,19 +588,18 @@ fn cleanup_worktree_keeps_a_target_dir_a_live_worktree_still_shares() {
     for issue in [7239u32, 7240] {
         let wt = crate::worktree_root::worktree_root(&repo_root).join(format!("issue-{issue}"));
         std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        assert!(Command::new("git")
-            .args([
+        let wt_str = wt.to_str().unwrap();
+        git(
+            &repo_root,
+            &[
                 "worktree",
                 "add",
                 "-q",
                 "-b",
-                &format!("feature/issue-{issue}")
-            ])
-            .arg(&wt)
-            .current_dir(&repo_root)
-            .status()
-            .unwrap()
-            .success());
+                &format!("feature/issue-{issue}"),
+                wt_str,
+            ],
+        );
         std::fs::write(wt.join(".loom-managed"), "test").unwrap();
         std::fs::create_dir_all(wt.join("src")).unwrap();
         std::fs::write(wt.join("src/lib.rs"), "").unwrap();
@@ -726,7 +623,7 @@ fn cleanup_worktree_keeps_a_target_dir_a_live_worktree_still_shares() {
         return;
     }
 
-    let result = cleanup_worktree(&repo_root, &made[0], 7239, false, "test");
+    let result = cleanup_worktree(&repo_root, &made[0], 7239, &CleanOptions::default(), "test");
     assert_eq!(result, Ok(CleanupOutcome::Removed), "{result:?}");
     assert!(!made[0].exists(), "the removed worktree should be gone");
     assert!(
@@ -748,17 +645,12 @@ fn cleanup_worktree_keeps_a_target_dir_a_live_worktree_still_shares() {
 fn cleanup_worktree_treats_missing_directory_as_already_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    git(&repo_root, &["init", "-q"]);
 
     let gone = crate::worktree_root::worktree_root(&repo_root).join("issue-4525");
     assert!(!gone.exists(), "fixture must not exist on disk");
 
-    let result = cleanup_worktree(&repo_root, &gone, 4525, false, "test");
+    let result = cleanup_worktree(&repo_root, &gone, 4525, &CleanOptions::default(), "test");
     assert_eq!(
         result,
         Ok(CleanupOutcome::AlreadyGone),
@@ -778,34 +670,18 @@ fn cleanup_worktree_treats_missing_directory_as_already_gone() {
 fn clean_worktrees_prunes_a_registration_whose_directory_is_already_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    git(&repo_root, &["init", "-q"]);
     // CI runners have no global git identity — set one explicitly or
     // `git commit` refuses with "Please tell me who you are."
     git(&repo_root, &["config", "user.email", "loom@example.com"]);
     git(&repo_root, &["config", "user.name", "Loom Test"]);
-    assert!(Command::new("git")
-        .args(["commit", "--allow-empty", "-q", "-m", "init"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    git(&repo_root, &["commit", "--allow-empty", "-q", "-m", "init"]);
 
     let worktrees_dir = crate::worktree_root::worktree_root(&repo_root);
     std::fs::create_dir_all(&worktrees_dir).unwrap();
     let wt_path = worktrees_dir.join("issue-777");
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-q"])
-        .arg(&wt_path)
-        .args(["-b", "wt-777-branch"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = wt_path.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "-q", wt_str, "-b", "wt-777-branch"]);
 
     // Removed by something other than `git worktree remove` (a manual
     // `rm -rf`, a reaper that deleted the directory without
@@ -814,15 +690,7 @@ fn clean_worktrees_prunes_a_registration_whose_directory_is_already_gone() {
     // invisible to `clean_worktrees`'s `read_dir`-based enumeration.
     std::fs::remove_dir_all(&wt_path).unwrap();
 
-    let list_before = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(&repo_root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let list_before = git(&repo_root, &["worktree", "list", "--porcelain"]);
     assert!(
         list_before.contains("issue-777"),
         "fixture must still be registered before the run: {list_before}"
@@ -832,15 +700,7 @@ fn clean_worktrees_prunes_a_registration_whose_directory_is_already_gone() {
     let opts = CleanOptions::default();
     clean_worktrees(&repo_root, &mut stats, &opts);
 
-    let list_after = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(&repo_root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let list_after = git(&repo_root, &["worktree", "list", "--porcelain"]);
     assert!(
         !list_after.contains("issue-777"),
         "stale registration should be pruned before enumeration, not left to rot: {list_after}"
@@ -888,7 +748,7 @@ fn cleanup_worktree_does_not_force_remove_on_other_errors() {
     std::fs::create_dir_all(&managed).unwrap();
     std::fs::write(managed.join(".loom-managed"), "test").unwrap();
 
-    let result = cleanup_worktree(&repo_root, &managed, 1000, false, "test");
+    let result = cleanup_worktree(&repo_root, &managed, 1000, &CleanOptions::default(), "test");
     assert!(result.is_err(), "non-orphan failure must propagate");
     assert!(managed.exists(), "directory must be left in place on a non-orphan failure");
 }
@@ -904,44 +764,11 @@ fn cleanup_worktree_does_not_force_remove_on_other_errors() {
 fn cleanup_pr_worktree_deletes_the_worktrees_own_checked_out_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    // A minimal commit so `git worktree add` has something to branch from.
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "."])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "init"
-        ])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    init_repo_with_commit(&repo_root, "main");
 
     let wt_path = crate::worktree_root::worktree_root(&repo_root).join("pr-777");
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-b", "some-external-fork-branch"])
-        .arg(&wt_path)
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = wt_path.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "-b", "some-external-fork-branch", wt_str]);
     std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
 
     // The merged PR's head SHA == the local branch tip: the #4100 safety
@@ -951,13 +778,8 @@ fn cleanup_pr_worktree_deletes_the_worktrees_own_checked_out_branch() {
     assert!(result.is_ok(), "{result:?}");
     assert!(!wt_path.exists());
 
-    let branches = Command::new("git")
-        .args(["branch", "--list", "some-external-fork-branch"])
-        .current_dir(&repo_root)
-        .output()
-        .unwrap();
     assert!(
-        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        git(&repo_root, &["branch", "--list", "some-external-fork-branch"]).is_empty(),
         "the PR worktree's own branch must be deleted, not left behind"
     );
 
@@ -993,48 +815,15 @@ fn cleanup_pr_worktree_deletes_the_worktrees_own_checked_out_branch() {
 fn classify_and_cleanup_pr_worktree_treat_a_detached_head_the_same_as_a_named_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "."])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "init"
-        ])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    init_repo_with_commit(&repo_root, "main");
 
     // Mirrors pr-worktree.sh's own creation shape: `git worktree add
     // --detach` at a commit, with NO subsequent branch switch — modeling
     // the collision case where `gh pr checkout --force` failed and left
     // the worktree parked on detached HEAD instead of the PR's branch.
     let wt_path = crate::worktree_root::worktree_root(&repo_root).join("pr-888");
-    assert!(Command::new("git")
-        .args(["worktree", "add", "--detach"])
-        .arg(&wt_path)
-        .arg("main")
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = wt_path.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "--detach", wt_str, "main"]);
     std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
 
     // Sanity-check the fixture actually reproduces detached HEAD (i.e.
@@ -1097,69 +886,18 @@ fn classify_and_cleanup_pr_worktree_treat_a_detached_head_the_same_as_a_named_br
 fn cleanup_pr_worktree_keeps_a_branch_whose_tip_is_not_the_merged_head() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "."])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "init"
-        ])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    init_repo_with_commit(&repo_root, "main");
 
     let wt_path = crate::worktree_root::worktree_root(&repo_root).join("pr-4242");
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-b", "contributor/feature"])
-        .arg(&wt_path)
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = wt_path.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "-b", "contributor/feature", wt_str]);
     std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
 
     // A local commit that was never pushed — the branch tip now differs
     // from whatever the forge merged.
     std::fs::write(wt_path.join("unpushed.txt"), "work nobody has a copy of").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "."])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "local only"
-        ])
-        .current_dir(&wt_path)
-        .status()
-        .unwrap()
-        .success());
+    git(&wt_path, &["add", "."]);
+    git(&wt_path, &["commit", "-q", "-m", "local only"]);
 
     let result = cleanup_pr_worktree(
         &repo_root,
@@ -1172,13 +910,9 @@ fn cleanup_pr_worktree_keeps_a_branch_whose_tip_is_not_the_merged_head() {
     assert!(result.is_ok(), "{result:?}");
     assert!(!wt_path.exists(), "the worktree itself is still reclaimed");
 
-    let branches = Command::new("git")
-        .args(["branch", "--list", "contributor/feature"])
-        .current_dir(&repo_root)
-        .output()
-        .unwrap();
     assert!(
-        String::from_utf8_lossy(&branches.stdout).contains("contributor/feature"),
+        git(&repo_root, &["branch", "--list", "contributor/feature"])
+            .contains("contributor/feature"),
         "a branch whose tip is not the merged head must survive — it is the only \
              reference to the unpushed commit"
     );
@@ -1221,12 +955,7 @@ fn branch_delete_mode_never_forces_without_a_matching_tip() {
 fn cleanup_pr_worktree_removes_untracked_orphan_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    git(&repo_root, &["init", "-q"]);
 
     let orphan = crate::worktree_root::worktree_root(&repo_root).join("pr-999");
     std::fs::create_dir_all(&orphan).unwrap();
@@ -1236,6 +965,26 @@ fn cleanup_pr_worktree_removes_untracked_orphan_directory() {
     let result = cleanup_pr_worktree(&repo_root, &orphan, 999, false, "test", None);
     assert!(result.is_ok(), "orphan removal should succeed: {result:?}");
     assert!(!orphan.exists(), "orphan directory should be gone");
+}
+
+/// Unlike `cleanup_worktree` (#5895), the `pr-<N>` path has no
+/// already-gone exemption: a directory that is missing on disk while git
+/// also has no record of it must surface as an error, not `Ok(())`.
+#[test]
+#[serial_test::serial]
+fn cleanup_pr_worktree_treats_a_missing_directory_as_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_root = tmp.path().canonicalize().unwrap();
+    git(&repo_root, &["init", "-q"]);
+
+    let gone = crate::worktree_root::worktree_root(&repo_root).join("pr-4525");
+    assert!(!gone.exists(), "fixture must not exist on disk");
+
+    let result = cleanup_pr_worktree(&repo_root, &gone, 4525, false, "test", None);
+    assert!(
+        result.is_err(),
+        "a missing directory must be an error for the pr path: {result:?}"
+    );
 }
 
 #[test]
@@ -1301,60 +1050,315 @@ fn integration_branches_are_never_deletion_candidates() {
 fn cleanup_pr_worktree_removes_the_worktree_but_spares_an_integration_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_root = tmp.path().canonicalize().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q", "-b", "primary"])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    std::fs::write(repo_root.join("README.md"), "x").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "."])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "init"
-        ])
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    init_repo_with_commit(&repo_root, "primary");
 
     // `develop` exists but is NOT the primary checkout's branch, so git's
     // own "checked out elsewhere" refusal would not save it.
     let wt_path = crate::worktree_root::worktree_root(&repo_root).join("pr-888");
-    assert!(Command::new("git")
-        .args(["worktree", "add", "-b", "develop"])
-        .arg(&wt_path)
-        .current_dir(&repo_root)
-        .status()
-        .unwrap()
-        .success());
+    let wt_str = wt_path.to_str().unwrap();
+    git(&repo_root, &["worktree", "add", "-b", "develop", wt_str]);
     std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
 
     let result = cleanup_pr_worktree(&repo_root, &wt_path, 888, false, "test", None);
     assert!(result.is_ok(), "{result:?}");
     assert!(!wt_path.exists(), "the worktree itself is still removed");
 
-    let branches = Command::new("git")
-        .args(["branch", "--list", "develop"])
-        .current_dir(&repo_root)
-        .output()
-        .unwrap();
     assert!(
-        String::from_utf8_lossy(&branches.stdout).contains("develop"),
+        git(&repo_root, &["branch", "--list", "develop"]).contains("develop"),
         "an integration branch must survive the pr-<N> worktree that held it"
     );
+}
+
+// --- stale 'initializing' worktree locks (#14878) ----------------------
+
+/// Shared #14878 fixture: a real repo with one linked worktree under the
+/// managed root. Real git, because the whole point is git's genuine
+/// lock/refusal behavior — a mock cannot regress when git's wording moves.
+fn repo_with_worktree(tmp: &tempfile::TempDir, wt_name: &str, detach: bool) -> (PathBuf, PathBuf) {
+    let repo_root = tmp.path().canonicalize().unwrap();
+    git(&repo_root, &["init", "-q", "-b", "main"]);
+    // CI runners have no global git identity — set one explicitly or
+    // `git commit` refuses with "Please tell me who you are."
+    git(&repo_root, &["config", "user.email", "loom@example.com"]);
+    git(&repo_root, &["config", "user.name", "Loom Test"]);
+    git(&repo_root, &["commit", "--allow-empty", "-qm", "init"]);
+
+    let wt_path = crate::worktree_root::worktree_root(&repo_root).join(wt_name);
+    std::fs::create_dir_all(wt_path.parent().unwrap()).unwrap();
+    let wt_str = wt_path.to_str().unwrap();
+    if detach {
+        git(&repo_root, &["worktree", "add", "-q", "--detach", wt_str, "main"]);
+    } else {
+        git(
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("feature/{wt_name}"),
+                wt_str,
+            ],
+        );
+    }
+    (repo_root, wt_path)
+}
+
+/// Write `reason` into the worktree's registered `locked` file (the exact
+/// file `git worktree add` writes its transient `initializing` marker into,
+/// and `git worktree lock --reason` writes operator holds into — trailing
+/// newline included), optionally backdating its mtime, and return the lock
+/// file's path.
+fn set_worktree_lock(wt_path: &Path, reason: &str, age: Option<Duration>) -> PathBuf {
+    let git_dir = std::fs::read_to_string(wt_path.join(".git"))
+        .unwrap()
+        .trim()
+        .strip_prefix("gitdir:")
+        .unwrap()
+        .trim()
+        .to_string();
+    let lock_file = PathBuf::from(git_dir).join("locked");
+    std::fs::write(&lock_file, reason).unwrap();
+    if let Some(age) = age {
+        std::fs::File::open(&lock_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+    lock_file
+}
+
+/// The #14878 grace-period boundary, pinned on the pure predicate so the
+/// edge is exact rather than racing a wall clock: at or below 24h the lock
+/// may still belong to a live add and must be preserved; strictly past it,
+/// it is crash debris.
+#[test]
+fn stale_initializing_lock_boundary_and_reason_predicates() {
+    let day = Duration::from_secs(STALE_INITIALIZING_LOCK_SECS);
+    assert!(!is_stale_initializing_lock("initializing", Some(day)));
+    assert!(!is_stale_initializing_lock("initializing", Some(day - Duration::from_secs(1))));
+    assert!(is_stale_initializing_lock("initializing", Some(day + Duration::from_secs(1))));
+    // A future-dated lock (clock skew) answers `None`: preserve.
+    assert!(!is_stale_initializing_lock("initializing", None));
+    // git writes `lock --reason` payloads with a trailing newline; the
+    // transient marker survives exactly that trim — nothing looser.
+    assert!(is_stale_initializing_lock("initializing\n", Some(2 * day)));
+    assert!(!is_stale_initializing_lock("", Some(2 * day)));
+    assert!(!is_stale_initializing_lock("initializing now", Some(2 * day)));
+    assert!(!is_stale_initializing_lock("operator hold", Some(2 * day)));
+}
+
+#[test]
+fn locked_worktree_error_recognizes_gits_message() {
+    // git 2.43's full refusal, hint line included — `run_checked` hands
+    // back the whole trimmed stderr.
+    assert!(is_locked_worktree_error(
+        "fatal: cannot remove a locked working tree, lock reason: initializing\nuse \
+         'remove -f -f' to override or unlock first"
+    ));
+    assert!(is_locked_worktree_error("FATAL: CANNOT REMOVE A LOCKED WORKING TREE"));
+    assert!(!is_locked_worktree_error(
+        "fatal: '/repo/.loom/worktrees/issue-42' is not a working tree"
+    ));
+    assert!(!is_locked_worktree_error("Permission denied (os error 13)"));
+    assert!(!is_locked_worktree_error(""));
+}
+
+/// AC1 (issue path): an otherwise-eligible `issue-N` worktree locked with
+/// git's transient `initializing` marker, aged well past the grace period,
+/// is unlocked and removed — the directory AND the git registration are
+/// both gone afterwards.
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_recovers_a_stale_initializing_locked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14878", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    set_worktree_lock(&wt_path, "initializing", Some(Duration::from_secs(48 * 60 * 60)));
+
+    let result = cleanup_worktree(&repo_root, &wt_path, 14878, &CleanOptions::default(), "test");
+    assert_eq!(result, Ok(CleanupOutcome::Removed), "{result:?}");
+    assert!(!wt_path.exists(), "worktree directory should be gone");
+    let list = git(&repo_root, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !list.contains("issue-14878"),
+        "git registration should be gone with the worktree: {list}"
+    );
+}
+
+/// AC1 (registration id ≠ directory basename): git does not derive the
+/// admin-dir id from the worktree's basename, so recovery must resolve the
+/// registered git dir through the worktree's `.git` pointer — never
+/// construct it from the name. The fixture renames the admin dir after the
+/// add, exactly the shape a colliding re-add leaves behind.
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_recovers_a_lock_registered_under_a_different_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14880", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+
+    let pointer = std::fs::read_to_string(wt_path.join(".git")).unwrap();
+    let registered = pointer.trim().strip_prefix("gitdir:").unwrap().trim();
+    let renamed = PathBuf::from(registered).with_file_name("leftover-slot-from-a-collision");
+    std::fs::rename(registered, &renamed).unwrap();
+    std::fs::write(wt_path.join(".git"), format!("gitdir: {}\n", renamed.display())).unwrap();
+    set_worktree_lock(&wt_path, "initializing", Some(Duration::from_secs(48 * 60 * 60)));
+
+    let result = cleanup_worktree(&repo_root, &wt_path, 14880, &CleanOptions::default(), "test");
+    assert_eq!(result, Ok(CleanupOutcome::Removed), "{result:?}");
+    assert!(!wt_path.exists(), "worktree directory should be gone");
+    assert!(!renamed.exists(), "renamed git registration should be gone");
+}
+
+/// AC1 (reaper path): a detached-HEAD `pr-N` review worktree — the exact
+/// `pr-10593` shape from the issue — is recovered the same way through
+/// `cleanup_pr_worktree`.
+#[test]
+#[serial_test::serial]
+fn cleanup_pr_worktree_recovers_a_stale_initializing_locked_detached_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "pr-10593", true);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    set_worktree_lock(&wt_path, "initializing", Some(Duration::from_secs(30 * 60 * 60)));
+
+    let result = cleanup_pr_worktree(&repo_root, &wt_path, 10593, false, "test", None);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!wt_path.exists(), "detached-HEAD pr-N worktree should be gone");
+    let list = git(&repo_root, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !list.contains("pr-10593"),
+        "git registration should be gone with the worktree: {list}"
+    );
+}
+
+/// AC2: a fresh `initializing` lock may still belong to a live add — the
+/// worktree, the lock, and git's refusal all stay exactly as they were.
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_preserves_a_fresh_initializing_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14881", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    let lock_file = set_worktree_lock(&wt_path, "initializing", None);
+
+    let result = cleanup_worktree(&repo_root, &wt_path, 14881, &CleanOptions::default(), "test");
+    let cause = result.expect_err("a fresh lock must still refuse removal");
+    assert!(
+        cause.contains("cannot remove a locked working tree"),
+        "the original git refusal must propagate untouched: {cause}"
+    );
+    assert!(wt_path.exists(), "worktree must be preserved");
+    assert_eq!(
+        std::fs::read_to_string(&lock_file).unwrap(),
+        "initializing",
+        "the lock itself must be preserved"
+    );
+}
+
+/// AC2: a future-dated lock (clock skew) has no verifiable age — it must be
+/// preserved exactly like a fresh one, never treated as "infinitely old".
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_preserves_a_future_dated_initializing_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14885", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    let lock_file = set_worktree_lock(&wt_path, "initializing", None);
+    std::fs::File::open(&lock_file)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(60 * 60))
+        .unwrap();
+
+    let result = cleanup_worktree(&repo_root, &wt_path, 14885, &CleanOptions::default(), "test");
+    assert!(
+        result
+            .expect_err("a future-dated lock must refuse removal")
+            .contains("cannot remove a locked working tree"),
+        "the original git refusal must propagate untouched"
+    );
+    assert!(wt_path.exists(), "worktree must be preserved");
+    assert!(lock_file.is_file(), "the lock itself must be preserved");
+}
+
+/// AC2: an operator hold — however old — is never crash debris. Git accepts
+/// `initializing` as a user-supplied reason too, so only reason AND age
+/// together can qualify a lock for recovery.
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_preserves_an_operator_lock_regardless_of_age() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14882", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    // `git worktree lock --reason` writes the hold with a trailing newline.
+    let lock_file =
+        set_worktree_lock(&wt_path, "operator hold\n", Some(Duration::from_secs(72 * 60 * 60)));
+
+    let result = cleanup_worktree(&repo_root, &wt_path, 14882, &CleanOptions::default(), "test");
+    let cause = result.expect_err("an operator lock must refuse removal");
+    assert!(
+        cause.contains("cannot remove a locked working tree"),
+        "the original git refusal must propagate untouched: {cause}"
+    );
+    assert!(wt_path.exists(), "worktree must be preserved");
+    assert_eq!(
+        std::fs::read_to_string(&lock_file).unwrap(),
+        "operator hold\n",
+        "the operator's lock must be preserved verbatim"
+    );
+}
+
+/// AC3: dry-run never unlocks — a stale lock is left intact for the real
+/// run to act on.
+#[test]
+#[serial_test::serial]
+fn cleanup_worktree_dry_run_leaves_a_stale_initializing_lock_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14883", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    let lock_file =
+        set_worktree_lock(&wt_path, "initializing", Some(Duration::from_secs(48 * 60 * 60)));
+
+    let result = cleanup_worktree(
+        &repo_root,
+        &wt_path,
+        14883,
+        &CleanOptions {
+            dry_run: true,
+            ..CleanOptions::default()
+        },
+        "test",
+    );
+    assert_eq!(result, Ok(CleanupOutcome::Removed), "{result:?}");
+    assert!(wt_path.exists(), "dry-run must not remove anything");
+    assert!(
+        lock_file.is_file(),
+        "dry-run must not unlock — the lock survives for the real run"
+    );
+}
+
+/// AC3: a skip from the existing eligibility checks (here: the in-use gate,
+/// which fires before any forge probe) leaves a worktree carrying a stale
+/// `initializing` lock completely untouched — recovery only ever runs once
+/// removal has already been decided.
+#[test]
+#[serial_test::serial]
+fn clean_worktrees_preserves_a_stale_lock_when_the_classifier_skips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_root, wt_path) = repo_with_worktree(&tmp, "issue-14884", false);
+    std::fs::write(wt_path.join(".loom-managed"), "test").unwrap();
+    std::fs::write(wt_path.join(".loom-in-use"), r#"{"shepherd_task_id": "test", "pid": 12345}"#)
+        .unwrap();
+    let lock_file =
+        set_worktree_lock(&wt_path, "initializing", Some(Duration::from_secs(48 * 60 * 60)));
+
+    let mut stats = CleanupStats::default();
+    clean_worktrees(&repo_root, &mut stats, &CleanOptions::default());
+
+    assert!(wt_path.exists(), "a skipped worktree must be preserved");
+    assert!(lock_file.is_file(), "a skipped worktree's lock must be preserved");
+    assert_eq!(stats.skipped_in_use, 1, "the in-use gate is what skipped it");
+    assert_eq!(stats.errors, 0, "no removal was attempted, so no error");
 }
 
 // --- tmux cleanup safety gates (#4890) -------------------------------
@@ -1736,8 +1740,10 @@ fn logs_fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Run [`clean_log_files_with`] with a clock advanced by `age_hours`, a
-/// retention window of `retention_days`, and the given live-issue /
-/// checkpoint fixtures — mirrors `run_transients` above.
+/// retention window of `retention_days`, the given live-issue /
+/// checkpoint fixtures, and the step-log archive gate
+/// (`LOOM_STEP_LOG_REQUIRE_ARCHIVE`) set to `step_gate` — mirrors
+/// `run_transients` above.
 fn run_log_retention(
     repo_root: &Path,
     dry_run: bool,
@@ -1745,6 +1751,7 @@ fn run_log_retention(
     retention_days: u64,
     live: &[u32],
     checkpointed: &[u32],
+    step_gate: bool,
 ) -> CleanupStats {
     let mut stats = CleanupStats::default();
     let live_issues: std::collections::HashSet<u32> = live.iter().copied().collect();
@@ -1755,6 +1762,7 @@ fn run_log_retention(
         retention: Duration::from_secs(retention_days * 24 * HOUR),
         live_issues: &live_issues,
         checkpoint_exists: &checkpoint_exists,
+        step_log_retention: step_gate,
     };
     clean_log_files_with(repo_root, &mut stats, dry_run, &env);
     stats
@@ -1763,7 +1771,7 @@ fn run_log_retention(
 #[test]
 fn log_retention_missing_dir_is_a_noop() {
     let dir = tempfile::tempdir().unwrap();
-    let stats = run_log_retention(dir.path(), false, 1000, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), false, 1000, 30, &[], &[], false);
     assert_eq!(stats.cleaned_log_files, 0);
     assert_eq!(stats.errors, 0);
 }
@@ -1773,7 +1781,7 @@ fn log_retention_prunes_stale_issue_log_past_threshold() {
     let (dir, logs) = logs_fixture();
     let stale = logs.join("sweep-issue-1111.log");
     std::fs::write(&stale, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[], false);
     assert!(!stale.exists());
     assert_eq!(stats.cleaned_log_files, 1);
 }
@@ -1783,7 +1791,7 @@ fn log_retention_keeps_young_issue_log() {
     let (dir, logs) = logs_fixture();
     let young = logs.join("sweep-issue-2222.log");
     std::fs::write(&young, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 1, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), false, 1, 30, &[], &[], false);
     assert!(young.exists(), "mtime guard must spare a young log");
     assert_eq!(stats.cleaned_log_files, 0);
     assert_eq!(stats.kept_log_files, 1);
@@ -1794,7 +1802,7 @@ fn log_retention_keeps_live_sweep_log_regardless_of_age() {
     let (dir, logs) = logs_fixture();
     let live = logs.join("sweep-issue-3333.log");
     std::fs::write(&live, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[3333], &[]);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[3333], &[], false);
     assert!(live.exists(), "a live sweep's log must never be pruned");
     assert_eq!(stats.cleaned_log_files, 0);
     assert_eq!(stats.kept_log_files, 1);
@@ -1805,7 +1813,7 @@ fn log_retention_keeps_checkpointed_log_regardless_of_age() {
     let (dir, logs) = logs_fixture();
     let checkpointed = logs.join("loom-daemon-sweep-issue-4444-1785379543.log");
     std::fs::write(&checkpointed, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[4444]);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[4444], false);
     assert!(checkpointed.exists(), "a resumable checkpoint's log must never be pruned");
     assert_eq!(stats.cleaned_log_files, 0);
     assert_eq!(stats.kept_log_files, 1);
@@ -1816,7 +1824,7 @@ fn log_retention_never_touches_singleton_logs_regardless_of_age() {
     let (dir, logs) = logs_fixture();
     let role_log = logs.join("role-judge.log");
     std::fs::write(&role_log, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[], false);
     assert!(role_log.exists(), "singleton/accumulator logs are out of scope for this pass");
     assert_eq!(stats.cleaned_log_files, 0);
     assert_eq!(stats.kept_log_files, 0);
@@ -1829,7 +1837,7 @@ fn log_retention_never_recurses_into_subdirectories() {
     std::fs::create_dir_all(&dated).unwrap();
     let nested = dated.join("issue-5555-shepherd.log");
     std::fs::write(&nested, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[], false);
     assert!(nested.exists(), "dated archive subdirectories belong to archive-logs.sh");
     assert_eq!(stats.cleaned_log_files, 0);
 }
@@ -1839,9 +1847,263 @@ fn log_retention_dry_run_lists_without_deleting() {
     let (dir, logs) = logs_fixture();
     let stale = logs.join("sweep-issue-6666.log");
     std::fs::write(&stale, "log\n").unwrap();
-    let stats = run_log_retention(dir.path(), true, 31 * 24, 30, &[], &[]);
+    let stats = run_log_retention(dir.path(), true, 31 * 24, 30, &[], &[], false);
     assert!(stale.exists(), "--dry-run must never delete");
     assert_eq!(stats.cleaned_log_files, 1);
+}
+
+// --- step-log archive-gated retention (#14177) ------------------------
+
+/// A step log whose last dispatch attempt ended with its terminal outcome
+/// line — the completed shape the gate requires.
+const COMPLETED_STEP_LOG: &str = "==== loom-daemon dispatch: 2026-11-01T00:00:00Z \
+sweep_id=step-builder-777-1 item=777 step=builder ====\nsession output\n\
+LOOM_STEP_OUTCOME role=builder target=777 class=verdict reason=pr_opened\n";
+
+/// A step log whose last dispatch was re-issued and has not ended yet: the
+/// earlier attempt's outcome line must NOT read as completed.
+const REISSUED_STEP_LOG: &str = "==== loom-daemon dispatch: 2026-11-01T00:00:00Z \
+sweep_id=step-builder-777-1 item=777 step=builder ====\n\
+LOOM_STEP_OUTCOME role=builder target=777 class=verdict reason=pr_opened\n\
+==== loom-daemon dispatch: 2026-11-02T00:00:00Z \
+sweep_id=step-builder-777-2 item=777 step=builder ====\nsession output so far\n";
+
+/// Write a step log (and optionally its `.archived` sidecar) for `item`,
+/// returning the log path.
+fn step_log_fixture(logs: &Path, role: &str, item: u32, contents: &str, archived: bool) -> PathBuf {
+    let log = logs.join(format!("step-{role}-{item}.log"));
+    std::fs::write(&log, contents).unwrap();
+    if archived {
+        std::fs::write(
+            log.with_file_name(format!("step-{role}-{item}.log.archived")),
+            "s3://bucket/key etag\n",
+        )
+        .unwrap();
+    }
+    log
+}
+
+/// Set a path's atime/mtime to `now - back_secs`. `std::fs` has no stable
+/// mtime setter and `filetime` is not a dependency, so this uses
+/// `libc::utimes` — the same approach as `target_dir_gc`'s fixture. The
+/// step-log gate compares sidecar vs. log mtimes (#14228), so those fixtures
+/// set them explicitly instead of relying on write order.
+fn set_mtime_age(path: &Path, back_secs: i64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let now_secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let tv = libc::timeval {
+        tv_sec: (now_secs - back_secs) as libc::time_t,
+        tv_usec: 0,
+    };
+    let times = [tv, tv];
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) };
+    assert_eq!(rc, 0, "utimes failed for {}", path.display());
+}
+
+#[test]
+fn step_log_file_item_parses_known_role_names_only() {
+    for role in [
+        "curator",
+        "champion_promote",
+        "builder",
+        "judge",
+        "doctor",
+        "champion_merge",
+    ] {
+        assert_eq!(step_log_file_item(&format!("step-{role}-14177.log")), Some(14177));
+    }
+    // Unknown role, non-numeric item, missing prefix/suffix: never candidates.
+    assert_eq!(step_log_file_item("step-auditor-5.log"), None);
+    assert_eq!(step_log_file_item("step-builder-x.log"), None);
+    assert_eq!(step_log_file_item("builder-5.log"), None);
+    assert_eq!(step_log_file_item("step-builder-5.log.1"), None);
+    // A sidecar is never a log candidate, and the issue-log parser never
+    // claims a step-log name (disjoint passes, no shared filename).
+    assert_eq!(step_log_file_item("step-builder-5.log.archived"), None);
+    assert_eq!(log_file_issue_number("step-builder-6655.log"), None);
+}
+
+#[test]
+fn step_log_completed_reads_only_the_last_dispatch_region() {
+    let (_dir, logs) = logs_fixture();
+    let completed = step_log_fixture(&logs, "builder", 1, COMPLETED_STEP_LOG, false);
+    assert!(step_log_completed(&completed), "header + outcome line = completed");
+
+    let reissued = step_log_fixture(&logs, "builder", 2, REISSUED_STEP_LOG, false);
+    assert!(
+        !step_log_completed(&reissued),
+        "a re-dispatched attempt's log is live, whatever older attempts wrote"
+    );
+
+    let header_only = step_log_fixture(
+        &logs,
+        "builder",
+        3,
+        "==== loom-daemon dispatch: 2026-11-01T00:00:00Z sweep_id=s item=3 step=builder ====\n",
+        false,
+    );
+    assert!(!step_log_completed(&header_only), "no outcome line = keep");
+
+    let no_header = step_log_fixture(
+        &logs,
+        "builder",
+        4,
+        "LOOM_STEP_OUTCOME role=builder target=4 class=noop\n",
+        false,
+    );
+    assert!(!step_log_completed(&no_header), "no dispatch header = ambiguous = keep");
+
+    assert!(
+        !step_log_completed(&logs.join("step-builder-5.log")),
+        "an unreadable log is never completed"
+    );
+}
+
+/// AC: with `LOOM_STEP_LOG_REQUIRE_ARCHIVE` unset, step logs are never
+/// touched — the pass is byte-for-byte today's behavior, not even counted.
+#[test]
+fn step_log_retention_is_inert_without_the_env_gate() {
+    let (dir, logs) = logs_fixture();
+    let ancient = step_log_fixture(&logs, "builder", 777, COMPLETED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[], false);
+    assert!(ancient.exists(), "no env gate: step logs are never deleted");
+    assert!(
+        ancient
+            .with_file_name("step-builder-777.log.archived")
+            .exists(),
+        "no env gate: sidecars are never deleted either"
+    );
+    assert_eq!(stats.cleaned_log_files, 0);
+    assert_eq!(stats.kept_log_files, 0);
+}
+
+/// AC: gated on, old, completed, archived — deleted, sidecar removed with it.
+/// Sidecar and log mtimes are set explicitly **equal** (#14228): the gate
+/// deletes when the sidecar is at least as new as the log, and fixtures must
+/// not lean on write order now that ordering matters.
+#[test]
+fn step_log_retention_deletes_old_completed_archived_log_and_sidecar() {
+    let (dir, logs) = logs_fixture();
+    let stale = step_log_fixture(&logs, "builder", 777, COMPLETED_STEP_LOG, true);
+    let sidecar = stale.with_file_name("step-builder-777.log.archived");
+    set_mtime_age(&stale, 50 * 86_400);
+    set_mtime_age(&sidecar, 50 * 86_400);
+    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[], true);
+    assert!(!stale.exists());
+    assert!(!sidecar.exists());
+    assert_eq!(stats.cleaned_log_files, 1);
+}
+
+/// AC #14228: the sidecar is a point-in-time proof on an append-only file.
+/// The log was archived, then a re-dispatch appended to the same
+/// deterministic path — the sidecar is older than the log, so the appended
+/// tail (including the last attempt's outcome line) was never archived.
+/// Kept; the sidecar is left in place.
+#[test]
+fn step_log_retention_keeps_log_appended_after_its_sidecar() {
+    let (dir, logs) = logs_fixture();
+    let log = step_log_fixture(&logs, "builder", 777, COMPLETED_STEP_LOG, true);
+    let sidecar = log.with_file_name("step-builder-777.log.archived");
+    // Archived 50 days ago; the re-dispatch appended 10 days later (40 days
+    // ago). The log is past retention either way — the mtime comparison is
+    // what keeps it.
+    set_mtime_age(&sidecar, 50 * 86_400);
+    set_mtime_age(&log, 40 * 86_400);
+    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[], true);
+    assert!(log.exists(), "a log appended after its sidecar has an unarchived tail");
+    assert!(sidecar.exists(), "the sidecar is left in place with the kept log");
+    assert_eq!(stats.cleaned_log_files, 0);
+    assert_eq!(stats.kept_log_files, 1);
+}
+
+/// AC #14228: a sidecar **newer** than the log (the preserver re-archived
+/// after a late append) still deletes — the append was archived too.
+#[test]
+fn step_log_retention_deletes_when_sidecar_is_newer_than_log() {
+    let (dir, logs) = logs_fixture();
+    let log = step_log_fixture(&logs, "builder", 778, COMPLETED_STEP_LOG, true);
+    let sidecar = log.with_file_name("step-builder-778.log.archived");
+    set_mtime_age(&log, 50 * 86_400);
+    set_mtime_age(&sidecar, 40 * 86_400);
+    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[], true);
+    assert!(!log.exists());
+    assert!(!sidecar.exists());
+    assert_eq!(stats.cleaned_log_files, 1);
+}
+
+/// AC: gated on but unmarked — kept. Also young — kept.
+#[test]
+fn step_log_retention_keeps_unarchived_and_young_logs() {
+    let (dir, logs) = logs_fixture();
+    let unmarked = step_log_fixture(&logs, "builder", 1, COMPLETED_STEP_LOG, false);
+    let young = step_log_fixture(&logs, "builder", 2, COMPLETED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), false, 1, 30, &[], &[], true);
+    assert!(unmarked.exists(), "an unmarked completed log is never deleted");
+    assert!(young.exists(), "a log inside the retention window is never deleted");
+    assert!(young.with_file_name("step-builder-2.log.archived").exists());
+    assert_eq!(stats.cleaned_log_files, 0);
+    assert_eq!(stats.kept_log_files, 2);
+}
+
+/// AC: gated on, archived, but no terminal outcome line (active/ambiguous)
+/// — kept.
+#[test]
+fn step_log_retention_keeps_log_without_terminal_outcome() {
+    let (dir, logs) = logs_fixture();
+    let active = step_log_fixture(&logs, "builder", 3, REISSUED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[], &[], true);
+    assert!(active.exists(), "a step log whose last attempt has no outcome line is live");
+    assert_eq!(stats.cleaned_log_files, 0);
+    assert_eq!(stats.kept_log_files, 1);
+}
+
+/// AC: live item or sweep-checkpointed item — kept regardless of the
+/// sidecar.
+#[test]
+fn step_log_retention_keeps_live_and_checkpointed_items_regardless_of_sidecar() {
+    let (dir, logs) = logs_fixture();
+    let live = step_log_fixture(&logs, "judge", 4001, COMPLETED_STEP_LOG, true);
+    let checkpointed = step_log_fixture(&logs, "doctor", 4002, COMPLETED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), false, 1000 * 24, 30, &[4001], &[4002], true);
+    assert!(live.exists(), "a live item's step log is never deleted");
+    assert!(checkpointed.exists(), "a checkpointed item's step log is never deleted");
+    assert_eq!(stats.cleaned_log_files, 0);
+    assert_eq!(stats.kept_log_files, 2);
+}
+
+/// AC: `--dry-run` deletes nothing (log and sidecar both survive) and
+/// reports the same decision.
+#[test]
+fn step_log_retention_dry_run_deletes_nothing() {
+    let (dir, logs) = logs_fixture();
+    let stale = step_log_fixture(&logs, "builder", 777, COMPLETED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), true, 31 * 24, 30, &[], &[], true);
+    assert!(stale.exists(), "--dry-run must never delete");
+    assert!(stale
+        .with_file_name("step-builder-777.log.archived")
+        .exists());
+    assert_eq!(stats.cleaned_log_files, 1, "dry-run still reports the decision");
+}
+
+/// An issue log and a step log for the same number coexist; the step
+/// branch's decision never bleeds into the issue branch (both deleted here
+/// under their own rules).
+#[test]
+fn step_log_retention_coexists_with_issue_log_for_same_number() {
+    let (dir, logs) = logs_fixture();
+    let issue_log = logs.join("sweep-issue-5000.log");
+    std::fs::write(&issue_log, "log\n").unwrap();
+    let step_log = step_log_fixture(&logs, "builder", 5000, COMPLETED_STEP_LOG, true);
+    let stats = run_log_retention(dir.path(), false, 31 * 24, 30, &[], &[], true);
+    assert!(!issue_log.exists(), "issue-log rules still apply unchanged");
+    assert!(!step_log.exists(), "step-log rules apply independently");
+    assert_eq!(stats.cleaned_log_files, 2);
 }
 
 // --- actionable error reporting (#4877) ------------------------------
@@ -1938,17 +2200,10 @@ fn retained_prefix_matches_backup_and_preserve() {
 }
 
 fn local_branch_names(repo_root: &Path) -> Vec<String> {
-    String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["branch", "--format=%(refname:short)"])
-            .current_dir(repo_root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .lines()
-    .map(str::to_string)
-    .collect()
+    git(repo_root, &["branch", "--format=%(refname:short)"])
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Regression lock for issue #5737's own repro + suggested AC: a
@@ -2098,6 +2353,248 @@ fn safe_force_overrides_retain_prefix_gate() {
     assert_eq!(stats.cleaned_branches, 1);
 }
 
+/// Full-ref existence probe for the #14876 regressions: asserts against
+/// fully qualified refs (via `git show-ref --verify`), never short names —
+/// short names are exactly what PR-fetch residue corrupts. Returns the
+/// `<sha> <ref>` line, or `None` when the ref is gone.
+fn ref_or_none(dir: &Path, full_ref: &str) -> Option<String> {
+    let out = git_out(dir, &["show-ref", "--verify", full_ref]);
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// #14876 AC1: with PR-fetch residue (`refs/pr344` + `refs/remotes/pr344`
+/// at the same tip) shadowing the branch name, `--safe` cleanup must delete
+/// the eligible local branch by its true name, preserve both residue refs at
+/// their original SHA, record no error — and a second run must be a clean
+/// no-op (the pre-fix pass re-failed the same mis-prefixed delete forever).
+#[test]
+fn safe_branch_cleanup_deletes_branch_shadowed_by_residue_and_stays_idempotent() {
+    let origin_dir = tempfile::tempdir().unwrap();
+    git(origin_dir.path(), &["init", "-q", "--bare"]);
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_root = repo_dir.path();
+    git(repo_root, &["init", "-q", "--initial-branch=main"]);
+    git(repo_root, &["config", "user.email", "loom@example.com"]);
+    git(repo_root, &["config", "user.name", "Loom Test"]);
+    git(repo_root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        repo_root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+    git(repo_root, &["push", "-q", "origin", "main"]);
+
+    let seed = git(repo_root, &["rev-parse", "HEAD"]);
+    git(repo_root, &["branch", "pr344"]);
+    git(repo_root, &["update-ref", "refs/pr344", &seed]);
+    git(repo_root, &["update-ref", "refs/remotes/pr344", &seed]);
+
+    let opts = CleanOptions {
+        safe: true,
+        ..CleanOptions::default()
+    };
+    let mut stats = CleanupStats::default();
+    clean_branches(repo_root, &mut stats, &opts);
+
+    assert_eq!(stats.cleaned_branches, 1, "the shadowed branch is deletable: {stats:?}");
+    assert_eq!(stats.errors, 0, "no mis-prefixed `git branch -D` failure: {stats:?}");
+    assert_eq!(
+        ref_or_none(repo_root, "refs/heads/pr344"),
+        None,
+        "the eligible local branch must be gone"
+    );
+    assert_eq!(
+        ref_or_none(repo_root, "refs/pr344"),
+        Some(format!("{seed} refs/pr344")),
+        "residue ref must be preserved at its original SHA"
+    );
+    assert_eq!(
+        ref_or_none(repo_root, "refs/remotes/pr344"),
+        Some(format!("{seed} refs/remotes/pr344")),
+        "residue remote ref must be preserved at its original SHA"
+    );
+
+    let mut stats = CleanupStats::default();
+    clean_branches(repo_root, &mut stats, &opts);
+    assert_eq!(stats.cleaned_branches, 0, "second run deletes nothing: {stats:?}");
+    assert_eq!(stats.errors, 0, "second run stays clean: {stats:?}");
+    assert_eq!(
+        ref_or_none(repo_root, "refs/pr344"),
+        Some(format!("{seed} refs/pr344")),
+        "idempotent run must not touch the residue refs"
+    );
+}
+
+/// #14876 AC2: with the residue refs sitting at the PARENT of an unpushed
+/// local tip and no merged PR, `--safe` must keep `refs/heads/pr344` at that
+/// tip — the reachability probe evaluates the fully qualified ref, while a
+/// bare name resolves to the residue first and would authorize deleting the
+/// only copy of the work. The keep decision's diagnostic SHA must identify
+/// the LOCAL tip.
+#[test]
+fn safe_branch_cleanup_keeps_unpushed_tip_when_residue_sits_at_its_parent() {
+    let origin_dir = tempfile::tempdir().unwrap();
+    git(origin_dir.path(), &["init", "-q", "--bare"]);
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_root = repo_dir.path();
+    git(repo_root, &["init", "-q", "--initial-branch=main"]);
+    git(repo_root, &["config", "user.email", "loom@example.com"]);
+    git(repo_root, &["config", "user.name", "Loom Test"]);
+    git(repo_root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        repo_root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+    git(repo_root, &["push", "-q", "origin", "main"]);
+
+    let seed = git(repo_root, &["rev-parse", "HEAD"]);
+    git(repo_root, &["checkout", "-q", "-b", "pr344"]);
+    git(repo_root, &["commit", "-q", "--allow-empty", "-m", "local-only tip"]);
+    let tip = git(repo_root, &["rev-parse", "HEAD"]);
+    git(repo_root, &["checkout", "-q", "main"]);
+    git(repo_root, &["update-ref", "refs/pr344", &seed]);
+    git(repo_root, &["update-ref", "refs/remotes/pr344", &seed]);
+
+    let mut stats = CleanupStats::default();
+    let opts = CleanOptions {
+        safe: true,
+        ..CleanOptions::default()
+    };
+    clean_branches(repo_root, &mut stats, &opts);
+
+    assert_eq!(stats.kept_branches, 1, "unreachable work is kept: {stats:?}");
+    assert_eq!(stats.cleaned_branches, 0);
+    assert_eq!(stats.errors, 0);
+    assert_eq!(
+        ref_or_none(repo_root, "refs/heads/pr344"),
+        Some(format!("{tip} refs/heads/pr344")),
+        "the unpushed tip must survive --safe at its local commit"
+    );
+    assert_eq!(
+        branch_sha(repo_root, "refs/heads/pr344").as_deref(),
+        tip.get(..12),
+        "the diagnostic SHA must identify the local tip, not the residue parent"
+    );
+}
+
+/// #14876 AC3: a matching `refs/remotes/origin/pr344` keeps the branch out
+/// of the stale path entirely — even while the residue refs shadow its name.
+#[test]
+fn matching_origin_ref_keeps_a_shadowed_branch_out_of_the_stale_path() {
+    let origin_dir = tempfile::tempdir().unwrap();
+    git(origin_dir.path(), &["init", "-q", "--bare"]);
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_root = repo_dir.path();
+    git(repo_root, &["init", "-q", "--initial-branch=main"]);
+    git(repo_root, &["config", "user.email", "loom@example.com"]);
+    git(repo_root, &["config", "user.name", "Loom Test"]);
+    git(repo_root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        repo_root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+    git(repo_root, &["push", "-q", "origin", "main"]);
+
+    let seed = git(repo_root, &["rev-parse", "HEAD"]);
+    git(repo_root, &["branch", "pr344"]);
+    git(repo_root, &["push", "-q", "origin", "pr344"]);
+    git(repo_root, &["update-ref", "refs/pr344", &seed]);
+    git(repo_root, &["update-ref", "refs/remotes/pr344", &seed]);
+
+    let mut stats = CleanupStats::default();
+    let opts = CleanOptions {
+        safe: true,
+        ..CleanOptions::default()
+    };
+    clean_branches(repo_root, &mut stats, &opts);
+
+    assert_eq!(
+        stats.cleaned_branches, 0,
+        "a branch with a live origin counterpart never enters the stale path: {stats:?}"
+    );
+    assert_eq!(stats.kept_branches, 0);
+    assert_eq!(stats.errors, 0);
+    assert_eq!(
+        ref_or_none(repo_root, "refs/heads/pr344"),
+        Some(format!("{seed} refs/heads/pr344")),
+        "the branch must remain locally"
+    );
+}
+
+/// #14876: stripping `refs/heads/` exactly once must keep a branch literally
+/// named `heads/topic` addressable by that exact name. The `refs/topic`
+/// residue makes every short rendering of these two branches ambiguous
+/// (`git branch --format=%(refname:short)` yields non-names like
+/// `refs/heads/topic` / `heads/heads/topic`), so the pre-fix pass failed
+/// both deletes; the fixed enumeration deletes both by their true names.
+#[test]
+fn safe_branch_cleanup_handles_a_branch_literally_named_heads_topic() {
+    let origin_dir = tempfile::tempdir().unwrap();
+    git(origin_dir.path(), &["init", "-q", "--bare"]);
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_root = repo_dir.path();
+    git(repo_root, &["init", "-q", "--initial-branch=main"]);
+    git(repo_root, &["config", "user.email", "loom@example.com"]);
+    git(repo_root, &["config", "user.name", "Loom Test"]);
+    git(repo_root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        repo_root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin_dir.path().to_str().unwrap(),
+        ],
+    );
+    git(repo_root, &["push", "-q", "origin", "main"]);
+
+    let seed = git(repo_root, &["rev-parse", "HEAD"]);
+    git(repo_root, &["branch", "topic"]);
+    git(repo_root, &["branch", "heads/topic"]);
+    git(repo_root, &["update-ref", "refs/topic", &seed]);
+
+    let mut stats = CleanupStats::default();
+    let opts = CleanOptions {
+        safe: true,
+        ..CleanOptions::default()
+    };
+    clean_branches(repo_root, &mut stats, &opts);
+
+    assert_eq!(
+        stats.cleaned_branches, 2,
+        "both same-tip branches are deletable by their true names: {stats:?}"
+    );
+    assert_eq!(stats.errors, 0);
+    assert_eq!(ref_or_none(repo_root, "refs/heads/topic"), None);
+    assert_eq!(ref_or_none(repo_root, "refs/heads/heads/topic"), None);
+    assert_eq!(
+        ref_or_none(repo_root, "refs/topic"),
+        Some(format!("{seed} refs/topic")),
+        "the residue ref itself is out of the branch pass's scope"
+    );
+}
+
 /// AC #3: deletion output must print the branch SHA (matching the
 /// worktree half's `HEAD=<sha> (recoverable via `git reflog`)` hint).
 #[test]
@@ -2182,18 +2679,97 @@ fn run_clean_returns_zero_when_no_errors_occurred() {
 fn clear_stale_locks_keeps_live_and_removes_dead() {
     let dir = tempfile::tempdir().unwrap();
     let locks = spawn_loop_locks_dir(dir.path());
-    std::fs::create_dir_all(locks.join("issue-1")).unwrap();
-    std::fs::create_dir_all(locks.join("issue-2")).unwrap();
-    std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
-    std::fs::write(
-        dir.path().join(".loom").join("spawn-loop-state.json"),
-        r#"{"running": [{"issue": 1, "pid": 1}]}"#,
-    )
-    .unwrap();
+    let write_owner = |issue: u32, owner_pid: u32| {
+        let lock = locks.join(format!("issue-{issue}"));
+        std::fs::create_dir_all(&lock).unwrap();
+        std::fs::write(
+            lock.join("owner.json"),
+            format!(r#"{{"issue":{issue},"owner_pid":{owner_pid},"sweep_id":"s-{issue}"}}"#),
+        )
+        .unwrap();
+    };
+    // Live owner: this test process itself. Must survive.
+    write_owner(1, std::process::id());
+    // Dead owner: a pid far outside any plausible live range. Must go.
+    write_owner(2, 2_147_483_640);
     let removed = clear_stale_spawn_loop_locks(dir.path(), false);
     assert_eq!(removed, 1);
     assert!(locks.join("issue-1").exists());
     assert!(!locks.join("issue-2").exists());
+}
+
+#[test]
+fn clear_stale_locks_removes_lock_without_live_owner_json() {
+    // A lock dir with no readable owner.json naming a live pid is stale —
+    // the real writer (`acquire_lock`) always stamps one.
+    let dir = tempfile::tempdir().unwrap();
+    let locks = spawn_loop_locks_dir(dir.path());
+    std::fs::create_dir_all(locks.join("issue-3")).unwrap();
+    let removed = clear_stale_spawn_loop_locks(dir.path(), false);
+    assert_eq!(removed, 1);
+    assert!(!locks.join("issue-3").exists());
+}
+
+/// Writes `owner.json` for `issue` naming `owner_pid` and the given
+/// `acquired_at` (RFC3339), the shape `SweepRegistry::acquire_lock` stamps.
+fn write_owner_with_acquired_at(locks: &Path, issue: u32, owner_pid: u32, acquired_at: &str) {
+    let lock = locks.join(format!("issue-{issue}"));
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::write(
+        lock.join("owner.json"),
+        format!(r#"{{"issue":{issue},"owner_pid":{owner_pid},"acquired_at":"{acquired_at}","sweep_id":"s-{issue}"}}"#),
+    )
+    .unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")] // needs /proc/<pid>/stat start times for the identity check
+fn clear_stale_locks_removes_lock_with_recycled_pid_owner() {
+    // #14056: the pid is LIVE (this test process), but the lock's
+    // `acquired_at` is a day old — the process currently wearing that pid
+    // number started long after the lock was acquired, the exact
+    // recycled-pid shape `pid_identity::pid_was_recycled` guards (#7935).
+    // Bare `pid_is_live_process` keeps such a lock on every pass forever;
+    // the identity-paired check must clear it, like `reconstruct` does.
+    let dir = tempfile::tempdir().unwrap();
+    let locks = spawn_loop_locks_dir(dir.path());
+    let acquired_at = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    write_owner_with_acquired_at(&locks, 4, std::process::id(), &acquired_at);
+    let removed = clear_stale_spawn_loop_locks(dir.path(), false);
+    assert_eq!(removed, 1);
+    assert!(!locks.join("issue-4").exists());
+}
+
+#[test]
+fn clear_stale_locks_keeps_live_owner_started_before_acquired_at() {
+    // The provisional `acquire_lock` shape: the dispatching daemon stamps
+    // its OWN pid at acquire time, so the owner process started *before*
+    // `acquired_at`. A future `acquired_at` is that relationship with the
+    // widest margin — the identity check must read the owner as the lock's
+    // own process and keep it (mid-flight locks survive cleanup passes).
+    let dir = tempfile::tempdir().unwrap();
+    let locks = spawn_loop_locks_dir(dir.path());
+    let acquired_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    write_owner_with_acquired_at(&locks, 5, std::process::id(), &acquired_at);
+    let removed = clear_stale_spawn_loop_locks(dir.path(), false);
+    assert_eq!(removed, 0);
+    assert!(locks.join("issue-5").exists());
+}
+
+#[test]
+fn clear_stale_locks_unparseable_acquired_at_degrades_to_bare_liveness() {
+    // A garbage `acquired_at` is "no opinion": the probe degrades to bare
+    // liveness (`owner_pid_alive_since` mirrors `reconstruct`), so a live
+    // owner still keeps its lock. Legacy locks stamped before the field
+    // existed (no `acquired_at` at all) take the same path via
+    // `#[serde(default)]` and are covered by
+    // `clear_stale_locks_keeps_live_and_removes_dead` above.
+    let dir = tempfile::tempdir().unwrap();
+    let locks = spawn_loop_locks_dir(dir.path());
+    write_owner_with_acquired_at(&locks, 6, std::process::id(), "not-a-timestamp");
+    let removed = clear_stale_spawn_loop_locks(dir.path(), false);
+    assert_eq!(removed, 0);
+    assert!(locks.join("issue-6").exists());
 }
 
 // --- quarantine_dirty_worktree (#6653) --------------------------------
@@ -2227,15 +2803,7 @@ fn quarantine_dirty_worktree_stashes_uncommitted_and_untracked_changes() {
     // The stash carries the load-bearing `loom-quarantine:` label so the
     // existing stash_retirement / quarantine_stash_status machinery can
     // find it.
-    let list = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["log", "-g", "--format=%gs", "refs/stash"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let list = git(dir.path(), &["log", "-g", "--format=%gs", "refs/stash"]);
     assert!(list.contains("loom-quarantine: issue=6653 reason=test"), "{list}");
 }
 

@@ -5,21 +5,19 @@
 //! `workspace_halted` row could previously say only "repo dispatch held
 //! (red main, gate, token pool or drain)" — never which one. This
 //! seam module owns the named-cause counterpart: a small closed vocabulary
-//! plus the per-root fold that computes it. It lives in its own file for the
-//! same file-size-ratchet reason `tick_report.rs` and `pool_preflight.rs`
-//! were split out of the frozen `work_finder.rs`.
+//! plus the per-root fold that computes it. It lives in its own file, as
+//! `tick_report.rs` and `pool_preflight.rs` were split out of `work_finder.rs`.
 //!
 //! The bool fold stays authoritative for *routing* (a root is held or it is
 //! not); the cause is the *attribution* layered on top. Deriving the bool as
 //! `cause.is_some()` keeps the two in lockstep by construction.
 //!
 //! `token_pool` and `preflight_advisory` are deliberately distinct values:
-//! `pool_preflight::preflight_held_per_root` folds the #7708 token-pool
-//! exhaustion hold and the #5030 claude-wrapper pre-flight advisory into one
-//! bool, and its cause-carrying counterpart
-//! ([`crate::work_finder::pool_preflight::preflight_held_causes_per_root`])
-//! splits them back out — an operator's remedy for a dead pool (add/wait for
-//! accounts) is different from a broken `.mcp.json` (fix the workspace).
+//! [`crate::work_finder::pool_preflight::preflight_held_causes_per_root`]
+//! folds the #7708 token-pool exhaustion hold and the #5030 claude-wrapper
+//! pre-flight advisory into one pass and splits them back out — an
+//! operator's remedy for a dead pool (add/wait for accounts) is different
+//! from a broken `.mcp.json` (fix the workspace).
 
 use std::path::PathBuf;
 
@@ -71,11 +69,15 @@ pub enum HaltCause {
     /// The root's draw weight is 0 (#11742): it is never drawn, so its ready
     /// issues wait. An operator's choice; clears when the weight is raised.
     WeightZero,
+    /// The root's checkout is a linked install whose link root, or the
+    /// version directory a committed link points at, is missing on this host
+    /// (#16408). Clears on the first workspace pass after the path exists.
+    LinkRootMissing,
 }
 
 impl HaltCause {
     /// Every halt cause, in [`Self::as_str`] wire-token order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::MainRed,
         Self::GatePending,
         Self::TokenPool,
@@ -87,6 +89,7 @@ impl HaltCause {
         Self::DaemonTooOld,
         Self::MaintainOnly,
         Self::WeightZero,
+        Self::LinkRootMissing,
     ];
 
     /// The cause whose [`Self::as_str`] is `raw`, or `None` when `raw` is not
@@ -117,6 +120,7 @@ impl HaltCause {
             Self::DaemonTooOld => "daemon_too_old",
             Self::MaintainOnly => "maintain_only",
             Self::WeightZero => "weight_zero",
+            Self::LinkRootMissing => "link_root_missing",
         }
     }
 }
@@ -138,8 +142,8 @@ pub fn held_summary(causes: &[Option<HaltCause>]) -> String {
     parts.join(", ")
 }
 
-/// The per-root cause fold — [`super::dispatch_held_per_root`]'s holds plus the
-/// pre-flight causes and the daemon-global `draining` term (#9017).
+/// Determine why each root is held using its health, gate and pre-flight state
+/// and the daemon-wide drain flag (#9017).
 ///
 /// `preflight_causes` is parallel to `roots`, as computed by
 /// [`crate::work_finder::pool_preflight::preflight_held_causes_per_root`];
@@ -208,8 +212,8 @@ fn main_red_or_billing(root: &std::path::Path) -> HaltCause {
 /// row naming its cause (#9017). `causes` is optional and parallel to the
 /// tick's `halted` slice; a missing entry (or a legacy no-cause caller passing
 /// `None`) records a cause-less row, byte-for-byte the pre-#9017 behaviour.
-/// Lives here rather than inline in the tick loop for the same file-size
-/// ratchet reason as the rest of this module.
+/// Lives here rather than inline in the tick loop, like the rest of this
+/// module.
 pub fn record_halted(
     rows: &mut Vec<TickQueueRow>,
     ready: &[WorkItem],

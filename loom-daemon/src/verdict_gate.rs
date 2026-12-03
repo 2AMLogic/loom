@@ -24,7 +24,14 @@
 //!   so two hosts can both pass the gate read before either writes. Each caller
 //!   re-reads the forge after its write and compares the opposite-verdict marker
 //!   count to what its gate saw; changes-requested deterministically wins, so
-//!   every interleaving converges on the same outcome.
+//!   every interleaving converges on the same outcome. A re-read that
+//!   **succeeds** without listing the caller's own comment is neither a failed
+//!   read nor a stable one: it is the forge's read-after-write lag (#15992),
+//!   answered as [`Reconciled::OwnNotVisible`] and re-read with a bounded
+//!   backoff by [`reconcile_until_visible`] before it is reported. A lag that
+//!   clears inside that backoff would otherwise look exactly like a first-read
+//!   listing, so the number of reads it took is rendered as a ` listed-after=N`
+//!   suffix on the quiet answers ([`Reconciled::render_after_reads`], #16004).
 //!
 //! - [`stale_read`] — before every approval (#12614, #12714). A trusted human
 //!   comment on the PR or a linked issue newer than the review's start, a
@@ -39,6 +46,8 @@
 //! The exact-head CI read (#10485) is deliberately NOT here: that gate reads
 //! check runs through `forge wait-checks`. This one only reads what the forge
 //! already says about the PR (comments and labels).
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -78,6 +87,23 @@ pub const EXIT_SUPERSEDED: i32 = 11;
 /// Exit code for a reconcile that found this caller's verdict a concurrent
 /// duplicate of an earlier identical one (its own comment is to be withdrawn).
 pub const EXIT_DUPLICATE: i32 = 12;
+
+/// How many times a reconcile reads the forge while the caller's own verdict
+/// comment is posted but not yet listed, the first read included (#15992).
+pub const OWN_VISIBILITY_ATTEMPTS: u32 = 6;
+
+/// The pause before each further read in that case. Long enough to outlast
+/// the forge's read-after-write lag (on PR #14046 a listing read 45 s after
+/// the post still lacked both just-posted verdicts; they showed up within
+/// ~105 s), short enough that the caller learns the answer soon after.
+pub const OWN_VISIBILITY_BACKOFF: Duration = Duration::from_secs(20);
+
+/// Hard cap on the total added wait those re-reads may cost a caller: the
+/// backoff times the re-reads, in the style of
+/// [`crate::forge_retry::MAX_ADDED_WAIT`]. Spent only when the comment never
+/// becomes visible; a read that lists it at once adds nothing.
+pub const OWN_VISIBILITY_MAX_ADDED_WAIT: Duration =
+    Duration::from_secs(OWN_VISIBILITY_BACKOFF.as_secs() * ((OWN_VISIBILITY_ATTEMPTS - 1) as u64));
 
 /// A `<!-- loom:verdict-sha ... -->` marker read back from a comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +262,12 @@ pub enum Reconciled {
     Duplicate(u64),
     /// The re-read failed. Never treated as stable.
     Unread,
+    /// The re-read **succeeded** but does not list this caller's own comment
+    /// (the carried nonce): the write was accepted, yet the forge's
+    /// read-after-write lag keeps it invisible (#15992). Not a failed read —
+    /// the caller knows its comment is posted — and never stable, because
+    /// arbitration is impossible until the comment shows up.
+    OwnNotVisible(String),
 }
 
 impl Reconciled {
@@ -257,7 +289,36 @@ impl Reconciled {
             Self::Unread => {
                 (format!("{RECONCILE_SENTINEL} UNREAD the PR's comments could not be re-read"), 1)
             }
+            // Same `UNREAD` token and exit code as a failed read, so a caller
+            // that only knows that shape still fails closed; the sub-token
+            // tells one that reads it the comment IS posted (#15992).
+            Self::OwnNotVisible(nonce) => (
+                format!(
+                    "{RECONCILE_SENTINEL} UNREAD OWN-NOT-VISIBLE nonce={nonce} the verdict comment \
+                     was posted but is not yet visible in a re-read that succeeded (read-after-write \
+                     lag); it was not a failed read"
+                ),
+                1,
+            ),
         }
+    }
+
+    /// [`Self::render`] for an answer that took `reads` listing reads to reach
+    /// (#16004). `reads > 1` means the caller's own comment was posted but a
+    /// re-read that succeeded did not list it until the `reads`-th read: the
+    /// forge's read-after-write lag, clearing inside [`reconcile_until_visible`]'s
+    /// wait — a case that otherwise leaves no trace, because the answer is a
+    /// plain `STABLE`. Only the two quiet answers ([`Self::Stable`],
+    /// [`Self::Prevails`]) carry ` listed-after=N`, so the wait constants can
+    /// be tuned on evidence; every other answer is loud already and stays
+    /// byte-identical, as does a first-read listing. The exit code never changes.
+    #[must_use]
+    pub fn render_after_reads(&self, reads: u32) -> (String, i32) {
+        let (line, code) = self.render();
+        if reads > 1 && matches!(self, Self::Stable | Self::Prevails(_)) {
+            return (format!("{line} listed-after={reads}"), code);
+        }
+        (line, code)
     }
 }
 
@@ -314,8 +375,10 @@ pub fn reconcile(
         .filter_map(|r| r.get("id").and_then(Value::as_u64))
         .min();
     let Some(own) = own else {
-        // Posted but not found in the re-read: arbitration is impossible.
-        return Reconciled::Unread;
+        // Posted but absent from a re-read that succeeded: the forge's
+        // read-after-write lag, not a failed read (#15992). Arbitration is
+        // impossible until the comment is visible, so never stable.
+        return Reconciled::OwnNotVisible(own_nonce.to_string());
     };
     let rival_first = marker_ids(comments, sha, verdict)
         .into_iter()
@@ -325,6 +388,46 @@ pub fn reconcile(
     } else {
         Reconciled::Stable
     }
+}
+
+/// [`reconcile`] against the forge until this caller's own comment is listed
+/// or the wait budget is spent (#15992).
+///
+/// `read` fetches the trusted comment listing (`None` when the read failed).
+/// It is called again, after [`OWN_VISIBILITY_BACKOFF`] (`sleep`), **only**
+/// while the previous read succeeded without listing `own_nonce`: the forge
+/// accepted the comment, but a listing read right after the write can still
+/// answer from state that has not caught up (PR #14046, 2026-11-29: 100 of
+/// 102 comments listed 45 s after the post, both just-posted verdicts among
+/// the missing). Reporting that as unread told the caller to re-run, and the
+/// re-run's dedupe read was equally blind, so it posted a second identical
+/// verdict. Every other outcome returns at once: a failed read stays
+/// [`Reconciled::Unread`] after the reader's own #14002 retry, unchanged.
+/// At most [`OWN_VISIBILITY_ATTEMPTS`] reads, never more than
+/// [`OWN_VISIBILITY_MAX_ADDED_WAIT`] of added wait. Returns the outcome and the
+/// 1-based number of the read that produced it (#16004): 1 unless a re-read
+/// was needed, which [`Reconciled::render_after_reads`] turns into the
+/// ` listed-after=N` suffix on a quiet answer.
+pub fn reconcile_until_visible(
+    verdict: VerdictKind,
+    sha: &str,
+    seen_opposite: usize,
+    seen_same_max_id: u64,
+    own_nonce: &str,
+    mut read: impl FnMut() -> Option<Vec<Value>>,
+    mut sleep: impl FnMut(Duration),
+) -> (Reconciled, u32) {
+    let arbitrate = |comments: Option<&[Value]>| {
+        reconcile(verdict, sha, seen_opposite, seen_same_max_id, own_nonce, comments)
+    };
+    let mut outcome = arbitrate(read().as_deref());
+    let mut reads = 1;
+    while matches!(outcome, Reconciled::OwnNotVisible(_)) && reads < OWN_VISIBILITY_ATTEMPTS {
+        sleep(OWN_VISIBILITY_BACKOFF);
+        outcome = arbitrate(read().as_deref());
+        reads += 1;
+    }
+    (outcome, reads)
 }
 
 /// An issue the PR closes or references, as the gate re-read it (#12614).
@@ -407,15 +510,20 @@ pub fn body_sha(body: &str) -> String {
     hex::encode(Sha256::digest(body.trim_end_matches(['\n', '\r']).as_bytes()))
 }
 
-/// Whether `expected` is the hash of `body`: the canonical [`body_sha`], or that
-/// same trimmed body plus exactly one `\n`, which is what
-/// `gh api … --jq .body | sha256sum` yields (jq appends the newline).
+/// Whether `expected` is the hash of `body`, compared case-insensitively.
+/// Accepts: the canonical [`body_sha`] (trailing newlines trimmed); that
+/// trimmed body plus exactly one `\n`, which `gh api … --jq .body | sha256sum`
+/// yields when the body has no trailing newline; and (#13992) the raw
+/// untrimmed body, with or without that one `\n` — the forms the same command
+/// yields when the body itself already ends in a newline.
 fn body_sha_matches(expected: &str, body: &str) -> bool {
     use sha2::{Digest, Sha256};
     let expected = expected.trim();
     let trimmed = body.trim_end_matches(['\n', '\r']);
     expected.eq_ignore_ascii_case(&body_sha(body))
         || expected.eq_ignore_ascii_case(&hex::encode(Sha256::digest(format!("{trimmed}\n"))))
+        || expected.eq_ignore_ascii_case(&hex::encode(Sha256::digest(body.as_bytes())))
+        || expected.eq_ignore_ascii_case(&hex::encode(Sha256::digest(format!("{body}\n"))))
 }
 
 /// The issue numbers a PR body closes or contributes to (`Closes #N`,
@@ -568,8 +676,10 @@ pub fn stale_read(
             if !body_sha_matches(expected, body) {
                 why.push(format!(
                     "issue #{n}'s body changed since this review started (it no longer matches \
-                     the body you reviewed). The gate compares the sha256 of the issue body with \
-                     trailing newlines trimmed; recompute yours with: printf %s \"$(gh \
+                     the body you reviewed) — or the hash form is wrong: the gate accepts the \
+                     sha256 of the body you read, trailing newlines trimmed, and also the raw \
+                     body with or without one trailing newline. Recompute yours and retry in \
+                     this dispatch with: printf %s \"$(gh \
                      api repos/OWNER/REPO/issues/{n} --jq .body)\" | sha256sum | cut -d' ' -f1"
                 ));
             }

@@ -349,6 +349,164 @@ fn a_registered_fixture_is_admitted_only_with_write() {
     );
 }
 
+// ---- the per-owner writer route (#13929) -----------------------------------
+
+use crate::credential_preflight::GithubAppOutcome;
+
+/// A workspace whose config gives `covered` per-owner `writers[]` Apps, plus
+/// a managed checkout of a repo owned by `checkout_owner` and a fake `gh`
+/// that answers WRITE only when the probe carries an established
+/// `GH_CONFIG_DIR` — the ambient credential it starts with must read as
+/// `pull`, so a pass proves the probe really switched to the minted
+/// credential. Returns `(checkout, gh, repo, gh_bin_dir)`; the caller mints
+/// with its own stub and holds the bin dir for the test's duration.
+fn writer_route_fixture(
+    dir: &Path,
+    checkout_owner: &str,
+    covered: &[&str],
+) -> (PathBuf, PathBuf, String, tempfile::TempDir) {
+    use crate::test_git_helpers::run as git;
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join(".loom")).unwrap();
+    let writers: Vec<_> = covered
+        .iter()
+        .map(|owner| {
+            serde_json::json!({"appId": "99", "privateKeyPath": "/tmp/key.pem", "owners": [owner]})
+        })
+        .collect();
+    let config = serde_json::json!({"forge": {"identities": {"writers": writers}}});
+    std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let repo = format!("{checkout_owner}/w{}", &id[..12]);
+    let checkout = dir.join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    git(
+        &checkout,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{repo}.git"),
+        ],
+    );
+    std::fs::create_dir_all(checkout.join(".loom")).unwrap();
+
+    // WRITE (push) only under the published per-owner credential; any other
+    // `GH_CONFIG_DIR` (including the ambient host one a test process can
+    // inherit) and an unset one answer `pull`, so an un-established probe
+    // must refuse.
+    let bin = tempfile::tempdir().unwrap();
+    let gh = bin.path().join("gh");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = api ] && [ \"$2\" = 'repos/{repo}' ]; then\n\
+         case \"${{GH_CONFIG_DIR:-}}\" in\n\
+         *gh-config-by-owner/{checkout_owner}) echo '{{\"push\":true}}';;\n\
+         *) echo '{{\"pull\":true}}';;\n\
+         esac\n\
+         exit 0\n\
+         fi\n\
+         if [ \"$1\" = api ] && [ \"$2\" = installation/repositories ]; then\n\
+         echo 'fake gh: not an App installation token' >&2\n\
+         exit 1\n\
+         fi\n\
+         echo \"fake gh: unexpected call: $*\" >&2\n\
+         exit 1\n"
+    );
+    std::fs::write(&gh, &script).unwrap();
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    // The gh script must outlive the returned PathBuf; the tempdir is
+    // released when the caller's `bin` binding drops at test end.
+    (checkout, gh, repo, bin)
+}
+
+fn mint_ok(
+    calls: &Cell<u32>,
+) -> impl Fn(&crate::forge_identity::Identity, &str) -> GithubAppOutcome + '_ {
+    move |_identity, _repo| {
+        calls.set(calls.get() + 1);
+        GithubAppOutcome::Minted {
+            token: "ghs_test_token".into(),
+            installation_id: "1".into(),
+            app_id: "99".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+        }
+    }
+}
+
+/// An owner a `forge.identities.writers[]` entry covers, whose writer can
+/// mint, is probed under that writer: the mint ran, the credential was
+/// published and registered, and the decision is Allow — today it is a false
+/// `pull` refusal, because a CLI process has nothing registered (#13929).
+#[test]
+#[serial_test::serial]
+fn may_write_probes_under_a_per_owner_writer_that_can_mint() {
+    crate::credential_preflight::clear_owner_root_registry();
+    let dir = tempfile::tempdir().unwrap();
+    let (checkout, gh, repo, _bin) =
+        writer_route_fixture(dir.path(), "loom-fixture", &["loom-fixture"]);
+    let ws = dir.path().join("ws");
+    let mints = Cell::new(0);
+    let v = may_write_decision_cli(&checkout, Some(&repo), &gh, &ws, &mint_ok(&mints));
+    assert_eq!(mints.get(), 1, "one mint for the covered owner");
+    assert_eq!(v, Verdict::Allow(repo.clone()), "{v:?}");
+    assert_eq!(
+        crate::credential_preflight::gh_config_dir_for_owner_slug(&repo),
+        Some(ws.join(".loom/gh-config-by-owner/loom-fixture")),
+        "the minted credential is registered for the owner"
+    );
+    crate::credential_preflight::clear_owner_root_registry();
+}
+
+/// An owner no `writers[]` entry covers is never minted for: no mint runs,
+/// and the decision is today's ambient answer — here a `pull` refusal
+/// (fail closed, unchanged) (#13929).
+#[test]
+#[serial_test::serial]
+fn may_write_without_a_covering_writer_entry_stays_the_ambient_refusal() {
+    crate::credential_preflight::clear_owner_root_registry();
+    let dir = tempfile::tempdir().unwrap();
+    // The fixture's owner is `loom-fixture`; the config covers only `acme`.
+    let (checkout, gh, repo, _bin) = writer_route_fixture(dir.path(), "loom-fixture", &["acme"]);
+    let ws = dir.path().join("ws");
+    let mints = Cell::new(0);
+    let v = may_write_decision_cli(&checkout, Some(&repo), &gh, &ws, &mint_ok(&mints));
+    assert_eq!(mints.get(), 0, "no mint for an uncovered owner");
+    assert!(matches!(&v, Verdict::Deny(w) if w.contains("pull")), "{v:?}");
+    crate::credential_preflight::clear_owner_root_registry();
+}
+
+/// A covered owner whose mint fails keeps the fail-closed refusal (exit 1
+/// upstream), and the refusal names the mint failure instead of leaving the
+/// ambient credential's answer as the whole story (#13929).
+#[test]
+#[serial_test::serial]
+fn a_failed_mint_on_the_writer_covered_path_names_it_in_the_refusal() {
+    crate::credential_preflight::clear_owner_root_registry();
+    let dir = tempfile::tempdir().unwrap();
+    let (checkout, gh, repo, _bin) =
+        writer_route_fixture(dir.path(), "loom-fixture", &["loom-fixture"]);
+    let ws = dir.path().join("ws");
+    let mint = |_identity: &crate::forge_identity::Identity, _repo: &str| {
+        GithubAppOutcome::Error("private key unreadable".into())
+    };
+    let v = may_write_decision_cli(&checkout, Some(&repo), &gh, &ws, &mint);
+    match &v {
+        Verdict::Deny(w) => {
+            assert!(w.contains("could not mint"), "{v:?}");
+            assert!(w.contains("private key unreadable"), "{v:?}");
+            assert!(w.contains("loom-fixture"), "{v:?}");
+        }
+        other => panic!("expected a Deny, got {other:?}"),
+    }
+    crate::credential_preflight::clear_owner_root_registry();
+}
+
 /// Write a disk-cache entry as if the probe had recorded it `age` ago. It is
 /// the on-disk format `probe::Cached` reads; the probe itself has no seeding
 /// hook.
@@ -364,7 +522,6 @@ pub(super) fn seed_disk_for(
     write: bool,
     age: std::time::Duration,
 ) {
-    use std::io::Write as _;
     let dir = probe::cache_dir();
     assert!(crate::forge_etag_store::private_dir(&dir, true));
     let key = probe::cache_key(key_dir, scope, repo).expect("a keyed scope");
@@ -375,10 +532,15 @@ pub(super) fn seed_disk_for(
         .saturating_sub(age.as_secs());
     let body = serde_json::json!({"write": write, "detail": "seeded", "at": at}).to_string();
     let path = dir.join(format!("{key}.json"));
-    // Re-seeding replaces the entry (the file is created exclusively).
-    let _ = std::fs::remove_file(&path);
-    let mut f = crate::forge_etag_store::create_private_file(&path).unwrap();
-    f.write_all(body.as_bytes()).unwrap();
+    crate::fs_util::write_atomic(
+        &path,
+        body.as_bytes(),
+        crate::fs_util::AtomicOpts {
+            private: true,
+            sync_dir: false,
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -417,12 +579,15 @@ enum Scope {
     Gated,
     /// Reached only through the named file, which is `Gated`.
     Via(&'static str, &'static str),
+    /// Shared executor whose callers own the scope check. Each write caller is
+    /// inventoried independently because the callers' authority differs.
+    ViaCallers(&'static [&'static str]),
     /// A CLI verb whose only caller is the named shell script, which vets
     /// the repo with `loom_write_repo` and passes it as `--repo`.
     ShellVetted(&'static str),
     /// A CLI verb whose target is `git remote get-url origin` or an explicit
-    /// `--repo` from its caller, never gh's base-repo resolution; the file
-    /// named must keep resolving origin first.
+    /// `--repo` from its caller. The named CLI must delegate to the shared
+    /// resolver, which checks origin before falling back to `gh repo view`.
     OriginResolved(&'static str),
     /// An operator-run verb with an explicit, configured target, never run by
     /// an autonomous path. Not write-scoped yet; listed so the gap is visible.
@@ -438,12 +603,16 @@ enum Scope {
 /// managed-repo + WRITE check.
 #[test]
 fn daemon_write_paths_are_scoped() {
-    use Scope::{Gated, NotAWrite, OperatorOnly, OriginResolved, ShellVetted, Via};
+    use Scope::{Gated, NotAWrite, OperatorOnly, OriginResolved, ShellVetted, Via, ViaCallers};
     const PASS: &str = "claim_reconciliation/pass_loop.rs";
     const DISPATCH: &str = "sweep_registry/private_dispatch.rs";
     let reviewed: &[(&str, Scope)] = &[
         (PASS, Gated),
         ("claim_reconciliation.rs", Via(PASS, "reclaim + anchor passes")),
+        (
+            "claim_reconciliation/curating_reclaim.rs",
+            Via(PASS, "Curator claim recovery: label release and re-curation comment (#14816)"),
+        ),
         ("claim_reconciliation/verdict_invalidation.rs", Via(PASS, "verdict pass")),
         (
             "claim_reconciliation/unanchored_verdict.rs",
@@ -462,6 +631,10 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("claim_reconciliation/pass_loop/building_heal.rs", Via(PASS, "heal pass")),
         (
+            "claim_reconciliation/pass_loop/merge_observation.rs",
+            Via(PASS, "merge-observation pass: issue close, label strip and audit comments (#14902)"),
+        ),
+        (
             "claim_reconciliation/ci_gate_recovery.rs",
             Via(PASS, "CI-gate recovery pass: audit comment + label swap"),
         ),
@@ -469,8 +642,17 @@ fn daemon_write_paths_are_scoped() {
             "claim_reconciliation/orphan_stack.rs",
             Via(
                 PASS,
-                "orphan-stack pass (#12760): base retarget PATCH, conflict label, flag \
-                 comment; its scratch-worktree push (orphan_stack_git.rs) rides the same gate",
+                "orphan-stack pass (#12760): conflict label add/remove; its scratch-worktree \
+                 push (orphan_stack_git.rs) rides the same gate",
+            ),
+        ),
+        (
+            "claim_reconciliation/stack_reconcile.rs",
+            Via(
+                PASS,
+                "stack passes (#12760, #14903): the base retarget PATCH and comment POST both \
+                 orphan_stack and merged_stack share; their scratch-worktree pushes \
+                 (orphan_stack_git.rs) ride the same gate",
             ),
         ),
         (
@@ -511,11 +693,12 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("role_runner/roster.rs", Gated),
         ("dep_classify/forge.rs", OriginResolved("dep_classify/cli.rs")),
-        ("cli/notify_cleared_blockers.rs", ShellVetted("merge-pr.sh")),
+        ("cli/notify_cleared_blockers.rs", Gated),
         (DISPATCH, Gated),
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -591,6 +774,16 @@ fn daemon_write_paths_are_scoped() {
             "script_helpers/validate_phase_curator.rs",
             Via(DISPATCH, "curator recovery split out of validate_phase.rs; runs inside a dispatched sweep"),
         ),
+        (
+            "script_helpers/gh_route.rs",
+            ViaCallers(&[
+                "cli/forge_verdict_cmd.rs",
+                "cli/notify_cleared_blockers.rs",
+                "dep_classify/forge.rs",
+                "script_helpers/validate_phase.rs",
+                "script_helpers/validate_phase_curator.rs",
+            ]),
+        ),
         ("forge_rerun.rs", Gated),
         (
             "forge_create_issue.rs",
@@ -651,6 +844,7 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("cli/forge_action.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
+        ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
         // #10832: gives back the claim label a role run a roll could not
         // resume had taken; `release_claim` gates on the root itself.
@@ -661,13 +855,18 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("operator_decision/cli.rs", Gated),
         ("cli/labels_migrate.rs", Gated),
-        (
-            "cli/labels_migrate_holds.rs",
-            Via("cli/labels_migrate.rs", "labels migrate --holds, gated by its write_gate"),
-        ),
         ("cli/curation_complete.rs", Gated),
         ("cli/labels_undeclared.rs", Gated),
         ("cli/pr_lease.rs", Gated),
+        (
+            "cli/pr_lease/backstop.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
+                 `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
+                 `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",
@@ -749,12 +948,23 @@ fn daemon_write_paths_are_scoped() {
             "observability/pick_journal.rs",
             NotAWrite("classifies an agent gh argv for pick.decision, runs none"),
         ),
+        (
+            "cli/forge_read.rs",
+            NotAWrite(
+                "the `verb()` diagnostic table names the `comment` verb as a string; \
+                 the file routes to handle_forge_command and makes no forge call",
+            ),
+        ),
         ("fleet_store/gh.rs", NotAWrite("store reads: its one method is `--method GET`")),
         (
             "merge_group_ci/eligibility.rs",
             NotAWrite("read-only probe: its only calls are `api --method GET`"),
         ),
         ("tokens_pool/check.rs", NotAWrite("Anthropic API, not the forge")),
+        (
+            "tokens_pool/private_workspace/read_authority.rs",
+            NotAWrite("read probe: its only curl call is `-X GET`, never a forge write"),
+        ),
         (
             "remote_fleet_exec/mod.rs",
             NotAWrite("scp's `-X` option in a guard's argv vocabulary, runs none"),
@@ -824,6 +1034,7 @@ fn daemon_write_paths_are_scoped() {
     };
     let matches =
         |f: &str| writes.is_match(&std::fs::read_to_string(src.join(f)).unwrap_or_default());
+    let calls = regex::Regex::new(r"(?:^|[^.\w])gh_write\s*(?:\(|as\b)").unwrap();
     for (file, scope) in reviewed {
         match scope {
             Gated => assert!(gated(file), "{file} is listed as gated but never calls write_scope"),
@@ -837,6 +1048,32 @@ fn daemon_write_paths_are_scoped() {
                 );
                 assert!(matches(file), "stale entry: {file} ({why}) no longer writes");
             }
+            ViaCallers(parents) => {
+                let mut actual: Vec<_> = sources
+                    .iter()
+                    .filter(|(path, text)| {
+                        path.as_str() != *file
+                            && text
+                                .lines()
+                                .any(|line| !line.contains("fn gh_write(") && calls.is_match(line))
+                    })
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(actual.as_slice(), *parents, "{file}: shared write callers changed");
+                for parent in *parents {
+                    assert!(
+                        reviewed.iter().any(|(path, scope)| {
+                            *path == *parent
+                                && matches!(
+                                    scope,
+                                    Gated | Via(..) | ShellVetted(..) | OriginResolved(..)
+                                )
+                        }),
+                        "{file}: shared write caller {parent} has no scoped entry"
+                    );
+                }
+            }
             ShellVetted(script) => {
                 let text = std::fs::read_to_string(src.join("../../defaults/scripts").join(script))
                     .unwrap_or_default();
@@ -845,13 +1082,32 @@ fn daemon_write_paths_are_scoped() {
                     "{file} relies on {script} vetting its --repo with loom_write_repo"
                 );
             }
-            OriginResolved(resolver) => {
-                let text = std::fs::read_to_string(src.join(resolver)).unwrap_or_default();
-                let origin = text.find(r#"["remote", "get-url", "origin"]"#);
-                let gh = text.find(r#"["repo", "view""#);
+            OriginResolved(caller) => {
+                // Limit each check to the resolver itself, excluding docs, other
+                // functions and test fixtures that can mention the same commands.
+                fn resolve_repo_body(source: &str) -> &str {
+                    let (_, definition) =
+                        source.split_once("fn resolve_repo(").expect("resolve_repo");
+                    let (_, body) = definition.split_once('{').expect("start of resolve_repo");
+                    let (body, _) = body.split_once("\n}").expect("end of resolve_repo");
+                    body.trim()
+                }
+
+                assert!(matches(file), "stale entry: {file} no longer writes");
+                let cli = std::fs::read_to_string(src.join(caller)).unwrap();
+                assert_eq!(
+                    resolve_repo_body(&cli),
+                    r#"crate::script_helpers::resolve_repo(cwd, "dep.repo_view")"#,
+                    "{file} relies on {caller} delegating to the shared resolver"
+                );
+
+                let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
+                let body = resolve_repo_body(&shared);
+                let origin = body.find(r#"["remote", "get-url", "origin"]"#);
+                let fallback = body.find(r#"["repo", "view""#);
                 assert!(
-                    matches(file) && origin.is_some() && gh.is_none_or(|g| origin < Some(g)),
-                    "{file} relies on {resolver} resolving origin before any gh repo view"
+                    matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),
+                    "{file} relies on the shared resolver checking origin before gh repo view"
                 );
             }
             OperatorOnly(why) | NotAWrite(why) => {
@@ -1007,6 +1263,33 @@ fn every_deny_branch_has_its_refusal_class() {
     let ok = classified(target("a/b"), true, None, &["a/b"], &w);
     assert!(ok.verdict.is_allowed());
     assert_eq!(ok.class, None);
+}
+
+/// #13978: only the `NotInInstallation` refusal names the interim `gh issue
+/// create` route; every other class keeps its text, and the verdict is unchanged.
+#[test]
+fn only_the_not_in_installation_refusal_names_the_gh_issue_create_route() {
+    let ni = FakeProbe::new(Permission::Insufficient(probe::NOT_IN_INSTALLATION.into()));
+    let ro = FakeProbe::new(Permission::Insufficient("repository role `read`".into()));
+    let unk = FakeProbe::new(Permission::Unknown("timeout".into()));
+    let why = |d: Decision| match d.verdict {
+        Verdict::Deny(w) => w,
+        v => panic!("expected a deny, got {v:?}"),
+    };
+
+    let w = why(classified(target("a/b"), true, None, &["a/b"], &ni));
+    assert!(w.contains("gh issue create -R a/b"), "{w}");
+    assert!(w.contains("gh-issue-create-rest-fallback.md"), "{w}");
+    assert!(w.contains(probe::NOT_IN_INSTALLATION), "{w}");
+
+    for (name, probe) in [("insufficient", &ro), ("unverifiable", &unk)] {
+        let w = why(classified(target("a/b"), true, None, &["a/b"], probe));
+        assert!(!w.contains("gh issue create"), "{name}: {w}");
+    }
+    let w = why(classified(target("a/b"), true, None, &[], &ni));
+    assert!(!w.contains("gh issue create"), "unmanaged: {w}");
+    let w = why(classified(None, false, None, &[], &ni));
+    assert!(!w.contains("gh issue create"), "no target: {w}");
 }
 
 #[test]

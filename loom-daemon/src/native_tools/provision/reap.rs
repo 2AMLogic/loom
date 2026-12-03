@@ -48,7 +48,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -154,12 +153,12 @@ pub(crate) fn record_session(directory: &Path) -> Result<()> {
             .map(|d| d.as_secs())
             .unwrap_or_default(),
     };
-    let mut file = tempfile::NamedTempFile::new_in(directory)
-        .context("cannot stage the native session record")?;
-    file.write_all(&serde_json::to_vec(&record)?)?;
-    file.persist(directory.join(SESSION_RECORD))
-        .map_err(|error| error.error)
-        .context("cannot write the native session record")?;
+    crate::fs_util::write_atomic_in_existing_dir(
+        &directory.join(SESSION_RECORD),
+        &serde_json::to_vec(&record)?,
+        crate::fs_util::AtomicOpts::default(),
+    )
+    .context("cannot write the native session record")?;
     Ok(())
 }
 
@@ -279,7 +278,7 @@ fn stale_session(directory: &Path, policy: &Policy, host: &str, now: SystemTime)
     };
     match read_record(directory) {
         Some(record) if record.host == host => {
-            !pid_alive(record.pid) && age >= policy.exited_min_age
+            !crate::sweep_registry::is_pid_alive(record.pid) && age >= policy.exited_min_age
         }
         // Another host's pid is not a liveness answer, and neither is no
         // record at all (pre-#8663). Age is all that is left.
@@ -290,22 +289,6 @@ fn stale_session(directory: &Path, policy: &Policy, host: &str, now: SystemTime)
 fn read_record(directory: &Path) -> Option<SessionRecord> {
     let raw = fs::read(directory.join(SESSION_RECORD)).ok()?;
     serde_json::from_slice(&raw).ok()
-}
-
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: signal 0 performs no action beyond an existence/permission check.
-    let rc = unsafe { libc::kill(pid as i32, 0) };
-    // EPERM means the process exists and belongs to another user — alive.
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    true
 }
 
 /// Age of the most recent write anywhere in `directory`'s top level (the
@@ -339,7 +322,7 @@ enum Kind {
 
 /// Record `path` under `kind`, adding its size, and remove it unless `dry_run`.
 fn remove(path: &Path, dry_run: bool, kind: Kind, report: &mut Report) {
-    let bytes = tree_size(path);
+    let bytes = crate::fs_util::tree_size_bytes(path);
     if !dry_run {
         if let Err(error) = fs::remove_dir_all(path) {
             report
@@ -353,24 +336,6 @@ fn remove(path: &Path, dry_run: bool, kind: Kind, report: &mut Report) {
         Kind::Binding => report.bindings.push(path.to_path_buf()),
     }
     report.bytes += bytes;
-}
-
-/// Bytes held by a tree. Best effort — an unreadable entry contributes zero
-/// rather than aborting a pass whose purpose is to free space.
-fn tree_size(path: &Path) -> u64 {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !metadata.is_dir() {
-        return metadata.len();
-    }
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| tree_size(&entry.path()))
-        .sum::<u64>()
-        + metadata.len()
 }
 
 /// Render a report as the one-line summary `clean` and the launch path print.

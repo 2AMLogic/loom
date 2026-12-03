@@ -127,7 +127,7 @@ impl ModelPricing {
     }
 
     /// Build an OpenAI gpt-6 row (Issue #10750): published cached-input rate
-    /// and a single published cache-write rate used for both TTLs.
+    /// and one default write estimate stored in both of the card's TTL fields.
     fn openai(
         input_cost_per_1k: f64,
         output_cost_per_1k: f64,
@@ -140,6 +140,30 @@ impl ModelPricing {
             cache_read_cost_per_1k,
             cache_write_cost_per_1k,
             cache_write_1h_cost_per_1k: cache_write_cost_per_1k,
+        }
+    }
+
+    /// Build a Z.AI GLM / Google Gemini row (Issue #14842): a vendor table
+    /// that lists only input, output and cached-input prices.
+    ///
+    /// Neither vendor publishes a cache-WRITE price, so a distinct
+    /// cache-write token bills **once at the uncached input rate** — the
+    /// same reading of a write-as-miss table [`Self::kimi_k2`] documents for
+    /// the K2 rows, kept as its own constructor because the Anthropic-shaped
+    /// 1.25x/2x surcharge [`Self::from_base`] derives would be a fabricated
+    /// rate. Both TTL fields carry it, so whichever tier a future caller can
+    /// distinguish charges the same published number.
+    fn glm_gemini(
+        input_cost_per_1k: f64,
+        output_cost_per_1k: f64,
+        cache_read_cost_per_1k: f64,
+    ) -> Self {
+        Self {
+            input_cost_per_1k,
+            output_cost_per_1k,
+            cache_read_cost_per_1k,
+            cache_write_cost_per_1k: input_cost_per_1k,
+            cache_write_1h_cost_per_1k: input_cost_per_1k,
         }
     }
 
@@ -213,12 +237,42 @@ impl ModelPricing {
     /// tokens. An API LIST-price estimate, not billed cost; long-context and
     /// Batch/Flex/Fast tiers are not modelled.
     ///
+    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741).
+    /// Its published 30-minute write price supplies the default estimate in
+    /// both legacy write fields. The 12-hour write tier is not modelled.
+    ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
+    /// | `gpt-6.2-astra` | 0.008 | 0.04 | 0.0004 | 0.01 |
     /// | `gpt-6.1-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6-astra` | 0.01 | 0.05 | 0.001 | 0.0125 |
     /// | `gpt-6-sol` | 0.002 | 0.01 | 0.0002 | 0.0025 |
     /// | `gpt-6-luna` | 0.0001 | 0.0005 | 0.00001 | 0.000125 |
+    ///
+    /// # Z.AI GLM / Google Gemini rate card (Issue #14842)
+    ///
+    /// Prices verified against <https://docs.z.ai/guides/overview/pricing>
+    /// and <https://aistudio.google.com/docs/pricing> (Standard paid text
+    /// rates) on **2026-11-21**. The bundled `gemini-3.5-flash` endpoint
+    /// auto-routes to `gemini-3.6-flash`
+    /// (<https://aistudio.google.com/docs/deprecations#gemini-3-models>), so
+    /// both ids share one row and rate. USD per 1k tokens; cache writes bill
+    /// at the uncached input rate because neither vendor publishes one (see
+    /// [`Self::glm_gemini`]). An API LIST-price estimate: the zai profiles
+    /// ride the flat-rate z.ai coding plan, so their derived cost is "what
+    /// these tokens would have cost at list price", not money that changed
+    /// hands. The `gemini-4-carbon` row was re-verified on **2026-12-01**
+    /// (#16208) at the rate its vendor page publishes as starting that date.
+    /// Known upcoming change NOT yet applied: `gemini-3.6-flash` (with the
+    /// 3.5 route) rises 2027-01-01 to 0.0015/0.00015/0.0075.
+    ///
+    /// | Row | Input | Output | Cache read | Cache write |
+    /// |---|---|---|---|---|
+    /// | `glm-5.3` | 0.0014 | 0.0044 | 0.00026 | *(= input)* |
+    /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
+    /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
+    /// | `gemini-4-carbon` | 0.004 | 0.02 | 0.0002 | *(= input)* |
+    /// | `gemini-4-neon` | 0.003 | 0.015 | 0.00015 | *(= input)* |
     ///
     /// # Matching
     ///
@@ -368,10 +422,12 @@ impl ModelPricing {
 
         // ---- OpenAI / Codex gpt-6 (Issue #10750) ----------------------------
         // https://platform.openai.com/docs/pricing, Standard tier, short-context
-        // columns, read 2026-10-07. Published $/MTok / 1000. One cache-write
-        // price is published; it is used for both TTLs. No trailing `gpt-6`
-        // catch-all on purpose: variants differ up to 100x in price, so an
-        // unrecognized one stays unpriced (and WARNs) rather than guessed.
+        // columns, read 2026-10-07 and 2026-11-20 (6.2 Astra). Published $/MTok
+        // / 1000; see the rate-card docs for the write estimate. No trailing
+        // `gpt-6` catch-all: variants differ up to 100x in price.
+        if m.contains("gpt-6.2-astra") {
+            return Some(Self::openai(0.008, 0.04, 0.000_4, 0.01));
+        }
         if m.contains("gpt-6.1-sol") {
             return Some(Self::openai(0.002, 0.01, 0.000_1, 0.002_5));
         }
@@ -383,6 +439,57 @@ impl ModelPricing {
         }
         if m.contains("gpt-6-luna") {
             return Some(Self::openai(0.000_1, 0.000_5, 0.000_01, 0.000_125));
+        }
+
+        // ---- Z.AI GLM / Google Gemini (Issue #14842) -----------------------
+        // Exact-match rows, unlike everything above: `glm-5.3` is a substring
+        // of `glm-5.3-flash` (9x cheaper) and of the distinct FlashX SKU, and
+        // `gemini-3.5-flash` of `gemini-3.5-flash-lite`, so a substring row
+        // hands a near-miss the nearest listed rate (#14842's curator
+        // reproduced exactly that with the deployed v0.20.8 parser). Only the
+        // bare id and the shipped provider-qualified spellings match; any
+        // other variant stays unpriced — deliberately NO family catch-all,
+        // for the same reason the gpt-6 block has none. The shipped asset
+        // expresses the same exactness through alias-selected `#` rows (see
+        // defaults/pricing.json notes) because the deployed parser cannot
+        // change; keep the two lists in step.
+        //
+        // `glm-5.4` (the fleet's `modelProfileOverrides` model for zai-full,
+        // #15252) is deliberately NOT here: as of 2026-12-01 the vendor
+        // publishes no per-token list price for it (Coding Plan only; the
+        // Model API is pending a security assessment), so there is no USD
+        // rate to carry and inventing one is the one thing this card must
+        // never do. Its plan-CREDIT weights are published and live in
+        // [`plan_credits`] (#16149).
+        if ["glm-5.3", "zai/glm-5.3", "zai-coding-plan/glm-5.3"].contains(&m) {
+            return Some(Self::glm_gemini(0.001_4, 0.004_4, 0.000_26));
+        }
+        if [
+            "glm-5.3-flash",
+            "zai/glm-5.3-flash",
+            "zai-coding-plan/glm-5.3-flash",
+        ]
+        .contains(&m)
+        {
+            return Some(Self::glm_gemini(0.000_15, 0.000_5, 0.000_03));
+        }
+        // The bundled 3.5 endpoint auto-routes to 3.6 Flash; one rate covers
+        // both spellings until the 2027-01-01 increase (see the card docs).
+        if [
+            "gemini-3.5-flash",
+            "google/gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "google/gemini-3.6-flash",
+        ]
+        .contains(&m)
+        {
+            return Some(Self::glm_gemini(0.000_75, 0.003_75, 0.000_075));
+        }
+        if ["gemini-4-carbon", "google/gemini-4-carbon"].contains(&m) {
+            return Some(Self::glm_gemini(0.004, 0.02, 0.000_2));
+        }
+        if ["gemini-4-neon", "google/gemini-4-neon"].contains(&m) {
+            return Some(Self::glm_gemini(0.003, 0.015, 0.000_15));
         }
 
         // ---- OpenAI --------------------------------------------------------
@@ -521,6 +628,102 @@ impl ModelPricing {
             cache_write_tokens.map_or(0.0, |t| (t as f64 / 1000.0) * self.cache_write_cost_per_1k);
 
         input_cost + output_cost + cache_read_cost + cache_write_cost
+    }
+}
+
+/// The date the compiled **plan-credit** weights were last read off the
+/// vendor page (Issue #16149). A separate date from the USD card's, because
+/// it is a separate vendor page checked on its own schedule.
+pub const PLAN_CREDITS_VERIFIED_ON: &str = "2026-12-01";
+
+/// The divisor in the vendor's credit formula: a model's multipliers are
+/// published per token, and the credit count is their token-weighted sum
+/// divided by this.
+const PLAN_CREDITS_PER_TOKEN_DIVISOR: f64 = 10_000.0;
+
+/// Z.ai Coding Plan credit weights for one model (Issue #16149).
+///
+/// The coding plan bills in **plan credits**, not dollars: the vendor
+/// publishes one multiplier per token class per model, and a launch burns
+///
+/// ```text
+/// (input × input + cached_input × cached_input + output × output) / 10_000
+/// ```
+///
+/// credits. The weights differ by model — the GLM-5.3 → GLM-5.4 switch was
+/// made for exactly that difference — so one USD-per-token row cannot stand
+/// in for them, and a credit count is never presented as dollars.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanCredits {
+    /// Uncached input multiplier.
+    pub input: f64,
+    /// Cached input multiplier.
+    pub cached_input: f64,
+    /// Output multiplier.
+    pub output: f64,
+}
+
+impl PlanCredits {
+    /// Plan credits for the vendor's three token classes, at the published
+    /// (peak-hour) rate. The vendor charges 50% of this off-peak; a usage
+    /// span cannot place its tokens in time, so the estimate is the upper
+    /// bound.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn estimate(&self, input: i64, cached_input: i64, output: i64) -> f64 {
+        (input as f64 * self.input
+            + cached_input as f64 * self.cached_input
+            + output as f64 * self.output)
+            / PLAN_CREDITS_PER_TOKEN_DIVISOR
+    }
+}
+
+/// Look up `model` in the compiled **plan-credit** table (Issue #16149).
+///
+/// GLM-5.4 has no published USD list price (read 2026-12-01: the Model API
+/// is "made available upon completion of the security assessment"), so it is
+/// deliberately absent from `ModelPricing::lookup` and from
+/// `defaults/pricing.json` — a rate card never carries an invented number —
+/// while its credit weights ARE published, so they live here. The table is
+/// exact-match for the same reason the GLM USD rows are: a `glm-5.4-flash`
+/// near-miss must not inherit the flagship's weights.
+///
+/// Verified against <https://docs.z.ai/devpack/overview> ("Credit
+/// Calculation") on **2026-12-01**. Published multipliers (input / cached
+/// input / output):
+///
+/// | Model | Input | Cached input | Output |
+/// |---|---|---|---|
+/// | `glm-5.4` | 4.6 | 1.1 | 16 |
+/// | `glm-5.3` | 6.9 | 1.7 | 24 |
+/// | `glm-5.3-flash` | 2.3 | 0.56 | 8 |
+///
+/// The GLM-5.3-Flash row is the standard rate; its limited-time 50% offer
+/// (1.15 / 0.28 / 4, 2026-11-24 to 2026-12-24) is not modelled.
+#[must_use]
+pub fn plan_credits(model: &str) -> Option<PlanCredits> {
+    let lowered = model.to_lowercase();
+    let bare = lowered
+        .strip_prefix("zai-coding-plan/")
+        .or_else(|| lowered.strip_prefix("zai/"))
+        .unwrap_or(&lowered);
+    match bare {
+        "glm-5.4" => Some(PlanCredits {
+            input: 4.6,
+            cached_input: 1.1,
+            output: 16.0,
+        }),
+        "glm-5.3" => Some(PlanCredits {
+            input: 6.9,
+            cached_input: 1.7,
+            output: 24.0,
+        }),
+        "glm-5.3-flash" => Some(PlanCredits {
+            input: 2.3,
+            cached_input: 0.56,
+            output: 8.0,
+        }),
+        _ => None,
     }
 }
 
@@ -838,11 +1041,37 @@ mod tests {
     /// so none of them silently falls through to the Anthropic Sonnet default.
     /// OpenAI/Codex ids (Issue #10750).
     const CODEX_MODEL_IDS: &[&str] = &[
+        "gpt-6.2-astra",
+        "openai/gpt-6.2-astra",
+        "codex/gpt-6.2-astra",
         "gpt-6.1-sol",
         "gpt-6-astra",
         "gpt-6-sol",
         "gpt-6-luna",
         "openai/gpt-6.1-sol",
+    ];
+
+    /// Z.AI GLM and Google Gemini ids (Issue #14842): the bundled profile
+    /// models, their provider-qualified OpenCode/Pi spellings, and the
+    /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route. These rows
+    /// match EXACTLY (see the lookup block), so every spelling has to be
+    /// listed; a near-miss staying unpriced is covered by
+    /// `glm_and_gemini_rows_carry_their_published_rates_on_both_cards`.
+    const GLM_GEMINI_MODEL_IDS: &[&str] = &[
+        "glm-5.3",
+        "zai/glm-5.3",
+        "zai-coding-plan/glm-5.3",
+        "glm-5.3-flash",
+        "zai/glm-5.3-flash",
+        "zai-coding-plan/glm-5.3-flash",
+        "gemini-3.5-flash",
+        "google/gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "google/gemini-3.6-flash",
+        "gemini-4-carbon",
+        "google/gemini-4-carbon",
+        "gemini-4-neon",
+        "google/gemini-4-neon",
     ];
 
     #[test]
@@ -858,6 +1087,305 @@ mod tests {
         assert!((sol6.cache_read_cost_per_1k - 0.000_2).abs() < f64::EPSILON);
         // An unrecognized gpt-6 variant is deliberately unpriced.
         assert!(ModelPricing::lookup("gpt-6-nova").is_none());
+    }
+
+    #[test]
+    fn gpt_6_2_astra_pricing_uses_its_own_short_context_rates() {
+        let previous = ModelPricing::lookup("gpt-6-astra").unwrap();
+        assert!((previous.input_cost_per_1k - 0.01).abs() < f64::EPSILON);
+        assert!((previous.output_cost_per_1k - 0.05).abs() < f64::EPSILON);
+        for id in [
+            "gpt-6.2-astra",
+            "openai/gpt-6.2-astra",
+            "codex/gpt-6.2-astra",
+        ] {
+            let pricing = ModelPricing::lookup(id).unwrap();
+            assert!((pricing.input_cost_per_1k - 0.008).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.output_cost_per_1k - 0.04).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_read_cost_per_1k - 0.000_4).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
+            assert!((pricing.cache_write_1h_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
+        }
+    }
+
+    /// The #14842 rows against the 2026-11-21 vendor pages, on BOTH tiers,
+    /// plus the near-misses a substring cascade used to swallow.
+    #[test]
+    fn glm_and_gemini_rows_carry_their_published_rates_on_both_cards() {
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        // (id, input, output, cache_read, cache_write) USD per 1k tokens,
+        // verified 2026-11-21 against docs.z.ai and aistudio.google.com
+        // (gemini-4-carbon re-verified 2026-12-01, #16208, at the rate its
+        // published rise set for that date);
+        // cache writes are the uncached input rate (no published write price).
+        let expected: &[(&str, f64, f64, f64, f64)] = &[
+            ("glm-5.3", 0.0014, 0.0044, 0.00026, 0.0014),
+            ("glm-5.3-flash", 0.00015, 0.0005, 0.00003, 0.00015),
+            ("gemini-3.5-flash", 0.00075, 0.00375, 0.000075, 0.00075),
+            ("gemini-3.6-flash", 0.00075, 0.00375, 0.000075, 0.00075),
+            ("gemini-4-carbon", 0.004, 0.02, 0.0002, 0.004),
+            ("gemini-4-neon", 0.003, 0.015, 0.00015, 0.003),
+        ];
+        for (id, input, output, read, write) in expected {
+            let tiers = [
+                (
+                    "compiled",
+                    ModelPricing::lookup(id)
+                        .unwrap_or_else(|| panic!("{id} is missing on the COMPILED card")),
+                ),
+                (
+                    "asset",
+                    card.lookup(id)
+                        .unwrap_or_else(|| panic!("{id} is missing on the shipped asset")),
+                ),
+            ];
+            for (tier, p) in tiers {
+                assert!((p.input_cost_per_1k - input).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!((p.output_cost_per_1k - output).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!((p.cache_read_cost_per_1k - read).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!(
+                    (p.cache_write_cost_per_1k - write).abs() < f64::EPSILON
+                        && (p.cache_write_1h_cost_per_1k - write).abs() < f64::EPSILON,
+                    "{id}/{tier}: a write must bill once at the uncached input rate"
+                );
+            }
+        }
+        // Every provider-qualified spelling the profiles can emit is priced
+        // on both tiers...
+        for id in GLM_GEMINI_MODEL_IDS {
+            assert!(ModelPricing::lookup(id).is_some(), "{id} (compiled)");
+            assert!(card.lookup(id).is_some(), "{id} (asset)");
+        }
+        // ...and the near-misses stay unpriced — the FlashX-priced-as-Flash
+        // defect the curator reproduced on the deployed parser must not come
+        // back through either tier.
+        for id in [
+            "glm-5.3-flashx",
+            "zai/glm-5.3-flashx",
+            "gemini-3.5-flash-lite",
+        ] {
+            assert!(ModelPricing::lookup(id).is_none(), "{id} must stay unpriced (compiled)");
+            assert!(card.lookup(id).is_none(), "{id} must stay unpriced (asset)");
+        }
+    }
+
+    /// #14842's coverage gap, stated the way #8564's was: no GLM or Gemini id
+    /// the profiles can emit may fall through to the unknown-model default.
+    #[test]
+    fn pricing_card_knows_every_glm_and_gemini_model_id() {
+        for id in GLM_GEMINI_MODEL_IDS {
+            assert!(
+                ModelPricing::is_known_model(id),
+                "'{id}' is not on the pricing card — it would be costed at the \
+                 Anthropic unknown-model default. Add its row (rates verified \
+                 against https://docs.z.ai/guides/overview/pricing and \
+                 https://aistudio.google.com/docs/pricing)."
+            );
+        }
+    }
+
+    // ---- #16149: Z.ai plan credits ---------------------------------------
+
+    /// The fleet's `modelProfileOverrides` model for zai-full (#15252), bare
+    /// and provider-qualified.
+    const GLM_5_4_IDS: &[&str] = &["glm-5.4", "zai/glm-5.4", "zai-coding-plan/glm-5.4"];
+
+    /// The published credit weights, read 2026-12-01 off
+    /// docs.z.ai/devpack/overview: (id, input, cached input, output).
+    #[test]
+    fn plan_credits_carry_the_published_weights_for_every_glm_model_in_use() {
+        let expected: &[(&str, f64, f64, f64)] = &[
+            ("glm-5.4", 4.6, 1.1, 16.0),
+            ("zai/glm-5.4", 4.6, 1.1, 16.0),
+            ("zai-coding-plan/glm-5.4", 4.6, 1.1, 16.0),
+            ("glm-5.3", 6.9, 1.7, 24.0),
+            ("zai-coding-plan/glm-5.3", 6.9, 1.7, 24.0),
+            ("glm-5.3-flash", 2.3, 0.56, 8.0),
+            ("zai/glm-5.3-flash", 2.3, 0.56, 8.0),
+        ];
+        for (id, input, cached_input, output) in expected {
+            let weights = plan_credits(id).unwrap_or_else(|| panic!("{id} has no credit weights"));
+            assert_eq!(weights.input, *input, "{id}");
+            assert_eq!(weights.cached_input, *cached_input, "{id}");
+            assert_eq!(weights.output, *output, "{id}");
+        }
+        // An uppercase spelling resolves like the USD card's.
+        assert!(plan_credits("GLM-5.4").is_some());
+    }
+
+    /// The GLM-5.3 → GLM-5.4 switch was made for the credit difference, so
+    /// the two rows must not collapse into one: 10,000 uncached input plus
+    /// 1,000 cached input plus 2,000 output tokens is
+    /// (10,000×4.6 + 1,000×1.1 + 2,000×16) / 10,000 = 7.91 credits on GLM-5.4
+    /// and (10,000×6.9 + 1,000×1.7 + 2,000×24) / 10,000 = 11.87 on GLM-5.3.
+    #[test]
+    fn the_credit_formula_is_the_vendors_token_weighted_sum() {
+        let glm54 = plan_credits("glm-5.4").unwrap();
+        assert!((glm54.estimate(10_000, 1_000, 2_000) - 7.91).abs() < 1e-9);
+        let glm53 = plan_credits("glm-5.3").unwrap();
+        assert!((glm53.estimate(10_000, 1_000, 2_000) - 11.87).abs() < 1e-9);
+        assert_eq!(glm54.estimate(0, 0, 0), 0.0);
+    }
+
+    /// Exact-match, like the GLM USD rows: a near-miss inherits neither the
+    /// flagship's weights nor a guessed share of them.
+    #[test]
+    fn plan_credit_weights_stay_exact_match() {
+        for id in [
+            "glm-5.4-flash",
+            "zai/glm-5.4-flash",
+            "glm-5.3-flashx",
+            "zai-coding-plan/glm-5.3-flashx",
+            "openai/glm-5.4",
+            "claude-opus-5",
+        ] {
+            assert!(plan_credits(id).is_none(), "{id} must have no credit weights");
+        }
+    }
+
+    /// glm-5.4 has credit weights but NO published list price, so it must stay
+    /// off the USD card on both tiers rather than be priced at a neighbour's
+    /// rate — the FlashX-priced-as-Flash defect (#14842) in a new costume.
+    #[test]
+    fn glm_5_4_is_priced_in_credits_but_never_in_dollars() {
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        for id in GLM_5_4_IDS {
+            assert!(plan_credits(id).is_some(), "{id}");
+            assert!(
+                ModelPricing::lookup(id).is_none(),
+                "{id} has no published USD rate; remove the compiled row or cite the vendor page"
+            );
+            assert!(
+                card.lookup(id).is_none(),
+                "{id} has no published USD rate; remove the defaults/pricing.json row or cite the \
+                 vendor page"
+            );
+        }
+    }
+
+    // ---- #14842: profile coverage ----------------------------------------
+    //
+    // The check #14741 left out: a model named by a shipped profile must be
+    // on the card (or carry an explicit exception below), so a new profile
+    // cannot silently lose its USD estimate again.
+
+    /// Concrete profile models deliberately NOT on the card: `gpt-oss-120b`
+    /// is the Pi-only Cerebras profile `quick-cerebras` (#14842 keeps
+    /// Cerebras pricing out of the card until someone verifies its rows).
+    const PROFILE_UNPRICED_EXCEPTIONS: &[&str] = &["gpt-oss-120b"];
+
+    fn shipped_profiles_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("loom-daemon/ always has a parent")
+            .join("defaults")
+            .join("model-profiles.json")
+    }
+
+    fn shipped_profiles() -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(shipped_profiles_path()).unwrap()).unwrap()
+    }
+
+    /// Every concrete profile needs a declared rate on the shipped card and
+    /// a price when the compiled fallback is used.
+    fn uncovered_profile_models(profiles: &serde_json::Value, card: &PricingCard) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (name, profile) in profiles.as_object().expect("profiles is a JSON object") {
+            let Some(model) = profile.get("model").and_then(|m| m.as_str()) else {
+                continue;
+            };
+            if model.starts_with("REPLACE_WITH_") || PROFILE_UNPRICED_EXCEPTIONS.contains(&model) {
+                continue;
+            }
+            if !card.declares_model(model) || ModelPricing::lookup(model).is_none() {
+                missing.push(format!("profile '{name}' names model '{model}'"));
+            }
+        }
+        missing
+    }
+
+    #[test]
+    fn every_shipped_profile_model_is_priced_on_both_cards() {
+        let profiles = shipped_profiles();
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        let missing = uncovered_profile_models(&profiles, &card);
+        assert!(missing.is_empty(), "profile coverage gaps: {missing:?}");
+    }
+
+    /// AC: removing a row for a bundled profile must fail coverage, naming
+    /// the missing model — even with the base GLM row still present.
+    #[test]
+    fn removing_the_glm_flash_row_fails_profile_coverage() {
+        let profiles = shipped_profiles();
+        let mut card_doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pricing_card::shipped_asset_path()).unwrap(),
+        )
+        .unwrap();
+        // Remove the row AND the aliases that select it, or the asset would
+        // be rejected wholesale (an alias must match some row) instead of
+        // quietly losing the model — the shape a forgotten row takes.
+        card_doc["rows"] = serde_json::Value::Array(
+            card_doc["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["id"] != "glm-5.3-flash")
+                .cloned()
+                .collect(),
+        );
+        let alias_entries: Vec<(String, serde_json::Value)> = card_doc["aliases"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (alias, target) in &alias_entries {
+            if target.as_str() == Some("glm-5.3-flash#") {
+                card_doc["aliases"].as_object_mut().unwrap().remove(alias);
+            }
+        }
+        let card = PricingCard::from_str_at(
+            &serde_json::to_string(&card_doc).unwrap(),
+            std::path::Path::new("/test/pricing-sans-glm-flash.json"),
+        )
+        .expect("row + its aliases removed leaves a loadable card");
+        let missing = uncovered_profile_models(&profiles, &card);
+        assert!(
+            missing
+                .iter()
+                .any(|m| m.contains("glm-5.3-flash") && m.contains("zai-flash")),
+            "coverage must name the missing model and its profile, got: {missing:?}"
+        );
+    }
+
+    /// A new concrete profile with neither a row nor an exception fails too.
+    #[test]
+    fn a_new_concrete_profile_without_a_row_fails_coverage() {
+        let mut profiles = shipped_profiles();
+        profiles.as_object_mut().unwrap().insert(
+            "test-future-profile".into(),
+            serde_json::json!({"model": "glm-6", "providers": {"opencode": "zai-coding-plan"}}),
+        );
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        let missing = uncovered_profile_models(&profiles, &card);
+        assert!(
+            missing.iter().any(|m| m.contains("glm-6")),
+            "the synthetic profile must be reported, got: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn a_family_fallback_does_not_cover_a_concrete_profile() {
+        let profiles = serde_json::json!({
+            "future-opus": {"model": "claude-opus-99"},
+            "explicit-opus": {"model": "claude-opus-5"},
+            "alias-opus": {"model": "opus"}
+        });
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        assert_eq!(card.matching_row_id("claude-opus-99"), Some("opus-newest"));
+        assert!(ModelPricing::lookup("claude-opus-99").is_some());
+        let missing = uncovered_profile_models(&profiles, &card);
+        assert_eq!(missing, ["profile 'future-opus' names model 'claude-opus-99'"]);
     }
 
     #[test]
@@ -1139,6 +1667,7 @@ mod tests {
         let mut ids: Vec<String> = KNOWN_MODEL_IDS.iter().map(|s| (*s).to_string()).collect();
         ids.extend(KIMI_MODEL_IDS.iter().map(|s| (*s).to_string()));
         ids.extend(CODEX_MODEL_IDS.iter().map(|s| (*s).to_string()));
+        ids.extend(GLM_GEMINI_MODEL_IDS.iter().map(|s| (*s).to_string()));
         for extra in [
             "OPUS",
             "claude-opus-6",
@@ -1211,11 +1740,17 @@ mod tests {
     #[test]
     fn for_model_is_tier_agnostic() {
         let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
-        for id in parity_model_ids()
-            .iter()
-            .map(String::as_str)
-            .chain(["totally-not-a-model", ""])
-        {
+        for id in parity_model_ids().iter().map(String::as_str).chain([
+            "totally-not-a-model",
+            "",
+            // #14842 near-misses: both tiers must agree they are UNKNOWN,
+            // not just agree on a rate — the asset's alias-selected exact
+            // rows and the compiled exact-match rows can only drift by
+            // one side quietly pricing a near-miss.
+            "glm-5.3-flashx",
+            "zai/glm-5.3-flashx",
+            "gemini-3.5-flash-lite",
+        ]) {
             let from_asset = ModelPricing::for_model_with(Some(&card), id);
             let from_compiled = ModelPricing::for_model_with(None, id);
             assert!(

@@ -125,6 +125,130 @@ fn a_bare_status_line_needs_a_ratification_clause() {
     ));
 }
 
+const DR_PATH: &str = "spec/decision-records/DR-015-input-stage-screen.md";
+const DR_DENIAL: &str = "It is not ratified, and merging the PR that carries it does NOT ratify it or complete T1 item 5";
+const DR_DEFERRAL: &str =
+    "Ratification is a separate, operator-approved PR that flips this Status line";
+const MERGE_DECLARATION: &str = "Ratification happens on the operator's merge";
+
+fn dr_paragraph() -> String {
+    format!("**Status**: **proposed**. {DR_DENIAL}. {DR_DEFERRAL}.")
+}
+
+#[test]
+fn a_record_explicitly_deferring_ratification_clears() {
+    let paragraph = dr_paragraph();
+    for body in [
+        paragraph.clone(),
+        // The original status paragraph has an issue citation before the denial.
+        paragraph.replace(". It is", ". Drafted for issue #359. It is"),
+        // Markdown soft wraps in the source paragraph.
+        paragraph
+            .replace("is not", "is\n  not")
+            .replace("or complete", "or\n  complete")
+            .replace("that flips", "that\n  flips"),
+        "Status: Proposed. not ratified by merging this PR.".into(),
+        "Status: Proposed. does not ratify on merge.".into(),
+        format!("Status: Proposed. Does not ratify on merge. {DR_DEFERRAL}."),
+    ] {
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+            Verdict::Clear,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_denial_cannot_clear_an_independent_or_ambiguous_declaration() {
+    for separator in ["; ", ", but ", ". "] {
+        for (first, second) in [
+            (DR_DENIAL, MERGE_DECLARATION),
+            (MERGE_DECLARATION, DR_DENIAL),
+        ] {
+            let body = format!("Status: Proposed. {first}{separator}{second}.");
+            assert_eq!(
+                scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+                Verdict::Hold(vec![DR_PATH.into()]),
+                "{body}"
+            );
+        }
+    }
+    for body in [
+        "The operator ratifies this by approving the PR, not by commenting.",
+        "Not ratified by merging this PR unless the operator agrees.",
+        "Ratification is pending; the operator will merge.",
+    ] {
+        assert!(
+            declares_ratification(&format!("Status: Proposed. {body}"), &Config::default()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_periods_keep_conditions_attached_to_the_denial() {
+    for wording in [
+        "This PR does not ratify on merge... unless the operator approves it.".to_owned(),
+        format!("{DR_DENIAL}.1 without operator approval."),
+        "Only if the operator rejects it... this PR does not ratify on merge.".to_owned(),
+        "This PR does not ratify on merge . . . unless the operator approves it.".to_owned(),
+        "Without sign-off from Acme Inc. this PR does not ratify on merge.".to_owned(),
+        "Without sign-off from Acme Inc this PR does not ratify on merge.".to_owned(),
+        "Without sign-off from Acme p.l.c.\n  This PR does not ratify on merge.".to_owned(),
+        "Pending approval from the legal dept. This PR does not ratify on merge".to_owned(),
+    ] {
+        let body = format!("Status: Proposed. {wording}");
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+            Verdict::Hold(vec![DR_PATH.into()]),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_list_item_keeps_the_condition_introducing_the_list() {
+    for marker in ["1.", "-", "  12.", ">1.", "- 1.", "1. 2.", "1) 2."] {
+        for declaration in ["This PR does not ratify on merge", DR_DEFERRAL] {
+            let body = format!(
+                "Status: Proposed.\n\nIf the board withholds consent:\n\n{marker} {declaration}."
+            );
+            assert_eq!(
+                scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default()),
+                Verdict::Hold(vec![DR_PATH.into()]),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_phrases_still_hold_a_deferred_record() {
+    let cfg = Config {
+        phrases: vec!["sign-off is merge".into()],
+        ..Config::default()
+    };
+    for phrase in ["ratified on merge", "sign-off is merge"] {
+        let body = format!("{}\n{phrase}", dr_paragraph());
+        assert_eq!(
+            scan(&[file(DR_PATH, "modified", Some(&body))], &cfg),
+            Verdict::Hold(vec![DR_PATH.into()]),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn only_the_candidate_with_the_positive_declaration_holds() {
+    let positive = "spec/README.md";
+    let files = [
+        file(DR_PATH, "added", Some(&dr_paragraph())),
+        file(positive, "modified", Some(&format!("Status: Proposed. {MERGE_DECLARATION}."))),
+    ];
+    assert_eq!(scan(&files, &Config::default()), Verdict::Hold(vec![positive.into()]));
+}
+
 #[test]
 fn config_extends_paths_and_phrases_but_cannot_remove_built_ins() {
     let cfg = Config {
@@ -154,6 +278,160 @@ fn config_extends_paths_and_phrases_but_cannot_remove_built_ins() {
             phrases: vec!["x".into()]
         }
     );
+}
+
+/// #15430: a proposed record that makes the two reviewer keys and the flip to
+/// `Ratified` prerequisites of its own PR's merge, in no built-in phrase.
+/// Minimal reconstructions of the wording fleet decision records use; their
+/// contents live in private repos and are not copied.
+const KEYS_BEFORE_MERGE: &str = "Status: proposed.\n\n## Ratification\n\nRatification of this record takes both independent reviewer keys (`ratification/ee-key/`, `ratification/market-key/`) on the PR that carries it, plus the flip of its status line to `RATIFIED` — both in that same PR, before merge.";
+/// The same policy, stated merge first and with Markdown emphasis.
+const KEYS_UNTIL_MERGED: &str = "**Status:** Proposed\n\nThis PR must not be merged until both reviewer keys are posted and the status line above reads **Ratified**: the two independent reviews are what ratify it.";
+/// `KEYS_BEFORE_MERGE` with emphasis in place of its code ticks.
+const KEYS_BEFORE_MERGE_EMPHASIZED: &str = "**Status:** proposed.\n\n## Ratification\n\n**Ratification** of this record takes **both independent reviewer keys** (`ratification/ee-key/`, `ratification/market-key/`) on the PR that carries it, plus the flip of its status line to **RATIFIED** — both in that same PR, **before merge**.";
+
+/// Soft-wrap every paragraph of `text` to `width` columns, changing no words.
+fn soft_wrapped(text: &str, width: usize) -> String {
+    text.split("\n\n")
+        .map(|paragraph| {
+            let mut lines = vec![String::new()];
+            for word in paragraph.split(' ') {
+                let line = lines.last_mut().expect("starts with one line");
+                if !line.is_empty() && line.len() + 1 + word.len() > width {
+                    lines.push(String::new());
+                }
+                let line = lines.last_mut().expect("pushed above");
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[test]
+fn a_record_requiring_the_reviewer_keys_before_its_merge_is_held() {
+    let path = "spec/decision-records/DR-0009.md";
+    let cfg = Config::default();
+    for body in [
+        KEYS_BEFORE_MERGE,
+        KEYS_BEFORE_MERGE_EMPHASIZED,
+        KEYS_UNTIL_MERGED,
+    ] {
+        let verdict = scan(&[file(path, "added", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{body}");
+    }
+}
+
+/// The policy reads the same however an editor soft-wraps it. The line-bound
+/// clause check held or cleared these same words with the wrap width.
+#[test]
+fn soft_wrapping_does_not_change_the_verdict() {
+    let path = "spec/decision-records/DR-0009.md";
+    let cfg = Config::default();
+    for policy in [
+        KEYS_BEFORE_MERGE,
+        KEYS_BEFORE_MERGE_EMPHASIZED,
+        KEYS_UNTIL_MERGED,
+    ] {
+        for width in [100usize, 80, 72, 60, 40] {
+            let body = soft_wrapped(policy, width);
+            let verdict = scan(&[file(path, "added", Some(&body))], &cfg);
+            assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
+            assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
+    let cfg = Config::default();
+    for body in [
+        "Status: Proposed",
+        // An ordinary request for two code reviews.
+        "**Status:** Proposed\n\nThis change needs two code reviews before it can be merged.",
+        // `two reviews` on its own is not the reviewer pair.
+        "Status: Proposed\n\nRatification is a separate step. This record needs two reviews before it can be merged.",
+        // The pair, with no ratification word beside it.
+        "Status: Proposed\n\nThis proposal needs two independent reviews before it is merged.",
+    ] {
+        let verdict = scan(&[file("spec/decision-records/DR-0009.md", "added", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{body}");
+    }
+}
+
+/// #15456: the reviewer-pair phrase matrix, each through `scan` on a candidate
+/// decision record. The sentence carries no merge, approval or operator
+/// wording, so only the reviewer-pair path can hold it.
+const PAIR_PATH: &str = "spec/decision-records/DR-0010.md";
+
+fn pair_record(phrase: &str) -> String {
+    format!("Status: Proposed\n\nRatification requires {phrase} on this PR.")
+}
+
+fn scan_pair(body: &str) -> Verdict {
+    scan(&[file(PAIR_PATH, "added", Some(body))], &Config::default())
+}
+
+#[test]
+fn the_reviewer_pair_spellings_that_hold() {
+    for phrase in [
+        // The plural controls.
+        "both keys",
+        "both independent reviewer keys",
+        "two independent reviews",
+        "two key reviews",
+        "independent reviewers",
+        // The key spellings the detector used to miss.
+        "two keys",
+        "both ratification keys",
+        "both signing keys",
+        "two ratification keys",
+        "both of the keys",
+        "the EE and market keys",
+        // The singular match, kept: the false hold costs one operator comment.
+        "an independent review",
+    ] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{phrase}");
+    }
+}
+
+#[test]
+fn an_ordinary_review_request_is_not_the_reviewer_pair() {
+    for phrase in ["two reviews", "two code reviews"] {
+        let verdict = scan_pair(&pair_record(phrase));
+        assert_eq!(verdict, Verdict::Clear, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{phrase}");
+    }
+}
+
+/// A soft wrap inside the phrase is still the phrase; a blank paragraph
+/// between the requirement and `this PR` is not one requirement.
+#[test]
+fn a_soft_wrap_inside_the_phrase_holds_and_a_paragraph_break_clears() {
+    for body in [
+        "Status: Proposed\n\nRatification requires two\nkeys on this PR.",
+        "Status: Proposed\n\nRatification requires both\nratification keys on this PR.",
+        "Status: Proposed\n\nRatification requires both of\nthe keys on this PR.",
+        "Status: Proposed\n\nRatification requires the EE and\nmarket keys on this PR.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{body}");
+    }
+    for body in [
+        "Status: Proposed\n\nRatification requires two ratification keys.\n\nThis PR is the one.",
+        "Status: Proposed\n\nRatification requires the EE and market keys.\n\nThis PR is the one.",
+    ] {
+        let verdict = scan_pair(body);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
+    }
 }
 
 fn hold_note(head: &str) -> Comment {
@@ -257,9 +535,77 @@ fn the_state_machine_walks_hold_release_rearm_clear() {
     assert_eq!(decide(&Verdict::Clear, &[], HEAD), Action::None);
 }
 
+/// #14833: `stands` is same-head only. A Doctor push that still declares
+/// ratification moves the head; the next tick must re-arm with a fresh notice
+/// recording the new head, or the newest `champion:hold-state` record stays at
+/// the old head and an audited `merge-pr.sh --release-hold` refuses the
+/// release forever.
+#[test]
+fn a_hold_at_an_older_head_re_arms_with_a_fresh_notice() {
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    let moved = "def5678def5678def5678def5678def5678";
+    let c = [hold_note(HEAD)];
+    assert_eq!(decide(&verdict, &c, HEAD), Action::Stands);
+    assert_eq!(decide(&verdict, &c, moved), Action::Hold);
+    // A legacy notice with no recorded head cannot prove the head either:
+    // re-arm once so the fresh notice records it.
+    let legacy = Comment::new("fleet[bot]", HOLD_MARKER);
+    assert_eq!(decide(&verdict, &[legacy], HEAD), Action::Hold);
+    // Once the re-arm's notice lands at the new head, a repeat tick is quiet
+    // — exactly one notice per held head.
+    let c2 = [hold_note(HEAD), hold_note(moved)];
+    assert_eq!(decide(&verdict, &c2, moved), Action::Stands);
+}
+
 #[test]
 fn an_unreadable_candidate_never_merges_and_never_drops_a_hold() {
     let unreadable = Verdict::Unreadable(vec!["spec/a.md".into()]);
-    assert_eq!(decide(&unreadable, &[], HEAD), Action::Defer);
+    // Unreachable from the CLI (#13932 fails closed first); if one arrives
+    // anyway it opens or keeps a hold, never a silent pass.
+    assert_eq!(decide(&unreadable, &[], HEAD), Action::Hold);
     assert_eq!(decide(&unreadable, &[hold_note(HEAD)], HEAD), Action::Stands);
+}
+
+/// #13932: a candidate whose head content could not be read is named by
+/// [`unreadable_candidates`] even when another file already holds — the verb
+/// exits 3 on a non-empty list instead of printing a truncated `files=`
+/// evidence line at rc=0. The old behaviour held on the readable hit and
+/// silently dropped the unreadable path.
+#[test]
+fn an_unreadable_candidate_is_named_even_when_another_file_holds() {
+    let cfg = Config::default();
+    let hit = file("spec/spec.md", "modified", Some("Ratified on merge."));
+    let unreadable = file("docs/decisions/0002.md", "added", None);
+    // The old behaviour: hold on the readable hit, unreadable dropped.
+    assert_eq!(
+        scan(&[hit.clone(), unreadable.clone()], &cfg),
+        Verdict::Hold(vec!["spec/spec.md".into()])
+    );
+    // The verb's fail-closed check: the unreadable candidate is named.
+    assert_eq!(
+        unreadable_candidates(&[hit, unreadable], &cfg),
+        ["docs/decisions/0002.md".to_string()]
+    );
+    // A renamed file matched by its old name is still read (at the new path)
+    // and still fail-closed when that read fails.
+    let mut renamed = file("docs/overview.md", "renamed", None);
+    renamed.previous_filename = Some("spec/spec.md".into());
+    assert_eq!(unreadable_candidates(&[renamed], &cfg), ["docs/overview.md".to_string()]);
+}
+
+/// Every candidate readable → the fail-closed check stays empty and the
+/// verdict is unchanged; a removed file is never read, a non-candidate is
+/// never read, and zero candidates is simply `clear`.
+#[test]
+fn readable_removed_and_non_candidates_leave_the_unreadable_list_empty() {
+    let cfg = Config::default();
+    let hit = file("spec/spec.md", "modified", Some("Ratified on merge."));
+    let plain = file("spec/other.md", "modified", Some("Nothing to hold on."));
+    let removed = file("spec/gone.md", "removed", None);
+    let non_candidate = file("rtl/fft.v", "modified", None);
+    let files = [hit, plain, removed, non_candidate];
+    assert_eq!(scan(&files, &cfg), Verdict::Hold(vec!["spec/spec.md".into()]));
+    assert!(unreadable_candidates(&files, &cfg).is_empty());
+    assert_eq!(scan(&[], &cfg), Verdict::Clear);
+    assert!(unreadable_candidates(&[], &cfg).is_empty());
 }

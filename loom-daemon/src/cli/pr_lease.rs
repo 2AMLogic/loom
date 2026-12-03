@@ -34,13 +34,23 @@
 //! - **fence** is the pre-push / pre-verdict check: still the earliest live
 //!   lease of this role?
 //! - **release** stops the renewer and rewrites the lease's marker to
-//!   `loom:pr-lease-released`, which frees the claim immediately.
+//!   `loom:pr-lease-released`, which frees the claim immediately. A pass
+//!   that left the PR where its lease found it also writes a no-change
+//!   record on that marker — a Judge's no-verdict record (#11855), a
+//!   Doctor's when it did not push (#15967) — and the
+//!   record that brings the PR's count at its head to the limit holds the PR
+//!   for the operator (`Ctx::no_change_hold`).
 //! - **reap** (hidden) is `release` on a dead claimant's behalf: the role
 //!   runner runs it for every lease a run it terminated at the timeout
-//!   ceiling still held (#11931, `crate::pr_lease_reap`). A Judge's
-//!   reap records the no-verdict pass for the backstop whatever the CI state.
+//!   ceiling still held (#11931, `crate::pr_lease_reap`). A Judge's or a
+//!   Doctor's reap records the no-change pass whatever the CI state.
 //! - **check** reports [`ClaimState`] (`free`, `held-self`, `held-peer`,
 //!   `unknown`) — the PR-phase shape of #11118's proposed `claim_state(item)`.
+//! - **backstop-clear** (operator, #15096) releases Judge no-verdict
+//!   backstop holds without a push or a label change, by rewriting each
+//!   trusted in-window record to `verdict=cleared` — a token no hold reader
+//!   counts — and lifts the per-head bound's own hold with them
+//!   (`cli/pr_lease/backstop.rs`).
 //!
 //! The label stays the caller's to write, **after** a won claim: the label is
 //! a projection of the lease, not the evidence (#11118).
@@ -74,6 +84,9 @@ use std::time::Duration;
 use crate::comment_trust::{records::AUTHOR_JQ, TrustPolicy};
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::sweep_registry::step_lease_owner::{
+    parse_role_lease_rows, role_lease_fields, RoleLeaseFields, RoleLeaseKind, RoleLeaseRow,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -82,11 +95,25 @@ pub(crate) mod backstop;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
-pub(crate) const LEASE_PREFIX: &str = "<!-- loom:pr-lease role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_LEASE_PREFIX as LEASE_PREFIX;
 /// First-line prefix of a tie-break loser's standdown record.
-pub(crate) const YIELD_PREFIX: &str = "<!-- loom:pr-lease-yield role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_YIELD_PREFIX as YIELD_PREFIX;
+/// The one-line `release`/`reap` summary. A release that patched nothing
+/// because this identity's own rows already carry the released marker (the
+/// verdict step released first) says so, rather than "released 0" (#14392);
+/// no own row at all keeps the plain zero count.
+fn release_summary(verb: &str, released: usize, already_released: usize, stopped: usize) -> String {
+    if released == 0 && already_released > 0 {
+        format!(
+            "already released ({already_released} lease comment(s)); stopped {stopped} renewer(s)"
+        )
+    } else {
+        format!("{verb} {released} lease comment(s); stopped {stopped} renewer(s)")
+    }
+}
+
 /// First-line prefix a released lease's marker is rewritten to.
-pub(crate) const RELEASED_PREFIX: &str = "<!-- loom:pr-lease-released role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_RELEASED_PREFIX as RELEASED_PREFIX;
 /// The common prefix all three share — the read's `--jq` pre-filter.
 const FAMILY_PREFIX: &str = "<!-- loom:pr-lease";
 
@@ -244,8 +271,17 @@ impl Identity {
         format!("{} host={} sweep={}{step}", self.role.as_str(), self.host, self.sweep)
     }
 
+    #[cfg(test)]
     pub(crate) fn lease_marker(&self) -> String {
-        format!("{LEASE_PREFIX}{} -->", self.fields())
+        self.lease_marker_at(None)
+    }
+
+    /// The lease marker, for a Doctor carrying the head its claim found
+    /// ([`lease_head`], #15967): the token is a fifth one after `step=`, so
+    /// [`parse_record`] and an older binary never read it.
+    pub(crate) fn lease_marker_at(&self, head: Option<&str>) -> String {
+        let head = head.map(|h| format!(" head={h}")).unwrap_or_default();
+        format!("{LEASE_PREFIX}{}{head} -->", self.fields())
     }
 
     #[cfg(test)]
@@ -270,31 +306,6 @@ impl Identity {
     }
 }
 
-/// `<role> host=<h> sweep=<s>[ more…] -->` after a family prefix. Only the
-/// first three tokens are read; nothing past `-->` ever is.
-fn parse_fields(rest: &str) -> Option<Identity> {
-    let rest = rest.trim_end().strip_suffix("-->")?;
-    let mut tokens = rest.split_whitespace();
-    let role = Role::parse(tokens.next()?)?;
-    let host = tokens.next()?.strip_prefix("host=")?;
-    let sweep = tokens.next()?.strip_prefix("sweep=")?;
-    if host.is_empty() || sweep.is_empty() {
-        return None;
-    }
-    // #11898: an optional `step=` fourth token. Anything else there (a
-    // yield's `earliest_host=`, a release's backstop fields) is not a step.
-    let step = tokens
-        .next()
-        .and_then(|t| t.strip_prefix("step="))
-        .and_then(|s| s.parse().ok());
-    Some(Identity {
-        role,
-        host: host.to_string(),
-        sweep: sweep.to_string(),
-        step,
-    })
-}
-
 /// What one comment's first line says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -303,47 +314,52 @@ pub(crate) enum Record {
     Released(Identity),
 }
 
+/// Parse a comment body's first line: the family's shared required tokens
+/// ([`role_lease_fields`]) with the role checked against [`Role`] and the
+/// optional `step=` fourth token read (#11898). Anything else in that
+/// position (a yield's `earliest_host=`, a release's backstop fields) is
+/// not a step, and nothing past `-->` ever is read. Pure.
 pub(crate) fn parse_record(body: &str) -> Option<Record> {
-    let first = body.lines().next()?;
-    if let Some(rest) = first.strip_prefix(LEASE_PREFIX) {
-        return parse_fields(rest).map(Record::Lease);
-    }
-    if let Some(rest) = first.strip_prefix(YIELD_PREFIX) {
-        return parse_fields(rest).map(Record::Yield);
-    }
-    first
-        .strip_prefix(RELEASED_PREFIX)
-        .and_then(parse_fields)
-        .map(Record::Released)
+    let RoleLeaseFields {
+        kind,
+        role,
+        host,
+        sweep,
+        mut rest,
+    } = role_lease_fields(body)?;
+    let step = rest
+        .next()
+        .and_then(|t| t.strip_prefix("step="))
+        .and_then(|s| s.parse().ok());
+    let who = Identity {
+        role: Role::parse(role)?,
+        host: host.to_string(),
+        sweep: sweep.to_string(),
+        step,
+    };
+    Some(match kind {
+        RoleLeaseKind::Lease => Record::Lease(who),
+        RoleLeaseKind::Yield => Record::Yield(who),
+        RoleLeaseKind::Released => Record::Released(who),
+    })
 }
 
-/// One `loom:pr-lease*` comment as read off the forge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) id: u64,
-    pub(crate) updated_at: DateTime<Utc>,
-    pub(crate) body: String,
-}
-
-/// Parse the read's NDJSON (one `{id, updated_at, body}` per line — never a
-/// `[...]` array, which `--paginate` corrupts, #4637). Malformed lines drop.
-pub(crate) fn parse_rows(ndjson: &str) -> Vec<Row> {
-    ndjson
+/// The head a live Doctor lease recorded at its claim (`head=<sha>` on the
+/// marker's first line, #15967); `None` for any other role, an older marker
+/// without the token, or a non-hex value. Only a live lease marker carries
+/// it; the released record keeps its own `head=` as the no-change record.
+pub(crate) fn lease_head(body: &str) -> Option<String> {
+    let rest = body
         .lines()
-        .filter_map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let id = v.get("id")?.as_u64()?;
-            let updated_at = DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
-                .ok()?
-                .with_timezone(&Utc);
-            let body = v.get("body")?.as_str()?.to_string();
-            Some(Row {
-                id,
-                updated_at,
-                body,
-            })
-        })
-        .collect()
+        .next()?
+        .strip_prefix(LEASE_PREFIX)?
+        .trim_end()
+        .strip_suffix("-->")?;
+    let head = rest
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("head="))
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Some(head.to_ascii_lowercase())
 }
 
 /// A live lease: in-TTL by its forge `updated_at`, not followed by a yield
@@ -356,7 +372,7 @@ pub(crate) struct LiveLease {
 
 /// Every live lease of `role`, earliest comment `id` first. Pure.
 pub(crate) fn live_leases(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     role: Role,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -393,14 +409,14 @@ pub(crate) fn live_leases(
 /// or a yield whose identity has no unexpired lease. A live lease, another
 /// host's record and the newest `keep` dead ones are never listed. Pure.
 pub(crate) fn prune_candidates(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     host: &str,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
     keep: usize,
 ) -> Vec<u64> {
-    let live = |r: &Row| now.signed_duration_since(r.updated_at) < ttl;
-    let parsed: Vec<(&Row, Record)> = rows
+    let live = |r: &RoleLeaseRow| now.signed_duration_since(r.updated_at) < ttl;
+    let parsed: Vec<(&RoleLeaseRow, Record)> = rows
         .iter()
         .filter_map(|r| parse_record(&r.body).map(|rec| (r, rec)))
         .collect();
@@ -450,7 +466,7 @@ impl ClaimState {
 
 /// Decide [`ClaimState`] for `me` from a read (`None` = read failed). Pure.
 pub(crate) fn claim_state(
-    rows: Option<&[Row]>,
+    rows: Option<&[RoleLeaseRow]>,
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -484,7 +500,7 @@ pub(crate) enum Fence {
 
 /// Fence decision. Pure.
 pub(crate) fn fence(
-    rows: Option<&[Row]>,
+    rows: Option<&[RoleLeaseRow]>,
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -535,13 +551,22 @@ pub(crate) fn ordering(state: &ClaimState) -> Ordering {
 /// `SweepRegistry::published_host_id`, including its lease-only host chain
 /// (`lease_host_identity`, not `host_identity`, #11530).
 pub(crate) fn published_host() -> String {
-    use crate::sweep_registry::{lease_host_identity, opaque_host_id, LEASE_PUBLISH_HOSTNAME_ENV};
-    let raw = crate::env_flag::env_flag(LEASE_PUBLISH_HOSTNAME_ENV).unwrap_or(false);
-    let host = lease_host_identity();
-    if raw {
-        host
+    published_host_from_raw(&crate::sweep_registry::lease_host_identity())
+}
+
+/// [`published_host`] for a lease host identity the caller already resolved.
+/// A caller that gates on the raw identity (`forge check-claim`, #13998) must
+/// derive the published id from that same value: re-resolving the chain could
+/// yield a different answer (the `hostname` fork can fail between two calls)
+/// and publish a collision-prone id for a host the gate called usable
+/// (#14069).
+pub(crate) fn published_host_from_raw(raw_host: &str) -> String {
+    use crate::sweep_registry::{opaque_host_id, LEASE_PUBLISH_HOSTNAME_ENV};
+    let publish_raw = crate::env_flag::env_flag(LEASE_PUBLISH_HOSTNAME_ENV).unwrap_or(false);
+    if publish_raw {
+        raw_host.to_string()
     } else {
-        opaque_host_id(&host)
+        opaque_host_id(raw_host)
     }
 }
 
@@ -638,6 +663,36 @@ fn unreadable_claim_line(why: Option<&str>) -> String {
     }
 }
 
+/// The stderr line of `lease pr check` when it reports `unknown` (#15105): the
+/// bounded cause of the exhausted read, so the first run is diagnosable.
+fn unreadable_check_line(why: Option<&str>) -> String {
+    match why {
+        Some(why) => format!("could not read this PR's lease records (state unknown): {why}"),
+        None => "could not read this PR's lease records (state unknown)".to_string(),
+    }
+}
+
+/// The writer credential directory this process inherited
+/// (`GH_CONFIG_DIR`): the daemon resolved it for this claim
+/// (`lease_command` sets it from its own per-root registry, or the child
+/// inherits the daemon's process-global one), so its `identity.json` sidecar
+/// names the effective writer — app and installation ids only, no credential
+/// read.
+fn writer_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from)
+}
+
+/// Why a lease comment POST failed, with the two causes `claim` tells apart
+/// (#13746): a confirmed rate limit of the writer the POST ran on, and
+/// everything else (a bounded diagnostic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PostFailure {
+    /// A confirmed primary rate limit of the effective writer.
+    WriterLimited(crate::writer_limit::WriterLimited),
+    /// Anything else: the bounded failure reason.
+    Other(String),
+}
+
 impl Gh {
     /// The `owner/repo` a read names explicitly (#13743): the vetted write
     /// target if there is one, else this checkout's `origin`. An untargeted
@@ -677,13 +732,17 @@ impl Gh {
     }
 
     /// Every trusted `loom:pr-lease*` comment on `pr`; `None` on any failure.
-    pub(crate) fn read_rows(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<Row>> {
+    pub(crate) fn read_rows(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
         self.read_rows_why(pr, policy).ok()
     }
 
     /// [`read_rows`](Self::read_rows), naming why a failed read failed (a
     /// shed, a timeout, or the exit status) so a stand-down is diagnosable.
-    pub(crate) fn read_rows_why(&self, pr: u64, policy: &TrustPolicy) -> Result<Vec<Row>, String> {
+    pub(crate) fn read_rows_why(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Result<Vec<RoleLeaseRow>, String> {
         let jq = format!(
             r#".[] | select(.body != null and (.body | startswith("{FAMILY_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#
         );
@@ -718,11 +777,15 @@ impl Gh {
         };
         // #9548/#9631: an untrusted author's marker is prose.
         let trusted = policy.trusted_ndjson(&out.stdout);
-        Ok(parse_rows(&String::from_utf8_lossy(&trusted)))
+        Ok(parse_role_lease_rows(&trusted))
     }
 
     /// [`read_rows`](Self::read_rows) with the bounded retry.
-    pub(crate) fn read_rows_retrying(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<Row>> {
+    pub(crate) fn read_rows_retrying(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Option<Vec<RoleLeaseRow>> {
         self.read_rows_retrying_why(pr, policy).ok()
     }
 
@@ -733,7 +796,7 @@ impl Gh {
         &self,
         pr: u64,
         policy: &TrustPolicy,
-    ) -> Result<Vec<Row>, String> {
+    ) -> Result<Vec<RoleLeaseRow>, String> {
         let mut last = String::new();
         for attempt in 1..=READ_ATTEMPTS {
             match self.read_rows_why(pr, policy) {
@@ -747,9 +810,21 @@ impl Gh {
         Err(last)
     }
 
-    /// Post a comment; its forge `id` on success.
+    /// Post a comment; its forge `id` on success. A failure keeps its cause:
+    /// a confirmed rate limit of the writer this POST runs on is
+    /// [`PostFailure::WriterLimited`], anything else is a bounded reason.
     pub(crate) fn post(&self, pr: u64, body: &str) -> Option<u64> {
-        let nwo = self.write_repo.as_ref().ok()?;
+        self.post_detail(pr, body).ok()
+    }
+
+    /// [`post`](Self::post) with the failure kept, so `claim` can classify a
+    /// writer rate limit (#13746) instead of dropping it through
+    /// `ok_output()`.
+    pub(crate) fn post_detail(&self, pr: u64, body: &str) -> Result<u64, PostFailure> {
+        let nwo = self
+            .write_repo
+            .as_ref()
+            .map_err(|_| PostFailure::Other("no vetted write target".to_string()))?;
         let out = self
             .inv("pr_lease.comment", AccessIntent::Write, ops::COMMENT_CREATE)
             .args([
@@ -763,10 +838,34 @@ impl Gh {
                 ".id",
             ])
             .run();
-        String::from_utf8_lossy(&out.ok_output()?.stdout)
-            .trim()
-            .parse()
-            .ok()
+        match out.into_result() {
+            Ok(o) if o.status.success() => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                stdout.trim().parse().map_err(|_| {
+                    PostFailure::Other(bounded_reason(&format!(
+                        "the comment id was not a number ({})",
+                        bounded_reason(stdout.trim())
+                    )))
+                })
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let line = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("");
+                match crate::writer_limit::WriterLimited::classify(
+                    crate::writer_limit::WriterStage::LeasePost,
+                    None,
+                    line,
+                ) {
+                    Some(limited) => Err(PostFailure::WriterLimited(limited)),
+                    None => Err(PostFailure::Other(bounded_reason(line))),
+                }
+            }
+            Err(u) => Err(PostFailure::Other(bounded_reason(&u.to_string()))),
+        }
     }
 
     /// Replace a comment's body. `Err(true)` = the comment is gone (404).
@@ -858,14 +957,22 @@ impl Gh {
 
 /// The lease comment body. `renewed` adds the line that makes each renewal
 /// PATCH change the body (a forge may not advance `updated_at` otherwise).
-pub(crate) fn lease_body(me: &Identity, pr: u64, renewed: Option<DateTime<Utc>>) -> String {
+/// `head` is a Doctor's claim-time head ([`lease_head`], #15967): the renewer
+/// keeps it on every renewal, so the release can tell a pass that pushed
+/// from one that did not.
+pub(crate) fn lease_body(
+    me: &Identity,
+    pr: u64,
+    renewed: Option<DateTime<Utc>>,
+    head: Option<&str>,
+) -> String {
     let mut body = format!(
         "{marker}\nPR #{pr}'s `{label}` claim is held by the {role} of sweep `{sweep}` on host \
          `{host}`. This comment is a **PR lease record** (#9401): its liveness signal is its own \
          forge-assigned `updated_at`, renewed while the {role} works and released when it is \
          done. Another {role} that finds this lease live stands down before touching a worktree. \
          See `defaults/docs/lease-record.md` § \"PR-phase leases\".",
-        marker = me.lease_marker(),
+        marker = me.lease_marker_at(head),
         label = me.claim_label_text(),
         role = me.role.as_str(),
         sweep = me.sweep,
@@ -875,6 +982,23 @@ pub(crate) fn lease_body(me: &Identity, pr: u64, renewed: Option<DateTime<Utc>>)
         body.push_str(&format!("\n<!-- loom:pr-lease-renewed at={} -->", at.to_rfc3339()));
     }
     body
+}
+
+/// The visible prose `release_with` leaves on a row it releases (#14807):
+/// the live record's text says the claim "is held", and a human reading the
+/// PR must not keep seeing that behind a released marker. `reaped` words it
+/// as the role runner's reap of a claimant that ended without releasing.
+pub(crate) fn released_body(holder: &Identity, pr: u64, reaped: bool) -> String {
+    format!(
+        "PR #{pr}'s `{label}` lease for the {role} of sweep `{sweep}` on host `{host}` was {verb}. \
+         This **PR lease record** (#9401) is no longer live. \
+         See `defaults/docs/lease-record.md` § \"PR-phase leases\".",
+        verb = if reaped { "reaped" } else { "released" },
+        label = holder.claim_label_text(),
+        role = holder.role.as_str(),
+        sweep = holder.sweep,
+        host = holder.host,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -934,8 +1058,10 @@ pub(crate) enum PrLeaseAction {
     /// sweep id (the claim's `--watch-pid`/`--sweep-id` was omitted; the
     /// output names it), nothing released (#13132).
     Release(ReleaseArgs),
-    /// Print `PR_LEASE_STATE=free|held-self|held-peer|unknown` (+ holder).
-    /// Exit 0 free/held-self, 4 held-peer, 5 unknown.
+    /// Print `PR_LEASE_STATE=free|held-self|held-peer|held-backstop|unknown`.
+    /// Exit 0 free/held-self, 4 held-peer (+ holder), 5 unknown, 6 held-backstop.
+    /// A Judge backstop hold includes `PR_LEASE_BACKSTOP_UNTIL=<RFC3339>` and,
+    /// for a gate-refusal cooldown, `PR_LEASE_BACKSTOP_REFUSED=<token>`.
     Check(Common),
     /// Internal: renew-only (#11906). Re-attach to this claimant's own live
     /// lease and start its renewer; never posts a lease. Exit 0 = attached;
@@ -951,6 +1077,14 @@ pub(crate) enum PrLeaseAction {
     /// Always 0.
     #[command(hide = true)]
     Reap(ReapArgs),
+    /// Operator (#15096): release Judge no-verdict backstop holds without a
+    /// push or a label change, by rewriting each trusted in-window record on
+    /// the PR from `verdict=none` to `verdict=cleared` (which no hold reader
+    /// counts). `--pr N` clears one PR; `--all` clears every open
+    /// `loom:review-requested` PR `lease pr check --role judge` reports
+    /// `held-backstop`. Exit 0 = done (a `BACKSTOP_CLEAR pr=<n> cleared=<k>`
+    /// line per PR); 1 = a read, the write target or a rewrite failed.
+    BackstopClear(BackstopClearArgs),
 }
 
 /// `release`'s arguments: the shared flags plus the pass's own skip reason.
@@ -996,7 +1130,66 @@ pub(crate) struct ReapArgs {
     pub(crate) workspace: PathBuf,
 }
 
+/// `backstop-clear`'s arguments (#15096): one PR, or every held one.
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct BackstopClearArgs {
+    /// The PR whose Judge no-verdict records to clear.
+    #[arg(long, value_name = "PR", required_unless_present = "all")]
+    pub(crate) pr: Option<u64>,
+    /// Clear every open `loom:review-requested` PR the backstop holds
+    /// (`lease pr check --role judge` answers `held-backstop`).
+    #[arg(long, conflicts_with = "pr")]
+    pub(crate) all: bool,
+    /// Repo checkout to operate in.
+    #[arg(long, default_value = ".")]
+    pub(crate) workspace: PathBuf,
+}
+
 impl PrLeaseAction {
+    /// Tools-only dispatch. The daemon runs the same actions without consulting
+    /// tools mode, and retains its scheduled attach/reap entry points.
+    pub(crate) fn run_tools(mut self) -> Result<()> {
+        use crate::forge_cmd::{detect_forge, ForgeType};
+        use crate::tools_mode::{configure_forge_read_route, MODE_ENV};
+
+        let workspace = match &mut self {
+            Self::Claim(common) | Self::Check(common) | Self::Fence(common) => {
+                &mut common.workspace
+            }
+            Self::Release(args) => &mut args.common.workspace,
+            Self::RenewLoop(args) => &mut args.workspace,
+            Self::Attach(_) | Self::Reap(_) => {
+                eprintln!("loom-tools lease pr: attach and reap are daemon service operations; use loom-daemon");
+                std::process::exit(super::forge_read::EX_WRITE_VERB_NOT_MIGRATED);
+            }
+            Self::BackstopClear(_) => {
+                eprintln!(
+                    "loom-tools lease pr: backstop-clear is an operator verb of loom-daemon; use loom-daemon lease pr backstop-clear"
+                );
+                std::process::exit(super::forge_read::EX_WRITE_VERB_NOT_MIGRATED);
+            }
+        };
+        let root = match crate::repo_root::resolve_repo_root(&workspace.to_string_lossy()) {
+            Ok(root) => root,
+            Err(error) if matches!(self, Self::RenewLoop(_)) => return Err(error),
+            // Retain each agent-facing verb's no-checkout result.
+            Err(_) => return self.run(),
+        };
+        *workspace = root;
+        if detect_forge(Some(workspace)) == ForgeType::GitHub {
+            let mode = configure_forge_read_route(workspace).map_err(anyhow::Error::msg)?;
+            if mode == "fleet" {
+                crate::forge_gateway::require_cli_read_route();
+            }
+            // The existing self-spawn passes the canonical workspace and inherits
+            // this validated mode. Its fresh process resolves the route again.
+            std::env::set_var(MODE_ENV, mode);
+        } else if matches!(self, Self::RenewLoop(_)) {
+            return Ok(());
+        }
+        self.run()
+    }
+
     pub(crate) fn run(self) -> Result<()> {
         let code = match self {
             Self::RenewLoop(args) => {
@@ -1025,6 +1218,9 @@ impl PrLeaseAction {
                 };
                 with_context_as(&common, Some(&r.host), EXIT_HELD, true, |ctx| ctx.reap(&r.reason))
             }
+            // An operator verb, not a claimant's: it has no lease identity,
+            // so it resolves its own context (cli/pr_lease/backstop.rs).
+            Self::BackstopClear(a) => backstop::backstop_clear(&a),
         };
         std::process::exit(code)
     }
@@ -1123,7 +1319,7 @@ impl Ctx {
         self.common.pr
     }
 
-    fn state_of(&self, rows: Option<&[Row]>) -> ClaimState {
+    fn state_of(&self, rows: Option<&[RoleLeaseRow]>) -> ClaimState {
         claim_state(rows, &self.me, (self.now)(), self.ttl)
     }
 
@@ -1131,11 +1327,37 @@ impl Ctx {
         eprintln!("lease pr {} #{}: {line}", self.me.role.as_str(), self.pr());
     }
 
+    /// The stand-down of a confirmed writer rate limit (#13746): confirm the
+    /// reset from the scoped budget evidence — the persisted bucket book,
+    /// else one bounded free probe of the writer directory, never a poll per
+    /// candidate — put the bounded facts on the final stderr line (the last
+    /// line, so `loom.dispatch.claim_stderr_tail` keeps them), and print the
+    /// typed handoff the daemon's preclaim parses. The public exit contract
+    /// is unchanged: unverified, nothing written.
+    fn writer_limited_exit(&self, limited: &mut crate::writer_limit::WriterLimited) -> i32 {
+        limited.confirm_reset(Some(&self.gh.root), None);
+        self.say(&limited.stderr_line());
+        println!("{}", limited.handoff_line());
+        EXIT_UNVERIFIED
+    }
+
     /// `claim`: pre-check, publish, verify order, start renewal. With
     /// `--step`, an ordering that stays unverifiable is refused (exit 5)
     /// rather than held ([`verify_claim_order`](Self::verify_claim_order)).
     pub(crate) fn claim(&self) -> i32 {
         if let Err(why) = &self.gh.write_repo {
+            // The write-scope probe could not verify the write: a confirmed
+            // rate limit of the writer it probed is named as such (#13746);
+            // every other refusal keeps its own diagnostic.
+            if let Some(mut limited) = crate::writer_limit::WriterLimited::classify(
+                crate::writer_limit::WriterStage::PermissionProbe,
+                None,
+                why,
+            ) {
+                let nwo = self.gh.read_slug().unwrap_or_default();
+                limited = limited.with_identity(writer_dir_from_env().as_deref(), &nwo);
+                return self.writer_limited_exit(&mut limited);
+            }
             self.say(&format!("refusing to write here (#9548): {why} — stand down"));
             return EXIT_UNVERIFIED;
         }
@@ -1161,12 +1383,10 @@ impl Ctx {
             ClaimState::HeldBySelf { id } => {
                 self.say(&format!("already held by this claimant (comment {id}); re-attaching"));
                 // The renewer ages its guard from the lease's last forge write.
-                let leased_at = rows
-                    .iter()
-                    .flatten()
-                    .find(|r| r.id == id)
-                    .map_or_else(self.now, |r| r.updated_at);
-                self.start_renewal(id, leased_at);
+                let own = rows.iter().flatten().find(|r| r.id == id);
+                let leased_at = own.map_or_else(self.now, |r| r.updated_at);
+                let head = own.and_then(|r| lease_head(&r.body));
+                self.start_renewal(id, leased_at, head.as_deref());
                 crate::observability::lifecycle::role_target::record_claim(self.pr());
                 self.list_held();
                 println!("{} {}", self.me.host, self.me.sweep);
@@ -1180,13 +1400,31 @@ impl Ctx {
         if let Some(code) = rows.as_deref().and_then(|r| self.activity_refusal(r)) {
             return code;
         }
-        let body = lease_body(&self.me, self.pr(), None);
+        // #15967: a Doctor's lease records the head it found, so its release
+        // can tell a pass that pushed from one that did not.
+        let head = (self.me.role == Role::Doctor)
+            .then(|| self.gh.pr_head(self.pr()))
+            .flatten()
+            .and_then(|(open, head, _)| open.then_some(head));
+        let body = lease_body(&self.me, self.pr(), None, head.as_deref());
         // Before the post, so the renewer's guard never overestimates the
         // lease's remaining life.
         let leased_at = (self.now)();
-        let Some(own_id) = self.gh.post(self.pr(), &body) else {
-            self.say("could not post the lease comment; no claim taken — stand down");
-            return EXIT_UNVERIFIED;
+        let own_id = match self.gh.post_detail(self.pr(), &body) {
+            Ok(id) => id,
+            Err(PostFailure::WriterLimited(mut limited)) => {
+                // The POST named the writer rate-limited: say so, hand the
+                // facts to the preclaim, and stand down (#13746).
+                let nwo = self.gh.write_repo.clone().unwrap_or_default();
+                limited = limited.with_identity(writer_dir_from_env().as_deref(), &nwo);
+                return self.writer_limited_exit(&mut limited);
+            }
+            Err(PostFailure::Other(why)) => {
+                self.say(&format!(
+                    "could not post the lease comment; no claim taken — stand down: {why}"
+                ));
+                return EXIT_UNVERIFIED;
+            }
         };
         match self.verify_claim_order() {
             Ordering::Unverified if self.common.step.is_some() => {
@@ -1218,7 +1456,7 @@ impl Ctx {
             }
             Ordering::Won | Ordering::Unverified => {
                 self.prune_dead(rows.as_deref());
-                self.start_renewal(own_id, leased_at);
+                self.start_renewal(own_id, leased_at, head.as_deref());
                 self.say(&format!(
                     "lease {own_id} held (host={} sweep={}); add `{}` now",
                     self.me.host,
@@ -1235,7 +1473,7 @@ impl Ctx {
 
     /// Delete this host's dead lease records beyond the newest
     /// [`KEEP_DEAD_RECORDS`] (#13245). Non-fatal: a failed delete is ignored.
-    fn prune_dead(&self, rows: Option<&[Row]>) {
+    fn prune_dead(&self, rows: Option<&[RoleLeaseRow]>) {
         let Some(rows) = rows else { return };
         let ids = prune_candidates(rows, &self.me.host, (self.now)(), self.ttl, KEEP_DEAD_RECORDS);
         let gone = ids.iter().filter(|id| self.gh.delete(**id)).count();
@@ -1252,12 +1490,10 @@ impl Ctx {
         let rows = self.gh.read_rows_retrying(self.pr(), &self.policy);
         match self.state_of(rows.as_deref()) {
             ClaimState::HeldBySelf { id } => {
-                let leased_at = rows
-                    .iter()
-                    .flatten()
-                    .find(|r| r.id == id)
-                    .map_or_else(self.now, |r| r.updated_at);
-                self.start_renewal(id, leased_at);
+                let own = rows.iter().flatten().find(|r| r.id == id);
+                let leased_at = own.map_or_else(self.now, |r| r.updated_at);
+                let head = own.and_then(|r| lease_head(&r.body));
+                self.start_renewal(id, leased_at, head.as_deref());
                 EXIT_HELD
             }
             ClaimState::HeldByPeer { holder, .. } => {
@@ -1373,7 +1609,9 @@ impl Ctx {
         Ordering::Won
     }
 
-    fn start_renewal(&self, comment_id: u64, leased_at: DateTime<Utc>) {
+    /// `head` is a Doctor lease's claim-time head, handed to the renewer so
+    /// every renewal keeps it on the marker (#15967).
+    fn start_renewal(&self, comment_id: u64, leased_at: DateTime<Utc>, head: Option<&str>) {
         if !self.manage_renewer {
             return;
         }
@@ -1381,7 +1619,7 @@ impl Ctx {
             self.say("no --watch-pid: lease not renewed, it ages out at the TTL");
             return;
         };
-        let line = renew::spawn(self, comment_id, watch_pid, leased_at);
+        let line = renew::spawn(self, comment_id, watch_pid, leased_at, head);
         self.say(&line);
     }
 
@@ -1488,56 +1726,102 @@ impl Ctx {
             }
         };
         let mut released = 0;
-        // #11855: a Judge leaving the PR still waiting for review records it.
-        let mut extra = None;
-        for row in rows {
+        // #14392: own rows already carrying the released marker (the verdict
+        // step released first); counted only to word the summary line.
+        let mut already_released = 0;
+        // #11855 / #15967: a Judge or a Doctor leaving the PR where its lease
+        // found it records it. The PR is read once, and only once an own
+        // lease row is being released; an issue-scoped lease (Curator,
+        // Champion promote) has no PR to read.
+        let pr_state = std::cell::OnceCell::new();
+        let pr_state_of = || {
+            if !matches!(self.me.role, Role::Doctor | Role::Judge) {
+                return None;
+            }
+            pr_state.get_or_init(|| self.gh.pr_head(self.pr())).clone()
+        };
+        // The no-change records this release wrote: `(head, role)` each.
+        let mut recorded: Vec<(String, crate::judge_backstop::PassRole)> = Vec::new();
+        for row in &rows {
             // Our own lease, whatever step it named (ownership ignores it).
             let holder = match parse_record(&row.body) {
                 Some(Record::Lease(holder)) if holder == self.me => holder,
+                Some(Record::Released(holder)) if holder == self.me => {
+                    already_released += 1;
+                    continue;
+                }
                 _ => continue,
             };
-            let extra = extra.get_or_insert_with(|| {
-                // Only a Judge's release records anything from the PR head
-                // (#11855); an issue-scoped lease (Curator, Champion promote)
-                // has no PR to read.
-                let head = if self.me.role == Role::Judge {
-                    self.gh.pr_head(self.pr())
-                } else {
-                    None
-                };
-                match reaped {
-                    None => {
-                        let skipped = crate::judge_backstop::skipped_for_pending_ci(skip_reason);
-                        let refused = crate::judge_backstop::refusal_token(skip_reason);
-                        backstop::release_fields(self.me.role, head, refused.as_deref(), |sha| {
-                            self.gh.ci_state(sha).exempts(skipped)
-                        })
-                    }
-                    Some(reason) => backstop::reaped_release_fields(self.me.role, head, reason),
+            // A Doctor's lease carries the head it found (#15967): a pass
+            // that pushed left it and records nothing.
+            let claimed_head = lease_head(&row.body);
+            let extra = match reaped {
+                None => {
+                    let skipped = crate::judge_backstop::skipped_for_pending_ci(skip_reason);
+                    let refused = crate::judge_backstop::refusal_token(skip_reason);
+                    backstop::release_fields(
+                        self.me.role,
+                        pr_state_of(),
+                        refused.as_deref(),
+                        |sha| self.gh.ci_state(sha).exempts(skipped),
+                        claimed_head.as_deref(),
+                    )
                 }
-            });
-            let mut lines = row.body.lines();
-            lines.next();
-            let rest: Vec<&str> = lines.collect();
+                Some(reason) => backstop::reaped_release_fields(
+                    self.me.role,
+                    pr_state_of(),
+                    reason,
+                    claimed_head.as_deref(),
+                ),
+            };
+            let record = crate::judge_backstop::parse(&holder.released_marker_with(&extra));
             // The released marker keeps the lease's own step.
             // A Champion merge step's release records its outcome (#12616);
             // a reaped one died without releasing, so it has none.
-            let champion = if holder.step == Some(StepRole::ChampionPromote) {
-                String::new()
-            } else {
-                backstop::champion_outcome_fields(
-                    self.me.role,
-                    outcome.filter(|_| reaped.is_none()),
-                    stop_reason.filter(|_| reaped.is_none()),
-                )
+            let typed = backstop::champion_outcome(
+                self.me.role,
+                holder.step,
+                outcome.filter(|_| reaped.is_none()),
+                stop_reason.filter(|_| reaped.is_none()),
+            );
+            let champion = match &typed {
+                Some((word, reason)) => backstop::format_champion_outcome(word, reason.as_deref()),
+                None => String::new(),
             };
+            // #14807: the prose is rewritten too — the live record's text
+            // says the claim "is held", and no reader of the PR should keep
+            // seeing that behind a released marker. The renewal line, if
+            // any, goes with it: no reader parses it on a released row.
             let body = format!(
                 "{}\n{}",
                 holder.released_marker_with(&format!("{extra}{champion}")),
-                rest.join("\n")
+                released_body(&holder, self.pr(), reaped.is_some())
             );
             if self.gh.patch(row.id, &body).is_ok() {
                 released += 1;
+                // #15967: a no-change record landed (a gate-refused pass is
+                // not one); the per-head bound counts it below.
+                if let Some(record) = record.filter(|r| r.refused.is_none()) {
+                    recorded.push((record.head, record.role));
+                }
+                // Ownership ignores step tags so older leases can still be
+                // released. Telemetry requires a confirmed merge step on
+                // both sides, and a journal belonging to that repository
+                // and exact sweep.
+                if reaped.is_none()
+                    && holder.step == Some(StepRole::ChampionMerge)
+                    && self.me.step == holder.step
+                {
+                    if let Some((word, reason)) = &typed {
+                        crate::observability::pick_journal::record_released(
+                            &self.gh.root,
+                            self.pr(),
+                            &holder.sweep,
+                            word,
+                            reason.as_deref(),
+                        );
+                    }
+                }
             }
         }
         let verb = if reaped.is_some() {
@@ -1545,14 +1829,115 @@ impl Ctx {
         } else {
             "released"
         };
-        self.say(&format!("{verb} {released} lease comment(s); stopped {stopped} renewer(s)"));
+        self.say(&release_summary(verb, released, already_released, stopped));
+        self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded, reaped);
         (EXIT_HELD, released)
+    }
+
+    /// #15967: the per-head bound. A no-change record this release wrote at
+    /// `head` brings the PR's counted passes at that head to the limit, so
+    /// the PR is held for the operator: one comment with the evidence, the
+    /// `loom:operator` label, and a `hold.transition` `add` in the pick
+    /// journal. Best-effort and never the exit code; a PR already carrying
+    /// the operator hold under any name, or `loom:frozen` (a human's hold,
+    /// [`crate::judge_backstop::human_hold_in`]), is left as it is.
+    fn no_change_hold(
+        &self,
+        pr_state: Option<&(bool, String, Vec<String>)>,
+        rows: &[RoleLeaseRow],
+        recorded: &[(String, crate::judge_backstop::PassRole)],
+        reaped: Option<&str>,
+    ) {
+        use crate::judge_backstop as rules;
+        use rules::{Hold, Pass};
+        if recorded.is_empty() || !rules::enabled() {
+            return;
+        }
+        let Some((true, head, labels)) = pr_state else {
+            return;
+        };
+        let limit = crate::hyperparams::no_change_passes_per_head(&self.gh.root);
+        let records: Vec<(DateTime<Utc>, rules::NoVerdict)> = rows
+            .iter()
+            .filter_map(|r| rules::parse(&r.body).map(|nv| (r.updated_at, nv)))
+            .collect();
+        let passes = rules::no_change_passes(&records, head);
+        if !rules::reaches_hold(passes.len(), recorded.len(), limit) {
+            return;
+        }
+        if let Some(held) = rules::human_hold_in(labels) {
+            self.say(&format!(
+                "NO_CHANGE_HOLD: {} no-change review passes at head {head} (limit {limit}) but \
+                 the PR already carries `{held}`; nothing applied (#15967)",
+                passes.len() + recorded.len(),
+            ));
+            return;
+        }
+        let now = (self.now)();
+        let mut evidence: Vec<Pass> = passes.iter().map(|(at, nv)| Pass::of(*at, nv)).collect();
+        evidence.extend(
+            recorded
+                .iter()
+                .map(|(_, role)| Pass::now(*role, reaped, now)),
+        );
+        evidence.sort_by_key(|p| p.at);
+        let count = evidence.len();
+        let ci = self.gh.head_ci(head);
+        let hold = Hold {
+            head: head.clone(),
+            ci: ci
+                .as_ref()
+                .map_or_else(|| rules::CI_UNREADABLE.to_string(), |c| c.fingerprint.clone()),
+            count,
+            role: recorded[0].1,
+            released: None,
+        };
+        let body = rules::hold_comment(&hold, &evidence, ci.as_ref(), limit);
+        let commented = self.gh.post(self.pr(), &body).is_some();
+        let labeled = self.gh.add_label(self.pr(), rules::OPERATOR_LABEL);
+        crate::observability::pick_journal::record_bound_hold(
+            self.pr(),
+            hold.role.as_str(),
+            count,
+            labeled,
+        );
+        let state = match (commented, labeled) {
+            (true, true) => "held for the operator".to_string(),
+            (true, false) => format!("the `{}` label could not be added", rules::OPERATOR_LABEL),
+            (false, true) => "the evidence comment could not be posted".to_string(),
+            (false, false) => "neither the comment nor the label could be written".to_string(),
+        };
+        self.say(&format!(
+            "NO_CHANGE_HOLD: {count} no-change review passes at head {head} (limit {limit}); \
+             {state} (#15967)"
+        ));
     }
 
     /// `check`.
     pub(crate) fn check(&self) -> i32 {
-        let rows = self.gh.read_rows_retrying(self.pr(), &self.policy);
+        // #15105: keep the final read failure's reason — a probe whose whole
+        // contract is "report the state" must not fail silently.
+        let (rows, why) = match self.gh.read_rows_retrying_why(self.pr(), &self.policy) {
+            Ok(rows) => (Some(rows), None),
+            Err(why) => (None, Some(why)),
+        };
         let state = self.state_of(rows.as_deref());
+        if state == ClaimState::Unknown {
+            // stderr only: stdout stays exactly `PR_LEASE_STATE=unknown`.
+            self.say(&unreadable_check_line(why.as_deref()));
+        }
+        if let Some((until, refused)) = rows
+            .as_deref()
+            .filter(|_| state == ClaimState::Free)
+            .and_then(|rows| self.backstop_hold(rows))
+        {
+            println!("PR_LEASE_STATE=held-backstop");
+            println!("PR_LEASE_BACKSTOP_UNTIL={}", until.to_rfc3339());
+            if let Some(token) = refused {
+                println!("PR_LEASE_BACKSTOP_REFUSED={token}");
+            }
+            return backstop::EXIT_BACKSTOP;
+        }
         println!("PR_LEASE_STATE={}", state.as_str());
         match state {
             ClaimState::HeldByPeer { holder, .. } => {

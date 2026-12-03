@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use crate::role_validation;
 
 /// Arguments for `loom-daemon init [PATH]`. Lives here rather than inline in
-/// `main.rs`'s `Commands` enum so `main.rs` stays under its file-size ratchet.
+/// `main.rs`'s `Commands` enum.
 #[derive(clap::Args, Debug)]
 pub(crate) struct InitArgs {
     /// Target workspace directory (must be a git repository)
@@ -156,6 +156,7 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
             if !report.added.is_empty()
                 || !report.preserved.is_empty()
                 || !report.removed.is_empty()
+                || !report.linked.is_empty()
                 || !report.preserved_repo_owned.is_empty()
                 || !report.preserved_unmanaged.is_empty()
             {
@@ -185,6 +186,17 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                     for file in &report.removed {
                         println!("  - {file}");
                     }
+                }
+                // #16390: a managed directory committed as a symlink (linked
+                // install mode) is never written through — named here so the
+                // operator can see the install left it to its link target.
+                if !report.linked.is_empty() {
+                    println!("\nLinked directories skipped ({}):", report.linked.len());
+                    for dir in &report.linked {
+                        println!("  > {dir}");
+                    }
+                    println!("\n  These directories are symlinks. Loom does not clean, copy");
+                    println!("  or remove anything through them; update the link target instead.");
                 }
                 // Issue #5971: a file inside a managed .loom/ directory that
                 // Loom cannot attribute to itself is preserved, never silently

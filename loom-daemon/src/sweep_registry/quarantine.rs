@@ -83,6 +83,18 @@ pub const DEFAULT_QUARANTINE_MAX_RELEASE_ATTEMPTS: u32 = 20;
 /// hand — only the former is safe to auto-release at startup.
 pub const QUARANTINE_COMMENT_MARKER: &str = "Auto-quarantined by loom-daemon (#3939)";
 
+/// The park comment's account of the fleet captain's no-progress hold
+/// (#14047), which is separate from the park: an operator's `quarantine
+/// clear` lifts it, a TTL expiry does not. Leading space, no trailing one.
+pub(super) fn no_progress_hold_note(issue: u32) -> String {
+    format!(
+        " On a fleet, the captain's separate no-progress backoff (30 min, 2 h, 6 h, then 24 h \
+         after consecutive failed steps) can still refuse this issue as `cooldown` after the \
+         park ends: `loom-daemon quarantine clear {issue}` lifts it too, but waiting out the TTL \
+         does not."
+    )
+}
+
 /// Resolved insta-crash-quarantine parameters (Issue #3939), set on the registry
 /// at construction so [`SweepRegistry::reap_once`] can enforce them without a
 /// per-tick config read. Defaults mirror the shipped constants (enabled — it is a
@@ -199,51 +211,28 @@ impl Default for PreflightTripwireConfig {
     }
 }
 
-/// Read `.loom/config.json → autonomous.workFinder.preflightTripwire.threshold`
-/// (Issue #4386), soft-failing to `None` on a missing file, malformed JSON, or
-/// an absent block — mirrors [`read_quarantine_file_config`].
-#[must_use]
-pub(crate) fn read_preflight_tripwire_file_threshold(repo_root: &Path) -> Option<u32> {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
-    crate::config_resolver::get_path(&effective, "autonomous.workFinder.preflightTripwire")
-        .and_then(|c| c.get("threshold"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|&n| n > 0)
-        .and_then(|n| u32::try_from(n).ok())
-}
-
-/// Read `.loom/config.json → autonomous.workFinder.preflightTripwire.probeCooldownSecs`
-/// (Issue #5030), soft-failing to `None` — mirrors
-/// [`read_preflight_tripwire_file_threshold`].
-#[must_use]
-pub(crate) fn read_preflight_probe_cooldown_secs(repo_root: &Path) -> Option<u64> {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
-    crate::config_resolver::get_path(&effective, "autonomous.workFinder.preflightTripwire")
-        .and_then(|c| c.get("probeCooldownSecs"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|&n| n > 0)
-}
-
 /// Resolve the full [`PreflightTripwireConfig`] for `repo_root` with
 /// precedence **env > config > default** (Issue #4386), mirroring
-/// [`resolve_quarantine_config`].
+/// [`resolve_quarantine_config`]: `autonomous.workFinder.preflightTripwire`
+/// is read once, then each knob layers its env override on top.
 #[must_use]
 pub fn resolve_preflight_tripwire_config(repo_root: &Path) -> PreflightTripwireConfig {
-    let threshold = std::env::var(PREFLIGHT_TRIPWIRE_THRESHOLD_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .or_else(|| read_preflight_tripwire_file_threshold(repo_root))
-        .unwrap_or(DEFAULT_PREFLIGHT_TRIPWIRE_THRESHOLD);
-    let probe_cooldown_secs = std::env::var(PREFLIGHT_PROBE_COOLDOWN_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .or_else(|| read_preflight_probe_cooldown_secs(repo_root))
-        .unwrap_or(DEFAULT_PREFLIGHT_PROBE_COOLDOWN_SECS);
+    let effective = crate::config_resolver::resolve_effective_config(repo_root);
+    let block =
+        crate::config_resolver::get_path(&effective, "autonomous.workFinder.preflightTripwire");
     PreflightTripwireConfig {
-        threshold,
-        probe_cooldown: Duration::from_secs(probe_cooldown_secs),
+        threshold: env_or_config_positive_u32(
+            block,
+            PREFLIGHT_TRIPWIRE_THRESHOLD_ENV,
+            "threshold",
+            DEFAULT_PREFLIGHT_TRIPWIRE_THRESHOLD,
+        ),
+        probe_cooldown: Duration::from_secs(env_or_config_positive_u64(
+            block,
+            PREFLIGHT_PROBE_COOLDOWN_ENV,
+            "probeCooldownSecs",
+            DEFAULT_PREFLIGHT_PROBE_COOLDOWN_SECS,
+        )),
     }
 }
 
@@ -251,110 +240,50 @@ pub fn resolve_preflight_tripwire_config(repo_root: &Path) -> PreflightTripwireC
 // Insta-crash quarantine config resolution (Issue #3939)
 // ============================================================================
 
-/// The subset of `.loom/config.json → autonomous.workFinder.quarantine` this
-/// module consumes (Issue #3939). Each field is `Option` so an absent key falls
-/// through to the env-var / built-in-default resolution — precedence
-/// **env > config > default** for every knob, matching the rest of the module.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QuarantineFileConfig {
-    /// `autonomous.workFinder.quarantine.enabled` — whether quarantine runs.
-    pub enabled: Option<bool>,
-    /// `autonomous.workFinder.quarantine.threshold` — consecutive insta-crashes
-    /// before quarantine (zero/invalid dropped to `None`).
-    pub threshold: Option<u32>,
-    /// `autonomous.workFinder.quarantine.ttlSecs` — quarantine TTL, in seconds
-    /// (zero/invalid dropped to `None`).
-    pub ttl_secs: Option<u64>,
-    /// `autonomous.workFinder.quarantine.instaCrashSecs` — insta-crash window, in
-    /// seconds (zero/invalid dropped to `None`).
-    pub insta_crash_secs: Option<u64>,
-    /// `autonomous.workFinder.quarantine.maxReleaseAttempts` — the release-retry
-    /// ceiling (Issue #8953; zero/invalid dropped to `None`).
-    pub max_release_attempts: Option<u32>,
-}
-
-/// Read `.loom/config.json → autonomous.workFinder.quarantine` (Issue #3939),
-/// soft-failing every field to `None` on a missing file, malformed JSON, or an
-/// absent `autonomous` / `workFinder` / `quarantine` block. Mirrors
-/// [`read_startup_race_config`].
-#[must_use]
-pub fn read_quarantine_file_config(repo_root: &Path) -> QuarantineFileConfig {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
-    let Some(q) = crate::config_resolver::get_path(&effective, "autonomous.workFinder.quarantine")
-    else {
-        return QuarantineFileConfig::default();
-    };
-    QuarantineFileConfig {
-        enabled: q.get("enabled").and_then(serde_json::Value::as_bool),
-        threshold: q
-            .get("threshold")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&n| n > 0)
-            .and_then(|n| u32::try_from(n).ok()),
-        ttl_secs: q
-            .get("ttlSecs")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&s| s > 0),
-        insta_crash_secs: q
-            .get("instaCrashSecs")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&s| s > 0),
-        max_release_attempts: q
-            .get("maxReleaseAttempts")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&n| n > 0)
-            .and_then(|n| u32::try_from(n).ok()),
-    }
-}
-
 /// Resolve the full [`QuarantineConfig`] for `repo_root` with precedence
-/// **env > config > default** for every knob (Issue #3939). Reads the file
-/// config internally, then layers env overrides on top, then the shipped
-/// defaults. Enabled defaults **on** — it is a safety backstop.
+/// **env > config > default** for every knob (Issue #3939): the
+/// `autonomous.workFinder.quarantine` block is read once — by this resolver
+/// and the TTL ceiling alike (#15663) — then each knob layers its env
+/// override on top, then the shipped defaults. Enabled defaults **on** — it
+/// is a safety backstop. `instaCrashSecs` is the one knob typed `i64` (the
+/// window is compared in chrono seconds): a resolved value too large for it
+/// falls back to the default.
 #[must_use]
 pub fn resolve_quarantine_config(repo_root: &Path) -> QuarantineConfig {
-    let file = read_quarantine_file_config(repo_root);
+    let effective = crate::config_resolver::resolve_effective_config(repo_root);
+    let block = crate::config_resolver::get_path(&effective, "autonomous.workFinder.quarantine");
 
-    let enabled = crate::env_flag::env_flag(QUARANTINE_ENABLE_ENV)
-        .or(file.enabled)
-        .unwrap_or(true);
-
-    let threshold = std::env::var(QUARANTINE_THRESHOLD_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .or(file.threshold)
-        .unwrap_or(DEFAULT_QUARANTINE_THRESHOLD);
-
-    let ttl_secs = std::env::var(QUARANTINE_TTL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .or(file.ttl_secs)
-        .unwrap_or(DEFAULT_QUARANTINE_TTL_SECS);
-
-    let insta_crash_secs = std::env::var(QUARANTINE_INSTA_CRASH_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .or(file.insta_crash_secs)
-        .and_then(|s| i64::try_from(s).ok())
-        .unwrap_or(DEFAULT_QUARANTINE_INSTA_CRASH_SECS);
-
-    let max_release_attempts = std::env::var(QUARANTINE_MAX_RELEASE_ATTEMPTS_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .or(file.max_release_attempts)
-        .unwrap_or(DEFAULT_QUARANTINE_MAX_RELEASE_ATTEMPTS);
+    let ttl_secs = env_or_config_positive_u64(
+        block,
+        QUARANTINE_TTL_ENV,
+        "ttlSecs",
+        DEFAULT_QUARANTINE_TTL_SECS,
+    );
+    let insta_crash_secs = i64::try_from(env_or_config_positive_u64(
+        block,
+        QUARANTINE_INSTA_CRASH_ENV,
+        "instaCrashSecs",
+        u64::try_from(DEFAULT_QUARANTINE_INSTA_CRASH_SECS).unwrap_or_default(),
+    ))
+    .unwrap_or(DEFAULT_QUARANTINE_INSTA_CRASH_SECS);
 
     QuarantineConfig {
-        enabled,
-        threshold,
+        enabled: env_or_config_bool(block, QUARANTINE_ENABLE_ENV, "enabled", true),
+        threshold: env_or_config_positive_u32(
+            block,
+            QUARANTINE_THRESHOLD_ENV,
+            "threshold",
+            DEFAULT_QUARANTINE_THRESHOLD,
+        ),
         ttl: Duration::from_secs(ttl_secs),
-        ttl_max: resolve_quarantine_ttl_max(repo_root, ttl_secs),
+        ttl_max: resolve_quarantine_ttl_max_from_block(block, ttl_secs),
         insta_crash_secs,
-        max_release_attempts,
+        max_release_attempts: env_or_config_positive_u32(
+            block,
+            QUARANTINE_MAX_RELEASE_ATTEMPTS_ENV,
+            "maxReleaseAttempts",
+            DEFAULT_QUARANTINE_MAX_RELEASE_ATTEMPTS,
+        ),
     }
 }
 
@@ -411,9 +340,17 @@ impl SweepRegistry {
         // dispatch-backoff window — otherwise a cleared quarantine could still
         // be held back for up to `DispatchBackoffConfig::max`, making the
         // operator command look like it did nothing.
-        // #11930: and the fleet's fast-failure streak, here and on the peers;
-        // otherwise the first failure after the clear re-parks on stale counts.
-        self.break_fleet_fast_fail_streak(issue);
+        // #13919: and the captain's count and park order, which is what
+        // refuses the item fleet-wide while a captain-ordered park stands.
+        // Sent whether or not this host holds the park: the operator may run
+        // the clear on any host.
+        // #14047: an operator's clear also lifts the captain's no-progress
+        // hold (`Cleared`); a TTL expiry does not (below).
+        crate::fleet_dispatch::worker::park_ended(
+            &self.config.workspace_root,
+            issue,
+            crate::fleet_dispatch::proto::ParkEndCause::Cleared,
+        );
         self.clear_dispatch_backoff(issue);
         // #6670: same reasoning for the no-op re-dispatch cooldown — an
         // operator clearing a quarantine wants the issue dispatchable NOW,
@@ -950,6 +887,16 @@ impl SweepRegistry {
             // The generation marker is deliberately KEPT (vibesql#6639): it is
             // the probation that re-quarantines on the first further crash.
             self.insta_crash_counts.remove(&issue);
+            // #13919: the park is over, so the captain's hold for it ends too;
+            // otherwise the item is refused fleet-wide past the TTL its park
+            // comment names. The captain's no-progress hold stands (#14047):
+            // the ladder is the fleet's backoff for an item that keeps
+            // failing, and an automatic release must not defeat it.
+            crate::fleet_dispatch::worker::park_ended(
+                &self.config.workspace_root,
+                issue,
+                crate::fleet_dispatch::proto::ParkEndCause::Expired,
+            );
 
             // Issue #4206 (refined by #5725): before restoring the forge
             // label, check whether a human re-applied `loom:blocked` well
@@ -1051,13 +998,14 @@ impl SweepRegistry {
              is paused so it stops occupying a global concurrency slot and starving other work. \
              Once the underlying cause is fixed, clear the quarantine with `loom-daemon \
              quarantine clear {issue}`, or simply wait for the {ttl}s TTL — both paths release the \
-             in-memory pause AND restore `loom:issue` (#4110).{escalation} Note: manually flipping \
+             in-memory pause AND restore `loom:issue` (#4110).{hold_note}{escalation} Note: manually flipping \
              `loom:blocked` -> `loom:issue` on the forge does NOT release the daemon's in-memory \
              quarantine on its own — the work finder skips it until the CLI clear or the TTL \
              fires.",
             marker = QUARANTINE_COMMENT_MARKER,
             secs = self.quarantine_config.insta_crash_secs,
             ttl = self.effective_quarantine_ttl(issue).as_secs(),
+            hold_note = no_progress_hold_note(issue),
             escalation = self.quarantine_escalation_note(issue),
         );
         // The forge writes are shared with the #11854 fast-fail park.
@@ -1139,6 +1087,7 @@ impl SweepRegistry {
 )]
 mod tests {
     use super::*;
+    use crate::env_test_support::EnvGuard;
     use crate::sweep_registry::test_support::*;
     use serial_test::serial;
     use std::os::unix::fs::PermissionsExt;
@@ -1325,7 +1274,6 @@ mod tests {
 
         assert!(registry.noop_cooldown_remaining(35, Utc::now()).is_some());
         assert!(registry.clear_quarantine(35));
-        assert_eq!(registry.noop_release_count(35), 0);
         assert!(registry.noop_cooldown_remaining(35, Utc::now()).is_none());
     }
 
@@ -2062,6 +2010,65 @@ mod tests {
         );
     }
 
+    /// #16162: a quarantined tracker — the body's standalone marker — loses
+    /// its `loom:blocked` but does not get `loom:issue` re-armed, and the line
+    /// names this writer. A fenced or inline mention is not a tracker: it
+    /// gets the label.
+    #[test]
+    fn clear_quarantine_does_not_re_arm_a_tracker() {
+        for (body, restores) in [
+            ("hub\n<!-- loom:tracker -->\n- [ ] #1", false),
+            ("see <!-- loom:tracker --> inline", true),
+            ("```\n<!-- loom:tracker -->\n```", true),
+        ] {
+            let dir = tempdir().unwrap();
+            let gh_log = dir.path().join("gh-invocations.log");
+            // The body as a JSON string literal, so a multi-line body survives.
+            let body = serde_json::to_string(body).unwrap().replace('\'', r"'\''");
+            let fake_gh = dir.path().join("fake-gh.sh");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  *'.state'*) printf '{{"state":"open","closed_at":null,"labels":["loom:blocked"],"body":%s}}' '{body}' ;;
+esac
+exit 0
+"#,
+                log = gh_log.display(),
+            );
+            std::fs::write(&fake_gh, &script).unwrap();
+            let mut perms = std::fs::metadata(&fake_gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_gh, perms).unwrap();
+
+            let mut config = SweepRegistryConfig::new(dir.path().to_path_buf());
+            config.gh_bin = Some(fake_gh);
+            config.skip_label_flip = false;
+            let mut registry = SweepRegistry::new(config);
+            registry.quarantined.insert(16165, Utc::now());
+            registry.insta_crash_counts.insert(16165, 3);
+
+            let lines = crate::test_log_capture::capture_logs(|| {
+                assert!(registry.clear_quarantine(16165));
+            });
+
+            let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+            assert!(
+                gh_calls.contains("issue edit 16165 --remove-label loom:blocked"),
+                "{body}: {gh_calls}"
+            );
+            assert_eq!(gh_calls.contains("--add-label loom:issue"), restores, "{body}: {gh_calls}");
+            assert_eq!(
+                lines.iter().any(|(level, line)| *level == log::Level::Info
+                    && line.contains("sweep_registry: quarantine release:")
+                    && line.contains("NOT re-adding `loom:issue`")
+                    && line.contains("#16165")),
+                !restores,
+                "{body}: {lines:?}"
+            );
+        }
+    }
+
     /// A no-op clear (issue not quarantined) must NOT touch the forge — no
     /// stray label edit for an issue that was never blocked.
     #[test]
@@ -2364,56 +2371,132 @@ exit 0
         assert_eq!(resolved.insta_crash_secs, 30);
     }
 
-    /// Config-file parsing of `autonomous.workFinder.quarantine` (#3939).
+    /// The pre-flight tripwire's knobs resolve env > config > default
+    /// (#4386, #5030): a configured block beats the shipped defaults.
     #[test]
     #[serial]
-    fn read_quarantine_file_config_parses_block() {
-        // Ensure env does not shadow the file values for the resolve assertion.
-        std::env::remove_var(QUARANTINE_THRESHOLD_ENV);
-        std::env::remove_var(QUARANTINE_TTL_ENV);
-        std::env::remove_var(QUARANTINE_INSTA_CRASH_ENV);
-        std::env::remove_var(QUARANTINE_ENABLE_ENV);
+    fn resolve_preflight_tripwire_config_reads_block() {
+        let _env = EnvGuard::clear(&[
+            PREFLIGHT_TRIPWIRE_THRESHOLD_ENV,
+            PREFLIGHT_PROBE_COOLDOWN_ENV,
+        ]);
+        let dir = tempdir().unwrap();
+        let loom = dir.path().join(".loom");
+        std::fs::create_dir_all(&loom).unwrap();
+        std::fs::write(
+            loom.join("config.json"),
+            r#"{"autonomous":{"workFinder":{"preflightTripwire":{"threshold":5,"probeCooldownSecs":60}}}}"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_preflight_tripwire_config(dir.path());
+        assert_eq!(resolved.threshold, 5);
+        assert_eq!(resolved.probe_cooldown, Duration::from_secs(60));
+    }
+
+    /// A set env var beats the tripwire's config block (#4386, #5030).
+    #[test]
+    #[serial]
+    fn resolve_preflight_tripwire_config_env_overrides_block() {
+        let _threshold = EnvGuard::set(PREFLIGHT_TRIPWIRE_THRESHOLD_ENV, "7");
+        let _cooldown = EnvGuard::set(PREFLIGHT_PROBE_COOLDOWN_ENV, "120");
+        let dir = tempdir().unwrap();
+        let loom = dir.path().join(".loom");
+        std::fs::create_dir_all(&loom).unwrap();
+        std::fs::write(
+            loom.join("config.json"),
+            r#"{"autonomous":{"workFinder":{"preflightTripwire":{"threshold":5,"probeCooldownSecs":60}}}}"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_preflight_tripwire_config(dir.path());
+        assert_eq!(resolved.threshold, 7);
+        assert_eq!(resolved.probe_cooldown, Duration::from_secs(120));
+    }
+
+    /// A zero or non-numeric tripwire env value falls through to the shipped
+    /// defaults (#4386, #5030).
+    #[test]
+    #[serial]
+    fn resolve_preflight_tripwire_config_zero_or_invalid_env_falls_through() {
+        let _threshold = EnvGuard::set(PREFLIGHT_TRIPWIRE_THRESHOLD_ENV, "0");
+        let _cooldown = EnvGuard::set(PREFLIGHT_PROBE_COOLDOWN_ENV, "soon");
+        let dir = tempdir().unwrap();
+
+        let resolved = resolve_preflight_tripwire_config(dir.path());
+        assert_eq!(resolved, PreflightTripwireConfig::default());
+    }
+
+    /// Every env var that can shadow the `quarantine` config block (#3939,
+    /// #8953, vibesql#6639) — cleared by the resolver tests below.
+    const QUARANTINE_KNOB_ENV: [&str; 6] = [
+        QUARANTINE_ENABLE_ENV,
+        QUARANTINE_THRESHOLD_ENV,
+        QUARANTINE_TTL_ENV,
+        QUARANTINE_INSTA_CRASH_ENV,
+        QUARANTINE_MAX_RELEASE_ATTEMPTS_ENV,
+        QUARANTINE_TTL_MAX_ENV,
+    ];
+
+    /// Config-file resolution of `autonomous.workFinder.quarantine` (#3939):
+    /// the resolver folds a configured block in, knob for knob, with no env
+    /// set — and a knob the block leaves out still resolves to its default.
+    #[test]
+    #[serial]
+    fn resolve_quarantine_config_reads_block() {
+        let _env = EnvGuard::clear(&QUARANTINE_KNOB_ENV);
 
         let dir = tempdir().unwrap();
         let loom = dir.path().join(".loom");
         std::fs::create_dir_all(&loom).unwrap();
         std::fs::write(
             loom.join("config.json"),
-            r#"{"autonomous":{"workFinder":{"quarantine":{"enabled":true,"threshold":4,"ttlSecs":900,"instaCrashSecs":45}}}}"#,
+            r#"{"autonomous":{"workFinder":{"quarantine":{"enabled":true,"threshold":4,"ttlSecs":900,"instaCrashSecs":45,"maxReleaseAttempts":7}}}}"#,
         )
         .unwrap();
 
-        let file = read_quarantine_file_config(dir.path());
-        assert_eq!(file.enabled, Some(true));
-        assert_eq!(file.threshold, Some(4));
-        assert_eq!(file.ttl_secs, Some(900));
-        assert_eq!(file.insta_crash_secs, Some(45));
-
-        // And the full resolver folds them in (no env set).
         let resolved = resolve_quarantine_config(dir.path());
+        assert!(resolved.enabled);
         assert_eq!(resolved.threshold, 4);
         assert_eq!(resolved.ttl, Duration::from_secs(900));
         assert_eq!(resolved.insta_crash_secs, 45);
+        assert_eq!(resolved.max_release_attempts, 7);
+        assert_eq!(resolved.ttl_max, Duration::from_secs(DEFAULT_QUARANTINE_TTL_MAX_SECS));
     }
 
-    /// A missing `quarantine` block yields all-`None` (env/default resolution) —
-    /// zero behavior change for repos that never configure it.
+    /// A missing `quarantine` block resolves to the shipped defaults — zero
+    /// behavior change for repos that never configure it.
     #[test]
-    fn read_quarantine_file_config_absent_block_is_none() {
+    #[serial]
+    fn resolve_quarantine_config_absent_block_is_default() {
+        let _env = EnvGuard::clear(&QUARANTINE_KNOB_ENV);
+
         let dir = tempdir().unwrap();
         let loom = dir.path().join(".loom");
         std::fs::create_dir_all(&loom).unwrap();
         std::fs::write(loom.join("config.json"), r#"{"autonomous":{"workFinder":{}}}"#).unwrap();
-        let file = read_quarantine_file_config(dir.path());
-        assert_eq!(file, QuarantineFileConfig::default());
+        assert_eq!(resolve_quarantine_config(dir.path()), QuarantineConfig::default());
     }
 
     /// config_resolver migration (#4058): a value set only at the project
     /// tier is honored identically to the legacy file.
+    ///
+    /// Holds `loom_config_env` (it writes `PRIVATE_DEFAULTS_ENV`) around the
+    /// default `#[serial]` lock (the resolver reads the brake's own env vars),
+    /// in that order — the nesting `claim_reconciliation::trusted_comments_tests`
+    /// documents for a test that needs both.
     #[test]
     #[serial(loom_config_env)]
-    fn read_quarantine_file_config_project_tier_only_is_honored_like_legacy() {
-        std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    fn resolve_quarantine_config_project_tier_only_is_honored_like_legacy() {
+        resolve_quarantine_config_project_tier_only_is_honored_like_legacy_body();
+    }
+
+    /// The body of [`resolve_quarantine_config_project_tier_only_is_honored_like_legacy`].
+    #[serial]
+    fn resolve_quarantine_config_project_tier_only_is_honored_like_legacy_body() {
+        let _private_defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+        let _env = EnvGuard::clear(&QUARANTINE_KNOB_ENV);
+
         let dir = tempdir().unwrap();
         let project = dir.path().join(crate::config_resolver::PROJECT_CONFIG_REL);
         std::fs::create_dir_all(project.parent().unwrap()).unwrap();
@@ -2423,18 +2506,11 @@ exit 0
         )
         .unwrap();
 
-        let file = read_quarantine_file_config(dir.path());
-        std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
-        assert_eq!(
-            file,
-            QuarantineFileConfig {
-                enabled: Some(true),
-                threshold: Some(4),
-                ttl_secs: Some(900),
-                insta_crash_secs: Some(45),
-                max_release_attempts: None,
-            }
-        );
+        let resolved = resolve_quarantine_config(dir.path());
+        assert!(resolved.enabled);
+        assert_eq!(resolved.threshold, 4);
+        assert_eq!(resolved.ttl, Duration::from_secs(900));
+        assert_eq!(resolved.insta_crash_secs, 45);
     }
 
     /// Issue #5431: `apply_quarantine_label`'s forge calls (the
@@ -2495,7 +2571,7 @@ exit 0
         // process-wide for the daemon, #4458) and the assertion below fails
         // even though the no-op production behavior it exercises is
         // unaffected.
-        let _env_guard = ClearedGhConfigDirEnv::new();
+        let _env_guard = EnvGuard::clear(&["GH_CONFIG_DIR"]);
         crate::credential_preflight::clear_owner_root_registry();
         let dir = tempdir().unwrap();
         let gh_log = dir.path().join("gh.log");
@@ -2525,6 +2601,10 @@ exit 0
 /// because it is this module's extracted half, not a new peer subsystem.
 #[path = "provider_health_feedback.rs"]
 mod provider_health_feedback;
+// The shared Codex validate-then-write core, reachable as
+// `sweep_registry::apply_codex_terminal_feedback` for the role-tick seam
+// (#15824) — the same one-level re-export `crash_signals`' parsers get.
+pub(crate) use provider_health_feedback::apply_codex_terminal_feedback;
 
 #[cfg(test)]
 #[path = "quarantine_empty_pool_tests.rs"]
@@ -2535,7 +2615,7 @@ mod empty_pool_tests;
 mod dispatch_scope_tests;
 
 /// The quarantine-*release* retry policy (#4110 + the #8953 breaker check and
-/// attempt ceiling) — a sibling file per the file-size ratchet, same reason
-/// `provider_health_feedback.rs` was split out of this module.
+/// attempt ceiling) — a sibling file, like `provider_health_feedback.rs`
+/// split out of this module.
 #[path = "quarantine_release.rs"]
 mod quarantine_release;

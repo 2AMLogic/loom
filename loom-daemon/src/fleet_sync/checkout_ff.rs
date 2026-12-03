@@ -18,7 +18,7 @@
 //! | # | Check | State when it fails |
 //! |---|---|---|
 //! | 1 | `origin/HEAD` names the default branch (never a guessed `main`) | `no-default-branch` |
-//! | 2 | HEAD is on it (not another branch, not detached) | `wrong-branch` (a clean one is first put back, #13588) |
+//! | 2 | HEAD is on it (not another branch, not detached) | `wrong-branch` (a clean one is first put back, #13588; one with a tracked change too once held for two hours, #16000) |
 //! | 3 | no rebase, merge, cherry-pick, bisect or revert in progress | `mid-operation` |
 //! | 4 | no main-health gate run is building in this checkout | `gate-in-flight` |
 //! | 4 | the daemon's self-update is not running in this checkout | `self-update-in-flight` |
@@ -180,6 +180,15 @@
 //! are reported only once they have held for [`TRANSIENT_AFTER`] passes in a
 //! row. A skipped checkout whose missing commits change an installed Loom
 //! file is reported at ERROR.
+//!
+//! A fast-forward the pass performs is also one `checkout.fast_forward`
+//! record (#15729): the checkout, the full commit before and after, and the
+//! time git wrote the reflog entry, so the pass's own move can be found in
+//! the store beside the external ones `checkout.external_change` reports.
+//! The reads it needs are local, best-effort and made only around a merge,
+//! and a merge whose entry cannot be found moves the checkout just the same.
+//! The startup pass runs before the OTLP exporter starts, so a record made
+//! there is held in [`Memory`] and emitted by the first pass that exports.
 
 pub(crate) mod external_change;
 mod freshness;
@@ -196,6 +205,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::telemetry::kinds::checkout_external_change::CheckoutExternalChangeRecord;
+use crate::telemetry::kinds::checkout_fast_forward::CheckoutFastForwardRecord;
 
 #[cfg(test)]
 pub(in crate::fleet_sync) use host::note_remote_head_at;
@@ -224,6 +234,10 @@ pub const UNREACHABLE_STOP: u32 = 3;
 
 /// Passes in a row a transient state must hold before it is reported.
 pub const TRANSIENT_AFTER: u32 = 3;
+
+/// How many fast-forward records wait for an exporter at most (#15729). A
+/// host that never gets one keeps only the newest.
+const HELD_FAST_FORWARDS: usize = 64;
 
 // ============================================================================
 // What a pass reports
@@ -377,6 +391,11 @@ pub struct CheckoutPass {
     /// Reflog entries Loom did not write, found in this pass (#11566). One
     /// `checkout.external_change` record each; already logged and emitted.
     pub external_changes: Vec<CheckoutExternalChangeRecord>,
+    /// Why the self-heal declined each checkout it declined this pass
+    /// (#14059): not logged or published, but carried so a failing
+    /// self-heal test names the cause of its skip and not only the state
+    /// the checkout was left in.
+    pub self_heal_left: Vec<String>,
 }
 
 impl CheckoutPass {
@@ -465,9 +484,23 @@ pub struct Memory {
     /// starve the workspaces at the end of the list.
     cursor: usize,
     escalated: self_heal::Ledger,
+    /// Fast-forward records no exporter could take when the pass made the
+    /// move (#15729): the startup pass runs before the OTLP exporter starts,
+    /// and a daemon that has just rolled moves its checkouts there. Emitted
+    /// by the first pass that exports. In memory only.
+    held: Vec<CheckoutFastForwardRecord>,
 }
 
 impl Memory {
+    /// Keep a fast-forward record for the first pass that exports, dropping
+    /// the oldest past [`HELD_FAST_FORWARDS`].
+    fn hold_fast_forward(&mut self, record: CheckoutFastForwardRecord) {
+        self.held.push(record);
+        if self.held.len() > HELD_FAST_FORWARDS {
+            self.held.remove(0);
+        }
+    }
+
     /// Record what this pass found for `root`, and push the transition it
     /// amounts to, if any.
     fn record(
@@ -597,10 +630,12 @@ pub struct Env<'a> {
     pub elapsed: &'a dyn Fn() -> Duration,
     /// The clock.
     pub clock: &'a dyn Fn() -> DateTime<Utc>,
-    /// Is `sha` the head of a pull request the forge reports as merged
-    /// (#13588)? `None`: it could not be answered (no network, breaker open, a
-    /// failed lookup): the caller treats that as "not merged".
-    pub pr_merged: &'a dyn Fn(&Path, &str) -> Option<bool>,
+    /// Does the forge report `sha` as the head of any pull request, open or
+    /// merged (#13588, #14973: `refs/pull/N/head` keeps the commits on the
+    /// forge, and a rescue ref is written before any rehome)? `None`: it could
+    /// not be answered (no network, breaker open, a failed lookup): the caller
+    /// treats that as "not known".
+    pub pr_head: &'a dyn Fn(&Path, &str) -> Option<bool>,
 }
 
 impl Env<'_> {
@@ -680,7 +715,14 @@ struct Net {
     /// The remote head the checkout being attempted was compared with (#12509),
     /// for its `checkout.freshness` record. Reset before each attempt.
     last_head: Option<String>,
+    /// The reflog entry the attempt's own merge added (#15729), for its
+    /// `checkout.fast_forward` record: `None` when it moved nothing or the
+    /// entry could not be found. Reset before each attempt.
+    fast_forward: Option<external_change::Entry>,
     repairs: Vec<self_heal::Repair>,
+    /// The self-heal's reasons for declining, one per declined checkout
+    /// (#14059): copied into the pass result by [`run`].
+    self_heal_left: Vec<String>,
 }
 
 /// Run one checkout pass over `roots`. Never fails: every failure is a state.
@@ -690,6 +732,13 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     memory.reflogs.retain(|root, _| roots.contains(root));
     let mut net = Net::default();
     let exporting = crate::observability::ops::records_exported();
+    // A move made before anything could export it goes out now. That is the
+    // startup pass's case: it runs before the OTLP exporter does.
+    if exporting {
+        for record in memory.held.drain(..) {
+            external_change::publish_fast_forward(&record);
+        }
+    }
     let start = memory.cursor % roots.len().max(1);
     let mut reached = 0;
     for root in roots.iter().cycle().skip(start).take(roots.len()) {
@@ -697,12 +746,32 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
             break;
         }
         net.last_head = None;
+        net.fast_forward = None;
         let low_before = net.low_disk;
-        let found = attempt(env, root, &mut net);
+        // The last pass's verdict and when that state began: how long the
+        // checkout's hold has stood, which the self-heal asks before it saves
+        // a tracked change that is not Loom's (#16000).
+        let held = memory.seen.get(root).map(|s| (s.state, s.since));
+        let found = attempt(env, root, held, &mut net);
         let now = (env.clock)();
+        let fast_forward = net.fast_forward.take();
         let report = memory.record(root, found, now, &mut pass.transitions);
         self_heal::after(env, memory, &mut net, &report, &mut pass.transitions);
         watch_reflog(root, report.branch.as_deref(), now, memory, &mut pass);
+        if let (Some(entry), Some(branch)) = (fast_forward, report.branch.as_deref()) {
+            let record = external_change::fast_forward_record(
+                root,
+                &external_change::host(),
+                now,
+                branch,
+                &entry,
+            );
+            if exporting {
+                external_change::publish_fast_forward(&record);
+            } else {
+                memory.hold_fast_forward(record);
+            }
+        }
         if exporting {
             let branch = report.branch.as_deref();
             let head = net
@@ -712,12 +781,15 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
             let low_disk = net.low_disk > low_before;
             freshness::publish(freshness::reached(
                 env,
-                root,
-                branch,
-                head.as_deref(),
-                low_disk,
                 &net,
                 now,
+                &freshness::Reached {
+                    root,
+                    report: &report,
+                    branch,
+                    head: head.as_deref(),
+                    low_disk,
+                },
             ));
         }
         reached += 1;
@@ -738,14 +810,29 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     memory.cursor = if pass.deferred == 0 {
         0
     } else {
-        log::info!(
-            "checkout_ff: the pass's budget is spent; {} workspace(s) keep their last report and \
-             the next pass starts with them",
+        // Reaching none of them is a starved pass, not a partial one: nothing
+        // was checked or fast-forwarded, so it must not hide at `info` (#15301).
+        let starved = reached == 0;
+        let level = if starved {
+            log::Level::Warn
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            level,
+            "checkout_ff: the pass's budget is spent{}; {} workspace(s) keep their last report \
+             and the next pass starts with them",
+            if starved {
+                " before any workspace was visited"
+            } else {
+                ""
+            },
             pass.deferred
         );
         start + reached
     };
     (pass.probes, pass.fetches, pass.low_disk) = (net.probes, net.fetches, net.low_disk);
+    pass.self_heal_left = std::mem::take(&mut net.self_heal_left);
     // In registry order, whatever order they were visited in. A root no pass
     // has reached yet has nothing to show.
     pass.checkouts = roots
@@ -849,8 +936,14 @@ fn refresh(
     Ok(None)
 }
 
-/// The rules, in order, for one checkout.
-fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
+/// The rules, in order, for one checkout. `held` is the last pass's verdict
+/// and when that state began, for the self-heal (#16000).
+fn attempt(
+    env: &Env<'_>,
+    root: &Path,
+    held: Option<(CheckoutState, DateTime<Utc>)>,
+    net: &mut Net,
+) -> Decided {
     use CheckoutState as S;
     let mut found = Found::default();
     let local = || env.bound(git::LOCAL_TIMEOUT);
@@ -863,7 +956,7 @@ fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
         return found.end(S::NoDefaultBranch, why.to_string());
     };
     found.branch = Some(branch.clone());
-    self_heal::heal(env, root, &branch, net);
+    self_heal::heal(env, root, &branch, held, net);
     found.head = git::head(root, local());
 
     // 2. HEAD is on it.
@@ -965,6 +1058,9 @@ fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
         }
     }
     let old = found.head.clone().unwrap_or_else(|| "unknown".to_string());
+    // The HEAD reflog as it stands, to find this attempt's own entry after the
+    // merge (#15729).
+    let before = external_change::before_merge(root);
     let mut attempt = git::fast_forward(root, &branch);
     // #13580: a file in the way that is byte-identical to what the merge would
     // write holds nothing. Remove it and retry once; any doubt keeps the hold.
@@ -978,6 +1074,9 @@ fn attempt(env: &Env<'_>, root: &Path, net: &mut Net) -> Decided {
     match attempt {
         Ok(()) => {
             found.head = git::head(root, local());
+            if let Some(before) = before {
+                net.fast_forward = external_change::fast_forwarded(root, &before);
+            }
             let new = found.head.clone().unwrap_or_else(|| "unknown".to_string());
             found.behind = Some(0);
             found.installed_files_behind = false;

@@ -13,26 +13,12 @@ fn insert_step(reg: &mut SweepRegistry, item: u32, role: StepRole, pid: u32) -> 
     let sweep_id = format!("step-{role}-{item}-1");
     reg.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Step { item, role },
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Step { item, role },
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_step_log_path(item, role),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
-        },
+            reg.compute_step_log_path(item, role),
+        ),
     );
     sweep_id
 }
@@ -182,30 +168,34 @@ fn a_judge_steps_claim_is_held_elsewhere_only_when_another_sweep_holds_the_lease
     assert!(!reg.step_lease_held_elsewhere(21, StepRole::Judge, "anyone", Utc::now()));
 }
 
-/// Review item 5: a PR step's roll requeue gives back only its own claim. A
-/// peer that took the role's lease during the roll window keeps the PR.
+/// #16540: the roll's strict read keeps its own check beside the shared row
+/// decode. A line the decode drops, or a marker the CLI's reader rejects,
+/// makes the whole read `None` even beside a valid lease, while the lenient
+/// read keeps every row that decodes.
 #[test]
-fn a_pr_step_requeue_after_a_roll_checks_the_claim_is_still_its_own() {
-    let mine = "step-doctor-22-1";
+fn the_roll_strict_read_rejects_a_malformed_row_beside_a_valid_lease() {
+    use crate::sweep_registry::test_support::fixture_registry_with_lease_gh;
+    let valid = role_lease_row(5, "step-judge-22-1");
+    for (bad, lenient) in [
+        ("not json", 1),
+        (
+            r#"{"id":9,"updated_at":"yesterday","body":"<!-- loom:pr-lease role=judge host=h sweep=s -->"}"#,
+            1,
+        ),
+        (
+            r#"{"id":9,"updated_at":"2026-10-14T10:00:00Z","body":"<!-- loom:pr-lease role=builder host=h sweep=s -->"}"#,
+            2,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let listing = format!("{valid}\n{bad}\n");
+        let reg = fixture_registry_with_lease_gh(dir.path(), &listing, 0);
+        assert!(reg.read_roll_role_lease_rows(22).is_none(), "{listing}");
+        assert_eq!(reg.read_role_lease_rows(22).map(|rows| rows.len()), Some(lenient), "{listing}");
+    }
     let dir = tempdir().unwrap();
-    let peer = format!(
-        "{}\n{}",
-        role_lease_row(3, "peer-doctor").replace("role=judge", "role=doctor"),
-        role_lease_row(5, mine).replace("role=judge", "role=doctor"),
-    );
-    let reg =
-        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), &peer, 0);
-    assert!(reg
-        .roll_pr_step_claim_still_ours(22, StepRole::Doctor, mine)
-        .is_err());
-
-    let dir = tempdir().unwrap();
-    let own = role_lease_row(5, mine).replace("role=judge", "role=doctor");
-    let reg =
-        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), &own, 0);
-    assert!(reg
-        .roll_pr_step_claim_still_ours(22, StepRole::Doctor, mine)
-        .is_ok());
+    let reg = fixture_registry_with_lease_gh(dir.path(), &format!("{valid}\n"), 0);
+    assert_eq!(reg.read_roll_role_lease_rows(22).map(|rows| rows.len()), Some(1));
 }
 
 /// A registry whose fake `gh` serves `lease_rows` for comment reads and
@@ -252,21 +242,6 @@ fn a_startup_restore_leaves_a_peer_held_claim_alone() {
         !std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
         "its own lease (or none) lets the restore write"
     );
-}
-
-/// Should-fix: a PR step's own claim label lands after its start (the role
-/// prompt applies it), so the roll requeue judges by the lease alone.
-#[test]
-fn a_pr_step_roll_requeue_ignores_label_time() {
-    let mine = "step-doctor-23-1";
-    let dir = tempdir().unwrap();
-    let own = role_lease_row(5, mine).replace("role=judge", "role=doctor");
-    let reg =
-        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), &own, 0);
-    // No lease-independent label read exists any more: the lease alone decides.
-    assert!(reg
-        .roll_pr_step_claim_still_ours(23, StepRole::Doctor, mine)
-        .is_ok());
 }
 
 /// #11969: a non-Builder claim label is the step's own while its lease was

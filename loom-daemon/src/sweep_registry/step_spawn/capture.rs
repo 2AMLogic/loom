@@ -25,7 +25,9 @@
 
 use super::*;
 use crate::observability::lifecycle::RoleFailure;
+use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
+use crate::telemetry::trace::TraceContext;
 
 /// The four outcome classes of a targeted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,33 +75,166 @@ pub struct StepOutcomeLine {
 
 const OUTCOME_PREFIX: &str = "LOOM_STEP_OUTCOME ";
 
+/// The bound on a recorded outcome `reason` (#14168): the reason is recorded
+/// as written (its `-` read as `_`), then truncated to this many `char`s on
+/// the span and the record. A later issue may decide a closed vocabulary;
+/// until then the bound is the only guard on it.
+const REASON_MAX_CHARS: usize = 64;
+
+/// `reason` truncated to [`REASON_MAX_CHARS`] `char`s. Pure.
+#[must_use]
+fn bound_reason(reason: &str) -> &str {
+    match reason.char_indices().nth(REASON_MAX_CHARS) {
+        Some((at, _)) => &reason[..at],
+        None => reason,
+    }
+}
+
 /// Parse one outcome line. The prompt's own template
-/// (`class=<verdict|noop|refused|failed>`) is not one. Pure.
+/// (`class=<verdict|noop|refused|failed>`) is not one. The prefix may sit
+/// anywhere in the line — bare, backticked, or inside a JSON text event
+/// (#14168) — and each field's value is [`token_value`] of its token, so a
+/// wrapper's framing characters (`"}`, a literal `\n` escape, a backtick)
+/// end the value instead of riding in it. Pure.
 #[must_use]
 pub fn parse_outcome_line(line: &str) -> Option<StepOutcomeLine> {
     let rest = &line[line.find(OUTCOME_PREFIX)? + OUTCOME_PREFIX.len()..];
     let field = |key: &str| {
         rest.split_whitespace()
             .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
-            .map(|v| v.trim_matches(|c: char| c == '`' || c == '"'))
+            .map(crate::step_dispatch::outcome_ledger::token_value)
     };
     Some(StepOutcomeLine {
         role: field("role")?.to_string(),
         target: field("target")?.parse().ok()?,
         class: StepOutcomeClass::parse(field("class")?)?,
-        reason: field("reason").unwrap_or("").replace('-', "_"),
+        reason: bound_reason(&field("reason").unwrap_or("").replace('-', "_")).to_string(),
     })
 }
 
-/// The last outcome line in `log` written after `sweep_id`'s own dispatch
-/// header (an earlier run's line in the same per-item log is not this
-/// step's). `None` when the session wrote none.
+/// The last outcome line in `log` written in `sweep_id`'s own dispatch
+/// section — from its dispatch header to the next one or end of log — naming
+/// `role` and `item` (#14874). A line of an earlier or later run in the same
+/// per-item log, or one for any other role or target, is not this step's.
+/// `None` when the log carries no section of this sweep or the session wrote
+/// no matching line.
 #[must_use]
-pub fn read_outcome_line(log: &Path, sweep_id: &str) -> Option<StepOutcomeLine> {
+pub fn read_outcome_line(
+    log: &Path,
+    sweep_id: &str,
+    role: StepRole,
+    item: u32,
+) -> Option<StepOutcomeLine> {
     let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    let anchor = format!("sweep_id={sweep_id} ");
-    let start = text.rfind(&anchor)?;
-    text[start..].lines().rev().find_map(parse_outcome_line)
+    let section = match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
+        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => section,
+        _ => return None,
+    };
+    section.lines().rev().find_map(|line| {
+        parse_outcome_line(line).filter(|l| l.role == role.role_name() && l.target == item)
+    })
+}
+
+/// A typed report belongs to the launch's own child. Keep the existing
+/// process-status and agent-outcome precedence before using it in the ledger.
+#[must_use]
+pub(crate) fn launch_rejection_of(
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+    reported: Option<&'static str>,
+) -> Option<&'static str> {
+    if !matches!(end, StepEnd::Exited(Some(78))) || line.is_some() {
+        return None;
+    }
+    reported
+}
+
+/// Resolve the launcher's typed report before consulting the terminal fallback.
+#[must_use]
+pub(crate) fn step_exit_evidence(
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+    reported_rejection: Option<&'static str>,
+    sandbox_unavailable: impl FnOnce() -> bool,
+) -> (Option<&'static str>, bool) {
+    let launch_rejection = launch_rejection_of(end, line, reported_rejection);
+    let sandbox_unavailable = launch_rejection.is_none() && sandbox_unavailable();
+    (launch_rejection, sandbox_unavailable)
+}
+
+/// Whether the step `sweep_id`'s own Codex terminal record in `log` says its
+/// runtime sandbox refused every tool call (`SANDBOX_UNAVAILABLE`, #14455).
+/// The record is the adapter's, read from the step's own region of the log
+/// (anchored on its sweep id, as the provider-health bridge anchors), never
+/// agent prose. An unreadable log is `false`.
+#[must_use]
+pub(crate) fn sandbox_unavailable_in(log: &Path, sweep_id: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return false;
+    };
+    crate::sweep_registry::dispatch_terminal_result(&text, sweep_id).is_some_and(|(result, _)| {
+        result.provider == crate::tokens_pool::AccountProvider::Codex
+            && result.category == crate::tokens_pool::TerminalClassification::SandboxUnavailable
+    })
+}
+
+/// The fast-fail window: the wider of `FAST_FAIL_WINDOW_SECS` and this
+/// host's configured `insta_crash_secs` ([`crate::sweep_registry::is_fast_failure`]'s
+/// own bound).
+pub(crate) fn fast_fail_window(insta_crash_secs: i64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        u64::try_from(crate::sweep_registry::FAST_FAIL_WINDOW_SECS.max(insta_crash_secs))
+            .unwrap_or(120),
+    )
+}
+
+/// The reap reason of a step that never reached the model (#14951), or `None`
+/// for one that ran. Such a step is not a Judge pass that read the PR and gave
+/// no verdict, so its lease reap must not count toward the backstop's hold
+/// ([`crate::pr_lease_reap::reason_never_reviewed`]). Only a process that
+/// exited qualifies: a timeout spent the whole ceiling and a cancel is the
+/// operator's act. In precedence order:
+///
+/// - `launch_rejected`: the launcher reported a typed rejection
+///   ([`launch_rejection_of`]); or the step exited 78 (`EX_CONFIG`, the spawn
+///   scripts' preflight refusal — Codex hook trust, an empty token pool) with
+///   no outcome line inside the fast-fail window. Those scripts are `exec`ed
+///   by the launcher, so their own `exit 78` reaches no typed socket; the
+///   window is what proves the run never worked.
+/// - `provider_exhausted`: the exit-time provider feedback said the seat was
+///   exhausted (#13966).
+/// - `sandbox_unavailable`: the step's own terminal record said its seat's
+///   sandbox refused every tool call (#14455), so it exited 0 having run
+///   nothing (#16163) — the evidence the ledger already charges the item
+///   nothing for ([`crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE`]).
+///
+/// Pure.
+pub(crate) fn never_started_reason(
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+    typed_rejection: bool,
+    provider_exhausted: bool,
+    sandbox_unavailable: bool,
+    ran_for: std::time::Duration,
+    window: std::time::Duration,
+) -> Option<&'static str> {
+    use crate::pr_lease_reap::{
+        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+    };
+    if !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let fast_preflight_exit =
+        end == StepEnd::Exited(Some(78)) && line.is_none() && ran_for < window;
+    if typed_rejection || fast_preflight_exit {
+        Some(REASON_LAUNCH_REJECTED)
+    } else if provider_exhausted {
+        Some(REASON_PROVIDER_EXHAUSTED)
+    } else if sandbox_unavailable {
+        Some(REASON_SANDBOX_UNAVAILABLE)
+    } else {
+        None
+    }
 }
 
 /// The `reason`s held as `ci_wait`: Judge's `ci_pending` (written
@@ -113,10 +248,52 @@ const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 
 /// The captain release outcome for a step that ended `class` / `reason`: the
 /// class, except that a `noop` waiting on CI is `ci_wait` (#12551), which the
-/// captain holds briefly instead of climbing its no-progress ladder.
+/// captain holds briefly instead of climbing its no-progress ladder, and a
+/// `failed` whose seat's sandbox refused every tool call is
+/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506),
+/// which the captain holds not at all and charges to no streak — the same
+/// nothing the ledger charges it (`effect_of`, #14455). Keyed on the line
+/// like the ledger, so the two never disagree about one step.
 fn release_token(class: &'static str, reason: &str) -> &'static str {
     if class == "noop" && CI_WAIT_REASONS.contains(&reason) {
         crate::fleet_dispatch::table::CI_WAIT_OUTCOME
+    } else if class == "failed"
+        && reason == crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE
+    {
+        crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME
+    } else {
+        class
+    }
+}
+
+/// The captain release outcome of a step: `failed` becomes
+/// [`crate::fleet_dispatch::table::FAST_FAIL_OUTCOME`] for a Builder step that
+/// ran under the fast-fail window with a reason that is not environmental
+/// (#13919). The window is the ladder's own
+/// ([`crate::sweep_registry::is_fast_failure`]): the wider of
+/// `FAST_FAIL_WINDOW_SECS` and this host's configured `insta_crash_secs`, so
+/// a failure the local ladder counts is never told to the captain as a plain
+/// `failed`, which would end the fleet's streak. Anything else passes
+/// through. Pure.
+///
+/// A seat whose sandbox refused every tool call never arrives here as
+/// `failed`: [`release_token`] has already given it its own outcome, the one
+/// the ladder's own carve-out (`effect_of`) charges nothing (#14506), so it
+/// is not this function's to attribute.
+pub(crate) fn fast_fail_release_class(
+    role: StepRole,
+    class: &'static str,
+    reason: Option<&str>,
+    ran_for: std::time::Duration,
+    insta_crash_secs: i64,
+) -> &'static str {
+    let window = fast_fail_window(insta_crash_secs);
+    if role == StepRole::Builder
+        && class == "failed"
+        && ran_for < window
+        && !reason.is_some_and(crate::telemetry::disposition::is_environmental_failure_class)
+    {
+        crate::fleet_dispatch::table::FAST_FAIL_OUTCOME
     } else {
         class
     }
@@ -127,10 +304,41 @@ pub(crate) fn release_class_of_line(line: &StepOutcomeLine) -> &'static str {
     release_token(line.class.as_str(), &line.reason)
 }
 
+/// A late account refusal is tied to this launch's exit and outcome line.
+pub(crate) fn seat_busy_exit_reason(
+    role: StepRole,
+    item: u32,
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+) -> Option<&'static str> {
+    use crate::session_exec::refusal::{REFUSAL_EXIT_CODE, SEAT_BUSY_REASON};
+    (end == StepEnd::Exited(Some(REFUSAL_EXIT_CODE))
+        && line.is_some_and(|outcome| {
+            outcome.role == role.role_name()
+                && outcome.target == item
+                && outcome.class == StepOutcomeClass::Refused
+                && outcome.reason == SEAT_BUSY_REASON
+        }))
+    .then_some(SEAT_BUSY_REASON)
+}
+
+/// The captain release outcome of a step that wrote no `LOOM_STEP_OUTCOME`
+/// line (#15818): a Builder step whose worktree carries its own
+/// `.no-changes-needed` marker concluded a no-op and releases `noop`; any
+/// other step releases `fallback`, the class its log or `failed` gives.
+/// Pure.
+pub(crate) fn unlined_release_class(marker_noop: bool, fallback: &'static str) -> &'static str {
+    if marker_noop {
+        StepOutcomeClass::Noop.as_str()
+    } else {
+        fallback
+    }
+}
+
 /// The release class of a step that wrote no `LOOM_STEP_OUTCOME` line: a
 /// Champion step's `CHAMPION-STEP` outcome folded onto the four classes
-/// ([`crate::step_dispatch::outcome_ledger::parse_outcome_line`]), read after
-/// `sweep_id`'s own dispatch header; else `failed`.
+/// ([`crate::step_dispatch::outcome_ledger::parse_outcome_line`]), read in
+/// its own dispatch's section of the log (#14874); else `failed`.
 pub(crate) fn release_class_fallback(
     log: &Path,
     sweep_id: &str,
@@ -141,11 +349,50 @@ pub(crate) fn release_class_fallback(
         return "failed";
     };
     let text = String::from_utf8_lossy(&bytes);
-    let Some(start) = text.rfind(&format!("sweep_id={sweep_id} ")) else {
-        return "failed";
-    };
-    crate::step_dispatch::outcome_ledger::parse_outcome_line(&text[start..], role, item)
-        .map_or("failed", |o| release_token(o.class.as_str(), &o.reason))
+    match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
+        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => {
+            crate::step_dispatch::outcome_ledger::parse_outcome_line(section, role, item)
+                .map_or("failed", |o| release_token(o.class.as_str(), &o.reason))
+        }
+        // No section of this sweep in the log — none, or only other
+        // dispatches' — so a later dispatch's outcome is not its release.
+        _ => "failed",
+    }
+}
+
+/// Steps whose exit-time provider feedback classified the launch's failure
+/// `Exhausted` (#13966), keyed by sweep id with the instant it was noted.
+/// Process-global rather than a [`SweepRegistry`] field for the same reason
+/// `provider_health_feedback`'s in-run watches are: the bridge runs on the
+/// reaper's death pass, a sibling module, and the consumer is this module's
+/// `end_step`. An entry is taken (removed) by the step's own end; one no
+/// step consumed within an hour ages out, so a sweep that never ends
+/// cleanly cannot pin it forever.
+static STEP_PROVIDER_EXHAUSTIONS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::time::Instant>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Note that `sweep_id`'s exit-time provider feedback said the api-key seat
+/// its launch ran against was exhausted (#13966). Called by the
+/// provider-health bridge, for step sweeps only.
+pub(crate) fn note_step_provider_exhaustion(sweep_id: &str) {
+    let mut entries = STEP_PROVIDER_EXHAUSTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    entries.retain(|_, noted| now.duration_since(*noted) < std::time::Duration::from_secs(3600));
+    entries.insert(sweep_id.to_string(), now);
+}
+
+/// Whether `sweep_id`'s provider feedback said its seat was exhausted
+/// (#13966). Removes the entry: the answer is read once, by the step's end.
+#[must_use]
+pub(crate) fn take_step_provider_exhaustion(sweep_id: &str) -> bool {
+    STEP_PROVIDER_EXHAUSTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(sweep_id)
+        .is_some()
 }
 
 /// How a step's process ended.
@@ -229,16 +476,22 @@ pub(crate) fn no_outcome_line_with_pr(failure: RoleFailure) -> RoleFailure {
 
 /// The closed-vocabulary failure behind a failed [`tick_outcome`] (#12480):
 /// `Some` exactly when `tick_outcome` is a `Failure`, one class per branch.
-/// The exit code rides `exit_code`, never the class. Pure.
+/// The exit code rides `exit_code`, never the class. A step whose provider
+/// feedback said its api-key seat was exhausted (`provider_exhausted`,
+/// #13966) carries that class instead of its exit shape — the launch never
+/// had a working credential, which is the story an operator needs — but
+/// only where the end is a failure at all (the invariant above), and never
+/// on a cancel, where the operator's own act stays the story. Pure.
 #[must_use]
 pub fn step_failure(
     role: StepRole,
     end: StepEnd,
     line: Option<&StepOutcomeLine>,
+    provider_exhausted: bool,
 ) -> Option<RoleFailure> {
     use crate::observability::lifecycle::step;
     let class = line.map(|l| l.class);
-    match (end, class) {
+    let failure = match (end, class) {
         (StepEnd::TimedOut, _) => Some(step::TIMED_OUT.failure(None)),
         (StepEnd::Cancelled, _) => Some(step::CANCELLED.failure(None)),
         (_, Some(StepOutcomeClass::Failed)) => Some(step::OUTCOME_FAILED.failure(None)),
@@ -251,6 +504,53 @@ pub fn step_failure(
             Some(CleanExit::NoOutcomeLine) => Some(step::NO_OUTCOME_LINE.failure(code)),
             None => None,
         },
+    };
+    if provider_exhausted && failure.is_some() && end != StepEnd::Cancelled {
+        let code = match end {
+            StepEnd::Exited(code) => code,
+            StepEnd::TimedOut | StepEnd::Cancelled => None,
+        };
+        return Some(step::PROVIDER_EXHAUSTED.failure(code));
+    }
+    failure
+}
+
+/// The scope's memory facts behind a step's death at its memory ceiling
+/// (#16273): `Some(memory)` when the step's end is SIGKILL-shaped — exit 137,
+/// the shell's `128 + 9`, the wrapper's code for a CLI the kernel killed and
+/// the reaper's for a leader it saw die — and `memory` says the scope ran
+/// into its ceiling ([`ScopeMemory::hit_ceiling`]). A timeout, a cancel or
+/// any other exit is the clock's, the operator's or the session's own story,
+/// whatever its scope did; `None` too for a run with no scope to read (until
+/// #16272 those have no per-step cgroup). Pure.
+#[must_use]
+pub(crate) fn step_memory_ceiling(
+    end: StepEnd,
+    memory: Option<&ScopeMemory>,
+) -> Option<ScopeMemory> {
+    matches!(end, StepEnd::Exited(Some(137)))
+        .then(|| memory.filter(|m| m.hit_ceiling()).copied())
+        .flatten()
+}
+
+/// The code a [`StepEnd`] exited with, when it exited with one.
+#[must_use]
+pub(crate) fn exit_code_of(end: StepEnd) -> Option<i32> {
+    match end {
+        StepEnd::Exited(code) => code,
+        StepEnd::TimedOut | StepEnd::Cancelled => None,
+    }
+}
+
+/// A step's outcome as the span close and the `role_tick.outcome` record
+/// carry it (#12362, #14168): the class and the bounded reason of its
+/// `LOOM_STEP_OUTCOME` line, or `none` with an empty reason when it wrote no
+/// parseable line — "no outcome" is a countable value, not an absence. Pure.
+#[must_use]
+pub(crate) fn step_outcome_projection(line: Option<&StepOutcomeLine>) -> (String, String) {
+    match line {
+        Some(l) => (l.class.as_str().to_string(), l.reason.clone()),
+        None => ("none".to_string(), String::new()),
     }
 }
 
@@ -261,6 +561,7 @@ pub(crate) struct StepCapture {
     pub(crate) role: StepRole,
     pub(crate) item: u32,
     pub(crate) sweep_id: SweepId,
+    pub(crate) trace_context: Option<TraceContext>,
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) outcome: RoleTickOutcome,
     /// The advisory `LOOM_STEP_OUTCOME` class and reason (#12362), which
@@ -269,6 +570,15 @@ pub(crate) struct StepCapture {
     pub(crate) failure: Option<RoleFailure>,
     pub(crate) model: String,
     pub(crate) effort: String,
+    /// The step-engine stage, the wire [`StepRole`] name (#14048) — finer
+    /// than the role name the record's `role` field folds Champion's two
+    /// stages onto.
+    pub(crate) stage: String,
+    /// The step's own per-item log (#14048): the source of its `# LOOM_LAUNCH`
+    /// record, resolved-runtime marker and native session ids. The per-role
+    /// log a role tick reads is wrong for a step.
+    pub(crate) log_path: PathBuf,
+    pub(crate) runtime: Option<String>,
 }
 
 /// Emit the role tick's capture for one finished step: its journal drained
@@ -276,7 +586,7 @@ pub(crate) struct StepCapture {
 pub(crate) fn emit_step_capture(capture: &StepCapture) {
     crate::observability::pick_journal::adopt(
         &capture.root,
-        crate::observability::pick_journal::step_path(&capture.sweep_id),
+        crate::observability::pick_journal::step_path(&capture.root, &capture.sweep_id),
     );
     crate::role_tick_telemetry::emit_for_step(
         &capture.root,
@@ -287,18 +597,55 @@ pub(crate) fn emit_step_capture(capture: &StepCapture) {
         crate::role_tick_telemetry::StepTelemetry {
             failure: capture.failure.clone(),
             sweep_id: &capture.sweep_id,
+            trace_context: capture.trace_context.as_ref(),
             step_outcome: capture.step_outcome.clone(),
             item: (capture.item, capture.role.acts_on_pr()),
+            stage: &capture.stage,
+            log_path: &capture.log_path,
+            runtime: capture.runtime.as_deref(),
         },
     );
 }
 
 impl SweepRegistry {
+    /// Whether a step's death was a model-limit kill with a rung left to step
+    /// down to (#13905, `model_limit_kill`), updating that module's memo. The
+    /// kill is only possible for an exit that is not a clean zero, not a
+    /// timeout or cancel (the operator's or the clock's act, not the
+    /// provider's), and that wrote no verdict line.
+    fn observe_model_limit_kill(
+        &self,
+        sweep_id: &str,
+        item: u32,
+        role: StepRole,
+        log_path: &Path,
+        end: StepEnd,
+        line: Option<&StepOutcomeLine>,
+    ) -> bool {
+        use super::super::model_limit_kill::{observe_step_end, EndKind};
+        let died = matches!(end, StepEnd::Exited(code) if code != Some(0))
+            && !line.is_some_and(|l| l.class == StepOutcomeClass::Verdict);
+        let killed = observe_step_end(
+            &self.config.workspace_root,
+            item,
+            role.role_name(),
+            log_path,
+            if died { EndKind::Died } else { EndKind::Clean },
+        );
+        if killed {
+            log::info!(
+                "sweep_registry: {role} step {sweep_id} on #{item} died on a model limit; \
+                 charged to the provider, not the item (#13905)"
+            );
+        }
+        killed
+    }
+
     /// A step ended (`release_dead_step`, or found dead at startup with no
     /// entry): reap the leases it still listed, then emit its capture off the
     /// lock. Returns its outcome line.
     pub(crate) fn end_step(
-        &self,
+        &mut self,
         sweep_id: &str,
         item: u32,
         role: StepRole,
@@ -310,17 +657,46 @@ impl SweepRegistry {
         } else {
             end
         };
+        let rejection = self
+            .launch_rejections
+            .remove(sweep_id)
+            .and_then(crate::worker_spawn::rejection::Receiver::reason);
         let info = self.entries.get(sweep_id);
         let log_path =
             info.map_or_else(|| self.compute_step_log_path(item, role), |i| i.log_path.clone());
-        let line = read_outcome_line(&log_path, sweep_id);
+        let line = read_outcome_line(&log_path, sweep_id, role, item);
+        let (launch_rejection, sandbox_unavailable) =
+            step_exit_evidence(end, line.as_ref(), rejection, || {
+                sandbox_unavailable_in(&log_path, sweep_id)
+            });
+        let line = if sandbox_unavailable {
+            Some(StepOutcomeLine {
+                role: role.role_name().to_string(),
+                target: item,
+                class: StepOutcomeClass::Failed,
+                reason: crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE.to_string(),
+            })
+        } else {
+            line
+        };
+        // #13966: the exit-time provider feedback (run by the reaper just
+        // before this) said the seat was exhausted — the launch died on an
+        // empty credential, so the release says so instead of `failed`, and
+        // the item is charged nothing.
+        let provider_exhausted = take_step_provider_exhaustion(sweep_id)
+            | self.observe_model_limit_kill(sweep_id, item, role, &log_path, end, line.as_ref());
         log::info!(
-            "sweep_registry: {role} step {sweep_id} ended ({end:?}), outcome {} (#11906)",
+            "sweep_registry: {role} step {sweep_id} ended ({end:?}), outcome {}{} (#11906)",
             line.as_ref().map_or("none".to_string(), |l| format!(
                 "{} {}",
                 l.class.as_str(),
                 l.reason
-            ))
+            )),
+            if provider_exhausted {
+                " (provider exhausted)"
+            } else {
+                ""
+            }
         );
         // #12450: a granted step's assignment ends with the step, its outcome
         // class the release's outcome (no line reads as `failed`). A no-op
@@ -328,18 +704,88 @@ impl SweepRegistry {
         // writes no `LOOM_STEP_OUTCOME` line, only its `CHAMPION-STEP` one,
         // so its class is that line's fold; before, every Champion release
         // read `failed`, and the captain's no-progress hold would have held
-        // a triage that did move its PR.
-        let release_class = line.as_ref().map_or_else(
-            || release_class_fallback(&log_path, sweep_id, role, item),
-            release_class_of_line,
+        // a triage that did move its PR. #13966: a provider-exhaustion step
+        // releases `provider_exhausted` — not progress, but not the item's
+        // fault — so the captain holds nothing and the next draw (which
+        // falls through to the next runtime) may take it at once. No cancel
+        // carve-out, unlike `step_failure`: a cancelled step never reaches
+        // the provider feedback that sets the flag (`reaper::finish_cancel`
+        // does not run it), so it keeps its own release.
+        // #16273: the scope's memory facts at the death, read while its
+        // cgroup may still exist — for a SIGKILL-shaped end only, the one
+        // shape they can explain. The step's sweep id names the scope
+        // (`spawn-claude.sh` names it from the item id); a run with no scope
+        // reads nothing.
+        let scope_memory = matches!(end, StepEnd::Exited(Some(137)))
+            .then(|| super::super::resume_handle::scope_unit_of(sweep_id))
+            .flatten()
+            .and_then(|unit| crate::ram_peaks::scope_memory_at_end(&unit));
+        let memory_ceiling = step_memory_ceiling(end, scope_memory.as_ref());
+        let seat_busy = seat_busy_exit_reason(role, item, end, line.as_ref());
+        // #15818: a Builder that concluded with its marker alone wrote no
+        // line. Its claim release reads the marker as a no-op; the captain is
+        // told the same, so a fast deliberate no-op is never counted toward
+        // the fleet-wide fast-fail park (#13919).
+        let marker_noop = line.is_none()
+            && role == StepRole::Builder
+            && crate::sweep_registry::restore_to_ready::step_noop_marker(
+                &self.config.workspace_root,
+                item,
+                started_at,
+            )
+            .is_some();
+        let release_class = if let Some(reason) = seat_busy {
+            reason
+        } else if provider_exhausted {
+            crate::fleet_dispatch::table::PROVIDER_EXHAUSTED_OUTCOME
+        } else {
+            line.as_ref().map_or_else(
+                || {
+                    unlined_release_class(
+                        marker_noop,
+                        release_class_fallback(&log_path, sweep_id, role, item),
+                    )
+                },
+                release_class_of_line,
+            )
+        };
+        // #13919: an issue-attributable fast failure of a Builder step is told
+        // to the captain apart from a plain `failed`, so it counts the fleet-wide
+        // streak. Same window and carve-outs as the ladder's (`effect_of`,
+        // `is_environmental_failure_class`); a progressing release never is,
+        // and neither is `provider_exhausted` nor a sandbox refusal (#14506:
+        // already its own outcome, never a `failed` here).
+        let ran_for = (Utc::now() - started_at).to_std().unwrap_or_default();
+        // #14951: a step that never reached the model reaps with its own
+        // reason, so a Judge's reap writes no no-verdict record for it.
+        // #16163: so does a step whose sandbox refused every tool call — the
+        // same evidence the ledger and the captain release are keyed on.
+        let never_started = never_started_reason(
+            end,
+            line.as_ref(),
+            launch_rejection.is_some(),
+            provider_exhausted,
+            sandbox_unavailable,
+            ran_for,
+            fast_fail_window(self.quarantine_config.insta_crash_secs),
+        );
+        let release_class = fast_fail_release_class(
+            role,
+            release_class,
+            line.as_ref().map(|l| l.reason.as_str()),
+            ran_for,
+            self.quarantine_config.insta_crash_secs,
         );
         crate::fleet_dispatch::worker::release(sweep_id, release_class);
         if !self.config.skip_label_flip {
-            let reason = match end {
+            let reason = seat_busy.or(never_started).unwrap_or(match end {
                 StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
                 StepEnd::Cancelled => "cancelled",
                 StepEnd::Exited(_) => "exited",
-            };
+            });
+            if role == StepRole::Builder {
+                self.yield_finished_builder_lease(item, sweep_id, reason);
+            }
             self.reap_step_leases(sweep_id, reason);
         }
         if !self.config.skip_label_flip {
@@ -352,6 +798,25 @@ impl SweepRegistry {
                     log_path: log_path.clone(),
                     ran_for: (Utc::now() - started_at).to_std().unwrap_or_default(),
                     timed_out: end == StepEnd::TimedOut,
+                    provider_exhausted,
+                    launch_rejection,
+                    sandbox_unavailable,
+                    attempt: super::ended::AttemptEvidence {
+                        termination: end.into(),
+                        // The id the Builder lease publishes, so an operator can match
+                        // the lease and this notice (and the host's publication setting holds).
+                        host: self.published_host_id(),
+                        // Measured at process end, before the lease lookup above.
+                        ran_for,
+                        log: log_path
+                            .strip_prefix(&self.config.workspace_root)
+                            .unwrap_or(&log_path)
+                            .display()
+                            .to_string(),
+                        launch_rejected: never_started
+                            == Some(crate::pr_lease_reap::REASON_LAUNCH_REJECTED),
+                        memory_ceiling,
+                    },
                 },
             );
         }
@@ -366,41 +831,90 @@ impl SweepRegistry {
             })
         .then(|| self.builder_pr(item))
         .flatten();
-        let mut failure = step_failure(role, end, line.as_ref());
+        let mut failure = step_failure(role, end, line.as_ref(), provider_exhausted);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
         }
-        let capture = StepCapture {
-            root: self.config.workspace_root.clone(),
-            role,
-            item,
-            sweep_id: sweep_id.to_string(),
-            started_at,
-            outcome: tick_outcome(role, end, line.as_ref()),
-            step_outcome: line
-                .as_ref()
-                .map(|l| (l.class.as_str().to_string(), l.reason.clone())),
-            failure,
-            model: info.and_then(|i| i.model.clone()).unwrap_or_default(),
-            effort: info.and_then(|i| i.effort.clone()).unwrap_or_default(),
-        };
+        // #16273: a death at the scope's memory ceiling is `memory-ceiling`
+        // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`
+        // close below — ahead of the exit shape and of a provider exhaustion.
+        let ceiling_failure = memory_ceiling
+            .as_ref()
+            .map(|memory| RoleFailure::memory_ceiling(memory, exit_code_of(end)));
+        if let Some(at_ceiling) = &ceiling_failure {
+            failure = Some(at_ceiling.clone());
+        }
+        let outcome = tick_outcome(role, end, line.as_ref());
         // #12253: the step's `loom.sweep` span ends here, with the outcome
         // its `role_tick.outcome` reports, not at the next restart's orphan
         // recovery. Local journal writes only, so it runs under the lock.
-        let (result, close) = super::span::sweep_close(
+        // #14234: the post-state the claim release noted, if it ran before
+        // this end. Peeked, not taken: `step_end::settle` still classifies
+        // with it. `Some(None)` (a failed read) is no post-state.
+        let post = super::ended::peek_post(&self.config.workspace_root, sweep_id).flatten();
+        // #14898: the Judge verdict of record, onto the root at its close.
+        // Computed here, under the lock, from the same step-scoped evidence
+        // the detached drain will read — the step's journal file (peeked,
+        // never taken, so the drain's input stays intact) and the step's own
+        // dispatch's section of its log. Local reads only: no forge request
+        // holds the registry lock. Any other role closes as before.
+        let verdict = (role == StepRole::Judge)
+            .then(|| {
+                crate::observability::step_verdict::judge_verdict_of_record(
+                    crate::observability::step_verdict::StagedStep {
+                        sweep_id: sweep_id.to_string(),
+                        step: role,
+                        item,
+                        log: log_path.clone(),
+                        hold_auth_before: None,
+                    },
+                    Some(&crate::observability::pick_journal::peek_step(
+                        &self.config.workspace_root,
+                        sweep_id,
+                    )),
+                )
+            })
+            .flatten();
+        let (result, mut close) = super::span::sweep_close(
             end,
             line.as_ref(),
-            &capture.outcome,
+            &outcome,
             role,
+            info.map(|i| i.runtime.as_str()),
             info.and_then(|i| i.model.as_deref()),
             info.and_then(|i| i.effort.as_deref()),
             self.step_points(sweep_id),
             pr_number,
+            provider_exhausted,
+            post,
+            verdict.as_ref(),
         );
-        self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
+        // #16273: the same class on the `loom.sweep` close, with the scope's
+        // peak and limit beside it; the exit code the close already carries
+        // stays.
+        if let Some(at_ceiling) = &ceiling_failure {
+            close.extend(at_ceiling.attributes());
+        }
+        let trace_context = self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.
         if !self.config.skip_label_flip {
+            let capture = StepCapture {
+                root: self.config.workspace_root.clone(),
+                role,
+                item,
+                sweep_id: sweep_id.to_string(),
+                trace_context,
+                started_at,
+                outcome,
+                step_outcome: Some(step_outcome_projection(line.as_ref())),
+                failure,
+                model: info.and_then(|i| i.model.clone()).unwrap_or_default(),
+                effort: info.and_then(|i| i.effort.clone()).unwrap_or_default(),
+                stage: role.as_str().to_string(),
+                log_path: log_path.clone(),
+                runtime: info.map(|i| i.runtime.clone()),
+            };
             // #12027: the step's verdict record reads its log at the drain.
             let staged = crate::observability::step_verdict::StagedStep {
                 sweep_id: sweep_id.to_string(),

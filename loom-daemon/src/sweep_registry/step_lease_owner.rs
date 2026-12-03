@@ -8,12 +8,15 @@
 //! lease: is the role's earliest live lease on the item still this step's
 //! (its sweep id), or someone else's?
 //!
-//! This is a lib-side reader of the `loom:pr-lease` family the bin crate's
-//! `cli/pr_lease.rs` writes. It reads the first three marker tokens only,
-//! like every reader of that family, and applies the same liveness rule: a
+//! This is a reader of the `loom:pr-lease` family `cli/pr_lease.rs` writes,
+//! and the home of that family's shared record syntax (#16540): the three
+//! first-line prefixes, [`role_lease_fields`] (which reads the first three
+//! marker tokens only, like every reader of the family) and the
+//! `{id, updated_at, body}` row decode, all of which `cli/pr_lease.rs` builds
+//! its own `parse_record` on. This reader applies the same liveness rule: a
 //! lease is live while its `updated_at` is inside the lease TTL and no later
-//! yield record names the same identity. The bin crate's tests pin this
-//! parser to `pr_lease::parse_record`.
+//! yield record names the same identity. The CLI's tests pin the two parsers
+//! to each other.
 //!
 //! The lease alone misses one claimant: an attended session that claims by
 //! label only (Doctor, `doctor.md`; the Curator path, `curator.md`) takes no
@@ -30,10 +33,11 @@ use super::*;
 use crate::gh_invocation::AccessIntent;
 use crate::step_role::StepRole;
 
-/// The role-keyed lease family's first-line prefixes (`cli/pr_lease.rs`).
+/// The role-keyed lease family's first-line prefixes: the one definition the
+/// writer (`cli/pr_lease.rs`) and every reader share.
 pub const ROLE_LEASE_PREFIX: &str = "<!-- loom:pr-lease role=";
-const ROLE_YIELD_PREFIX: &str = "<!-- loom:pr-lease-yield role=";
-const ROLE_RELEASED_PREFIX: &str = "<!-- loom:pr-lease-released role=";
+pub const ROLE_YIELD_PREFIX: &str = "<!-- loom:pr-lease-yield role=";
+pub const ROLE_RELEASED_PREFIX: &str = "<!-- loom:pr-lease-released role=";
 
 /// What one role-lease comment's first line records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +56,26 @@ pub struct RoleLeaseRecord {
     pub sweep: String,
 }
 
-/// Parse a role-lease comment body's first line. Pure.
+/// The required fields of a role-lease marker's first line, as
+/// [`role_lease_fields`] reads them.
+#[derive(Debug)]
+pub struct RoleLeaseFields<'a> {
+    pub kind: RoleLeaseKind,
+    /// The role token as written: any token is accepted here, and a caller
+    /// that knows the roles checks it itself.
+    pub role: &'a str,
+    pub host: &'a str,
+    pub sweep: &'a str,
+    /// The first line's tokens after `sweep=`, unread: an optional `step=`,
+    /// a yield's `earliest_host=`/`earliest_sweep=`, a release's fields.
+    pub rest: std::str::SplitWhitespace<'a>,
+}
+
+/// Recognize a role-lease comment body's first line and read its three
+/// required tokens. Pure. Nothing past `sweep=` is interpreted: the role is
+/// returned as written and [`RoleLeaseFields::rest`] is the caller's.
 #[must_use]
-pub fn parse_role_lease(body: &str) -> Option<RoleLeaseRecord> {
+pub fn role_lease_fields(body: &str) -> Option<RoleLeaseFields<'_>> {
     let first = body.lines().next()?;
     // The yield/released prefixes extend the lease prefix's `loom:pr-lease`,
     // so they are tried first.
@@ -67,17 +88,37 @@ pub fn parse_role_lease(body: &str) -> Option<RoleLeaseRecord> {
     };
     let rest = rest.trim_end().strip_suffix("-->")?;
     let mut tokens = rest.split_whitespace();
-    let role = tokens.next()?.to_string();
-    let host = tokens.next()?.strip_prefix("host=")?.to_string();
-    let sweep = tokens.next()?.strip_prefix("sweep=")?.to_string();
+    let role = tokens.next()?;
+    let host = tokens.next()?.strip_prefix("host=")?;
+    let sweep = tokens.next()?.strip_prefix("sweep=")?;
     if role.is_empty() || host.is_empty() || sweep.is_empty() {
         return None;
     }
-    Some(RoleLeaseRecord {
+    Some(RoleLeaseFields {
         kind,
         role,
         host,
         sweep,
+        rest: tokens,
+    })
+}
+
+/// Parse a role-lease comment body's first line. Pure: the role token is
+/// taken as written and anything past `sweep=` is ignored.
+#[must_use]
+pub fn parse_role_lease(body: &str) -> Option<RoleLeaseRecord> {
+    let RoleLeaseFields {
+        kind,
+        role,
+        host,
+        sweep,
+        ..
+    } = role_lease_fields(body)?;
+    Some(RoleLeaseRecord {
+        kind,
+        role: role.to_string(),
+        host: host.to_string(),
+        sweep: sweep.to_string(),
     })
 }
 
@@ -89,8 +130,8 @@ pub struct RoleLeaseRow {
     pub body: String,
 }
 
-/// Parse the read's NDJSON (`{id, updated_at, body}` per line). Malformed
-/// lines drop.
+/// Parse the read's NDJSON (`{id, updated_at, body}` per line — never a
+/// `[...]` array, which `--paginate` corrupts, #4637). Malformed lines drop.
 #[must_use]
 pub fn parse_role_lease_rows(ndjson: &[u8]) -> Vec<RoleLeaseRow> {
     String::from_utf8_lossy(ndjson)
@@ -171,7 +212,7 @@ pub fn own_lease_end(
 }
 
 /// The lease TTL (`LOOM_LEASE_TTL_MINUTES`, the bin crate's liveness rule).
-fn lease_ttl() -> chrono::Duration {
+pub(super) fn lease_ttl() -> chrono::Duration {
     let ttl_minutes = crate::claim_reconciliation::resolve_lease_ttl_minutes();
     #[allow(clippy::cast_possible_truncation)]
     chrono::Duration::seconds((ttl_minutes * 60.0) as i64)
@@ -180,6 +221,18 @@ fn lease_ttl() -> chrono::Duration {
 impl SweepRegistry {
     /// Every trusted role-lease comment on `item`; `None` when unreadable.
     pub(crate) fn read_role_lease_rows(&self, item: u32) -> Option<Vec<RoleLeaseRow>> {
+        self.read_role_lease_rows_with_policy(item, false)
+    }
+
+    pub(crate) fn read_roll_role_lease_rows(&self, item: u32) -> Option<Vec<RoleLeaseRow>> {
+        self.read_role_lease_rows_with_policy(item, true)
+    }
+
+    fn read_role_lease_rows_with_policy(
+        &self,
+        item: u32,
+        strict: bool,
+    ) -> Option<Vec<RoleLeaseRow>> {
         if self.config.skip_label_flip {
             return None;
         }
@@ -201,7 +254,28 @@ impl SweepRegistry {
         }
         // #9548: an untrusted author's lease is prose; it holds nothing.
         let policy = crate::comment_trust::TrustPolicy::for_root(&self.config.workspace_root);
-        Some(parse_role_lease_rows(&policy.trusted_ndjson(&output.stdout)))
+        if strict
+            && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                !serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.is_object())
+            })
+        {
+            return None;
+        }
+        let trusted = policy.trusted_ndjson(&output.stdout);
+        let rows = parse_role_lease_rows(&trusted);
+        if strict
+            && (rows.len()
+                != String::from_utf8_lossy(&trusted)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+                || rows
+                    .iter()
+                    .any(|row| crate::cli::pr_lease::parse_record(&row.body).is_none()))
+        {
+            return None;
+        }
+        Some(rows)
     }
 
     /// Whether a non-Builder step `sweep_id` that started at `started_at`
@@ -273,6 +347,34 @@ mod tests {
         assert_eq!(r.kind, RoleLeaseKind::Released);
         assert!(parse_role_lease("<!-- loom:lease host=h sweep=s -->").is_none());
         assert!(parse_role_lease("<!-- loom:pr-lease role=judge host= sweep=s -->").is_none());
+    }
+
+    /// #16540: the shared recognizer takes the role token as written and
+    /// hands back what follows `sweep=` unread; a missing or empty required
+    /// token, or a line that is not a family marker, is rejected.
+    #[test]
+    fn role_lease_fields_reads_the_required_tokens_and_leaves_the_rest() {
+        let f = role_lease_fields(
+            "<!-- loom:pr-lease role=stranger host=h sweep=s step=judge head=abc -->\nprose",
+        )
+        .unwrap();
+        assert_eq!((f.kind, f.role, f.host, f.sweep), (RoleLeaseKind::Lease, "stranger", "h", "s"));
+        assert_eq!(f.rest.collect::<Vec<_>>(), ["step=judge", "head=abc"]);
+        let mut bare =
+            role_lease_fields("<!-- loom:pr-lease role=judge host=h sweep=s -->").unwrap();
+        assert_eq!(bare.rest.next(), None);
+
+        for body in [
+            "<!-- loom:pr-lease role=judge sweep=s -->",
+            "<!-- loom:pr-lease role=judge host=h -->",
+            "<!-- loom:pr-lease role=judge host=h sweep= -->",
+            "<!-- loom:pr-lease judge host=h sweep=s -->",
+            "<!-- loom:lease host=h sweep=s -->",
+            "prose",
+        ] {
+            assert!(role_lease_fields(body).is_none(), "{body}");
+            assert!(parse_role_lease(body).is_none(), "{body}");
+        }
     }
 
     #[test]

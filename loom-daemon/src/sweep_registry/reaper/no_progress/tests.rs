@@ -53,24 +53,13 @@ fn sampled_phase_history_exempts_a_productive_clean_exit() {
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(84_390),
-            pid: std::process::id(),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(84_390),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(600),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-            overflow: false,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(84_390),
+                std::process::id(),
+                registry.compute_log_path(84_390),
+            )
         },
     );
 

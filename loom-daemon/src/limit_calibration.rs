@@ -33,8 +33,7 @@
 //!   carry the 7-day/weekly utilization axis, only the 5-hour one — see
 //!   [`crate::tokens_pool::check`]'s module doc). Every plausible place to
 //!   add that (`loom-daemon/src/cli/tokens.rs`,
-//!   `loom-daemon/src/tokens_pool/check.rs`) is at or within a few lines of
-//!   this repo's file-size ratchet (`.loom/docs/file-size-policy.md`), and it
+//!   `loom-daemon/src/tokens_pool/check.rs`) is already large, and it
 //!   would still need days to accrue a baseline before it could detect
 //!   anything — a strictly worse starting position than a data source that
 //!   already has months of history.
@@ -339,17 +338,12 @@ pub fn default_monitor_db_path() -> PathBuf {
 /// `~/.loom/activity.db`, or `LOOM_ACTIVITY_DB` if set — matches
 /// `loom-daemon usage-report`'s own resolution
 /// (`crate::cli::usage_report_cli`).
-#[must_use]
-pub fn default_activity_db_path() -> PathBuf {
-    std::env::var_os("LOOM_ACTIVITY_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".loom")
-                .join("activity.db")
-        })
-}
+///
+/// Re-export of the one shared implementation in
+/// [`crate::activity::weekly_point_history`] (issue #15372), kept so the
+/// historical `limit_calibration::default_activity_db_path` import path
+/// stays publicly callable.
+pub use crate::activity::default_activity_db_path;
 
 /// Read claude-monitor's `usage_history` table read-only and return the
 /// fleet-wide daily weekly-points-delta series since `since`.

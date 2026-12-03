@@ -29,7 +29,26 @@ const fn journal_action(kind: VerdictKind) -> &'static str {
 /// The PR's label names, live (uncached). `None` when the read failed.
 fn read_labels(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
     let path = format!("repos/{repo}/issues/{pr}/labels?per_page=100");
-    let out = crate::script_helpers::run_gh(&["api", &path], root, false);
+    let out = crate::script_helpers::gh_read("verdict.labels", &["api", &path], root, false);
+    let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
+    gate::label_names(&doc)
+}
+
+/// The PR's label names for a **write-gating read-back** (#15185): the same
+/// REST read as [`read_labels`], but every call carries a unique `verify=`
+/// query component, so no URL-keyed cache layer between this process and the
+/// forge (the gateway relay's ETag cache, a coalescing front) can answer it
+/// from a body that predates the writes being verified. In the #15185
+/// incident the approving transition's `loom:review-requested` DELETE was
+/// lost in flight while the read-back was served a label set that no longer
+/// matched the forge, and the resulting exit 0 left `loom:pr` beside
+/// `loom:review-requested` for seven hours. GitHub ignores unknown query
+/// components, and a cache that has never seen the URL cannot hold a body
+/// for it. `None` when the read failed — never a pass (#10605).
+fn read_labels_uncached(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
+    let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let path = format!("repos/{repo}/issues/{pr}/labels?per_page=100&verify={nonce}-{pr}");
+    let out = crate::script_helpers::gh_read("verdict.labels", &["api", &path], root, false);
     let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
     gate::label_names(&doc)
 }
@@ -73,7 +92,8 @@ fn read_body_edits(repo: &str, n: u64, root: &Path) -> Option<Vec<gate::BodyEdit
         format!("i={n}"),
     ];
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = crate::script_helpers::run_gh(&argv, root, false);
+    let out =
+        crate::script_helpers::gh_route::gh_read_for_repo("verdict.body_edits", &argv, root, repo);
     let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
     let nodes = doc
         .pointer("/data/repository/issueOrPullRequest/userContentEdits/nodes")?
@@ -94,6 +114,17 @@ fn read_body_edits(repo: &str, n: u64, root: &Path) -> Option<Vec<gate::BodyEdit
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn body_edits_use_the_named_repositorys_reader() {
+    let response = serde_json::json!({
+        "data": {"repository": {"issueOrPullRequest": {"userContentEdits": {"nodes": []}}}}
+    });
+    crate::gh_invocation::test_routing::assert_pooled_query("target/widget", &response, |root| {
+        read_body_edits("target/widget", 7, root).is_some_and(|edits| edits.is_empty())
+    });
 }
 
 /// The issues an approval is checked against for a stale read (#12614): those
@@ -152,6 +183,11 @@ pub(crate) fn verdict_gate(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-gate", verdict);
     let root = super::forge_identity_cmd::workspace();
+    // #14898: capture the reviewed head when the Judge evaluates it, before
+    // any write — an unconfirmed or absent `verdict-labels` write then still
+    // leaves the evaluated head on the step's evidence, and a later PR tip
+    // can never stand in for it. Telemetry only; no forge call.
+    crate::observability::pick_journal::record_review(pr, sha);
     let flag_started = review_started.map(|s| {
         chrono::DateTime::parse_from_rfc3339(s.trim())
             .map(|d| d.with_timezone(&chrono::Utc))
@@ -229,6 +265,11 @@ fn opposite_of(kind: VerdictKind) -> VerdictKind {
 /// `forge verdict-reconcile` (read-only): after the post and label transition,
 /// re-read the PR and say whether a rival verdict landed at the same head
 /// after this caller's gate read (a cross-host race the host lock cannot see).
+///
+/// A re-read that succeeds without listing this caller's own comment is the
+/// forge's read-after-write lag (#15992), so it is re-read with a bounded
+/// backoff until the comment shows up ([`gate::reconcile_until_visible`]); a
+/// failed read keeps the reader's own #14002 retry and nothing more.
 pub(crate) fn verdict_reconcile(
     pr: u64,
     repo: &str,
@@ -240,17 +281,34 @@ pub(crate) fn verdict_reconcile(
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
-    let outcome =
-        gate::reconcile(kind, sha, seen_opposite, seen_same_max_id, nonce, comments.as_deref());
+    let (outcome, reads) = gate::reconcile_until_visible(
+        kind,
+        sha,
+        seen_opposite,
+        seen_same_max_id,
+        nonce,
+        || {
+            crate::comment_trust::records::fetch_trusted_comments(
+                repo,
+                &pr.to_string(),
+                &root,
+                false,
+            )
+        },
+        crate::forge_retry::thread_sleep,
+    );
     // The loser of an identical-verdict race withdraws its own comment, so
     // exactly one stands. A failed delete is an unconfirmed state, not a pass.
     if let gate::Reconciled::Duplicate(id) = &outcome {
         let path = format!("repos/{repo}/issues/comments/{id}");
-        let deleted = crate::script_helpers::run_gh(&["api", "-X", "DELETE", &path], &root, false)
-            .ok_output()
-            .is_some();
+        let deleted = crate::script_helpers::gh_write(
+            "verdict.withdraw_comment",
+            &["api", "-X", "DELETE", &path],
+            &root,
+            false,
+        )
+        .ok_output()
+        .is_some();
         if !deleted {
             println!(
                 "{} UNREAD duplicate comment {id} could not be withdrawn",
@@ -259,7 +317,10 @@ pub(crate) fn verdict_reconcile(
             std::process::exit(1)
         }
     }
-    let (line, code) = outcome.render();
+    // A comment only a re-read listed gets ` listed-after=N` appended (#16004):
+    // a suffix, so `post-verdict.sh`'s prefix matches are unaffected, and only
+    // on stdout — stderr noise before the line would break them.
+    let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
 }
@@ -268,6 +329,50 @@ pub(crate) fn verdict_reconcile(
 pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&str>) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
     let root = super::forge_identity_cmd::workspace();
+    match apply_labels(pr, repo, kind, &root) {
+        Ok(()) => {
+            // Telemetry only (#12362): the verdict the run observed, from this
+            // write; no forge call.
+            crate::observability::pick_journal::record_verdict(pr, journal_action(kind), sha);
+            println!("{} OK {}", gate::LABELS_SENTINEL, gate::transition(kind).0.join(","));
+            Ok(())
+        }
+        Err(problems) => {
+            eprintln!(
+                "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.\n  Repair: {}",
+                kind.marker_token(),
+                problems.join("; "),
+                gate::repair_command(pr, repo, kind)
+            );
+            std::process::exit(1)
+        }
+    }
+}
+
+/// How many times [`apply_labels`] reads the labels back before a mismatching
+/// set is reported as a failed transition (#15185). The first read-back is
+/// the #10605 verify; the extras re-issue the removals a lost DELETE left
+/// behind, so a transiently lost write is healed inside the same verdict
+/// transaction instead of exiting 8 for a human to repair.
+const VERIFY_ATTEMPTS: usize = 3;
+/// Pause between [`VERIFY_ATTEMPTS`]' read-backs, giving the forge a moment
+/// to settle before the next read.
+const VERIFY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Apply the verdict's base label transition and verify that it held
+/// (#10605, #15185). The verdict label lands first: a failure there leaves
+/// the existing queue/claim labels in place, never a verdict with no label.
+/// Each removal is then a lone REST `DELETE` whose individual result is not
+/// consultable — a 404 is the documented no-op for a label the PR does not
+/// carry, so success and a silently lost write look alike here. What decides
+/// is the read-back loop: [`read_labels_uncached`] names every removal still
+/// present, those `DELETE`s are re-issued and the labels re-read, and only a
+/// read-back that matches [`gate::transition`] is a pass. After
+/// [`VERIFY_ATTEMPTS`] attempts the mismatching problems are returned —
+/// `post-verdict.sh` turns them into its exit 8 with the repair command, so
+/// a transition can no longer end as a silent exit 0 with a
+/// self-contradictory label set.
+fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(), Vec<String>> {
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
     // Add first: a failure after this point leaves the verdict label on,
@@ -281,42 +386,61 @@ pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&st
     // Never delete the source/claim labels unless the add landed: a failed
     // POST followed by the DELETEs would drop the PR out of its queue with
     // no verdict label to replace it.
-    if crate::script_helpers::run_gh(&argv, &root, false)
+    if crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false)
         .ok_output()
         .is_none()
     {
-        eprintln!(
-            "forge verdict-labels: PR #{pr}'s {} label could not be added; the existing queue/claim \
-             labels were left in place.\n  Repair: {}",
-            kind.marker_token(),
-            gate::repair_command(pr, repo, kind)
-        );
-        std::process::exit(1)
+        return Err(vec![format!(
+            "the {} label could not be added; the existing queue/claim labels were left in place",
+            kind.marker_token()
+        )]);
     }
-    // A DELETE of a label the PR does not carry is a 404; the re-read below
+    // A DELETE of a label the PR does not carry is a 404; the read-back below
     // is what decides success, so the individual results are not consulted.
     for l in remove {
         let path = format!("{base}/{}", l.replace(':', "%3A"));
-        let _ = crate::script_helpers::run_gh(&["api", "-X", "DELETE", &path], &root, false);
+        let _ = crate::script_helpers::gh_write(
+            "verdict.remove_label",
+            &["api", "-X", "DELETE", &path],
+            root,
+            false,
+        );
     }
-    let problems = match read_labels(repo, pr, &root) {
-        Some(labels) => gate::label_problems(kind, &labels),
-        None => vec!["the labels could not be re-read to verify the transition".to_string()],
-    };
-    if problems.is_empty() {
-        // Telemetry only (#12362): the verdict the run observed, from this
-        // write; no forge call.
-        crate::observability::pick_journal::record_verdict(pr, journal_action(kind), sha);
-        println!("{} OK {}", gate::LABELS_SENTINEL, add.join(","));
-        return Ok(());
+    let mut problems = Vec::new();
+    for attempt in 0..VERIFY_ATTEMPTS {
+        problems = match read_labels_uncached(repo, pr, root) {
+            Some(labels) => gate::label_problems(kind, &labels),
+            None => vec!["the labels could not be re-read to verify the transition".to_string()],
+        };
+        if problems.is_empty() {
+            return Ok(());
+        }
+        if attempt + 1 < VERIFY_ATTEMPTS {
+            // Heal in-transaction (#15185): re-issue every removal — one the
+            // forge lost is the write the read-back just flagged, and one
+            // already gone stays a 404 no-op — then settle and read again.
+            for l in remove {
+                let path = format!("{base}/{}", l.replace(':', "%3A"));
+                let _ = crate::script_helpers::gh_write(
+                    "verdict.remove_label",
+                    &["api", "-X", "DELETE", &path],
+                    root,
+                    false,
+                );
+            }
+            std::thread::sleep(VERIFY_RETRY_PAUSE);
+        }
     }
-    eprintln!(
-        "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.\n  Repair: {}",
-        kind.marker_token(),
-        problems.join("; "),
-        gate::repair_command(pr, repo, kind)
-    );
-    std::process::exit(1)
+    Err(problems)
+}
+
+/// Whether a `gh` failure is an authentication refusal: the session
+/// credential expired mid-step (#14165). Matched on the forge's own status
+/// spelling, not a bare `401`, so a PR number in an unrelated message cannot
+/// class itself as a credential failure.
+fn is_github_auth(out: &crate::cmd_out::CmdOutcome) -> bool {
+    let stderr = out.stderr_trimmed();
+    stderr.contains("HTTP 401") || stderr.contains("status: 401") || stderr.contains("status 401")
 }
 
 /// [`crate::doctor_handback::Forge`] over REST (`gh api`, uncached).
@@ -326,42 +450,259 @@ struct GhHandback<'a> {
     labels: String,
     pull: String,
     root: &'a Path,
+    held_gh: std::path::PathBuf,
+    /// The claim's `--watch-pid`, so the held route resolves the claim's lease
+    /// identity even when the session PID is not exported.
+    watch_pid: Option<u32>,
+    /// #14165: which forge call failed and why (a 401 classed as
+    /// `[github_auth]`), so a `FAILED` outcome names the call instead of a
+    /// generic "could not be read".
+    failure: Option<String>,
+    /// The pushed head the hand-back's logic confirmed from a read (#16102):
+    /// what the Doctor route journals once the outcome says the PR is on
+    /// review at it.
+    confirmed_head: Option<String>,
+}
+
+pub(crate) mod held_review;
+
+impl GhHandback<'_> {
+    /// Record a named forge-call failure (#14165).
+    fn note(&mut self, call: &str, out: &crate::cmd_out::CmdOutcome) {
+        let mut why = out.failure_reason(call);
+        if is_github_auth(out) {
+            why.push_str(" [github_auth]");
+        }
+        self.failure = Some(why);
+    }
 }
 
 impl crate::doctor_handback::Forge for GhHandback<'_> {
+    fn held_approval(&mut self, expected_head: &str) -> Option<crate::doctor_handback::Outcome> {
+        held_review::doctor(self, expected_head)
+    }
+
     fn read(&mut self) -> Option<crate::doctor_handback::Snapshot> {
         // One `pulls/{n}` read carries both labels and head, so they agree.
-        let out = crate::script_helpers::run_gh(&["api", &self.pull], self.root, false);
-        let doc = serde_json::from_slice::<Value>(&out.ok_output()?.stdout).ok()?;
-        crate::doctor_handback::snapshot_from_pull(&doc)
+        let out = crate::script_helpers::gh_read(
+            "verdict.handback_read",
+            &["api", &self.pull],
+            self.root,
+            false,
+        );
+        if !out.succeeded() {
+            self.note("pull read (labels+head)", &out);
+            return None;
+        }
+        let doc = match serde_json::from_slice::<Value>(&out.ok_output()?.stdout) {
+            Ok(doc) => doc,
+            Err(_) => {
+                self.failure =
+                    Some("pull read (labels+head): the body could not be parsed as JSON".into());
+                return None;
+            }
+        };
+        match crate::doctor_handback::snapshot_from_pull(&doc) {
+            Some(s) => Some(s),
+            None => {
+                self.failure = Some(
+                    "pull read (labels+head): the head SHA or labels were absent from the body"
+                        .into(),
+                );
+                None
+            }
+        }
+    }
+    fn pushed_head(&mut self, head: &str) {
+        self.confirmed_head = Some(head.to_string());
     }
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
         let argv = ["api", "-X", "POST", &self.labels, "-f", &field];
-        crate::script_helpers::run_gh(&argv, self.root, false)
-            .ok_output()
-            .is_some()
+        let out = crate::script_helpers::gh_write("verdict.handback_add", &argv, self.root, false);
+        if !out.succeeded() {
+            self.note(&format!("label add {label}"), &out);
+        }
+        out.succeeded()
     }
     fn remove(&mut self, label: &str) -> bool {
         let path = format!("{}/{}", self.labels, label.replace(':', "%3A"));
-        crate::script_helpers::run_gh(&["api", "-X", "DELETE", &path], self.root, false)
-            .ok_output()
-            .is_some()
+        let out = crate::script_helpers::gh_write(
+            "verdict.handback_remove",
+            &["api", "-X", "DELETE", &path],
+            self.root,
+            false,
+        );
+        if !out.succeeded() {
+            self.note(&format!("label remove {label}"), &out);
+        }
+        out.succeeded()
     }
     fn rejected_at(&mut self, head: &str) -> Option<bool> {
-        let comments = crate::comment_trust::records::fetch_trusted_comments(
+        let comments = match crate::comment_trust::records::fetch_trusted_comments(
             &self.repo,
             &self.pr.to_string(),
             self.root,
             false,
-        )?;
+        ) {
+            Some(c) => c,
+            None => {
+                self.failure = Some(
+                    "the trusted-comment read for the rejection check failed (retried, \
+                         per-call deadline 30s)"
+                        .into(),
+                );
+                return None;
+            }
+        };
         Some(gate::count_markers(&comments, head, VerdictKind::ChangesRequested) > 0)
+    }
+    fn rejected_precedes_claim(&mut self, head: &str) -> Option<bool> {
+        let comments = match crate::comment_trust::records::fetch_trusted_comments(
+            &self.repo,
+            &self.pr.to_string(),
+            self.root,
+            false,
+        ) {
+            Some(c) => c,
+            None => {
+                self.failure = Some(
+                    "the trusted-comment read for the rejection claim-time check failed \
+                         (retried, per-call deadline 30s)"
+                        .into(),
+                );
+                return None;
+            }
+        };
+        let gh_bin = crate::gh_invocation::gh_bin();
+        let claimed_at = crate::claim_reconciliation::forge::fetch_claim_labeled_at(
+            Path::new(&gh_bin),
+            self.root,
+            u32::try_from(self.pr).ok()?,
+            crate::doctor_handback::CLAIM,
+        )?;
+        crate::doctor_handback::rejection_precedes_claim(&comments, head, claimed_at)
+    }
+}
+
+/// #14165: the per-PR lock must not outlive a terminated hand-back. The
+/// holder's path is published here — leaked, because the signal handler reads
+/// it without any lock — the moment the lock is taken; a SIGTERM/SIGINT
+/// removes the directory, restores the default disposition and re-raises, so
+/// the caller still sees the signal's exit status rather than a clean one.
+static HELD_LOCK: std::sync::atomic::AtomicPtr<std::ffi::c_char> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Publish the held lock's path for the signal path (#14165).
+fn publish_held_lock(path: &Path) {
+    if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+        HELD_LOCK.store(
+            Box::into_raw(c.into_boxed_c_str()).cast(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// Retract the published path. Called *before* the normal-path release, so a
+/// signal landing in between can at worst skip one release (the stale reap
+/// covers it), never delete a successor's freshly acquired lock.
+fn unpublish_held_lock() {
+    HELD_LOCK.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+}
+
+/// Remove the published lock directory. The body the signal handler runs —
+/// async-signal-safe (one atomic load and `rmdir`), so no locks are taken.
+fn release_held_lock() {
+    let p = HELD_LOCK.load(std::sync::atomic::Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: the pointer is a leaked CString published by
+        // `publish_held_lock`; `rmdir` only reads it.
+        unsafe { libc::rmdir(p) };
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn on_termination(sig: libc::c_int) {
+    release_held_lock();
+    // SAFETY: restore the default disposition, then re-raise, so the exit
+    // status reflects the signal the caller sent.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Catch SIGTERM/SIGINT for the hand-back's lifetime (#14165).
+fn install_termination_release() {
+    #[cfg(unix)]
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only touches the atomic-published path and
+        // async-signal-safe syscalls.
+        if unsafe { libc::signal(sig, on_termination as *const () as libc::sighandler_t) }
+            == libc::SIG_ERR
+        {
+            return;
+        }
+    }
+}
+
+/// #14165: `true` once the answer line is about to print, so the deadline
+/// watchdog never races a completing hand-back into a second line.
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Fail the verb inside its own budget (#14165): a watchdog thread prints the
+/// named deadline line and exits when the hand-back has not answered within
+/// the budget, instead of leaving a caller's shorter wrapper to kill it
+/// silently mid-write. Default 300 s.
+fn arm_deadline_watchdog(deadline_secs: Option<u64>) {
+    use crate::doctor_handback as hb;
+    let secs = deadline_secs.unwrap_or(300);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        if ANSWERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        release_held_lock();
+        println!("{}", hb::deadline_exceeded_line(secs));
+        std::process::exit(hb::EXIT_FAILED);
+    });
+}
+
+/// Telemetry only (#16102): journal the head a Doctor-route hand-back
+/// confirmed, so the step's `doctor_step_v1` record names the repaired head.
+/// Only the outcomes reached past the head check
+/// ([`crate::doctor_handback::Outcome::at_pushed_head`]) and only when the
+/// logic reported one — a same-SHA hand-back (#13936) pushed nothing.
+/// `--recover-held` is the staleness guard's call from outside any Doctor
+/// step (`verdict-staleness-guard.sh`), so its `HeldReview` journals nothing:
+/// an `Applied` line would read as that run's own write on the PR. No forge
+/// call; a no-op outside a journaled run.
+fn journal_handback(
+    pr: u64,
+    outcome: &crate::doctor_handback::Outcome,
+    confirmed_head: Option<&str>,
+    recover_held: bool,
+) {
+    if recover_held || !outcome.at_pushed_head() {
+        return;
+    }
+    if let Some(head) = confirmed_head {
+        crate::observability::pick_journal::record_handback(pr, head);
     }
 }
 
 /// `forge doctor-handback` (#9388). Held under the per-PR verdict lock so a
 /// same-host `post-verdict.sh` cannot interleave; the re-read covers other hosts.
-pub(crate) fn doctor_handback(pr: u64, repo: Option<&str>, expected_head: &str) -> Result<()> {
+/// Self-bounded (#14165): every forge call has a per-call deadline, the lock
+/// wait is bounded, and the whole run answers within `--deadline-secs`.
+pub(crate) fn doctor_handback(
+    pr: u64,
+    repo: Option<&str>,
+    expected_head: &str,
+    deadline_secs: Option<u64>,
+    recover_held: bool,
+    watch_pid: Option<u32>,
+) -> Result<()> {
     use crate::doctor_handback as hb;
     if expected_head.trim().is_empty() {
         eprintln!("forge doctor-handback: --expected-head-sha must be the SHA you pushed");
@@ -376,27 +717,42 @@ pub(crate) fn doctor_handback(pr: u64, repo: Option<&str>, expected_head: &str) 
         }
     };
     let root = super::forge_identity_cmd::workspace();
+    install_termination_release();
+    arm_deadline_watchdog(deadline_secs);
     let lock = lock_path(pr, &repo);
-    let wait = std::env::var("LOOM_VERDICT_LOCK_WAIT_SECS")
+    let env_wait = std::env::var("LOOM_VERDICT_LOCK_WAIT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(90);
-    let outcome = if acquire_lock(&lock, std::time::Duration::from_secs(wait)) {
-        let mut forge = GhHandback {
-            repo: repo.clone(),
-            pr,
-            labels: format!("repos/{repo}/issues/{pr}/labels"),
-            pull: format!("repos/{repo}/pulls/{pr}"),
-            root: &root,
-        };
-        let outcome = hb::run(&mut forge, expected_head);
-        let _ = std::fs::remove_dir(&lock);
-        outcome
-    } else {
-        hb::Outcome::Failed(format!(
-            "a verdict on PR #{pr} held the lock for {wait}s; wrote nothing, retry"
-        ))
+    // Bound the lock wait by the overall budget (#14165): waiting past it can
+    // only end in the watchdog's exit, which names less than this refusal does.
+    let wait = std::time::Duration::from_secs(deadline_secs.unwrap_or(300))
+        .min(std::time::Duration::from_secs(env_wait));
+    let outcome = match acquire_lock(&lock, wait) {
+        Ok(()) => {
+            publish_held_lock(&lock);
+            let mut forge = GhHandback::new(repo, pr, &root);
+            forge.watch_pid = watch_pid;
+            let outcome = if recover_held {
+                held_review::recover_cli(&mut forge, expected_head)
+            } else {
+                hb::run(&mut forge, expected_head)
+            };
+            unpublish_held_lock();
+            let _ = std::fs::remove_dir(&lock);
+            let outcome = match (outcome, forge.failure) {
+                (hb::Outcome::Failed(why), Some(named)) => {
+                    hb::Outcome::Failed(format!("{why}; {named}"))
+                }
+                (outcome, _) => outcome,
+            };
+            journal_handback(pr, &outcome, forge.confirmed_head.as_deref(), recover_held);
+            outcome
+        }
+        Err(LockError::Held(holder_age)) => hb::lock_held_outcome(pr, holder_age, wait),
+        Err(LockError::Unavailable(err)) => hb::lock_unavailable_outcome(pr, &lock, &err),
     };
+    ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
     let (line, code) = outcome.render();
     println!("{line}");
     std::process::exit(code)
@@ -415,29 +771,52 @@ fn lock_path(pr: u64, repo: &str) -> std::path::PathBuf {
     base.join(format!("{}-{pr}", repo.replace('/', "_")))
 }
 
+/// Why [`acquire_lock`] refused.
+#[derive(Debug)]
+enum LockError {
+    /// Another verdict holds the lock; carries the held directory's age when it
+    /// could be read (#14165).
+    Held(Option<std::time::Duration>),
+    /// The lock directory cannot be created at all (read-only filesystem,
+    /// permission denied, a parent that is not a directory): waiting cannot
+    /// help, so this is reported at once and never as contention (#14617).
+    Unavailable(std::io::Error),
+}
+
 /// Take the lock: `mkdir` is the atomic step. A holder that never released
 /// (crashed) is reaped once its directory is older than [`LOCK_STALE`].
-fn acquire_lock(dir: &Path, wait: std::time::Duration) -> bool {
+/// `Err(Held(age))` names the contention refusal for the caller's message
+/// (#14165); `Err(Unavailable(e))` is a lock that could never be taken, refused
+/// without waiting (#14617).
+fn acquire_lock(dir: &Path, wait: std::time::Duration) -> Result<(), LockError> {
     const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(300);
     if let Some(parent) = dir.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        // Another verdict may create the parent first; only a parent that is
+        // still missing afterwards makes the lock unavailable.
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            if !parent.is_dir() {
+                return Err(LockError::Unavailable(err));
+            }
+        }
     }
     let deadline = std::time::Instant::now() + wait;
     loop {
-        if std::fs::create_dir(dir).is_ok() {
-            return true;
+        match std::fs::create_dir(dir) {
+            Ok(()) => return Ok(()),
+            // The only contention signal: someone else's lock is there.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(LockError::Unavailable(err)),
         }
-        let stale = std::fs::metadata(dir)
+        let age = std::fs::metadata(dir)
             .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > LOCK_STALE);
-        if stale {
+            .and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age > LOCK_STALE) {
             let _ = std::fs::remove_dir(dir);
             continue;
         }
         if std::time::Instant::now() >= deadline {
-            return false;
+            return Err(LockError::Held(age));
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -452,14 +831,30 @@ pub(crate) fn verdict_lock(action: &str, pr: u64, repo: &str) -> Result<()> {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(90);
-            if acquire_lock(&dir, std::time::Duration::from_secs(wait)) {
-                return Ok(());
+            match acquire_lock(&dir, std::time::Duration::from_secs(wait)) {
+                Ok(()) => Ok(()),
+                Err(LockError::Held(holder_age)) => {
+                    let age = holder_age.map_or_else(
+                        || "an unknown age".to_string(),
+                        |a| format!("{:.0}s", a.as_secs_f32()),
+                    );
+                    eprintln!(
+                        "forge verdict-lock: lock held (holder age {age}); could not take {} \
+                         within {wait}s; another verdict on PR #{pr} is in flight",
+                        dir.display()
+                    );
+                    std::process::exit(9)
+                }
+                Err(LockError::Unavailable(err)) => {
+                    eprintln!(
+                        "forge verdict-lock: cannot create the lock directory {}: {err}; no other \
+                         verdict holds it, so waiting would not help (set LOOM_VERDICT_LOCK_DIR \
+                         to a writable directory)",
+                        dir.display()
+                    );
+                    std::process::exit(1)
+                }
             }
-            eprintln!(
-                "forge verdict-lock: could not take {} within {wait}s; another verdict on PR #{pr} is in flight",
-                dir.display()
-            );
-            std::process::exit(9)
         }
         "release" => {
             let _ = std::fs::remove_dir(&dir);
@@ -482,13 +877,352 @@ mod lock_tests {
         let dir = std::env::temp_dir().join(format!("loom-vlock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lock = dir.join("owner_repo-1");
-        assert!(acquire_lock(&lock, Duration::from_millis(0)));
+        assert!(acquire_lock(&lock, Duration::from_millis(0)).is_ok());
         assert!(
-            !acquire_lock(&lock, Duration::from_millis(300)),
+            acquire_lock(&lock, Duration::from_millis(300)).is_err(),
             "held: second caller times out"
         );
         std::fs::remove_dir(&lock).unwrap();
-        assert!(acquire_lock(&lock, Duration::from_millis(0)));
+        assert!(acquire_lock(&lock, Duration::from_millis(0)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_lock_names_the_holders_age() {
+        let lock = std::env::temp_dir().join(format!("loom-vlock-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lock);
+        std::fs::create_dir(&lock).unwrap();
+        match acquire_lock(&lock, Duration::from_millis(0)) {
+            Err(LockError::Held(Some(age))) => {
+                assert!(age.as_nanos() > 0, "the holder's age must be reported");
+            }
+            other => panic!("a held lock must refuse with its age, got {other:?}"),
+        }
+        std::fs::remove_dir(&lock).unwrap();
+    }
+
+    #[test]
+    fn an_uncreatable_lock_parent_is_refused_at_once_not_as_contention() {
+        // A parent beneath a regular file fails portably (ENOTDIR) and does not
+        // depend on the test user's privileges (#14617).
+        let file = std::env::temp_dir().join(format!("loom-vlock-file-{}", std::process::id()));
+        std::fs::write(&file, b"not a directory").unwrap();
+        let lock = file.join("locks").join("owner_repo-1");
+        let started = std::time::Instant::now();
+        let outcome = acquire_lock(&lock, Duration::from_secs(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "an unavailable lock must not wait out the contention deadline"
+        );
+        match outcome {
+            Err(LockError::Unavailable(err)) => {
+                let (line, code) =
+                    crate::doctor_handback::lock_unavailable_outcome(9, &lock, &err).render();
+                assert_eq!(code, crate::doctor_handback::EXIT_FAILED);
+                assert!(line.contains("owner_repo-1"), "the path must be named: {line}");
+                assert!(line.contains(&err.to_string()), "the OS error must be named: {line}");
+                assert!(!line.contains("lock held"), "not contention wording: {line}");
+            }
+            other => panic!("an uncreatable parent must be Unavailable, got {other:?}"),
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_termination_signal_releases_the_held_lock() {
+        let lock = std::env::temp_dir().join(format!("loom-vlock-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lock);
+        std::fs::create_dir(&lock).unwrap();
+        publish_held_lock(&lock);
+        // The handler's body, exactly as a SIGTERM would run it (#14165).
+        release_held_lock();
+        assert!(!lock.exists(), "the held lock must be gone after the signal path");
+        // Unpublished, a later signal must remove nothing — not even a
+        // successor's lock at the same path.
+        std::fs::create_dir(&lock).unwrap();
+        unpublish_held_lock();
+        release_held_lock();
+        assert!(lock.exists(), "an unpublished path must not be removed");
+        std::fs::remove_dir(&lock).unwrap();
+    }
+
+    /// A `gh` that died with a 401, the shape an expired session credential
+    /// produces mid-step (#14165).
+    fn gh_401() -> crate::cmd_out::CmdOutcome {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'gh: HTTP 401: Bad credentials' >&2; exit 1"])
+            .stdin(std::process::Stdio::null());
+        crate::cmd_out::run_command(cmd, Duration::from_secs(10))
+    }
+
+    #[test]
+    fn a_401_is_classified_as_github_auth_and_names_the_call() {
+        let tmp = std::env::temp_dir();
+        let out = gh_401();
+        assert!(is_github_auth(&out), "an HTTP 401 must class as github_auth");
+        let mut forge = GhHandback::new("owner/name".into(), 1, &tmp);
+        forge.note("pull read (labels+head)", &out);
+        let named = forge.failure.expect("the failure must be recorded");
+        assert!(named.contains("pull read"), "the failing call must be named: {named}");
+        assert!(named.contains("[github_auth]"), "a 401 must be classed: {named}");
+        // A bare 401 inside an unrelated message must NOT class (#4013 say).
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'PR #4013 not found' >&2; exit 1"])
+            .stdin(std::process::Stdio::null());
+        let other = crate::cmd_out::run_command(cmd, Duration::from_secs(10));
+        assert!(!is_github_auth(&other), "a PR number is not a credential refusal");
+    }
+
+    #[test]
+    fn the_lock_wait_and_deadline_reasons_render() {
+        let (line, code) = crate::doctor_handback::lock_held_outcome(
+            7,
+            Some(Duration::from_secs(41)),
+            Duration::from_secs(90),
+        )
+        .render();
+        assert_eq!(code, crate::doctor_handback::EXIT_FAILED);
+        assert!(line.contains("lock held"), "{line}");
+        assert!(line.contains("41s"), "the holder's age must be named: {line}");
+        assert!(line.contains("90s"), "{line}");
+        let line = crate::doctor_handback::deadline_exceeded_line(300);
+        assert!(line.starts_with(crate::doctor_handback::SENTINEL), "{line}");
+        assert!(line.contains("deadline of 300s"), "{line}");
+    }
+}
+
+/// #16102: the Doctor route journals the head its hand-back confirmed, for
+/// the outcomes reached only past the head check; nothing else does.
+#[cfg(test)]
+mod handback_journal_tests {
+    use super::*;
+    use crate::doctor_handback::Outcome;
+    use crate::observability::pick_journal::{self, JournalEntry};
+
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+
+    fn journaled(f: impl FnOnce()) -> Vec<JournalEntry> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        pick_journal::set_test_journal(Some(path.clone()));
+        f();
+        pick_journal::set_test_journal(None);
+        pick_journal::parse(&std::fs::read_to_string(&path).unwrap_or_default())
+    }
+
+    #[test]
+    fn the_doctor_route_journals_the_confirmed_head_for_the_four_confirmed_outcomes() {
+        for outcome in [
+            Outcome::HandedBack,
+            Outcome::HeldReview,
+            Outcome::AlreadyAdvanced(vec!["loom:review-requested".into()]),
+            Outcome::Raced(vec!["loom:pr".into()]),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(
+                matches!(
+                    entries.as_slice(),
+                    [JournalEntry::Applied { number: 7, is_pr: true, action, by, head_sha: Some(sha), .. }]
+                        if action == "handed_back" && by == "doctor-handback" && sha == HEAD
+                ),
+                "{outcome:?}: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_else_journals_a_hand_back() {
+        for outcome in [
+            Outcome::NoHeldReview,
+            Outcome::ClaimLost,
+            Outcome::HeadMoved(HEAD.into()),
+            Outcome::Failed("lock held: another verdict on PR #7".into()),
+        ] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // The staleness guard's `--recover-held` runs outside any Doctor step.
+        for outcome in [Outcome::HandedBack, Outcome::HeldReview] {
+            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), true));
+            assert!(entries.is_empty(), "{outcome:?}: {entries:?}");
+        }
+        // No head the logic confirmed: a same-SHA hand-back pushed nothing.
+        let entries = journaled(|| journal_handback(7, &Outcome::HandedBack, None, false));
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+}
+
+#[cfg(test)]
+mod labels_verify_tests {
+    use super::*;
+    use serial_test::serial;
+
+    /// A stateful fake forge for the label transition (#15185): one `gh`
+    /// whose `state` file holds the PR's label names, updated by the POST and
+    /// by every DELETE that is not scenario-dropped. A dropped DELETE exits
+    /// 0 with the state untouched — a write silently lost in flight, exactly
+    /// the shape the incident's timeline shows (no `unlabeled` event, the
+    /// label still on the PR, the caller none the wiser).
+    fn fake_gh(dir: &Path) -> std::path::PathBuf {
+        let bin = dir.join("fake-gh.sh");
+        std::fs::write(
+            &bin,
+            r#"#!/usr/bin/env bash
+D="${LOOM_LABELS_FAKE_DIR:?}"
+printf '%s\n' "$*" >> "$D/gh.log"
+if [[ "$*" == *" -X POST repos/o/r/issues/7/labels"* ]]; then
+  [[ -f "$D/post-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "-f" && "$a" == "labels[]="* ]]; then
+      l="${a#labels[]=}"
+      grep -Fxq "$l" "$D/state" 2>/dev/null || printf '%s\n' "$l" >> "$D/state"
+    fi
+    prev="$a"
+  done
+  echo '{}'
+  exit 0
+fi
+if [[ "$*" == *" -X DELETE repos/o/r/issues/7/labels/"* ]]; then
+  label="$(printf '%s' "$*" | sed -e 's#.*/labels/##' -e 's/%3A/:/g')"
+  if [[ "$label" == "loom:review-requested" ]]; then
+    if [[ -f "$D/drop-review-requested-always" ]]; then exit 0; fi
+    if [[ -f "$D/drop-review-requested-once" && ! -f "$D/dropped" ]]; then
+      touch "$D/dropped"
+      exit 0
+    fi
+  fi
+  grep -Fxv "$label" "$D/state" > "$D/state.t" 2>/dev/null && mv "$D/state.t" "$D/state"
+  exit 0
+fi
+if [[ "$*" == *"repos/o/r/issues/7/labels?per_page=100&verify="* ]]; then
+  [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
+  printf '['
+  first=1
+  while IFS= read -r l; do
+    (( first )) || printf ','
+    first=0
+    printf '{"name":"%s"}' "$l"
+  done < "$D/state"
+  printf ']'
+  exit 0
+fi
+echo "fake-gh: no route for: $*" 1>&2
+exit 1
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// The incident's pre-state: queued for review, under review.
+    fn fixture(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join(name);
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("state"), "loom:review-requested\nloom:reviewing\n").unwrap();
+        let gh = fake_gh(&fake);
+        std::env::set_var("LOOM_GH_BIN", &gh);
+        std::env::set_var("LOOM_LABELS_FAKE_DIR", &fake);
+        (dir, fake)
+    }
+
+    fn teardown(_fake: &Path) {
+        std::env::remove_var("LOOM_GH_BIN");
+        std::env::remove_var("LOOM_LABELS_FAKE_DIR");
+    }
+
+    fn log(fake: &Path) -> String {
+        std::fs::read_to_string(fake.join("gh.log")).unwrap_or_default()
+    }
+
+    fn deletions_of(fake: &Path, label: &str) -> usize {
+        log(fake)
+            .lines()
+            .filter(|l| l.contains("-X DELETE") && l.contains(&format!("labels/{label}")))
+            .count()
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_lost_delete_is_healed_inside_the_transaction() {
+        let (dir, fake) = fixture("heal");
+        std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        assert!(out.is_ok(), "{out:?}");
+        let state = std::fs::read_to_string(fake.join("state")).unwrap();
+        assert_eq!(state, "loom:pr\n", "the transition held on the forge");
+        assert!(
+            deletions_of(&fake, "loom%3Areview-requested") >= 2,
+            "the lost DELETE was re-issued: {}",
+            log(&fake)
+        );
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_never_converging_transition_fails_loudly() {
+        let (dir, fake) = fixture("stuck");
+        std::fs::write(fake.join("drop-review-requested-always"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        let problems = out.expect_err("the label set never matched");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "still carries loom:review-requested"),
+            "{problems:?}"
+        );
+        let reads = log(&fake)
+            .lines()
+            .filter(|l| l.contains("labels?per_page=100&verify="))
+            .count();
+        assert_eq!(reads, VERIFY_ATTEMPTS, "every attempt read the labels back");
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn every_verifying_read_carries_a_cache_defeating_component() {
+        let (dir, fake) = fixture("nonce");
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        assert!(out.is_ok(), "{out:?}");
+        let argv = log(&fake);
+        let reads = argv
+            .lines()
+            .filter(|l| l.contains("/labels?"))
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty(), "the labels were read back");
+        assert!(
+            reads.iter().all(|l| l.contains("&verify=")),
+            "no URL-keyed cache can answer a unique URL: {reads:?}"
+        );
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_failed_add_never_touches_the_removals() {
+        let (dir, fake) = fixture("addfail");
+        std::fs::write(fake.join("post-fail"), "").unwrap();
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, dir.path());
+        teardown(&fake);
+        let problems = out.expect_err("a failed add is a failed transition");
+        assert!(problems.iter().any(|p| p.contains("could not be added")), "{problems:?}");
+        assert_eq!(deletions_of(&fake, "loom%3A"), 0, "no removal was issued");
+    }
+
+    #[test]
+    fn the_incidents_label_set_is_self_contradictory() {
+        let after = ["loom:pr", "loom:review-requested"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gate::label_problems(VerdictKind::Approved, &after),
+            vec!["still carries loom:review-requested"]
+        );
     }
 }

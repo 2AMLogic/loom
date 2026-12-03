@@ -44,6 +44,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::daemon_install_state::DEFAULT_LAUNCHD_LABEL;
+use crate::daemon_start::envh::is_harvested_env_key;
+use crate::daemon_start::launch::extract_launchd_print_env;
 use crate::main_health_gate::run_capture_with_timeout;
 
 /// Bound on the `launchctl print` / `plutil` probes — both are local,
@@ -51,19 +53,32 @@ use crate::main_health_gate::run_capture_with_timeout;
 /// net against a wedged/hung binary blocking the whole restart CLI.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The exact `LOOM_*`/token key allowlist `render_launchd_plist`
-/// (`loom-daemon-start.sh`) forwards into the plist, mirrored 1:1 from
-/// `defaults/scripts/lib/daemon-env-harvest.sh::harvest_plist_env()` so the
-/// bash and Rust sides of this drift check can never silently diverge on
-/// which keys are "tracked". `LOOM_DAEMON_SUPERVISOR` is excluded because
-/// `loom-daemon-start.sh` hardcodes it unconditionally — it can never drift
-/// by definition, and comparing it would only ever produce a false positive
-/// on hosts where the live job predates some unrelated key being added.
-fn is_tracked_key(key: &str) -> bool {
-    if key == "LOOM_DAEMON_SUPERVISOR" {
-        return false;
-    }
-    key.starts_with("LOOM_") || matches!(key, "GH_TOKEN" | "GITEA_TOKEN" | "FORGE_TOKEN")
+/// Name fragments that mark an environment variable as a credential. Matched
+/// case-insensitively anywhere in the key (substring, not suffix), so it
+/// catches credential-bearing names under the `LOOM_` prefix
+/// (`LOOM_PERSONAL_GH_TOKEN`, `LOOM_OPENWEIGHTS_API_KEY`) and credential-*path*
+/// names that do not end in the fragment (`LOOM_GITHUB_APP_KEY_PATH`).
+const SECRET_ENV_KEY_FRAGMENTS: &[&str] =
+    &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+
+/// The single answer to "must this env key's value be withheld from
+/// diagnostics?". Shared by [`display_value`] (drift warning) and
+/// `daemon_start::launch::env_mismatch_message` (launchd env verification) so
+/// the two sinks cannot drift apart (#14352, #14393). Name-pattern based rather
+/// than an exact denylist, so the next credential-named variable fails closed
+/// instead of open. Covers `GH_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` via the
+/// `TOKEN` fragment.
+///
+/// **`LOOM_*` is not a safe-by-construction prefix**:
+/// `envh::forwarded_env_pairs` forwards every `LOOM_*` variable from the daemon
+/// environment, including credentials such as `LOOM_PERSONAL_GH_TOKEN`, so the
+/// prefix alone never makes a value printable. The trade-off of substring
+/// matching is deliberate over-withholding of plain-config keys that merely
+/// contain a fragment (`LOOM_PER_TOKEN_CONCURRENCY`, `LOOM_SHARED_TOKENS_DIR`):
+/// the key name is still printed, only the value is withheld/masked.
+pub(crate) fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SECRET_ENV_KEY_FRAGMENTS.iter().any(|f| upper.contains(f))
 }
 
 /// Resolve the launchd label this host's daemon runs under: `LOOM_LAUNCHD_LABEL`
@@ -77,44 +92,40 @@ fn resolve_label() -> String {
 }
 
 /// Parse `launchctl print gui/<uid>/<label>`'s `environment = { ... }` block
-/// into key/value pairs, restricted to [`is_tracked_key`]. This block is the
-/// currently-*bootstrapped* job spec launchd holds in memory since its last
-/// `bootstrap` — exactly what a `KeepAlive` respawn reuses, independent of any
-/// later on-disk plist edit.
+/// into key/value pairs, restricted to the tracked-key set
+/// ([`is_harvested_env_key`]). This block is the currently-*bootstrapped* job
+/// spec launchd holds in memory since its last `bootstrap` — exactly what a
+/// `KeepAlive` respawn reuses, independent of any later on-disk plist edit.
 ///
-/// Deliberately ignores the sibling `inherited environment = { ... }` and
-/// `default environment = { ... }` blocks `launchctl print` also emits — those
-/// describe launchd's own ambient/fallback environment, not the job's declared
-/// `EnvironmentVariables`, and are not what `loom-daemon-start.sh` renders.
+/// The block itself is read by [`extract_launchd_print_env`], the one
+/// `launchctl print` env parser in the crate (#15853): it opens only on an
+/// exact `environment = {` header, so the sibling `inherited environment = {
+/// ... }` and `default environment = { ... }` blocks — launchd's own
+/// ambient/fallback environment, not the job's declared `EnvironmentVariables`
+/// — never leak in, and a value keeps its whitespace verbatim, exactly as the
+/// plist declares it.
+///
+/// "Tracked" is the `LOOM_*`/token allowlist `render_launchd_plist`
+/// (`loom-daemon-start.sh`) forwards into the plist, the same 1:1 mirror of
+/// `defaults/scripts/lib/daemon-env-harvest.sh::harvest_plist_env()` the
+/// harvest uses, so the bash and Rust sides of this drift check can never
+/// silently diverge on which keys count. `LOOM_DAEMON_SUPERVISOR` is excluded
+/// because `loom-daemon-start.sh` hardcodes it unconditionally — it can never
+/// drift by definition, and comparing it would only ever produce a false
+/// positive on hosts where the live job predates some unrelated key being
+/// added.
 fn parse_launchctl_environment(output: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut in_block = false;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !in_block {
-            if trimmed == "environment = {" {
-                in_block = true;
-            }
-            continue;
-        }
-        if trimmed == "}" {
-            break;
-        }
-        if let Some((key, value)) = trimmed.split_once("=>") {
-            let key = key.trim();
-            let value = value.trim();
-            if is_tracked_key(key) {
-                map.insert(key.to_string(), value.to_string());
-            }
-        }
-    }
-    map
+    extract_launchd_print_env(output)
+        .into_iter()
+        .filter(|(key, _)| is_harvested_env_key(key))
+        .collect()
 }
 
 /// Parse a `plutil -convert json -o -`-rendered plist's `EnvironmentVariables`
-/// dict, restricted to [`is_tracked_key`]. Returns `None` when the JSON has no
-/// `EnvironmentVariables` object at all (malformed/foreign plist, or the parse
-/// itself failed) — that is deliberately distinct from "present but empty",
+/// dict, restricted to the tracked-key set ([`is_harvested_env_key`]). Returns
+/// `None` when the JSON has no `EnvironmentVariables` object at all
+/// (malformed/foreign plist, or the parse itself failed) — that is deliberately
+/// distinct from "present but empty",
 /// which is a legitimate (if unusual) plist state and must still be
 /// comparable against a live environment.
 fn parse_plist_json_env(json: &str) -> Option<BTreeMap<String, String>> {
@@ -123,7 +134,7 @@ fn parse_plist_json_env(json: &str) -> Option<BTreeMap<String, String>> {
     Some(
         env.iter()
             .filter_map(|(k, v)| {
-                if !is_tracked_key(k) {
+                if !is_harvested_env_key(k) {
                     return None;
                 }
                 v.as_str().map(|s| (k.clone(), s.to_string()))
@@ -144,8 +155,8 @@ struct DriftedKey {
 
 /// Diff the live (bootstrapped) launchd environment against the on-disk
 /// plist's declared environment. Both inputs are assumed already filtered to
-/// the tracked-key set (`is_tracked_key`). Deterministic (sorted by key) so
-/// the rendered warning is stable across runs and unit-testable.
+/// the tracked-key set ([`is_harvested_env_key`]). Deterministic (sorted by key)
+/// so the rendered warning is stable across runs and unit-testable.
 fn env_drift(
     live: &BTreeMap<String, String>,
     on_disk: &BTreeMap<String, String>,
@@ -174,13 +185,14 @@ fn env_drift(
 /// the environment and must never be echoed in full — only the last 4
 /// characters (mirrors `credential_preflight::env_fingerprint`'s convention),
 /// enough to tell "differs" from "same" without leaking the credential.
-/// `LOOM_*` keys are plain config (paths, booleans, small enums) and are safe
-/// to show verbatim.
+/// Which keys count as secret is decided by [`is_secret_env_key`] (shared with
+/// `daemon_start::launch::env_mismatch_message`); every other `LOOM_*` key is
+/// plain config (paths, booleans, small enums) and is safe to show verbatim.
 fn display_value(key: &str, value: &Option<String>) -> String {
     match value {
         None => "(unset)".to_string(),
         Some(v) => {
-            if matches!(key, "GH_TOKEN" | "GITEA_TOKEN" | "FORGE_TOKEN") {
+            if is_secret_env_key(key) {
                 let tail: String = v
                     .chars()
                     .rev()
@@ -495,6 +507,61 @@ mod tests {
     #[test]
     fn loom_star_values_are_shown_verbatim() {
         assert_eq!(display_value("LOOM_WORKSPACE", &Some("/repo".to_string())), "/repo");
+        assert_eq!(
+            display_value("LOOM_LAUNCHD_LABEL", &Some("com.loom.daemon".to_string())),
+            "com.loom.daemon"
+        );
+    }
+
+    #[test]
+    fn classifier_flags_credential_named_keys_including_under_the_loom_prefix() {
+        for key in [
+            "GH_TOKEN",
+            "GITEA_TOKEN",
+            "FORGE_TOKEN",
+            "LOOM_PERSONAL_GH_TOKEN",
+            "LOOM_OPENWEIGHTS_API_KEY",
+            "LOOM_SOME_SECRET",
+            "LOOM_DB_PASSWORD",
+            "LOOM_SERVICE_CREDENTIAL",
+            "TOKEN",
+            "LOOM_GITHUB_APP_KEY_PATH",
+            "loom_db_passwd",
+            "LOOM_PER_TOKEN_CONCURRENCY",
+            "LOOM_SHARED_TOKENS_DIR",
+        ] {
+            assert!(is_secret_env_key(key), "{key} must be classified secret");
+        }
+    }
+
+    #[test]
+    fn classifier_leaves_plain_config_keys_alone() {
+        for key in [
+            "LOOM_WORKSPACE",
+            "LOOM_LAUNCHD_LABEL",
+            "LOOM_RUNTIME",
+            "PATH",
+            "HOME",
+        ] {
+            assert!(!is_secret_env_key(key), "{key} must not be classified secret");
+        }
+    }
+
+    #[test]
+    fn credential_path_values_are_masked_in_the_drift_display() {
+        let rendered =
+            display_value("LOOM_GITHUB_APP_KEY_PATH", &Some("/secrets/app.pem".to_string()));
+        assert!(!rendered.contains("/secrets"), "must not print the path: {rendered}");
+    }
+
+    #[test]
+    fn loom_prefixed_token_values_are_masked_not_shown_verbatim() {
+        let full = Some("ghp_personal1234567890".to_string());
+        let rendered = display_value("LOOM_PERSONAL_GH_TOKEN", &full);
+        assert!(!rendered.contains("personal1234567890"), "must not leak: {rendered}");
+        assert!(rendered.ends_with("7890"));
+        assert_eq!(display_value("LOOM_PERSONAL_GH_TOKEN", &Some(String::new())), "***");
+        assert_eq!(display_value("LOOM_PERSONAL_GH_TOKEN", &None), "(unset)");
     }
 
     #[test]
@@ -589,5 +656,26 @@ mod tests {
         assert!(warning.contains("LOOM_RUNTIME_JUDGE"));
         assert!(warning.contains("bootout"));
         assert!(warning.contains("bootstrap"));
+    }
+
+    #[test]
+    fn live_env_values_keep_their_whitespace_verbatim() {
+        // #15853: the parser used to `trim()` values, so a plist value with
+        // significant leading/trailing whitespace could never equal the live
+        // job's and every restart reported a drift that did not exist.
+        let env = parse_launchctl_environment("\tenvironment = {\n\t\tLOOM_X =>  padded \n\t}\n");
+        assert_eq!(env.get("LOOM_X").map(String::as_str), Some(" padded "));
+    }
+
+    #[test]
+    fn a_loom_key_outside_the_forwarded_allowlist_is_not_tracked() {
+        // The tracked set mirrors the harvest allowlist 1:1
+        // (`^(LOOM_[A-Za-z0-9_]*|GH_TOKEN|GITEA_TOKEN|FORGE_TOKEN)$`), so a key
+        // the renderers would never forward can never drift (#15853: this was
+        // a bare `starts_with("LOOM_")`).
+        let env = parse_launchctl_environment(
+            "environment = {\n\tLOOM_A-B => 1\n\tLOOM_OK => 2\n\tLOOM_DAEMON_SUPERVISOR => launchd\n}\n",
+        );
+        assert_eq!(env.keys().map(String::as_str).collect::<Vec<_>>(), ["LOOM_OK"]);
     }
 }

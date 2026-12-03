@@ -168,19 +168,21 @@ pub fn parse_launch_runtime_after(
 }
 
 /// [`parse_launch_runtime`] over the WHOLE of `contents`, taking the last
-/// `# LOOM_LAUNCH` record in the file with no anchor scoping at all (Issue
-/// #8507).
+/// `# LOOM_LAUNCH` record in it with no anchor scoping at all (Issue #8507).
 ///
-/// Only safe where the caller's own concurrency contract already guarantees
-/// at most one live writer to this log at a time — a role tick's per-role log
-/// has no `sweep_id=`-shaped anchor the way a sweep's does (a role tick has no
-/// per-invocation id at all), but `role_runner`'s per-`(root, role)` run guard
-/// makes two concurrent ticks of the same role impossible, so "the last record
-/// in the file, read right after this tick's child exited" cannot belong to
-/// any tick but this one. A caller without that guarantee must use
-/// [`parse_launch_runtime_after`] instead.
+/// `contents` must therefore be a region that can hold at most one launch's
+/// records. A sweep scopes by its `sweep_id=` header
+/// ([`parse_launch_runtime_after`]); a **role tick** passes the lines of its
+/// own invocation ([`crate::role_tick_telemetry::LaunchOutput`]), never the
+/// whole per-role log. That log is append-only across the role's every
+/// invocation, and a tick does not always write a record — a Claude/Codex
+/// tick (a legacy adapter) writes none — so "the last record in the file"
+/// was, for exactly those ticks, the last *native* tick's, whose
+/// `runtime=opencode` and profile they then published and read usage under
+/// (Issue #16307). No per-`(root, role)` run guard can rule that out: the
+/// stale record is not a concurrent writer's, it is an earlier one's.
 ///
-/// "The last record in the file" is
+/// "The last record in `contents`" is
 /// [`crate::api_keys_pool::ingest::last_launch_record_body`]'s line-anchored
 /// reading of it (issue #8612), not an unanchored substring search: a role
 /// tick's log carries the child's own transcript, which is exactly where a
@@ -203,13 +205,19 @@ pub fn last_launch_runtime(contents: &str) -> Option<RuntimeAttribution> {
 /// `sweep_registry::crash_signals::RUNTIME_LOG_MARKER` spells the same line.
 /// Deliberately not shared: that one is `pub(crate)` to a module whose reader
 /// is region-scoped (it answers "which runtime ran in *this* dispatch block",
-/// searching forward from a header anchor), while this one is whole-log and
-/// line-anchored. Two different questions about one line; collapsing them
-/// would hand each caller the other's scoping rule.
+/// searching forward from a header anchor), while this one is last-line
+/// over whatever `contents` the caller bounds and line-anchored. Two different
+/// questions about one line; collapsing them would hand each caller the
+/// other's scoping rule.
 pub const RUNTIME_RESOLVED_MARKER: &str = "# LOOM_RUNTIME_RESOLVED runtime=";
 
 /// The runtime id of the LAST [`RUNTIME_RESOLVED_MARKER`] line in `contents`
 /// (Issue #8594).
+///
+/// `contents` is scoped by the caller: a sweep's or a step's own log region,
+/// or a role tick's own invocation lines (Issue #16307 — never the whole
+/// per-role log, whose last marker can be an earlier invocation's; see
+/// [`last_launch_runtime`] for the shape of that miss).
 ///
 /// # Why this exists alongside [`last_launch_runtime`]
 ///
@@ -249,11 +257,6 @@ pub fn last_resolved_runtime(contents: &str) -> Option<String> {
 
 /// A sweep's per-issue log path, derived from the workspace root alone
 /// (Issue #8507).
-///
-/// `SweepRegistry::compute_log_path` delegates here, and safehouse's
-/// completion narration — which holds a workspace root and an issue number but
-/// no registry handle — calls it directly, so the two can never disagree about
-/// where a sweep's log (and therefore its `# LOOM_LAUNCH` record) lives.
 #[must_use]
 pub fn sweep_log_path(workspace_root: &std::path::Path, issue: u32) -> std::path::PathBuf {
     workspace_root
@@ -262,22 +265,76 @@ pub fn sweep_log_path(workspace_root: &std::path::Path, issue: u32) -> std::path
         .join(format!("sweep-issue-{issue}.log"))
 }
 
-/// The runtime attribution of the most recent launch recorded in issue
-/// `issue`'s own sweep log under `workspace_root` (Issue #8507).
-///
-/// Unanchored, unlike [`parse_launch_runtime_after`]: a caller here has no
-/// `sweep_id` to scope by. The log is per-issue, so the last record in it is
-/// the most recent launch **for that issue** — which is the launch whose work
-/// a completion narrated now is reporting. `None` for a Claude/legacy-adapter
-/// spawn (writes no launch record at all), a missing or rotated log, or a
-/// record with no usable `runtime`.
+/// A dispatched step's log path: `step-<role>-<item>.log` (#11898), where
+/// `item` is the issue for Curator/Builder/`champion_promote` steps and the PR
+/// for Judge/Doctor/`champion_merge` steps.
 #[must_use]
-pub fn sweep_runtime_attribution(
+pub fn step_log_path(
     workspace_root: &std::path::Path,
-    issue: u32,
-) -> Option<RuntimeAttribution> {
-    let contents = std::fs::read_to_string(sweep_log_path(workspace_root, issue)).ok()?;
-    last_launch_runtime(&contents)
+    item: u32,
+    role: crate::step_role::StepRole,
+) -> std::path::PathBuf {
+    workspace_root
+        .join(".loom")
+        .join("logs")
+        .join(format!("step-{role}-{item}.log"))
+}
+
+/// Whether `path` is a Loom launch log a log-reading usage module may open: a
+/// `sweep-issue-<digits>.log` ([`sweep_log_path`]), `role-<name>.log`, or
+/// `step-<role>-<digits>.log` ([`step_log_path`]) whose parent directory is
+/// `logs` inside a `.loom` directory. Everything else — any provider's own
+/// state or credential tree included — is refused before any open.
+///
+/// Lives beside [`sweep_log_path`] and [`step_log_path`] so every log-reading
+/// usage module (`pi_usage`, `agy_usage`) shares one canonical gate without
+/// importing a sibling `*_usage` reader, and so a future log-shape change
+/// cannot drift away from the gate the way #11898 did before #16164.
+#[must_use]
+pub fn is_launch_log_path(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
+        && parent
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .is_some_and(|n| n == ".loom");
+    if !in_loom_logs {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
+        return digits(issue);
+    }
+    if let Some(role) = stem.strip_prefix("role-") {
+        return is_name_segment(role);
+    }
+    if let Some(step) = stem.strip_prefix("step-") {
+        // Split at the LAST `-`, so a role that itself contains one still
+        // parses whole; the item is always the digit-only tail.
+        let Some((role, item)) = step.rsplit_once('-') else {
+            return false;
+        };
+        return is_name_segment(role) && digits(item);
+    }
+    false
+}
+
+/// A role-shaped log-name segment: non-empty, and only the characters a role
+/// name is written with — which also rules out every path separator and dot,
+/// so no `..` can ride in through a name.
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Parse the credential attribution out of a per-sweep log's `contents`,
@@ -867,41 +924,107 @@ mod tests {
         assert_eq!(last_launch_runtime("no launch record here"), None);
     }
 
+    /// Issue #16307: the per-role log's "last record" is this tick's only when
+    /// the tick wrote one. A Claude invocation that follows a native one has
+    /// none, so over the whole log the last record is the earlier tick's —
+    /// the stale `runtime=opencode` a Champion tick used to publish — while
+    /// over the invocation's own region there is none to find, and its own
+    /// marker says `claude`.
     #[test]
-    fn sweep_runtime_attribution_reads_the_issues_own_sweep_log() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let issue = 8507;
-        let path = sweep_log_path(root, issue);
-        assert!(path.ends_with(".loom/logs/sweep-issue-8507.log"), "{}", path.display());
+    fn a_claude_invocations_own_region_holds_no_record_to_borrow() {
+        let native = format!(
+            "==== loom-daemon role_runner: earlier ====\n\
+             spawn-worker: runtime=opencode (from config)\n{RUNTIME_RESOLVED_MARKER}opencode\n\
+             # LOOM_LAUNCH {}\n",
+            serde_json::json!({"schema": 1, "runtime": "opencode", "profile": "gemini-carbon"}),
+        );
+        let claude = format!(
+            "==== loom-daemon role_runner: now ====\n\
+             spawn-worker: runtime=claude (from config)\n{RUNTIME_RESOLVED_MARKER}claude\ndone\n"
+        );
+        // What the runner reads back for the Claude tick: its own bytes only.
+        let own = crate::usage_source::invocation_region(&claude)
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        // No log at all (and no launch record in one) ⇒ no attribution, never
-        // a fabricated default.
-        assert_eq!(sweep_runtime_attribution(root, issue), None);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "ordinary sweep prose\n").unwrap();
-        assert_eq!(sweep_runtime_attribution(root, issue), None);
+        let whole = last_launch_runtime(&format!("{native}{claude}")).unwrap();
+        assert_eq!(whole.runtime, "opencode");
+        assert_eq!(whole.profile.as_deref(), Some("gemini-carbon"));
 
-        std::fs::write(
-            &path,
-            format!(
-                "==== dispatch ====\n# LOOM_LAUNCH {}\nprose\n",
-                serde_json::json!({
-                    "schema": 1,
-                    "runtime": "opencode",
-                    "provider": "friendli",
-                    "profile": "glm-coding",
-                }),
-            ),
-        )
-        .unwrap();
-        let attribution = sweep_runtime_attribution(root, issue).unwrap();
-        assert_eq!(attribution.runtime, "opencode");
-        assert_eq!(attribution.provider.as_deref(), Some("friendli"));
-        assert_eq!(attribution.profile.as_deref(), Some("glm-coding"));
+        assert_eq!(last_launch_runtime(&own), None, "nothing of this invocation's to borrow");
+        assert_eq!(last_resolved_runtime(&own).as_deref(), Some("claude"));
+        assert_eq!(
+            crate::usage_source::resolved_usage_runtime(None, last_resolved_runtime(&own)),
+            None,
+            "a Claude launch selects the reader it already used"
+        );
+    }
 
-        // A DIFFERENT issue's log is never consulted.
-        assert_eq!(sweep_runtime_attribution(root, 8508), None);
+    #[test]
+    fn step_log_path_names_the_log_a_step_actually_writes() {
+        let root = std::path::Path::new("/ws");
+        assert!(step_log_path(root, 42, crate::step_role::StepRole::Builder)
+            .ends_with(".loom/logs/step-builder-42.log"));
+        assert!(step_log_path(root, 7, crate::step_role::StepRole::ChampionMerge)
+            .ends_with(".loom/logs/step-champion_merge-7.log"));
+    }
+
+    #[test]
+    fn is_launch_log_path_accepts_every_constructed_log_path() {
+        let root = std::path::Path::new("/w/loom");
+        assert!(is_launch_log_path(&sweep_log_path(root, 1)));
+        assert!(is_launch_log_path(&sweep_log_path(root, 16541)));
+        for role in crate::step_role::StepRole::ALL {
+            let path = step_log_path(root, 16541, role);
+            assert!(is_launch_log_path(&path), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn is_launch_log_path_admits_canonical_shapes_and_refuses_decoys() {
+        let logs = std::path::Path::new("/w/loom/.loom/logs");
+        for accepted in [
+            "sweep-issue-8594.log",
+            "role-curator.log",
+            "role-judge_2.log",
+            "role-custom-role.log",
+            "step-builder-16164.log",
+            "step-judge-7.log",
+            "step-champion_promote-7.log",
+            "step-champion_merge-7.log",
+            "step-custom-role-7.log",
+        ] {
+            assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
+        }
+        for refused in [
+            // right directory, wrong name / malformed shape / traversal / wrong extension
+            logs.join("auth.json"),
+            logs.join("settings.json"),
+            logs.join("sweep-issue-.log"),
+            logs.join("sweep-issue-12a.log"),
+            logs.join("sweep-issue-1.log.bak"),
+            logs.join("role-.log"),
+            logs.join("role-../../x.log"),
+            logs.join("step-builder.log"),
+            logs.join("step-builder-.log"),
+            logs.join("step--1.log"),
+            logs.join("step-builder-x.log"),
+            logs.join("step-..-1.log"),
+            logs.join("step-builder-1.log.bak"),
+            logs.join("step-builder-1.jsonl"),
+            logs.join("daemon.log"),
+            // right name, wrong directory
+            std::path::PathBuf::from("/w/loom/logs/sweep-issue-1.log"),
+            std::path::PathBuf::from("/w/loom/.loom/sweep-issue-1.log"),
+            std::path::PathBuf::from("/w/loom/logs/role-curator.log"),
+            std::path::PathBuf::from("/w/loom/.loom/role-curator.log"),
+            std::path::PathBuf::from("/w/loom/logs/step-builder-1.log"),
+            std::path::PathBuf::from("/w/loom/.loom/step-builder-1.log"),
+            std::path::PathBuf::from("sweep-issue-1.log"),
+            std::path::PathBuf::from("/sweep-issue-1.log"),
+        ] {
+            assert!(!is_launch_log_path(&refused), "{}", refused.display());
+        }
     }
 
     // ========================================================================

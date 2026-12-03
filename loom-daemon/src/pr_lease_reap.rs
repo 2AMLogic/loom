@@ -23,9 +23,11 @@
 //! claimant's behalf: it stops its renewer, rewrites its lease marker to
 //! `loom:pr-lease-released`, and for a Judge whose PR is still waiting for a
 //! verdict it writes the same no-verdict record a release would, plus
-//! `reaped=timeout`. The record is written unconditionally on CI state: a
-//! pass that burned the whole ceiling is exactly the pass the backstop exists
-//! to count.
+//! `reaped=timeout` — and, since #15967, for a Doctor whose PR is unmoved at
+//! its lease's head the same no-change record. The record is written
+//! unconditionally on CI state: a pass that burned the whole ceiling is
+//! exactly the pass the backstop exists to count, toward the windowed hold
+//! and toward the per-head bound alike.
 //!
 //! The reap runs immediately after the termination, while the dead lease is
 //! still live (renewed at most one renewal interval ago), so no peer can have
@@ -40,7 +42,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The child's env var naming the file its won PR leases are listed in.
 pub const LEASE_FILE_ENV: &str = "LOOM_ROLE_PR_LEASE_FILE";
@@ -48,11 +50,45 @@ pub const LEASE_FILE_ENV: &str = "LOOM_ROLE_PR_LEASE_FILE";
 /// Why a lease was reaped, as written to the record's `reaped=` field.
 pub const REASON_TIMEOUT: &str = "timeout";
 
+/// The reap reason of a step whose launch was rejected before the runtime did
+/// any work (#14951): a typed `LOOM_LAUNCH_REJECTED` report, or an untyped
+/// exit 78 (`EX_CONFIG`, a spawn script's preflight refusal such as missing
+/// Codex hook trust or an empty token pool) that came back inside the
+/// fast-fail window with no outcome line.
+pub const REASON_LAUNCH_REJECTED: &str = "launch_rejected";
+
+/// The reap reason of a step whose provider feedback said its seat was
+/// exhausted (#13966, #14951): the run died on the provider, not on the PR.
+pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
+
+/// The reap reason of a step whose own terminal record said its seat's
+/// sandbox refused every tool call (#14455, #16163): the session exited 0
+/// having run nothing, so the PR was never reviewed. The ledger's own token,
+/// so the release and the reap never disagree about one step.
+pub const REASON_SANDBOX_UNAVAILABLE: &str =
+    crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
+
+/// Whether a reap `reason` says the run never reached a review: the seat
+/// refused it (`seat_busy`), its launch was rejected, the provider was
+/// exhausted, or its sandbox refused every tool call. Such a pass reviewed
+/// nothing, so a Judge's reap writes no no-verdict record for it (#14951,
+/// #16163); the backstop bounds re-runs of a Judge that *ran* and ended
+/// without a verdict (`exited`, `timeout`), not a runtime fault that is
+/// unrelated to the PR.
+#[must_use]
+pub fn reason_never_reviewed(reason: &str) -> bool {
+    matches!(
+        reason,
+        REASON_LAUNCH_REJECTED
+            | REASON_PROVIDER_EXHAUSTED
+            | REASON_SANDBOX_UNAVAILABLE
+            | crate::session_exec::refusal::SEAT_BUSY_REASON
+    )
+}
+
 /// The deadline for one `lease pr reap` child: a bounded lease read (three
 /// attempts), one PR read and one PATCH, each with its own `gh` deadline.
 pub const REAP_TIMEOUT: Duration = Duration::from_secs(150);
-
-const POLL: Duration = Duration::from_millis(200);
 
 /// One PR lease a role run won: the identity its lease comment names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +297,7 @@ impl Reaper {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             prepare(&mut cmd);
-            if run_bounded(&mut cmd, REAP_TIMEOUT) {
+            if run_bounded(cmd, REAP_TIMEOUT) {
                 ok += 1;
             } else {
                 log::warn!(
@@ -283,7 +319,7 @@ impl Reaper {
         if self.held().is_empty() {
             return 0;
         }
-        let bin = match crate::daemon_bin_resolve::resolve_daemon_bin() {
+        let bin = match daemon_bin() {
             Ok(bin) => bin,
             Err(e) => {
                 log::warn!("pr_lease_reap: {e}; the run's PR leases age out at the TTL");
@@ -297,28 +333,84 @@ impl Reaper {
     }
 }
 
+/// The binary [`Reaper::reap_with_daemon`] runs: this daemon's own
+/// ([`crate::daemon_bin_resolve::resolve_daemon_bin`]), or the stand-in a
+/// test installed (`daemon_bin_for_test`).
+fn daemon_bin() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(bin) = test_daemon_bin() {
+        return Ok(bin);
+    }
+    crate::daemon_bin_resolve::resolve_daemon_bin()
+}
+
+#[cfg(test)]
+static TEST_DAEMON_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn test_daemon_bin() -> Option<PathBuf> {
+    TEST_DAEMON_BIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Run every [`Reaper::reap_with_daemon`] through `bin` until the returned
+/// guard drops (tests). The real binary is the test harness, which has no
+/// `lease pr` verb, so a test that means to read the reap's own argv — its
+/// `--reason`, as `end_step` picks it — hands in a recording script instead.
+#[cfg(test)]
+pub(crate) fn daemon_bin_for_test(bin: PathBuf) -> TestDaemonBin {
+    *TEST_DAEMON_BIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bin);
+    TestDaemonBin
+}
+
+/// The guard [`daemon_bin_for_test`] returns: restores the real resolution.
+#[cfg(test)]
+pub(crate) struct TestDaemonBin;
+
+#[cfg(test)]
+impl Drop for TestDaemonBin {
+    fn drop(&mut self) {
+        *TEST_DAEMON_BIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 impl Drop for Reaper {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn run_bounded(cmd: &mut Command, limit: Duration) -> bool {
-    let Ok(mut child) = cmd.spawn() else {
+/// Reap the paused step's exact recorded lease, independent of the ephemeral
+/// lease file. The caller verifies the resulting marker on the forge.
+pub(crate) fn reap_for_roll(root: &Path, held: &Held, gh: &Path) -> bool {
+    let Ok(bin) = crate::daemon_bin_resolve::resolve_daemon_bin() else {
         return false;
     };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(POLL),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    let mut cmd = Command::new(bin);
+    cmd.args(held.reap_args(root, "roll-requeue"))
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("LOOM_GH_BIN", gh);
+    crate::credential_preflight::apply_gh_config_for_root(&mut cmd, root);
+    run_bounded(cmd, REAP_TIMEOUT)
+}
+
+/// Whether the reap child exited zero within `limit`. Past it, the child's
+/// whole process group is killed, so the `gh` it forked does not outlive it.
+fn run_bounded(cmd: Command, limit: Duration) -> bool {
+    // #14100: the reap child is the daemon's own binary; attribute its pid.
+    matches!(
+        crate::self_spawn_log::run_bounded_tracked("pr_lease_reap", cmd, limit),
+        Ok(done) if done.succeeded()
+    )
 }
 
 #[cfg(test)]

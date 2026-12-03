@@ -5,10 +5,8 @@
 //! label edit cannot re-fire on every 30s reaper tick forever (the `#127`
 //! case: 68 retries over ~34 minutes).
 //!
-//! A sibling file rather than more `impl SweepRegistry` in `quarantine.rs`:
-//! that file is already over the file-size ratchet's threshold and therefore
-//! frozen at its current size (`.loom/docs/file-size-policy.md`), the same
-//! reason `provider_health_feedback.rs` was split out of it.
+//! A sibling file rather than more `impl SweepRegistry` in `quarantine.rs`,
+//! like `provider_health_feedback.rs` split out of it.
 //!
 //! The `gh` call these wrap — `SweepRegistry::release_quarantine_label` —
 //! stays in `quarantine.rs` alongside the other label-flip glue; only the
@@ -31,8 +29,14 @@ impl SweepRegistry {
     ///
     /// `None` for a `loom:frozen` item (#11743): the release then makes no
     /// write at all, not even removing its own `loom:blocked`.
+    ///
+    /// Issue #16162: a tracker (the body's standalone marker) is treated like
+    /// a veto label — `loom:blocked` goes, `loom:issue` is not re-armed, and
+    /// the guard's line names this writer. The body is the one the signals
+    /// read already carried; an unreadable one fails open to the re-add.
     pub(crate) fn quarantine_release_plan(&self, issue: u32) -> Option<bool> {
         let signals = self.release_issue_signals(issue);
+        let body = signals.body;
         let labels = signals.labels;
         if crate::work_finder::is_frozen(&labels) {
             log::info!("sweep_registry: #{issue} is `loom:frozen` — quarantine release writes nothing (#11743)");
@@ -54,7 +58,12 @@ impl SweepRegistry {
             return Some(false);
         }
         let Some(veto) = crate::work_finder::restore_veto(&labels, &["loom:blocked"]) else {
-            return Some(true);
+            return Some(!crate::step_dispatch::gather::tracker_restore_veto(
+                "sweep_registry: quarantine release",
+                &self.config.workspace_root,
+                issue,
+                body.as_deref(),
+            ));
         };
         log::info!(
             "sweep_registry: quarantine release for #{issue} found `{veto}` — removing the \
@@ -86,8 +95,7 @@ impl SweepRegistry {
 
     /// One reaper-tick pass over every label-restoring hold: retry failed
     /// quarantine restores, then release no-op holds whose inputs changed
-    /// (Issue #10156). Lives here so `reaper.rs`, frozen by the file-size
-    /// ratchet, gains no line for it.
+    /// (Issue #10156). Lives here rather than in `reaper.rs`.
     pub(crate) fn release_pending_holds(&mut self) {
         self.retry_pending_quarantine_releases();
         self.reconcile_noop_holds(std::time::Instant::now());

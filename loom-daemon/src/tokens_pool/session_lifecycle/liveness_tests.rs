@@ -1,9 +1,8 @@
 //! Tests for session-container liveness in selection (Issues #10454, #10660).
 //!
-//! The selection-side tests live here rather than in `select_tests.rs`, which
-//! is at the file-size threshold — and Codex selection is
-//! `account_registry::select_codex_account_where`, not `select.rs` (the Claude
-//! token selector).
+//! The selection-side tests live here rather than in `select_tests.rs` — and
+//! Codex selection is `account_registry::select_codex_account_where`, not
+//! `select.rs` (the Claude token selector).
 
 use super::test_support::{running, set, set_selector_docker, states, unavailable};
 use super::*;
@@ -31,6 +30,22 @@ fn account(profiles: &Path, name: &str, session_managed: bool) -> AccountDescrip
         provenance: InventoryProvenance::Shared,
         email: None,
     }
+}
+
+#[test]
+fn container_boundaries_do_not_depend_on_the_host_sandbox() {
+    let profiles = tempfile::tempdir().unwrap();
+    let session = account(profiles.path(), "session", true);
+    let private = account(profiles.path(), "private", false);
+    let held = profiles.path().join(".private-sessions/private");
+    fs::create_dir_all(&held).unwrap();
+    fs::write(held.join("workspace.json"), "{}").unwrap();
+    let bare = account(profiles.path(), "bare", false);
+    assert!(!bare_sandbox_blocked(&bare));
+    let _blocked = host_sandbox::test_support::block();
+    assert!(bare_sandbox_blocked(&bare));
+    assert!(!bare_sandbox_blocked(&session));
+    assert!(!bare_sandbox_blocked(&private));
 }
 
 /// The mapping from the shared snapshot's states: stopped, restarting and
@@ -132,6 +147,84 @@ fn selection_prefers_a_live_session_account() {
     }
     let unobservable: std::collections::HashSet<_> = (0..4).map(|_| pick()).collect();
     assert_eq!(unobservable.len(), 2, "fail open keeps both accounts in rotation");
+
+    account(profiles.path(), "bare", false);
+    let _live = set(running(&["agent-2"]));
+    let drawable: std::collections::HashSet<_> = (0..4).map(|_| pick()).collect();
+    assert_eq!(drawable, ["agent-2".to_string(), "bare".to_string()].into());
+    let _blocked = host_sandbox::test_support::block();
+    for _ in 0..4 {
+        assert_eq!(pick(), "agent-2");
+    }
+    // A workspace filter may remove every container (e.g. a private clone
+    // bound elsewhere). Even the selector's fallback must reject this seat.
+    let bare_only = crate::tokens_pool::account_registry::select_codex_account_where(
+        workspace.path(),
+        None,
+        |account| account.id.name == "bare",
+    );
+    assert!(bare_only.is_err());
+
+    match prior_probe {
+        Some(value) => std::env::set_var("LOOM_CODEX_SESSION_PROBE", value),
+        None => std::env::remove_var("LOOM_CODEX_SESSION_PROBE"),
+    }
+}
+
+/// Issue #16458: a bare-metal seat the host sandbox refuses leaves the
+/// candidate set, and when nothing else is drawable the operator is told why —
+/// the failure is still a `NoHealthyAccountError`, naming the seat instead of
+/// carrying an empty reasons list. A seat the health surface already explains
+/// keeps its reason alongside the sandbox's.
+#[test]
+#[serial]
+fn a_bare_seat_the_host_sandbox_refuses_is_named_in_the_no_healthy_error() {
+    let workspace = tempfile::tempdir().unwrap();
+    let profiles = tempfile::tempdir().unwrap();
+    let _root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let prior_probe = std::env::var_os("LOOM_CODEX_SESSION_PROBE");
+    // The in-container auth probe is a separate concern and would shell out.
+    std::env::set_var("LOOM_CODEX_SESSION_PROBE", "0");
+    account(profiles.path(), "bare", false);
+
+    let draw = || {
+        crate::tokens_pool::account_registry::select_codex_account_where(
+            workspace.path(),
+            None,
+            |_| true,
+        )
+    };
+    assert_eq!(draw().unwrap().id.name, "bare");
+    let _blocked = host_sandbox::test_support::block();
+    let error = draw().unwrap_err();
+    assert!(error.is::<crate::tokens_pool::health::NoHealthyAccountError>(), "{error:#}");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::tokens_pool::health::NoHealthyAccountError>()
+            .unwrap()
+            .reasons,
+        ["bare=host_sandbox_blocked"]
+    );
+    assert!(error.to_string().ends_with(": bare=host_sandbox_blocked"), "{error}");
+
+    // One bare seat plus one the registry disables: both reasons.
+    account(profiles.path(), "off", false);
+    let registry = workspace.path().join(".loom/accounts.json");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(
+        &registry,
+        r#"{"version":1,"accounts":[{"provider":"codex","name":"bare","credential_kind":"codex_home","credential_reference":"bare","enabled":true},{"provider":"codex","name":"off","credential_kind":"codex_home","credential_reference":"off","enabled":false}]}"#,
+    )
+    .unwrap();
+    let error = draw().unwrap_err();
+    assert!(error.is::<crate::tokens_pool::health::NoHealthyAccountError>(), "{error:#}");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::tokens_pool::health::NoHealthyAccountError>()
+            .unwrap()
+            .reasons,
+        ["off=disabled", "bare=host_sandbox_blocked"]
+    );
 
     match prior_probe {
         Some(value) => std::env::set_var("LOOM_CODEX_SESSION_PROBE", value),

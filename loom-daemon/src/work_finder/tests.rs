@@ -180,8 +180,6 @@ struct RecordingDispatcher {
     backoff_refuse_issues: HashSet<u32>,
     /// Cumulative cross-host collision count this dispatcher reports (#4085).
     collisions: u64,
-    /// Issue numbers a peer host has soft-claimed over safehouse (#4028).
-    peer_claimed: HashSet<u32>,
     /// Issue numbers whose dispatch should be refused by the live-claim
     /// guard (#4556) — the dispatcher returns the typed
     /// [`LiveClaimDispatchError`], as `SweepRegistry::dispatch` step 2.9 does
@@ -220,10 +218,6 @@ struct RecordingDispatcher {
     /// never declares a host-affinity constraint in the first place
     /// (an empty `HostConstraint` matches any host id, including `""`).
     current_host_id: String,
-    /// #9244: a live overflow sweep already holds the host's slot.
-    overflow_live: bool,
-    /// #9244: issues dispatched as the overflow sweep (a subset of `dispatched`).
-    dispatched_overflow: Vec<u32>,
     /// #9244: the red-main-fix lane's CI-fallback verdict for this repo.
     ci_red: bool,
 }
@@ -253,9 +247,6 @@ impl WorkDispatcher for RecordingDispatcher {
     fn collisions(&self) -> u64 {
         self.collisions
     }
-    fn peer_claimed(&self) -> HashSet<u32> {
-        self.peer_claimed.clone()
-    }
     fn extra_skip_labels(&self) -> Vec<String> {
         self.extra_skip_labels.clone()
     }
@@ -265,18 +256,8 @@ impl WorkDispatcher for RecordingDispatcher {
     fn current_host_id(&self) -> String {
         self.current_host_id.clone()
     }
-    fn overflow_in_flight(&self) -> bool {
-        self.overflow_live
-    }
     fn main_red_via_ci(&self) -> bool {
         self.ci_red
-    }
-    fn dispatch_with(&mut self, issue: u32, overflow: bool) -> Result<bool> {
-        let started = self.dispatch(issue);
-        if overflow && matches!(started, Ok(true)) {
-            self.dispatched_overflow.push(issue);
-        }
-        started
     }
     fn dispatch(&mut self, issue: u32) -> Result<bool> {
         self.dispatch_attempts.push(issue);
@@ -1249,39 +1230,6 @@ fn test_tick_multi_backoff_refusal_counts_as_backoff_skip() {
 }
 
 #[test]
-fn test_tick_peer_claim_skipped_under_distinct_counter() {
-    // A peer host's live soft claim (#4028) skips the issue under its OWN
-    // distinct counter — never folded into labeled/in-flight/quarantine — and
-    // does not consume a capacity slot (checked before the cap gate), so the
-    // healthy sibling issue takes the slot.
-    let mut source = FakeSource::once(vec![issue(1), issue(2)]);
-    let mut disp = RecordingDispatcher {
-        peer_claimed: HashSet::from([1]),
-        ..Default::default()
-    };
-    let report = tick(&mut source, &mut disp, 1, false).unwrap();
-
-    assert_eq!(report.skipped_peer_claim, 1, "#1 is peer-claimed");
-    assert_eq!(report.skipped_labeled, 0, "peer-claim is NOT a label skip");
-    assert_eq!(report.skipped_in_flight, 0, "peer-claim is NOT an in-flight skip");
-    assert_eq!(report.dispatched, 1);
-    assert_eq!(disp.dispatched, vec![2], "the slot goes to the un-claimed #2");
-}
-
-#[test]
-fn test_tick_stops_skipping_once_peer_claim_clears() {
-    // Once the peer claim lapses (empty peer_claimed set, mirroring a TTL
-    // expiry / retraction), the previously-skipped issue dispatches normally.
-    let mut source = FakeSource::once(vec![issue(1)]);
-    let mut disp = RecordingDispatcher::default(); // no peer claims now
-    let report = tick(&mut source, &mut disp, 5, false).unwrap();
-
-    assert_eq!(report.skipped_peer_claim, 0);
-    assert_eq!(report.dispatched, 1);
-    assert_eq!(disp.dispatched, vec![1]);
-}
-
-#[test]
 fn test_tick_idempotency_noop_not_counted_as_dispatch() {
     // dispatch() returns Ok(false) (a sweep with the same key was already
     // running) — it must not count as a new dispatch nor consume a slot.
@@ -1524,10 +1472,9 @@ fn test_park_labels_are_the_non_building_subset_of_skip_labels() {
 }
 
 // The vibesql#6664 operator-hold skip-not-park test lives in its own
-// sibling file rather than being appended here: this module is over the
-// 1000-line ratchet threshold and frozen at its current size
-// (`.loom/docs/file-size-policy.md`), the same pattern `roster_fence`
-// already uses in this file. `epic_container` (#11399) follows it.
+// sibling file rather than being appended here, the same pattern
+// `roster_fence` already uses in this file. `epic_container` (#11399)
+// follows it.
 mod epic_container;
 mod operator_hold;
 mod restore_veto;
@@ -3355,19 +3302,22 @@ fn capacity_advisory_event_topic() {
 // ===================================================================
 
 #[test]
-fn test_dispatch_held_per_root_gate_in_flight_holds_only_its_own_root() {
+fn test_gate_in_flight_holds_only_its_own_root() {
     // A root whose gate run is in flight is held; a sibling with no gate in
     // flight is NOT — the #3930 per-repo isolation contract must survive.
     let states = WorkspaceHealthStates::new();
     let root_a = std::path::PathBuf::from("/tmp/repo-a");
     let root_b = std::path::PathBuf::from("/tmp/repo-b");
     states.get_or_create(&root_a).set_gate_in_flight(true);
-    let held = dispatch_held_per_root(&states, &[root_a, root_b], true);
+    let held: Vec<_> = halt_cause::causes_per_root(&states, &[root_a, root_b], true, &[], false)
+        .iter()
+        .map(Option::is_some)
+        .collect();
     assert_eq!(held, vec![true, false], "only the in-flight root is held");
 }
 
 #[test]
-fn test_dispatch_held_per_root_suppressor_disabled_is_is_halted_only() {
+fn test_disabled_gate_suppressor_holds_only_halted_roots() {
     // With the suppressor off, the in-flight term drops out entirely — the
     // result is byte-for-byte the pre-#4084 `is_halted`-only vector, even
     // for a root with a gate run in flight.
@@ -3376,14 +3326,21 @@ fn test_dispatch_held_per_root_suppressor_disabled_is_is_halted_only() {
     let root_b = std::path::PathBuf::from("/tmp/repo-b");
     states.get_or_create(&root_a).set_gate_in_flight(true);
     states.get_or_create(&root_b).set_halted(true);
-    let held = dispatch_held_per_root(&states, &[root_a.clone(), root_b.clone()], false);
+    let roots = [root_a, root_b];
+    let held: Vec<_> = halt_cause::causes_per_root(&states, &roots, false, &[], false)
+        .iter()
+        .map(Option::is_some)
+        .collect();
     assert_eq!(
         held,
         vec![false, true],
         "suppressor off ⇒ gate-in-flight is ignored; only verified-red holds"
     );
     // Sanity: with the suppressor on, root_a is additionally held.
-    let held_on = dispatch_held_per_root(&states, &[root_a, root_b], true);
+    let held_on: Vec<_> = halt_cause::causes_per_root(&states, &roots, true, &[], false)
+        .iter()
+        .map(Option::is_some)
+        .collect();
     assert_eq!(held_on, vec![true, true]);
 }
 
@@ -3427,14 +3384,16 @@ fn test_admission_stays_held_for_a_pause_roll_and_resumes_when_it_ends_without_a
 
 #[test]
 fn test_gate_in_flight_root_dispatches_zero_new_sweeps() {
-    // End-to-end through `tick_multi`: a root marked held (as
-    // `dispatch_held_per_root` would for a gate in flight) dispatches
-    // nothing, while its healthy sibling gets the shared slot.
+    // A gate in flight holds its root through `tick_multi`, while its
+    // healthy sibling gets the shared slot.
     let states = WorkspaceHealthStates::new();
     let root_a = std::path::PathBuf::from("/tmp/repo-a");
     let root_b = std::path::PathBuf::from("/tmp/repo-b");
     states.get_or_create(&root_a).set_gate_in_flight(true);
-    let halted = dispatch_held_per_root(&states, &[root_a, root_b], true);
+    let halted: Vec<_> = halt_cause::causes_per_root(&states, &[root_a, root_b], true, &[], false)
+        .iter()
+        .map(Option::is_some)
+        .collect();
 
     let mut multi = vec![
         (FakeSource::once(vec![issue(1)]), RecordingDispatcher::default()),
