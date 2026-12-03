@@ -27,6 +27,7 @@ struct Cache {
     id: u64,
     key: String,
     created_at: String,
+    git_ref: String,
 }
 
 fn repo_root() -> PathBuf {
@@ -100,6 +101,7 @@ fn caches(ndjson: &str) -> Vec<Cache> {
                 id: v["id"].as_u64().unwrap(),
                 key: v["key"].as_str().unwrap().to_string(),
                 created_at: v["created_at"].as_str().unwrap().to_string(),
+                git_ref: v["ref"].as_str().unwrap().to_string(),
             }
         })
         .collect()
@@ -127,6 +129,9 @@ fn job_prefix(key: &str) -> Option<String> {
 fn expected(ndjson: &str) -> Vec<Row> {
     let mut by_prefix: BTreeMap<String, Vec<Cache>> = BTreeMap::new();
     for cache in caches(ndjson) {
+        if cache.git_ref != "refs/heads/main" {
+            continue;
+        }
         if let Some(prefix) = job_prefix(&cache.key) {
             by_prefix.entry(prefix).or_default().push(cache);
         }
@@ -170,6 +175,10 @@ fn cache(id: u64, key: &str, created_at: &str) -> String {
     format!(
         r#"{{"id":{id},"key":"{key}","created_at":"{created_at}","size_in_bytes":1,"ref":"refs/heads/main","last_accessed_at":"{created_at}","version":"v"}}"#
     )
+}
+
+fn cache_on(id: u64, key: &str, created_at: &str, git_ref: &str) -> String {
+    cache(id, key, created_at).replace("refs/heads/main", git_ref)
 }
 
 fn listing(caches: &[String]) -> String {
@@ -315,6 +324,51 @@ fn caches_the_prune_does_not_own_are_never_planned() {
         cache(3, "v0-rust-job-Linux-x64-nothex0-1234abcd", at),
         cache(4, "v0-rust-Linux-x64-aaaa1111-bbbb2222", at),
         cache(5, "v0-rust--Linux-x64-aaaa1111-bbbb2222", at),
+    ]);
+    assert!(plan(&ndjson).is_empty());
+}
+
+#[test]
+fn entries_from_other_refs_neither_count_as_newest_nor_get_deleted() {
+    if jq_missing() {
+        return;
+    }
+    let key = "v0-rust-build-daemon-Linux-x64-aaaa1111-bbbb2222";
+    let ndjson = listing(&[
+        cache(1, key, "2026-12-01T00:00:00.000000Z"),
+        // Newer than main's, from a fork PR and a tag: must not displace main.
+        cache_on(2, key, "2026-12-02T00:00:00.000000Z", "refs/pull/77/merge"),
+        cache_on(3, key, "2026-12-02T01:00:00.000000Z", "refs/tags/v1.0.0"),
+        // Older main generation of the same job: still pruned.
+        cache(4, key, "2026-11-30T00:00:00.000000Z"),
+    ]);
+    let rows = plan(&ndjson);
+    assert_eq!(verdict_of(&rows, 1), "keep");
+    assert_eq!(verdict_of(&rows, 4), "delete");
+    for id in [2, 3] {
+        assert!(rows.iter().all(|r| r.1 != id), "non-main cache {id} must not be planned");
+    }
+    assert_plan_matches(&ndjson);
+}
+
+#[test]
+fn job_with_only_non_main_entries_plans_nothing() {
+    if jq_missing() {
+        return;
+    }
+    let ndjson = listing(&[
+        cache_on(
+            1,
+            "v0-rust-lint-Linux-x64-aaaa1111-bbbb2222",
+            "2026-12-01T00:00:00.000000Z",
+            "refs/pull/9/merge",
+        ),
+        cache_on(
+            2,
+            "v0-rust-lint-Linux-x64-aaaa1111-cccc3333",
+            "2026-12-02T00:00:00.000000Z",
+            "refs/tags/v2",
+        ),
     ]);
     assert!(plan(&ndjson).is_empty());
 }

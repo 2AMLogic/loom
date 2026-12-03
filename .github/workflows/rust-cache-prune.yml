@@ -14,11 +14,13 @@
 #
 # After every completed `CI` run on this repository's main it lists the
 # repository's caches, keeps the newest entry (by created_at, then id) of each
-# `v0-rust-<job>-` prefix and deletes the rest, then writes the cache size
+# `v0-rust-<job>-` prefix saved by refs/heads/main and deletes the rest, then writes the cache size
 # against the cap to the job summary. A newer generation makes the older ones
 # unreachable: rust-cache restores by exact key, then by the most recently
 # created restore-key match. Caches without a `v0-rust-` key, and `v0-rust-`
-# keys that do not match rust-cache's key shape, are never touched.
+# keys that do not match rust-cache's key shape, are never touched. Neither are
+# entries saved by any other ref (fork PR merge refs, tags): a same-named entry
+# from there must not displace main's live cache as "newest".
 #
 # It fires for every completed CI run on main, red or green: a red run still
 # saves the caches of the jobs that succeeded, and keeping only the newest
@@ -77,11 +79,13 @@ jobs:
       # not match it is left alone.
       RUST_KEY_RE: '^v0-rust-(?<job>.+)-(?<tag>[^-]+-[^-]+)-(?<env>[0-9a-f]+)-(?<lock>[0-9a-f]+)$'
       # Input: the `actions/caches` entries, slurped. Output: one TSV row per
-      # rust-cache entry, `<keep|delete> <id> <size_in_bytes> <key>`, with the
-      # newest entry of each job prefix marked `keep`.
+      # rust-cache entry on main, `<keep|delete> <id> <size_in_bytes> <key>`, with
+      # the newest entry of each job prefix marked `keep`. Entries from any other
+      # ref (a fork PR's refs/pull/N/merge, a tag) are filtered out before
+      # grouping, so they neither count as "newest" nor are ever deleted.
       # Regression-tested by loom-daemon/src/rust_cache_prune_tests.rs.
       PLAN_JQ: |
-        map(select(.key | startswith("v0-rust-") and test($re)))
+        map(select(.ref == "refs/heads/main" and (.key | startswith("v0-rust-") and test($re))))
         | group_by(.key | capture($re).job)
         | map(sort_by(.created_at, .id) | reverse | .[0] as $newest
                 | .[] | [if .id == $newest.id then "keep" else "delete" end, .id, .size_in_bytes, .key])
