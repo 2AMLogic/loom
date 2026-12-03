@@ -822,7 +822,8 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
         && independent::independent(input.own_runtime, prior.runtime.as_deref());
     if independent_review {
         return Decision::Proceed(format!(
-            "the approval at {} was recorded by runtime {}; this is an independent review by              runtime {} (#16709)",
+            "the approval at {} was recorded by runtime {}; this is an independent review by \
+             runtime {} (#16709)",
             prior.sha,
             prior.runtime.as_deref().unwrap_or(independent::UNKNOWN),
             input.own_runtime.unwrap_or(independent::UNKNOWN)

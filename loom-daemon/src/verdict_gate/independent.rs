@@ -32,6 +32,31 @@
 //! **last** runtime line counts: the script appends its own after the
 //! caller's body, and refuses a body that already carries one.
 //!
+//! **Binding (the Judge's round-1 finding on PR #16723).** The runtime line
+//! is written from the reviewing session's own environment, so on its own it
+//! is two requested names: one process could post two approvals under two
+//! invented `(runtime, session)` pairs. So an approval counts only when its
+//! `(runtime, session)` matches a **dispatch record** the session did not
+//! write: the Judge step lease the daemon's step engine pre-claims *before*
+//! it spawns the session ([`dispatch_records`]),
+//!
+//! ```text
+//! <!-- loom:pr-lease role=judge host=<h> sweep=step-judge-<pr>-<epoch> step=judge runtime=<R> -->
+//! ```
+//!
+//! (live or released; a release rewrites the marker from the parsed row and
+//! keeps `runtime=`), authored by an App (`user.type == "Bot"`), posted
+//! before the approval, and the only such record naming that session. The
+//! runtime is the one the step engine admitted for the launch, and only the
+//! pre-claim (and the renewer it starts) passes the hidden `lease pr
+//! --runtime` flag. An attended or in-session Judge, whose writes carry a
+//! human login and whose sweep is not a daemon step id, has no such record and
+//! counts for nothing; so does any session id with none, with two, or with
+//! one naming a different runtime. The residual: a fleet session shares the
+//! fleet App credential with its daemon, so it could still hand-run the
+//! hidden flag to fabricate a record; that is a deliberate forgery of a
+//! daemon record, not the env override or raw comment this closes.
+//!
 //! **The proof** ([`prove`]): at the PR's live head, the approvals posted
 //! after the newest same-head changes-requested verdict, one per session
 //! (a retry in the same session is the same review), must name at least
@@ -58,6 +83,91 @@ pub const EXIT_INCOMPLETE: i32 = 10;
 /// The value `post-verdict.sh` writes for a runtime or session it could not
 /// read. Never attributable.
 pub const UNKNOWN: &str = "unknown";
+
+/// The sweep-id prefix of a daemon-dispatched Judge step
+/// (`step-judge-<pr>-<epoch>`, `sweep_registry::generate_sweep_id`).
+pub const JUDGE_STEP_PREFIX: &str = "step-judge-";
+
+/// One daemon dispatch record: the runtime a Judge step lease records and
+/// the id of the comment that carries it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DispatchRecord {
+    pub runtime: String,
+    pub comment: u64,
+}
+
+/// The daemon's Judge dispatch records among `comments`, by session (sweep)
+/// id: every App-authored `loom:pr-lease` / `loom:pr-lease-released` comment
+/// of role `judge`, `step=judge` and a `runtime=` token, whose sweep is a
+/// daemon Judge step id. A yield (a pre-claim that lost, so no session ran),
+/// a human-authored record, a record with no id and a session-chosen sweep id
+/// are not records. Pure.
+#[must_use]
+pub fn dispatch_records(comments: &[Value]) -> BTreeMap<String, BTreeSet<DispatchRecord>> {
+    use crate::sweep_registry::step_lease_owner::{role_lease_fields, RoleLeaseKind};
+    let mut out: BTreeMap<String, BTreeSet<DispatchRecord>> = BTreeMap::new();
+    for c in comments {
+        let by_app = c
+            .pointer("/user/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "Bot");
+        let (Some(id), Some(body)) =
+            (c.get("id").and_then(Value::as_u64), c.get("body").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        if !by_app {
+            continue;
+        }
+        let Some(f) = role_lease_fields(body) else {
+            continue;
+        };
+        if f.kind == RoleLeaseKind::Yield
+            || f.role != "judge"
+            || !f.sweep.starts_with(JUDGE_STEP_PREFIX)
+        {
+            continue;
+        }
+        let mut rest = f.rest;
+        if rest.next() != Some("step=judge") {
+            continue;
+        }
+        let Some(runtime) = rest
+            .next()
+            .and_then(|t| t.strip_prefix("runtime="))
+            .and_then(|r| token(Some(r)))
+        else {
+            continue;
+        };
+        out.entry(f.sweep.to_string())
+            .or_default()
+            .insert(DispatchRecord {
+                runtime,
+                comment: id,
+            });
+    }
+    out
+}
+
+/// Whether an approval attributed `a`, in comment `approval`, is bound to a
+/// daemon dispatch record: exactly one record names its session, that record
+/// names the same runtime, and it was posted before the approval. Pure.
+fn bound(
+    a: &Attribution,
+    approval: Option<u64>,
+    records: &BTreeMap<String, BTreeSet<DispatchRecord>>,
+) -> bool {
+    let Some(approval) = approval else {
+        return false;
+    };
+    match records
+        .get(&a.session)
+        .map(|r| r.iter().collect::<Vec<_>>())
+    {
+        Some(one) if one.len() == 1 => one[0].runtime == a.runtime && one[0].comment < approval,
+        _ => false,
+    }
+}
 
 /// Who performed one review, as its verdict comment records it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -274,12 +384,14 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         }
     }
     let unattributed = approvals.iter().filter(|(a, _)| a.is_none()).count();
+    let records = dispatch_records(comments);
     // One review per session: a retry in the same session is the same review.
     // A session that recorded two different runtimes is self-contradictory
-    // and counts for nothing.
+    // and counts for nothing, whichever of them a record binds.
     let mut sessions: BTreeMap<String, (String, Option<u64>)> = BTreeMap::new();
     let mut conflicted: BTreeSet<String> = BTreeSet::new();
     let mut retries = 0usize;
+    let mut unbound: BTreeSet<String> = BTreeSet::new();
     for (a, id) in approvals
         .iter()
         .filter_map(|(a, id)| a.as_ref().map(|a| (a, *id)))
@@ -297,6 +409,19 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
     for s in &conflicted {
         sessions.remove(s);
     }
+    // Binding: only a session the daemon dispatched on that runtime counts
+    // (module docs). The session's first approval is the one checked.
+    sessions.retain(|session, (runtime, id)| {
+        let a = Attribution {
+            runtime: runtime.clone(),
+            session: session.clone(),
+        };
+        let ok = bound(&a, *id, &records);
+        if !ok {
+            unbound.insert(session.clone());
+        }
+        ok
+    });
     // The first approving session of each runtime (lowest comment id).
     let mut by_runtime: BTreeMap<String, CountedReview> = BTreeMap::new();
     for (session, (runtime, id)) in &sessions {
@@ -336,6 +461,13 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
             conflicted.len()
         ));
     }
+    if !unbound.is_empty() {
+        notes.push(format!(
+            "{} session(s) with no matching daemon dispatch record count for nothing: {}",
+            unbound.len(),
+            unbound.iter().cloned().collect::<Vec<_>>().join(",")
+        ));
+    }
     let same_runtime_sessions = sessions.len().saturating_sub(by_runtime.len());
     if same_runtime_sessions > 0 {
         notes.push(format!(
@@ -348,7 +480,8 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
              every earlier approval; awaiting-review"
         ),
         ([], _) => format!(
-            "no-attributed-approval: no runtime-attributed approval at {head}; awaiting-review"
+            "no-attributed-approval: no runtime-attributed approval bound to a daemon dispatch \
+             record at {head}; awaiting-review"
         ),
         (have, _) => format!(
             "awaiting-second-runtime: approved at {head} by {} only; awaiting-review by a runtime \
@@ -366,6 +499,74 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         head,
         runtimes,
         reason,
+    }
+}
+
+/// A complete proof the PR's labels do not back is incomplete: the counted
+/// approvals' label transition never held (`post-verdict.sh` exit 8, no
+/// `loom:pr`), or a later verdict label stands (`loom:changes-requested`).
+/// Labels that could not be read (`None`) leave no answer. Pure.
+#[must_use]
+pub fn with_labels(proof: Proof, labels: Option<&[String]>) -> Proof {
+    let Proof::Complete { head, reviews } = proof else {
+        return proof;
+    };
+    let Some(labels) = labels else {
+        return Proof::Unread("the PR's labels could not be read".into());
+    };
+    let has = |l: &str| labels.iter().any(|x| x == l);
+    if has("loom:pr") && !has("loom:changes-requested") {
+        return Proof::Complete { head, reviews };
+    }
+    let runtimes = reviews.iter().map(|r| r.runtime.clone()).collect();
+    Proof::Incomplete {
+        reason: format!(
+            "labels-not-approved: approvals from two runtimes stand at {head}, but the PR \
+             does not carry `loom:pr` alone of the verdict labels; awaiting-review"
+        ),
+        head,
+        runtimes,
+    }
+}
+
+/// The independent second review a PR still needs (#16709): the head its
+/// newest verdict approved and the runtimes that already approved it there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecondReview {
+    pub head: String,
+    /// The runtimes a second Judge must not run on.
+    pub exclude_runtimes: Vec<String>,
+}
+
+/// Does this PR's verdict record call for an independent second review?
+/// Yes when the newest verdict marker (by comment id) is an approval and
+/// [`prove`] at that head is waiting for a second runtime: at least one
+/// approval there is bound to a daemon dispatch, and no second runtime's is.
+/// `None` otherwise, including when the proof is complete, superseded, or
+/// has no bound approval at all (a legacy or attended approval asks for
+/// nothing). The caller pairs the head with the PR's live head. Pure.
+#[must_use]
+pub fn second_review_wanted(comments: &[Value]) -> Option<SecondReview> {
+    let re = regex::Regex::new(VERDICT_RE).ok()?;
+    let newest = comments
+        .iter()
+        .filter_map(|c| {
+            let id = c.get("id").and_then(Value::as_u64)?;
+            let body = c.get("body").and_then(Value::as_str)?;
+            let cap = re.captures_iter(body).last()?;
+            Some((id, cap[1].to_string(), cap[2].to_string()))
+        })
+        .max_by_key(|(id, _, _)| *id)?;
+    let (_, sha, verdict) = newest;
+    if parse_verdict(&verdict) != Some(VerdictKind::Approved) {
+        return None;
+    }
+    match prove(Some(comments), Some(&sha), None) {
+        Proof::Incomplete { head, runtimes, .. } if !runtimes.is_empty() => Some(SecondReview {
+            head,
+            exclude_runtimes: runtimes,
+        }),
+        _ => None,
     }
 }
 

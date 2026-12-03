@@ -881,6 +881,12 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            exclude_runtimes: c
+                .item
+                .second_review
+                .as_ref()
+                .map(|r| r.exclude_runtimes.clone())
+                .unwrap_or_default(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1049,6 +1055,12 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        exclude_runtimes: picked
+                            .item
+                            .second_review
+                            .as_ref()
+                            .map(|r| r.exclude_runtimes.clone())
+                            .unwrap_or_default(),
                     },
                     key,
                 });

@@ -350,20 +350,35 @@ pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> R
     let repo = repo.as_str();
     let root = super::forge_identity_cmd::workspace();
     let path = format!("repos/{repo}/pulls/{pr}");
-    let head = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
+    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
         .ok_output()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .and_then(|d| {
-            d.pointer("/head/sha")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    let head = pull.as_ref().and_then(|d| {
+        d.pointer("/head/sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
     let comments =
         crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
     let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+    // The proof never claims more than the labels do: an approval whose label
+    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
     let (line, code) = proof.render(repo, pr);
     println!("{line}");
     std::process::exit(code)
+}
+
+/// The label names on a REST pull object (`labels[].name`).
+fn pull_labels(pull: &Value) -> Vec<String> {
+    pull.get("labels")
+        .and_then(Value::as_array)
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `forge verdict-labels`.
