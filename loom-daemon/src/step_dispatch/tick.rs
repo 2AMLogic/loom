@@ -455,6 +455,17 @@ pub struct StepTick {
     pub draws_unspawned: usize,
 }
 
+/// The inputs a step on `item` sends the captain (#16722): its kind (the
+/// step's wire name) and the fingerprint its gather computed, or `None` when
+/// the kind is not compared by input or the gather set none. Pure.
+#[must_use]
+pub fn step_inputs(
+    step: crate::work_finder::step_item::Step,
+    item: &crate::work_finder::step_item::Item,
+) -> Option<crate::fleet_dispatch::table::Inputs> {
+    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), item.inputs.as_ref())
+}
+
 /// The queue disposition a pass reason reads as.
 #[must_use]
 pub fn disposition_of(reason: &str) -> Qd {
@@ -887,6 +898,7 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            inputs: step_inputs(c.step, &c.item),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1055,6 +1067,7 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        inputs: step_inputs(picked.step, &picked.item),
                     },
                     key,
                 });

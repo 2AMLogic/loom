@@ -143,7 +143,8 @@ impl SweepRegistry {
             }
             reg.config.clone()
         };
-        match blocking(|| captain_claim(&config.workspace_root, item, role)) {
+        let inputs = request.inputs.clone();
+        match blocking(|| captain_claim(&config.workspace_root, item, role, inputs.as_ref())) {
             Ok(Some(granted)) => {
                 let _ = grant.set(granted);
             }

@@ -797,3 +797,144 @@ fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
         "{lines:?}"
     );
 }
+
+/// #16722: a drawn Judge step's inputs, from the draw's own reads only.
+mod judge_inputs {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-03T12:00:00Z".parse().unwrap()
+    }
+
+    fn pr_row(comments: u32) -> RestIssue {
+        RestIssue {
+            comments,
+            ..row(5, &["loom:review-requested", "loom:reviewing"], "", true)
+        }
+    }
+
+    fn rows(comments: u32) -> Vec<RestIssue> {
+        vec![pr_row(comments), row(2, &["loom:curated"], "", false)]
+    }
+
+    fn summaries(state: &str) -> std::collections::BTreeMap<u32, crate::discovery::ItemExtras> {
+        std::collections::BTreeMap::from([(
+            5,
+            crate::discovery::ItemExtras {
+                checks: Some(crate::discovery::Checks {
+                    state: state.to_string(),
+                    started_at: Some("2026-12-03T10:00:00Z".to_string()),
+                }),
+                ..Default::default()
+            },
+        )])
+    }
+
+    /// The PR's comments: one operator ruling and the step's own lease.
+    fn listing() -> Vec<Value> {
+        vec![
+            json!({"id": 1, "body": "Ruling: ship A", "updated_at": "2026-12-03T09:00:00Z"}),
+            json!({"id": 2, "body": "<!-- loom:pr-lease-released role=judge host=h -->",
+                   "updated_at": "2026-12-03T11:00:00Z"}),
+        ]
+    }
+
+    /// The draw's items: a Judge step on PR 5 and a curated issue. The rows
+    /// `fill` reads carry the step's own claim label on top.
+    fn items() -> Vec<Item> {
+        let rows = vec![
+            row(5, &["loom:review-requested"], "", true),
+            row(2, &["loom:curated"], "", false),
+        ];
+        let items = classify_rows(&rows, &IssueFacts::default());
+        assert!(items.iter().any(|i| i.step() == Some(Step::Judge)), "{items:?}");
+        items
+    }
+
+    fn fill(
+        rows: &[RestIssue],
+        summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+        listing: Option<Vec<Value>>,
+    ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
+        let mut items = items();
+        let heads = HashMap::from([(5, HEAD.to_string())]);
+        fill_judge_inputs(&mut items, &heads, rows, summaries, now(), |_| {
+            listing.clone().map(|l| {
+                let n = u32::try_from(l.len()).unwrap();
+                (l, n)
+            })
+        });
+        // Only the Judge step is ever given inputs.
+        assert!(items
+            .iter()
+            .filter(|i| i.step() != Some(Step::Judge))
+            .all(|i| i.inputs.is_none()));
+        items.into_iter().find(|i| i.pr == Some(5)).unwrap().inputs
+    }
+
+    #[test]
+    fn a_judge_step_read_whole_carries_complete_inputs() {
+        let fp = fill(&rows(2), Some(&summaries("success")), Some(listing())).unwrap();
+        assert!(fp.is_complete_for("judge"));
+        assert_eq!(fp.head.as_deref(), Some(HEAD));
+        // The claim label is bookkeeping: the same as without it.
+        assert_eq!(
+            fp.labels,
+            Some(crate::step_dispatch::input_fingerprint::labels_field(["loom:review-requested"]))
+        );
+        // The same reads give the same value: the next draw compares equal.
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), Some(listing())), Some(fp));
+    }
+
+    #[test]
+    fn each_input_the_draw_reads_moves_the_value() {
+        let base = fill(&rows(2), Some(&summaries("success")), Some(listing())).unwrap();
+        let ci = fill(&rows(2), Some(&summaries("failure")), Some(listing())).unwrap();
+        let mut more = listing();
+        more.push(
+            json!({"id": 3, "body": "Please re-check", "updated_at": "2026-12-03T11:30:00Z"}),
+        );
+        let comment = fill(&rows(3), Some(&summaries("success")), Some(more)).unwrap();
+        let mut relabel = rows(2);
+        relabel[0].labels.push("loom:important".into());
+        let labels = fill(&relabel, Some(&summaries("success")), Some(listing())).unwrap();
+        for other in [ci, comment, labels] {
+            assert_eq!(
+                base.compare(&other, "judge"),
+                crate::step_dispatch::input_fingerprint::Comparison::Changed
+            );
+        }
+        // A lease renewal moves nothing.
+        let mut renewed = listing();
+        renewed[1]["updated_at"] = json!("2026-12-03T11:45:00Z");
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), Some(renewed)), Some(base));
+    }
+
+    #[test]
+    fn a_missing_or_stale_read_sends_no_inputs() {
+        // Off the worklist: no check summary.
+        assert_eq!(fill(&rows(2), None, Some(listing())), None);
+        let no_checks =
+            std::collections::BTreeMap::from([(5, crate::discovery::ItemExtras::default())]);
+        assert_eq!(fill(&rows(2), Some(&no_checks), Some(listing())), None);
+        // No cached comment listing for the row's `updated_at`.
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), None), None);
+        // A listing that counts fewer comments than the row (read before the
+        // newest one) is stale: never an input that could compare equal.
+        assert_eq!(fill(&rows(3), Some(&summaries("success")), Some(listing())), None);
+        // No head.
+        let mut items = items();
+        fill_judge_inputs(
+            &mut items,
+            &HashMap::new(),
+            &rows(2),
+            Some(&summaries("success")),
+            now(),
+            |_| Some((listing(), 2)),
+        );
+        assert!(items.iter().all(|i| i.inputs.is_none()));
+    }
+}
