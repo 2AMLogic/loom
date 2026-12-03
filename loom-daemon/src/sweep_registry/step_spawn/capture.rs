@@ -697,10 +697,11 @@ impl SweepRegistry {
         // rate-limited past recovery — so the launch died on the provider:
         // the release says so instead of `failed`, and the item is charged
         // nothing. A model-limit kill (#13905) is the same shape of death.
-        let provider_refusal = take_step_provider_refusal(sweep_id).or_else(|| {
-            self.observe_model_limit_kill(sweep_id, item, role, &log_path, end, line.as_ref())
-                .then_some(ProviderRefusal::Exhausted)
-        });
+        // Update the fallback memo on every end, including an ordinary seat refusal.
+        let model_limit_kill =
+            self.observe_model_limit_kill(sweep_id, item, role, &log_path, end, line.as_ref());
+        let provider_refusal = take_step_provider_refusal(sweep_id)
+            .or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
         let refused =
             provider_refusal.map_or(String::new(), |r| format!(" (provider {})", r.label()));
         log::info!(

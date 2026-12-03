@@ -105,6 +105,8 @@ pub const LAUNCH_RECORD_PREFIX: &str = "# LOOM_LAUNCH ";
 /// The parts of a `# LOOM_LAUNCH` record this module acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRecord {
+    /// Harness named by the selected launch record.
+    pub runtime: Option<String>,
     /// `credentialSource`: `pool`, `env`, `gateway` (#9473) or `none`.
     pub credential_source: String,
     /// `credentialProvider` — the **pool namespace** (`zai`), not the
@@ -133,7 +135,7 @@ pub struct LaunchFeedback {
     /// The model class the mark was scoped to, or `None` for account-wide.
     pub model_class: Option<String>,
     pub classification: Classification,
-    /// Whether the launch **ended on** a rate limit it never recovered from
+    /// Whether the OpenCode launch **ended on** a rate limit it never recovered from
     /// (#16599): [`super::classify::rate_limit_is_terminal`] over the ordered
     /// lines after the selected record. `false` whenever `classification` is not
     /// [`Classification::RateLimited`], and always on the in-run watcher's
@@ -229,6 +231,7 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
             .map(str::to_string)
     };
     Some(LaunchRecord {
+        runtime: string("runtime"),
         credential_source: string("credentialSource").unwrap_or_default(),
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
@@ -316,6 +319,10 @@ pub fn ingest_launch_log_since(
     let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
     let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
+    // Only OpenCode's stream has the event shapes the ordered scan understands.
+    let terminal_rate_limit = classification == Classification::RateLimited
+        && record.runtime.as_deref() == Some("opencode")
+        && rate_limit_is_terminal(output);
     let mut feedback = apply_mark_at(
         workspace,
         record,
@@ -324,11 +331,7 @@ pub fn ingest_launch_log_since(
         "the launch log",
         evidence_at,
     )?;
-    // #16599: whether a rate limit ended the launch is a question about
-    // event order, which the filtered provider text cannot answer — the raw
-    // output, read in order, can.
-    feedback.terminal_rate_limit =
-        classification == Classification::RateLimited && rate_limit_is_terminal(output);
+    feedback.terminal_rate_limit = terminal_rate_limit;
     Some(feedback)
 }
 

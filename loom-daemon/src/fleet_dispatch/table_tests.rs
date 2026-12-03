@@ -771,6 +771,19 @@ fn a_rate_limited_release_ends_the_row_and_holds_nothing() {
     assert_ne!(RATE_LIMITED_OUTCOME, PROVIDER_EXHAUSTED_OUTCOME);
 }
 
+#[test]
+fn padded_seat_refusals_allow_an_immediate_reclaim() {
+    for outcome in [
+        SANDBOX_UNAVAILABLE_OUTCOME,
+        crate::session_exec::refusal::SEAT_BUSY_REASON,
+    ] {
+        let mut t = three_hosts(at(100));
+        let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+        assert!(t.release_outcome(at(101), A, &id, &format!(" {outcome}\n")));
+        granted_id(&t.claim(at(101), B, "acme/w", 9, "builder"));
+    }
+}
+
 /// #16599: rate-limited releases never climb the no-progress ladder, never
 /// count toward the fleet-wide fast-fail park, and neither reset a streak
 /// another outcome built nor clear a hold another outcome armed.

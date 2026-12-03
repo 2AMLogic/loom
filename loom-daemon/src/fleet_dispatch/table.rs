@@ -1175,9 +1175,9 @@ impl Table {
         assignment_id: &str,
         outcome: &str,
     ) -> bool {
-        let host_lost = outcome.trim() == HOST_LOST_OUTCOME;
-        let provider_refused =
-            matches!(outcome.trim(), PROVIDER_EXHAUSTED_OUTCOME | RATE_LIMITED_OUTCOME);
+        let outcome = outcome.trim();
+        let host_lost = outcome == HOST_LOST_OUTCOME;
+        let provider_refused = matches!(outcome, PROVIDER_EXHAUSTED_OUTCOME | RATE_LIMITED_OUTCOME);
         let end = if host_lost {
             PrevEnd::HostLost
         } else {
@@ -1196,7 +1196,7 @@ impl Table {
         {
             return true;
         }
-        if outcome.trim() == CI_WAIT_OUTCOME {
+        if outcome == CI_WAIT_OUTCOME {
             self.arm_ci_wait(now, (repo, item, row.step), assignment_id);
             return true;
         }
@@ -1220,7 +1220,7 @@ impl Table {
             Cooldown {
                 until: now.plus(hold),
                 streak,
-                set_by_outcome: outcome.trim().to_string(),
+                set_by_outcome: outcome.to_string(),
                 set_by_assignment_id: assignment_id.to_string(),
             },
         );

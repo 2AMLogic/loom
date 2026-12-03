@@ -1513,6 +1513,28 @@ fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
     }
 }
 
+#[test]
+#[serial]
+fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
+    use crate::sweep_registry::model_limit_kill::{observe_step_end, step_down, EndKind};
+
+    let dir = tempdir().unwrap();
+    let (mut reg, _) = fixture_registry(dir.path());
+    let root = reg.config.workspace_root.clone();
+    write_config(&root, r#"{"autonomous":{"modelFallback":{"enabled":true}}}"#);
+    let item = 16_599;
+    let log = dir.path().join("previous.log");
+    std::fs::write(&log, "You've hit your Fable limit.").unwrap();
+    assert!(observe_step_end(&root, item, "builder", &log, EndKind::Died));
+    assert!(step_down(&root, item, "builder", "fable", "fable").is_some());
+
+    let id = "step-builder-16599-model-redraw";
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+    assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
+    let _ = super::ended::take(&root);
+}
+
 /// #16599: a Judge step that read the PR and then died on the captured Z.ai
 /// `1302` — its provider's transient request limit — ends on `rate_limited`
 /// all the way through. The exit-time feedback hands the refusal to the

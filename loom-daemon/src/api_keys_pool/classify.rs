@@ -617,28 +617,39 @@ pub fn classify(output: &str, _exit_code: i32) -> Option<Classification> {
 /// body echoed into the log, `{"error":{"code":"1113",…}}`) are not transcript
 /// events and stay readable.
 fn is_transcript_event(line: &str) -> bool {
-    event_kind(line) == Some(EventKind::Transcript)
+    matches!(event_kind(line), Some(EventKind::ModelOutput | EventKind::Metadata))
 }
 
-/// What a JSON-object line's string `type` says it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventKind {
-    /// `"error"`: the harness's own statement of what went wrong.
     Error,
-    /// Any other: a transcript event, the model's output.
-    Transcript,
+    ModelOutput,
+    Metadata,
 }
 
 fn event_kind(line: &str) -> Option<EventKind> {
     let line = line.trim();
     if !line.starts_with('{') {
-        return None;
+        // An explicit stderr error supersedes an earlier 429 even if the
+        // pool classifier has no category for the new failure.
+        let (prefix, _) = line.split_once(':')?;
+        return prefix
+            .eq_ignore_ascii_case("error")
+            .then_some(EventKind::Error);
     }
     let event = serde_json::from_str::<Value>(line).ok()?;
-    Some(match event.get("type").and_then(Value::as_str)? {
-        "error" => EventKind::Error,
-        _ => EventKind::Transcript,
-    })
+    match event.get("type").and_then(Value::as_str) {
+        Some("error") => Some(EventKind::Error),
+        Some(
+            "text" | "reasoning" | "tool_use" | "tool-use" | "tool_call" | "tool-call"
+            | "tool_result" | "tool-result" | "step_finish" | "step-finish",
+        ) => Some(EventKind::ModelOutput),
+        Some(_) => Some(EventKind::Metadata),
+        None if matches!(event.get("error"), Some(Value::Object(_) | Value::String(_))) => {
+            Some(EventKind::Error)
+        }
+        None => None,
+    }
 }
 
 /// #8699: the egress proxy's own per-launch usage line carries provider
@@ -673,20 +684,14 @@ fn without_transcript(region: &str) -> String {
 /// * a provider line that classifies [`Classification::RateLimited`] — a
 ///   structured `error` event, a raw error body, the harness's own prose —
 ///   makes the rate limit the candidate;
-/// * a **transcript** event (any typed event other than `error`: the model's
-///   text, reasoning, tool call or result — what `is_transcript_event`
-///   recognizes, and whose payload is never read) is a model step that
-///   succeeded after the error, so the candidate is cleared: the harness
-///   recovered, and whatever ends the run later is that thing's outcome. A
-///   tool result may quote a rate-limit banner verbatim (#8521); only the
-///   event's `type` is read;
-/// * a structured `error` event that classifies as something else is the
-///   harness's own statement of a different failure and replaces the
-///   candidate; prose that classifies as nothing (log noise, a blank line)
-///   is no statement and leaves it.
+/// * OpenCode text, reasoning, tool and completed-step events show that the model resumed.
+///   Their payloads may quote any error and are never classified (#8521).
+///   Lifecycle metadata such as `step_start` alone leaves the candidate intact;
+/// * a later explicit failure (error event, raw error body or harness stderr
+///   error) supersedes the candidate. Ordinary log noise leaves it intact.
 ///
-/// Consult it only when the whole-region classification is `RateLimited`: a
-/// credential failure or an exhaustion anywhere still outranks it there. The
+///
+/// Consult it only for an OpenCode launch classified as `RateLimited`. The
 /// in-run watcher (`super::live_watch`) does not use this — a live 429 is
 /// routinely followed by success, which is why it marks `Exhausted` only.
 /// Pure.
@@ -697,11 +702,17 @@ pub fn rate_limit_is_terminal(output: &str) -> bool {
         if is_usage_marker_line(line) {
             continue;
         }
-        let limited = || classify(line, 1) == Some(Classification::RateLimited);
         match event_kind(line) {
-            Some(EventKind::Error) => candidate = limited(),
-            Some(EventKind::Transcript) => candidate = false,
-            None => candidate |= limited(),
+            Some(EventKind::ModelOutput) => candidate = false,
+            Some(EventKind::Metadata) => {}
+            Some(EventKind::Error) => {
+                candidate = classify(line, 1) == Some(Classification::RateLimited)
+            }
+            None => {
+                if let Some(class) = classify(line, 1) {
+                    candidate = class == Classification::RateLimited;
+                }
+            }
         }
     }
     candidate
@@ -1389,6 +1400,7 @@ mod tests {
                 "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n\n# LOOM_EGRESS_USAGE launch=x x-ratelimit-remaining=0\n"
             ),
             format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{structured_429}\n"),
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{{\"type\":\"step_start\"}}"),
             // Recovered once, then refused again and never recovered.
             format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}\n{structured_429}\n"),
         ] {
@@ -1399,7 +1411,16 @@ mod tests {
         for recovered in [
             format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{step}"),
             format!("{structured_429}\n{step}\n{unrelated}"),
+            format!("{structured_429}\n{}", r#"{"type":"step_finish","part":{"reason":"stop"}}"#),
             format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{unrelated}"),
+            format!(
+                "{structured_429}\nError: provider.auth: Provider request failed with HTTP 401"
+            ),
+            format!("{structured_429}\nError: connection reset by peer"),
+            format!(
+                "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}",
+                r#"{"error":{"status":500,"message":"Internal Server Error"}}"#
+            ),
             // The 429 is the agent's, inside a tool result: never the cause.
             format!(
                 "{}\n{step}",

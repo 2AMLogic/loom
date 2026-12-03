@@ -479,6 +479,16 @@ fn a_rate_limit_is_terminal_only_in_the_selected_launch_of_a_failed_run() {
     assert!(!refused.terminal_rate_limit);
 }
 
+#[test]
+fn a_kimi_tool_message_cannot_supply_an_opencode_terminal_refusal() {
+    let tmp = workspace(&["alpha"]);
+    let kimi_launch = launch_line("pool", Some("alpha"), "kimi").replace("opencode", "kimi");
+    let quoted = r#"{"role":"tool","tool_call_id":"c1","content":"HTTP 429 Too Many Requests"}"#;
+    let input = format!("{ANCHOR}\n{kimi_launch}\n{quoted}");
+    let feedback = ingest_launch_log(tmp.path(), &input, ANCHOR, Some(1));
+    assert!(!feedback.is_some_and(|f| f.terminal_rate_limit));
+}
+
 /// #8424 item 3 through the automatic path: the mark is scoped to the model
 /// the launch record names, so the same account stays selectable for another
 /// model class.
