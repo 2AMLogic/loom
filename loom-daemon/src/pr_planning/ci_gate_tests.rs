@@ -1,7 +1,7 @@
 //! #11971: Judge is not served a PR while CI is pending at its head.
-use super::ci_gate::{cached, ci_pending, clear_cache, CI_SCREENED_ROWS};
+use super::ci_gate::{cached, ci_gate, ci_pending, clear_cache, CI_SCREENED_ROWS};
 use super::*;
-use crate::judge_backstop::CI_PAGE;
+use crate::judge_backstop::{CiState, CI_PAGE};
 use chrono::{Duration, TimeZone, Utc};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -132,16 +132,160 @@ fn pending_means_a_young_unconcluded_run_or_status() {
 fn an_answer_is_reused_per_head() {
     let root = Path::new("/nonexistent/ci-gate-cache");
     let mut reads = 0;
-    let mut ask = |sha: &str, answer: bool| {
+    let mut ask = |sha: &str, pending: bool| {
         cached(root, sha, || {
             reads += 1;
-            answer
+            CiGateFacts {
+                state: Some(if pending {
+                    CiState::Young
+                } else {
+                    CiState::Settled
+                }),
+                pending_rows: usize::from(pending),
+                ..CiGateFacts::default()
+            }
         })
     };
-    assert!(ask("a1", true));
-    assert!(ask("a1", false), "the cached answer for the same head");
-    assert!(!ask("b2", false), "a new head is a new read");
+    assert!(ask("a1", true).pending());
+    assert!(ask("a1", false).pending(), "the cached answer for the same head");
+    assert!(!ask("b2", false).pending(), "a new head is a new read");
     assert_eq!(reads, 2);
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_cache_hit_carries_the_original_state_and_counts() {
+    let root = Path::new("/nonexistent/ci-gate-facts-cache");
+    let read = CiGateFacts {
+        state: Some(CiState::Young),
+        settled_red: true,
+        check_runs: 102,
+        statuses: 0,
+        pending_rows: 1,
+        cache_hit: false,
+    };
+    let mut reads = 0;
+    let mut ask = || {
+        cached(root, HEAD, || {
+            reads += 1;
+            read
+        })
+    };
+    assert_eq!(ask(), read, "a miss is the read itself");
+    assert_eq!(
+        ask(),
+        CiGateFacts {
+            cache_hit: true,
+            ..read
+        },
+        "a hit carries the original state and counts"
+    );
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn the_facts_name_what_the_gate_read() {
+    let now = Utc.with_ymd_and_hms(2026, 10, 14, 12, 0, 0).unwrap();
+    let started = (now - Duration::hours(1)).to_rfc3339();
+    let row = |name: &str, status: &str, conclusion: Option<&str>, started: &str| {
+        let job = "https://github.com/o/r/actions/runs/46261570701/job/141612323651";
+        json!({"name": name, "status": status, "conclusion": conclusion, "started_at": started,
+               "html_url": job, "details_url": job})
+    };
+    let page = |rows: Vec<Value>| json!({"total_count": rows.len(), "check_runs": rows});
+    let running = row("tools", "in_progress", None, &started);
+    let failed = row("m5a-fast", "completed", Some("failure"), &started);
+    let green = row("lint", "completed", Some("success"), &started);
+    let facts = |state, settled_red, check_runs, statuses, pending_rows| CiGateFacts {
+        state: Some(state),
+        settled_red,
+        check_runs,
+        statuses,
+        pending_rows,
+        cache_hit: false,
+    };
+
+    let mut fetched = 0;
+    let refused = ci_gate(HEAD, now, |_, path| {
+        fetched += 1;
+        Some(if path.contains("/status?") {
+            no_statuses()
+        } else {
+            page(vec![running.clone(), green.clone()])
+        })
+    });
+    assert_eq!(
+        refused,
+        facts(CiState::Young, false, 2, 0, 1),
+        "young, with no failure to lift it"
+    );
+    assert!(refused.pending());
+    assert_eq!(fetched, 1, "young on the first page: nothing else is read");
+
+    let mut first = vec![running.clone()];
+    first.extend(vec![green.clone(); CI_PAGE - 1]);
+    let first = json!({"total_count": CI_PAGE + 2, "check_runs": first});
+    let second = page(vec![failed, green.clone()]);
+    let mut fetched = Vec::new();
+    let admitted = ci_gate(HEAD, now, |kind, path| {
+        fetched.push((kind, path.to_string()));
+        Some(if path.contains("&page=2") {
+            second.clone()
+        } else if path.contains("/status?") {
+            no_statuses()
+        } else {
+            first.clone()
+        })
+    });
+    assert_eq!(
+        admitted,
+        facts(CiState::Young, true, CI_PAGE + 2, 0, 1),
+        "young, lifted by a failure on the page the pending rule never reached"
+    );
+    assert!(!admitted.pending());
+    assert_eq!(fetched.len(), 2, "each page fetched once: {fetched:?}");
+
+    let status = json!({"state": "pending", "statuses": [
+        {"state": "pending", "created_at": started}, {"state": "success", "created_at": started}]});
+    let by_status = ci_gate(HEAD, now, |_, path| {
+        Some(if path.contains("/status?") {
+            status.clone()
+        } else {
+            page(vec![green.clone()])
+        })
+    });
+    assert_eq!(
+        by_status,
+        facts(CiState::Young, false, 1, 2, 1),
+        "a young legacy status holds the head too"
+    );
+    assert!(by_status.pending());
+
+    let stale = (now - Duration::hours(7)).to_rfc3339();
+    let stuck = ci_gate(HEAD, now, |_, path| {
+        Some(if path.contains("/status?") {
+            no_statuses()
+        } else {
+            page(vec![row("ci", "queued", None, &stale)])
+        })
+    });
+    assert_eq!(stuck, facts(CiState::Stuck, false, 1, 0, 1));
+    assert!(!stuck.pending());
+
+    let unread = ci_gate(HEAD, now, |_, _| None);
+    assert_eq!(unread, CiGateFacts::default(), "no page answered");
+    assert_eq!(unread.state_token(), "unread");
+    assert_eq!(refused.state_token(), "young");
+    assert_eq!(stuck.state_token(), "stuck");
+    let concluded = ci_gate(HEAD, now, |_, path| {
+        Some(if path.contains("/status?") {
+            no_statuses()
+        } else {
+            page(vec![green.clone()])
+        })
+    });
+    assert_eq!(concluded, facts(CiState::Settled, false, 1, 0, 0));
+    assert_eq!(concluded.state_token(), "settled");
 }
 
 /// A fake `gh` serving `n` labeled PRs (heads `HEAD`-derived), whose check
@@ -255,36 +399,57 @@ fn pending_rows_ahead_of_clear_ones_spend_the_read_budget() {
 }
 
 /// The step draw's Judge spawn gate (#15972): the PR's current head is read
-/// once, then the per-head rule — young pending CI names the head, concluded
-/// CI, CI stuck past the cap and an unreadable PR page all answer `None`.
+/// once, then the per-head rule — young pending CI names the head with what
+/// it read (#16728); concluded CI, CI stuck past the cap, an unreadable PR
+/// page and a head whose CI pages do not answer do not.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn a_judge_spawn_reads_its_own_head_for_running_ci() {
     let (dir, gh) = fake_repo(1);
     let root = dir.path();
-    std::fs::write(
-        root.join("pr.json"),
-        serde_json::to_vec(&json!({"number": 1, "head": {"sha": format!("{HEAD}1")}})).unwrap(),
-    )
-    .unwrap();
+    let pr_page =
+        serde_json::to_vec(&json!({"number": 1, "head": {"sha": format!("{HEAD}1")}})).unwrap();
+    std::fs::write(root.join("pr.json"), &pr_page).unwrap();
     let ago = |h: i64| Some((Utc::now() - Duration::hours(h)).to_rfc3339());
-    let head = || {
+    let head = format!("{HEAD}1");
+    let ask = || {
         clear_cache();
         ci_pending_head(root, &gh, 1)
     };
 
     set_checks(root, &runs("in_progress", ago(1)));
-    assert_eq!(head(), Some(format!("{HEAD}1")), "CI running at the head");
+    let reading = ask();
+    assert_eq!(reading.pending_head(), Some(head.as_str()), "CI running at the head");
+    assert_eq!(
+        reading.facts,
+        CiGateFacts {
+            state: Some(CiState::Young),
+            settled_red: false,
+            check_runs: 1,
+            statuses: 0,
+            pending_rows: 1,
+            cache_hit: false,
+        }
+    );
     set_checks(root, &runs("completed", ago(1)));
-    assert_eq!(head(), None, "CI concluded at the same head");
+    assert_eq!(ask().pending_head(), None, "CI concluded at the same head");
     set_checks(root, &runs("queued", ago(7)));
-    assert_eq!(head(), None, "pending past the 6 h cap spawns, as it is drawn");
+    assert_eq!(ask().pending_head(), None, "pending past the 6 h cap spawns, as it is drawn");
 
     std::fs::remove_file(root.join("pr.json")).unwrap();
     set_checks(root, &runs("in_progress", ago(1)));
-    assert_eq!(head(), None, "an unreadable PR page is not pending");
+    assert_eq!(ask(), CiGateReading::default(), "an unreadable PR page is not pending");
+
+    std::fs::write(root.join("pr.json"), &pr_page).unwrap();
+    std::fs::remove_file(root.join("checks.json")).unwrap();
+    std::fs::remove_file(root.join("status.json")).unwrap();
+    let reading = ask();
+    assert_eq!(reading.head.as_deref(), Some(head.as_str()), "the head is retained");
+    assert_eq!(reading.facts.state_token(), "unread", "no CI page answered");
+    assert_eq!(reading.pending_head(), None);
+
     let log = std::fs::read_to_string(root.join("calls.log")).unwrap();
-    assert_eq!(log.matches("pulls/1").count(), 4, "one head read per ask: {log}");
-    assert_eq!(log.matches("check-runs").count(), 3, "CI is read only under a head: {log}");
+    assert_eq!(log.matches("pulls/1").count(), 5, "one head read per ask: {log}");
+    assert_eq!(log.matches("check-runs").count(), 4, "CI is read only under a head: {log}");
 }

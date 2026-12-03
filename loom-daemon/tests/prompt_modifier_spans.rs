@@ -44,6 +44,7 @@ fn a_named_modifier_is_on_all_three_spans_and_in_the_digest() {
         runtime: Some("claude"),
         effort: None,
         role_draw: None,
+        ci_gate: None,
     };
     let dispatch = dispatch_step::span(&step, None, Utc::now());
     assert_eq!(dispatch.attributes[provenance::PROMPT_MODIFIER], "deep");
