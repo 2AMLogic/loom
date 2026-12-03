@@ -800,7 +800,7 @@ fn writer_app_id_follows_the_per_owner_writer_then_the_default() {
 /// `PR_PATH_FILTERS`, and every path-group output falling open to `'true'`.
 /// String shapes only; the GitHub-side expression semantics are not evaluated.
 fn detect_changes_fail_open_violations(w: &Workflow) -> Vec<String> {
-    const GROUPS: [&str; 4] = ["backend", "mcp", "quickstarts", "scripts"];
+    const GROUPS: [&str; 5] = ["backend", "rust", "mcp", "quickstarts", "scripts"];
     let mut bad = Vec::new();
     let Some(job) = w.job("changes") else {
         return vec!["no `changes` job".to_string()];
@@ -854,6 +854,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ steps.filter.outputs.backend || steps.filter-retry.outputs.backend || 'true' }}
+      rust: ${{ steps.filter.outputs.rust || steps.filter-retry.outputs.rust || 'true' }}
       mcp: ${{ steps.filter.outputs.mcp || steps.filter-retry.outputs.mcp || 'true' }}
       quickstarts: ${{ steps.filter.outputs.quickstarts || steps.filter-retry.outputs.quickstarts || 'true' }}
       scripts: ${{  steps.filter.outputs.scripts  ||  steps.filter-retry.outputs.scripts  ||  'true'  }}
