@@ -341,7 +341,10 @@ if [[ "$CURATOR_ROUTE" = release ]]; then
   # that flip writes `unlabeled loom:issue` beside `labeled loom:building` in one call.
   flip=$(gh api "repos/{owner}/{repo}/issues/$N/events" --paginate --jq '.[]
     | select((.event == "labeled" or .event == "unlabeled") and (.label.name == "loom:issue" or .label.name == "loom:building"))
-    | [.event, .label.name, .created_at] | @tsv') || flip=
+    | [.event, .label.name, .created_at] | @tsv') || {
+    flip=
+    echo "#$N label history unreadable, skipped restoring loom:issue" >&2
+  }
   restore=$(printf '%s\n' "$flip" | jq -Rrs '
     [split("\n")[] | select(length > 0) | split("\t") | {event: .[0], label: .[1], at: (.[2] | fromdateiso8601)}] as $e |
     ([$e[] | select(.label == "loom:issue")] | last) as $approval |
@@ -359,12 +362,14 @@ fi
 printf '%s\n' "$CURATOR_ROUTE"
 ```
 
+If the block reports unreadable label history on stderr, include that issue’s diagnostic in the run summary alongside its final route.
+
 - **closed** — delete the live checkpoint and end lease renewal. A Curator that just closed the issue contributes `closed (curator: <reason>)`; a closure discovered on resume is external. Skip steps 3–7.
 - **blocked** — record `blocked (curator parked: <reason>)` for a hold applied by this pass, end renewal and skip steps 3–7.
 - **building** — another Builder already holds the issue and has no completed build checkpoint yet. Leave its claim and checkpoint in place and skip promotion and dispatch for this candidate.
 - **owned** — step 1a's daemon claim for this session replaced `loom:issue` with `loom:building`. The dispatch already approved it, so skip step 3 and dispatch its Builder in step 4.
-- **deferred** or **unreadable** — retain the issue labels, end renewal and skip steps 3–7. Verified deferral clears a stale `curator-done` so a future sweep can retry. A failed read or write preserves the checkpoint; report it.
-- **release** — the Curator deferred an issue step 1a's claim holds. The block already handed the claim back: it removed `loom:building`, restored `loom:issue` only when the dispatch's own flip had removed it (an unreadable history restores nothing), cleared a stale `curator-done` and ran `loom-daemon lease release N` (#12103), which also ends renewal. The issue is back in Curator's queue (`loom:triage`; the Builder's `check-claim` refuses it). Record `deferred (curator: <reason>)` and skip steps 3–7.
+- **deferred** or **unreadable** — end renewal and skip steps 3–7. Deferral clears a stale `curator-done`. Report a failed operation and any preceding changes: on hand-back, a successful checkpoint deletion still stands if the label edit or lease release fails.
+- **release** — the Curator deferred an issue step 1a's claim holds. The block cleared any stale `curator-done` before removing `loom:building`, restored `loom:issue` only when history confirmed the dispatch had removed it, then ran `loom-daemon lease release N` (#12103), which also ends renewal. The issue is back in Curator's queue (`loom:triage`; the Builder's `check-claim` refuses it). Record `deferred (curator: <reason>)` and skip steps 3–7.
 - **resume** — skip approval and use step 4’s checkpoint to locate the existing PR. The Builder may already have replaced `loom:issue` with `loom:building`.
 - **ready** — continue to step 3.
 

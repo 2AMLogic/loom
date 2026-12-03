@@ -230,6 +230,27 @@ fn each_class_maps_to_one_effect() {
             Effect::Cooldown(cfg.refusal_cooldown),
         ),
         (StepRole::Judge, out(OutcomeClass::Refused, "claim_lost"), SLOW, Effect::Redraw),
+        // #13966 / #16599: a launch the provider refused — exhausted, or
+        // rate-limited past recovery — is uncharged however long it ran, and
+        // is never a state refusal (which would feed the refusal streak).
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            SLOW,
+            Effect::Uncharged,
+        ),
         (
             StepRole::Builder,
             out(OutcomeClass::Refused, "open_pr"),
