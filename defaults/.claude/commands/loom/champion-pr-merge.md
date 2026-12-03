@@ -3052,12 +3052,68 @@ echo "Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting
 # a LATEST `ratification-release-respected` marker (the one hold kind whose
 # design is "only a human releases this, then merges by hand"); a ratification
 # hold whose last family marker is `-cleared` was auto-cleared, not listed.
+# #16698: enumerate open `loom:pr` candidates via bounded, paginated REST pages
+# (filtering ordinary issues and blocked/operator/frozen PRs before reading any
+# comments), then read each surviving PR's trusted comments across all comment
+# pages via `loom-daemon forge trusted-comments --fetch N`. Replaces the bulk
+# GraphQL `pr list --json number,comments` query (HTTP 502 on 152+ PRs) and
+# evaluates release markers chronologically on trusted comments only. Any
+# failed candidate or comment page discards the partial list and raises
+# HELD_STRUCTURAL_UNAVAILABLE (#14011).
 RELEASED=""
-if ! RELEASED=$("$GH_READ" pr list --label "loom:pr" --search "-label:loom:blocked -label:loom:operator -label:loom:frozen" --state open --limit 500 --json number,comments \
-  --jq '"<!-- champion:critical-file-hold" as $cf | [.[] | select(any(.comments[].body; startswith("<!-- champion:merge-risk-hold -->")) or ([.comments[].body | select(startswith($cf))] | last // "" | startswith($cf + " -->")) or ([.comments[].body | select(startswith("<!-- champion:ratification-hold") or startswith("<!-- champion:ratification-release-respected"))] | last // "" | startswith("<!-- champion:ratification-release-respected -->")))
-    | "#\(.number)"] | join(" ")'); then
-  HELD_STRUCTURAL_UNAVAILABLE=1   # the released read stalled too (#14011) — "none" below may be an artifact, not a fact
-  RELEASED=""   # never echo a failed read's partial stdout
+RELEASED_OK=1
+RELEASED_CANDIDATES=""
+RELEASED_PAGE=1
+while :; do
+  if ! RELEASED_PAGE_JSON=$("$GH_READ" api "repos/{owner}/{repo}/issues?state=open&labels=loom:pr&per_page=100&page=$RELEASED_PAGE"); then
+    RELEASED_OK=0
+    break
+  fi
+  if ! RELEASED_PAGE_COUNT=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r 'if type == "array" then length else error("expected array") end' 2>/dev/null); then
+    RELEASED_OK=0
+    break
+  fi
+  case "$RELEASED_PAGE_COUNT" in
+    ''|*[!0-9]*) RELEASED_OK=0; break ;;
+  esac
+  if ! RELEASED_PAGE_NUMS=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r '.[] | select(.pull_request != null and (any(.labels[]?.name; . == "loom:blocked" or . == "loom:operator" or . == "loom:frozen") | not)) | .number | select(type == "number" and . == floor)' 2>/dev/null); then
+    RELEASED_OK=0
+    break
+  fi
+  if [ -n "$RELEASED_PAGE_NUMS" ]; then
+    RELEASED_CANDIDATES="${RELEASED_CANDIDATES}${RELEASED_PAGE_NUMS}
+"
+  fi
+  if [ "$RELEASED_PAGE_COUNT" -lt 100 ]; then break; fi
+  RELEASED_PAGE=$((RELEASED_PAGE + 1))
+done
+if [ "$RELEASED_OK" = 1 ]; then
+  RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
+  for RELEASED_PR in $RELEASED_CANDIDATES; do
+    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
+      RELEASED_OK=0
+      break
+    fi
+    if ! RELEASED_MATCH=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r '
+      if type != "array" then error("expected array") else
+        [.[].body // ""] | "<!-- champion:critical-file-hold" as $cf |
+        (any(.[]; startswith("<!-- champion:merge-risk-hold -->"))
+          or ([.[] | select(startswith($cf))] | last // "" | startswith($cf + " -->"))
+          or ([.[] | select(startswith("<!-- champion:ratification-hold") or startswith("<!-- champion:ratification-release-respected"))] | last // "" | startswith("<!-- champion:ratification-release-respected -->")))
+      end' 2>/dev/null); then
+      RELEASED_OK=0
+      break
+    fi
+    case "$RELEASED_MATCH" in
+      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR" ;;
+      false) ;;
+      *)     RELEASED_OK=0; break ;;
+    esac
+  done
+fi
+if [ "$RELEASED_OK" != 1 ]; then
+  HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
+  RELEASED=""   # never echo a failed read's partial list
 fi
 echo "Released holds, not yet merged: ${RELEASED:-none}"
 ```
