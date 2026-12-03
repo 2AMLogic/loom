@@ -1158,6 +1158,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
             head: HEAD.to_string(),
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
+            meta_admitted: None,
         }
     );
 }

@@ -2161,8 +2161,23 @@ the primary clone off the default branch (observed on loom-worker-4,
 2026-11-04) and holds fleet sync with a `wrong-branch` hold (self-heal: #13588).
 Builder and Doctor work in `.loom/worktrees/issue-<N>`.
 
-- **Agent step** = `LOOM_SWEEP_ID` or `LOOM_WORKTREE_PATH` is exported (set by
-  the dispatcher). An operator's interactive session has neither and is untouched.
+- **Agent step** = `LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH` or `LOOM_WORKSPACE` is
+  exported (set by the dispatcher). An operator's plain interactive session has none
+  of the three and is untouched; a tmux/MOM terminal started in the primary
+  checkout exports `LOOM_WORKSPACE`, so it is an agent step and is now guarded
+  (opt out with `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0`). `LOOM_WORKSPACE` joined the pair in #16371:
+  the role runner starts every tick in the workspace's primary checkout
+  (`role_runner/launch.rs`: `current_dir(workspace_root)`) and exports
+  `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME` into it — never
+  `LOOM_SWEEP_ID` or `LOOM_WORKTREE_PATH` — so a ratification reviewer's
+  `git fetch origin pull/N/head:prN && git checkout prN` in the cwd it was
+  given was allowed, and three fleet checkouts stayed parked on PR branches
+  for 17–22 h (#16000, ask 4). Every Loom-spawned session exports
+  `LOOM_WORKSPACE` (sweep dispatch, role-runner tick, tmux/MOM launch, phase
+  run), so the one variable both marks the step and names its workspace.
+  `LOOM_SWEEP_ID` itself was deliberately not exported from the role runner:
+  it is a sweep-identity marker (residue-reaper kill ownership, batch-compute
+  nesting, verdict attribution), not a generic "agent step" flag.
 - **The workspace's primary checkout** (#15483) shares the canonical common Git
   directory of the repository at `LOOM_WORKSPACE` and uses that directory as
   its own Git directory. The dispatcher can set `LOOM_WORKSPACE` to any linked
@@ -2193,7 +2208,10 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   resolved cwd — honouring `cd X &&` and `git -C X` — is that primary checkout:
   `git commit`, `git switch <x>`/`-c`, `git checkout -b|-B <x>`, `--detach`,
   and `git checkout <branch|sha>`. The message names
-  `./.loom/scripts/worktree.sh <issue-number>` and this toggle.
+  `./.loom/scripts/worktree.sh <issue-number>` and this toggle; since #16371
+  it also names the review path — `./.loom/scripts/pr-worktree.sh <PR>`, or
+  `git show` / `git diff` against a fetched ref — because the session a
+  role-runner tick denies is a reviewer's, not a Builder's.
 - **Denied, #14973** (review sessions parking primary checkouts on PR heads):
   `git fetch origin pull/N/head:prN && git checkout prN` and the
   `refs/review/prN` variant — a `git checkout <target>` whose target is no ref
@@ -2366,7 +2384,13 @@ Builder and Doctor work in `.loom/worktrees/issue-<N>`.
   `.loom/config.json`. Default on.
 - Tests: `tests/hooks/test-guard-destructive-primary-checkout.sh`, which
   exports `LOOM_WORKSPACES_PATH` to a scratch file so no case ever reads the
-  operator's real registry.
+  operator's real registry. Its `#16371` block runs the role-runner shape —
+  `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME`, no `LOOM_SWEEP_ID`, no
+  `LOOM_WORKTREE_PATH` — against every denied and allowed shape, and
+  `admitted_spawn_starts_in_the_workspace_marked_by_loom_workspace_alone`
+  (`loom-daemon/src/role_runner/tests.rs`) pins the launch side: a role tick
+  really does start in the workspace root with `LOOM_WORKSPACE` exported and
+  neither older marker.
 
 ### Stash-Stack Scope Guard (`guards.stashScope` / `LOOM_GUARD_STASH_SCOPE`)
 
@@ -2859,7 +2883,7 @@ If any is set and the suite under test asserts guard defaults, re-run it with th
 env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE -u LOOM_ROLE <test-suite-command>
 ```
 
-Three of these are read by the primary-checkout mutation guard (see "Primary-Checkout Mutation Guard" above), not as behaviour overrides: `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step, `LOOM_WORKSPACE` names the workspace (#15483). With a marker ambient the guard denies `git commit` in a primary checkout — which is what a guard suite's fixture repository typically is — so a suite's `git commit -m <prose>` allow-assertions there are denied instead (#15496). With `LOOM_WORKSPACE` ambient, a suite that asserts a commit in a primary checkout is denied during an agent step gets the opposite verdict for a fixture outside the ambient workspace, because only the workspace's own checkout — and, since #15499, a registered root's — is in scope.
+Three of these are read by the primary-checkout mutation guard (see "Primary-Checkout Mutation Guard" above), not as behaviour overrides: `LOOM_SWEEP_ID` and `LOOM_WORKTREE_PATH` mark an agent step, and since #16371 so does `LOOM_WORKSPACE`, which also names the workspace (#15483). With a marker ambient the guard denies `git commit` in a primary checkout — which is what a guard suite's fixture repository typically is — so a suite's `git commit -m <prose>` allow-assertions there are denied instead (#15496). With `LOOM_WORKSPACE` ambient, a suite that asserts a commit in a primary checkout is denied during an agent step gets the opposite verdict for a fixture outside the ambient workspace, because only the workspace's own checkout — and, since #15499, a registered root's — is in scope.
 
 `LOOM_ROLE` is read the same way. The dispatcher exports it into every dispatched child to name the acting role, and the shipped guards key off it: `_wt_readonly_role_active` in `guard-destructive-generic.sh` lets a role with no Write/Edit tool `cp` into the main checkout's well-known `dist/` scratch directory (the #6021 carve-out under "Worktree Isolation Guard Opt-Out" above), and the per-role tool restriction ("Per-role tool restriction (#8256)" above) consults that role's tool policy for every command. A suite that asserts the *factory-default* verdict for either — e.g. `test-guard-destructive-write-confinement.sh` asserting that the `dist/` write is denied with no `LOOM_ROLE` set — gets the opposite verdict under an ambient `LOOM_ROLE=judge`. Loom's own `tests/hooks` harness unsets `LOOM_WORKSPACE` and `LOOM_ROLE` for these reasons, along with every other variable in the command above; run another repo's guard suite with the whole set stripped before trusting a failure.
 

@@ -5357,7 +5357,10 @@ primary_checkout_document_only() {
 # Decode words once while their quotes are available. Consecutive literal
 # assignments in a simple command list can establish the next command's target.
 resolve_primary_mutations() {
-    printf '%s' "$1" | awk -v startcwd="$2" -v home="$HOME" -v shell_words="$(compgen -A keyword -b)" \
+    # #16475: the newline-separated keyword/builtin list travels in the
+    # environment, not `-v` -- BSD awk (macOS) rejects a newline in a `-v` value.
+    printf '%s' "$1" | PCM_SHELL_WORDS="$(compgen -A keyword -b)" \
+        awk -v startcwd="$2" -v home="$HOME" \
         "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_MASKWS_AWK""$_CMDPREFIX_AWK"'
     # ---- command substitutions (#15505); see the header above ----
     #
@@ -6044,6 +6047,7 @@ resolve_primary_mutations() {
         simple_list = 1; next_op = ";"
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
+        shell_words = ENVIRON["PCM_SHELL_WORDS"]
         PCM_MAXD = 8
         TCTX = startcwd     # the context of the command text itself
         PCM_LCTX = startcwd # the context at the start of the current list
@@ -13696,9 +13700,20 @@ primary_checkout_registry_protected() {
 # commit or branch switch in the primary clone parks it off the default branch
 # (rjwalters/repo, loom-worker-4, 2026-11-04) and holds fleet sync.
 #
-# Agent step = LOOM_SWEEP_ID or LOOM_WORKTREE_PATH is exported (the dispatcher
-# sets them; an operator's interactive session has neither, so is untouched).
-# Deny, not ask: headless fleet runs have nobody to answer an ask.
+# Agent step = LOOM_SWEEP_ID, LOOM_WORKTREE_PATH or LOOM_WORKSPACE is exported
+# (the dispatcher sets them; an operator's interactive session has none, so is
+# untouched). Deny, not ask: headless fleet runs have nobody to answer an ask.
+#
+# LOOM_WORKSPACE is a marker too (#16371): the role runner starts every tick in
+# the workspace's primary checkout (role_runner/launch.rs:
+# current_dir(workspace_root)) and exports LOOM_WORKSPACE, LOOM_ROLE and
+# LOOM_RUNTIME into it — never LOOM_SWEEP_ID or LOOM_WORKTREE_PATH — so a
+# ratification reviewer that fetched a PR head and ran `git checkout prN` in
+# the cwd it was given was allowed, and three chip checkouts stayed parked on
+# PR branches for 17–22 h. Every Loom-spawned session exports LOOM_WORKSPACE
+# (sweep dispatch, role-runner tick, tmux/MOM launch, phase run); it is also
+# the scope variable below, so one variable both marks the step and names its
+# workspace.
 #
 # The workspace is the repository LOOM_WORKSPACE names (the dispatcher exports
 # it into the step's session). Its primary checkout uses the common Git
@@ -13760,7 +13775,7 @@ primary_checkout_registry_protected() {
 # the #14973 catch-all (a false deny).
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
 # =============================================================================
-if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
+if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
    && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
@@ -13858,7 +13873,7 @@ if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}" ]] \
                 fi ;;
         esac
         if [[ "$_pcm_deny" == true ]]; then
-            deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
+            deny "Blocked: $COMMAND ($_pcm_cmd in the PRIMARY checkout $_pcm_top during an agent step — this moves the workspace off the default branch or commits onto it, which holds fleet sync (wrong-branch). Builder/Doctor work happens in a worktree: run './.loom/scripts/worktree.sh <issue-number>' and work in .loom/worktrees/issue-<N>. To read a PR's tree use './.loom/scripts/pr-worktree.sh <PR>' or git show / git diff against a fetched ref. Switching back to main/master and file restores ('git checkout -- <path>') remain allowed. To opt out repo-wide set guards.primaryCheckoutMutation:false in .loom/config.json, or export LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 in the agent's OWN environment before the session — an inline prefix does not reach this hook, which runs as a separate process)" "primary-checkout-mutation:$_pcm_sub"  # scan-reads: COMMAND_NO_COMMENT
         fi
     done < <(resolve_primary_mutations "$COMMAND_NO_COMMENT" "$CWD")
 fi
