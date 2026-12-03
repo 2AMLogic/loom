@@ -593,8 +593,8 @@ pub fn record_listing(ledger: &DemandLedger, root: &Path, label: &str, rows: &[R
 /// Counts `root`'s open `loom:pr` rows. `Err` records nothing.
 pub type DemandProbe = Arc<dyn Fn(&Path) -> Result<usize, String> + Send + Sync>;
 
-/// The production merge-debt probe: one ETag-cached `loom:pr` listing (a free
-/// `304` when nothing changed), under caller [`DEMAND_CALLER`]. Operator-held
+/// The production merge-debt probe: all ETag-cached pages of `loom:pr`,
+/// under caller [`DEMAND_CALLER`]. Operator-held
 /// PRs are not counted ([`count_axis_rows`]).
 #[must_use]
 pub fn forge_merge_probe() -> DemandProbe {
@@ -603,7 +603,7 @@ pub fn forge_merge_probe() -> DemandProbe {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map_or_else(|| PathBuf::from(crate::gh_invocation::gh_bin()), PathBuf::from);
-        let listed = crate::forge_listing::list_issues_cached_as(
+        let listed = crate::forge_listing::list_issues_cached_all_as(
             DEMAND_CALLER,
             &gh_bin,
             Some(root),

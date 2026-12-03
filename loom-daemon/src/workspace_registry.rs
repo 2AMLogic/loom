@@ -223,6 +223,20 @@ impl WorkspaceRegistry {
         Self::load(&default_registry_path()?)
     }
 
+    /// Load from the default registry path ([`default_registry_path`]). On failure,
+    /// warn on the caller's `module_path!()` target and return an empty registry.
+    /// `caller` is the loop name shown in the warning.
+    #[must_use]
+    pub fn load_default_or_warn(caller: &str, log_target: &str) -> Self {
+        Self::load_default().unwrap_or_else(|e| {
+            log::warn!(
+                target: log_target,
+                "{caller}: could not load workspace registry ({e}); using fallback"
+            );
+            Self::default()
+        })
+    }
+
     /// Persist the registry to `path` atomically ([`crate::fs_util::write_atomic`])
     /// so a concurrent reader never observes a half-written file.
     /// Creates the parent directory if needed.
@@ -391,6 +405,29 @@ impl WorkspaceRegistry {
         } else {
             self.roots()
         }
+    }
+
+    /// Load the default workspace registry and resolve its
+    /// [`effective_roots`](Self::effective_roots) against `cwd_fallback`,
+    /// silently falling back to an empty registry (yielding `[cwd_fallback]`)
+    /// on load failure.
+    #[must_use]
+    pub fn load_effective_roots(cwd_fallback: &Path) -> Vec<PathBuf> {
+        Self::load_default()
+            .unwrap_or_default()
+            .effective_roots(cwd_fallback)
+    }
+
+    /// Load the default workspace registry via
+    /// [`load_default_or_warn`](Self::load_default_or_warn) and resolve its
+    /// [`effective_roots`](Self::effective_roots) against `cwd_fallback`.
+    #[must_use]
+    pub fn load_effective_roots_or_warn(
+        caller: &str,
+        log_target: &str,
+        cwd_fallback: &Path,
+    ) -> Vec<PathBuf> {
+        Self::load_default_or_warn(caller, log_target).effective_roots(cwd_fallback)
     }
 
     /// Resolve the default target workspace for an **explicit-param-absent**
@@ -1186,5 +1223,194 @@ mod tests {
         let mut warned = HashSet::new();
         assert!(filter_missing_roots(vec![], &mut warned).is_empty());
         assert!(warned.is_empty());
+    }
+
+    // ===================================================================
+    // Convenience loaders: load_default_or_warn / load_effective_roots*
+    // ===================================================================
+
+    /// RAII guard for `REGISTRY_PATH_ENV` so the env var is always restored
+    /// even if an assertion panics. Callers must hold `#[serial_test::serial]`.
+    struct RegistryPathGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl RegistryPathGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os(REGISTRY_PATH_ENV);
+            std::env::set_var(REGISTRY_PATH_ENV, path);
+            Self { prev }
+        }
+    }
+
+    impl Drop for RegistryPathGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(REGISTRY_PATH_ENV, v),
+                None => std::env::remove_var(REGISTRY_PATH_ENV),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_effective_roots_returns_registered_roots() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let path = dir.path().join("workspaces.json");
+
+        let mut reg = WorkspaceRegistry::default();
+        reg.add(&a, None).unwrap();
+        reg.add(&b, None).unwrap();
+        reg.save(&path).unwrap();
+
+        let _guard = RegistryPathGuard::set(&path);
+        let fallback = dir.path().join("unused-fallback");
+        let roots = WorkspaceRegistry::load_effective_roots(&fallback);
+        assert_eq!(
+            roots,
+            vec![
+                std::fs::canonicalize(&a).unwrap(),
+                std::fs::canonicalize(&b).unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_effective_roots_empty_or_missing_falls_back_to_cwd() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing-workspaces.json");
+        let fallback = dir.path().join("fallback-cwd");
+
+        let _guard = RegistryPathGuard::set(&missing);
+        assert_eq!(WorkspaceRegistry::load_effective_roots(&fallback), vec![fallback.clone()]);
+
+        let empty = dir.path().join("empty-workspaces.json");
+        WorkspaceRegistry::default().save(&empty).unwrap();
+        let _guard2 = RegistryPathGuard::set(&empty);
+        assert_eq!(WorkspaceRegistry::load_effective_roots(&fallback), vec![fallback]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_effective_roots_corrupt_registry_falls_back_silently() {
+        let dir = tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt-workspaces.json");
+        std::fs::write(&corrupt, "{ not valid json").unwrap();
+        let fallback = dir.path().join("fallback-cwd");
+
+        let _guard = RegistryPathGuard::set(&corrupt);
+        let mut roots = Vec::new();
+        let logs = crate::test_log_capture::capture_logs(|| {
+            roots = WorkspaceRegistry::load_effective_roots(&fallback);
+        });
+        assert_eq!(roots, vec![fallback]);
+        assert!(
+            logs.iter().all(|(lvl, _)| *lvl != log::Level::Warn),
+            "silent helper must not emit warnings, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_effective_roots_or_warn_registered_and_empty_emit_no_warning() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let path = dir.path().join("workspaces.json");
+        let fallback = dir.path().join("fallback-cwd");
+
+        // Empty (missing file) falls back with no warning.
+        let _guard = RegistryPathGuard::set(&path);
+        let mut roots = Vec::new();
+        let logs = crate::test_log_capture::capture_logs(|| {
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "test_caller",
+                module_path!(),
+                &fallback,
+            );
+        });
+        assert_eq!(roots, vec![fallback.clone()]);
+        assert!(logs.is_empty(), "missing registry must not warn, got: {logs:?}");
+
+        // Registered roots resolve with no warning.
+        let mut reg = WorkspaceRegistry::default();
+        reg.add(&a, None).unwrap();
+        reg.save(&path).unwrap();
+        let logs = crate::test_log_capture::capture_logs(|| {
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "test_caller",
+                module_path!(),
+                &fallback,
+            );
+        });
+        assert_eq!(roots, vec![std::fs::canonicalize(&a).unwrap()]);
+        assert!(logs.is_empty(), "valid registry must not warn, got: {logs:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_effective_roots_or_warn_corrupt_registry_warns_and_falls_back() {
+        let dir = tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt-workspaces.json");
+        std::fs::write(&corrupt, "{ not valid json").unwrap();
+        let fallback = dir.path().join("fallback-cwd");
+
+        let _guard = RegistryPathGuard::set(&corrupt);
+        let mut roots = Vec::new();
+        let logs = crate::test_log_capture::capture_logs_with_targets(|| {
+            roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "my_loop",
+                module_path!(),
+                &fallback,
+            );
+        });
+        assert_eq!(roots, vec![fallback]);
+        let [(level, target, message)] = logs.as_slice() else {
+            panic!("expected one registry warning, got: {logs:?}");
+        };
+        assert_eq!(*level, log::Level::Warn);
+        assert_eq!(target, module_path!());
+        assert!(message.starts_with("my_loop: could not load workspace registry ("));
+        assert!(message.ends_with("); using fallback"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_default_or_warn_returns_registry_and_warns_on_corrupt() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let path = dir.path().join("workspaces.json");
+
+        let mut reg = WorkspaceRegistry::default();
+        reg.add_with_weight(&a, None, 7).unwrap();
+        reg.save(&path).unwrap();
+
+        let _guard = RegistryPathGuard::set(&path);
+        let mut loaded = WorkspaceRegistry::default();
+        let logs = crate::test_log_capture::capture_logs(|| {
+            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
+        });
+        assert_eq!(loaded.weight_of(&std::fs::canonicalize(&a).unwrap()), 7);
+        assert!(logs.is_empty(), "valid registry must not warn, got: {logs:?}");
+
+        std::fs::write(&path, "corrupt").unwrap();
+        let logs = crate::test_log_capture::capture_logs(|| {
+            loaded = WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
+        });
+        assert!(loaded.workspaces.is_empty());
+        assert!(
+            logs.iter().any(|(lvl, msg)| {
+                *lvl == log::Level::Warn
+                    && msg.starts_with("epic_supervisor: could not load workspace registry (")
+                    && msg.ends_with("); using fallback")
+            }),
+            "expected warning on corrupt registry, got: {logs:?}"
+        );
     }
 }
