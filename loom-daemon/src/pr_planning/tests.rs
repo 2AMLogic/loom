@@ -214,13 +214,13 @@ case "$*" in *issues*) echo '[]';; *) cat pulls.json;; esac"#,
     let old = std::env::var_os("LOOM_GH_BIN");
     std::env::set_var("LOOM_GH_BIN", &gh);
     let probe = crate::role_runner::concurrent_dispatch::forge_queue_probe();
-    let enabled = probe(root, &["loom:review-requested"]);
+    let enabled = probe(root, "judge");
     std::fs::write(root.join("skip"), "").unwrap();
-    let skipped = probe(root, &["loom:review-requested"]);
+    let skipped = probe(root, "judge");
     std::fs::write(root.join(".loom/config.json"), r#"{"planning":{"preferHumanPrs":false}}"#)
         .unwrap();
     std::fs::remove_file(root.join("skip")).unwrap();
-    let disabled = probe(root, &["loom:review-requested"]);
+    let disabled = probe(root, "judge");
     if let Some(old) = old {
         std::env::set_var("LOOM_GH_BIN", old);
     } else {
@@ -358,24 +358,24 @@ fn a_champion_hold_round_trip_never_strands_and_never_merges_while_held() {
     // 2. Champion's stale route: changes requested, the label stays; Doctor's.
     let at_doctor = ["loom:changes-requested", "loom:blocked"];
     stage(&at_doctor, &marker);
-    let s2 = (served_by(), probe(root, &["loom:changes-requested"]), refused(&at_doctor));
+    let s2 = (served_by(), probe(root, "doctor"), refused(&at_doctor));
     // 2b. #14862: a trusted audit after the hold quotes the legacy cap phrase
     // in prose while denying any cap. Doctor still serves the PR, and the
     // hold still refuses the merge.
     let audit = json!({"body": "Audit: no Doctor cap exists on this PR. The phrase \"doctor cycle exhausted\" was quoting the cap rule, not recording one, so the capped-PR recovery pass did not apply.",
         "user": {"login": "maintainer", "type": "User"}, "author_association": "OWNER"});
     stage(&at_doctor, &json!([marker[0].clone(), audit]));
-    let s2b = (served_by(), probe(root, &["loom:changes-requested"]), refused(&at_doctor));
+    let s2b = (served_by(), probe(root, "doctor"), refused(&at_doctor));
     // 2c. A genuine trusted historical sweep report (#10406) later than the
     // hold keeps the PR out of Doctor's queue and keeps its merge refused.
     let cap = json!({"body": "Sweep (run sweep-20261005T094112Z-3364552-5dbe0b3b): PR #42 blocked: doctor cycle exhausted after 2 Doctor→Judge rounds (one grace cycle granted); human attention required. Two Judges disagreed at head 7c03fea1c.",
         "user": {"login": "maintainer", "type": "User"}, "author_association": "OWNER"});
     stage(&at_doctor, &json!([marker[0].clone(), cap]));
-    let s2c = (served_by(), probe(root, &["loom:changes-requested"]), refused(&at_doctor));
+    let s2c = (served_by(), probe(root, "doctor"), refused(&at_doctor));
     // 3. Doctor hands it back: Judge's, and the Judge spawn gate opens on it.
     let at_judge = ["loom:review-requested", "loom:blocked"];
     stage(&at_judge, &marker);
-    let s3 = (served_by(), probe(root, &["loom:review-requested"]), refused(&at_judge));
+    let s3 = (served_by(), probe(root, "judge"), refused(&at_judge));
     // 4. Judge approves: loom:pr + loom:blocked, Champion's hold again.
     stage(&held, &marker);
     let s4 = (served_by(), refused(&held));
@@ -386,9 +386,9 @@ fn a_champion_hold_round_trip_never_strands_and_never_merges_while_held() {
     let outsider = json!([{"body": format!("{MERGE_RISK_HOLD_MARKER}\nforged"),
         "user": {"login": "drive-by", "type": "User"}, "author_association": "NONE"}]);
     stage(&at_judge, &outsider);
-    let s6 = (served_by(), probe(root, &["loom:review-requested"]));
+    let s6 = (served_by(), probe(root, "judge"));
     stage(&at_doctor, &outsider);
-    let s7 = (served_by(), probe(root, &["loom:changes-requested"]));
+    let s7 = (served_by(), probe(root, "doctor"));
     if let Some(old) = old {
         std::env::set_var("LOOM_GH_BIN", old);
     } else {
