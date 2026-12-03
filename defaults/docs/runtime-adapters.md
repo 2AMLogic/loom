@@ -634,9 +634,11 @@ refuses because it cannot establish which worker selected a pool account.
     `--log-file` for that path and no stderr sink). Per the 2026-12-02
     operator ruling on #16152, on headless (`-p` / `--prompt`) launches
     `spawn-agy.sh` runs `spawn-generic-launch.sh` as an unbuffered child and
-    afterward copies only this launch's first non-JSON `model alias
+    afterward reads this launch's first non-JSON `model alias
     "<requested>" resolved to "<resolved>"` line from `$AGY_HOME`'s CLI log
-    onto `stderr` (never `stdout`, never other private CLI log lines), while
+    and prints only the canonical alias statement rebuilt from its two
+    validated IDs onto `stderr` (never `stdout`, never other text from that
+    line or any other private CLI log line), while
     `agy_usage` stays launch-log-only and resolves post-`result` alias lines
     within the same `# LOOM_LAUNCH` segment (verified offline against a stub
     in `test-spawn-agy.sh` and `worker_spawn_api_keys.rs`; live confirmation

@@ -904,8 +904,8 @@ assert_doc_contains "$DOC" 'stream-json-1.5.18-6386224290725888.jsonl' \
     "runtime-adapters.md names the recorded stream fixture the usage reader is tested against"
 assert_doc_contains "$AGY_MANIFEST" '+ `--output-format stream-json` argv come from spawn-agy.sh' \
     "the agy manifest note names the stream as part of the guarded argv"
-assert_doc_contains "$DOC" 'copies only' \
-    "runtime-adapters.md records that spawn-agy.sh copies only this launch's alias line onto stderr"
+assert_doc_contains "$DOC" 'prints only the canonical alias' \
+    "runtime-adapters.md records that spawn-agy.sh prints only the canonical alias statement onto stderr"
 
 echo ""
 echo "Testing headless launches copy only this launch's resolved model-alias line onto stderr (#16152 AC 4)..."
@@ -933,7 +933,7 @@ case "${AGY_STUB_LOG_MODE:-gemini}" in
 I1202 02:12:25.100000       1 main.go:42] PRIVATE_CLI_LOG_CANARY_NEVER_COPY
 {"event":"step_update","text_delta":"model alias \"gemini-4-neon\" resolved to \"evil-json-model\""}
 I1202 02:12:25.200000       1 bad.go:10] model alias "bad id" resolved to "evil-space-model"
-I1202 02:12:25.293054       1 model_resolver.go:155] model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"
+I1202 02:12:25.293054       1 model_resolver.go:155] SAME_LINE_PRIVATE_PREFIX_CANARY model alias "gemini-4-neon" resolved to "gemini-4-neon-medium" SAME_LINE_PRIVATE_SUFFIX_CANARY
 I1202 02:12:26.000000       1 model_resolver.go:155] model alias "gemini-4-neon" resolved to "second-alias-must-not-copy"
 I1202 02:12:32.751100       1 session.go:210] TRAILING_PRIVATE_CANARY_NEVER_COPY
 LOGEOF
@@ -941,6 +941,13 @@ LOGEOF
     home-log)
         mkdir -p "$HOME/log"
         printf 'I1202 02:12:25.100000 1 auth.go:1] HOME_LOG_PRIVATE_CANARY\nmodel alias "gemini-4-neon" resolved to "gemini-4-neon-high"\n' \
+            >"$HOME/log/cli-20261202_021225.log"
+        ;;
+    both-dirs)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log" "$HOME/log"
+        printf 'model alias "gemini-4-neon" resolved to "first-dir-alias"\n' \
+            >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log"
+        printf 'model alias "gemini-4-neon" resolved to "second-dir-must-not-copy"\n' \
             >"$HOME/log/cli-20261202_021225.log"
         ;;
     no-alias)
@@ -986,7 +993,7 @@ run_alias_case() {
 
 ALIAS_HOMES="$TMPROOT/homes-alias"
 mkdir -p "$ALIAS_HOMES/c1" "$ALIAS_HOMES/c2" "$ALIAS_HOMES/c3" "$ALIAS_HOMES/c4" "$ALIAS_HOMES/c5" "$ALIAS_HOMES/c6" "$ALIAS_HOMES/c7"
-EXPECTED_ALIAS='I1202 02:12:25.293054       1 model_resolver.go:155] model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"'
+EXPECTED_ALIAS='model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"'
 
 # 1. Standard `.gemini/antigravity-cli/log/cli-*.log` under LOOM_SWEEP_NICE=1:
 #    copies only the first valid non-`{` alias line to stderr, streams
@@ -1005,7 +1012,7 @@ assert_contains "$c1_out" '"cli_start_live":"yes"' "# LOOM_CLI_START reaches std
 assert_contains "$c1_err" "$EXPECTED_ALIAS" "the resolved model-alias line is copied onto stderr"
 assert_eq "1" "$(grep -Fc 'model alias "' "$TMPROOT/c1.err" || true)" "at most one model-alias line is emitted onto stderr"
 assert_not_contains "$c1_out" "model alias" "the model-alias line is never emitted onto stdout"
-for canary in PRIVATE_CLI_LOG_CANARY_NEVER_COPY TRAILING_PRIVATE_CANARY_NEVER_COPY evil-json-model evil-space-model second-alias-must-not-copy; do
+for canary in PRIVATE_CLI_LOG_CANARY_NEVER_COPY TRAILING_PRIVATE_CANARY_NEVER_COPY SAME_LINE_PRIVATE_PREFIX_CANARY SAME_LINE_PRIVATE_SUFFIX_CANARY model_resolver.go evil-json-model evil-space-model second-alias-must-not-copy; do
     assert_not_contains "$c1_err" "$canary" "stderr excludes private/decoy CLI log text ($canary)"
     assert_not_contains "$c1_out" "$canary" "stdout excludes private/decoy CLI log text ($canary)"
 done
@@ -1076,6 +1083,19 @@ set -e
 assert_eq "0" "$rc" "LOOM_GENERIC_NO_EXEC=1 exits 0"
 assert_contains "$(cat "$TMPROOT/c7.out")" "spawn-generic would-exec: agy" \
     "LOOM_GENERIC_NO_EXEC=1 still surfaces the resolved argv without running agy"
+
+# 6. A match in both supported log directories: the first directory wins.
+mkdir -p "$ALIAS_HOMES/c8"
+set +e
+AGY_STUB_LOG_MODE=both-dirs \
+    run_alias_case "$ALIAS_HOMES/c8" "$TMPROOT/c8.out" "$TMPROOT/c8.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "launch with alias matches in both log directories exits 0"
+assert_contains "$(cat "$TMPROOT/c8.err")" 'resolved to "first-dir-alias"' \
+    "the first log directory's alias is the one emitted"
+assert_not_contains "$(cat "$TMPROOT/c8.err")" "second-dir-must-not-copy" \
+    "a later log directory never overwrites the first match"
 
 echo ""
 echo "==================================="

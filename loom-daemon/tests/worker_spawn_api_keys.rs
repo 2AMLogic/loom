@@ -1291,7 +1291,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
 
         let private_before = "private-cli-canary-before-must-not-leave-home";
         let private_after = "private-cli-canary-after-must-not-leave-home";
-        let alias_line = "I1202 02:12:25.293054       1 model_resolver.go:155] model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-medium\"";
+        let same_line_before = "same-line-canary-before-must-not-leave-home";
+        let same_line_after = "same-line-canary-after-must-not-leave-home";
+        let alias_line = "model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-medium\"";
+        let cli_log_line = format!(
+            "I1202 02:12:25.293054       1 model_resolver.go:155] {same_line_before} {alias_line} {same_line_after}"
+        );
         std::fs::write(
             w.bin.path().join("agy"),
             format!(
@@ -1300,7 +1305,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                  mkdir -p \"$HOME/.gemini/antigravity-cli/log\"\n\
                  cat >\"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log\" <<'EOF'\n\
                  I1202 02:12:25.100000       1 auth.go:12] {private_before}\n\
-                 {alias_line}\n\
+                 {cli_log_line}\n\
                  I1202 02:12:32.900000       1 main.go:99] {private_after}\n\
                  EOF\n\
                  cat \"$AGY_STREAM_FIXTURE\"\n"
@@ -1335,6 +1340,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         let terminal_pos = log_text
             .find("# LOOM_TERMINAL_RESULT ")
             .expect("launch log must contain the terminal result marker");
+        for canary in [same_line_before, same_line_after, "model_resolver.go"] {
+            assert!(
+                !log_text.contains(canary),
+                "same-line private CLI log text {canary} leaked into the launch log:\n{log_text}"
+            );
+        }
         let alias_pos = log_text
             .find(alias_line)
             .expect("launch log must contain the copied alias line");

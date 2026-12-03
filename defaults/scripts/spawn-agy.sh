@@ -609,8 +609,10 @@ _agy_is_model_id() {
 
 # _agy_emit_resolved_model_alias -- inspect only this launch's private CLI log
 # under $AGY_HOME and copy at most the first non-`{` line matching
-# `model alias "<id>" resolved to "<id>"` onto stderr (never stdout, never
-# other private log lines; issue #16152, operator ruling 2026-12-02). Guarded
+# `model alias "<id>" resolved to "<id>"`, and print only the canonical alias
+# statement rebuilt from the two validated IDs onto stderr -- never the log
+# line itself, so private text before/after the alias on that line is dropped
+# (never stdout; issue #16152, operator ruling 2026-12-02). Guarded
 # end to end because the caller invokes it under `|| true`.
 _agy_emit_resolved_model_alias() {
     local log_dir log_file line trimmed rest req res found=""
@@ -629,8 +631,8 @@ _agy_emit_resolved_model_alias() {
                 [[ "$rest" == *'"'* ]] || continue
                 res="${rest%%\"*}"
                 if _agy_is_model_id "$req" && _agy_is_model_id "$res"; then
-                    found="$line"
-                    break 2
+                    found="model alias \"$req\" resolved to \"$res\""
+                    break 3
                 fi
             done <"$log_file" 2>/dev/null || continue
         done
