@@ -11633,7 +11633,15 @@ configured; when its limit resets, the next spawn returns to it:
   selection-time fallback. The issue-sweep path's insta-crash quarantine
   tally already exempts these banners (`account-exhaustion` re-attribution,
   #4122/#4501); a kill is still counted by the PR-less retry bound, unlike a step's uncharged
-  `provider_exhausted` end.
+  `provider_exhausted` end. A native (OpenCode) launch that **ended** on a
+  provider rate limit — the captured Z.ai `1302`, #16599 — is the same
+  uncharged refusal under its own token, `rate_limited`: the ledger records
+  `refused`/`rate_limited`, the captain release `rate_limited` ends the row
+  with no hold, the lease reap writes no no-verdict record, and the role
+  attempt and the `loom.sweep` close say `step-rate-limited` / `rate-limited`.
+  It counts whether the limit came before any model step or after useful
+  work; a 429 the harness retried **past** is not the run's outcome and never
+  takes one. No step-down applies to it.
 
 `roles` restricts the dispatched subset (an explicit empty array runs none;
 unknown names are ignored with a warning). **It is an allowlist, not an
