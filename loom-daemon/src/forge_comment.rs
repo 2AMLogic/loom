@@ -721,18 +721,6 @@ fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
     let gh = crate::forge_cmd::gh_bin();
     let current = gh_api_get(gh.as_str(), &format!("repos/{nwo}/issues/{number}"))
         .map_err(anyhow::Error::msg)?;
-    // #16653: `create-pr.sh` / `create-issue.sh` call `--patch-created` right
-    // after creating the object; once confirmed on the forge, record it on the
-    // attempt span (deduplicated with `forge create-issue`).
-    {
-        use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput};
-        let output = if is_pr {
-            ForgeOutput::PrOpened(number)
-        } else {
-            ForgeOutput::IssueCreated(number)
-        };
-        forge_output::record_ambient(&output);
-    }
     let body = serde_json::from_str::<serde_json::Value>(current.trim())
         .map_err(|e| anyhow::anyhow!("could not parse the created object's JSON: {e}"))?["body"]
         .as_str()
@@ -743,6 +731,18 @@ fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
         // Already carries the marker: nothing to do, and re-POSTing an
         // unchanged body would burn the PATCH for nothing.
         return Ok(());
+    }
+    // #16653: `create-pr.sh` / `create-issue.sh` call `--patch-created` right
+    // after creating the object, so a body still lacking the footer is the
+    // fresh creation; an already-footered object (a retry, or another
+    // attempt's) is not credited to this attempt.
+    {
+        use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput};
+        forge_output::record_ambient(&if is_pr {
+            ForgeOutput::PrOpened(number)
+        } else {
+            ForgeOutput::IssueCreated(number)
+        });
     }
     gh_api_patch(
         gh.as_str(),

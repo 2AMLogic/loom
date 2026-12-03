@@ -135,7 +135,12 @@ impl PostMergeCleanupArgs {
                 std::process::exit(NEED_EXIT);
             }
             Outcome::Done { records, cd } => {
-                if let Ok(pr) = inputs.pr_number.trim().parse::<u64>() {
+                // Only `--merged-at` (the forge's own merge instant, passed by
+                // `merge-pr.sh` after it verified the merge) proves this call
+                // follows a merge; a bare cleanup run claims nothing (#16653).
+                if let (Some(_), Ok(pr)) =
+                    (inputs.merged_at.as_ref(), inputs.pr_number.trim().parse::<u64>())
+                {
                     crate::telemetry::trace::journal::forge_output::record_ambient(
                         &crate::telemetry::trace::journal::forge_output::ForgeOutput::Merged(pr),
                     );

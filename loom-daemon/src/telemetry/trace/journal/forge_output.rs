@@ -366,95 +366,153 @@ pub fn parse_created_number(entity: &str, stdout: &str) -> Option<u64> {
     })
 }
 
-/// Parse a `loom-tools forge issue|pr <args…>` passthrough write into a typed
-/// [`ForgeOutput`], given the entity (`"issue"` or `"pr"`), its trailing args,
-/// and optional captured stdout (for `create`).
+/// Parse a `loom-tools forge issue|pr <args…>` passthrough write into the
+/// first typed [`ForgeOutput`] it produced (numeric selectors only; see
+/// [`parse_passthrough_outputs`] for every confirmed target).
 #[must_use]
 pub fn parse_passthrough_output(
     entity: &str,
     args: &[String],
     stdout: Option<&str>,
 ) -> Option<ForgeOutput> {
-    let op = args.first()?.as_str();
+    parse_passthrough_outputs(entity, args, stdout, &|_| None)
+        .into_iter()
+        .next()
+}
+
+/// Parse a successful `gh issue|pr <op> …` passthrough write into one
+/// [`ForgeOutput`] per confirmed target. `resolve_pr` maps a non-numeric PR
+/// selector (a branch name, or `""` for the current branch) to its number.
+#[must_use]
+pub fn parse_passthrough_outputs(
+    entity: &str,
+    args: &[String],
+    stdout: Option<&str>,
+    resolve_pr: &dyn Fn(&str) -> Option<u64>,
+) -> Vec<ForgeOutput> {
+    let Some(op) = args.first().map(String::as_str) else {
+        return Vec::new();
+    };
     let rest = &args[1..];
-    match (entity, op) {
-        ("issue", "create") => {
-            parse_created_number("issue", stdout?).map(ForgeOutput::IssueCreated)
+    let targets = |rest: &[String]| -> Vec<u64> {
+        let positionals = positional_args(rest);
+        if entity == "pr" {
+            // One optional selector: number/URL, else a branch (or none =
+            // the current branch) resolved through the forge.
+            let numeric = positionals.first().and_then(|a| parse_item_selector(a));
+            return numeric
+                .or_else(|| resolve_pr(positionals.first().map_or("", String::as_str)))
+                .into_iter()
+                .collect();
         }
-        ("pr", "create") => parse_created_number("pr", stdout?).map(ForgeOutput::PrOpened),
+        let mut seen = Vec::new();
+        for n in positionals.iter().filter_map(|a| parse_item_selector(a)) {
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+        seen
+    };
+    match (entity, op) {
+        ("issue", "create") => stdout
+            .and_then(|o| parse_created_number("issue", o))
+            .map(ForgeOutput::IssueCreated)
+            .into_iter()
+            .collect(),
+        ("pr", "create") => stdout
+            .and_then(|o| parse_created_number("pr", o))
+            .map(ForgeOutput::PrOpened)
+            .into_iter()
+            .collect(),
         ("issue" | "pr", "comment") => {
             if rest
                 .iter()
                 .any(|a| a == "--delete-last" || a == "--edit-last" || a == "--web" || a == "-w")
             {
-                return None;
+                return Vec::new();
             }
-            first_item_number(rest).map(ForgeOutput::Comment)
+            targets(rest)
+                .into_iter()
+                .map(ForgeOutput::Comment)
+                .collect()
         }
-        ("pr", "merge") => first_item_number(rest).map(ForgeOutput::Merged),
+        ("pr", "merge") => {
+            // `--auto` / `--disable-auto` change the auto-merge setting; no
+            // merge has happened yet.
+            if rest.iter().any(|a| a == "--auto" || a == "--disable-auto") {
+                return Vec::new();
+            }
+            targets(rest).into_iter().map(ForgeOutput::Merged).collect()
+        }
         ("issue" | "pr", "edit") => {
-            let item = first_item_number(rest)?;
             let added = collect_label_flags(rest, "--add-label");
             let removed = collect_label_flags(rest, "--remove-label");
             if added.is_empty() && removed.is_empty() {
-                None
-            } else {
-                Some(ForgeOutput::Labels {
-                    item,
-                    added,
-                    removed,
-                })
+                return Vec::new();
             }
+            targets(rest)
+                .into_iter()
+                .map(|item| ForgeOutput::Labels {
+                    item,
+                    added: added.clone(),
+                    removed: removed.clone(),
+                })
+                .collect()
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
-/// Extract the first positional issue/PR number from `gh issue|pr <op>` args,
-/// skipping flags and their values. Accepts `42`, `#42`, or a GitHub URL.
-fn first_item_number(args: &[String]) -> Option<u64> {
-    const VALUED_FLAGS: &[&str] = &[
-        "-R",
-        "--repo",
-        "-b",
-        "--body",
-        "-F",
-        "--body-file",
-        "-t",
-        "--title",
-        "--add-label",
-        "--remove-label",
-        "--add-assignee",
-        "--remove-assignee",
-        "--add-project",
-        "--remove-project",
-        "--add-reviewer",
-        "--remove-reviewer",
-        "-m",
-        "--milestone",
-        "-B",
-        "--base",
-        "--match-head-commit",
-        "--subject",
-        "--author-email",
-    ];
+/// Flags of `gh issue|pr <op>` that take a separate value.
+const VALUED_FLAGS: &[&str] = &[
+    "-R",
+    "--repo",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-t",
+    "--title",
+    "--add-label",
+    "--remove-label",
+    "--add-assignee",
+    "--remove-assignee",
+    "--add-project",
+    "--remove-project",
+    "--add-reviewer",
+    "--remove-reviewer",
+    "-m",
+    "--milestone",
+    "-B",
+    "--base",
+    "--match-head-commit",
+    "--subject",
+    "--author-email",
+];
+
+/// Positional arguments of `gh issue|pr <op>` args, skipping flags and their
+/// values (`--` ends flag parsing).
+fn positional_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
-            return args.get(i + 1).and_then(|s| parse_item_selector(s));
+            out.extend(args[i + 1..].iter().cloned());
+            break;
         }
         if a.starts_with('-') {
-            if !a.contains('=') && VALUED_FLAGS.contains(&a) {
-                i += 2;
+            i += if !a.contains('=') && VALUED_FLAGS.contains(&a) {
+                2
             } else {
-                i += 1;
-            }
+                1
+            };
             continue;
         }
-        return parse_item_selector(a);
+        out.push(a.to_owned());
+        i += 1;
     }
-    None
+    out
 }
 
 fn parse_item_selector(raw: &str) -> Option<u64> {
@@ -502,6 +560,14 @@ pub fn is_gh_write(args: &[String]) -> bool {
     {
         return false;
     }
+    // Normalize gh's global flags (`-R owner/repo`, `--repo …`, `--hostname …`)
+    // sitting before the verb, so `gh -R x issue edit …` and
+    // `gh issue edit … -R x` classify alike.
+    let normalized = strip_leading_globals(args);
+    let args: &[String] = &normalized;
+    if args.is_empty() {
+        return false;
+    }
     let cmd = args[0].as_str();
     let verb = args.get(1).map(String::as_str).unwrap_or("");
     match (cmd, verb) {
@@ -546,6 +612,30 @@ pub fn is_gh_write(args: &[String]) -> bool {
         ("api", _) => is_gh_api_write(&args[1..]),
         _ => false,
     }
+}
+
+/// Drop value-taking global flags that precede the command and verb words.
+fn strip_leading_globals(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut words = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if words < 2 && matches!(a, "-R" | "--repo" | "--hostname") {
+            i += 2;
+            continue;
+        }
+        if words < 2 && (a.starts_with("--repo=") || a.starts_with("--hostname=")) {
+            i += 1;
+            continue;
+        }
+        if words < 2 && !a.starts_with('-') {
+            words += 1;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 fn is_gh_api_write(args: &[String]) -> bool {

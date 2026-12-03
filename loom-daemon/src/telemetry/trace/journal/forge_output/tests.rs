@@ -477,3 +477,103 @@ fn passthrough_parser_and_is_gh_write_cover_flag_shapes() {
     assert!(is_gh_write(&s(&["api", "-XPOST", "repos/a/b/issues"])));
     assert!(!is_gh_write(&s(&["issue", "create", "--help"])));
 }
+
+/// Review finding 3: every confirmed target of a successful edit/comment is
+/// kept; branch/current-branch PR selectors resolve; auto-merge settings are
+/// not merges.
+#[test]
+fn passthrough_outputs_keep_every_target_and_skip_auto_merge_settings() {
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_owned()).collect() };
+    let none = |_: &str| None;
+    let labels = |item: u64| ForgeOutput::Labels {
+        item,
+        added: vec!["ready".into()],
+        removed: vec![],
+    };
+    assert_eq!(
+        parse_passthrough_outputs(
+            "issue",
+            &s(&["edit", "23", "24", "--add-label", "ready"]),
+            None,
+            &none
+        ),
+        vec![labels(23), labels(24)]
+    );
+    let resolve = |sel: &str| match sel {
+        "" => Some(31),
+        "fixture-branch" => Some(32),
+        _ => None,
+    };
+    assert_eq!(
+        parse_passthrough_outputs("pr", &s(&["edit", "--add-label", "ready"]), None, &resolve),
+        vec![labels(31)]
+    );
+    assert_eq!(
+        parse_passthrough_outputs(
+            "pr",
+            &s(&["comment", "fixture-branch", "--body", "x"]),
+            None,
+            &resolve
+        ),
+        vec![ForgeOutput::Comment(32)]
+    );
+    for flag in ["--disable-auto", "--auto"] {
+        assert!(parse_passthrough_outputs("pr", &s(&["merge", "23", flag]), None, &none).is_empty());
+    }
+}
+
+/// Review finding 4: global flags classify the same before or after the verb.
+#[test]
+fn is_gh_write_normalizes_global_repo_flags() {
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_owned()).collect() };
+    assert!(is_gh_write(&s(&["issue", "edit", "42", "--add-label", "ready", "-R", "o/r"])));
+    assert!(is_gh_write(&s(&["-R", "o/r", "issue", "edit", "42", "--add-label", "ready"])));
+    assert!(is_gh_write(&s(&["--repo=o/r", "pr", "merge", "1"])));
+    assert!(!is_gh_write(&s(&["-R", "o/r", "issue", "view", "42"])));
+}
+
+/// Review finding 5: recording outputs re-appends `Started`, which must not
+/// advance the next attempt's number.
+#[test]
+fn recording_outputs_does_not_skip_attempt_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::for_context(&dir.path().join("trace.jsonl"));
+    let root = TraceContext::root(true);
+    let attrs = || {
+        let mut a = TraceAttributes::new();
+        a.insert("loom.role".into(), "judge".into());
+        a
+    };
+    let first = journal
+        .start(root.derived_child(&["a1"]), None, SpanName::RoleAttempt, Utc::now(), attrs())
+        .unwrap();
+    journal
+        .record_forge_output(
+            &first.record.context,
+            &ForgeOutput::Labels {
+                item: 1,
+                added: vec!["x".into()],
+                removed: vec![],
+            },
+        )
+        .unwrap();
+    let second = journal
+        .start(root.derived_child(&["a2"]), None, SpanName::RoleAttempt, Utc::now(), attrs())
+        .unwrap();
+    assert_eq!(
+        first
+            .record
+            .attributes
+            .get("loom.attempt")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        second
+            .record
+            .attributes
+            .get("loom.attempt")
+            .map(String::as_str),
+        Some("2")
+    );
+}

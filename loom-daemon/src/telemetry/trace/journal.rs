@@ -222,7 +222,23 @@ impl Journal {
         super::provenance::stamp(&mut attributes);
         if name == SpanName::RoleAttempt {
             let role = attributes.get("loom.role");
-            let attempt = entries.iter().filter(|e| matches!(e, Entry::Started(s) if s.record.name == name && s.record.attributes.get("loom.role") == role)).count() + 1;
+            // Count distinct attempt spans: a span's `Started` record is
+            // re-appended on every annotation / recorded forge output (#16653),
+            // so counting entries would skip attempt numbers.
+            let attempt = entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Started(s)
+                        if s.record.name == name
+                            && s.record.attributes.get("loom.role") == role =>
+                    {
+                        Some(s.record.context.span_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                + 1;
             attributes
                 .entry("loom.attempt".into())
                 .or_insert_with(|| attempt.to_string());

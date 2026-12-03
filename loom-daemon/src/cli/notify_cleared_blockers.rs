@@ -200,11 +200,6 @@ impl NotifyClearedBlockersArgs {
         let mut closed = self.closed.clone();
         let mut unread: Vec<String> = Vec::new();
         if let Some(pr) = self.pr {
-            if !self.dry_run && pr > 0 {
-                crate::telemetry::trace::journal::forge_output::record_ambient(
-                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::Merged(pr as u64),
-                );
-            }
             closed.push(pr);
             match pr_close_targets(pr, scanned.as_deref(), &root) {
                 Ok(targets) => closed.extend(targets),

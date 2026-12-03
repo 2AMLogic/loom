@@ -457,8 +457,35 @@ fn stage_passthrough_stdin(
     Ok((Some(tmp), out))
 }
 
-fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
+/// Record every target a successful passthrough write confirmed (#16653).
+/// A PR selector that is a branch (or absent = current branch) is resolved
+/// through the forge; an unresolvable one records nothing.
+fn record_passthrough_outputs(entity: &str, args: &[String], stdout: Option<&str>) {
     use crate::telemetry::trace::journal::forge_output;
+    let resolve = |selector: &str| -> Option<u64> {
+        let mut inv = crate::gh_invocation::GhInvocation::new(
+            crate::gh_invocation::Operation::new("forge.passthrough_resolve"),
+            crate::gh_invocation::AccessIntent::Read,
+            crate::gh_invocation::GhTarget::None,
+            FORGE_CMD_TIMEOUT,
+        )
+        .args(["pr", "view"]);
+        if !selector.is_empty() {
+            inv = inv.arg(selector);
+        }
+        match inv.args(["--json", "number", "--jq", ".number"]).run() {
+            CmdOutcome::Ran(o) if o.status.success() => {
+                String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+            }
+            _ => None,
+        }
+    };
+    for output in forge_output::parse_passthrough_outputs(entity, args, stdout, &resolve) {
+        forge_output::record_ambient(&output);
+    }
+}
+
+fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     use std::io::{IsTerminal, Write};
 
     decline_gitea(None);
@@ -503,12 +530,11 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
                 let _ = std::io::stderr().write_all(&out.stderr);
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    if let Some(output) =
-                        forge_output::parse_passthrough_output(entity, args, Some(&stdout))
-                    {
-                        forge_output::record_ambient(&output);
-                    }
+                    record_passthrough_outputs(entity, args, Some(&stdout));
                 }
+                // `process::exit` runs no destructors: remove the staged body
+                // on both the success and failure paths first.
+                drop(_staged);
                 std::process::exit(out.status.code().unwrap_or(1));
             }
             CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
@@ -540,9 +566,7 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
     if status.success() {
-        if let Some(output) = forge_output::parse_passthrough_output(entity, args, None) {
-            forge_output::record_ambient(&output);
-        }
+        record_passthrough_outputs(entity, args, None);
     }
     std::process::exit(status.code().unwrap_or(1));
 }
