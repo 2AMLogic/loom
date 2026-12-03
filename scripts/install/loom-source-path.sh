@@ -108,7 +108,11 @@ loom_source_remote_url() {
     source "$_LOOM_SOURCE_REMOTE_LIB"
   fi
   if declare -F normalize_source_remote >/dev/null 2>&1; then
-    canonicalize_source_remote "$(normalize_source_remote "$url")" "$path"
+    # Status 3 means "the forge lookup got no answer" (#16127): the input is
+    # still printed, so an installer treats it as the (normalized) remote.
+    # Handled here, at the helper boundary, because a bare non-zero return
+    # aborts a `set -e` caller's `$(...)` under `inherit_errexit`.
+    canonicalize_source_remote "$(normalize_source_remote "$url")" "$path" || true
     return 0
   fi
   # No normalizer: the raw origin can carry HTTPS userinfo (a token) into the

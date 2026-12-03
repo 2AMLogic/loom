@@ -62,18 +62,35 @@ normalize_source_remote() {
             path="${rest#*/}"
             host="${hostpart##*@}"
             # An ssh:// port is transport detail, not part of the repo identity.
-            [[ "$url" == ssh://* ]] && host="${host%%:*}"
+            # A bracketed IPv6 literal keeps its brackets and its inner colons:
+            # only what follows the closing `]` is a port.
+            if [[ "$url" == ssh://* ]]; then
+                if [[ "$host" == \[*\]* ]]; then
+                    host="${host%%]*}]"
+                else
+                    host="${host%%:*}"
+                fi
+            fi
             ;;
         *://*)
             printf '%s' "$url"
             return 0
             ;;
         *:*)
-            hostpart="${url%%:*}"
-            # `./a:b` or `/tmp/x:y` is a path, not scp syntax.
-            [[ "$hostpart" == */* ]] && { printf '%s' "$url"; return 0; }
-            host="${hostpart##*@}"
-            path="${url#*:}"
+            # scp form with a bracketed IPv6 host: `[user@][addr]:owner/repo`.
+            # The generic split below would cut at the first colon inside it.
+            local ipv6_scp='^([^/[]*@)?(\[[0-9A-Fa-f:.]+\]):(.*)$'
+            if [[ "$url" =~ $ipv6_scp ]]; then
+                hostpart="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+                host="${BASH_REMATCH[2]}"
+                path="${BASH_REMATCH[3]}"
+            else
+                hostpart="${url%%:*}"
+                # `./a:b` or `/tmp/x:y` is a path, not scp syntax.
+                [[ "$hostpart" == */* ]] && { printf '%s' "$url"; return 0; }
+                host="${hostpart##*@}"
+                path="${url#*:}"
+            fi
             ;;
         *)
             printf '%s' "$url"

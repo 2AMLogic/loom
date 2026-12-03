@@ -4085,22 +4085,33 @@ make_remote_gh_stub() {
 # -- including that they write to STDOUT (install.sh:65), so only the shared
 # helper's own stderr redirect keeps the stale-origin notice out of the
 # captured stamp (run_stamp_case reads it separately).
-remote_stamp_case() (
-  set -euo pipefail
-  local clone="$TEST_DIR/remote-origin-$1"
-  create_temp_repo "$clone"
-  if [[ -n "$2" ]]; then
-    git -C "$clone" remote add origin "$2"
-  fi
-  if [[ -n "${3:-}" ]]; then
-    export PATH="$3:$PATH"
-  fi
-  unset -f warn 2>/dev/null || true
-  warning() { echo -e "WARN: $*"; }
-  # shellcheck source=/dev/null
-  source "$LOOM_SOURCE_PATH_HELPER"
-  loom_source_remote_url "$clone"
-)
+# Runs in a FRESH `bash -O inherit_errexit` under the writers' own
+# `set -euo pipefail`: that is the strictest environment a caller can be in, and
+# the one where a bare status-3 return from canonicalize_source_remote (#16127)
+# kills a `$(...)` assignment before metadata is written. A function in this
+# (non-strict) shell would mask exactly that.
+REMOTE_STAMP_RUNNER_16118="$TEST_DIR/remote-stamp-runner-16118.sh"
+cat > "$REMOTE_STAMP_RUNNER_16118" <<'RUNNER'
+set -euo pipefail
+clone="$1" origin="$2" ghdir="${3:-}" helper="$4"
+mkdir -p "$clone"
+git -C "$clone" init -q
+if [[ -n "$origin" ]]; then
+  git -C "$clone" remote add origin "$origin"
+fi
+if [[ -n "$ghdir" ]]; then
+  export PATH="$ghdir:$PATH"
+fi
+warning() { echo -e "WARN: $*"; }
+# shellcheck source=/dev/null
+source "$helper"
+stamp="$(loom_source_remote_url "$clone")"
+printf '%s' "$stamp"
+RUNNER
+remote_stamp_case() {
+  bash -O inherit_errexit "$REMOTE_STAMP_RUNNER_16118" \
+    "$TEST_DIR/remote-origin-$1" "$2" "${3:-}" "$LOOM_SOURCE_PATH_HELPER"
+}
 
 # run_stamp_case <name> <origin|""> [gh-bin-dir]: sets GOT16118 (the stamp),
 # RC16118 and ERR16118 (stderr, where the stale-origin notice goes).
@@ -4131,6 +4142,9 @@ git@github.com:2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
 git@github.com:2AMLogic/loom|https://github.com/2AMLogic/loom.git
 ssh://git@github.com/2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
 ssh://git@gitea.example:2222/o/r|https://gitea.example/o/r.git
+ssh://git@[2001:db8::1]/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+ssh://git@[2001:db8::1]:2222/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+git@[2001:db8::1]:owner/repo.git|https://[2001:db8::1]/owner/repo.git
 https://x-access-token:SECRET@github.com/o/r.git|https://github.com/o/r.git
 /srv/local/loom|/srv/local/loom
 file:///srv/loom.git|file:///srv/loom.git
