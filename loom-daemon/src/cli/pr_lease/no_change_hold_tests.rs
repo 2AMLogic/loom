@@ -31,6 +31,7 @@ fn doctor_on(host: &str, sweep: &str) -> Identity {
         host: host.into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 

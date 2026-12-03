@@ -96,6 +96,7 @@ pub const REFUSE_REASONS: &[&str] = &[
     "no_token_pool",
     "pool_exhausted",
     "runtime_rejected",
+    "runtime_excluded",
     "model_runtime_mismatch",
     "admission_refused",
     // `step_spawn::give_back` substitutes this for the step's own reason when

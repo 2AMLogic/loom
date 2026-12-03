@@ -1086,6 +1086,29 @@ pub(crate) enum ForgeAction {
         nonce: String,
     },
 
+    /// `forge verdict-proof <pr> --repo R [--sha S]` (#16709) — read-only:
+    /// do trusted approvals from at least two different runtimes stand at the
+    /// PR's live head? Each verdict comment `post-verdict.sh` posts records
+    /// `<!-- loom:verdict-runtime runtime=R session=S -->`; approvals posted
+    /// after the newest same-head changes-requested count, one per session,
+    /// and a comment with no (or an `unknown`) runtime counts for nothing.
+    /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
+    /// (keep waiting for review: the line names what is missing) or 1.
+    /// `--sha` is the head the caller means; a PR that has moved off it is
+    /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
+    /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).
+    #[command(name = "verdict-proof", visible_alias = "distinct-runtime-approvals")]
+    VerdictProof {
+        /// The PR number.
+        pr: u64,
+        /// `owner/name` (default: this checkout's vetted origin).
+        #[arg(long)]
+        repo: Option<String>,
+        /// The head the caller expects the approvals to be for.
+        #[arg(long, visible_alias = "head")]
+        sha: Option<String>,
+    },
+
     /// `forge verdict-lock acquire|release <pr> --repo R` (#10581) — the
     /// per-PR host lock `post-verdict.sh` holds across its gate read, comment
     /// post and label transition, so a rival verdict cannot land in between
@@ -1350,6 +1373,9 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         }
         ForgeAction::VerdictLock { action, pr, repo } => {
             return super::forge_verdict_cmd::verdict_lock(&action, pr, &repo);
+        }
+        ForgeAction::VerdictProof { pr, repo, sha } => {
+            return super::forge_verdict_cmd::verdict_proof(pr, repo.as_deref(), sha.as_deref());
         }
         ForgeAction::VerdictReconcile {
             pr,
