@@ -172,6 +172,16 @@ async fn test_daemon_child_env_is_fail_closed_and_temp_dir_confined() {
         );
     }
 
+    // #16608: blank, never unset. Unset, the `not(test)` binary unpacks this
+    // release's hooks into the host's real hooks home on the first
+    // `CreateTerminal`; inherited from a sweep, it is a pin to that session's
+    // copy. Either way the test daemon reaches outside its `TempDir`.
+    assert_eq!(
+        env.get("LOOM_HOOKS_HOME").map(String::as_str),
+        Some(""),
+        "LOOM_HOOKS_HOME must be set empty in the test daemon's environment"
+    );
+
     // Every path the daemon resolves state from is inside its own `TempDir`.
     let temp_canon = canon(daemon.workspace_path());
     for key in [

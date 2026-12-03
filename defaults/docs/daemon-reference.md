@@ -2356,7 +2356,12 @@ same head: every changed file is an added/modified byte-copy (blob SHA) of its
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
 exact-match entry, and the two whose source is named differently map as
 `.loom/README.md` to `defaults/.loom-README.md` and `.loom/pricing.json` to
-`defaults/pricing.json`. Operator ruling r7-q33
+`defaults/pricing.json`. A `defaults/` entry that is a symlink at the tag is
+read through the link, to its target's blob (#16338): `resync-installed.sh`
+copies it dereferenced, while the forge reports the link as a file carrying
+the link's own blob, which never equals the copy's. A target outside
+`defaults/`, absent, itself a symlink, or an unreadable link or target holds,
+naming the path. Operator ruling r7-q33
 makes the release tag the review point for gate content, so **byte-identical
 merge-gate files land without a Judge**, provided the tag is a published,
 non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
@@ -10159,7 +10164,8 @@ preserves (fail closed):
    or file-backed mapping under the root. Linux checks procfs, including each
    userspace process’s memory maps even after it closes the file descriptor.
    Incomplete process visibility preserves the root. macOS checks the full
-   `lsof` listing against the process table.
+   `lsof` listing against the process table. On a shared Linux worker, a denied
+   `cwd` read can leave this check inconclusive (see below).
 4. the idle walk finds no writes in the last 24 h. An unreadable subtree
    preserves the root. The walk stops descending after 50,000 directories,
    so a recent write in an unexamined subtree can be missed.
@@ -10176,6 +10182,17 @@ preserves (fail closed):
    must have no stash.
 6. the root itself is at least `scratchReclaim.maxAgeHours` old.
 
+**Gate 3 on a shared Linux worker.** An unprivileged daemon can get `EACCES`
+when it reads `/proc/<pid>/cwd` for another user's process. If that error ends
+the scan for a root, the reaper preserves it with the reason
+`process activity under the root could not be verified`. If the scan finds a
+process using the root first, it records that activity as the reason. A root
+preserved before the scan keeps its own reason, such as `linked ticket is open`.
+When the scan clears no candidate, the preview reports zero planned roots and
+zero planned bytes. Those totals alone give no evidence that an otherwise
+eligible root passed gate 3. Read the path and reason for each preserved root
+after the counts in the info log.
+
 During live removal the reaper opens each directory without following symlinks,
 rechecks its mount and grants owner write access to read-only directories.
 It unlinks entries relative to the open directory and runs `git worktree prune`
@@ -10185,8 +10202,8 @@ For each eligible root it publishes `daemon.scratch_root.reaped` with
 `path`, `bytes`, `ticket`, `repo` and `dry_run: true`. `bytes` is the
 apparent size, the sum of file lengths; sparse files and hard links make it
 differ from the space removal frees. The summary
-includes the planned count and apparent bytes, and the reason for each preserved
-root. A preview that frees no space still counts as an empty eager pass
+includes the planned count, apparent bytes and preserved count.
+A preview that frees no space still counts as an empty eager pass
 when the other reclaim tiers also finish empty.
 
 Live removal requires an explicit `dryRun: false` or

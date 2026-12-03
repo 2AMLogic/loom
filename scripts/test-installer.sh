@@ -1208,7 +1208,7 @@ find_stale_files() {
   fi
   while IFS= read -r prev_file; do
     [[ -n "$prev_file" ]] || continue
-    # Mirror of the consumer-owned carve-out in install-loom.sh: .github/
+    # Mirror of the consumer-owned carve-out in install/stale-files.sh: .github/
     # is an allowlist of Loom-shipped files; anything else under .github/
     # is consumer-owned by default and never swept.
     case "$prev_file" in
@@ -1230,14 +1230,14 @@ find_stale_files() {
 }
 
 # Guard: the carve-out case statement above is a hand-maintained mirror of the
-# one in install-loom.sh. Fail loudly if the allowlist drifts.
+# one in install/stale-files.sh. Fail loudly if the allowlist drifts.
 assert_carveout_in_sync() {
   local expected=".github/labels.yml|.github/CONFIGURATION.md|.github/ISSUE_TEMPLATE/config.yml|.github/ISSUE_TEMPLATE/task.yml"
-  if grep -qF "$expected" "$SCRIPT_DIR/install-loom.sh" \
+  if grep -qF "$expected" "$SCRIPT_DIR/install/stale-files.sh" \
     && grep -qF "$expected" "$SCRIPT_DIR/uninstall-loom.sh"; then
-    pass "Carve-out allowlist present in install-loom.sh and uninstall-loom.sh"
+    pass "Carve-out allowlist present in install/stale-files.sh and uninstall-loom.sh"
   else
-    fail "Carve-out allowlist drifted between test mirror, install-loom.sh, and uninstall-loom.sh"
+    fail "Carve-out allowlist drifted between test mirror, install/stale-files.sh, and uninstall-loom.sh"
   fi
 }
 

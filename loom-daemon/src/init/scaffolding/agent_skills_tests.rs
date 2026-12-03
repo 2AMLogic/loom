@@ -268,3 +268,58 @@ fn non_dogfood_install_still_copies() {
     assert!(dst.is_file(), "consumer install must write real files: {report:?}");
     assert!(fs::read_link(workspace.join(".agents/skills")).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_skills_ancestor_or_skill_directory_is_skipped_and_reported() {
+    // #16390: linked install mode commits `.agents/skills` (or one skill's
+    // directory) as a symlink into a shared, read-only host install. The
+    // marker-gated write must step over it — never write through the link —
+    // and name the linked directory in `report.linked`.
+    let temp_dir = TempDir::new().unwrap();
+    let defaults = temp_dir.path().join("defaults");
+    let workspace = temp_dir.path().join("workspace");
+    let host = temp_dir.path().join("host");
+    fs::create_dir_all(&workspace).unwrap();
+    make_defaults_with_one_role(&defaults);
+    let marker = crate::agent_skills::MARKER;
+
+    // (1) the whole skills root is a symlink: nothing is generated or written.
+    let skills_host = host.join("skills");
+    fs::create_dir_all(skills_host.join("loom-foo")).unwrap();
+    fs::write(skills_host.join("loom-foo/SKILL.md"), format!("---\n{marker}\nhost copy\n"))
+        .unwrap();
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    std::os::unix::fs::symlink(&skills_host, workspace.join(".agents/skills")).unwrap();
+    let mut report = InitReport::default();
+    install_agent_skills(&defaults, &workspace, &mut report).unwrap();
+    assert_eq!(report.linked, vec![".agents/skills".to_string()], "{report:?}");
+    assert!(report.added.is_empty() && report.updated.is_empty(), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(skills_host.join("loom-foo/SKILL.md")).unwrap(),
+        format!("---\n{marker}\nhost copy\n"),
+        "the host copy must be byte-identical"
+    );
+
+    // (2) a real skills root with ONE skill directory linked: that skill is
+    // skipped and reported by its own path, the rest are written as usual.
+    let workspace2 = temp_dir.path().join("workspace2");
+    fs::create_dir_all(workspace2.join(".agents/skills")).unwrap();
+    std::os::unix::fs::symlink(
+        skills_host.join("loom-foo"),
+        workspace2.join(".agents/skills/loom-foo"),
+    )
+    .unwrap();
+    let mut report = InitReport::default();
+    install_agent_skills(&defaults, &workspace2, &mut report).unwrap();
+    assert_eq!(report.linked, vec![".agents/skills/loom-foo".to_string()], "{report:?}");
+    assert!(
+        report.added.is_empty() && report.updated.is_empty(),
+        "a linked skill must not be written: {report:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(skills_host.join("loom-foo/SKILL.md")).unwrap(),
+        format!("---\n{marker}\nhost copy\n"),
+        "the host copy must be byte-identical"
+    );
+}

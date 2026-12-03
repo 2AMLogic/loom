@@ -32,6 +32,8 @@ struct Fake {
     fail_reads: Vec<(String, String)>,
     /// Upstream paths whose blob read fails.
     upstream_fail: Vec<String>,
+    /// `(path, target)` of upstream entries that are symlinks at the tag.
+    symlinks: Vec<(String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -68,6 +70,7 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
+            symlinks: Vec::new(),
         }
     }
 }
@@ -111,6 +114,16 @@ impl Source for Fake {
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
+    }
+    fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .symlinks
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone()))
     }
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
@@ -990,6 +1003,12 @@ fn a_resync_that_left_the_install_metadata_alone_gets_an_unscoped_record_comment
 /// (`*judge*`, `*champion*`, `merge-pr.sh`); under operator ruling r7-q33
 /// (#13665) the release tag is the review point, so it now lands and says it
 /// included gate paths. Before #13665 it took the Judge lane.
+///
+/// The roles it changes are symlinks at the tag (`defaults/roles/<name>` ->
+/// `../.claude/commands/loom/<name>`, #16338), so each is modelled with the
+/// link's own blob distinct from its target's, as `git ls-tree` reports them
+/// at `v0.20.65`: a fake that gives the link the head's SHA is what let this
+/// proof miss that the forge hands it the link's blob, never the target's.
 #[test]
 fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
     const REAL: &[(&str, &str)] = &[
@@ -1021,14 +1040,47 @@ fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
         ("modified", ".loom/scripts/tests/test-merge-pr-stacked-child-branch-delete.sh"),
         ("modified", ".loom/scripts/tests/test-version-bump-workflow-identity.sh"),
     ];
+    // `(role, link blob, target blob)` as committed at `v0.20.65`.
+    const LINKED: &[(&str, &str, &str)] = &[
+        (
+            "doctor.md",
+            "c116e4217afc11c79e0318bf277efa9e1666778d",
+            "454aeb3b850ae0eff0d36f5d36b1821dd7a865ea",
+        ),
+        (
+            "judge.md",
+            "9fe7b4e789d58e8c825f65b1d5b40813f78729ce",
+            "6e94c06d7cc03ffd8b0d61769447ab30edfefea9",
+        ),
+    ];
     let mut f = Fake::ok();
     let mut files = Vec::new();
     let mut upstream = Vec::new();
+    let command = |role: &str| format!("defaults/.claude/commands/loom/{role}");
     for (i, (status, name)) in REAL.iter().enumerate() {
-        let sha = format!("s{i}");
-        if let Some(up) = strict_upstream_path(name) {
-            upstream.push((up, sha.clone()));
-        }
+        let linked = LINKED
+            .iter()
+            .find(|(role, _, _)| *name == format!(".loom/roles/{role}"));
+        let (sha, at): (String, Option<String>) = match linked {
+            Some((role, link, target)) => {
+                let link_path = format!("defaults/roles/{role}");
+                f.symlinks
+                    .push((link_path.clone(), format!("../.claude/commands/loom/{role}")));
+                upstream.push((link_path, (*link).to_string()));
+                ((*target).to_string(), Some(command(role)))
+            }
+            None => {
+                let at = strict_upstream_path(name);
+                // The link's target is itself on the list, as the command
+                // file it is: one blob for both.
+                let sha = LINKED
+                    .iter()
+                    .find(|(role, _, _)| at.as_deref() == Some(command(role).as_str()))
+                    .map_or_else(|| format!("s{i}"), |(_, _, target)| (*target).to_string());
+                (sha, at)
+            }
+        };
+        upstream.extend(at.map(|at| (at, sha.clone())));
         files.push(file(name, &sha, status));
     }
     f.changed = files.len();
@@ -1041,6 +1093,168 @@ fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
     let comments = fx.comments.borrow();
     assert!(comments[0].contains("gate_paths_included=true") && comments[0].contains("v1.2.3"));
+    for (role, _, target) in LINKED {
+        assert!(
+            comments[0].contains(&format!(".loom/roles/{role}: {target}")),
+            "the record pins the head blob, which is the target's"
+        );
+    }
+}
+
+/// `.loom/roles/judge-ci-red.md` as committed at `v0.20.65` (#16338): the
+/// upstream entry is a symlink whose own blob is [`JUDGE_CI_RED_LINK_BLOB`],
+/// and the file it points at, which `resync-installed.sh` copies
+/// dereferenced, is [`JUDGE_CI_RED_TARGET`]. The two are never equal.
+const JUDGE_CI_RED_ROLE: &str = ".loom/roles/judge-ci-red.md";
+const JUDGE_CI_RED_LINK: &str = "defaults/roles/judge-ci-red.md";
+const JUDGE_CI_RED_LINK_BLOB: &str = "8df9318f51c8210c439ab993e64e5dc63442db4f";
+const JUDGE_CI_RED_TARGET_TEXT: &str = "../.claude/commands/loom/judge-ci-red.md";
+const JUDGE_CI_RED_TARGET: &str = "defaults/.claude/commands/loom/judge-ci-red.md";
+const JUDGE_CI_RED_TARGET_BLOB: &str = "13aa8bc7ed9bfc72afef399b8492d27544b8ab9a";
+
+/// A resync changing only `.loom/roles/judge-ci-red.md` to `head`, against a
+/// tag where `defaults/roles/judge-ci-red.md` is a symlink to `target`; the
+/// blob at [`JUDGE_CI_RED_TARGET`] is `target_blob`, absent when `None`.
+fn symlinked_role(head: &str, target: &str, target_blob: Option<&str>) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![file(JUDGE_CI_RED_ROLE, head, "modified")]);
+    f.changed = 1;
+    f.upstream = vec![(JUDGE_CI_RED_LINK.to_string(), JUDGE_CI_RED_LINK_BLOB.to_string())];
+    f.upstream
+        .extend(target_blob.map(|sha| (JUDGE_CI_RED_TARGET.to_string(), sha.to_string())));
+    f.symlinks = vec![(JUDGE_CI_RED_LINK.to_string(), target.to_string())];
+    f
+}
+
+fn holds_strict_and_non_strict(f: &Fake) -> String {
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(f, &fx, 1).word(), "handed-to-lane");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    let why = why(&evaluate(f, 1)).to_string();
+    assert!(!why.contains("ELIGIBLE"), "the non-strict proof waives it: {why}");
+    why
+}
+
+/// The forge reports a symlink as a file carrying the link's own blob, which
+/// can never equal the installed copy's (#16338): the proof compares the
+/// head to the target's blob instead, strict and non-strict alike, and the
+/// record pins the head blob it proved.
+#[test]
+fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
+    let f = symlinked_role(
+        JUDGE_CI_RED_TARGET_BLOB,
+        JUDGE_CI_RED_TARGET_TEXT,
+        Some(JUDGE_CI_RED_TARGET_BLOB),
+    );
+    assert_ne!(JUDGE_CI_RED_LINK_BLOB, JUDGE_CI_RED_TARGET_BLOB);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
+            gate_paths_included: true,
+            meta_admitted: None,
+        }
+    );
+}
+
+#[test]
+fn a_symlinked_role_whose_head_is_not_the_targets_blob_holds() {
+    // The link's own blob, which is what the proof used to compare against.
+    for head in [
+        JUDGE_CI_RED_LINK_BLOB,
+        "0000000000000000000000000000000000000000",
+    ] {
+        let f = symlinked_role(head, JUDGE_CI_RED_TARGET_TEXT, Some(JUDGE_CI_RED_TARGET_BLOB));
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!(
+                "{JUDGE_CI_RED_ROLE} differs from v1.2.3:{JUDGE_CI_RED_LINK} -> {JUDGE_CI_RED_TARGET}"
+            )),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_symlink_target_outside_defaults_holds() {
+    for target in ["../../etc/passwd", "/etc/passwd", "..", "../roles/../.."] {
+        let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, target, Some(JUDGE_CI_RED_TARGET_BLOB));
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!(
+                "{JUDGE_CI_RED_LINK} is a symlink to {target}, outside defaults/"
+            )),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_dangling_symlink_target_holds() {
+    let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, JUDGE_CI_RED_TARGET_TEXT, None);
+    let why = holds_strict_and_non_strict(&f);
+    assert!(
+        why.contains(&format!(
+            "{JUDGE_CI_RED_LINK} is a symlink to {JUDGE_CI_RED_TARGET}, which is absent at v1.2.3"
+        )),
+        "{why}"
+    );
+    // An empty blob is not a file the proof can vouch for either.
+    let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, JUDGE_CI_RED_TARGET_TEXT, Some(""));
+    let why = holds_strict_and_non_strict(&f);
+    assert!(why.contains(&format!("{JUDGE_CI_RED_TARGET}, not a file at v1.2.3")), "{why}");
+}
+
+#[test]
+fn a_symlink_to_a_symlink_holds() {
+    let mut f = symlinked_role(
+        JUDGE_CI_RED_TARGET_BLOB,
+        JUDGE_CI_RED_TARGET_TEXT,
+        Some(JUDGE_CI_RED_TARGET_BLOB),
+    );
+    f.symlinks.push((
+        JUDGE_CI_RED_TARGET.to_string(),
+        "../../.claude/commands/loom/judge-ci-red.md".to_string(),
+    ));
+    let why = holds_strict_and_non_strict(&f);
+    assert!(
+        why.contains(&format!(
+            "{JUDGE_CI_RED_LINK} is a symlink to {JUDGE_CI_RED_TARGET}, itself a symlink"
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_unreadable_symlink_lookup_holds_naming_the_link() {
+    for unreadable in [JUDGE_CI_RED_LINK, JUDGE_CI_RED_TARGET] {
+        let mut f = symlinked_role(
+            JUDGE_CI_RED_TARGET_BLOB,
+            JUDGE_CI_RED_TARGET_TEXT,
+            Some(JUDGE_CI_RED_TARGET_BLOB),
+        );
+        f.upstream_fail = vec![unreadable.to_string()];
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!("{JUDGE_CI_RED_LINK} unreadable at v1.2.3: HTTP 502")),
+            "{why}"
+        );
+    }
+}
+
+/// Resolving symlinks is the Loom proof's alone (#16338): a Repo Skills
+/// entry is compared as committed, target or no target.
+#[test]
+fn a_repo_skills_symlink_is_compared_as_committed() {
+    let mut f = repo_skills();
+    f.symlinks = vec![("hooks/repo/guard-y.sh".to_string(), "../guard-y.sh".to_string())];
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }));
 }
 
 fn gate_pr() -> Fake {
