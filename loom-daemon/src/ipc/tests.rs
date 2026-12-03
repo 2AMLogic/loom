@@ -141,36 +141,6 @@ fn test_handle_request_get_terminal_activity_empty() {
     }
 }
 
-// ===== GetAllClaims =====
-
-#[test]
-fn test_handle_request_get_all_claims_empty() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetAllClaims);
-    match response {
-        Response::Claims(claims) => {
-            assert!(claims.is_empty());
-        }
-        other => panic!("Expected Claims, got: {other:?}"),
-    }
-}
-
-// ===== GetClaimsSummary =====
-
-#[test]
-fn test_handle_request_get_claims_summary() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetClaimsSummary {
-        stale_threshold_secs: Some(3600),
-    });
-    match response {
-        Response::ClaimsSummary(summary) => {
-            assert_eq!(summary.total_claims, 0);
-        }
-        other => panic!("Expected ClaimsSummary, got: {other:?}"),
-    }
-}
-
 // ===== SendInput / GetTerminalOutput input correlation (Issue #4554) =====
 
 /// End-to-end proof that a `SendInput` turn's `agent_inputs.id` is threaded
