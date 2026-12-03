@@ -15,6 +15,12 @@
 //! semantics match, `loom.host.*` names otherwise. A filtered series states
 //! its time constant in its name, which is why the constants are fixed
 //! ([`crate::host_status::HostStatusConfig`]) rather than per-host overrides.
+//!
+//! The one series outside the table is [`HostStatusRecord::daemon_rss_bytes`]
+//! (#16592): the exporting daemon's own resident set size, read every tick
+//! and exported raw as `loom.daemon.rss_bytes`. It measures a process, not
+//! the host, and an operator watching memory growth wants the instantaneous
+//! value, so it is neither filtered nor given a `_ewma_` twin.
 
 use std::collections::BTreeMap;
 
@@ -267,4 +273,11 @@ pub struct HostStatusRecord {
     /// Per-volume signals.
     #[serde(default)]
     pub volumes: Vec<VolumeStatus>,
+    /// Resident set size of the exporting daemon process, in bytes, as read
+    /// on this tick (#16592). `None` when the read failed: the point is
+    /// missing, never `0`, and the next successful read is exported as it is.
+    /// Instantaneous, so it is not a [`SIGNALS`] entry (each of those is
+    /// filtered) and maps straight to `loom.daemon.rss_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_rss_bytes: Option<u64>,
 }
