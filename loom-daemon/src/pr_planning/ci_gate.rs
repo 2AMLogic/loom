@@ -71,6 +71,21 @@ pub(super) const CACHE_TTL: Duration = Duration::from_secs(60);
 pub fn ci_pending(
     sha: &str,
     now: DateTime<Utc>,
+    get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
+) -> bool {
+    ci_pending_required(sha, now, &[], get)
+}
+
+/// [`ci_pending`], also holding a head while a context the base branch
+/// `required`s has not registered on it, for [`backstop::PENDING_EXEMPT_HOURS`]
+/// after CI began there ([`backstop::ci_state_required`], #16721): the
+/// Judge's `wait-checks` snapshot waits on such a context, so a step drawn
+/// onto it only hands back `ci_pending`. Past the cap the head is served as
+/// any stuck CI is. An empty `required` is [`ci_pending`].
+pub fn ci_pending_required(
+    sha: &str,
+    now: DateTime<Utc>,
+    required: &[String],
     mut get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
 ) -> bool {
     let mut read: HashMap<String, Option<Value>> = HashMap::new();
@@ -79,7 +94,7 @@ pub fn ci_pending(
             .or_insert_with(|| get(kind, path))
             .clone()
     };
-    if backstop::ci_state(sha, now, &mut once) != backstop::CiState::Young {
+    if backstop::ci_state_required(sha, now, required, &mut once) != backstop::CiState::Young {
         return false;
     }
     !settles_red_mid_run(sha, &mut once)
@@ -140,6 +155,38 @@ fn addressable(row: &Value) -> Option<bool> {
             .and_then(actions_run_id)
             .is_some()
     })
+}
+
+/// How long one base branch's required-context set is reused in-process:
+/// a ruleset changes rarely, and the spawn gate asks on every Judge spawn.
+pub(super) const REQUIRED_TTL: Duration = Duration::from_secs(600);
+
+type RequiredCache = Mutex<HashMap<(PathBuf, String), (Vec<String>, Instant)>>;
+
+/// `read()`'s required-context set for branch `base` of the repository at
+/// `root`, reused for [`REQUIRED_TTL`]. A failed read (`None`) is not kept,
+/// and answers empty: an unknown set holds nothing, as before #16721.
+pub(super) fn required_cached(
+    root: &Path,
+    base: &str,
+    read: impl FnOnce() -> Option<Vec<String>>,
+) -> Vec<String> {
+    static CACHE: OnceLock<RequiredCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(RequiredCache::default);
+    let key = (root.to_path_buf(), base.to_string());
+    let hit = cache.lock().ok().and_then(|c| c.get(&key).cloned());
+    if let Some((set, at)) = hit {
+        if at.elapsed() < REQUIRED_TTL {
+            return set;
+        }
+    }
+    let Some(set) = read() else {
+        return Vec::new();
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, (set.clone(), Instant::now()));
+    }
+    set
 }
 
 type Cache = Mutex<HashMap<(PathBuf, String), (bool, Instant)>>;

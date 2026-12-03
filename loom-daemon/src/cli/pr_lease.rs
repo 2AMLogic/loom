@@ -1765,7 +1765,11 @@ impl Ctx {
                         self.me.role,
                         pr_state_of(),
                         refused.as_deref(),
-                        |sha| self.gh.ci_state(sha).exempts(skipped),
+                        |sha| {
+                            self.gh
+                                .release_ci_state(self.pr(), sha, skipped)
+                                .exempts(skipped)
+                        },
                         claimed_head.as_deref(),
                     )
                 }
