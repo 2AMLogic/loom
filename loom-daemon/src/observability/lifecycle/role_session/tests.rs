@@ -721,6 +721,13 @@ fn only_the_launch_named_in_the_log_receives_the_session() {
         }
         open(&root, SpanName::RoleAttempt, Default::default());
 
+        // Container launches start with owner 0. Exercise the shared-PID
+        // case on every host, independently of how the test process started.
+        for span in journal.active().unwrap() {
+            journal
+                .set_owner(&span.record.context, std::process::id())
+                .unwrap();
+        }
         let mut log = Vec::new();
         write_binding(&mut log, &run, Some("codex-profile:alpha")).unwrap();
         let log = format!("{}session id: {CODEX_UUID}\n", String::from_utf8(log).unwrap());

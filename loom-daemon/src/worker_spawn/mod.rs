@@ -439,18 +439,32 @@ fn child_env(command: &Command, key: &str) -> Option<std::ffi::OsString> {
 /// Record the store while the adapter's actual home override is available.
 fn codex_launch_store(command: &Command) -> Option<String> {
     let env = |key| child_env(command, key).filter(|value| !value.is_empty());
-    let home = if env("LOOM_SPAWN_NO_EXPORT").is_some() {
-        env("CODEX_HOME")
-    } else {
-        env("LOOM_CODEX_HOME").or_else(|| env("CODEX_HOME"))
-    }?;
     let root = env("LOOM_CODEX_PROFILE_ROOT")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|dir| dir.join(".loom/codex-profiles")));
+    let home = if env("LOOM_SPAWN_NO_EXPORT").is_some() {
+        match env("CODEX_HOME") {
+            Some(home) => PathBuf::from(home),
+            None => return Some("codex-sessions".into()),
+        }
+    } else if let Some(home) = env("LOOM_CODEX_HOME").or_else(|| env("CODEX_HOME")) {
+        PathBuf::from(home)
+    } else {
+        // The adapter appends this profile argument to its root. A nested
+        // or absolute spelling cannot identify an archive's direct child.
+        let profile = env("LOOM_CODEX_PROFILE")?;
+        let Some(name) = profile
+            .to_str()
+            .filter(|name| egress_proxy::rotation::is_account_name(name))
+        else {
+            return Some("unmapped".into());
+        };
+        root.as_ref()?.join(name)
+    };
     Some(
         crate::observability::lifecycle::role_session::classify_codex_store(
             None,
-            Some(Path::new(&home)),
+            Some(&home),
             root.as_deref(),
         )
         .unwrap_or_else(|| "unmapped".into()),
@@ -2107,6 +2121,11 @@ mod codex_adapter_tests {
         assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("unmapped"));
         cmd.env("LOOM_SPAWN_NO_EXPORT", "1");
         assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("codex-profile:alpha"));
+        cmd.env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env_remove("CODEX_HOME")
+            .env_remove("LOOM_CODEX_HOME")
+            .env("LOOM_CODEX_PROFILE", "alpha/alternate");
+        assert_eq!(super::codex_launch_store(&cmd).as_deref(), Some("unmapped"));
     }
 
     #[test]
