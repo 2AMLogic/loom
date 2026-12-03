@@ -45,6 +45,7 @@
 //! own retained log after the fact and calls in here. See that module for the
 //! design decision and its live call sites.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -204,6 +205,17 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(".bad_accounts.lock")
 }
 
+// Read the original marks array and keep writing it until account-level
+// backoff state is needed. Updating both in one rename makes a refusal atomic.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PoolMarks {
+    marks: Vec<BadMark>,
+    backoff: BTreeMap<String, backoff::Streak>,
+}
+
+mod backoff;
+pub(crate) use backoff::{observe_zai, observe_zai_launch, ZaiObservation};
+
 /// Every recorded mark for `provider`, expired or not. Callers that need only
 /// the currently-active one should use [`active_mark`].
 ///
@@ -219,13 +231,25 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 /// The message names the path and the *shape* of the failure only — `reason`
 /// is free text, and a parse error's own rendering can quote file contents.
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
+    Ok(read_pool_marks(root, provider)?.marks)
+}
+
+fn read_pool_marks(root: &Path, provider: &str) -> Result<PoolMarks, String> {
     let path = marks_path(root, provider);
     let body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PoolMarks::default()),
         Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
     };
-    serde_json::from_str(&body).map_err(|e| {
+    let parsed = if body.trim_start().starts_with('[') {
+        serde_json::from_str(&body).map(|marks| PoolMarks {
+            marks,
+            ..Default::default()
+        })
+    } else {
+        serde_json::from_str(&body)
+    };
+    parsed.map_err(|e| {
         format!(
             "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
              state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
@@ -238,12 +262,17 @@ pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
     })
 }
 
-fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), String> {
+fn write_marks(root: &Path, provider: &str, store: &PoolMarks) -> Result<(), String> {
     let dir = provider_dir(root, provider);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = marks_path(root, provider);
-    let body = serde_json::to_string_pretty(marks).map_err(|e| e.to_string())?;
+    let body = if store.backoff.is_empty() {
+        serde_json::to_string_pretty(&store.marks)
+    } else {
+        serde_json::to_string_pretty(store)
+    }
+    .map_err(|e| e.to_string())?;
     // `write_secret`, not `fs::write`: this file holds no key material by
     // construction, but `reason` is free text an operator may well paste a
     // provider error body into, and `health`/`list` only warn about loose
@@ -408,16 +437,7 @@ fn write_mark(
     // phantom `0/0` provider in `health` — and a typo'd name silently marked
     // nothing the operator meant. This also guarantees the lock's parent
     // directory exists (the lock is itself a `mkdir`).
-    let dir = provider_dir(root, provider);
-    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
-    if !registered
-        .iter()
-        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name))
-    {
-        return Err(format!("no such account {provider}/{name}"));
-    }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    let _lock = lock_registered(root, provider, name)?;
     let now = epoch_now();
     let wanted = match horizon {
         Horizon::Cooldown(cooldown_secs) => cooldown_secs.map(|secs| now + secs),
@@ -430,33 +450,7 @@ fn write_mark(
     };
     // `?`: refuse to rewrite an unusable file from an empty read, which would
     // permanently drop every other account's mark.
-    let mut marks = read_marks(root, provider)?;
-    if never_shorten {
-        let covering = marks
-            .iter()
-            .filter(|m| {
-                m.name == name
-                    && m.is_active_at(now)
-                    // Account-wide covers every class; otherwise only the
-                    // same class covers (a class mark never covers an
-                    // account-wide request).
-                    && (m.model_class.is_none() || m.model_class == model_class)
-                    && match (m.resets_at, wanted.map(|w| w - now)) {
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                        (Some(have), Some(want)) => {
-                            have >= now.saturating_add(want) || duplicate_covers(m, have, want, now)
-                        }
-                    }
-            })
-            .max_by_key(|m| m.resets_at.unwrap_or(u64::MAX));
-        if let Some(existing) = covering {
-            return Ok(MarkWrite::AlreadyCovered(existing.clone()));
-        }
-    }
-    // Replace only the same (account, class) pair: a class-scoped mark must
-    // not clear the account-wide one, nor another class's.
-    marks.retain(|m| !(m.name == name && m.model_class == model_class));
+    let mut store = read_pool_marks(root, provider)?;
     let mark = BadMark {
         name: name.to_string(),
         reason: reason.replace(['\n', '\r'], " "),
@@ -464,14 +458,73 @@ fn write_mark(
         resets_at: wanted,
         model_class,
     };
+    let policy = if never_shorten {
+        MarkPolicy::EscalateOrDeduplicate
+    } else {
+        MarkPolicy::Replace
+    };
+    let write = update_mark(&mut store.marks, mark, policy);
+    if matches!(write, MarkWrite::Written(_)) {
+        write_marks(root, provider, &store)?;
+    }
+    Ok(write)
+}
+
+fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock, String> {
+    let dir = provider_dir(root, provider);
+    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
+    if !registered
+        .iter()
+        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name))
+    {
+        return Err(format!("no such account {provider}/{name}"));
+    }
+    MkdirLock::acquire(&lock_path(root, provider))
+        .map_err(|e| format!("cannot lock bad-marks file: {e}"))
+}
+
+#[derive(PartialEq)]
+enum MarkPolicy {
+    Replace,
+    Escalate,
+    EscalateOrDeduplicate,
+}
+
+fn update_mark(marks: &mut Vec<BadMark>, mark: BadMark, policy: MarkPolicy) -> MarkWrite {
+    let now = mark.marked_at;
+    if policy != MarkPolicy::Replace {
+        let covering = marks
+            .iter()
+            .filter(|m| {
+                m.name == mark.name
+                    && m.is_active_at(now)
+                    // Account-wide covers every class; otherwise only the
+                    // same class covers (a class mark never covers an
+                    // account-wide request).
+                    && (m.model_class.is_none() || m.model_class == mark.model_class)
+                    && match (m.resets_at, mark.resets_at.map(|w| w - now)) {
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                        (Some(have), Some(want)) => {
+                            have >= now.saturating_add(want) || (policy == MarkPolicy::EscalateOrDeduplicate && duplicate_covers(m, have, want, now))
+                        }
+                    }
+            })
+            .max_by_key(|m| m.resets_at.unwrap_or(u64::MAX));
+        if let Some(existing) = covering {
+            return MarkWrite::AlreadyCovered(existing.clone());
+        }
+    }
+    // Replace only the same (account, class) pair: a class-scoped mark must
+    // not clear the account-wide one, nor another class's.
+    marks.retain(|m| !(m.name == mark.name && m.model_class == mark.model_class));
     marks.push(mark.clone());
     marks.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.model_class.cmp(&b.model_class))
     });
-    write_marks(root, provider, &marks)?;
-    Ok(MarkWrite::Written(mark))
+    MarkWrite::Written(mark)
 }
 
 /// Clear every mark for `provider/name` (an operator override, or a successful
@@ -513,7 +566,8 @@ pub fn unmark_for_class(
     }
     let _lock = MkdirLock::acquire(&lock_path(root, provider))
         .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
-    let mut marks = read_marks(root, provider)?;
+    let mut store = read_pool_marks(root, provider)?;
+    let marks = &mut store.marks;
     let before = marks.len();
     marks.retain(|m| {
         m.name != name
@@ -524,7 +578,7 @@ pub fn unmark_for_class(
     if marks.len() == before {
         return Err(no_such_mark(provider, name, model_class.as_deref()));
     }
-    write_marks(root, provider, &marks)
+    write_marks(root, provider, &store)
 }
 
 fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String {
@@ -544,13 +598,15 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
     }
     let _lock = MkdirLock::acquire(&lock_path(root, provider))
         .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
-    let mut marks = read_marks(root, provider)?;
+    let mut store = read_pool_marks(root, provider)?;
+    let marks = &mut store.marks;
     let before = marks.len();
     marks.retain(|m| m.name != name);
-    if marks.len() == before {
+    let backoff = store.backoff.remove(name);
+    if marks.len() == before && backoff.is_none() {
         return Ok(());
     }
-    write_marks(root, provider, &marks)
+    write_marks(root, provider, &store)
 }
 
 /// The active (not-yet-reset) mark for `name`, if any, at `now` — the
