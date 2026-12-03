@@ -990,8 +990,7 @@ same key and the same rules, so step duration and load can be read by size:
   an API-key pool account (see [Pool seat](#pool-seat-15291-15418)). Absent,
   never empty, for an environment credential, a gateway route, a subscription
   seat, or when the attempt's run spans disagree on the label.
-- **The Judge spawn gate's answer** (#16728), so a Judge step admitted while
-  its head's CI was young is classified from the span alone. Every
+- **The Judge spawn gate's answer** (#16728). Every
   `loom.dispatch.step` of a Judge step that reached the gate — spawned or
   refused, by the gate or after it — carries `loom.step.ci_state` (the
   no-verdict backstop's reading of the head: `young`, `stuck` or `settled`,
@@ -1007,13 +1006,18 @@ same key and the same rules, so step duration and load can be read by size:
   reads nothing: `unread`, no head. A Judge step refused before the gate (the
   captain, the launch admission, a credential pool) carries none of the keys,
   and no other role carries them. The gate's own refusal stays
-  `loom.dispatch.reason=ci_pending`. The leak #16721 traced is a Judge step
-  with `loom.dispatch.admission_result=spawned`, `loom.step.ci_state=young`
-  and `loom.step.ci_settled_red=false`: its `loom.step.ci_cache_hit` and row
-  counts then say whether the gate read that head itself or reused an older
-  answer. `loom.step.ci_state=young` with `loom.step.ci_pending_rows=0` is
-  #16721's hold: a context the base branch requires has not registered on the
-  head, which holds it like young pending CI for the same 6 h.
+  `loom.dispatch.reason=ci_pending`. A `young` reading with zero pending rows
+  can mean a required context has yet to register on the head. The same
+  6 h hold applies as for young pending CI (#16721).
+
+  To find Judge sessions that launched and later reported pending CI, select
+  `loom.sweep` closes with `loom.role=judge` and `loom.step.outcome.reason=ci_pending`.
+  Match each close to the `loom.dispatch.step` span with the same `loom.repo`
+  and `loom.sweep_id` and `loom.dispatch.admission_result=spawned`. Inspect
+  the recorded head SHA, CI state, cache-hit and settled-red flags, and the
+  check-run, status and pending row counts on that span. For example,
+  `loom.step.ci_state=settled` with `loom.step.ci_cache_hit=true` shows that
+  the gate reused a settled reading before the Judge reported pending CI.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
