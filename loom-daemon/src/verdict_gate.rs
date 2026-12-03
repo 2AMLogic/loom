@@ -43,6 +43,12 @@
 //!   ([`lease_start`]), never later than the agent's `--review-started`
 //!   ([`resolve_start`]); an approval with no resolvable start is refused.
 //!
+//! - [`independent`] — the runtime record on each verdict comment and the
+//!   two-runtime proof a protected merge consumes (#16709). A same-head
+//!   approval from a *different*, known runtime is an independent review, so
+//!   [`decide`] does not dedupe it and [`reconcile`] does not withdraw it;
+//!   every other case is unchanged.
+//!
 //! The exact-head CI read (#10485) is deliberately NOT here: that gate reads
 //! check runs through `forge wait-checks`. This one only reads what the forge
 //! already says about the PR (comments and labels).
@@ -53,6 +59,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::claim_reconciliation::VerdictKind;
+
+pub mod independent;
 
 /// How long a same-head, same-verdict marker counts as "another Judge's
 /// verdict is still landing" rather than history (`--window-secs`).
@@ -114,6 +122,9 @@ pub struct PriorMarker {
     pub verdict: VerdictKind,
     /// When the carrying comment was created, if the listing said.
     pub created_at: Option<DateTime<Utc>>,
+    /// The runtime the carrying comment's `loom:verdict-runtime` line records
+    /// (#16709); `None` for a legacy or unattributed comment.
+    pub runtime: Option<String>,
 }
 
 /// The gate's answer.
@@ -184,6 +195,7 @@ pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
                         sha: cap[1].to_string(),
                         verdict,
                         created_at,
+                        runtime: independent::attribution(body).map(|a| a.runtime),
                     });
                 }
             }
@@ -380,9 +392,24 @@ pub fn reconcile(
         // impossible until the comment is visible, so never stable.
         return Reconciled::OwnNotVisible(own_nonce.to_string());
     };
+    // #16709: an approval recorded by a different, known runtime is a second
+    // independent review, not a concurrent duplicate of this one, so it never
+    // makes this caller withdraw its comment. Unattributed rivals, and any
+    // rival of an unattributed caller, keep the pre-#16709 arbitration.
+    let runtime_of = |id: u64| {
+        comments
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_u64) == Some(id))
+            .and_then(independent::comment_runtime)
+    };
+    let own_runtime = runtime_of(own);
     let rival_first = marker_ids(comments, sha, verdict)
         .into_iter()
-        .any(|id| id > seen_same_max_id && id < own);
+        .filter(|id| *id > seen_same_max_id && *id < own)
+        .any(|id| {
+            verdict != VerdictKind::Approved
+                || !independent::independent(own_runtime.as_deref(), runtime_of(id).as_deref())
+        });
     if rival_first {
         Reconciled::Duplicate(own)
     } else {
@@ -728,6 +755,9 @@ pub struct GateInput<'a> {
     pub own_sweep: Option<&'a str>,
     /// `--acknowledged-comment` ids excluded from the comment check (#13134).
     pub acknowledged: &'a [u64],
+    /// The runtime this caller's comment will record (`LOOM_RUNTIME`, #16709);
+    /// `None` when unknown, which keeps the pre-#16709 dedupe.
+    pub own_runtime: Option<&'a str>,
 }
 
 /// The pre-post decision. Pure; see the module docs for the rules.
@@ -785,6 +815,19 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
     let age = prior.created_at.map(|t| (input.now - t).num_seconds());
     // An unknown age counts as recent: for a dedupe that is the harmless side.
     let recent = age.is_none_or(|a| a < input.window_secs);
+    // #16709: a same-head approval from another known runtime is the second,
+    // independent review a protected merge needs, not a repeat of this one.
+    let independent_review = approving
+        && prior.verdict == input.verdict
+        && independent::independent(input.own_runtime, prior.runtime.as_deref());
+    if independent_review {
+        return Decision::Proceed(format!(
+            "the approval at {} was recorded by runtime {}; this is an independent review by              runtime {} (#16709)",
+            prior.sha,
+            prior.runtime.as_deref().unwrap_or(independent::UNKNOWN),
+            input.own_runtime.unwrap_or(independent::UNKNOWN)
+        ));
+    }
     if prior.verdict == input.verdict && recent {
         return Decision::Dedupe(format!(
             "a {} verdict for {} was posted {} ago (window {}s); not posting a second one",

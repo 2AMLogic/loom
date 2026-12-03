@@ -18,6 +18,11 @@
 #     read-after-write lag) is re-read, never re-posted, and never advised to be
 #   - #16004: a lag the REAL verb waited out is answered `STABLE listed-after=N`
 #     and recorded by the script, and the verdict still goes live
+#   - #16709: every verdict records its runtime and session; a second approval
+#     of the same head from another runtime is posted (not deduped) and
+#     `forge verdict-proof` reads the pair back as COMPLETE, while a same-runtime
+#     repeat, a legacy record, a stale head and a superseding changes-requested
+#     leave it INCOMPLETE
 #
 # test-post-verdict.sh pins the shell wiring with a mock daemon; the decision
 # rules are unit-tested in loom-daemon/src/verdict_gate/tests.rs. This suite is
@@ -68,7 +73,9 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 if [[ "${1:-}" == "api" ]]; then
   # the #10485 final head compare reads exactly pulls/<N> (not /reviews, /comments)
-  if [[ "$method" == GET && "$path" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then cat "$D/cur-sha"; exit 0; fi
+  # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
+  if [[ "$method" == GET && "$path" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
+    if [[ -n "$jqf" ]]; then cat "$D/cur-sha"; else printf '{"head":{"sha":"%s"}}\n' "$(cat "$D/cur-sha")"; fi; exit 0; fi
   # #13927: a wedged formal-reviews read — the reconciliation gate's fetch
   # never writes and never exits on its own.
   [[ -f "$D/rev-hang" && "$path" == *"/reviews"* ]] && sleep 30
@@ -653,6 +660,71 @@ lacks "nothing to repair" "$OUT" "IS POSTED"
 # suffix the STABLE arm still matches), and the script records the lag on stderr.
 contains "records the lag the real verb waited out, naming the read" "$OUT" "approved verdict comment on PR #15996 was listed only on read 2 of the post-write reconcile (read-after-write lag on the forge, #16004)"
 check "exactly one lag line: the post-label re-read listed it at once" 1 "$(grep -c 'was listed only on read' <<<"$OUT")"
+
+echo "== #16709: a verdict records the runtime and session that rendered it =="
+JUDGE_A="step-judge-16709-$(date +%s)"
+JUDGE_B="step-judge-16709-$(( $(date +%s) + 1 ))"
+JUDGE_C="step-judge-16709-$(( $(date +%s) + 3 ))"
+proof() { PROOF="$("$LOOM_DAEMON_BIN" forge verdict-proof 16709 --repo owner/repo --sha "${1:-$HEAD}" 2>&1)"; PRC=$?; }
+state "[]" loom:review-requested loom:reviewing
+LOOM_RUNTIME=claude LOOM_SWEEP_ID="$JUDGE_A" pv 16709 approved "$HEAD" --body "Approved: covered by the new tests."
+check "first approval: exit 0" 0 "$RC"
+contains "the runtime line names runtime and session" "$(jq -r '.[-1].body' "$STUB_DIR/comments.json")" "<!-- loom:verdict-runtime runtime=claude session=$JUDGE_A -->"
+contains "the verdict marker is unchanged" "$(jq -r '.[-1].body' "$STUB_DIR/comments.json")" "<!-- loom:verdict-sha sha=$HEAD verdict=approved -->"
+proof
+check "one approval: proof exit 10" 10 "$PRC"
+contains "one approval: waits for a second runtime" "$PROOF" "INCOMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude awaiting-second-runtime"
+
+echo "== #16709: a same-runtime repeat is still deduped and proves nothing more =="
+rm -f "$STUB_DIR/posted.log"
+printf 'loom:review-requested\nloom:reviewing\n' > "$STUB_DIR/labels.txt"
+LOOM_RUNTIME=claude LOOM_SWEEP_ID="$JUDGE_C" pv 16709 approved "$HEAD" --body "Approved again on the same runtime."
+check "same runtime: exit 0" 0 "$RC"
+check "same runtime: no second comment" "" "$POSTED"
+contains "same runtime: says why" "$OUT" "not posting a duplicate"
+proof
+check "same runtime: proof still exit 10" 10 "$PRC"
+
+echo "== #16709: an approval from another runtime is posted and completes the proof =="
+rm -f "$STUB_DIR/posted.log"
+printf 'loom:review-requested\nloom:reviewing\n' > "$STUB_DIR/labels.txt"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved: an independent second review."
+check "second runtime: exit 0" 0 "$RC"
+check "second runtime: posted" 16709 "$POSTED"
+check "two verdict comments stand" 2 "$(jq length "$STUB_DIR/comments.json")"
+check "second runtime: loom:pr only" "loom:pr " "$LABELS"
+proof
+check "two runtimes: proof exit 0" 0 "$PRC"
+contains "two runtimes: COMPLETE" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
+contains "two runtimes: each attributed to its session" "$PROOF" "claude:$JUDGE_A@1,codex:$JUDGE_B@2"
+
+echo "== #16709: a stale head leaves the proof incomplete =="
+printf %s "$MOVED" > "$STUB_DIR/cur-sha"
+proof "$HEAD"
+check "moved head: proof exit 10" 10 "$PRC"
+contains "moved head: named stale" "$PROOF" "stale-head"
+printf %s "$HEAD" > "$STUB_DIR/cur-sha"
+
+echo "== #16709: a superseding changes-requested voids the pair =="
+LOOM_RUNTIME=opencode LOOM_SWEEP_ID="step-judge-16709-$(( $(date +%s) + 2 ))" pv 16709 changes-requested "$HEAD" --body "Please fix the failing unit test."
+check "rejection: exit 0" 0 "$RC"
+proof
+check "superseded: proof exit 10" 10 "$PRC"
+contains "superseded: named" "$PROOF" "superseded"
+
+echo "== #16709: a legacy approval counts for nothing; an unset runtime is recorded unknown =="
+state "$(jq -n --arg s "$HEAD" '[{id: 1, body: ("LGTM\n\n<!-- loom:verdict-sha sha=" + $s + " verdict=approved -->"), created_at: "2026-01-01T00:00:00Z", user: {login: "a-judge", type: "User"}, author_association: "MEMBER"}]')" loom:review-requested
+env -u LOOM_RUNTIME LOOM_SWEEP_ID="$JUDGE_A" "$POST_VERDICT" 16710 approved "$HEAD" --body "Approved: covered by the new tests." >/dev/null 2>&1
+contains "unset runtime: recorded unknown" "$(jq -r '.[-1].body' "$STUB_DIR/comments.json")" "<!-- loom:verdict-runtime runtime=unknown session=$JUDGE_A -->"
+PROOF="$("$LOOM_DAEMON_BIN" forge verdict-proof 16710 --repo owner/repo 2>&1)"; PRC=$?
+check "legacy + unknown: proof exit 10" 10 "$PRC"
+contains "legacy + unknown: nothing attributed" "$PROOF" "no-attributed-approval"
+
+echo "== #16709: a body carrying its own runtime line is refused =="
+state "[]" loom:review-requested
+LOOM_RUNTIME=codex pv 16711 approved "$HEAD" --body "Approved. <!-- loom:verdict-runtime runtime=codex session=x -->"
+check "forged line: exit 2" 2 "$RC"
+check "forged line: nothing posted" "" "$POSTED"
 
 echo "== a hung review read refuses with distinct timeout wording (#13927) =="
 # The gate's formal-reviews fetch wedges (never returns). The approval must be
