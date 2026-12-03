@@ -1,4 +1,4 @@
-use crate::activity::{ActivityEntry, ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
+use crate::activity::{ClaimResult, ClaimType, ClaimsSummary, IssueClaim};
 use crate::errors::DaemonError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,20 +41,8 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    GetTerminalOutput {
-        id: TerminalId,
-        start_byte: Option<usize>,
-    },
     CheckSessionHealth {
         id: TerminalId,
-    },
-    GetTerminalActivity {
-        id: TerminalId,
-        limit: usize,
-    },
-    /// Get the current git commit hash for a directory
-    GetCurrentCommit {
-        working_dir: String,
     },
     // ========================================================================
     // Issue Claim Registry Requests (Issue #1159)
@@ -597,10 +585,6 @@ pub enum Response {
     TerminalList {
         terminals: Vec<TerminalInfo>,
     },
-    TerminalOutput {
-        output: String,
-        byte_count: usize,
-    },
     /// Response from `SendInput` with tracking info for git changes
     InputSent {
         input_id: i64,
@@ -608,13 +592,6 @@ pub enum Response {
     },
     SessionHealth {
         has_session: bool,
-    },
-    TerminalActivity {
-        entries: Vec<ActivityEntry>,
-    },
-    /// Response with current git commit hash
-    CurrentCommit {
-        commit: Option<String>,
     },
     // ========================================================================
     // Issue Claim Registry Responses (Issue #1159)
