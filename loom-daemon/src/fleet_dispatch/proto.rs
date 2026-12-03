@@ -89,7 +89,7 @@ pub const REFUSE_CLAIM_LOST: &str = "claim_lost";
 /// The `refuse` reasons the captain counts by name (spec §5.4): the worker's
 /// existing refusal tokens. Any other token is counted as `other`, so a
 /// worker cannot grow the refusals metric's label set.
-pub const REFUSE_REASONS: [&str; 23] = [
+pub const REFUSE_REASONS: &[&str] = &[
     REFUSE_CLAIM_LOST,
     "already_closed",
     "already_landed",
@@ -108,6 +108,7 @@ pub const REFUSE_REASONS: [&str; 23] = [
     "no_token_pool",
     "pool_exhausted",
     "runtime_rejected",
+    "runtime_excluded",
     "model_runtime_mismatch",
     "admission_refused",
     // `step_spawn::give_back` substitutes this for the step's own reason when

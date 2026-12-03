@@ -18,6 +18,13 @@ pub type SweepId = String;
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
     Ping,
+    /// Read fresh in-process jemalloc counters from the running daemon (#16591).
+    ///
+    /// Answered synchronously from `handle_request` with
+    /// [`Response::AllocatorStats`], carrying the daemon's own PID alongside the
+    /// refreshed `stats.*` values so `allocator-probe` can verify it is pairing
+    /// counters with `/proc` figures from the exact same process.
+    AllocatorStats,
     /// Ask the daemon for the absolute path of its primary workspace root
     /// (#14534): the directory where the credential refresh publishes every
     /// owner's App `GH_CONFIG_DIR`. A CLI process launched outside the unit
@@ -522,6 +529,13 @@ pub enum Request {
 #[serde(tag = "type", content = "payload")]
 pub enum Response {
     Pong,
+    /// Result of [`Request::AllocatorStats`] (#16591): the daemon's PID and its
+    /// refreshed in-process jemalloc counters (`None` when the binary was not
+    /// built with jemalloc as its global allocator, e.g. macOS).
+    AllocatorStats {
+        pid: u32,
+        stats: Option<crate::allocator::JemallocStats>,
+    },
     /// Result of [`Request::GetPrimaryWorkspaceRoot`] (#14534): the daemon's
     /// absolute primary workspace root, and nothing else.
     PrimaryWorkspaceRoot {

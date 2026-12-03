@@ -3,17 +3,21 @@
 //!
 //! Shared runners (`git_run`, `get_current_commit`, `is_git_repo`), the
 //! `--git-common-dir` resolvers (`git_common_dir`, `git_common_dir_bounded`),
-//! the local `<remote>/HEAD` symbolic-ref probes (`remote_head_ref`,
-//! `remote_head_ref_bounded`, `remote_head_short`, `remote_head_branch`),
-//! plus the `git diff --numstat` probes that size a worktree's own changes
-//! against its mainline — the aggregate lines-added/lines-removed pair and the
-//! per-path rows sweep-outcome telemetry records. Every probe is a local `git`
-//! invocation inside the worktree; none calls the forge.
+//! the cached per-checkout facts ([`origin_url`], [`origin_url_bounded`];
+//! see [`checkout_facts`]), the local `<remote>/HEAD` symbolic-ref probes
+//! (`remote_head_ref`, `remote_head_ref_bounded`, `remote_head_short`,
+//! `remote_head_branch`), plus the `git diff --numstat` probes that size a
+//! worktree's own changes against its mainline — the aggregate
+//! lines-added/lines-removed pair and the per-path rows sweep-outcome
+//! telemetry records. Every probe is a local `git` invocation inside the
+//! worktree; none calls the forge.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+pub(crate) mod checkout_facts;
+pub use checkout_facts::{origin_url, origin_url_bounded};
 
 /// Run `git -C <dir> <args>` and return the raw [`Output`].
 ///
@@ -63,55 +67,22 @@ pub fn is_git_repo(working_dir: &Path) -> bool {
 /// `<repo>/a/b/../..`. Git does the anchoring here instead, so every caller
 /// gets the same normalized `<repo>/.git`.
 ///
-/// `None` when `git` cannot be run, exits non-zero (`dir` is not inside a
-/// repository), or answers nothing. Unbounded — callers with an explicit hang
-/// ceiling use [`git_common_dir_bounded`].
+/// Cached per checkout (#16638): the answer is reused while the checkout's
+/// `.git` (and, for a linked worktree, its `commondir`) still `stat`s as it
+/// did, so a warm lookup runs no subprocess. `None` when `git` cannot be run,
+/// exits non-zero (`dir` is not inside a repository), or answers otherwise
+/// than with a path; that is asked again every time. Unbounded — callers with
+/// an explicit hang ceiling use [`git_common_dir_bounded`].
 #[must_use]
 pub fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let output = git_run(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
-    parse_common_dir_output(&output)
+    checkout_facts::common_dir_as("git", dir, None)
 }
 
 /// [`git_common_dir`], bounded by `timeout`: `None` also when `git` outlives
 /// it, so a caller with an explicit hang ceiling keeps that exact budget.
 #[must_use]
 pub fn git_common_dir_bounded(dir: &Path, timeout: Duration) -> Option<PathBuf> {
-    let outcome = crate::cmd_out::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        dir,
-        timeout,
-    );
-    parse_common_dir_output(outcome.ok_output()?)
-}
-
-/// Decode one `--git-common-dir` answer: `None` unless `git` exited zero and
-/// printed a path. Only the trailing `\r`/`\n` terminator is stripped; the
-/// path bytes are kept raw on Unix, so a non-UTF-8 path survives intact
-/// instead of being lossily rewritten.
-fn parse_common_dir_output(output: &Output) -> Option<PathBuf> {
-    if !output.status.success() {
-        return None;
-    }
-    let mut end = output.stdout.len();
-    while end > 0 && matches!(output.stdout[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-    Some(path_from_raw_bytes(output.stdout[..end].to_vec()))
-}
-
-#[cfg(unix)]
-fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt as _;
-    PathBuf::from(OsString::from_vec(bytes))
-}
-
-#[cfg(not(unix))]
-fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&bytes).to_string())
+    checkout_facts::common_dir_as("git", dir, Some(timeout))
 }
 
 /// `git symbolic-ref refs/remotes/<remote>/HEAD` in `dir`: the target of the
