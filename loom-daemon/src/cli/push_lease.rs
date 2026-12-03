@@ -606,10 +606,14 @@ echo {mode}
             &forge,
             r#"#!/bin/sh
 set -e
+case "$1 $2 $3" in
+"config get git_protocol") echo https; exit 0 ;;
+"repo view fixture.test/base/repo") git remote get-url origin; exit $? ;;
+esac
 [ "$1 $2 $3" = "pr view 1" ]
 head=$(git ls-remote origin refs/heads/feature/x | cut -f1)
 base=$(git ls-remote origin refs/heads/main | cut -f1)
-printf '1\tOPEN\tfeature/x\t%s\tmain\t%s\n' "$head" "$base"
+printf '1\tOPEN\tfeature/x\t%s\tmain\t%s\tfixture.test/base/repo\n' "$head" "$base"
 "#,
         )
         .expect("write fake forge");
@@ -630,7 +634,9 @@ printf '1\tOPEN\tfeature/x\t%s\tmain\t%s\n' "$head" "$base"
     /// Returns (exit status ok, stderr).
     fn doctor_flow(work: &Path, pushes: &[&str]) -> (bool, String) {
         let (_bin, path) = strategy_path("rebase");
-        let mut script = String::from("set -e\nN=1\nCLAIM_HEAD_SHA=$(git rev-parse HEAD)\n");
+        let mut script = String::from(
+            "set -e\nN=1\nPR_REPO=fixture.test/base/repo\nCLAIM_HEAD_SHA=$(git rev-parse HEAD)\n",
+        );
         script.push_str(&prompt_block("### Verify the pin"));
         for step in pushes {
             script.push_str(step);
@@ -658,7 +664,7 @@ printf '1\tOPEN\tfeature/x\t%s\tmain\t%s\n' "$head" "$base"
         std::fs::write(work.join("f.txt"), "f\n").expect("write");
         run(&work, &["add", "f.txt"]);
         run(&work, &["commit", "-q", "-m", "feature"]);
-        // Tracking set, as `gh pr checkout` leaves it (the recipe pushes without a refspec).
+        // Set tracking as a same-repository checkout would.
         run(&work, &["push", "-q", "-u", "origin", "feature/x"]);
         (tmp, origin, work)
     }
