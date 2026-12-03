@@ -597,3 +597,94 @@ fn the_probe_reads_stay_on_the_gated_writes_credential() {
         assert_eq!(cfg, Some(dir.clone().into_os_string()), "{args:?}");
     }
 }
+
+/// #13306: a lookup made before the workspace reached the registry is not an
+/// answer. The registry file is then written by another surface, and the next
+/// lookup binds the root to its owner's writer instead of replaying a cached
+/// miss.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_lookup_before_registration_does_not_pin_the_root_to_the_process_credential() {
+    let late_repo = format!("{OWNER_B}/late-{}", unique());
+    let h = TwoOwners::build(true, true, vec![late_repo.clone()]);
+    let late = h.checkout("late", &late_repo, true);
+    assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&late), None);
+    h.register_at_runtime(&late, true);
+    assert_eq!(
+        crate::credential_preflight::gh_config_dir_for_root(&late),
+        Some(h.b_cfg.clone())
+    );
+}
+
+/// #13306: owner names are case-insensitive, so an `origin` spelling the
+/// established owner in another case finds the established writer.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn an_origin_spelling_the_owner_in_another_case_finds_its_writer() {
+    let late_repo = format!("{}/late-{}", OWNER_B.to_uppercase(), unique());
+    let h = TwoOwners::build(true, true, Vec::new());
+    let late = h.checkout("late", &late_repo, true);
+    h.register_at_runtime(&late, false);
+    assert_eq!(
+        crate::credential_preflight::gh_config_dir_for_root(&late),
+        Some(h.b_cfg.clone())
+    );
+}
+
+/// #13306: a binding made at lookup time does not outlive the registration it
+/// was made for: removed from the registry and added again under another
+/// owner, the root binds to that owner's writer, and removed outright it
+/// binds to none.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_binding_is_revalidated_when_the_workspace_is_replaced() {
+    use crate::workspace_registry::WorkspaceRegistry;
+    let c_repo = format!("{OWNER_C}/rc-{}", unique());
+    let h = TwoOwners::build(true, true, Vec::new());
+    let c_cfg = h.tmp.join("gh-config-by-owner").join(OWNER_C);
+    std::fs::create_dir_all(&c_cfg).unwrap();
+    crate::credential_preflight::register_owner_gh_config_dir(OWNER_C, &c_cfg);
+
+    let late = h.checkout("late", &format!("{OWNER_B}/late-{}", unique()), true);
+    h.register_at_runtime(&late, true);
+    assert_eq!(
+        crate::credential_preflight::gh_config_dir_for_root(&late),
+        Some(h.b_cfg.clone())
+    );
+
+    let mut registry = WorkspaceRegistry::load(&h.registry).unwrap();
+    registry.remove(&late);
+    registry.save(&h.registry).unwrap();
+    git(
+        &late,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://github.com/{c_repo}.git"),
+        ],
+    );
+    h.register_at_runtime(&late, true);
+    assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&late), Some(c_cfg));
+
+    let mut registry = WorkspaceRegistry::load(&h.registry).unwrap();
+    registry.remove(&late);
+    registry.save(&h.registry).unwrap();
+    assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&late), None);
+}
+
+/// #13306: a bind never republishes a writer that was evicted: with the
+/// owner's writer gone it binds nothing and leaves no root registration.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_bind_after_the_writer_was_evicted_binds_nothing() {
+    let h = TwoOwners::build(true, true, Vec::new());
+    let late = h.checkout("late", &format!("{OWNER_B}/late-{}", unique()), true);
+    crate::credential_preflight::unregister_owner_gh_config_dir(&h.b_cfg);
+    assert!(crate::credential_preflight::bind_root_to_registered_owner(
+        &std::fs::canonicalize(&late).unwrap(),
+        &format!("{OWNER_B}/x")
+    )
+    .is_none());
+    assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&late), None);
+}

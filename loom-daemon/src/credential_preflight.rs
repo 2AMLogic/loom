@@ -932,6 +932,14 @@ fn owner_of(owner_repo: &str) -> &str {
     owner_repo.split('/').next().unwrap_or(owner_repo)
 }
 
+/// The key an owner is registered and looked up under in the owner-slug map.
+/// GitHub owner names are case-insensitive, so a checkout whose `origin`
+/// spells the owner differently from the registration (`exampleowner` vs
+/// `ExampleOwner`) must still find the established writer (#13306).
+fn owner_key(owner: &str) -> String {
+    owner.to_ascii_lowercase()
+}
+
 /// #5401: the GitHub App mechanism mints exactly ONE installation token per
 /// daemon process, keyed on `root_owner_repo` (the workspace root's own
 /// `owner/repo`, from [`nwo_from_git_remote`]). An installation token is
@@ -1346,6 +1354,49 @@ pub(crate) fn remember_lookup_bound_root(root: &Path, owner_repo: &str) {
     }
 }
 
+/// Forget that `root` (canonical) was bound at lookup time.
+pub(crate) fn forget_lookup_bound_root(root: &Path) {
+    if let Ok(mut roots) = lookup_bound_roots().lock() {
+        roots.retain(|(r, _)| r != root);
+    }
+}
+
+/// The remote `root` was bound for at lookup time, if it was.
+pub(crate) fn lookup_bound_owner_repo(root: &Path) -> Option<String> {
+    lookup_bound_roots()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(r, _)| r == root)
+        .map(|(_, nwo)| nwo.clone())
+}
+
+/// Bind `root` to the writer registered for `owner_repo`'s owner, checking
+/// the writer and publishing the root while holding the owner-slug lock
+/// (#13306). [`unregister_owner_gh_config_dir`] takes that same lock to evict
+/// a writer before it drops the roots bound to it, so a bind either lands
+/// first and is removed by the eviction, or finds the writer gone and binds
+/// nothing: it can never republish a directory the eviction already removed.
+/// Returns the root's previous registration and the bound directory, or
+/// `None` when the owner has no writer (now).
+pub(crate) fn bind_root_to_registered_owner(
+    root: &Path,
+    owner_repo: &str,
+) -> Option<(Option<PathBuf>, PathBuf)> {
+    let owners = owner_slug_config_registry().lock().ok()?;
+    let dir = owners.get(&owner_key(owner_of(owner_repo)))?.clone();
+    let before = owner_root_config_registry()
+        .lock()
+        .ok()?
+        .insert(root.to_path_buf(), dir.clone());
+    if let Ok(mut roots) = roots_on_process_credential().lock() {
+        roots.remove(root);
+    }
+    remember_lookup_bound_root(root, owner_repo);
+    drop(owners);
+    Some((before, dir))
+}
+
 /// Every root bound at lookup time, with the remote each was bound for.
 #[must_use]
 pub fn roots_bound_at_lookup() -> Vec<(PathBuf, String)> {
@@ -1428,9 +1479,11 @@ pub fn clear_owner_root_registry() {
 /// so nothing registered it here: on a miss it is resolved from its own
 /// `origin` and bound to its owner's registered writer, the first time the
 /// daemon needs it ([`cross_owner::bind_root_to_owner_credential`], #13306).
-/// A root that resolves to none is remembered as resolved to the process
-/// credential, so that costs one `git remote get-url` per root, not one per
-/// call.
+/// A root confirmed to have no owner writer is remembered as resolved to the
+/// process credential, so that costs one `git remote get-url` per root, not
+/// one per call. A lookup that could not resolve the root (it is not in the
+/// registry yet, or the registry or `origin` could not be read) is not
+/// remembered and is retried.
 #[must_use]
 pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
     let key = normalize_registry_key(root);
@@ -1439,7 +1492,14 @@ pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
         .ok()
         .and_then(|map| map.get(&key).cloned());
     if let Some(dir) = registered {
-        return Some(dir);
+        // A binding made at lookup time is only as good as the workspace
+        // registration it was made for: the registry is rewritten behind the
+        // daemon's back, so a root removed and added again (possibly with a
+        // new `origin`) is revalidated rather than returned by path alone.
+        if !cross_owner::lookup_binding_is_stale(&key) {
+            return Some(dir);
+        }
+        cross_owner::unbind_lookup_bound_root(&key);
     }
     let no_owner_writer = owner_slug_config_registry()
         .lock()
@@ -1450,13 +1510,19 @@ pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
     if no_owner_writer || resolved {
         return None;
     }
-    let dir = cross_owner::bind_root_to_owner_credential(root);
-    if dir.is_none() {
-        if let Ok(mut roots) = roots_on_process_credential().lock() {
-            roots.insert(key);
+    match cross_owner::bind_root_to_owner_credential(root) {
+        cross_owner::Binding::Bound(dir) => Some(dir),
+        cross_owner::Binding::NoWriter => {
+            if let Ok(mut roots) = roots_on_process_credential().lock() {
+                roots.insert(key);
+            }
+            None
         }
+        // Not resolved (not registered yet, or the registry/origin could not
+        // be read): answer the process credential for this call only, and
+        // look again next time.
+        cross_owner::Binding::Unresolved => None,
     }
-    dir
 }
 
 /// Point `cmd`'s child `GH_CONFIG_DIR` at the credential scoped to `root`'s
@@ -1612,7 +1678,7 @@ fn owner_slug_config_registry() -> &'static Mutex<HashMap<String, PathBuf>> {
 /// resolved again, and the ones under `owner` find the new writer.
 pub fn register_owner_gh_config_dir(owner: &str, config_dir: &Path) {
     let changed = owner_slug_config_registry().lock().is_ok_and(|mut map| {
-        map.insert(owner.to_string(), config_dir.to_path_buf()) != Some(config_dir.to_path_buf())
+        map.insert(owner_key(owner), config_dir.to_path_buf()) != Some(config_dir.to_path_buf())
     });
     if changed {
         if let Ok(mut roots) = roots_on_process_credential().lock() {
@@ -1661,7 +1727,7 @@ pub fn gh_config_dir_for_owner_slug(owner_repo: &str) -> Option<PathBuf> {
     owner_slug_config_registry()
         .lock()
         .ok()?
-        .get(owner)
+        .get(&owner_key(owner))
         .cloned()
 }
 
