@@ -93,9 +93,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::bad_marks::{self, BadMark};
-use super::classify::{
-    classify, mark_scope_class, provider_lines, rate_limit_is_terminal, Classification,
-};
+use super::classify::{mark_scope_class, provider_lines, rate_limit_is_terminal, Classification};
 use super::reset;
 
 /// Prefix of the line `worker_spawn::run` writes before handing off to a
@@ -277,7 +275,8 @@ fn classify_launch_with_evidence<'a>(
     }
     // Guard 5: classification, reset and scope all use this launch's provider lines.
     let provider_text = provider_lines(output);
-    let classification = classify(&provider_text, exit_code.unwrap_or(1))?;
+    let classification =
+        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
     Some((record, classification, provider_text, output))
 }
 

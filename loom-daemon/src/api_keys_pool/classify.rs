@@ -727,6 +727,29 @@ pub fn provider_lines(region: &str) -> String {
     without_transcript(region)
 }
 
+/// Classify a launch's provider lines (#16599) without letting a structured
+/// 429 mask a stronger cause in the same launch, in either order.
+///
+/// [`classify`] returns on a recognised structured event before it looks at
+/// the prose table, so `1310` + a later `error.status=429` reads
+/// `RateLimited`, and a prose 401 + a structured 429 does too. Here each line
+/// is classified on its own and the strongest wins:
+/// `CredentialFailure` > `Exhausted` > `RateLimited` — the same precedence
+/// [`classify`] applies within a single text. Whole-text [`classify`] still
+/// contributes, for a signal that spans lines.
+#[must_use]
+pub fn classify_provider_lines(text: &str, exit_code: i32) -> Option<Classification> {
+    let rank = |c: Classification| match c {
+        Classification::RateLimited => 1,
+        Classification::Exhausted => 2,
+        Classification::CredentialFailure => 3,
+    };
+    std::iter::once(classify(text, exit_code))
+        .chain(text.lines().map(|line| classify(line, exit_code)))
+        .flatten()
+        .max_by_key(|c| rank(*c))
+}
+
 /// [`classify`] for the **automatic** path: a region of a retained launch log,
 /// which is a whole run's transcript rather than a provider's error output.
 ///

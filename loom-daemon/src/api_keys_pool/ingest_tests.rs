@@ -479,6 +479,38 @@ fn a_rate_limit_is_terminal_only_in_the_selected_launch_of_a_failed_run() {
     assert!(!refused.terminal_rate_limit);
 }
 
+/// #16599: a structured 429 in the same launch never masks a stronger cause,
+/// in either order — quota exhaustion and a credential failure both outrank it.
+#[test]
+fn a_structured_429_never_masks_exhaustion_or_a_credential_failure() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let s429 = r#"{"type":"error","error":{"status":429}}"#;
+    let prose401 = "Error: HTTP 401 Unauthorized";
+    let classify_of = |output: String| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", &output),
+            ANCHOR,
+            Some(1),
+        )
+        .unwrap()
+    };
+    for output in [
+        format!("{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}\n{s429}"),
+        format!("{s429}\n{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}"),
+    ] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::Exhausted, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+    for output in [format!("{prose401}\n{s429}"), format!("{s429}\n{prose401}")] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::CredentialFailure, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+}
+
 #[test]
 fn a_kimi_tool_message_cannot_supply_an_opencode_terminal_refusal() {
     let tmp = workspace(&["alpha"]);

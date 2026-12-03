@@ -1134,3 +1134,68 @@ fn provider_health_feedback_ignores_a_record_for_another_account() {
         );
     }
 }
+
+/// #16599: the bridge reads only the requested dispatch's own section of an
+/// append-mode log. A tool result echoing `sweep_id=<id>` must not hide the
+/// current launch, and a later dispatch's refusal is not this one's.
+#[test]
+fn the_bridge_reads_only_the_requested_dispatchs_section() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::ingest::LAUNCH_RECORD_PREFIX;
+    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER;
+    let launch = |_: ()| {
+        format!(
+            "{LAUNCH_RECORD_PREFIX}{}",
+            serde_json::json!({
+                "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+                "credentialSource": "pool", "credentialProvider": "loomtest",
+                "credentialAccount": "rate-seat",
+            })
+        )
+    };
+    let write = |registry: &SweepRegistry, sweep_id: &str, item: u32, body: String| {
+        let log = registry.entries.get(sweep_id).unwrap().log_path.clone();
+        std::fs::write(&log, body).unwrap();
+        let _ = item;
+    };
+
+    // (a) A tool result that prints this sweep's own ID, then the 1302.
+    let dir = tempdir().unwrap();
+    let (registry, id) = step_sweep_on_rate_seat(dir.path(), 16_610, "");
+    write(
+        &registry,
+        &id,
+        16_610,
+        format!(
+            "{marker} sweep_id={id} item=16610\n{}\n# LOOM_CLI_START runtime=opencode\n\
+             {{\"type\":\"tool_result\",\"output\":\"sweep_id={id}\"}}\n\
+             {CAPTURED_ZAI_RATE_LIMIT_EVENT}\n",
+            launch(())
+        ),
+    );
+    registry.apply_provider_health_feedback(&id, Some(1));
+    assert_eq!(
+        take_refusal(&id),
+        Some(ProviderRefusal::RateLimited),
+        "echoed id hid the launch"
+    );
+
+    // (b) The requested dispatch ended on a 500; the NEXT dispatch's 1302 is
+    // not its refusal.
+    let dir = tempdir().unwrap();
+    let (registry, id) = step_sweep_on_rate_seat(dir.path(), 16_611, "");
+    write(
+        &registry,
+        &id,
+        16_611,
+        format!(
+            "{marker} sweep_id={id} item=16611\n{}\n\
+             {{\"type\":\"error\",\"error\":{{\"status\":500}}}}\n\
+             {marker} sweep_id=step-builder-16611-2 item=16611\n{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n",
+            launch(()),
+            launch(())
+        ),
+    );
+    registry.apply_provider_health_feedback(&id, Some(1));
+    assert_eq!(take_refusal(&id), None, "a later dispatch's refusal was read as this one's");
+}

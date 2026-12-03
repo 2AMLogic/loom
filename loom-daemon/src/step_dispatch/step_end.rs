@@ -146,6 +146,21 @@ pub fn run_of(
         )
     } else {
         let outcome = outcome_ledger::classify(line, post);
+        // #16599: `rate_limited` is daemon-synthesized from exit-time provider
+        // evidence (`step.provider_refusal`), never an outcome-line token. A
+        // session that merely *reports* it (a forge rate limit, say) must not
+        // earn the uncharged exemption, so the reported refusal keeps the
+        // ordinary state-refusal handling under a reason of its own.
+        let outcome = if outcome.class == outcome_ledger::OutcomeClass::Refused
+            && outcome.reason == outcome_ledger::RATE_LIMITED
+        {
+            outcome_ledger::StepOutcome::new(
+                outcome_ledger::OutcomeClass::Refused,
+                outcome_ledger::REPORTED_RATE_LIMITED,
+            )
+        } else {
+            outcome
+        };
         // #14634: the observed classification gap. A step whose launcher
         // rejected its preflight (exit 78, no outcome line, nothing else
         // moved the item) classifies `failed`/`unclassified` — the receipt
@@ -942,6 +957,40 @@ mod tests {
         // An unchanged item whose claim is still held: the dead step's shape.
         let post = post_state(StepRole::Curator, &labels(&["loom:curating"]), false);
         outcome_ledger::classify(line, Some(post))
+    }
+
+    /// #16599: a session's own reported `refused` / `rate_limited` is not
+    /// exit-time provider evidence: it keeps the ordinary state-refusal
+    /// handling, never the uncharged exemption.
+    #[test]
+    fn a_reported_rate_limited_refusal_is_not_exempt() {
+        let step = EndedStep {
+            sweep_id: "step-builder-16599-1".into(),
+            item: 16599,
+            role: StepRole::Builder,
+            log_path: "/nonexistent".into(),
+            ran_for: std::time::Duration::from_secs(80),
+            timed_out: false,
+            provider_refusal: None,
+            launch_rejection: None,
+            sandbox_unavailable: false,
+            attempt: ended::AttemptEvidence::default(),
+        };
+        let line = outcome_ledger::StepOutcome::new(
+            outcome_ledger::OutcomeClass::Refused,
+            outcome_ledger::RATE_LIMITED,
+        );
+        let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
+        let run = run_of(&step, Some(&line), Some(post));
+        assert_ne!(
+            outcome_ledger::effect_of(
+                StepRole::Builder,
+                &run.outcome,
+                run.ran_for,
+                &outcome_ledger::LedgerConfig::default(),
+            ),
+            outcome_ledger::Effect::Uncharged
+        );
     }
 
     /// #13966 / #16599: a step whose provider feedback said its api-key seat

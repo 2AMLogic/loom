@@ -232,10 +232,30 @@ impl SweepRegistry {
         // same evidence resolves the deadline already written instead of
         // `exit time + window` (which would extend the hold and re-count).
         let (live_mark, evidence_at) = forget_in_run_watch(sweep_id);
-        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_at_since(
+        let Ok(contents) = std::fs::read_to_string(log_path) else {
+            return;
+        };
+        // #16599: read only this dispatch's own section of an append-mode log.
+        // `rfind("sweep_id=<id>")` takes the last mention to EOF, so a tool
+        // result echoing the id hides the current launch and a later dispatch's
+        // refusal can be read as this one's. A log with dispatch headers none
+        // of which names this sweep carries no evidence about it.
+        let (region, anchor) = match crate::step_dispatch::outcome_ledger::dispatch_section(
+            &contents,
+            sweep_id.as_str(),
+        ) {
+            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => {
+                (text, String::new())
+            }
+            crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
+            crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
+                (text, format!("sweep_id={sweep_id}"))
+            }
+        };
+        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
             &self.config.workspace_root,
-            log_path,
-            &format!("sweep_id={sweep_id}"),
+            region,
+            &anchor,
             exit_code,
             evidence_at,
         ) else {

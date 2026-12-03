@@ -199,6 +199,13 @@ pub const PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 /// statement counts. Daemon-synthesized, not an outcome-line token.
 pub const RATE_LIMITED: &str = "rate_limited";
 
+/// What a step session's own `refused` / `rate_limited` outcome line is
+/// recorded as (#16599). The session's word is not exit-time provider
+/// evidence, so it falls through [`effect_of`]'s `Refused` arm to the
+/// ordinary state-refusal streak ([`Effect::Reclassify`]) instead of
+/// [`RATE_LIMITED`]'s [`Effect::Uncharged`].
+pub const REPORTED_RATE_LIMITED: &str = "reported_rate_limited";
+
 /// The failure reason of a Codex step whose runtime sandbox refused every
 /// tool call (`SANDBOX_UNAVAILABLE`, #14455): the session exited 0 having run
 /// nothing. The class is `failed` (it is not a no-op and not a verdict), but
