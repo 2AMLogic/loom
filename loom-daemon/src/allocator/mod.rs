@@ -53,7 +53,7 @@ pub struct Totals {
     pub system_bytes: u64,
     /// The high-water mark of `system_bytes` (`system max`).
     pub max_system_bytes: u64,
-    /// Bytes in fastbin chunks.
+    /// Bytes in fastbin chunks, zero when glibc omits this total.
     pub fast_bytes: u64,
     /// Bytes in bin chunks, including the top chunk.
     pub rest_bytes: u64,
@@ -81,8 +81,8 @@ impl Totals {
     }
 }
 
-/// Parse the process-level block of a `malloc_info(3)` document. `None` when
-/// the document has no closing `</heap>` (nothing process-wide follows).
+/// Parse the process-level block of a `malloc_info(3)` document. Returns
+/// `None` if there is no closed heap or a required counter cannot be read.
 #[must_use]
 pub fn parse_malloc_info(xml: &str) -> Option<Totals> {
     let after_heaps = xml.rsplit_once("</heap>")?.1;
@@ -94,28 +94,26 @@ pub fn parse_malloc_info(xml: &str) -> Option<Totals> {
             .next()
             .and_then(|v| v.parse().ok())
     };
-    let total = |kind: &str, name: &str| -> Option<u64> {
+    let entry = |element: &str, kind: &str| {
+        let prefix = format!("<{element} type=\"{kind}\"");
         after_heaps
             .lines()
             .map(str::trim_start)
-            .find(|l| l.starts_with(&format!("<total type=\"{kind}\"")))
-            .and_then(|l| attribute(l, name))
+            .find(|line| line.starts_with(&prefix))
     };
-    let system = |kind: &str| -> Option<u64> {
-        after_heaps
-            .lines()
-            .map(str::trim_start)
-            .find(|l| l.starts_with(&format!("<system type=\"{kind}\"")))
-            .and_then(|l| attribute(l, "size"))
-    };
+    let mmap = entry("total", "mmap")?;
     Some(Totals {
         arenas: u32::try_from(arenas).ok()?,
-        system_bytes: system("current")?,
-        max_system_bytes: system("max")?,
-        fast_bytes: total("fast", "size")?,
-        rest_bytes: total("rest", "size")?,
-        mmap_count: total("mmap", "count")?,
-        mmap_bytes: total("mmap", "size")?,
+        system_bytes: attribute(entry("system", "current")?, "size")?,
+        max_system_bytes: attribute(entry("system", "max")?, "size")?,
+        // glibc 2.43 no longer has fastbins and omits the entire entry.
+        fast_bytes: match entry("total", "fast") {
+            Some(fast) => attribute(fast, "size")?,
+            None => 0,
+        },
+        rest_bytes: attribute(entry("total", "rest")?, "size")?,
+        mmap_count: attribute(mmap, "count")?,
+        mmap_bytes: attribute(mmap, "size")?,
     })
 }
 

@@ -48,6 +48,34 @@ fn parse_malloc_info_reads_the_process_block_after_the_last_heap() {
 }
 
 #[test]
+fn parse_malloc_info_reads_glibc_2_43_totals_without_fastbins() {
+    // Captured with malloc_info(0, stdout) using the Ubuntu 26.04 runner's
+    // libc6 package (2.43-2ubuntu2.7).
+    let xml = include_str!("fixtures/malloc-info-glibc-2.43.xml");
+    let totals = parse_malloc_info(xml).expect("glibc 2.43 process totals");
+    assert_eq!(
+        totals,
+        Totals {
+            arenas: 1,
+            system_bytes: 139_264,
+            max_system_bytes: 139_264,
+            fast_bytes: 0,
+            rest_bytes: 135_152,
+            mmap_count: 0,
+            mmap_bytes: 0,
+        }
+    );
+    assert_eq!(totals.in_use_bytes(), 4_112);
+    assert_eq!(totals.free_bytes(), 135_152);
+}
+
+#[test]
+fn parse_malloc_info_rejects_an_unreadable_fastbin_size() {
+    let xml = FIXTURE.replace("size=\"480\"", "size=\"invalid\"");
+    assert_eq!(parse_malloc_info(&xml), None);
+}
+
+#[test]
 fn parse_malloc_info_rejects_a_document_without_a_closed_heap() {
     assert_eq!(parse_malloc_info("<malloc version=\"1\">\n<heap nr=\"0\">\n"), None);
     assert_eq!(parse_malloc_info(""), None);
@@ -235,8 +263,9 @@ fn the_monitor_takes_its_cadence_from_the_env_and_zero_disables_it() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn glibc_totals() -> Totals {
-    parse_malloc_info(&malloc_info_xml().expect("malloc_info works on glibc"))
-        .expect("it closes its heaps")
+    let xml = malloc_info_xml().expect("malloc_info works on glibc");
+    parse_malloc_info(&xml)
+        .unwrap_or_else(|| panic!("unrecognized malloc_info from glibc {}:\n{xml}", libc_version()))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
