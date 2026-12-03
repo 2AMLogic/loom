@@ -187,14 +187,20 @@ fn an_unset_reader_fails_closed_naming_the_variable() {
     assert!(err.contains("TELEMETRY_READER_URL"), "{err}");
 }
 
+fn configured_reader() -> EndpointConfig {
+    EndpointConfig::resolve(
+        &serde_json::json!({"telemetry": {"signoz": {
+            "endpoint": "https://configured.internal:14341",
+            "headersFile": "/configured/headers"
+        }}}),
+        None,
+    )
+}
+
 #[cfg(unix)]
 #[test]
 fn a_flag_wins_over_the_configured_endpoint_and_headers_file() {
-    let configured = EndpointConfig {
-        endpoint: Some("https://configured.internal:14341".into()),
-        headers_file: Some(PathBuf::from("/configured/headers")),
-        ignored: Vec::new(),
-    };
+    let configured = configured_reader();
     let reader = QueryArgs {
         reader_url: Some(" http://127.0.0.1:1 ".into()),
         headers_file: Some(PathBuf::from("/flag/headers")),
@@ -250,11 +256,7 @@ fn a_reader_error_status_is_a_failure_with_its_answer() {
 
 #[test]
 fn the_configured_headers_file_is_bound_to_the_configured_origin() {
-    let configured = EndpointConfig {
-        endpoint: Some("https://configured.internal:14341".into()),
-        headers_file: Some(PathBuf::from("/configured/headers")),
-        ignored: Vec::new(),
-    };
+    let configured = configured_reader();
     let with_url = |url: &str| QueryArgs {
         reader_url: Some(url.into()),
         ..args()
@@ -285,10 +287,10 @@ fn the_configured_headers_file_is_bound_to_the_configured_origin() {
     .unwrap();
     assert_eq!(reader.headers_file.as_deref(), Some(Path::new("/flag/headers")));
     // No configured endpoint to bind to: the inherited file is refused too.
-    let headers_only = EndpointConfig {
-        endpoint: None,
-        ..configured
-    };
+    let headers_only = EndpointConfig::resolve(
+        &serde_json::json!({"telemetry": {"signoz": {"headersFile": "/configured/headers"}}}),
+        None,
+    );
     assert!(with_url("https://other.example")
         .reader(headers_only)
         .is_err());
@@ -299,4 +301,39 @@ fn the_configured_headers_file_is_bound_to_the_configured_origin() {
         .unwrap()
         .headers_file
         .is_none());
+}
+
+#[test]
+fn an_environment_url_override_preserves_the_headers_files_original_origin() {
+    let config = serde_json::json!({"telemetry": {"signoz": {
+        "endpoint": "https://configured.internal",
+        "headersFile": "/configured/headers"
+    }}});
+    let other = "https://override.internal";
+    let inherited = EndpointConfig::resolve_with_headers(&config, Some(other), Some("  "));
+    assert!(args()
+        .reader(inherited.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("different origin"));
+
+    // The final URL determines whether the inherited credential may be used.
+    let original = QueryArgs {
+        reader_url: Some("https://configured.internal:443".into()),
+        ..args()
+    };
+    let reader = original.reader(inherited).unwrap();
+    assert_eq!(reader.headers_file.as_deref(), Some(Path::new("/configured/headers")));
+
+    let unbound =
+        serde_json::json!({"telemetry": {"signoz": {"headersFile": "/configured/headers"}}});
+    assert!(args()
+        .reader(EndpointConfig::resolve(&unbound, Some(other)))
+        .is_err());
+
+    let paired = EndpointConfig::resolve_with_headers(&config, Some(other), Some("/env/headers"));
+    assert!(original.reader(paired.clone()).is_err());
+    let reader = args().reader(paired).unwrap();
+    assert_eq!(reader.endpoint, other);
+    assert_eq!(reader.headers_file.as_deref(), Some(Path::new("/env/headers")));
 }

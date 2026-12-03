@@ -206,6 +206,8 @@ pub struct EndpointConfig {
     /// The headers file, named (never its contents) so a caller can pass it
     /// to [`TelemetryReader::headers_file`].
     pub headers_file: Option<PathBuf>,
+    /// The endpoint paired with the selected headers file before URL overrides.
+    headers_endpoint: Option<String>,
     /// Retired keys still present in the configuration (dotted paths).
     pub ignored: Vec<String>,
 }
@@ -239,7 +241,6 @@ impl EndpointConfig {
         endpoint_env: Option<&str>,
         headers_env: Option<&str>,
     ) -> Self {
-        let env = endpoint_env;
         let block = |path: &str| {
             path.split('.')
                 .try_fold(config, |node, key| node.get(key))
@@ -250,22 +251,26 @@ impl EndpointConfig {
             .as_ref()
             .and_then(|b| b.get("endpoint"))
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
             .filter(|s| !s.is_empty());
-        let env = env
+        let endpoint = endpoint_env
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from);
+            .or(configured);
+        let headers_env = headers_env.map(str::trim).filter(|s| !s.is_empty());
         let headers_configured = neutral
             .as_ref()
             .and_then(|b| b.get("headersFile"))
-            .and_then(Value::as_str);
-        let headers_file = [headers_env, headers_configured]
-            .into_iter()
-            .flatten()
+            .and_then(Value::as_str)
             .map(str::trim)
-            .find(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .filter(|s| !s.is_empty());
+        // A URL from the environment can select a new reader, but only a
+        // headers file selected there can be paired with that override.
+        let headers_endpoint = if headers_env.is_some() {
+            endpoint
+        } else {
+            configured
+        };
         let mut ignored = Vec::new();
         if let Some(Value::Object(block)) = &neutral {
             ignored.extend(
@@ -279,8 +284,9 @@ impl EndpointConfig {
             ignored.push(RETIRED_CONFIG_KEY.to_string());
         }
         EndpointConfig {
-            endpoint: env.or(configured),
-            headers_file,
+            endpoint: endpoint.map(String::from),
+            headers_file: headers_env.or(headers_configured).map(PathBuf::from),
+            headers_endpoint: headers_endpoint.map(String::from),
             ignored,
         }
     }
@@ -314,16 +320,13 @@ pub fn same_origin(a: &str, b: &str) -> bool {
 /// The configured headers file a command may send to its reader, given an
 /// optional `--reader-url` override.
 ///
-/// The credential is bound to the configured endpoint's origin: a flag naming
-/// the same origin (or no flag) keeps it, while a different origin, or no
-/// configured endpoint to bind to, is refused rather than carrying the
-/// credential to a changed destination. With no configured headers file there
-/// is nothing to withhold.
+/// A config-file credential belongs to the config-file endpoint. An
+/// environment-supplied credential belongs to the endpoint selected by the
+/// environment and configuration. Compare that origin with the final reader.
 ///
 /// # Errors
 ///
-/// The override is a different origin from the configured reader and a
-/// headers file is configured.
+/// The selected reader has no matching origin for the inherited headers file.
 pub fn bound_headers_file(
     flag_url: Option<&str>,
     configured: &EndpointConfig,
@@ -331,12 +334,15 @@ pub fn bound_headers_file(
     let Some(headers) = &configured.headers_file else {
         return Ok(None);
     };
-    match (flag_url, &configured.endpoint) {
-        (None, _) => Ok(Some(headers.clone())),
-        (Some(flag), Some(bound)) if same_origin(flag, bound) => Ok(Some(headers.clone())),
-        _ => anyhow::bail!(
-            "--reader-url is a different origin from the configured reader, so the configured \
-             headers file is not sent to it; the credential is bound to the configured reader"
-        ),
-    }
+    let endpoint = flag_url.or(configured.endpoint.as_deref()).ok_or_else(|| {
+        anyhow::anyhow!("no telemetry-reader: set --reader-url, TELEMETRY_READER_URL or telemetry.signoz.endpoint")
+    })?;
+    anyhow::ensure!(
+        configured
+            .headers_endpoint
+            .as_deref()
+            .is_some_and(|bound| same_origin(endpoint, bound)),
+        "the selected reader has a different origin or the headers file has no bound endpoint"
+    );
+    Ok(Some(headers.clone()))
 }
