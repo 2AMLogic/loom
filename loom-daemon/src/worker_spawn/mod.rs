@@ -1911,6 +1911,9 @@ fn run_preflight(
                 )
             })
         {
+            if runtime == "opencode" {
+                crate::observability::lifecycle::opencode::bind(&mut command, run.context());
+            }
             run.command(&mut command);
             runtime_span = Some(run);
         }
@@ -1926,7 +1929,15 @@ fn run_preflight(
         exec(command)
     };
     if let Some(span) = runtime_span {
-        span.finish("spawn_failed", crate::telemetry::trace::SpanStatus::Error);
+        let mut attrs =
+            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+        if runtime == "opencode" {
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+        }
+        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
     }
     result
 }
