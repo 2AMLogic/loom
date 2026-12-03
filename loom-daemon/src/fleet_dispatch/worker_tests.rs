@@ -744,6 +744,76 @@ fn a_hold_on_the_heartbeat_answer_lands_in_account_health() {
     assert!(entry.is_eligible_at(entry.cooldown_until.unwrap()));
 }
 
+/// A captain answer with release evidence lifts the worker's own held record
+/// before its holds merge, and a hold the evidence supersedes is not applied
+/// to a root with no record of the release (#16472 AC2/AC3).
+#[test]
+#[serial]
+fn a_release_on_the_heartbeat_answer_lifts_the_workers_hold() {
+    reset_for_test();
+    let root = rooted_pool();
+    let _registry = RegistryEnv::empty(root.path());
+    let learned = now_epoch() - 600;
+    let id = crate::tokens_pool::account_registry::AccountId {
+        provider: crate::tokens_pool::AccountProvider::Codex,
+        name: "agent-9".to_string(),
+    };
+    crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+        root.path(),
+        &id,
+        crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+        None,
+        Some(now_epoch() + 90_000),
+        "adapter_v1",
+        learned,
+    )
+    .unwrap();
+    assert!(!held_record(root.path(), "agent-9")
+        .unwrap()
+        .is_eligible_at(now_epoch()));
+    let server = TestServer::start(move |path, _| match path {
+        proto::HEARTBEAT_PATH => {
+            let until = chrono::Utc::now().timestamp() + 3600;
+            (
+                200,
+                json!({
+                    "server_epoch": "e1",
+                    "grace": false,
+                    "codex_holds": [
+                        {"name": "agent-9", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned},
+                        {"name": "agent-10", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned},
+                        {"name": "agent-11", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned}
+                    ],
+                    "codex_releases": [
+                        {"name": "agent-9", "observed_at": learned + 300},
+                        {"name": "agent-10", "observed_at": learned + 300},
+                        {"name": "agent-11", "observed_at": until + 300}
+                    ]
+                }),
+            )
+        }
+        _ => (200, json!({"server_epoch": "e1"})),
+    });
+    enable(root.path(), &server.url(), true);
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root.path(), &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 1);
+
+    let unrelated = wait_until(APPLY_LANDING_TIMEOUT, || held_record(root.path(), "agent-11"))
+        .expect("the unreleased hold still lands");
+    assert!(!unrelated.is_eligible_at(now_epoch()));
+    let released = held_record(root.path(), "agent-9").unwrap();
+    assert!(released.is_eligible_at(now_epoch()), "released before its stored cooldown");
+    assert_eq!(released.quota_released_at, Some(learned + 300));
+    assert!(
+        held_record(root.path(), "agent-10").is_none(),
+        "a superseded hold is never armed"
+    );
+}
+
 /// An old captain's answer (no `codex_holds` field) writes nothing: worker
 /// behaviour with the field absent is byte-for-byte today's (#15091 AC3).
 #[test]

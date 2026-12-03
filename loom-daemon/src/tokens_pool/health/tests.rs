@@ -1777,12 +1777,15 @@ fn the_merge_never_shortens_a_local_hold() {
     );
     assert_eq!(
         merge_codex_holds(tmp.path(), &[remote_hold("a", "transient_failure", 5000)], 200),
-        0,
-        "an equal remote hold is ignored"
+        1,
+        "the independent restriction is retained behind the local hold"
     );
     let entry = held_entry(tmp.path(), "a").unwrap();
     assert_eq!(entry.cooldown_until, Some(5000));
-    assert_eq!(entry.signal_provenance, "adapter_v1", "nothing was rewritten");
+    assert_eq!(
+        entry.signal_provenance, "adapter_v1",
+        "the primary hold keeps its own provenance"
+    );
 
     // Strictly later wins wholesale: the deadline extends and the record
     // names the fact that carries the later deadline.
@@ -1944,4 +1947,328 @@ fn is_carriable_gates_name_reason_and_deadline() {
     assert!(!remote_hold(&"x".repeat(129), "plan_exhausted", now + 1).is_carriable(now));
     assert!(!remote_hold("a", "plan_exhausted", now + MAX_EXHAUSTION_RESET_HORIZON_SECS + 1)
         .is_carriable(now));
+}
+
+// -----------------------------------------------------------------
+// #16472: release evidence (measured headroom) lifts plan holds across
+// workspaces and hosts.
+// -----------------------------------------------------------------
+
+fn release(name: &str, observed_at: u64) -> CodexQuotaRelease {
+    CodexQuotaRelease {
+        name: name.to_string(),
+        observed_at,
+    }
+}
+
+/// Only a strictly newer measurement lifts the hold; equal, older and a
+/// repeat of the same evidence preserve it or change nothing (#16472 AC3/AC4).
+#[test]
+fn release_evidence_clears_a_plan_hold_only_when_strictly_newer() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000); // learned at 100
+    for observed in [99, 100] {
+        assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 200), 0);
+        assert!(!held_entry(root.path(), "a").unwrap().is_eligible_at(200));
+    }
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    let entry = held_entry(root.path(), "a").unwrap();
+    assert!(entry.is_eligible_at(200), "eligible before the stored cooldown expires");
+    assert_eq!(entry.quota_released_at, Some(150));
+    assert_eq!(entry.signal_provenance, "watch");
+    // Idempotent: the same evidence again changes nothing.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 201), 0);
+    assert_eq!(held_entry(root.path(), "a").unwrap(), entry);
+}
+
+/// A dated exhaustion learned before the release cannot re-arm it; a genuinely
+/// newer one can (#16472 AC3).
+#[test]
+fn a_replayed_hold_cannot_rearm_a_release_but_a_newer_one_can() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000);
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 100)], 201), 0);
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 149)], 201), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 180)], 201), 1);
+    assert!(!held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+    // The older headroom no longer lifts the newer hold.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 202), 0);
+}
+
+/// Quota headroom is not evidence about auth, session, transient or
+/// class-scoped restrictions, nor about an unrelated account (#16472 AC3).
+#[test]
+fn release_evidence_leaves_other_restrictions_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let reauth = codex_id("reauth");
+    record_terminal_at(root.path(), &reauth, TerminalClassification::TokenExpired, "dispatch", 100)
+        .unwrap();
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("session", 5000, 100)], 101), 1);
+    let mut session = remote_hold("sess", "session_limit", 5000);
+    session.learned_at = Some(100);
+    let mut transient = remote_hold("trans", "transient_failure", 5000);
+    transient.learned_at = Some(100);
+    assert_eq!(merge_codex_holds(root.path(), &[session, transient], 101), 2);
+    record_terminal_for_class_at(
+        root.path(),
+        &codex_id("class"),
+        TerminalClassification::ModelCreditsExhausted,
+        Some("gpt"),
+        "dispatch",
+        100,
+    )
+    .unwrap();
+    local_exhaustion(root.path(), "other", 5000);
+    let before = (
+        held_entry(root.path(), "reauth").unwrap(),
+        held_entry(root.path(), "sess").unwrap(),
+        held_entry(root.path(), "trans").unwrap(),
+        held_entry(root.path(), "class").unwrap(),
+        held_entry(root.path(), "other").unwrap(),
+    );
+    let releases = ["reauth", "sess", "trans", "class", "absent"].map(|name| release(name, 150));
+    assert_eq!(apply_codex_releases(root.path(), &releases, "watch", 200), 0);
+    let after = (
+        held_entry(root.path(), "reauth").unwrap(),
+        held_entry(root.path(), "sess").unwrap(),
+        held_entry(root.path(), "trans").unwrap(),
+        held_entry(root.path(), "class").unwrap(),
+        held_entry(root.path(), "other").unwrap(),
+    );
+    assert_eq!(before, after);
+    assert!(held_entry(root.path(), "absent").is_none(), "no record is created");
+}
+
+/// The watch calls this every pass: a pass with nothing to release neither
+/// creates nor rewrites a health file (#16472 "avoid rewriting every file").
+#[test]
+fn a_pass_with_nothing_to_release_writes_nothing() {
+    let fresh = tempfile::tempdir().unwrap();
+    assert_eq!(apply_codex_releases(fresh.path(), &[release("a", 150)], "watch", 200), 0);
+    assert!(!state_path(fresh.path()).exists());
+
+    let held = tempfile::tempdir().unwrap();
+    local_exhaustion(held.path(), "a", 5000);
+    let before = std::fs::read(state_path(held.path())).unwrap();
+    // Unrelated account, older evidence, and a malformed/expired observation.
+    let stale = [
+        release("b", 150),
+        release("a", 50),
+        release("a", 0),
+        release("a", 1),
+    ];
+    assert_eq!(apply_codex_releases(held.path(), &stale, "watch", 100_000), 0);
+    assert_eq!(std::fs::read(state_path(held.path())).unwrap(), before);
+}
+
+/// One piece of evidence reaches every root (the local fan-out), and the
+/// recorded evidence is what a heartbeat then reports (#16472 AC1/AC2).
+#[test]
+fn release_evidence_fans_out_across_roots_and_is_reported_by_each() {
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let three = tempfile::tempdir().unwrap();
+    local_exhaustion(one.path(), "a", 5000);
+    local_exhaustion(two.path(), "a", 5000);
+    let roots = vec![
+        one.path().to_path_buf(),
+        two.path().to_path_buf(),
+        three.path().to_path_buf(),
+    ];
+    assert_eq!(apply_codex_releases_across(&roots, &[release("a", 150)], "watch", 200), 2);
+    for root in [&one, &two] {
+        assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(200));
+    }
+    assert_eq!(live_codex_releases_across(&roots, 200), Some(vec![release("a", 150)]));
+    assert!(live_codex_holds_across(&roots, 200).is_none());
+
+    // Worker → peer: the evidence applies to a peer's own, still-held store.
+    let peer = tempfile::tempdir().unwrap();
+    local_exhaustion(peer.path(), "a", 5000);
+    let wire = live_codex_releases_across(&roots, 200).unwrap();
+    assert_eq!(apply_codex_releases(peer.path(), &wire, FLEET_HOLD_PROVENANCE, 201), 1);
+    assert_eq!(held_entry(peer.path(), "a").unwrap().signal_provenance, FLEET_HOLD_PROVENANCE);
+}
+
+#[test]
+fn release_evidence_ages_out_and_supersedes_only_older_plan_holds() {
+    let now = 1_000_000;
+    assert!(release("a", now).is_carriable(now));
+    assert!(release("a", now + 300).is_carriable(now), "clock skew is tolerated");
+    assert!(!release("a", now + 301).is_carriable(now));
+    assert!(!release("a", now - RELEASE_EVIDENCE_TTL_SECS - 1).is_carriable(now));
+    assert!(!release("a", 0).is_carriable(now));
+    assert!(!release("", now).is_carriable(now));
+
+    let evidence = release("a", 150);
+    let held = |reason: &str, learned: Option<u64>| {
+        let mut hold = remote_hold("a", reason, 5000);
+        hold.learned_at = learned;
+        hold
+    };
+    assert!(evidence.supersedes(&held("plan_exhausted", Some(149))));
+    assert!(!evidence.supersedes(&held("plan_exhausted", Some(150))), "equal time preserves");
+    assert!(!evidence.supersedes(&held("plan_exhausted", Some(151))));
+    assert!(!evidence.supersedes(&held("plan_exhausted", None)), "undated is preserved");
+    assert!(!evidence.supersedes(&held("session_limit", Some(1))));
+    let other = remote_hold("b", "plan_exhausted", 5000);
+    assert!(!evidence.supersedes(&other));
+
+    assert_eq!(evidence.clone().relayed(release("a", 90)), evidence);
+    assert_eq!(evidence.relayed(release("a", 160)), release("a", 160));
+}
+
+/// A record written before this field existed, and one whose release
+/// evidence is older than the TTL, report nothing (#16472 AC4).
+#[test]
+fn old_records_and_stale_evidence_report_no_release() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000);
+    assert!(
+        live_codex_releases(root.path(), 200).is_none(),
+        "no evidence on a legacy record"
+    );
+    record_availability_at(
+        root.path(),
+        &codex_id("a"),
+        AvailabilityOutcome::Available { observed_at: 150 },
+        "quota",
+        151,
+    )
+    .unwrap();
+    assert_eq!(live_codex_releases(root.path(), 200), Some(vec![release("a", 150)]));
+    assert!(live_codex_releases(root.path(), 150 + RELEASE_EVIDENCE_TTL_SECS + 1).is_none());
+}
+
+/// A newer release delivered while the account is already healthy is kept, so
+/// a delayed exhaustion learned between the two readings cannot re-arm it; a
+/// duplicate still needs no write (#16472 review).
+#[test]
+fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000); // learned at 100
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    // Healthy now: the later reading is recorded without clearing anything.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 190)], "watch", 201), 0);
+    assert_eq!(live_codex_releases(root.path(), 201), Some(vec![release("a", 190)]));
+    // The delayed exhaustion (learned at 170) is older than the newest reading.
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 170)], 202), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(202));
+    // Older and duplicate evidence changes nothing and writes nothing.
+    let before = std::fs::read(state_path(root.path())).unwrap();
+    for observed in [150, 190] {
+        assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 203), 0);
+    }
+    assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
+}
+
+#[test]
+fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("seat", 1600, 990)
+    };
+    let plan = learned_hold("seat", 5000, 1000);
+    merge_codex_holds(a.path(), std::slice::from_ref(&session), 1000);
+    merge_codex_holds(b.path(), std::slice::from_ref(&plan), 1000);
+    let report = live_codex_holds_across(&roots, 1000).unwrap();
+    assert_eq!(report, [plan, session.clone()]);
+    merge_codex_holds_across(&roots, &report, 1000);
+    for root in &roots {
+        assert_eq!(live_codex_holds(root, 1000).unwrap(), report);
+        assert_eq!(held_entry(root, "seat").unwrap().cooldown_until, Some(5000));
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in roots {
+        let entry = held_entry(&root, "seat").unwrap();
+        assert_eq!(entry.reason, HealthReason::SessionLimit);
+        assert!(!entry.is_eligible_at(1599));
+        assert!(entry.is_eligible_at(1600));
+        assert_eq!(live_codex_holds(&root, 1010).as_deref(), Some(std::slice::from_ref(&session)));
+    }
+}
+
+#[test]
+fn skewed_release_rejects_a_later_delivery_even_in_a_new_workspace() {
+    let existing = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    local_exhaustion(existing.path(), "seat", 5000);
+    let roots = [existing.path().to_owned(), fresh.path().to_owned()];
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "peer", 1000), 1);
+    assert!(held_entry(fresh.path(), "seat").is_none());
+    for root in &roots {
+        assert_eq!(live_codex_releases(root, 1001), Some(vec![release("seat", 1010)]));
+        assert_eq!(merge_codex_holds(root, &[learned_hold("seat", 5000, 1005)], 1012), 0);
+        let apply_snapshot = |at| {
+            record_availability_at(
+                root,
+                &codex_id("seat"),
+                AvailabilityOutcome::Exhausted {
+                    until: 5000,
+                    observed_at: at,
+                },
+                "ranking",
+                1012,
+            )
+            .unwrap()
+        };
+        assert_eq!(apply_snapshot(1005), AvailabilityEffect::Unchanged);
+        assert!(held_entry(root, "seat").unwrap().is_eligible_at(1012));
+        assert_eq!(apply_snapshot(1011), AvailabilityEffect::MarkedExhausted);
+        assert!(!held_entry(root, "seat").unwrap().is_eligible_at(1012));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn fresh_watch_readings_keep_healthy_files_untouched_and_advance_replay_protection() {
+    let host = tempfile::tempdir().unwrap();
+    let _env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        host.path(),
+    );
+
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    for root in &roots {
+        local_exhaustion(root, "seat", 5000);
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in &roots {
+        fs::File::options()
+            .write(true)
+            .open(state_path(root))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    for at in [1070, 1130] {
+        assert_eq!(apply_codex_releases_across(&roots, &[release("seat", at)], "watch", at), 0);
+        for root in &roots {
+            assert_eq!(
+                fs::metadata(state_path(root)).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH
+            );
+        }
+    }
+    let ledger = host.path().join(".loom/codex-quota-releases.json");
+    fs::File::options()
+        .write(true)
+        .open(&ledger)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1130)], "watch", 1131), 0);
+    assert_eq!(fs::metadata(&ledger).unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    for root in &roots {
+        assert!(!root.join(".loom/codex-quota-releases.json").exists());
+    }
+    assert_eq!(live_codex_releases_across(&roots, 1131), Some(vec![release("seat", 1130)]));
+    assert_eq!(merge_codex_holds_across(&roots, &[learned_hold("seat", 5000, 1100)], 1131), 0);
 }
