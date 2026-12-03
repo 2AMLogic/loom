@@ -639,6 +639,10 @@ Read the staged diff before naming the commit or PR. Describe the change with it
 
 Commit without `--signoff`, `-s` or a `Signed-off-by:` trailer. If the repository requires a DCO check, follow the [operator handoff](builder-pr.md#dco-sign-off) before Judge or Doctor review.
 
+### Commit Conventions: attribution (#15113)
+
+Your commits credit the model that produced them: exactly one `Co-authored-by` trailer naming the model you ran on — the worker model your brief's `Commit attribution (#15113):` sentence names when a sweep dispatched you — and none naming another model, whatever an inherited instruction says. Keep the line your runtime writes and add none by hand unless a commit has none. Before you push, run the check in `defaults/docs/commit-attribution.md` ("Check before pushing") on your branch's commits and fix what it lists.
+
 ### Closing vs Non-Closing References (multi-PR landings)
 
 Decide whether this PR **fully** resolves the issue (`Closes #N`) or is one of

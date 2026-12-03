@@ -592,6 +592,10 @@ These patterns are **WRONG** — sweep phase validation will reject PRs with tit
 | `feat: implement feature from issue #N` | Generic — could be any feature |
 | `<copy of issue title>` | Issue titles describe problems; commits describe solutions |
 
+### Attribution
+
+Each commit carries exactly one `Co-authored-by` trailer crediting the model that produced it: the worker model you ran on, never the dispatching session's model when a sweep ran you on another one (operator ruling 2026-12-02, #15113). Keep the line your runtime writes and run the pre-push check in `defaults/docs/commit-attribution.md`.
+
 ### DCO sign-off
 
 **No role attests a DCO sign-off (operator ruling 2026-10-25, #13089).** Do not pass

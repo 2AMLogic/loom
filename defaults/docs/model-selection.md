@@ -48,6 +48,11 @@ shipped `defaults/.claude/agents/*.md` carry no
 spawn time, never from a hardcoded tier — the #13956 operator ruling declined
 per-role pins in shipped files so per-role experiments stay possible.
 
+**The resolved model is also the commit credit (#15113).** A subagent's
+commits carry exactly one `Co-authored-by` trailer crediting the model it ran
+on, never the dispatching session's model when the two differ, and the sweep
+brief names that model: [`commit-attribution.md`](commit-attribution.md).
+
 **Reasoning effort has no attended-path knob.** The Task tool's interface
 carries model only, so a `roleEfforts` setting remains a daemon-path setting
 (the role runner resolves effort per role in `role_runner/model_resolution.rs`).
