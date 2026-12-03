@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-02
 
+- **PR #16542**: refactor: share role-lease row decoder and marker syntax
+- **Issue #16540** (closed): Share the role-lease row decoder and marker syntax between the CLI and sweep registry
 - **PR #16530**: refactor: share one HTTP/1.1 request framer between the OTLP relay and the egress proxy
 - **PR #16532**: refactor: read typed failure_class/doctor_cycles in sweep-outcomes summary
 - **PR #16534**: refactor: share the role-draw workspace setup across Builder and Judge draw tests
