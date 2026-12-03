@@ -277,9 +277,6 @@ unknowns = [
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/rate_limit_breaker.rs"
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/forge_parser.rs"
 
 [[operation]]
 id = "telemetry.call-accounting"
