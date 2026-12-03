@@ -6,8 +6,9 @@
 use super::capture::{
     emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
     read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
-    step_exit_evidence, step_failure, step_outcome_projection, tick_outcome, unlined_release_class,
-    StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
+    section_outcome, section_release_class, step_exit_evidence, step_failure,
+    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
+    StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::ProviderRefusal;
 use super::lease::{claim_args, claim_verdict, ClaimRun};
@@ -386,6 +387,128 @@ fn a_step_child_lists_its_leases_and_a_curator_names_its_launch() {
     assert_eq!(env(&cmd, "LOOM_CURATION_MODEL"), None);
 }
 
+/// #16588: a `champion_merge` step child of a queue-mode, broker-routed
+/// workspace carries its target's slug — and nothing else about the broker —
+/// into its session, so a checkout that cannot see the requirement refuses
+/// before any grant. Another role's child, a direct-mode workspace and one
+/// that never configured a broker carry none, and a stale inherited value is
+/// removed rather than forwarded.
+#[test]
+#[serial]
+fn a_champion_merge_child_carries_its_targets_broker_requirement() {
+    use crate::forge_merge_queue::status_route::BROKER_REQUIRED_ENV;
+    use crate::workspace_registry::REGISTRY_PATH_ENV;
+    let tmp = tempdir().unwrap();
+    // No registered workspace: the checkout vouches for itself.
+    std::env::set_var(REGISTRY_PATH_ENV, tmp.path().join("absent-workspaces.json"));
+    let checkout = |config: &str| {
+        let dir = tempdir().unwrap();
+        crate::test_git_helpers::run(dir.path(), &["init", "-q"]);
+        crate::test_git_helpers::run(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        std::fs::create_dir(dir.path().join(".loom")).unwrap();
+        std::fs::write(dir.path().join(".loom/config.json"), config).unwrap();
+        dir
+    };
+    let env = |cmd: &Command, key: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
+    let broker = checkout(
+        r#"{"champion":{"mergeMode":"queue"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+    );
+    let mut cmd = Command::new("true");
+    apply_step_env(
+        &mut cmd,
+        broker.path(),
+        "step-champion_merge-7-1",
+        StepRole::ChampionMerge,
+        None,
+        None,
+    );
+    assert_eq!(env(&cmd, BROKER_REQUIRED_ENV).as_deref(), Some("o/r"));
+    assert_eq!(
+        cmd.get_envs()
+            .filter(|(k, _)| k.to_string_lossy().contains("mergeQueue"))
+            .count(),
+        0,
+        "the command's argv is never part of the declaration"
+    );
+    // A stale inherited value never reaches another role's child.
+    let mut cmd = Command::new("true");
+    cmd.env(BROKER_REQUIRED_ENV, "stale/other");
+    apply_step_env(&mut cmd, broker.path(), "step-judge-7-1", StepRole::Judge, None, None);
+    assert_eq!(env(&cmd, BROKER_REQUIRED_ENV), None);
+    for config in [
+        r#"{"champion":{"mergeMode":"direct"},"forge":{"mergeQueue":{"statusCommand":["true"]}}}"#,
+        r#"{"champion":{"mergeMode":"queue"}}"#,
+    ] {
+        let plain = checkout(config);
+        let mut cmd = Command::new("true");
+        apply_step_env(
+            &mut cmd,
+            plain.path(),
+            "step-champion_merge-7-1",
+            StepRole::ChampionMerge,
+            None,
+            None,
+        );
+        assert_eq!(env(&cmd, BROKER_REQUIRED_ENV), None, "{config}");
+    }
+    std::env::remove_var(REGISTRY_PATH_ENV);
+}
+
+/// #16588: a `champion_merge` launch whose target requires the host's status
+/// broker prepares no private clone — `contain` refuses with the broker
+/// obligation — and a walk left with no host-checkout runtime refuses the
+/// step `broker_unavailable`, never a generic `runtime_rejected`.
+#[test]
+fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_refusal() {
+    use crate::forge_merge_queue::status_route::{
+        BROKER_UNAVAILABLE_REASON, HOST_BROKER_CONTAINMENT_NOTE,
+    };
+    use crate::runtime_admission::{RuntimeRejection, RuntimeSource, CONTAINMENT_SATISFIES};
+    use crate::runtime_preference::ContainmentPreparer;
+    use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
+
+    let rejection = RuntimeRejection {
+        role: "champion".into(),
+        runtime: "codex".into(),
+        source: RuntimeSource::Preference,
+        unmet_capabilities: vec![CONTAINMENT_SATISFIES.into()],
+        reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
+    };
+    assert!(rejection.containment_eligible());
+    let mut preparer = Preparer::new(
+        Path::new("/ws"),
+        JobKind::Role,
+        None,
+        "step-champion_merge-x".into(),
+        Box::new(|_, _| None),
+    );
+    preparer.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+    let refused = preparer
+        .contain("champion", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(
+        refused
+            .refusal_line()
+            .contains(HOST_BROKER_CONTAINMENT_NOTE),
+        "{refused}"
+    );
+    assert_eq!(refused.unmet_capabilities, vec![CONTAINMENT_SATISFIES]);
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+    assert_eq!(launch_refusal(&refused, Some("o/r")).reason, BROKER_UNAVAILABLE_REASON);
+    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, Some("o/r")).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, Some("o/r")).detail, refused.refusal_line());
+}
+
 #[test]
 fn a_pool_or_runtime_gate_refuses_with_its_own_reason() {
     assert_eq!(refusal_of(&RoleTickOutcome::NoTokenPool).reason, "no_token_pool");
@@ -692,6 +815,21 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
         std::fs::write(&log, body).unwrap();
         assert_eq!(release_class_fallback(&log, "s-1", role, 7), class, "{outcome}");
     }
+    // #16588: the typed placement stop releases as its own neutral outcome,
+    // never the `ci_wait` a bare `requeued` reads as nor a ladder-climbing
+    // `noop`.
+    for outcome in ["requeued", "skipped"] {
+        let body = format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome={outcome} reason=broker_unavailable\n",
+            header("s-1")
+        );
+        std::fs::write(&log, body).unwrap();
+        assert_eq!(
+            release_class_fallback(&log, "s-1", role, 7),
+            crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME,
+            "{outcome}"
+        );
+    }
     // Another item's line, an earlier run's line, or no line: `failed`.
     let other = format!("{}CHAMPION-STEP mode=pr item=8 outcome=merged\n", header("s-1"));
     std::fs::write(&log, other).unwrap();
@@ -704,6 +842,80 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
     std::fs::write(&log, earlier).unwrap();
     assert_eq!(release_class_fallback(&log, "s-2", role, 7), "failed");
     assert_eq!(release_class_fallback(&dir.path().join("none.log"), "s-1", role, 7), "failed");
+}
+
+/// #16720: the section outcome the release and the span close share. A
+/// stop's gate is bounded; a non-stop, a placement stop and every
+/// unreadable shape carry none, and a missing line is `None`, never a
+/// fabricated `failed`.
+#[test]
+fn a_champion_section_outcome_carries_its_bounded_gate() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = "==== loom-daemon dispatch: t sweep_id=s-1 item=7 step=champion_merge ====\n";
+    let read = |body: &str| {
+        std::fs::write(&log, format!("{header}{body}")).unwrap();
+        section_outcome(&log, "s-1", StepRole::ChampionMerge, 7)
+            .map(|o| (o.outcome.class.as_str(), o.outcome.reason, o.gate))
+    };
+    let some = |class, reason: &str, gate: Option<&str>| {
+        Some((class, reason.to_string(), gate.map(str::to_string)))
+    };
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=merged\n"),
+        some("verdict", "merged", None)
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7\n"),
+        some("noop", "requeued", Some("merge_rc7"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=ci_pending\n"),
+        some("noop", "skipped", Some("ci_pending"))
+    );
+    // Free text from the line never reaches the gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=whatever_you_like\n"),
+        some("noop", "skipped", Some("unspecified"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued\n"),
+        some("noop", "requeued", Some("unspecified"))
+    );
+    // The placement stop's reason already is its gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=broker_unavailable\n"),
+        some("noop", "broker_unavailable", None)
+    );
+    // A runtime's JSON text event wraps the line; the prefix is still found.
+    assert_eq!(
+        read("{\"type\":\"text\",\"text\":\"CHAMPION-STEP mode=pr item=7 outcome=held\"}\n"),
+        some("noop", "held", None)
+    );
+    for not_this_step in [
+        "CHAMPION-STEP mode=pr item=8 outcome=merged\n",
+        "CHAMPION-STEP mode=issue item=7 outcome=promoted\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=banana\n",
+        "",
+    ] {
+        assert_eq!(read(not_this_step), None, "{not_this_step:?}");
+        assert_eq!(section_release_class(None), "failed");
+    }
+    // A headerless log has no section of this sweep.
+    std::fs::write(&log, "CHAMPION-STEP mode=pr item=7 outcome=merged\n").unwrap();
+    assert_eq!(section_outcome(&log, "s-1", StepRole::ChampionMerge, 7), None);
+    // An issue-mode Champion step reads its own mode.
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=s-1 item=8 step=champion_promote ====\n\
+         CHAMPION-STEP mode=issue item=8 outcome=promoted\n",
+    )
+    .unwrap();
+    let promoted = section_outcome(&log, "s-1", StepRole::ChampionPromote, 8).unwrap();
+    assert_eq!(
+        (promoted.outcome.class.as_str(), promoted.outcome.reason.as_str(), promoted.gate),
+        ("verdict", "promoted", None)
+    );
 }
 
 /// #14874: the release fallback reads only the requested dispatch's own

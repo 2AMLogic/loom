@@ -3110,6 +3110,7 @@ fn idle_refusal_uses_the_draw_snapshot_when_inventory_changes() {
             "fixture",
             "curator",
             dispatch::ForgeNeed::Writer,
+            None,
         );
         assert_eq!(std::fs::read(file).unwrap(), changed, "snapshot must have run");
         let error = result.err().expect("the matching account is not healthy");
@@ -3334,6 +3335,7 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
             owner,
             "curator",
             dispatch::ForgeNeed::Writer,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -3416,6 +3418,107 @@ fn install_role_draw_fixture(env: &Env, role: &str) {
         &json!({"runtimes":{"roleDraw":{role:{"1":{"codex":1000,"claude":1}}}}}),
     )
     .unwrap();
+}
+
+/// Champion has no worktreeIsolation requirement. Its ordinary admission
+/// reserves a Codex seat, including on the static (pinned runtime) path.
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_broker_required_champion_reserves_only_host_seats() {
+    use crate::env_test_support::EnvGuard;
+    use crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace;
+
+    let _home = crate::tokens_pool::codex_home_env::lock();
+    let _runtime = builder_runtime_env();
+    let env = setup();
+    let root = env.workspace.path();
+    let _config = EnvGuard::clear(&["LOOM_RUNTIME_CHAMPION", "LOOM_MERGE_MODE"])
+        .and_set("GH_HOST", Some("forge.example".as_ref()))
+        .and_set("LOOM_CODEX_SESSION_PROBE", Some("0".as_ref()))
+        .and_set("LOOM_CONFIG_DEFAULTS_FILE", Some(root.join("defaults.json").as_os_str()))
+        .and_set(
+            crate::workspace_registry::REGISTRY_PATH_ENV,
+            Some(root.join("registry.json").as_os_str()),
+        );
+    install_role_draw_fixture(&env, "champion");
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let controls = tempfile::tempdir().unwrap();
+    let recorded = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(recorded.join(file), env.config.profile.join(file)).unwrap();
+    }
+    let (tokens, _pool) = token_pool();
+    let config = SweepRegistryConfig::new(root.to_owned());
+    let role = StepRole::ChampionMerge;
+    let launch = |mode: &str, order: &[&str]| {
+        save(
+            &root.join(".loom/config.json"),
+            &json!({
+                "champion": {"mergeMode": mode},
+                "forge": {"mergeQueue": {"statusCommand": ["true"]}},
+                "runtimes": {"rolePreference": {"champion": order}}
+            }),
+        )
+        .unwrap();
+        SweepRegistry::resolve_step_launch(
+            &config,
+            role,
+            &crate::types::SweepKind::Step { item: 7, role },
+        )
+    };
+    // The same healthy private seat can serve this role in direct mode.
+    let direct = launch("direct", &["codex"]).unwrap();
+    assert!(direct.selection.unwrap().lease().is_some());
+    let before = env.engine().calls.len();
+
+    let fallback = launch("queue", &["codex", "claude"]).unwrap();
+    assert_eq!(fallback.admission.admitted.unwrap().runtime, "claude");
+    assert!(fallback.selection.is_none());
+
+    // An unlisted, unprovisioned static Claude default must not mask why
+    // the only listed runtime was refused.
+    std::fs::remove_file(tokens.path().join("fixture.token")).unwrap();
+    let check_refused = || {
+        let refusal = launch("queue", &["codex"])
+            .err()
+            .expect("only a private seat");
+        assert_eq!(refusal.reason, BROKER_UNAVAILABLE_REASON, "{refusal}");
+        assert!(!refusal.seat_unavailable);
+    };
+    check_refused();
+    {
+        let _pin = EnvGuard::set("LOOM_RUNTIME_CHAMPION", "codex");
+        let _profile = EnvGuard::set("LOOM_CODEX_HOME", &env.config.profile);
+        check_refused();
+    }
+    {
+        let _skip = EnvGuard::set("LOOM_SPAWN_NO_EXPORT", "1");
+        check_refused();
+    }
+
+    // A mixed inventory can keep Codex and pin its actual shared profile.
+    let service = AccountLifecycle::new(root, ProcessCodexRunner).unwrap();
+    service
+        .import_with_email("host", &env.config.profile.join("auth.json"), None)
+        .unwrap();
+    let profile = env.config.profile.parent().unwrap().join("host");
+    guard_ready_in_workspace(root, &profile);
+    let host = launch("queue", &["codex"]).unwrap();
+    assert_eq!(host.admission.admitted.unwrap().runtime, "codex");
+    let selection = host.selection.expect("a host profile pinned through spawn");
+    assert_eq!(selection.name, "host");
+    assert!(selection.lease().is_none());
+    assert_eq!(env.engine().calls.len(), before, "broker-bound launches never prepared a clone");
 }
 
 #[test]
@@ -4409,6 +4512,7 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
         "judge-13",
         "judge",
         dispatch::ForgeNeed::of_role("judge"),
+        None,
     ) {
         Ok(_) => panic!("a walk with only stale-image seats must refuse"),
         Err(error) => error,

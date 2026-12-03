@@ -17,7 +17,7 @@
 //! | `LOOM-MERGE-QUEUE-DROPPED` | 7 | GitHub dropped it; reason commented and routed |
 //! | `LOOM-MERGE-QUEUE-HANDED-OFF` | 7 | enqueued (not merged) |
 //! | `LOOM-MERGE-QUEUE-UNDETERMINED` | 3 | a needed read/write failed: do not merge |
-//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode) |
+//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode). `reason=broker_unavailable` (#16588): the status broker the target requires cannot be resolved or probed from this execution context — a placement miss, nothing written; the Champion records `broker_unavailable`, never an unspecified skip |
 
 use super::authz::{CheckConclusion, HandoffError};
 use super::events::FileEventSink;
@@ -145,14 +145,21 @@ pub fn render_handoff(pr: u32, sha: &str, r: &Result<EnqueueOutcome, HandoffFail
                 HandoffFailure::Authz(
                     HandoffError::Store(_)
                     | HandoffError::HeadStatus(_)
-                    | HandoffError::WriterCannotPostStatuses(_),
+                    | HandoffError::WriterCannotPostStatuses(_)
+                    | HandoffError::BrokerUnavailable(_),
                 ) => 3,
                 _ => 1,
             };
+            // #16588: a stop whose status broker is unreachable from this
+            // execution context is typed on the sentinel line, so the caller
+            // never records it as an unspecified skip.
+            let reason = e
+                .stop_reason()
+                .map_or_else(String::new, |r| format!(" reason={r}"));
             lines(
                 code,
                 vec![
-                    format!("LOOM-MERGE-QUEUE-REFUSED pr={pr}"),
+                    format!("LOOM-MERGE-QUEUE-REFUSED pr={pr}{reason}"),
                     format!("merge-queue: handoff of PR #{pr} refused: {e}. Nothing fell back to a direct merge."),
                 ],
             )
