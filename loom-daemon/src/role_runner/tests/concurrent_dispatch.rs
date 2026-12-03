@@ -539,7 +539,7 @@ fn gate_outcome(role: &'static str, probe: QueueProbe) -> (RoleTickOutcome, usiz
     let mut runner = FixedRunner(RoleTickOutcome::Success, Arc::clone(&calls));
     let outcome = run_gated(
         &mut runner,
-        &probe,
+        Some(&probe),
         root.path(),
         role,
         "/loom:x",
@@ -1306,6 +1306,43 @@ fn guide_with_an_empty_queue_ends_queue_empty_and_spends_no_agent() {
     assert!(!crate::telemetry::RoleTickResult::SkippedQueueEmpty.spawned());
 }
 
+// The rollout check on closed issues and Guide's stack-root and document passes
+// have no open label to return from the queue probe.
+#[test]
+fn quiet_champion_and_guide_still_run_periodic_full_passes() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    for (role, events) in [("champion", false), ("guide", false), ("guide", true)] {
+        let root = workspace(&format!(
+            r#"{{"autonomous":{{"roleRunner":{{"enabled":true,"eventTriggers":{{"enabled":{events},"maxQuietSecs":60}}}}}}}}"#
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invoked = Arc::clone(&calls);
+        let ledger = Box::leak(Box::new(triggers::TriggerLedger::default()));
+        let mut dispatcher = RoleDispatcher::with_decide(
+            spec(role),
+            Duration::from_secs(300),
+            Arc::new(move |_| {
+                Box::new(FixedRunner(RoleTickOutcome::Success, Arc::clone(&invoked)))
+            }),
+            Arc::new(|_, _| Ok(false)),
+            None,
+            admit_only(role),
+        )
+        .with_triggers(Arc::new(|_, _| triggers::Observation::Fingerprint("quiet".into())), ledger);
+        let mut tick = || {
+            dispatcher.dispatch_tick(vec![root.path().to_owned()], &new_in_progress_guard());
+            join_one(&rt, &mut dispatcher).unwrap().1.outcome
+        };
+        assert_eq!(tick(), RoleTickOutcome::Success, "first full pass for {role}");
+        assert_eq!(tick(), RoleTickOutcome::QueueEmpty);
+        ledger.record_success(root.path(), role, None, Instant::now() - Duration::from_secs(61));
+        assert_eq!(tick(), RoleTickOutcome::Success, "quiet ceiling for {role}");
+        assert_eq!(tick(), RoleTickOutcome::QueueEmpty);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[test]
 fn champion_and_guide_launch_when_work_exists_and_fail_open_on_probe_error() {
     for role in ["champion", "guide"] {
@@ -1322,16 +1359,20 @@ fn champion_and_guide_launch_when_work_exists_and_fail_open_on_probe_error() {
 
 #[test]
 fn champion_queue_listing_filter_matches_every_queue_and_skips_handled_items() {
-    // Priority 1: loom:pr — unheld open PR opens gate; held/frozen PR or issue stays shut.
-    assert!(queue_listing_has_work("loom:pr", &[row(1, true, &["loom:pr"])]));
-    assert!(!queue_listing_has_work(
-        "loom:pr",
-        &[row(2, true, &["loom:pr", "loom:blocked"])]
-    ));
-    assert!(!queue_listing_has_work(
-        "loom:pr",
-        &[row(3, true, &["loom:pr", "loom:operator"])]
-    ));
+    // The non-item census serves blocked and legacy operator holds. A mergeable PR
+    // still contributes to merge debt, but belongs to the separate item runner.
+    let ready = row(1, true, &["loom:pr"]);
+    assert!(!queue_listing_has_work("loom:pr", std::slice::from_ref(&ready)));
+    assert_eq!(demand::count_axis_rows(demand::DebtAxis::Merge, &[ready]), 1);
+    for hold in ["loom:blocked", "loom:operator"] {
+        let held = row(2, true, &["loom:pr", hold]);
+        assert!(queue_listing_has_work("loom:pr", std::slice::from_ref(&held)));
+        assert_eq!(demand::count_axis_rows(demand::DebtAxis::Merge, &[held]), 0);
+        assert!(!queue_listing_has_work(
+            "loom:pr",
+            &[row(3, true, &["loom:pr", hold, "loom:frozen"])]
+        ));
+    }
     assert!(!queue_listing_has_work("loom:pr", &[row(4, true, &["loom:pr", "loom:frozen"])]));
     assert!(!queue_listing_has_work("loom:pr", &[row(5, false, &["loom:pr"])]));
 
@@ -1490,6 +1531,9 @@ fn champion_and_guide_empty_queue_tick_resumes_deferred_root_with_work() {
         );
         let (empty, full) = (workspace(&cfg), workspace(&cfg));
         let empty_path = empty.path().to_path_buf();
+        for root in [empty.path(), full.path()] {
+            triggers::global().record_success(root, role, None, Instant::now());
+        }
         let gate = Gate::default();
         let _open = OpenOnDrop(gate.clone());
         let probe: QueueProbe = {
@@ -1537,7 +1581,7 @@ fn champion_and_guide_empty_queue_tick_resumes_deferred_root_with_work() {
 
 /// End-to-end `forge_queue_probe` over a fake `gh` binary for Champion and
 /// Guide (#16651): empty queues and already-promoted `loom:curated`+`loom:issue`
-/// items stay shut; unpromoted `loom:curated`, `loom:pr`, `loom:issue`, and
+/// items stay shut; unpromoted `loom:curated`, held `loom:pr`, `loom:issue`, and
 /// blocked PRs open the gate.
 #[cfg(unix)]
 #[test]
@@ -1619,13 +1663,18 @@ fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
     );
     let champ_curated_work = probe(root, champion_labels);
 
-    // 4. Open `loom:pr` PR wakes Champion.
+    // 4. Only a held approved PR has label-backed work for the non-item pass.
     clear_fixtures();
     set_fixture(
         "loom:pr",
         r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"}]}]"#,
     );
-    let champ_pr_work = probe(root, champion_labels);
+    let champ_mergeable_pr = probe(root, champion_labels);
+    set_fixture(
+        "loom:pr",
+        r#"[{"number":12,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"},{"name":"loom:blocked"}]}]"#,
+    );
+    let champ_held_pr = probe(root, champion_labels);
 
     // 5. Blocked PR wakes Guide (#8925).
     clear_fixtures();
@@ -1653,6 +1702,7 @@ fn forge_queue_probe_gates_champion_and_guide_end_to_end() {
     );
     assert_eq!(guide_ready_issue, Ok(true), "open loom:issue opens gate for guide");
     assert_eq!(champ_curated_work, Ok(true), "unpromoted loom:curated opens gate for champion");
-    assert_eq!(champ_pr_work, Ok(true), "open loom:pr opens gate for champion");
+    assert_eq!(champ_mergeable_pr, Ok(false), "ordinary merge work is item-targeted");
+    assert_eq!(champ_held_pr, Ok(true), "a held PR wakes the census");
     assert_eq!(guide_blocked_pr, Ok(true), "blocked PR opens gate for guide (#8925)");
 }

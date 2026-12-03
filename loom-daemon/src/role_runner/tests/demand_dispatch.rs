@@ -316,6 +316,9 @@ fn champion_with_all_queues_empty_spends_no_agent() {
     let rt = runtime();
     let _enter = rt.enter();
     let (_dirs, roots) = workspaces(ENABLED, 2);
+    for root in &roots {
+        triggers::global().record_success(root, "champion", None, Instant::now());
+    }
     let ledger = ledger();
     let (merge, merge_calls) = counting(Ok(0));
     let (factory, invoked) = counting_factory();

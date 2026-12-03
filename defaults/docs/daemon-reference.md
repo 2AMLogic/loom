@@ -5377,16 +5377,23 @@ repository is now the parallelism boundary:
   that did real work never triggers a resume, so the budget still bounds agent
   runs per interval. A drain or the rate-limit cooldown suppresses the resume
   just as it suppresses a tick.
-  Every other role is ungated — champion also promotes `loom:curated` issues
-  and curator works unlabeled issues, so a single-label gate would starve part
-  of their work; the per-role budget bounds them instead. Idle-edge roles
-  (hermit, architect) keep their idle trigger.
+  Scheduled Champion and Guide runs check their label-backed queues between
+  full passes. A held approved PR wakes Champion's census and digest. An
+  ordinary approved PR contributes merge debt for item-targeted runs.
+  Each role runs a full pass on its first admission after startup and on its
+  next admission after `eventTriggers.maxQuietSecs` (default 24 hours) has
+  elapsed since its last successful pass for that repository. This lets
+  Champion check rollout markers on closed issues and Guide inspect stack
+  roots and maintain living documents when the label queues are empty.
+  With event triggers enabled, Guide's existing backlog-change trigger and
+  quiet ceiling decide its full passes. Hermit and Architect keep their idle
+  trigger.
 - **Demand-weighted width and Champion-first reservation (#9392).** Admission
   also reads a per-host **demand ledger** of open PRs per repository on three
   axes: `loom:review-requested` (judge), `loom:changes-requested` (doctor) and
   `loom:pr` (champion). The ledger is fed only by listings the role runner
   already makes — the queue-gate listing above, plus one ETag-cached `loom:pr`
-  count (`forge_call_stats` caller `role_demand`) after each **admitted**
+  count (`forge_call_stats` caller `role_demand`) after each **invoked**
   champion run — so it adds no forge query per tick per repository. Only PR
   rows count, and the `loom:pr` count leaves out PRs held for a human —
   those also carrying `loom:blocked`, `loom:operator` or `loom:frozen`
