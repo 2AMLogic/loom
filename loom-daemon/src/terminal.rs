@@ -495,57 +495,6 @@ impl TerminalManager {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::unused_self)]
-    pub fn get_terminal_output(
-        &self,
-        id: &TerminalId,
-        start_byte: Option<usize>,
-    ) -> Result<(Vec<u8>, usize)> {
-        use std::fs;
-        use std::io::{Read, Seek};
-
-        // Use config_id directly for filename
-        let output_file = format!("/tmp/loom-{id}.out");
-        log::debug!("Reading terminal output from: {output_file}");
-
-        let mut file = match fs::File::open(&output_file) {
-            Ok(f) => f,
-            Err(e) => {
-                // File doesn't exist yet, return empty
-                log::debug!("Output file doesn't exist yet: {e}");
-                return Ok((Vec::new(), 0));
-            }
-        };
-
-        // Get file size
-        let metadata = file.metadata()?;
-        let file_size = metadata.len() as usize;
-        log::debug!("Output file size: {file_size} bytes");
-
-        // If start_byte is specified, seek to that position and read from there
-        let bytes_to_read = if let Some(start) = start_byte {
-            if start >= file_size {
-                // No new data
-                log::debug!("No new data (start_byte={start} >= file_size={file_size})");
-                return Ok((Vec::new(), file_size));
-            }
-            file.seek(std::io::SeekFrom::Start(start as u64))?;
-            let bytes = file_size - start;
-            log::debug!("Seeking to byte {start} and reading {bytes} bytes");
-            file_size - start
-        } else {
-            // Read entire file
-            log::debug!("Reading entire file ({file_size} bytes)");
-            file_size
-        };
-
-        let mut buffer = vec![0u8; bytes_to_read];
-        file.read_exact(&mut buffer)?;
-        log::debug!("Read {len} bytes successfully", len = buffer.len());
-
-        Ok((buffer, file_size))
-    }
-
     /// Restore terminals from existing tmux sessions.
     ///
     /// By default (no filter), imports ALL `loom-*` sessions for backward compatibility.
