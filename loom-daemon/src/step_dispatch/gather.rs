@@ -497,7 +497,7 @@ pub fn hold_judge_backstop(
     let mut reads = 0usize;
     let mut held = 0usize;
     for item in items.iter_mut() {
-        if item.step() != Some(Step::Judge) {
+        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
             continue;
         }
         let Some(pr) = item.target() else { continue };
@@ -605,7 +605,11 @@ pub fn judge_fingerprint(
 /// are the issue-listing rows, `summaries` the snapshot's per-PR check
 /// summaries (`None` off the worklist), `listing` the cached comment
 /// listing for a row. Every other step keeps `None` and its captain hold
-/// stays time-only. Pure.
+/// stays time-only. So does a Judge step drawn as an independent second
+/// review (#16709, [`Item::second_review`]): at the head the first Judge
+/// approved, with nothing else moved, its inputs would equal the first
+/// review's, and an input-equal captain hold would suppress the very review
+/// the second-runtime proof waits for. Pure.
 pub fn fill_judge_inputs(
     items: &mut [Item],
     heads: &HashMap<u32, String>,
@@ -622,7 +626,7 @@ pub fn fill_judge_inputs(
         .collect();
     let mut set = 0usize;
     for item in items.iter_mut() {
-        if item.step() != Some(Step::Judge) {
+        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
             continue;
         }
         let Some(pr) = item.target() else { continue };

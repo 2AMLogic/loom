@@ -978,6 +978,42 @@ mod judge_inputs {
         assert!(items.iter().all(|i| i.inputs.is_none()));
     }
 
+    /// #16709: a Judge step drawn as an independent second review sends no
+    /// inputs (time-only), so an input-equal captain hold left by the first
+    /// Judge at the same head can never suppress it. A normal Judge step at
+    /// the same head, with the same reads, still sends them.
+    #[test]
+    fn a_second_review_judge_step_sends_no_inputs() {
+        let fill_with = |second: bool| {
+            let mut items = items();
+            if second {
+                let judge = items.iter_mut().find(|i| i.pr == Some(5)).unwrap();
+                judge.second_review = Some(step_item::SecondReview {
+                    head: HEAD.to_string(),
+                    exclude_runtimes: vec!["claude".to_string()],
+                });
+            }
+            let heads = HashMap::from([(5, HEAD.to_string())]);
+            let set = fill_judge_inputs(
+                &mut items,
+                &heads,
+                &rows(2),
+                Some(&summaries("success")),
+                now(),
+                |_| Some((listing(), 2)),
+            );
+            let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
+            assert_eq!(judge.step(), Some(Step::Judge));
+            (set, judge.inputs)
+        };
+        let (set, inputs) = fill_with(true);
+        assert_eq!(set, 0);
+        assert_eq!(inputs, None);
+        let (set, inputs) = fill_with(false);
+        assert_eq!(set, 1);
+        assert!(inputs.is_some_and(|fp| fp.is_complete_for("judge")));
+    }
+
     /// A head with no deciding check rows (the mirror's `none`, e.g. every
     /// Actions run ended `startup_failure`, 2am#6467): the Judge's answer
     /// there turns on the head's age, which no input records, so it sends
