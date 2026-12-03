@@ -341,6 +341,8 @@ fn pi_and_opencode_launch_and_native_read_preserve_authoritative_context() {
         // #15418: no pool seat was resolved for this launch (the API-key pool
         // is disabled), so the span names none rather than a guess.
         assert!(!run.attributes.contains_key("llm.account"), "{runtime}");
+        // #16598: and no API-key pool label either.
+        assert!(!run.attributes.contains_key("loom.pool.key"), "{runtime}");
         let tool = records.iter().find(|s| s.name == SpanName::Tool).unwrap();
         assert_eq!(tool.parent_span_id.as_ref(), Some(&context.span_id));
         assert_eq!(tool.attributes["loom.tool.name"], "read");
@@ -758,6 +760,12 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
             };
             let seat = attrs.remove("llm.account");
             let alias = attrs.remove("loom.codex.account");
+            // #16598: a subscription seat is not an API-key pool label.
+            assert_eq!(
+                attrs.remove("loom.pool.key"),
+                None,
+                "{runtime}: a subscription launch names no pool key"
+            );
             if seat.is_some() || alias.is_some() {
                 if runtime == "codex" {
                     assert_eq!(seat, alias, "{runtime}: the alias carries the identical value");
@@ -926,12 +934,19 @@ fn runtime_spans_follow_the_account_launched_by_the_codex_adapter() {
 /// launcher's environment names a different account; every span names the one
 /// whose key the child received, read back off the child itself, and the
 /// stale name and the key reach no span at all.
+///
+/// #16598: the launch's identity also carries `loom.pool.key`, that label
+/// alone, on the run span a closing attempt reads it off. The label and the
+/// key are distinct strings, so a search for one cannot be satisfied by the
+/// other: the label appears only under its two keys, and the key nowhere.
 #[test]
 fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
     use loom_daemon::api_keys_pool::{paths::per_repo_api_keys_dir, registry};
     use loom_daemon::observability::runtime_usage::journal_usage;
     use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
 
+    const LABEL: &str = "agent-2";
+    const KEY: &str = "FAKE-ZAI-CREDENTIAL-7QX9";
     for runtime in ["pi", "opencode"] {
         let dir = root();
         let root = dir.path();
@@ -941,15 +956,8 @@ fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
             .status()
             .unwrap()
             .success());
-        registry::add(
-            &per_repo_api_keys_dir(root),
-            "zai",
-            "agent-2",
-            "ZAI_API_KEY",
-            "fake-zai-key-agent-2",
-            false,
-        )
-        .unwrap();
+        registry::add(&per_repo_api_keys_dir(root), "zai", LABEL, "ZAI_API_KEY", KEY, false)
+            .unwrap();
         let sweep =
             lifecycle::begin(root, "zai-seat", SpanName::Sweep, Default::default()).unwrap();
         let mut cmd = command(root);
@@ -971,7 +979,7 @@ fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
             .filter(|key| !key.is_empty())
             .or_else(|| child_key("child_env ZAI_API_KEY="))
             .unwrap();
-        assert_eq!(key, "fake-zai-key-agent-2", "{runtime}: the child holds agent-2's key");
+        assert_eq!(key, KEY, "{runtime}: the child holds {LABEL}'s key");
         assert_eq!(child_key("child_env LOOM_ACCOUNT_NAME="), Some("agent-9"), "{runtime}");
 
         lifecycle::finish_execution(root, "zai-seat", "success", Default::default()).unwrap();
@@ -993,14 +1001,160 @@ fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
             let span = matching[0];
             assert_eq!(
                 span.attributes.get("llm.account").map(String::as_str),
-                Some("agent-2"),
+                Some(LABEL),
                 "{name:?} {runtime}"
             );
             assert!(!span.attributes.contains_key("loom.codex.account"), "{name:?} {runtime}");
         }
+        // #16598: the run — and the accepted preflight, the same launch
+        // identity — name the label alone under `loom.pool.key`.
+        for name in [SpanName::RuntimePreflight, SpanName::RuntimeRun] {
+            let span = records.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(
+                span.attributes.get("loom.pool.key").map(String::as_str),
+                Some(LABEL),
+                "{name:?} {runtime}"
+            );
+        }
+        // The label appears only as the value of its two keys: strip those,
+        // then it must be gone from every other attribute of every span.
+        let mut value = serde_json::to_value(&records).unwrap();
+        for record in value.as_array_mut().unwrap() {
+            let Some(attrs) = record["attributes"].as_object_mut() else {
+                continue;
+            };
+            for key in ["llm.account", "loom.pool.key"] {
+                if let Some(seat) = attrs.remove(key) {
+                    assert_eq!(seat.as_str(), Some(LABEL), "{runtime} {key} value");
+                }
+            }
+        }
+        assert!(
+            !value.to_string().contains(LABEL),
+            "{runtime}: the label leaked outside its keys: {value}"
+        );
         let wire = serde_json::to_string(&records).unwrap();
         assert!(!wire.contains("agent-9"), "{runtime}: the launcher's seat name leaked: {wire}");
-        assert!(!wire.contains("fake-zai-key"), "{runtime}: key material leaked: {wire}");
+        assert!(!wire.contains(KEY), "{runtime}: key material leaked: {wire}");
+    }
+}
+
+/// #16598: `loom.pool.key` names only a selection the API-key pool made. With
+/// the pool registered and able to select, a credential the environment
+/// supplied and one the gateway holds each leave it off every span, and no
+/// credential — the pool's, the environment's, the gateway's virtual key —
+/// reaches the trace.
+#[test]
+fn a_launch_the_api_pool_did_not_select_names_no_pool_key() {
+    use loom_daemon::api_keys_pool::{paths::per_repo_api_keys_dir, registry};
+
+    const POOL_CREDENTIAL: &str = "FAKE-POOL-CREDENTIAL-7QX9";
+    const ENV_CREDENTIAL: &str = "FAKE-ENV-CREDENTIAL-3KLM";
+    const VIRTUAL_KEY: &str = "FAKE-GATEWAY-VK-8QWERTYUIOP";
+    for runtime in ["pi", "opencode"] {
+        for source in ["env", "gateway"] {
+            let dir = root();
+            let root = dir.path();
+            assert!(Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(root)
+                .status()
+                .unwrap()
+                .success());
+            // A role-tagged launch, as every daemon dispatch is: Pi's gateway
+            // override needs the per-launch agent directory one provisions.
+            let roles = root.join(".loom/roles");
+            fs::create_dir_all(&roles).unwrap();
+            fs::write(roles.join("builder.json"), r#"{"runtimeRequirements":[]}"#).unwrap();
+            registry::add(
+                &per_repo_api_keys_dir(root),
+                "zai",
+                "agent-2",
+                "ZAI_API_KEY",
+                POOL_CREDENTIAL,
+                false,
+            )
+            .unwrap();
+            let sweep =
+                lifecycle::begin(root, "no-pool-key", SpanName::Sweep, Default::default()).unwrap();
+            let mut cmd = command(root);
+            cmd.args(["spawn-worker", "--", "-p", "hello"])
+                .env("LOOM_RUNTIME", runtime)
+                .env("LOOM_ROLE", "builder")
+                .env_remove("ZAI_API_KEY")
+                .env_remove("ZHIPU_API_KEY");
+            for name in [
+                "LOOM_LLM_GATEWAY_URL",
+                "LOOM_LLM_GATEWAY_PROFILES",
+                "LOOM_LLM_GATEWAY_VK",
+                "LOOM_LLM_GATEWAY_VK_FILE",
+                "LOOM_LLM_GATEWAY_VK_HEADER",
+            ] {
+                cmd.env_remove(name);
+            }
+            // The credential the child must hold: the environment's, which
+            // outranks the pool, or the gateway's virtual key, which replaces
+            // the pool's key altogether.
+            let expected = match source {
+                "env" => {
+                    cmd.env("ZAI_API_KEY", ENV_CREDENTIAL);
+                    ENV_CREDENTIAL
+                }
+                _ => {
+                    let vk = root.join("gateway.vk");
+                    fs::write(&vk, format!("LOOM_LLM_GATEWAY_VK={VIRTUAL_KEY}\n")).unwrap();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&vk, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    cmd.env("LOOM_LLM_GATEWAY_URL", "http://llm-gateway.example.net:8080/v1")
+                        .env("LOOM_LLM_GATEWAY_PROFILES", "zai-flash")
+                        .env("LOOM_LLM_GATEWAY_VK_FILE", &vk);
+                    VIRTUAL_KEY
+                }
+            };
+            cmd.env("FIXTURE_PRINT_ENV", "ZAI_API_KEY,ZHIPU_API_KEY");
+            sweep.command(&mut cmd);
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{source} {runtime}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let child_key = |target: &str| stdout.lines().find_map(|l| l.strip_prefix(target));
+            let key = child_key("child_env ZHIPU_API_KEY=")
+                .filter(|key| !key.is_empty())
+                .or_else(|| child_key("child_env ZAI_API_KEY="))
+                .unwrap();
+            assert_eq!(
+                key, expected,
+                "{source} {runtime}: the child holds the {source} credential"
+            );
+
+            lifecycle::finish_execution(root, "no-pool-key", "success", Default::default())
+                .unwrap();
+            let records = spans(root);
+            assert!(
+                records.iter().any(|s| s.name == SpanName::RuntimeRun),
+                "{source} {runtime}: the launch opened its run span"
+            );
+            for span in &records {
+                assert!(
+                    !span.attributes.contains_key("loom.pool.key"),
+                    "{source} {runtime} {:?} {span:?}",
+                    span.name
+                );
+            }
+            let wire = serde_json::to_string(&records).unwrap();
+            for credential in [POOL_CREDENTIAL, ENV_CREDENTIAL, VIRTUAL_KEY] {
+                assert!(
+                    !wire.contains(credential),
+                    "{source} {runtime}: {credential} leaked: {wire}"
+                );
+            }
+        }
     }
 }
 
