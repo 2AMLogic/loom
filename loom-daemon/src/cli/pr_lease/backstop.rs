@@ -673,12 +673,14 @@ mod tests {
     #[test]
     fn a_pass_that_never_reached_a_review_does_not_stamp_a_judge_no_verdict() {
         use crate::pr_lease_reap::{
-            REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+            REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED,
+            REASON_SANDBOX_UNAVAILABLE,
         };
         let waiting = ["loom:review-requested", "loom:reviewing"];
         for reason in [
             REASON_LAUNCH_REJECTED,
             REASON_PROVIDER_EXHAUSTED,
+            REASON_RATE_LIMITED,
             REASON_SANDBOX_UNAVAILABLE,
         ] {
             assert_eq!(

@@ -103,6 +103,7 @@ fn feedback(classification: Classification, marked: bool) -> LaunchFeedback {
         account: "alice-SECRET-ACCOUNT".into(),
         model_class: None,
         classification,
+        terminal_rate_limit: false,
         mark: marked.then(|| crate::api_keys_pool::bad_marks::BadMark {
             name: "alice-SECRET-ACCOUNT".into(),
             reason: "planted log text: 429 for alice".into(),
