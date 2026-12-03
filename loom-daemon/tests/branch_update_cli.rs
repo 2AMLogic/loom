@@ -76,8 +76,10 @@ if [ "$1" = api ] && [ -f '{}' ]; then cat '{}'; exit 0; fi
 head_remote=${{FIXTURE_PR_REMOTE:-origin}}
 case "$1 $2 $3" in
 'config get git_protocol') echo https; exit 0 ;;
-'repo view fixture.test/base/repo') git remote get-url origin; exit $? ;;
-'repo view fixture.test/fork/repo') git remote get-url fork; exit $? ;;
+# gh's protocol need not be the transport origin uses: a same-repository push
+# must use origin's own URL, so the gh-derived one here is unusable.
+'repo view fixture.test/base/repo') echo /nonexistent/gh-derived-base.git; exit 0 ;;
+'repo view fixture.test/fork/repo') echo "${{FIXTURE_FORK_URL:?}}"; exit 0 ;;
 esac
 if [ "$1 $2 $3" = 'pr view 1' ]; then
     base=$(cat '{}')
@@ -551,11 +553,20 @@ fn doctor_conflict_recipe_repairs_the_stacked_base_and_leaves_parent_untouched()
 
 /// Run the shipped push blocks with origin still pointing at the base. Both repositories
 /// have the same branch at the same commit, so even a push to the wrong one would succeed.
+///
+/// Two fork checkout shapes: a named `fork` remote with tracking, and the one
+/// `gh pr checkout` leaves for a fork (branch remote and pushRemote set to the
+/// fork's URL, no remote-tracking ref, no `origin/feature/x`). In the second
+/// shape the discard guard has no `@{push}` and no `origin/<branch>` to fall
+/// back on, so it answers only because the push block names the head it
+/// replaces with `--old`.
 #[test]
 fn doctor_repairs_only_the_fork_head_and_stops_if_its_repository_is_unavailable() {
-    for (heading, mode) in [
-        ("### Pin the lease", "merge"),
-        ("### PR Has Merge Conflicts", "rebase"),
+    for (heading, mode, url_valued) in [
+        ("### Pin the lease", "merge", false),
+        ("### PR Has Merge Conflicts", "rebase", false),
+        ("### Pin the lease", "merge", true),
+        ("### PR Has Merge Conflicts", "rebase", true),
     ] {
         let tools = Tools::new();
         let (tmp, origin, work, claim) = merge_only_fixture(&tools);
@@ -571,9 +582,29 @@ fn doctor_repairs_only_the_fork_head_and_stops_if_its_repository_is_unavailable(
                 fork.to_str().unwrap(),
             ],
         );
-        ok(&work, &["remote", "add", "fork", fork.to_str().unwrap()]);
-        ok(&work, &["fetch", "-q", "fork"]);
-        ok(&work, &["branch", "--set-upstream-to=fork/feature/x"]);
+        let fork_url = fork.to_str().unwrap();
+        if url_valued {
+            for (key, value) in [
+                ("branch.feature/x.remote", fork_url),
+                ("branch.feature/x.pushRemote", fork_url),
+                ("branch.feature/x.merge", "refs/heads/feature/x"),
+            ] {
+                ok(&work, &["config", key, value]);
+            }
+            ok(&work, &["update-ref", "-d", "refs/remotes/origin/feature/x"]);
+            for probe in ["@{push}", "refs/remotes/origin/feature/x"] {
+                assert!(
+                    !git(&work, &["rev-parse", "--verify", "-q", probe])
+                        .status
+                        .success(),
+                    "the fork shape leaves the guard no {probe} to fall back on"
+                );
+            }
+        } else {
+            ok(&work, &["remote", "add", "fork", fork_url]);
+            ok(&work, &["fetch", "-q", "fork"]);
+            ok(&work, &["branch", "--set-upstream-to=fork/feature/x"]);
+        }
         ok(&work, &["commit", "-q", "--allow-empty", "-m", "repair"]);
 
         let block = prompt_block(heading);
@@ -609,16 +640,23 @@ fn doctor_repairs_only_the_fork_head_and_stops_if_its_repository_is_unavailable(
                 &script,
                 &[
                     ("LOOM_BRANCH_UPDATE_STRATEGY", mode),
-                    ("FIXTURE_PR_REMOTE", "fork"),
+                    ("FIXTURE_PR_REMOTE", fork_url),
+                    ("FIXTURE_FORK_URL", fork_url),
                     ("FIXTURE_PR_REPO", identity),
                 ],
             );
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
                 out.status.success(),
                 should_push,
-                "{mode} {identity}: {}",
-                String::from_utf8_lossy(&out.stderr)
+                "{mode} url_valued={url_valued} {identity}: {stderr}"
             );
+            if should_push {
+                assert!(
+                    !stderr.contains("rebase-guard gave no answer"),
+                    "{mode} url_valued={url_valued}: the guard must answer for a fork: {stderr}"
+                );
+            }
             let expected = if should_push {
                 ok(&work, &["rev-parse", "HEAD"])
             } else {

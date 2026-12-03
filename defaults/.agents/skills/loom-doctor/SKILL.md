@@ -905,10 +905,14 @@ PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOi
 PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
 [ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
-# Resolve the forge's head repository using its configured transport, including for forks.
-PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
-case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
-PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+# Same-repository head: push over origin's own transport. Fork head: the forge's URL for gh's configured protocol.
+if [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${PR_REPO:?}" | tr '[:upper:]' '[:lower:]')" ]; then
+  PUSH_URL=$(git remote get-url --push origin) || exit 1
+else
+  PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
+  case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
+  PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+fi
 [ -n "$PUSH_URL" ] && [ "$PUSH_URL" != null ] || exit 1
 # Base check (#15878, #15913): `branch-update apply` fetches the PR's base, requires the recorded base (`baseRefOid`, which lags the live tip on a mergeable PR) to be an ancestor of the fetched tip, and merges or rebases onto that tip — one verb, so the check is never re-typed away. Exit 3: refused, nothing touched — stop and recheck (its stderr names the base). Exit 1: conflict — resolve, add, `--continue` / `git commit --no-edit`, resume here.
 if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE=(--mode merge --message "Merge origin/$PR_BASE into $BRANCH (Doctor: update before push)"); fi; BASE_TIP=$(loom-daemon branch-update apply --base "$PR_BASE" --base-sha "$PR_BASE_SHA" "${BU_UPDATE[@]}") || exit 1
@@ -938,7 +942,7 @@ if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-che
   exit 1
 fi
 # Discard guard (#9282): rc 0 = BLOCKED, do NOT push; report its BLOCKER:/Fix:.
-RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
+RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" --old "$PUSH_LEASE_SHA" || RG=$?
 [ "$RG" = 0 ] && exit 1
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
 PR_REF="refs/heads/$PR_BRANCH"
@@ -1249,10 +1253,14 @@ PR_FORMAT='[.number, .state, .headRefName, .headRefOid, .baseRefName, .baseRefOi
 PR_SNAPSHOT=$(gh pr view "${N:?PR number required}" --repo "${PR_REPO:?selected base repository required}" --json "$PR_FIELDS" --jq "$PR_FORMAT") || exit 1
 IFS=$'\t' read -r PR_NUMBER PR_STATE PR_BRANCH PR_HEAD PR_BASE PR_BASE_SHA PR_HEAD_REPO <<< "$PR_SNAPSHOT" || exit 1
 [ "$PR_NUMBER" = "$N" ] && [ "$PR_STATE" = OPEN ] && [ -n "$BRANCH" ] && [ "$PR_BRANCH" = "$BRANCH" ] && [ "$PR_HEAD" = "$PUSH_LEASE_SHA" ] && [ -n "$PR_BASE_SHA" ] && [[ "$PR_HEAD_REPO" =~ ^[[:alnum:].-]+/[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || { echo "PR identity, head or base unavailable or changed. Stop and recheck." >&2; exit 1; }
-# Resolve the forge's head repository using its configured transport, including for forks.
-PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
-case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
-PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+# Same-repository head: push over origin's own transport. Fork head: the forge's URL for gh's configured protocol.
+if [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${PR_REPO:?}" | tr '[:upper:]' '[:lower:]')" ]; then
+  PUSH_URL=$(git remote get-url --push origin) || exit 1
+else
+  PROTOCOL=$(gh config get git_protocol --host "${PR_HEAD_REPO%%/*}") || exit 1
+  case "$PROTOCOL" in ssh) URL_FIELD=sshUrl ;; https) URL_FIELD=url ;; *) exit 1 ;; esac
+  PUSH_URL=$(gh repo view "$PR_HEAD_REPO" --json "$URL_FIELD" --jq ".$URL_FIELD") || exit 1
+fi
 [ -n "$PUSH_URL" ] && [ "$PUSH_URL" != null ] || exit 1
 # Base check (#15878, #15913): as in "Pin the lease" — `branch-update apply` fetches the PR's base, requires the recorded base to be an ancestor of the fetched tip, and merges or rebases onto that tip, the check inside the verb. Exit 3: refused, nothing touched — stop and recheck (its stderr names the base).
 if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE=(--mode merge --message "Merge origin/$PR_BASE into $BRANCH (Doctor: resolve conflicts)"); fi; BASE_TIP=$(loom-daemon branch-update apply --base "$PR_BASE" --base-sha "$PR_BASE_SHA" "${BU_UPDATE[@]}") || exit 1
@@ -1287,7 +1295,7 @@ if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-che
 fi
 
 # Discard guard (#9282): rc 0 = BLOCKED, do NOT push; report its BLOCKER:/Fix:.
-RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" || RG=$?
+RG=0; loom-daemon forge rebase-guard --base "$BASE_TIP" --old "$PUSH_LEASE_SHA" || RG=$?
 [ "$RG" = 0 ] && exit 1
 [ "$RG" = 1 ] || echo "WARNING: rebase-guard gave no answer (rc=$RG) - pushing UNCHECKED (#9282)" >&2
 
