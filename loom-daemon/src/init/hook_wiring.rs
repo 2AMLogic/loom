@@ -20,11 +20,12 @@
 //!   a PreToolUse guard is missing. Nothing is removed or reordered;
 //! * an entry an earlier Loom writer left in that bare form (quoted, or
 //!   unquoted before #6544) is upgraded to the launcher form in place (#15741),
-//!   and so is the pre-#16394 launcher itself, whose workspace gate let a
-//!   dangling `.loom/hooks` symlink through to a silent allow (#16394). Only
-//!   those exact commands are Loom's: a hand-written variant that merely
-//!   references the same script — or edits the launcher by one byte — is never
-//!   touched;
+//!   and so are the earlier launcher generations: pre-#16394 (whose workspace
+//!   gate let a dangling `.loom/hooks` symlink through to a silent allow,
+//!   #16394) and #16394..#16679 (whose Git lookup ran in the hook's cwd
+//!   instead of anchoring to `CLAUDE_PROJECT_DIR`, #16679). Only those exact
+//!   commands are Loom's: a hand-written variant that merely references the
+//!   same script — or edits a launcher by one byte — is never touched;
 //! * a timeout-bearing hook converges a Loom-authored entry to the table's
 //!   `timeout_s` in place (#13959) instead of leaving pre-timeout wiring
 //!   unbounded;
@@ -85,9 +86,12 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 ///
 /// The ladder, in order (`defaults/hooks/hook-wiring.sh`, whose fallback this
 /// carries inline for a host whose `.loom/hooks/` lags the launcher):
-/// 1. `$W` is the worktree-aware main checkout, else `CLAUDE_PROJECT_DIR`,
-///    else the cwd. `git rev-parse`'s output is emptiness-tested BEFORE the
-///    `cd`: an empty substitution would make `cd /..` succeed at `/`.
+/// 1. `$P` is `CLAUDE_PROJECT_DIR` when set, else the cwd; `$W` is the
+///    worktree-aware main checkout resolved from inside `$P` (`git rev-parse
+///    --git-common-dir`/..), else `$P` (#16679). `git rev-parse`'s output is
+///    emptiness-tested BEFORE the `cd` (an empty substitution would make
+///    `cd /..` succeed at `/`), and `CDPATH` is cleared in the subshell so a
+///    relative `.git/..` never resolves against `CDPATH`.
 /// 2. The launcher runs the hook when it is readable and owns everything from
 ///    there.
 /// 3. Otherwise the hook runs inline: directly when executable, via `bash`
@@ -103,7 +107,7 @@ const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 ///    only (no `jq`, no single quote), for the decision.
 /// 5. Otherwise the install is broken: say so on stderr, and [`DENY`] for a
 ///    PreToolUse guard.
-const BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+const BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
 /// Rung 5 for a PreToolUse guard: a deny, expressed the way every Loom guard
 /// expresses one — exit 0 plus a `hookSpecificOutput.permissionDecision`
@@ -126,6 +130,13 @@ const PRIOR_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=
 
 const PRIOR_DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; printf %s "{\"hookSpecificOutput\":{\"hookEventName\":\"@EVENT@\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Loom hook @NAME@ is not installed in this workspace (no .loom/hooks/hook-wiring.sh and no .loom/hooks/@NAME@), but .loom/hooks/ exists, so this workspace does carry per-repo hook copies and expects this one. A missing guard is a broken install, not an opt-out, and this session runs without permission prompts. Repair: re-run scripts/install-loom.sh (or .loom/scripts/check-guards-installed.sh), then restart Claude Code. Set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment to downgrade this deny to a warning.\"}}"; "##;
 
+/// The #16394..#16679 launcher, verbatim. It carried the dangling-symlink gate
+/// and inline `LOOM_PROJECT_ROOT`, but ran `git rev-parse --git-common-dir` in
+/// the hook process's cwd instead of anchoring to `CLAUDE_PROJECT_DIR`
+/// (#16679). Kept alongside [`PRIOR_BODY`] so [`converge`] upgrades entries
+/// from either earlier launcher generation in place.
+const PRIOR_16394_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null); J=${T//\\/\\\\}; J=${J//\"/\\\"}; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
+
 /// The command a project-level `.claude/settings.json` entry runs to execute
 /// `name` on `event`.
 ///
@@ -136,10 +147,15 @@ fn project_command(event: &str, name: &str) -> String {
     command(BODY, DENY, event, name)
 }
 
-/// What [`project_command`] emitted before #16394; byte-identical to
-/// `_phook_prior_project_cmd` in `scripts/install/provision-hooks.sh`.
-fn prior_project_command(event: &str, name: &str) -> String {
-    command(PRIOR_BODY, PRIOR_DENY, event, name)
+/// Every earlier launcher command [`project_command`] emitted that
+/// [`converge`] upgrades in place:
+/// 0. pre-#16394 (byte-identical to `_phook_prior_project_cmd`),
+/// 1. #16394..#16679 (byte-identical to `_phook_prior_16394_project_cmd`).
+fn prior_project_commands(event: &str, name: &str) -> [String; 2] {
+    [
+        command(PRIOR_BODY, PRIOR_DENY, event, name),
+        command(PRIOR_16394_BODY, DENY, event, name),
+    ]
 }
 
 fn command(body: &str, deny: &str, event: &str, name: &str) -> String {
@@ -164,7 +180,7 @@ fn command(body: &str, deny: &str, event: &str, name: &str) -> String {
 
 /// The bare `${CLAUDE_PROJECT_DIR}` commands pre-#15741 Loom writers emitted
 /// for `name`: quoted since #6544, unquoted before. Together with
-/// [`project_command`]'s and [`prior_project_command`]'s output, the only
+/// [`project_command`]'s and [`prior_project_commands`]'s output, the only
 /// commands that count as Loom-authored.
 fn bare_forms(name: &str) -> [String; 2] {
     [
@@ -184,15 +200,15 @@ fn is_wired(entries: &[Value], name: &str) -> bool {
 }
 
 /// Bring the Loom-authored entries for `name` on `event` up to date
-/// (#13959, #15741, #16394): a bare-form or prior-launcher command is rewritten
-/// to the launcher form, and a launcher-form entry of a timeout-bearing hook
-/// gets the table's `timeout`. Returns whether anything changed. Nothing else
-/// is touched: only [`project_command`]'s output, [`prior_project_command`]'s
-/// and the two [`bare_forms`] are Loom's, so a hand-written variant that merely
-/// references the same script is left alone.
+/// (#13959, #15741, #16394, #16679): a bare-form or prior-launcher command is
+/// rewritten to the launcher form, and a launcher-form entry of a
+/// timeout-bearing hook gets the table's `timeout`. Returns whether anything
+/// changed. Nothing else is touched: only [`project_command`]'s output,
+/// [`prior_project_commands`]'s and the two [`bare_forms`] are Loom's, so a
+/// hand-written variant that merely references the same script is left alone.
 fn converge(entries: &mut [Value], event: &str, name: &str, timeout: Option<u64>) -> bool {
     let ours = project_command(event, name);
-    let prior = prior_project_command(event, name);
+    let priors = prior_project_commands(event, name);
     let bare = bare_forms(name);
     let mut changed = false;
     for hook in entries
@@ -202,7 +218,7 @@ fn converge(entries: &mut [Value], event: &str, name: &str, timeout: Option<u64>
     {
         let command = hook.get("command").and_then(Value::as_str);
         let is_bare = bare.iter().any(|b| Some(b.as_str()) == command);
-        let is_prior = command == Some(prior.as_str());
+        let is_prior = priors.iter().any(|p| Some(p.as_str()) == command);
         if command != Some(ours.as_str()) && !is_bare && !is_prior {
             continue;
         }
@@ -309,28 +325,30 @@ mod tests {
             .replace('\'', "'\\''")
     }
 
-    /// Every table row's project command, generated by the installer's own
-    /// `_phook_project_cmd` in bash.
-    fn shell_commands() -> Vec<String> {
+    /// Every table row's project command, generated by the named function in
+    /// `scripts/install/provision-hooks.sh`.
+    fn shell_commands_from(func: &str) -> Vec<String> {
         let out = Command::new("bash")
             .arg("-c")
             .arg(format!(
                 "source '{}'; for i in \"${{!_PHOOK_NAMES[@]}}\"; do \
-                 _phook_project_cmd \"${{_PHOOK_TYPES[i]}}\" \"${{_PHOOK_NAMES[i]}}\"; printf '\\n'; done",
+                 {func} \"${{_PHOOK_TYPES[i]}}\" \"${{_PHOOK_NAMES[i]}}\"; printf '\\n'; done",
                 provision_hooks_sh()
             ))
             .output()
             .expect("bash is required for the provision-hooks.sh drift tests");
-        assert!(
-            out.status.success(),
-            "_phook_project_cmd failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{func} failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Every table row's project command, generated by the installer's own
+    /// `_phook_project_cmd` in bash.
+    fn shell_commands() -> Vec<String> {
+        shell_commands_from("_phook_project_cmd")
     }
 
     /// Run the installer's `ensure_project_hook_wiring` on `dir`, a stand-in
@@ -584,15 +602,30 @@ mod tests {
         }
     }
 
-    /// #15741: both writers emit the same command for every table row — the
-    /// installer's `_phook_project_cmd` and [`project_command`] — so a resync
-    /// and an install converge instead of duplicating.
+    /// #15741, #16679: both writers emit the same command for every table row —
+    /// the installer's `_phook_project_cmd` and [`project_command`], plus both
+    /// prior-generation upgrade commands — so a resync and an install converge
+    /// instead of duplicating.
     #[test]
     fn project_commands_match_provision_hooks_sh() {
         let theirs = shell_commands();
         assert_eq!(theirs.len(), HOOKS.len());
         for ((event, _, name, _), theirs) in HOOKS.iter().zip(theirs) {
             assert_eq!(project_command(event, name), theirs, "command for {event}/{name}");
+        }
+        for (idx, func) in ["_phook_prior_project_cmd", "_phook_prior_16394_project_cmd"]
+            .into_iter()
+            .enumerate()
+        {
+            let theirs = shell_commands_from(func);
+            assert_eq!(theirs.len(), HOOKS.len(), "{func}");
+            for ((event, _, name, _), theirs) in HOOKS.iter().zip(theirs) {
+                assert_eq!(
+                    prior_project_commands(event, name)[idx],
+                    theirs,
+                    "{func} for {event}/{name}"
+                );
+            }
         }
     }
 
@@ -617,11 +650,14 @@ mod tests {
                 "the project path is never embedded as text (#6544)"
             );
             assert!(body.ends_with("exit 0"), "never exits non-zero");
-            // ...and the ladder: root, launcher, inline fallback, gate, report.
+            // ...and the ladder: root (anchored to CLAUDE_PROJECT_DIR, #16679),
+            // launcher, inline fallback, gate, report.
             assert!(body.contains(concat!(
-                "R=$(git rev-parse --git-common-dir 2>/dev/null); ",
-                "R=${R:+$(cd \"$R/..\" 2>/dev/null && pwd)}; ",
-                "W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; "
+                "P=${CLAUDE_PROJECT_DIR:-$PWD}; ",
+                "R=$(CDPATH=; cd -- \"$P\" 2>/dev/null && ",
+                "D=$(git rev-parse --git-common-dir 2>/dev/null) && ",
+                "[ -n \"$D\" ] && cd -- \"$D/..\" 2>/dev/null && pwd); ",
+                "W=${R:-$P}; "
             )));
             assert!(body.contains(&format!(
                 "L=$W/.loom/hooks/hook-wiring.sh; [ -r \"$L\" ] && \
@@ -722,14 +758,15 @@ mod tests {
         assert_eq!(wire(&out, present), Wired::Unchanged, "a second pass is a no-op");
     }
 
-    /// A project settings file as the pre-#16394 writers left it: every table
-    /// hook wired as the prior launcher command, with the operator's own entry
-    /// beside one of them.
-    fn prior_launcher_install() -> String {
+    /// A project settings file as an earlier launcher writer left it: every
+    /// table hook wired as `prior_project_commands(event, name)[generation]`.
+    fn prior_launcher_install(generation: usize) -> String {
         let mut hooks = Map::new();
         for (event, matcher, name, timeout) in HOOKS {
-            let mut hook =
-                json!({"type": "command", "command": prior_project_command(event, name)});
+            let mut hook = json!({
+                "type": "command",
+                "command": prior_project_commands(event, name)[generation],
+            });
             if timeout.is_some() {
                 hook["timeout"] = json!(10);
             }
@@ -745,21 +782,30 @@ mod tests {
         json!({"permissions": {"allow": ["Bash(gh:*)"]}, "hooks": hooks}).to_string()
     }
 
-    /// Run `command` the way Claude Code does — from inside `dir`, with
-    /// `CLAUDE_PROJECT_DIR` set to it and an isolated `HOME`/`LOOM_HOME` — and
-    /// return `(exit, stdout, stderr)`.
-    fn run_command(dir: &Path, command: &str, env: &[(&str, &str)]) -> (i32, String, String) {
-        let out = Command::new("bash")
-            .arg("-c")
+    /// Run `command` from `cwd`, with `CLAUDE_PROJECT_DIR` set to `project_dir`
+    /// (or removed when `None`) and an isolated `HOME`/`LOOM_HOME`, returning
+    /// `(exit, stdout, stderr)`.
+    fn run_command_at(
+        cwd: &Path,
+        project_dir: Option<&Path>,
+        command: &str,
+        env: &[(&str, &str)],
+    ) -> (i32, String, String) {
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
             .arg(command)
-            .current_dir(dir)
+            .current_dir(cwd)
             .env_remove("LOOM_PROJECT_ROOT")
             .env_remove("LOOM_GUARD_WIRING_FAILOPEN")
-            .env("CLAUDE_PROJECT_DIR", dir)
-            .env("HOME", dir.join("home"))
-            .env("LOOM_HOME", dir.join("loom-home"))
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env("HOME", cwd.join("home"))
+            .env("LOOM_HOME", cwd.join("loom-home"))
             .envs(env.iter().copied())
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        if let Some(p) = project_dir {
+            cmd.env("CLAUDE_PROJECT_DIR", p);
+        }
+        let out = cmd
             .output()
             .expect("bash is required for the provision-hooks.sh drift tests");
         (
@@ -769,51 +815,61 @@ mod tests {
         )
     }
 
-    /// #16394: the entries the pre-#16394 launcher wrote are upgraded in place
-    /// — every already-wired repo was left on the gate that let a dangling
-    /// `.loom/hooks` symlink allow silently — with nothing duplicated or
-    /// reordered; a launcher edited by one byte is the operator's and stays.
+    /// Run `command` the way Claude Code does — from inside `dir`, with
+    /// `CLAUDE_PROJECT_DIR` set to it and an isolated `HOME`/`LOOM_HOME` — and
+    /// return `(exit, stdout, stderr)`.
+    fn run_command(dir: &Path, command: &str, env: &[(&str, &str)]) -> (i32, String, String) {
+        run_command_at(dir, Some(dir), command, env)
+    }
+
+    /// #16394, #16679: the entries earlier launcher generations wrote (both
+    /// pre-#16394 and #16394..#16679) are upgraded in place — with nothing
+    /// duplicated or reordered; a launcher edited by one byte is the
+    /// operator's and stays.
     #[test]
     fn prior_launcher_entries_upgrade_in_place() {
-        let before = prior_launcher_install();
-        let Wired::Changed(out) = wire(&before, all) else {
-            panic!("expected change")
-        };
-        assert_one_launcher_per_row(&out);
-        let after: Value = serde_json::from_str(&out).unwrap();
-        let before: Value = serde_json::from_str(&before).unwrap();
-        assert_eq!(
-            after["hooks"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .collect::<Vec<_>>(),
-            before["hooks"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .collect::<Vec<_>>(),
-            "event order preserved"
-        );
-        for (event, entries) in before["hooks"].as_object().unwrap() {
+        for generation in [0, 1] {
+            let before = prior_launcher_install(generation);
+            let Wired::Changed(out) = wire(&before, all) else {
+                panic!("expected change for prior generation {generation}")
+            };
+            assert_one_launcher_per_row(&out);
+            let after: Value = serde_json::from_str(&out).unwrap();
+            let before: Value = serde_json::from_str(&before).unwrap();
             assert_eq!(
-                after["hooks"][event].as_array().unwrap().len(),
-                entries.as_array().unwrap().len(),
-                "no entry added or removed under {event}"
+                after["hooks"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                before["hooks"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                "event order preserved (generation {generation})"
+            );
+            for (event, entries) in before["hooks"].as_object().unwrap() {
+                assert_eq!(
+                    after["hooks"][event].as_array().unwrap().len(),
+                    entries.as_array().unwrap().len(),
+                    "no entry added or removed under {event} (generation {generation})"
+                );
+            }
+            assert_eq!(after["permissions"], before["permissions"]);
+            assert_eq!(wire(&out, all), Wired::Unchanged, "a second pass is a no-op");
+
+            let mut edited =
+                prior_project_commands("PreToolUse", "guard-destructive.sh")[generation].clone();
+            edited.insert(8, ' ');
+            let before = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+                {"type":"command","command":edited}]}]}});
+            assert_eq!(
+                wire(&before.to_string(), |n| n == "guard-destructive.sh"),
+                Wired::Unchanged,
+                "a one-byte edit of prior generation {generation} is hand-written"
             );
         }
-        assert_eq!(after["permissions"], before["permissions"]);
-        assert_eq!(wire(&out, all), Wired::Unchanged, "a second pass is a no-op");
-
-        let mut edited = prior_project_command("PreToolUse", "guard-destructive.sh");
-        edited.insert(8, ' ');
-        let before = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
-            {"type":"command","command":edited}]}]}});
-        assert_eq!(
-            wire(&before.to_string(), |n| n == "guard-destructive.sh"),
-            Wired::Unchanged,
-            "a one-byte edit of the prior launcher is hand-written"
-        );
     }
 
     /// #16394: a `.loom/hooks` symlink whose target is gone — a linked install
@@ -962,14 +1018,18 @@ mod tests {
         }
     }
 
-    /// #15741, #16394: the two writers are interchangeable. Over an install the
-    /// earlier writers left — bare-form, or the pre-#16394 launcher —
-    /// whichever goes first, the other's pass on the result changes nothing —
-    /// and either order leaves one launcher entry per (event, hook), with the
-    /// table's timeout.
+    /// #15741, #16394, #16679: the two writers are interchangeable. Over an
+    /// install the earlier writers left — bare-form, the pre-#16394 launcher,
+    /// or the #16394..#16679 launcher — whichever goes first, the other's pass
+    /// on the result changes nothing — and either order leaves one launcher
+    /// entry per (event, hook), with the table's timeout.
     #[test]
     fn the_two_writers_converge_on_the_same_entries() {
-        for before in [bare_install(), prior_launcher_install()] {
+        for before in [
+            bare_install(),
+            prior_launcher_install(0),
+            prior_launcher_install(1),
+        ] {
             let rust_then_shell = TempDir::new().unwrap();
             let shell_then_rust = TempDir::new().unwrap();
             for dir in [rust_then_shell.path(), shell_then_rust.path()] {
@@ -1006,5 +1066,189 @@ mod tests {
             );
             assert_one_launcher_per_row(&after_shell);
         }
+    }
+
+    /// #16679: project hook commands anchor Git lookup to `CLAUDE_PROJECT_DIR`
+    /// when set (including from an unrelated working repository, a project
+    /// subdirectory, and a linked worktree), fall back to the working directory
+    /// when unset, and keep the inline missing-launcher fallback anchored to
+    /// the same project checkout.
+    #[test]
+    fn project_commands_anchor_to_claude_project_dir_and_preserve_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let project = base.join("project");
+        let other = base.join("other");
+        let linked = base.join("linked");
+        let sub = project.join("a/b");
+        let non_git = base.join("non-git-loom");
+        let plain = base.join("plain");
+
+        let git_in = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+        };
+        let write_stub = |path: &Path, body: &str, executable: bool| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let make_repo = |repo: &Path, marker: &str| {
+            fs::create_dir_all(repo).unwrap();
+            write_stub(
+                &repo.join(".loom/hooks/hook-wiring.sh"),
+                &format!(
+                    "#!/usr/bin/env bash\nprintf '{marker}:%s:%s:%s\\n' \"$1\" \"$2\" \"$LOOM_PROJECT_ROOT\"\n"
+                ),
+                true,
+            );
+            git_in(repo, &["init", "-q"]);
+            git_in(repo, &["add", "-A"]);
+            git_in(repo, &["commit", "-q", "-m", "init"]);
+        };
+
+        make_repo(&project, "PROJECT");
+        make_repo(&other, "DECOY");
+        fs::create_dir_all(&sub).unwrap();
+        git_in(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                linked.to_str().unwrap(),
+            ],
+        );
+        fs::create_dir_all(&plain).unwrap();
+        write_stub(
+            &non_git.join(".loom/hooks/hook-wiring.sh"),
+            "#!/usr/bin/env bash\nprintf 'NONGIT:%s:%s:%s\\n' \"$1\" \"$2\" \"$LOOM_PROJECT_ROOT\"\n",
+            true,
+        );
+
+        let project_str = project.display().to_string();
+        let non_git_str = non_git.display().to_string();
+
+        // Every one of the 13 table commands selects the project launcher (never
+        // the decoy's) across all four anchoring scenarios, plus unset fallback.
+        for (event, _, name, _) in HOOKS {
+            let cmd = project_command(event, name);
+            let expected = format!("PROJECT:{event}:{name}:{project_str}");
+
+            // 1. cwd drifted into an unrelated git repository with its own launcher.
+            let (code, stdout, stderr) = run_command_at(&other, Some(&project), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.trim(), stderr.as_str()),
+                (0, expected.as_str(), ""),
+                "other cwd: {event}/{name}"
+            );
+
+            // 2. cwd inside a project subdirectory (and CLAUDE_PROJECT_DIR as subdir).
+            let (code, stdout, stderr) = run_command_at(&sub, Some(&project), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.trim(), stderr.as_str()),
+                (0, expected.as_str(), ""),
+                "project subdir cwd: {event}/{name}"
+            );
+            let (code, stdout, stderr) = run_command_at(&other, Some(&sub), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.trim(), stderr.as_str()),
+                (0, expected.as_str(), ""),
+                "project subdir anchor: {event}/{name}"
+            );
+
+            // 3. CLAUDE_PROJECT_DIR is a linked worktree while cwd is the other repo.
+            let (code, stdout, stderr) = run_command_at(&other, Some(&linked), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.trim(), stderr.as_str()),
+                (0, expected.as_str(), ""),
+                "linked worktree anchor: {event}/{name}"
+            );
+
+            // 4. CLAUDE_PROJECT_DIR unset -> working-directory fallback preserved
+            //    from main checkout, subdirectory, and linked worktree.
+            for (label, cwd) in [
+                ("main", project.as_path()),
+                ("subdir", sub.as_path()),
+                ("linked", linked.as_path()),
+            ] {
+                let (code, stdout, stderr) = run_command_at(cwd, None, &cmd, &[]);
+                assert_eq!(
+                    (code, stdout.trim(), stderr.as_str()),
+                    (0, expected.as_str(), ""),
+                    "unset fallback ({label}): {event}/{name}"
+                );
+            }
+
+            // 5. CLAUDE_PROJECT_DIR is a non-git Loom dir while cwd is the decoy git repo.
+            let (code, stdout, stderr) = run_command_at(&other, Some(&non_git), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.trim(), stderr.as_str()),
+                (0, format!("NONGIT:{event}:{name}:{non_git_str}").as_str(), ""),
+                "non-git project anchor: {event}/{name}"
+            );
+
+            // 6. CLAUDE_PROJECT_DIR is a non-Loom dir while cwd is the decoy Loom repo -> silent allow.
+            let (code, stdout, stderr) = run_command_at(&other, Some(&plain), &cmd, &[]);
+            assert_eq!(
+                (code, stdout.as_str(), stderr.as_str()),
+                (0, "", ""),
+                "non-Loom project anchor: {event}/{name}"
+            );
+        }
+
+        // Missing-launcher fallback stays anchored to CLAUDE_PROJECT_DIR even
+        // when cwd is the unrelated decoy repo (which still HAS a launcher).
+        fs::remove_file(project.join(".loom/hooks/hook-wiring.sh")).unwrap();
+        write_stub(
+            &project.join(".loom/hooks/guard-destructive.sh"),
+            "#!/usr/bin/env bash\nprintf 'INLINE-EXEC:%s\\n' \"$LOOM_PROJECT_ROOT\"\n",
+            true,
+        );
+        let guard_cmd = project_command("PreToolUse", "guard-destructive.sh");
+        let (code, stdout, stderr) = run_command_at(&other, Some(&linked), &guard_cmd, &[]);
+        assert_eq!(
+            (code, stdout.trim(), stderr.as_str()),
+            (0, format!("INLINE-EXEC:{project_str}").as_str(), ""),
+            "missing launcher, executable inline guard runs from project main checkout"
+        );
+
+        // Non-executable inline guard still runs via bash from project checkout.
+        fs::set_permissions(
+            project.join(".loom/hooks/guard-destructive.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_command_at(&other, Some(&linked), &guard_cmd, &[]);
+        assert_eq!(
+            (code, stdout.trim(), stderr.as_str()),
+            (0, format!("INLINE-EXEC:{project_str}").as_str(), ""),
+            "missing launcher, non-executable inline guard runs via bash from project main checkout"
+        );
+
+        // Both launcher and guard missing in project (decoy still intact): denies
+        // naming the project path, never runs decoy.
+        fs::remove_file(project.join(".loom/hooks/guard-destructive.sh")).unwrap();
+        let (code, stdout, stderr) = run_command_at(&other, Some(&linked), &guard_cmd, &[]);
+        assert_eq!(code, 0);
+        let doc: Value = serde_json::from_str(&stdout).expect("deny decision JSON");
+        assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(
+            stderr.contains(&format!("{project_str}/.loom/hooks/guard-destructive.sh")),
+            "stderr names project path, not decoy: {stderr}"
+        );
     }
 }

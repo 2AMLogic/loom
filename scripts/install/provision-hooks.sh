@@ -277,10 +277,12 @@ _phook_cmd() {
 # The body is the ladder hook-wiring.sh documents, plus an inline copy of its
 # fallback for a host whose .loom/hooks/ lags the launcher (#7761 rollout
 # safety):
-#   1. Resolve the worktree-aware MAIN checkout (`git rev-parse
+#   1. Anchor to ${CLAUDE_PROJECT_DIR} when set, else $PWD, as $P; resolve the
+#      worktree-aware MAIN checkout from inside $P (`git rev-parse
 #      --git-common-dir`/.., tested for emptiness BEFORE the `cd` — an empty
-#      substitution would make `cd /..` succeed at `/`), else
-#      ${CLAUDE_PROJECT_DIR}, else $PWD, as $W.
+#      substitution would make `cd /..` succeed at `/` — with CDPATH cleared so
+#      a relative `.git/..` is never resolved against CDPATH), else $P, as $W
+#      (#16679).
 #   2. Exec `.loom/hooks/hook-wiring.sh <event> <name>` when the launcher is
 #      readable; it owns every rung from there, stdin passed through.
 #   3. Else run the copy itself — directly when executable, via `bash` when
@@ -309,11 +311,9 @@ _phook_cmd() {
 # loom-daemon/src/init/hook_wiring.rs: the daemon's workspace resync writes the
 # same entries, and its drift test generates every table row through this
 # function and compares.
-_phook_project_cmd() {
-    local event="$1" name="$2"
+_phook_project_cmd_with_resolve() {
+    local resolve="$1" event="$2" name="$3"
     # shellcheck disable=SC2016  # every $-expansion runs in the hook's own shell, at hook time
-    local resolve='R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; '
-    # shellcheck disable=SC2016
     local launch='L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" '
     # shellcheck disable=SC2016
     local run='; G=$W/.loom/hooks/'
@@ -347,6 +347,26 @@ _phook_project_cmd() {
     local body
     body="${failopen}${resolve}${launch}${event} ${name}${run}${name}${inline}${gate}${report}${name}${missing}${name})${dangling}${repair}${deny}exit 0"
     printf "bash -c '%s'" "$body"
+}
+
+_phook_project_cmd() {
+    # shellcheck disable=SC2016  # every $-expansion runs in the hook's own shell, at hook time
+    local resolve='P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; '
+    _phook_project_cmd_with_resolve "$resolve" "$1" "$2"
+}
+
+# _phook_prior_16394_project_cmd <event> <name>
+#
+# The launcher command `_phook_project_cmd` emitted between #16394 and #16679,
+# verbatim: same dangling-symlink gate and inline LOOM_PROJECT_ROOT as the
+# current launcher, but its Git lookup ran in the hook process's cwd instead of
+# anchoring to CLAUDE_PROJECT_DIR. Kept so `ensure_project_hook_wiring` upgrades
+# those entries in place. Byte-identical to `prior_project_commands(...)[1]` in
+# loom-daemon/src/init/hook_wiring.rs.
+_phook_prior_16394_project_cmd() {
+    # shellcheck disable=SC2016  # every $-expansion runs in the hook's own shell, at hook time
+    local resolve='R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; '
+    _phook_project_cmd_with_resolve "$resolve" "$1" "$2"
 }
 
 # _phook_prior_project_cmd <event> <name>
@@ -723,23 +743,25 @@ ensure_project_hook_wiring() {
         # The bare commands earlier Loom writers emitted for <name> — the quoted
         # form (#6544) and, before it, the unquoted one. They carried no
         # broken-install signal and, unquoted, broke on a spaced path; both are
-        # upgraded in place to the launcher form. So is the launcher the
-        # pre-#16394 writer emitted (`_phook_prior_project_cmd`), whose gate
-        # let a dangling `.loom/hooks` symlink allow silently. Passed as
-        # COMPLETE commands and matched by equality (`_phook_merge_one`'s $9):
-        # anything else that names the same script — the legacy pre-#3277
-        # bare-relative `.loom/hooks/<name>`, the path under `bash`, with a
-        # flag appended, the launcher edited by one byte — is the operator's
-        # own entry, recognized as wiring the hook (so never duplicated) but
-        # never rewritten.
-        local bare_quoted bare_unquoted prior
+        # upgraded in place to the launcher form. So are the earlier launcher
+        # generations: pre-#16394 (`_phook_prior_project_cmd`, whose gate let a
+        # dangling `.loom/hooks` symlink allow silently) and #16394..#16679
+        # (`_phook_prior_16394_project_cmd`, whose Git lookup ran in the hook's
+        # cwd instead of anchoring to CLAUDE_PROJECT_DIR). Passed as COMPLETE
+        # commands and matched by equality (`_phook_merge_one`'s $9): anything
+        # else that names the same script — the legacy pre-#3277 bare-relative
+        # `.loom/hooks/<name>`, the path under `bash`, with a flag appended, a
+        # launcher edited by one byte — is the operator's own entry, recognized
+        # as wiring the hook (so never duplicated) but never rewritten.
+        local bare_quoted bare_unquoted prior prior_16394
         # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
         bare_quoted='"${CLAUDE_PROJECT_DIR}/.loom/hooks/'"$name"'"'
         # shellcheck disable=SC2016
         bare_unquoted='${CLAUDE_PROJECT_DIR}/.loom/hooks/'"$name"
         prior="$(_phook_prior_project_cmd "$htype" "$name")"
+        prior_16394="$(_phook_prior_16394_project_cmd "$htype" "$name")"
         local loom_forms
-        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" '[$q, $u, $p]')"
+        loom_forms="$(jq -cn --arg q "$bare_quoted" --arg u "$bare_unquoted" --arg p "$prior" --arg p2 "$prior_16394" '[$q, $u, $p, $p2]')"
         if _phook_merge_one "$settings" "$htype" "$matcher" ".loom/hooks/$name" "$cmd" "defaults/hooks/" "" "$tmo" "$loom_forms"; then
             wired=$((wired + 1))
         else
