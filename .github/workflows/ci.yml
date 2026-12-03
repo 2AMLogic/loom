@@ -178,8 +178,9 @@ jobs:
           # Native workflow_identity_tests also read the release guards.
           - '.github/workflows/release.yml'
         # `rust` (#16316): the compile-only Rust jobs -- `backend-lint-and-check`
-        # (fmt, clippy --all-targets, doctests), `macos-check` and
-        # `otlp-collector` -- gate on this, not on `backend`, so a
+        # (fmt, clippy --all-targets, doctests) and `macos-check`
+        # (`otlp-collector` joined `backend-tests` and `release-build` in #16315)
+        # -- gate on this, not on `backend`, so a
         # `defaults/**`-only PR skips them. `defaults/**` is deliberately
         # absent: none of the three reads it at runtime (fmt reads only .rs;
         # every fenced doc block that names defaults/ is `sh` or `text`, which
@@ -437,9 +438,30 @@ jobs:
           path: target/release/loom-daemon
           if-no-files-found: error
           retention-days: 1
+      # The `--ignored` OTLP collector test against the binary just built
+      # (#12396's PR-CI check, rehomed here by #16315). Push and merge_group
+      # only: on a PR this job runs for a docker change alone, and the test
+      # runs in dev profile inside `backend-tests` instead. `--release` still
+      # compiles the test crate and the two dev-dependencies in release; the
+      # daemon and its dependencies are fresh from the build above.
+      # `LOOM_OTLP_TEST_BINARY` points the test at the exact binary uploaded
+      # for the image smokes, as release.yml does. After the upload on purpose:
+      # `worker-base-image` runs on `if: always()`, so a failure here must not
+      # starve it of the artifact (ci-principles.md rule 8). Its own timeout:
+      # this test's release compile once stalled past a job-wide 30-minute
+      # budget (#15226).
+      - name: OTLP collector test, release profile (#16315)
+        if: ${{ github.event_name == 'push' || github.event_name == 'merge_group' }}
+        timeout-minutes: 15
+        env:
+          LOOM_OTLP_TEST_BINARY: ${{ github.workspace }}/target/release/loom-daemon
+        run: scripts/run-otlp-collector-test.sh --release
 
-  # #12396: two failures PR CI used to miss because only release.yml ran them.
-  # Both feed `CI Result` through its `needs:`; no new required check name.
+  # #12396: a failure PR CI used to miss because only release.yml ran it. It
+  # feeds `CI Result` through its `needs:`; no new required check name. #12396's
+  # other check, the `--ignored` OTLP collector test, has no job of its own
+  # since #16315: it runs inside `backend-tests` (dev profile) and
+  # `release-build` (release profile), both already in `needs:`.
   macos-check:
     name: macOS Compile Check
     needs: changes
@@ -460,25 +482,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --package loom-daemon --features otlp --target aarch64-apple-darwin
-
-  otlp-collector:
-    name: OTLP Collector Test (release step)
-    needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
-    # release.yml's "Decode released binary telemetry" step, via the same script
-    # (`--release --features otlp`, `--ignored`), so the release cannot hit a
-    # test failure PR CI never saw (#12123 vs v0.19.1168).
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: scripts/run-otlp-collector-test.sh --release
 
   node-packages:
     name: Node Packages (MCP server, dashboard)
@@ -797,6 +800,25 @@ jobs:
             ls -la "$guard_dir" 2>/dev/null || true
           done
           echo "::endgroup::"
+      # The `--ignored` OTLP collector test in dev profile (#16315). Until
+      # #16315 it was a job of its own (#12396) that compiled the daemon and
+      # this test in release on every backend PR, 411-433 runner-s per run,
+      # almost all of it that compile. "Compile tests (no run)" above already
+      # built both in dev with the same features, so this step only runs the
+      # test. One leg, not five: it needs Docker and the pinned collector
+      # image, not a per-partition run. `!cancelled()` so an unrelated unit
+      # failure in this leg cannot skip it, as the standalone job never did
+      # (ci-principles.md rule 8). merge_group is listed too: a step that runs
+      # on pull_request but is false on merge_group is a `PR_ONLY_STEP` finding
+      # in `loom-daemon merge-group-ci audit` (defaults/docs/merge-queue-ci.md),
+      # and `release-build` runs it in release profile there as well. Push is
+      # left to `release-build`, where the release artifacts already are.
+      # Placed after the stall diagnostic: that capture must not wait on a
+      # Docker pull.
+      - name: OTLP collector test, dev profile (#16315)
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && matrix.partition == 1 }}
+        timeout-minutes: 10
+        run: scripts/run-otlp-collector-test.sh
       - name: Upload per-test timings (#9456)
         # The JUnit XML `.config/nextest.toml`'s `[profile.ci.junit]` writes is
         # the only surface that carries per-test durations out of a finished
@@ -2940,7 +2962,6 @@ jobs:
       - backend-lint-and-check
       - backend-tests
       - macos-check
-      - otlp-collector
       - lint
       - shell-syntax
       - native-suites
