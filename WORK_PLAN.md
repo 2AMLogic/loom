@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-02T19:09:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T02:54:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,21 +52,32 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login *(held: champion merge-risk hold)*
 - **#16508**: fix: verify dispatcher identity before deferring merge cleanup *(held: champion merge-risk hold)*
 - **#16536**: chore: move rusqlite functions/limits features to dev-dependencies *(held: champion critical-file hold)*
+- **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate *(held: champion merge-risk hold)*
+- **#16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter *(held: champion critical-file hold)*
+- **#16571**: feat(merge-pr): port merge-retry loop and verify step to Rust *(held: champion merge-risk hold)*
+- **#16607**: chore: drop unused autoprefixer devDependency from desktop quickstart *(held: champion critical-file hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
+- **#16587**: loom-daemon main process leaks anonymous memory, about 2.5–3.5 GB/h on 0.20.69/0.20.70 *(held)*
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(held)*
+- **#12708**: Epic: loom-tools CLI for agents, shared Rust implementation with the daemon
 - **#12909**: ci_telemetry: 2amlogic owner discovery times out every cycle since Oct 17 (no loom-ui CI facts; 478 consecutive failures) *(held)*
 - **#12993**: Shadow evaluation of the new Champion (2026-10-20): 1/95 holds cleared — ranked remaining causes + fixtures *(held)*
 - **#13538**: observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans *(held)*
+- **#14398**: loom-tools Phase 3d: switch roles, skills and wrappers to loom-tools — epic #12708 *(held)*
+- **#14463**: Run the sanctioned merge path in a tools-only session *(held)*
+- **#14464**: Expose park records and operator decisions through loom-tools *(held)*
+- **#14530**: Live-verify the admitted loom-tools forge writes against a controlled repository *(held)*
+- **#14553**: Live-verify the migrated merge-queue actions in tools-only session mode (#14520 AC3 remainder) *(held)*
 - **#14566**: Telemetry: about 40% of OpenCode (GLM) runs on 0.19.1316 emit no loom.runtime.usage row *(held)*
 - **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(held)*
 - **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(held)*
@@ -80,29 +91,40 @@ _None._
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
+- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip
+- **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon
+- **#16592**: Export current daemon process RSS in bytes for each host
+- **#16593**: Allow an opt-in drained restart above a daemon RSS threshold *(held)*
+- **#16614**: Stale loom:curating claims are never released when their only trusted Curator lease record predates the claim's labeled event (13 fleet items, incl. 2AMLogic/gf180-pll#753)
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (approved)
+- **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills — open PR #13997 (in review)
 - **#14560**: Work-finder completion gaps leave the Fleet queue stale — open PR #14612 (held)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
 - **#14376**: Refuse a peer-owned claim before handing a new worktree to a Builder
 - **#15033**: Remove 7 superseded pub functions (and GraphqlReading) in loom-daemon kept alive only by self-tests
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
+- **#15364**: Remove unused Autoprefixer from the desktop quickstart
+- **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC)
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied
+- **#15458**: scratch-root reaper: Linux process gate is inconclusive for any PID the daemon user cannot readlink, so the pass previews nothing on a Linux worker
+- **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC)
 - **#15583**: Consolidate duplicate gh argv and gh api parsers in gh_invocation onto route::split_with and api_request
+- **#15601**: Reuse the reaper’s send_group_signal in role timeouts
 - **#15652**: Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR
 - **#15975**: Telemetry: llm.account on loom.runtime.preflight for an unpinned Claude launch
@@ -142,7 +164,6 @@ Issues currently being built (`loom:building`).
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH
-- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16473**: [ci-daily] Supply Chain
 - **#16475**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
@@ -152,27 +173,46 @@ Issues currently being built (`loom:building`).
 - **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter
 - **#16533**: Scope rusqlite functions and limits to loom-daemon tests
 - **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope)
-- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC)
 - **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
-- **#16541**: Share is_launch_log_path between pi_usage and agy_usage via launch_record
+- **#16546**: Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon
+- **#16550**: session_reconcile registers private clones one at a time (~40 s each), so a new host's seats take ~19 h to serve every repo
+- **#16551**: Curator enrichment stales a recorded operator resolution while the decision block is still in the body
+- **#16554**: Consolidate duplicate weekly-point calibration engine (activity/weekly_point_calibration.rs) onto limit_calibration
+- **#16556**: Prevent resync from opening another PR for a previously closed head SHA
+- **#16590**: Bind merge-queue authorization to the trusted status writer
+- **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon
+- **#16592**: Export current daemon process RSS in bytes for each host
+- **#16594**: Report the failure class on OpenCode runtime spans
+- **#16596**: Fleet dispatch: exchange scoped API-key marks and recoveries through the captain
+- **#16598**: Role telemetry: record the selected API pool account label on each role attempt
+- **#16599**: Carry terminal OpenCode request limits through step completion and release
+- **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
+- **#16604**: Remove superseded Codex/account selection residue (select_account, account_capacity, AccountBinding::ClaudeOauthToken, codex_guard::unready_profiles)
+- **#16605**: Consolidate 4 divergent owner/repo slug validators and 3 strict GitHub remote-URL parsers onto forge_slug
+- **#16608**: test flake: test_create_terminal fails on Rust Unit Tests (3/5)
+- **#16614**: Stale loom:curating claims are never released when their only trusted Curator lease record predates the claim's labeled event (13 fleet items, incl. 2AMLogic/gf180-pll#753)
+- **#16616**: docs: repoint three guide.md references to guide-documents.md after #16569
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#12969**: feat: age-bound Codex rollout history in live profiles *(held)*
+- **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15047**: refactor: drop superseded zero-caller pub helpers from loom-daemon *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof
-- **#16545**: refactor: share is_launch_log_path via launch_record
-- **#16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter
+- **#16615**: feat: log glibc allocator counters, pin mmap/trim thresholds, add allocator-probe
+- **#16618**: refactor: remove unused SQLite issue_claims registry and IPC requests
+- **#16619**: refactor: retire three senderless terminal IPC requests
+- **#16625**: docs: repoint three guide.md references to guide-documents.md
+- **#16627**: refactor: consolidate the weekly-point calibration engine onto limit_calibration
+- **#16628**: fix(daemon): carry a terminal OpenCode rate limit to step completion
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957
 - **#14384**: fix: require native ownership before handing a fresh worktree to a Builder — closes #14376 *(held: champion merge-risk hold)*
 - **#16121**: fix: stamp loom_source_remote in canonical form at install time — closes #16118 *(held: champion merge-risk hold)*
 - **#16192**: fix: replace bash-4-only ${var,,} in sync-labels and staleness guard — closes #16146 *(held: champion merge-risk hold)*
@@ -213,12 +253,20 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16500**: fix(merge-pr): refuse --release-hold when the operator login is not a plausible login — closes #16486 *(held: champion merge-risk hold)*
 - **#16508**: fix: verify dispatcher identity before deferring merge cleanup — closes #16507 *(held: champion merge-risk hold)*
 - **#16536**: chore: move rusqlite functions/limits features to dev-dependencies — closes #16533 *(held: champion critical-file hold)*
+- **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate — closes #16539 *(held: champion merge-risk hold)*
+- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof — closes #16535
+- **#16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter — closes #16513 *(held: champion critical-file hold)*
+- **#16571**: feat(merge-pr): port merge-retry loop and verify step to Rust *(held: champion merge-risk hold)*
+- **#16584**: fix: stop the install-scope tests when fixture allocation fails — closes #16568
+- **#16607**: chore: drop unused autoprefixer devDependency from desktop quickstart — closes #15364 *(held: champion critical-file hold)*
+- **#16610**: feat(observability): export loom.daemon.rss_bytes per host from the status tick — closes #16592
+- **#16613**: refactor: reuse reaper send_group_signal for role_runner timeouts — closes #15601
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) *(curated)* *(held)*
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) *(curated)*
 - **#8525**: tracing: instrument sweep phases and role attempts, including Pi/OpenCode and repair cycles *(curated)* *(held)*
 - **#8698**: Live end-to-end verification of the credential egress proxy (AC5 of #8674) *(curated)* *(held)*
 - **#9136**: main ruleset: bypass_actors 'RepositoryRole:always' makes pull_request and required_status_checks advisory *(curated)* *(held)*
@@ -260,7 +308,6 @@ Issues carrying `loom:curated`.
 - **#13720**: worktree.issue_state_rest reads spike every 4 h (synchronized cache expiry?) *(curated)* *(held)*
 - **#13933**: forge_auth forwards an expired token: a stale per-workspace gh-config-by-owner wins over the refreshed primary one *(curated)* *(held)*
 - **#13957**: Shrink always-read core of judge.md (173 KB) into on-demand sub-skills *(curated)*
-- **#13966**: Z.ai weekly-limit 429 is bad-marked for 60 s: exhausted keys are relaunched all day and the role never falls through to Claude *(curated)* *(held)*
 - **#14218**: Verify the repaired publish paths actually fire after the org transfer (post-merge live check for #14158) *(curated)*
 - **#14232**: Spike: does regenerating CODEX_HOME/config.toml with inline hooks per launch avoid the private-clone hook-trust prompt? *(curated)* *(held)*
 - **#14292**: test flake: test-docs-guide-lock.sh Test 4 (#5573 race) fails on Shell Test Suites (hermetic, 2/2) — two concurrent acquires both win *(curated)* *(held)*
@@ -270,7 +317,6 @@ Issues carrying `loom:curated`.
 - **#14433**: accounts session recover --publish cannot authenticate: the seat's credential helper has no token outside a job *(curated)* *(held)*
 - **#14461**: Serve the remaining forge actions through the shared loom-tools dispatcher *(curated)* *(held)*
 - **#14464**: Expose park records and operator decisions through loom-tools *(curated)* *(held)*
-- **#14465**: Serve hold diagnostics, curation labels and blocker notifications from loom-tools *(curated)* *(held)*
 - **#14530**: Live-verify the admitted loom-tools forge writes against a controlled repository *(curated)* *(held)*
 - **#14534**: recover --publish: CLI discovers the daemon's workspace root without an exported variable (AC1 of #14433) *(curated)* *(held)*
 - **#14553**: Live-verify the migrated merge-queue actions in tools-only session mode (#14520 AC3 remainder) *(curated)* *(held)*
@@ -283,8 +329,7 @@ Issues carrying `loom:curated`.
 - **#14765**: Live verification: session_reconcile creates an App-only private-clone seat after #14744 *(curated)* *(held)*
 - **#14808**: A PR that says "Part of #<operator-held tracker>" inherits the hold and is never drawn by Judge or Doctor, with no visible reason (three chip PRs stalled 6 to 27 days; a fourth held with no visible reason) *(curated)* *(held)*
 - **#14810**: A parked PR whose blocker cleared but which now conflicts with main has no route back: the unblock check reports it Held and Doctor's hold exclusion hides it *(curated)* *(held)*
-- **#14811**: Roll requeue of a Curator step uses the Builder restore: adds loom:issue, leaves loom:curating, and the issue is never drawn again *(curated)* *(held)*
-- **#14859**: Live verification: stale loom:curating recovery after the #14816 reconciler rolls out (gf180-pll#753, klayout-tools#6731/#6845, fleet count) *(curated)* *(held)*
+- **#14811**: Roll requeue of a Curator step uses the Builder restore: adds loom:issue, leaves loom:curating, and the issue is never drawn again *(curated)*
 - **#14884**: Session-only mode: publish the gateway relay profiles so attended hosts keep Worker access *(curated)* *(held)*
 - **#14935**: Fetch private-seat clones through the configured fleet Git read relay *(curated)* *(held)*
 - **#14936**: Diagnose writer renewal and refuse private-seat write jobs before leasing when credentials are missing *(curated)* *(held)*
@@ -292,11 +337,14 @@ Issues carrying `loom:curated`.
 - **#14952**: Per-ticket agent scratch roots on /Volumes/Stripe are never cleaned up (~300 new dirs/day, volume fills) *(curated)* *(held)*
 - **#15054**: Live verification: private-seat /tmp stays flat with caches on /workspace/cache (AC from #14929) *(curated)* *(held)*
 - **#15070**: Gitea qualification: record the numbered Judge/Doctor gate outcomes (#14939 AC4) *(curated)* *(held)*
-- **#15105**: lease pr check answers PR_LEASE_STATE=unknown for every PR/role on a host, silently blocking every Judge approval *(curated)* *(held)*
 - **#15356**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered) *(curated)*
+- **#15364**: Remove unused Autoprefixer from the desktop quickstart *(curated)*
+- **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC) *(curated)*
 - **#15417**: guard: quoted $(...)-tailed /tmp redirect target is resolved as a cwd-relative token and denied *(curated)*
+- **#15458**: scratch-root reaper: Linux process gate is inconclusive for any PID the daemon user cannot readlink, so the pass previews nothing on a Linux worker *(curated)*
 - **#15486**: Live-verify the private seat image roll on a fleet host (#14112) *(curated)* *(held)*
-- **#15692**: Triage remaining hand-rolled Command::new("git") sites in test code after the test_git_helpers consolidation *(curated)* *(held)*
+- **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(curated)*
+- **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(curated)*
 - **#15713**: resync: prune_stale_manifest_entries() cannot prune retired .claude/commands/loom/* entries (#14012 gap) *(curated)* *(held)*
 - **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)* *(held)*
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR *(curated)*
@@ -351,7 +399,7 @@ Issues carrying `loom:curated`.
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source *(curated)*
 - **#16458**: accounts_cli: two tokens-select tests fail on a host with codex on PATH *(curated)*
 - **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
-- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)*
+- **#16467**: Port Loom's masking and --body @path evasion fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16468**: Port Loom's write-confinement, retiering and category fixes upstream to Repo Skills *(curated)* *(held)*
 - **#16469**: Port residual core fixes upstream and make source-coupled guard suites behavioural *(curated)* *(held)*
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)*
@@ -365,20 +413,30 @@ Issues carrying `loom:curated`.
 - **#16507**: merge-pr.sh: _daemon_follows_up trusts bare kill -0 PID liveness, so a reused PID skips post-merge bookkeeping and cleanup *(curated)*
 - **#16513**: Drop unused Tauri dialog and filesystem JS clients from the desktop starter *(curated)*
 - **#16535**: Resync-PR proofs all refuse a clean resync: retired-list removals (--strict), labels.yml (kept-set), .claude/settings.json (resync_pr_scope) *(curated)*
-- **#16537**: Remove retired Tauri-era tmux health_monitor background thread and unread TmuxHealthState (~428 LOC) *(curated)*
 - **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate *(curated)*
+- **#16550**: session_reconcile registers private clones one at a time (~40 s each), so a new host's seats take ~19 h to serve every repo *(curated)*
+- **#16551**: Curator enrichment stales a recorded operator resolution while the decision block is still in the body *(curated)*
+- **#16554**: Consolidate duplicate weekly-point calibration engine (activity/weekly_point_calibration.rs) onto limit_calibration *(curated)*
+- **#16556**: Prevent resync from opening another PR for a previously closed head SHA *(curated)*
+- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip *(curated)*
+- **#16590**: Bind merge-queue authorization to the trusted status writer *(curated)*
+- **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon *(curated)*
+- **#16592**: Export current daemon process RSS in bytes for each host *(curated)*
+- **#16594**: Report the failure class on OpenCode runtime spans *(curated)*
+- **#16596**: Fleet dispatch: exchange scoped API-key marks and recoveries through the captain *(curated)*
+- **#16598**: Role telemetry: record the selected API pool account label on each role attempt *(curated)*
+- **#16599**: Carry terminal OpenCode request limits through step completion and release *(curated)*
+- **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals *(curated)*
+- **#16605**: Consolidate 4 divergent owner/repo slug validators and 3 strict GitHub remote-URL parsers onto forge_slug *(curated)*
+- **#16608**: test flake: test_create_terminal fails on Rust Unit Tests (3/5) *(curated)*
+- **#16614**: Stale loom:curating claims are never released when their only trusted Curator lease record predates the claim's labeled event (13 fleet items, incl. 2AMLogic/gf180-pll#753) *(curated)*
+- **#16616**: docs: repoint three guide.md references to guide-documents.md after #16569 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#13071**: Peer claims: move machine coordination off rendered room messages (custom event type / state events) *(architect)* *(held)*
-- **#14186**: Decide whether to retire the sweep warning for out-of-set dependencies *(hermit)* *(held)*
-- **#15212**: Remove superseded parse_queue_ref and members_for from group_authz.rs *(hermit)* *(held)*
-- **#15364**: Remove unused Autoprefixer from the desktop quickstart *(hermit)* *(held)*
-- **#15410**: Remove the senderless SQLite issue_claims registry and its nine IPC requests (~1,200 LOC) *(hermit)* *(held)*
-- **#15568**: Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC) *(hermit)* *(held)*
-- **#15601**: Reuse the reaper’s send_group_signal in role timeouts *(hermit)* *(held)*
-- **#16546**: Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon *(hermit)*
-- **#16547**: Remove stale per-repo token pool provisioning instructions from the daemon reference *(hermit)*
+- **#16578**: Remove the last senderless terminal IPC request (CheckSessionHealth) and TerminalManager::has_tmux_session *(hermit)* *(held)*
+- **#16585**: Remove uncalled fleet dispatch-plan merge (dispatch_plan_merge.rs and types/fleet_plan.rs, ~848 LOC) *(hermit)* *(held)*
 
 ## Epics
 
@@ -394,15 +452,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 40 |
-| Very important | 0 |
-| Important | 17 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 57 |
+| Operator merge-risk holds | 44 |
+| Very important | 2 |
+| Important | 28 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 78 |
 | Held, no other bucket | 87 |
-| PRs awaiting review | 7 |
-| Approved PRs awaiting merge | 41 |
-| Curated | 149 |
-| Architect / Hermit proposals | 9 |
+| PRs awaiting review | 11 |
+| Approved PRs awaiting merge | 48 |
+| Curated | 165 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
