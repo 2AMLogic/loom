@@ -18,6 +18,7 @@
     "sqlDdl": false,
     "cloudCli": false,
     "forceScope": "protected",
+    "gitReadTree": "deny",
     "decisionLog": true
   },
   "branchProtection": {

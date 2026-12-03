@@ -342,5 +342,6 @@ Optional metadata for role files.
 
 ## See Also
 
-- [Testing Guide](../guides/testing.md) - MCP testing and debugging
+- [Testing Guide](../guides/testing.md) - daemon integration tests
+- [MCP Documentation](../mcp/README.md) - MCP testing and debugging
 - [Code Quality Guide](../guides/code-quality.md) - Development workflows

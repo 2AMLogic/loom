@@ -1093,7 +1093,7 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
@@ -1102,20 +1102,22 @@ fn terminate_timed_out(
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
+    };
+    if observed_exit {
+        crate::observability::lifecycle::role_child_exited("timeout");
     }
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
@@ -2924,11 +2926,7 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
     let outcome = runner.invoke(role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    let invocation = invocation::InvocationOutcome::capture(outcome, runner);
-    if role == "champion" {
-        ratification_lane::tick_for_root(root, runner);
-    }
-    invocation
+    invocation::InvocationOutcome::capture(outcome, runner)
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its
@@ -2955,6 +2953,9 @@ fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
 ) -> RoleTickOutcome {
     let started_at = begin_role_tick();
     let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    if role == "champion" {
+        ratification_lane::tick_for_root(root, runner);
+    }
     close_role_tick(root, role, started_at, invocation)
 }
 
@@ -3339,14 +3340,11 @@ pub(crate) fn spawn_multi_role_task_with(
                 continue;
             }
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "role_runner: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "role_runner",
+                module_path!(),
+                &fallback_root,
+            );
             // Skip registered roots whose directory no longer exists on disk
             // (#4326) so a dangling entry cannot burn every tick forever —
             // warn-and-skip, never auto-remove (`loom-daemon status` flags it,

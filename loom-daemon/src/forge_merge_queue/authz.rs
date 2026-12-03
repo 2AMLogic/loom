@@ -301,6 +301,14 @@ pub enum HandoffError {
     /// grant was written or revoked; another identity's grant and queue entry
     /// are untouched (#12579). The detail names the missing permission.
     WriterCannotPostStatuses(String),
+    /// The status broker the target requires could not be resolved or probed
+    /// in this execution context (#16588): the session was placed where the
+    /// host's `forge.mergeQueue.statusCommand` route is invisible, or the
+    /// broker refused its dry-run probe. Refused before any grant was written
+    /// or revoked and before any direct status write, like
+    /// [`Self::WriterCannotPostStatuses`]; the difference is the typed
+    /// `broker_unavailable` stop, so the next attempt is placed elsewhere.
+    BrokerUnavailable(String),
     /// The `success` status for [`REQUIRED_CHECK_CONTEXT`] could not be
     /// posted on the approved head; the grant was revoked and nothing was
     /// enqueued. GitHub only enqueues a PR whose required checks are
@@ -353,9 +361,13 @@ pub fn authorize_and_enqueue(
     if let Some(out) = already_queued(api, store, pr, approved_sha) {
         return Ok(out);
     }
-    statuses
-        .can_post_statuses()
-        .map_err(HandoffError::WriterCannotPostStatuses)?;
+    statuses.can_post_statuses().map_err(|why| {
+        if statuses.broker_unavailable(&why) {
+            HandoffError::BrokerUnavailable(why)
+        } else {
+            HandoffError::WriterCannotPostStatuses(why)
+        }
+    })?;
     store
         .put(Grant {
             pr,

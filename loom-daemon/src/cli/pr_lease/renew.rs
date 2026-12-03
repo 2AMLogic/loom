@@ -106,6 +106,9 @@ pub(crate) struct RenewLoopArgs {
     /// renewal. Absent for every other role.
     #[arg(long)]
     pub(crate) head: Option<String>,
+    /// The lease's `runtime=` (#16709): kept on the marker at every renewal.
+    #[arg(long, hide = true)]
+    pub(crate) runtime: Option<String>,
     #[arg(long)]
     pub(crate) workspace: PathBuf,
 }
@@ -332,6 +335,8 @@ pub(crate) fn spawn(
     watch_pid: u32,
     leased_at: DateTime<Utc>,
     head: Option<&str>,
+    step: Option<crate::step_role::StepRole>,
+    runtime: Option<&str>,
 ) -> String {
     let interval = crate::env_flag::env_positive(INTERVAL_ENV).unwrap_or(DEFAULT_INTERVAL_SECS);
     let exe = match std::env::current_exe() {
@@ -342,7 +347,7 @@ pub(crate) fn spawn(
     command
         .args(["lease", "pr", "renew-loop", &ctx.common.pr.to_string()])
         .args(["--role", ctx.me.role.as_str()])
-        .args(ctx.me.step.map(|s| format!("--step={s}")))
+        .args(step.map(|s| format!("--step={s}")))
         .args(["--host", &ctx.me.host, "--sweep-id", &ctx.me.sweep])
         .args(["--comment-id", &comment_id.to_string()])
         .args(["--watch-pid", &watch_pid.to_string()])
@@ -352,6 +357,7 @@ pub(crate) fn spawn(
             &leased_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ])
         .args(head.map(|h| format!("--head={h}")))
+        .args(runtime.map(|r| format!("--runtime={r}")))
         .arg("--workspace")
         .arg(&ctx.gh.root)
         .stdin(Stdio::null())
@@ -420,7 +426,9 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
         host: args.host.clone(),
         sweep: args.sweep_id.clone(),
         step: args.step,
-    };
+        runtime: None,
+    }
+    .with_runtime(args.runtime.as_deref());
     let say = |line: &str| note(&root, args.pr, args.role, line);
     let store = Store::from_env();
     let key = key(&repo_of(&root), &me, args.pr);

@@ -1143,14 +1143,11 @@ pub fn spawn_multi_install_self_check_task(
             ticker.tick().await;
             let (mut standing, mut unknown) = (Vec::new(), BTreeSet::new());
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "install_self_check: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "install_self_check",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots {
                 let config = read_config(&root);
