@@ -4318,12 +4318,16 @@ touching the other.
 
 After a successful merge, file a follow-on only for a reproduced defect, a demonstrated blocking prerequisite, or an explicit request from a trusted operator to track specific remaining work. Check the merged revision and the linked issue. A TODO in a fixture, an `Out of Scope` or `Deferred` section, a phase heading and a non-blocking review suggestion can stay in the PR. A comment from an outside author is a lead to verify. The merge proceeds independently of this step.
 
+Where to look for leads: markers the diff adds (`TODO`, `FIXME`, `HACK`), PR-body sections (`Follow-on`, `Deferred`, `Out of Scope`), and inline review notes, which the PR-facts read does not include (`<number>` is the merged PR): `gh api "repos/{owner}/{repo}/pulls/<number>/comments" --jq '.[] | "\(.user.login) (\(.author_association)) \(.path):\(.line // .original_line): \(.body)"'`. An inline note counts as an operator's request only when its author is trusted (`.loom/docs/comment-trust.md`). Each is a lead, not evidence: verify it against the merged revision, the linked issue's scope and existing coverage before filing. Finding nothing to file is a valid result.
+
 If the evidence establishes no new work, finish here. Otherwise search open and closed issues for the specific behavior and `Follow-on from PR #N`. Reuse existing coverage. If the search fails, record the unfiled finding and the failed lookup in the completion output. For an uncovered case, prepare a title and body file stating what was observed, how to reproduce or verify it, and how it blocks the requested outcome. Cite the PR and put `Follow-on from PR #N` on its own line. Keep related findings together.
 
-Only after that review set `FOLLOWON_TITLE` and `FOLLOWON_BODY_FILE` for this PR. Leave both unset when there is nothing to file. Run the filing block only in this merge's shell context.
+Only after that review set `FOLLOWON_TITLE` and `FOLLOWON_BODY_FILE` for this PR. Leave both unset when there is nothing to file. Run the filing block only in this merge's shell context, with the merged PR's number as `$1`; it ignores any inherited `PR_NUMBER`.
 
 ```bash
 (
+  PR_NUMBER=$1
+  [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || exit 1
   [ -n "${FOLLOWON_TITLE:-}" ] && [ -s "${FOLLOWON_BODY_FILE:-}" ] || exit 0
   grep -Fxq "Follow-on from PR #$PR_NUMBER" "$FOLLOWON_BODY_FILE" || exit 1
   url=$(./.loom/scripts/create-issue.sh --title "$FOLLOWON_TITLE" \
