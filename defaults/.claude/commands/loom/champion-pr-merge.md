@@ -3065,6 +3065,8 @@ RELEASED_OK=1
 RELEASED_CANDIDATES=""
 RELEASED_PAGE=1
 while :; do
+  # Count the full REST page for pagination, including loom:frozen PRs.
+  # RELEASED_PAGE_NUMS filters them out before any comment fetch.
   if ! RELEASED_PAGE_JSON=$("$GH_READ" api "repos/{owner}/{repo}/issues?state=open&labels=loom:pr&per_page=100&page=$RELEASED_PAGE"); then
     RELEASED_OK=0
     break
