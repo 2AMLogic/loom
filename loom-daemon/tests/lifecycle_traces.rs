@@ -544,6 +544,15 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
     );
     const UNRELATED_CONFIG: &str =
         r#"--config=developer_instructions="model_reasoning_effort=low""#;
+    // #15975: an unpinned Claude launch draws its seat in the launcher, so the
+    // legacy rows run against a pool of their own holding exactly the one
+    // account the launcher's environment names — never the host's real pool.
+    let claude_pool = tempfile::tempdir().unwrap();
+    fs::write(
+        claude_pool.path().join("SECRET-ACCOUNT-NAME.token"),
+        "fake-oauth-secret-account",
+    )
+    .unwrap();
     let legacy_rows: [LegacyRow; 14] = [
         ("claude", true, "", Some("sonnet"), "", Some("high"), &[]),
         ("codex", true, "", Some("gpt-5.1"), "", Some("high"), &[]),
@@ -646,6 +655,12 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
     {
         let dir = root();
         let root = dir.path();
+        let pool = tempfile::tempdir().unwrap();
+        fs::copy(
+            claude_pool.path().join("SECRET-ACCOUNT-NAME.token"),
+            pool.path().join("SECRET-ACCOUNT-NAME.token"),
+        )
+        .unwrap();
         let scripts = root.join(".loom/scripts");
         fs::create_dir_all(&scripts).unwrap();
         fs::copy(fixture(), scripts.join(format!("spawn-{runtime}.sh"))).unwrap();
@@ -679,13 +694,17 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
             .env("LOOM_SWEEP_ID", "legacy-sweep")
             // The launcher names an account, as a session-started daemon's
             // environment does. A span carries the pool KIND, never this
-            // name -- with one sanctioned exception (#15291, #15418): a
-            // launch's seat keys, `llm.account` and (Codex only) its
+            // name -- with one sanctioned exception (#15291, #15418, #15975):
+            // a launch's seat keys, `llm.account` and (Codex only) its
             // `loom.codex.account` alias, carry the seat the launch resolved
-            // and nowhere else. A Claude launch that has not drawn yet
-            // resolves nothing, so even these stay off it.
+            // and nowhere else. Codex resolves its profile pin here; a Claude
+            // launch's seat is the one the launcher draws from the pool.
             .env("LOOM_ACCOUNT_PROVIDER", "codex")
             .env("LOOM_ACCOUNT_NAME", "SECRET-ACCOUNT-NAME")
+            .env("LOOM_SHARED_TOKENS_DIR", pool.path())
+            .env_remove("LOOM_TOKEN_NAME")
+            .env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("LOOM_MODEL")
             .env_remove("LOOM_EFFORT");
         if !env_effort.is_empty() {
@@ -727,9 +746,10 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
             expect_effort,
             "{runtime} {env_tier} effort"
         );
-        // The name may appear only as the value of the launch's seat keys,
-        // and only on a Codex launch: strip those, then the name must be
-        // gone everywhere else (any other attribute, any other span).
+        // The name may appear only as the value of the launch's seat keys:
+        // strip those, then the name must be gone everywhere else (any other
+        // attribute, any other span). The Codex alias rides beside the seat
+        // with the identical value; a Claude launch carries the seat alone.
         let mut value = serde_json::to_value(&records).unwrap();
         let mut seat_spans = 0;
         for record in value.as_array_mut().unwrap() {
@@ -739,8 +759,11 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
             let seat = attrs.remove("llm.account");
             let alias = attrs.remove("loom.codex.account");
             if seat.is_some() || alias.is_some() {
-                assert_eq!(runtime, "codex", "{runtime} carries a seat");
-                assert_eq!(seat, alias, "{runtime}: the alias carries the identical value");
+                if runtime == "codex" {
+                    assert_eq!(seat, alias, "{runtime}: the alias carries the identical value");
+                } else {
+                    assert_eq!(alias, None, "{runtime}: no Codex alias on a Claude launch");
+                }
                 assert_eq!(
                     seat.as_ref().and_then(serde_json::Value::as_str),
                     Some("SECRET-ACCOUNT-NAME"),
@@ -749,11 +772,11 @@ fn runtime_run_spans_carry_identity_and_only_reported_launch_facts() {
                 seat_spans += 1;
             }
         }
-        if runtime == "codex" {
-            assert!(seat_spans > 0, "codex carries no seat");
-        } else {
-            assert_eq!(seat_spans, 0, "{runtime} carries a seat");
-        }
+        assert!(seat_spans > 0, "{runtime} carries no seat");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("fake-oauth-secret-account"),
+            "{runtime}: credential material reached the child's output"
+        );
         assert!(
             !value.to_string().contains("SECRET-ACCOUNT-NAME"),
             "{runtime} leaks an account name outside its seat keys"
@@ -981,34 +1004,32 @@ fn runtime_spans_name_the_api_key_pool_seat_the_child_received() {
     }
 }
 
-/// #15418: the Claude seat the adapter draws. The launcher accepted the
-/// preflight and opened the run span before `spawn-claude.sh` ran `tokens
-/// select`, so the draw is carried back to that open span by the draw itself.
-/// The launcher's environment names an account the pool has marked exhausted;
-/// the run and usage spans name the seat the child was handed, read back off
-/// the child, and the preflight -- closed before the draw -- stays without one.
-#[test]
-fn runtime_spans_follow_the_claude_seat_the_adapter_drew() {
-    use loom_daemon::observability::runtime_usage::journal_usage;
-    use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
-    use loom_daemon::tokens_pool::bad_tokens::mark_bad_in_dir;
-    use std::os::unix::fs::PermissionsExt;
+/// A Claude runtime workspace for the seat tests: the launcher's
+/// `spawn-worker` dispatching `.loom/scripts/spawn-claude.sh` over a shared
+/// pool the test provisioned.
+struct ClaudeLaunch {
+    dir: tempfile::TempDir,
+    pool: tempfile::TempDir,
+}
 
-    let dir = root();
-    let root = dir.path();
-    let pool = tempfile::tempdir().unwrap();
-    for seat in ["agent-2", "agent-9"] {
-        fs::write(pool.path().join(format!("{seat}.token")), format!("fake-oauth-{seat}")).unwrap();
-    }
-    mark_bad_in_dir(pool.path(), "agent-9", "exhausted").unwrap();
-    let scripts = root.join(".loom/scripts");
-    fs::create_dir_all(&scripts).unwrap();
-    let adapter = scripts.join("spawn-claude.sh");
-    fs::write(
-        &adapter,
-        r#"#!/usr/bin/env bash
-# The hand-off the shipped adapter makes: draw the launch's seat, then export
-# it for the CLI. LOOM_TOKENS_SELECT_FOR_LAUNCH marks this as THE draw.
+/// The shipped adapter's own gate and nothing else: it draws a seat only when
+/// nobody handed over a credential, and refuses — loudly — rather than prove
+/// nothing by drawing under a pin. It then reports the child's environment.
+const GATED_CLAUDE_ADAPTER: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+    echo "ADAPTER_WOULD_DRAW" >&2
+    exit 99
+fi
+echo "child_env LOOM_TOKEN_NAME=${LOOM_TOKEN_NAME:-}"
+echo "child_env CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}"
+echo "child_env LOOM_ACCOUNT_UPSTREAM_ID=${LOOM_ACCOUNT_UPSTREAM_ID:-}"
+echo "child_env ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}"
+"#;
+
+/// The hand-off the shipped adapter makes when it draws its own seat: run
+/// `tokens select`, marked as THE draw, and export the pick for the CLI.
+const DRAWING_CLAUDE_ADAPTER: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 _selection_output="$(LOOM_TOKENS_SELECT_FOR_LAUNCH=1 "$LOOM_DAEMON_BIN" tokens select \
     --workspace "$LOOM_WORKSPACE" --provider claude --export 2>/dev/null)"
@@ -1016,38 +1037,81 @@ eval "$_selection_output"
 echo "child_env LOOM_TOKEN_NAME=${LOOM_TOKEN_NAME:-}"
 echo "child_env CLAUDE_CODE_OAUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN:-}"
 echo "child_env LOOM_ACCOUNT_NAME=${LOOM_ACCOUNT_NAME:-}"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+"#;
 
-    let execution = "claude-seat";
-    let sweep = lifecycle::begin(root, execution, SpanName::Sweep, Default::default()).unwrap();
-    let mut cmd = command(root);
-    cmd.args(["spawn-worker", "--scripts-dir"])
-        .arg(&scripts)
-        .args(["--", "-p", "hello"])
-        .env("LOOM_RUNTIME", "claude")
-        .env("LOOM_DAEMON_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
-        .env("LOOM_SHARED_TOKENS_DIR", pool.path())
-        // The seat the launcher's environment names: a real account, one the
-        // pool has marked exhausted. No explicit credential, so the adapter draws.
-        .env("LOOM_TOKEN_NAME", "agent-9")
-        .env_remove("LOOM_SPAWN_NO_EXPORT")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-    sweep.command(&mut cmd);
-    let out = cmd.output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let child = |key: &str| {
+fn claude_launch(adapter: &str, seats: &[&str]) -> ClaudeLaunch {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root();
+    let pool = tempfile::tempdir().unwrap();
+    for seat in seats {
+        fs::write(pool.path().join(format!("{seat}.token")), format!("fake-oauth-{seat}")).unwrap();
+    }
+    let scripts = dir.path().join(".loom/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let path = scripts.join("spawn-claude.sh");
+    fs::write(&path, adapter).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    ClaudeLaunch { dir, pool }
+}
+
+impl ClaudeLaunch {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn pool(&self) -> &Path {
+        self.pool.path()
+    }
+
+    /// The dispatch a daemon makes for an unpinned Claude launch, scrubbed of
+    /// every variable this suite's own agent session may carry: the pool the
+    /// test provisioned, and the launcher's environment naming `agent-9` — a
+    /// real account, one the pool has marked exhausted — and nothing that pins.
+    fn command(&self) -> Command {
+        let mut cmd = command(self.path());
+        cmd.args(["spawn-worker", "--scripts-dir"])
+            .arg(self.path().join(".loom/scripts"))
+            .args(["--", "-p", "hello"])
+            .env("LOOM_RUNTIME", "claude")
+            .env("LOOM_DAEMON_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
+            .env("LOOM_SHARED_TOKENS_DIR", self.pool())
+            .env("LOOM_TOKEN_NAME", "agent-9")
+            .env_remove("LOOM_SPAWN_NO_EXPORT")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("LOOM_ACCOUNT_UPSTREAM_ID")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("LOOM_RESUME_ACCOUNT")
+            .env_remove("LOOM_RESUME_SESSION_STORE")
+            .env_remove("LOOM_SPAWN_CONTAINERIZED")
+            .env_remove("LOOM_CLAUDE_SEAT_ACTIVE")
+            .env_remove("LOOM_PRIVATE_LEASE_FD")
+            .env_remove("LOOM_ACCOUNT_PROVIDER")
+            .env_remove("LOOM_ACCOUNT_NAME");
+        cmd
+    }
+
+    fn child<'a>(&self, stdout: &'a str, key: &str) -> Option<&'a str> {
         stdout
             .lines()
-            .find_map(|l| l.strip_prefix(&format!("child_env {key}=")))
-    };
-    assert_eq!(child("LOOM_TOKEN_NAME"), Some("agent-2"), "{stdout}");
-    assert_eq!(child("CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-oauth-agent-2"), "{stdout}");
+            .find_map(|line| line.strip_prefix(&format!("child_env {key}=")))
+    }
+}
 
-    lifecycle::finish_execution(root, execution, "success", Default::default()).unwrap();
+/// Run a traced `spawn-worker` dispatch under `execution`'s sweep and journal
+/// one usage record for it, so all three span types exist.
+fn traced_claude_launch(
+    launch: &ClaudeLaunch,
+    execution: &str,
+    cmd: &mut Command,
+) -> std::process::Output {
+    use loom_daemon::observability::runtime_usage::journal_usage;
+    use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
+    let root = launch.path();
+    let sweep = lifecycle::begin(root, execution, SpanName::Sweep, Default::default()).unwrap();
+    sweep.command(cmd);
+    let out = cmd.output().unwrap();
+    let _ = lifecycle::finish_execution(root, execution, "success", Default::default());
     let now = chrono::Utc::now();
     let totals = ModelUsageTotals {
         model: "claude-test".into(),
@@ -1055,14 +1119,75 @@ echo "child_env LOOM_ACCOUNT_NAME=${LOOM_ACCOUNT_NAME:-}"
         ..Default::default()
     };
     journal_usage(root, execution, (now, now), Some(&[totals]), Some("claude")).unwrap();
-    let records = spans(root);
-    let span_of = |name: SpanName| -> &loom_daemon::telemetry::trace::SpanRecord {
-        let matching: Vec<_> = records.iter().filter(|s| s.name == name).collect();
-        assert_eq!(matching.len(), 1, "{name:?}");
-        matching[0]
-    };
-    for name in [SpanName::RuntimeRun, SpanName::RuntimeUsage] {
-        let span = span_of(name);
+    out
+}
+
+fn span_of(
+    records: &[loom_daemon::telemetry::trace::SpanRecord],
+    name: SpanName,
+) -> Option<&loom_daemon::telemetry::trace::SpanRecord> {
+    let matching: Vec<_> = records.iter().filter(|s| s.name == name).collect();
+    assert!(matching.len() <= 1, "{} {name:?} spans", matching.len());
+    matching.first().copied()
+}
+
+/// #15975: an unpinned Claude launch's seat is drawn by the launcher, so the
+/// accepted preflight names it. The launcher's environment names `agent-9`, an
+/// account the pool has marked exhausted; the pool hands the child `agent-2`;
+/// all three span types say `agent-2`, read back off the child, and the
+/// stale name and the credential reach no span. The adapter, handed the
+/// launcher's pin, draws nothing — it refuses if it would have to.
+#[test]
+fn runtime_spans_name_the_claude_seat_the_launcher_drew() {
+    use loom_daemon::tokens_pool::bad_tokens::mark_bad_in_dir;
+
+    let launch = claude_launch(GATED_CLAUDE_ADAPTER, &["agent-2", "agent-9"]);
+    mark_bad_in_dir(launch.pool(), "agent-9", "exhausted").unwrap();
+    let mut cmd = launch.command();
+    cmd.env("ANTHROPIC_API_KEY", "ambient-console-key");
+    let out = traced_claude_launch(&launch, "claude-launcher-seat", &mut cmd);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        out.status.success(),
+        "status={:?}\nstdout:\n{}\nstderr:\n{stderr}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // The launcher's draw is the only draw: the adapter honored the pin.
+    assert!(!stderr.contains("ADAPTER_WOULD_DRAW"), "{stderr}");
+    assert_eq!(launch.child(&stdout, "LOOM_TOKEN_NAME"), Some("agent-2"), "{stdout}");
+    assert_eq!(
+        launch.child(&stdout, "CLAUDE_CODE_OAUTH_TOKEN"),
+        Some("fake-oauth-agent-2"),
+        "{stdout}"
+    );
+    // Gate 5: the ambient credential the adapter would have scrubbed is
+    // scrubbed by the launcher instead, loudly and by name.
+    assert_eq!(launch.child(&stdout, "ANTHROPIC_API_KEY"), Some(""), "{stdout}");
+    assert!(stderr.contains("unsetting ambient ANTHROPIC_API_KEY"), "{stderr}");
+    assert!(
+        !stderr.contains("ambient-console-key"),
+        "the scrub warning leaked the key: {stderr}"
+    );
+    // The account marker the daemon attributes the run by, as the adapter's
+    // own draw writes it.
+    assert!(stderr.contains("# LOOM_ACCOUNT name=agent-2"), "{stderr}");
+    assert!(
+        !stderr.contains("fake-oauth"),
+        "credential material on the launch log: {stderr}"
+    );
+
+    let records = spans(launch.path());
+    for name in [
+        SpanName::RuntimePreflight,
+        SpanName::RuntimeRun,
+        SpanName::RuntimeUsage,
+    ] {
+        let span = span_of(&records, name).unwrap_or_else(|| panic!("{name:?}"));
+        if name == SpanName::RuntimePreflight {
+            assert_eq!(span.attributes["loom.result"], "accepted");
+        }
         assert_eq!(
             span.attributes.get("llm.account").map(String::as_str),
             Some("agent-2"),
@@ -1070,13 +1195,363 @@ echo "child_env LOOM_ACCOUNT_NAME=${LOOM_ACCOUNT_NAME:-}"
         );
         assert!(!span.attributes.contains_key("loom.codex.account"), "{name:?}");
     }
-    // The preflight closed before the draw: no seat is known at that boundary.
-    let preflight = span_of(SpanName::RuntimePreflight);
+    let wire = serde_json::to_string(&records).unwrap();
+    assert!(!wire.contains("agent-9"), "the launcher's seat name leaked: {wire}");
+    assert!(!wire.contains("fake-oauth"), "credential material leaked: {wire}");
+}
+
+/// #15418's carry-back, for the launch the launcher does not draw: a
+/// contained copy owns its draw, and its `tokens select` carries the seat
+/// back to the open run span. The preflight — closed before that draw — stays
+/// without one. Direct `spawn-claude.sh` use and an older launcher have the
+/// same shape.
+#[test]
+fn runtime_spans_follow_the_claude_seat_the_adapter_drew() {
+    use loom_daemon::tokens_pool::bad_tokens::mark_bad_in_dir;
+
+    let launch = claude_launch(DRAWING_CLAUDE_ADAPTER, &["agent-2", "agent-9"]);
+    mark_bad_in_dir(launch.pool(), "agent-9", "exhausted").unwrap();
+    // The recursion sentinel: this process is already inside the container,
+    // where the adapter's copy draws from the mounted pool.
+    let mut cmd = launch.command();
+    cmd.env("LOOM_SPAWN_CONTAINERIZED", "1");
+    let out = traced_claude_launch(&launch, "claude-adapter-seat", &mut cmd);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        out.status.success(),
+        "status={:?}\nstdout:\n{}\nstderr:\n{stderr}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(launch.child(&stdout, "LOOM_TOKEN_NAME"), Some("agent-2"), "{stdout}");
+    assert_eq!(
+        launch.child(&stdout, "CLAUDE_CODE_OAUTH_TOKEN"),
+        Some("fake-oauth-agent-2"),
+        "{stdout}"
+    );
+    assert!(
+        !stderr.contains("# LOOM_ACCOUNT name="),
+        "the launcher drew inside a container: {stderr}"
+    );
+
+    let records = spans(launch.path());
+    for name in [SpanName::RuntimeRun, SpanName::RuntimeUsage] {
+        let span = span_of(&records, name).unwrap();
+        assert_eq!(
+            span.attributes.get("llm.account").map(String::as_str),
+            Some("agent-2"),
+            "{name:?}"
+        );
+        assert!(!span.attributes.contains_key("loom.codex.account"), "{name:?}");
+    }
+    let preflight = span_of(&records, SpanName::RuntimePreflight).unwrap();
     assert_eq!(preflight.attributes["loom.result"], "accepted");
     assert!(!preflight.attributes.contains_key("llm.account"));
     let wire = serde_json::to_string(&records).unwrap();
     assert!(!wire.contains("agent-9"), "the launcher's seat name leaked: {wire}");
     assert!(!wire.contains("fake-oauth"), "credential material leaked: {wire}");
+}
+
+/// #15975 AC 6: a caller that already pinned is byte-identical — the launcher
+/// neither draws (an empty pool is no refusal) nor scrubs, the preflight names
+/// the pinned seat as it did (#15418), and the adapter's skipped branch keeps
+/// the child's environment exactly as the caller left it.
+#[test]
+fn a_caller_pinned_claude_launch_is_untouched_by_the_launcher_draw() {
+    for (bypass, value, token) in [
+        ("LOOM_SPAWN_NO_EXPORT", "1", ""),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "caller-opaque", "caller-opaque"),
+    ] {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &[]);
+        let mut cmd = launch.command();
+        cmd.env(bypass, value)
+            .env("ANTHROPIC_API_KEY", "ambient-console-key");
+        let out = traced_claude_launch(&launch, "claude-caller-pinned", &mut cmd);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{bypass}: status={:?}\n{stderr}", out.status.code());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(launch.child(&stdout, "LOOM_TOKEN_NAME"), Some("agent-9"), "{bypass}: {stdout}");
+        assert_eq!(
+            launch.child(&stdout, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some(token),
+            "{bypass}: {stdout}"
+        );
+        assert_eq!(
+            launch.child(&stdout, "ANTHROPIC_API_KEY"),
+            Some("ambient-console-key"),
+            "{bypass}: the skipped branch keeps the environment byte-identical"
+        );
+        assert!(!stderr.contains("# LOOM_ACCOUNT name="), "{bypass}: {stderr}");
+        let records = spans(launch.path());
+        let preflight = span_of(&records, SpanName::RuntimePreflight).unwrap();
+        assert_eq!(preflight.attributes["loom.result"], "accepted", "{bypass}");
+        assert_eq!(
+            preflight.attributes.get("llm.account").map(String::as_str),
+            Some("agent-9"),
+            "{bypass}: the caller's pinned seat, as before"
+        );
+    }
+}
+
+/// #15975 AC 5: a draw that cannot be honoured refuses the launch closed at
+/// the credential boundary — exit 78, the typed rejection marker, a rejected
+/// preflight naming the stage, no run span — and the adapter never runs, so
+/// there is no fallthrough to a second draw.
+#[test]
+fn a_launcher_draw_failure_refuses_the_launch_at_the_credential_stage() {
+    use loom_daemon::tokens_pool::bad_tokens::mark_bad_in_dir;
+    let all_bad: fn(&Path) = |pool: &Path| {
+        for seat in ["agent-2", "agent-9"] {
+            mark_bad_in_dir(pool, seat, "exhausted").unwrap();
+        }
+    };
+    let agent_9_bad: fn(&Path) =
+        |pool: &Path| mark_bad_in_dir(pool, "agent-9", "exhausted").unwrap();
+    for (seats, prepare, resume, expected) in [
+        (vec![], None::<fn(&Path)>, None, "Token directory does not exist"),
+        (vec!["agent-2", "agent-9"], Some(all_bad), None, "All 2 tokens"),
+        // Gate 3: a resume pin on an unusable account never falls back to the
+        // healthy agent-2 a draw would hand out.
+        (
+            vec!["agent-2", "agent-9"],
+            Some(agent_9_bad),
+            Some("agent-9"),
+            "Pinned account 'agent-9' cannot be used",
+        ),
+        (
+            vec!["agent-2", "agent-9"],
+            Some(agent_9_bad),
+            Some("gone"),
+            "Pinned account 'gone' cannot be used",
+        ),
+    ] {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
+        if let Some(prepare) = prepare {
+            prepare(launch.pool());
+        }
+        let execution = "claude-refused";
+        let root = launch.path();
+        let sweep = lifecycle::begin(root, execution, SpanName::Sweep, Default::default()).unwrap();
+        let mut cmd = launch.command();
+        if let Some(pin) = resume {
+            cmd.env("LOOM_RESUME_ACCOUNT", pin);
+        }
+        sweep.command(&mut cmd);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(78),
+            "EX_CONFIG, the code the adapter exits with:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("# LOOM_LAUNCH_REJECTED code=78 stage=credential"),
+            "{expected}:\n{stderr}"
+        );
+        assert!(stderr.contains("Claude account selection failed"), "{expected}:\n{stderr}");
+        assert!(stderr.contains(expected), "{expected}:\n{stderr}");
+        assert!(!stdout.contains("child_env"), "the adapter ran:\n{stdout}");
+        assert!(
+            stdout.is_empty() && !stderr.contains("ADAPTER_WOULD_DRAW"),
+            "{stdout}\n{stderr}"
+        );
+        assert!(!stderr.contains("fake-oauth"), "{stderr}");
+        let _ = lifecycle::finish_execution(root, execution, "rejected", Default::default());
+        let records = spans(root);
+        let preflight = span_of(&records, SpanName::RuntimePreflight).unwrap();
+        assert_eq!(preflight.attributes["loom.result"], "rejected", "{expected}");
+        assert_eq!(preflight.attributes["loom.admission.stage"], "credential", "{expected}");
+        assert!(
+            span_of(&records, SpanName::RuntimeRun).is_none(),
+            "{expected}: a refused launch runs nothing"
+        );
+        assert!(!serde_json::to_string(&records)
+            .unwrap()
+            .contains("fake-oauth"));
+    }
+}
+
+/// #15975 AC 4: every gate of the adapter's own selection block, through the
+/// real launcher — the `--model` precedence, `--auto-unpin`, the `LOOM_ROLE`
+/// affinity key, and the stand-down for a non-`claude` account provider.
+#[test]
+fn the_launcher_draw_passes_the_adapter_gates_to_the_pool() {
+    use loom_daemon::tokens_pool::{affinity, bad_tokens};
+    let seats = ["agent-2", "agent-9"];
+    let seat_of =
+        |launch: &ClaudeLaunch, tag: &str, tune: &mut dyn FnMut(&mut Command)| -> String {
+            let mut cmd = launch.command();
+            tune(&mut cmd);
+            let out = traced_claude_launch(launch, tag, &mut cmd);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{tag}: status={:?}\n{stderr}", out.status.code());
+            assert!(stderr.contains("# LOOM_ACCOUNT name="), "{tag}: {stderr}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            launch
+                .child(&stdout, "LOOM_TOKEN_NAME")
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+    // Gate 2: the `.bad_tokens` skip narrows to the class of the model the
+    // adapter will run — an explicit `--model` over `LOOM_MODEL`. `agent-2` is
+    // bad for `sonnet` only and the one allowlisted account, so whenever it is
+    // eligible it is the seat.
+    {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
+        // The pool's control files are written straight into the shared pool
+        // the launch is pointed at: a workspace-anchored writer would resolve
+        // this test process's own pool instead.
+        bad_tokens::mark_bad_in_dir(
+            launch.pool(),
+            "agent-2",
+            &bad_tokens::scoped_reason("exhausted", Some("sonnet")),
+        )
+        .unwrap();
+        fs::write(launch.pool().join(".allowlist"), "agent-2\n").unwrap();
+        let mut none = |_: &mut Command| {};
+        assert_eq!(
+            seat_of(&launch, "claude-model-opus", &mut |cmd: &mut Command| {
+                cmd.args(["--model", "opus"]);
+            }),
+            "agent-2",
+            "bad only for sonnet"
+        );
+        assert_eq!(
+            seat_of(&launch, "claude-model-sonnet", &mut |cmd: &mut Command| {
+                cmd.args(["--model", "sonnet"]);
+            }),
+            "agent-9",
+            "bad for sonnet"
+        );
+        assert_eq!(
+            seat_of(&launch, "claude-model-none", &mut none),
+            "agent-9",
+            "no model: account-wide"
+        );
+        assert_eq!(
+            seat_of(&launch, "claude-env-model", &mut |cmd: &mut Command| {
+                cmd.env("LOOM_MODEL", "opus");
+            }),
+            "agent-2",
+            "the env tier"
+        );
+        assert_eq!(
+            seat_of(&launch, "claude-model-wins", &mut |cmd: &mut Command| {
+                cmd.env("LOOM_MODEL", "opus").args(["--model", "sonnet"]);
+            }),
+            "agent-9",
+            "the flag wins over the env tier"
+        );
+    }
+    // Gate 1: `--auto-unpin` runs before the draw. Every pinned account is
+    // over the failure threshold, so the pin is cleared instead of trapping
+    // the launch on an exhausted account.
+    {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
+        bad_tokens::mark_bad_in_dir(launch.pool(), "agent-9", "exhausted").unwrap();
+        fs::write(launch.pool().join(".allowlist"), "agent-9\n").unwrap();
+        fs::write(
+            launch.pool().join(".failure_counts"),
+            json!({"agent-9": {"count": loom_daemon::tokens_pool::failure_counts::DEFAULT_THRESHOLD,
+                               "last_failure": "2026-12-01T00:00:00Z"}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(seat_of(&launch, "claude-auto-unpin", &mut |_| {}), "agent-2");
+        assert!(!launch.pool().join(".allowlist").exists(), "the exhausted pin was cleared");
+        assert!(
+            !launch.pool().join(".failure_counts").exists(),
+            "the failure counters were reset with it"
+        );
+    }
+    // Gate 6: `LOOM_ROLE` is the prompt-cache affinity key — a role's launch
+    // lands on the account that last ran it, ahead of the rotation.
+    {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
+        fs::write(
+            launch.path().join(".loom/config.json"),
+            json!({
+                "observability": {"enabled": true, "exporter": "otlp", "endpoint": "http://127.0.0.1:4318"},
+                "tokens": {"cacheAffinity": {"enabled": true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(launch.path().join(".loom/roles")).unwrap();
+        fs::write(launch.path().join(".loom/roles/builder.json"), r#"{"runtimeRequirements":[]}"#)
+            .unwrap();
+        fs::write(
+            launch.pool().join(".ranking"),
+            "agent-9|available|0.10\nagent-2|available|0.10\n",
+        )
+        .unwrap();
+        fs::write(launch.pool().join(".rotation_cursor"), "0").unwrap();
+        let at = (chrono::Utc::now() - chrono::Duration::seconds(60))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        fs::write(
+            launch.pool().join(affinity::STATE_FILE),
+            json!({ affinity::affinity_key(launch.path(), "builder"): {"account": "agent-2", "at": at} }).to_string(),
+        )
+        .unwrap();
+        // The affinity switches are env > config, so the suite's own agent
+        // session must not carry one in.
+        fn as_role(role: Option<&str>) -> impl FnMut(&mut Command) + '_ {
+            move |cmd: &mut Command| {
+                cmd.env_remove("LOOM_TOKEN_CACHE_AFFINITY")
+                    .env_remove("LOOM_TOKEN_CACHE_AFFINITY_ROLES");
+                match role {
+                    Some(role) => cmd.env("LOOM_ROLE", role),
+                    None => cmd.env_remove("LOOM_ROLE"),
+                };
+            }
+        }
+        for tag in [
+            "claude-affinity-1",
+            "claude-affinity-2",
+            "claude-affinity-3",
+        ] {
+            assert_eq!(
+                seat_of(&launch, tag, &mut as_role(Some("builder"))),
+                "agent-2",
+                "{tag}: the role's warm account"
+            );
+        }
+        // An affine pick is no rotation: the cursor is untouched, so a launch
+        // with no role still gets the rotation's first account.
+        assert_eq!(seat_of(&launch, "claude-rotation", &mut as_role(None)), "agent-9");
+    }
+    // Gate 4: only the `claude` pool is launcher-drawn. Under any other
+    // `accountProvider` the launcher pins nothing and the adapter's own
+    // selection is exactly what decides the launch.
+    {
+        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
+        let runtimes = launch.path().join(".loom/runtimes");
+        fs::create_dir_all(&runtimes).unwrap();
+        fs::write(runtimes.join("claude.json"), r#"{"accountProvider":"codex"}"#).unwrap();
+        let execution = "claude-other-provider";
+        let root = launch.path();
+        let sweep = lifecycle::begin(root, execution, SpanName::Sweep, Default::default()).unwrap();
+        let mut cmd = launch.command();
+        sweep.command(&mut cmd);
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(99),
+            "the adapter, and only it, was left to draw:\n{stderr}"
+        );
+        assert!(stderr.contains("ADAPTER_WOULD_DRAW"), "{stderr}");
+        assert!(!stderr.contains("# LOOM_ACCOUNT name="), "{stderr}");
+        let _ = lifecycle::finish_execution(root, execution, "exited", Default::default());
+        let records = spans(root);
+        let preflight = span_of(&records, SpanName::RuntimePreflight).unwrap();
+        assert_eq!(preflight.attributes["loom.result"], "accepted");
+        assert!(!preflight.attributes.contains_key("llm.account"));
+    }
 }
 
 /// The two halves of the carry-back contract: the shipped adapter marks its

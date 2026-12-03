@@ -35,19 +35,19 @@ fn who(role: Role, sweep: &str) -> Identity {
     }
 }
 
-fn row(id: u64, age_min: i64, body: String) -> Row {
-    Row {
+fn row(id: u64, age_min: i64, body: String) -> RoleLeaseRow {
+    RoleLeaseRow {
         id,
         updated_at: now() - chrono::Duration::minutes(age_min),
         body,
     }
 }
 
-fn lease(id: u64, age_min: i64, holder: &Identity) -> Row {
+fn lease(id: u64, age_min: i64, holder: &Identity) -> RoleLeaseRow {
     row(id, age_min, format!("{}\nprose", holder.lease_marker()))
 }
 
-fn state(rows: &[Row], me: &Identity) -> ClaimState {
+fn state(rows: &[RoleLeaseRow], me: &Identity) -> ClaimState {
     claim_state(Some(rows), me, now(), ttl())
 }
 
@@ -1687,7 +1687,7 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "doctor.md",
             include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
-            6,
+            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
         ),
         (
             "judge.md",
@@ -1697,7 +1697,7 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "loom-doctor/SKILL.md",
             include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
-            6,
+            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
         ),
         (
             "loom-judge/SKILL.md",
@@ -1816,6 +1816,59 @@ fn the_lib_role_lease_reader_agrees_with_parse_record() {
             (holder.role.as_str(), holder.host.as_str(), holder.sweep.as_str()),
             "{body}"
         );
+    }
+}
+
+/// #16540: both readers share one marker recognizer and differ exactly where
+/// they always did. The registry takes any role token and ignores what
+/// follows `sweep=`; this parser insists on a known role and reads the
+/// optional `step=`. Every other input is accepted or rejected by both.
+#[test]
+fn the_two_readers_differ_only_on_the_role_token() {
+    use crate::sweep_registry::step_lease_owner::{parse_role_lease, RoleLeaseKind};
+    let host = "host-a1b2c3d4";
+    let plain = who(Role::Judge, "s1");
+    let stepped =
+        Identity::new(Role::Judge, host.into(), "s1".into(), Some(StepRole::Judge)).unwrap();
+    let peer = who(Role::Champion, "s2");
+    let read = |r: &Record| match r {
+        Record::Lease(h) => (RoleLeaseKind::Lease, h.step),
+        Record::Yield(h) => (RoleLeaseKind::Yield, h.step),
+        Record::Released(h) => (RoleLeaseKind::Released, h.step),
+    };
+    for (body, kind, step) in [
+        (plain.lease_marker(), RoleLeaseKind::Lease, None),
+        (stepped.lease_marker(), RoleLeaseKind::Lease, Some(StepRole::Judge)),
+        (plain.yield_marker(&peer), RoleLeaseKind::Yield, None),
+        (stepped.yield_marker(&peer), RoleLeaseKind::Yield, Some(StepRole::Judge)),
+        (plain.released_marker(), RoleLeaseKind::Released, None),
+        (stepped.released_marker(), RoleLeaseKind::Released, Some(StepRole::Judge)),
+    ] {
+        let lib = parse_role_lease(&body).unwrap();
+        assert_eq!(
+            (lib.kind, lib.role.as_str(), lib.host.as_str(), lib.sweep.as_str()),
+            (kind, "judge", host, "s1"),
+            "{body}"
+        );
+        assert_eq!(read(&parse_record(&body).unwrap()), (kind, step), "{body}");
+    }
+
+    // The one difference: an unfamiliar role is the registry's record (it
+    // names no roles of its own) and never this module's.
+    let stranger = "<!-- loom:pr-lease role=builder host=h sweep=s -->";
+    assert_eq!(parse_role_lease(stranger).map(|r| r.role), Some("builder".into()));
+    assert_eq!(parse_record(stranger), None);
+
+    // A missing or empty required token rejects on both sides.
+    for body in [
+        "<!-- loom:pr-lease role=judge sweep=s -->",
+        "<!-- loom:pr-lease role=judge host=h -->",
+        "<!-- loom:pr-lease role=judge host= sweep=s -->",
+        "<!-- loom:pr-lease role=judge host=h sweep= -->",
+        "<!-- loom:pr-lease judge host=h sweep=s -->",
+    ] {
+        assert_eq!(parse_record(body), None, "{body}");
+        assert_eq!(parse_role_lease(body), None, "{body}");
     }
 }
 
@@ -2094,7 +2147,7 @@ fn an_issue_scoped_release_reads_no_pr_head() {
 /// next lease is the holder on both.
 #[test]
 fn the_lib_and_bin_lease_holders_agree_when_steps_differ() {
-    use crate::sweep_registry::step_lease_owner::{earliest_live_holder, RoleLeaseRow};
+    use crate::sweep_registry::step_lease_owner::earliest_live_holder;
     let stepped =
         Identity::new(Role::Judge, "host-a".into(), "run-1".into(), Some(StepRole::Judge)).unwrap();
     let plain = Identity::new(Role::Judge, "host-a".into(), "run-1".into(), None).unwrap();
@@ -2106,20 +2159,12 @@ fn the_lib_and_bin_lease_holders_agree_when_steps_differ() {
     ];
     let bin = live_leases(&rows, Role::Judge, now(), ttl());
     assert_eq!(bin.first().map(|l| l.holder.sweep.as_str()), Some("run-2"));
-    let lib_rows: Vec<RoleLeaseRow> = rows
-        .iter()
-        .map(|r| RoleLeaseRow {
-            id: r.id,
-            updated_at: r.updated_at,
-            body: r.body.clone(),
-        })
-        .collect();
-    assert_eq!(earliest_live_holder(&lib_rows, "judge", now(), ttl()).as_deref(), Some("run-2"));
+    assert_eq!(earliest_live_holder(&rows, "judge", now(), ttl()).as_deref(), Some("run-2"));
 }
 
 // ---- pruning dead records (#13245) --------------------------------------
 
-fn released(id: u64, age_min: i64, holder: &Identity) -> Row {
+fn released(id: u64, age_min: i64, holder: &Identity) -> RoleLeaseRow {
     row(id, age_min, format!("{}\nprose", holder.released_marker()))
 }
 
@@ -2128,7 +2173,7 @@ fn prune_keeps_live_leases_peers_and_the_newest_dead() {
     let me = who(Role::Doctor, "s-me");
     let mut peer = who(Role::Doctor, "s-peer");
     peer.host = "host-other".into();
-    let mut rows: Vec<Row> = (1..=6)
+    let mut rows: Vec<RoleLeaseRow> = (1..=6)
         .map(|i| released(i, 5, &who(Role::Doctor, &format!("s{i}"))))
         .collect();
     rows.push(lease(7, 60, &who(Role::Doctor, "expired")));

@@ -960,15 +960,11 @@ fn gather_builder_diagnostics(repo_root: &Path, issue: i64, worktree: &str) -> B
         }
 
         // Detect the default branch name rather than assuming `main`.
-        let r = run_git(&wt, &["symbolic-ref", "refs/remotes/origin/HEAD"]);
-        let main_branch = if r.succeeded() {
-            r.stdout_trimmed()
-                .replace("refs/remotes/origin/", "")
-                .trim()
-                .to_string()
-        } else {
-            "main".to_string()
-        };
+        let main_branch = crate::git_utils::remote_head_ref_bounded(&wt, "origin", DEFAULT_TIMEOUT)
+            .map_or_else(
+                || "main".to_string(),
+                |full| full.replace("refs/remotes/origin/", "").trim().to_string(),
+            );
 
         let ahead_range = format!("origin/{main_branch}..HEAD");
         let r = run_git(&wt, &["rev-list", "--count", &ahead_range]);
@@ -2384,6 +2380,56 @@ mod tests {
     #[test]
     fn a_pushed_branch_with_real_commits_is_adoptable() {
         let dir = repo_with_pushed_branch(&["src.rs"]);
+        assert!(pushed_branch_is_adoptable(dir.path()));
+    }
+
+    /// `origin/HEAD` pointing at a remote-tracking ref that does not exist
+    /// (#16490). `symbolic-ref` still answers `refs/remotes/origin/trunk`, but
+    /// git cannot resolve it as one end of a range, so recovery must keep the
+    /// revision-resolving lookup and fall back to the real `origin/main`.
+    #[test]
+    fn a_dangling_origin_head_falls_back_to_origin_main_for_recovery() {
+        let dir = repo_with_pushed_branch(&["src.rs"]);
+        git(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        // The probe a symbolic-ref based resolver would use sees the dangling name…
+        assert_eq!(
+            crate::git_utils::remote_head_ref(dir.path(), "origin").as_deref(),
+            Some("refs/remotes/origin/trunk")
+        );
+        // …but recovery's base must be the usable one.
+        assert_eq!(resolve_default_branch(dir.path()), "origin/main");
+        assert!(pushed_branch_is_adoptable(dir.path()));
+    }
+
+    /// A valid non-main `origin/HEAD` is honored, so an unconditional
+    /// `origin/main` fallback would fail here.
+    #[test]
+    fn a_valid_non_main_origin_head_is_the_recovery_base() {
+        let dir = repo_with_pushed_branch(&["src.rs"]);
+        git(
+            dir.path(),
+            &[
+                "update-ref",
+                "refs/remotes/origin/trunk",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        assert_eq!(resolve_default_branch(dir.path()), "origin/trunk");
         assert!(pushed_branch_is_adoptable(dir.path()));
     }
 
