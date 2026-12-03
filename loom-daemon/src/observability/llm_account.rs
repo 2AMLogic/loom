@@ -13,6 +13,10 @@
 //! Codex also keeps [`CODEX_KEY`], #15291's original key, as a transition
 //! alias carrying the identical value.
 //!
+//! [`POOL_KEY`] (#16598) is narrower: the API-key pool's own selection, which
+//! a subscription launch never carries, so a provider-exhausted attempt can
+//! be counted per API account.
+//!
 //! The seat is the account **resolved for the child**, never the launcher's
 //! own environment: a name the launcher merely inherited may name a seat the
 //! pool is about to refuse. Most launches resolve before their spans open (the
@@ -33,6 +37,14 @@ pub const KEY: &str = "llm.account";
 /// #15291's original Codex-only key, kept beside [`KEY`] on Codex spans with
 /// the same value while consumers move over.
 pub const CODEX_KEY: &str = "loom.codex.account";
+/// `loom.pool.key` (#16598): the label of the API-key pool account a launch
+/// selected. [`KEY`] names whichever seat the launch resolved — a Claude or
+/// Codex subscription seat included — so it cannot group provider-exhausted
+/// attempts by API account; this key names the API-key pool's selection
+/// alone, and is absent for every other credential source. The launcher
+/// stamps it on the `loom.runtime.run` span; the journal copies it onto the
+/// `loom.role_attempt` above at the close (`trace::journal::role_model`).
+pub const POOL_KEY: &str = "loom.pool.key";
 
 /// The seat for a launch, when `account` is a valid name.
 #[must_use]
@@ -50,6 +62,14 @@ pub fn stamp(attributes: &mut TraceAttributes, runtime: &str, account: Option<&s
         if runtime == "codex" {
             attributes.insert(CODEX_KEY.into(), name);
         }
+    }
+}
+
+/// Stamp [`POOL_KEY`] on a launch's attributes: the API-key pool label the
+/// launch selected, and nothing else. No-op for an invalid or empty name.
+pub fn stamp_pool_key(attributes: &mut TraceAttributes, account: Option<&str>) {
+    if let Some(label) = seat(account) {
+        attributes.insert(POOL_KEY.into(), label);
     }
 }
 
