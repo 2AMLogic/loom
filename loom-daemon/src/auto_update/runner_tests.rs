@@ -16,6 +16,7 @@ use crate::telemetry::TelemetryRecord;
 /// inside `resolve_artifact` first.
 struct ScriptedProbe {
     artifact: ArtifactResolution,
+    rss: Option<u64>,
     fetch: RebuildOutcome,
     in_flight: usize,
     panics_left: Arc<AtomicUsize>,
@@ -28,6 +29,7 @@ impl ScriptedProbe {
     fn new(artifact: ArtifactResolution) -> Self {
         Self {
             artifact,
+            rss: None,
             fetch: RebuildOutcome::Success,
             in_flight: 0,
             panics_left: Arc::new(AtomicUsize::new(0)),
@@ -38,6 +40,10 @@ impl ScriptedProbe {
 }
 
 impl AutoUpdateProbe for ScriptedProbe {
+    fn current_rss_bytes(&self) -> Option<u64> {
+        self.rss
+    }
+
     fn resolve_artifact(&self) -> ArtifactResolution {
         let count = self.resolves.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(tx) = &self.resolve_notify {
@@ -121,6 +127,7 @@ fn tuning(interval: Duration, settle: Duration) -> TickTuning {
         settle,
         defer_deadline: Duration::from_secs(3600),
         chase_enabled: true,
+        restart_above_rss_bytes: None,
         freshness: crate::auto_update::freshness::Thresholds::default(),
     }
 }
@@ -780,5 +787,101 @@ mod host_observation {
             run_tick(&mut state(&dir), &status, &mut probe, &Trigger::default(), NOW, NOW);
         assert_eq!(summary.decision, TickDecisionKind::Skip);
         assert!(summary.observed.is_none(), "run_tick leaves the observation to the loop");
+    }
+}
+
+#[test]
+fn rss_restart_runs_without_version_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".loom");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        r#"{"autonomous":{"autoUpdate":{"enabled":false,"restartAboveRssBytes":1}}}"#,
+    )
+    .unwrap();
+    let tune = TickTuning::resolve(&read_auto_update_config(dir.path()));
+    let mut probe = ScriptedProbe::new(newer("1.1.0", "1.0.0"));
+    probe.rss = Some(2);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let trigger = Trigger {
+        armed: Mutex::default(),
+        arms: Some(tx),
+    };
+    let status = AutoUpdateStatus::new(true);
+    let summary = guarded_tick(&mut state(&dir), &status, &mut probe, &trigger, &tune, &no_store());
+    assert!(summary.roll_armed, "{}", summary.note);
+    let target = rx.try_recv().unwrap();
+    assert_eq!(target.source.as_str(), "rss_restart");
+    assert_eq!(target.to_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(probe.resolves.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rss_restart_respects_the_threshold_and_active_drains() {
+    use crate::ipc::{DrainBegin, DrainState, PauseRollStatus};
+
+    #[derive(Default)]
+    struct TestSupervisor {
+        drain: DrainState,
+        starts: AtomicUsize,
+    }
+    impl RollTrigger for TestSupervisor {
+        fn roll_in_progress(&self) -> bool {
+            self.drain.is_draining()
+        }
+
+        fn trigger_pause_roll(&self, _: &RollTarget) -> bool {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            assert!(matches!(
+                self.drain
+                    .begin_pause_roll(Duration::from_secs(60), PauseRollStatus::default()),
+                DrainBegin::Started { .. }
+            ));
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let status = AutoUpdateStatus::new(true);
+    let mut probe = ScriptedProbe::new(newer("1.1.0", "1.0.0"));
+    let mut tune = tuning(Duration::from_secs(30), NOW);
+    let supervisor = TestSupervisor::default();
+    probe.rss = Some(101);
+    assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
+    tune.restart_above_rss_bytes = Some(100);
+    for sample in [None, Some(99), Some(100)] {
+        probe.rss = sample;
+        assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
+    }
+    assert!(!supervisor.drain.is_draining());
+
+    probe.rss = Some(101);
+    assert!(
+        rss_restart_tick(&state, &status, &probe, &supervisor, &tune)
+            .unwrap()
+            .roll_armed
+    );
+    let deadline = supervisor.drain.snapshot().deadline;
+    assert!(rss_restart_tick(&state, &status, &probe, &supervisor, &tune).is_none());
+    assert_eq!(supervisor.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(supervisor.drain.snapshot().deadline, deadline);
+
+    for then_exit in [false, true] {
+        let operator = TestSupervisor::default();
+        operator
+            .drain
+            .begin(Duration::from_secs(90), true, then_exit);
+        let generation = operator.drain.generation();
+        let before = operator.drain.snapshot();
+        assert!(rss_restart_tick(&state, &status, &probe, &operator, &tune).is_none());
+        let after = operator.drain.snapshot();
+        assert_eq!(operator.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(operator.drain.generation(), generation);
+        assert_eq!(after.origin, before.origin);
+        assert_eq!(after.deadline, before.deadline);
+        assert_eq!(after.then_exit, then_exit);
+        assert!(after.force_after_timeout);
     }
 }

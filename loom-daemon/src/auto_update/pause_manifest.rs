@@ -142,6 +142,7 @@ open_enum!(
     /// What triggered the roll.
     TargetSource {
         Floor => "floor", RepoAhead => "repo_ahead", ConfigRestart => "config_restart",
+        RssRestart => "rss_restart",
         AutoUpdate => "autoupdate",
         // #11812: `loom-daemon restart --pause --then-exit`. Not a version roll:
         // the host itself is changed while the daemon is down.
