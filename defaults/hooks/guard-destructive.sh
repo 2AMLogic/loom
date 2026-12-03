@@ -108,7 +108,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo "."
 # layout, since guard-destructive-generic.sh ships alongside this dispatcher.
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/../scripts/lib/repo-root.sh" 2>/dev/null || true
-CANONICAL_ROOT="$(_find_repo_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
+CANONICAL_ROOT="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
 CANONICAL_GUARD="$CANONICAL_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
 # Vendored copy of the canonical guard, shipped by Loom for standalone repos.
 VENDORED_GUARD="$SCRIPT_DIR/guard-destructive-generic.sh"

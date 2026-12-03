@@ -1792,7 +1792,7 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     # tells a grep/rg pattern from a path. --roles-dir stays THIS install's
     # roles; --workspace is the consuming project (lib/repo-root.sh, #16397),
     # whose `.loom/roles/<role>.json` is the first candidate.
-    RTP_WORKSPACE="$(_find_repo_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
+    RTP_WORKSPACE="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
     RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$RTP_WORKSPACE" --command "$(mask_data_flag_values "$(mask_var_assigned_heredoc_bodies "$(mask_cat_heredoc_bodies "$COMMAND")")")" 2>/dev/null) || RTP_RC=$?
     if [[ "$RTP_RC" -eq 1 && "$RTP_OUT" == "BLOCKED [role-tool-policy]"* ]]; then
         deny "$RTP_OUT" "loom:role-tool-policy"

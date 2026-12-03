@@ -571,7 +571,7 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     # --roles-dir stays THIS install's roles; --workspace is the consuming
     # project (lib/repo-root.sh, #16397), whose `.loom/roles/<role>.json` is
     # the first candidate.
-    RTP_WORKSPACE="$(_find_repo_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
+    RTP_WORKSPACE="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
     for RTP_PATH in "${RTP_PATHS[@]}"; do
         RTP_RC=0
         RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$RTP_WORKSPACE" --path "$RTP_PATH" 2>/dev/null) || RTP_RC=$?

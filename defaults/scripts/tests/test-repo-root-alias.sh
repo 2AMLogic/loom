@@ -5,7 +5,7 @@
 # sourcing either defines _find_repo_root and run_loom_tool, under bash and zsh.
 #
 # Part 2 (#16397, parent #16387): _find_repo_root resolves the PROJECT root —
-# $LOOM_PROJECT_ROOT, else the main checkout of the cwd's repo — independently of where the
+# $LOOM_PROJECT_ROOT, else the cwd's git root — independently of where the
 # script (or this library) lives. It used to walk up from the script's own
 # directory looking for .git/.loom, and the shipped sites derived their root
 # from $SCRIPT_DIR (`git -C "$SCRIPT_DIR"`, `$SCRIPT_DIR/../..`). A linked
@@ -204,7 +204,7 @@ else
     STUB="$TMP/loom-daemon-stub"
     printf '#!/usr/bin/env bash\n[ "${1:-}" = command-analysis ] && exit 1\nprintf "%%s\\n" "$*" >> "%s/daemon-calls"\nexit 0\n' "$TMP" > "$STUB"
     chmod +x "$STUB"
-    recorded_workspace() { grep '^role-tool-policy check ' "$TMP/daemon-calls" | sed -n 's/.*--workspace \([^ ]*\).*/\1/p'; }
+    recorded_workspace() { grep '^role-tool-policy check ' "$TMP/daemon-calls" | sed -n 's/.*--workspace \([^ ]*\).*/\1/p' | sort -u; }
 
     for hook in guard-loom-workflow.sh guard-worktree-paths.sh; do
         payload="$TMP/bash.json"; [[ "$hook" == guard-worktree-paths.sh ]] && payload="$TMP/edit.json"
@@ -271,25 +271,43 @@ fi
 # --- edge: the cwd is inside a linked worktree --------------------------------
 git -C "$CONSUMER" worktree add -q "$TMP/wt" -b linked-layout-wt
 WT_P="$(phys "$TMP/wt")"
-# Tier 2 resolves the MAIN checkout (git common dir's parent), never the
-# worktree itself: the worktree is agent-writable, so a guard resolving its
-# replacement or toggle from it would read files the agent planted.
+# _find_repo_root keeps show-toplevel semantics: ordinary scripts act on the
+# worktree they run in. Only _find_guard_root (used by the guard hooks) resolves
+# the MAIN checkout, because a worktree is agent-writable.
 out="$(cd "$TMP/wt" && source "$CONSUMER/.loom/scripts/lib/repo-root.sh" && _find_repo_root)" \
-    && [[ "$out" == "$CONSUMER_P" ]] \
-    && pass "cwd inside a linked worktree -> the main checkout, not the worktree" \
-    || fail "worktree cwd: expected $CONSUMER_P, got '$out'"
+    && [[ "$out" == "$WT_P" ]] \
+    && pass "_find_repo_root inside a linked worktree -> that worktree's git root" \
+    || fail "worktree cwd: expected $WT_P, got '$out'"
 
-out="$(cd "$TMP/wt" && LOOM_PROJECT_ROOT="$CONSUMER" bash -c 'source "$0" && _find_repo_root' "$CONSUMER/.loom/scripts/lib/repo-root.sh")" \
-    && [[ "$out" == "$CONSUMER" ]] \
-    && pass "cwd inside a linked worktree with LOOM_PROJECT_ROOT -> the main checkout" \
-    || fail "worktree cwd with LOOM_PROJECT_ROOT: expected $CONSUMER, got '$out'"
+out="$(cd "$TMP/wt" && source "$CONSUMER/.loom/scripts/lib/repo-root.sh" && _find_guard_root)" \
+    && [[ "$out" == "$CONSUMER_P" ]] \
+    && pass "_find_guard_root inside a linked worktree -> the main checkout" \
+    || fail "guard root from worktree: expected $CONSUMER_P, got '$out'"
+
+out="$(cd "$TMP/wt" && LOOM_PROJECT_ROOT="$CONSUMER" bash -c 'source "$0" && _find_repo_root && _find_guard_root' "$CONSUMER/.loom/scripts/lib/repo-root.sh")" \
+    && [[ "$out" == "$CONSUMER"$'\n'"$CONSUMER" ]] \
+    && pass "cwd inside a linked worktree with LOOM_PROJECT_ROOT -> that root from both resolvers" \
+    || fail "worktree cwd with LOOM_PROJECT_ROOT: expected $CONSUMER x2, got '$out'"
 
 out="$(cd "$TMP/wt" && "${CLEAN_ENV[@]}" bash "$CONSUMER/.loom/scripts/check-labels-drift.sh" 2>&1)"; rc=$?
-if [[ $rc -eq 0 && "$out" == *"no defaults/ under $CONSUMER_P"* && "$out" != *"$INSTALL_P"* ]]; then
-    pass "a script run from a linked worktree resolves the main checkout, never the payload"
+if [[ $rc -eq 0 && "$out" == *"no defaults/ under $WT_P"* && "$out" != *"$INSTALL_P"* ]]; then
+    pass "a script run from a linked worktree resolves that worktree, never the payload"
 else
     fail "check-labels-drift.sh from a worktree (rc=$rc): $out"
 fi
+
+# check-labels-drift.sh must examine the WORKTREE's labels: a drifted worktree
+# fails, even though the main checkout (no defaults/) would report ok.
+mkdir -p "$TMP/wt/.github" "$TMP/wt/defaults/.github"
+printf 'name: loom:a\n  color: "000000"\n' > "$TMP/wt/.github/labels.yml"
+printf 'name: loom:b\n  color: "111111"\n' > "$TMP/wt/defaults/.github/labels.yml"
+out="$(cd "$TMP/wt" && "${CLEAN_ENV[@]}" bash "$CONSUMER/.loom/scripts/check-labels-drift.sh" 2>&1)"; rc=$?
+if [[ $rc -ne 0 && "$out" != *"nothing to check"* ]]; then
+    pass "check-labels-drift.sh in a worktree with drifted labels fails (not masked by the main checkout)"
+else
+    fail "check-labels-drift.sh missed worktree drift (rc=$rc): $out"
+fi
+rm -rf "$TMP/wt/.github" "$TMP/wt/defaults"
 
 # --- security: files planted in a linked worktree are NOT used ----------------
 # LOOM_PROJECT_ROOT unset (settings.json fallback / older consumer install).

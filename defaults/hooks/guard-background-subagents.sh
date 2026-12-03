@@ -270,7 +270,7 @@ if [[ -f "$SCRIPT_DIR/../scripts/lib/repo-root.sh" ]]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/../scripts/lib/repo-root.sh" 2>/dev/null || true
 fi
-MAIN_ROOT="$(_find_repo_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-.}")"
+MAIN_ROOT="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-.}")"
 
 # =============================================================================
 # Guard toggle — guards.backgroundSubagents / LOOM_GUARD_BACKGROUND_SUBAGENTS
