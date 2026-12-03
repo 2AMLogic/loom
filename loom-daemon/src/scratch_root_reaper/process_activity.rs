@@ -1,7 +1,9 @@
 //! A scratch root can be reclaimed only after a complete process check.
 //! Other worktree-cleaning callers use best-effort probes with different semantics.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 pub(super) fn pid_alive(pid: u32) -> Option<bool> {
