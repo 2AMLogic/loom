@@ -51,25 +51,61 @@ pub fn parse_confidence(body: &str) -> Result<f64, String> {
     {
         return parse_value(line);
     }
-    static PROSE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\bconfidence\b(?:\*\*)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—]+)")
-            .expect("confidence field regex")
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\*\*)?\bconfidence\b(?:\.?\*\*)?").expect("confidence label regex")
     });
     let mut error = "missing confidence".to_string();
-    for field in PROSE.captures_iter(body) {
-        let token = &field[1];
-        if token
-            .trim_end_matches([':', ',', '.'])
-            .eq_ignore_ascii_case("threshold")
-        {
-            continue;
-        }
-        match parse_value(token) {
-            Ok(value) => return Ok(value),
-            Err(reason) => error = reason,
+    for line in body.lines() {
+        for label in LABEL.find_iter(line) {
+            let Some(token) = prose_score_token(&line[..label.start()], &line[label.end()..])
+            else {
+                continue;
+            };
+            match parse_value(token) {
+                Ok(value) => return Ok(value),
+                Err(reason) => error = reason,
+            }
         }
     }
     Err(error)
+}
+
+/// Read an adjacent score in either order, unless the label describes a limit.
+fn prose_score_token<'a>(prefix: &'a str, suffix: &'a str) -> Option<&'a str> {
+    static VALUE_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[ \t]+is\b)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—]+)")
+            .expect("confidence value regex")
+    });
+    let mut words = prefix
+        .split_ascii_whitespace()
+        .rev()
+        .map(|word| word.trim_start_matches('(').trim_matches('*'));
+    let previous = words.next().unwrap_or_default();
+    let next = VALUE_AFTER
+        .captures(suffix)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str());
+    if threshold_word(previous)
+        || next
+            .is_some_and(|s| threshold_word(s.trim_end_matches([':', ',', '.']).trim_matches('*')))
+    {
+        return None;
+    }
+    // Only look left for a bare label or prose continuation ("0.97 confidence
+    // against ..."). An explicit value on the right belongs to the label.
+    let continues_prose = next.is_none_or(|word| {
+        word.starts_with(char::is_alphabetic) && suffix.trim_start().starts_with(word)
+    });
+    if continues_prose && previous.parse::<f64>().is_ok() {
+        return (!words.next().is_some_and(threshold_word)).then_some(previous);
+    }
+    next
+}
+
+fn threshold_word(word: &str) -> bool {
+    ["minimum", "min", "required", "threshold"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
 }
 
 fn parse_value(field: &str) -> Result<f64, String> {
@@ -189,17 +225,39 @@ mod tests {
             "Confidence 0.97 against the 0.90 threshold.",
             "Threshold 0.90 — confidence: 0.97.",
             "**Confidence** — 0.97—threshold 0.90",
+            "Reviewed option 1. Confidence is 0.97.",
         ] {
             assert_eq!(parse_confidence(text), Ok(0.97), "{text}");
         }
-        assert_eq!(
-            parse_confidence("Confidence threshold: 0.90"),
-            Err("missing confidence".into())
-        );
+        for text in [
+            "Confidence threshold: 0.90",
+            "(minimum confidence: 0.90)",
+            "Required 0.90 confidence",
+            "0.90 confidence is required.",
+        ] {
+            assert_eq!(parse_confidence(text), Err("missing confidence".into()), "{text}");
+        }
         for token in ["unknown", "NaN", "-0.2", "1.3", "0.97oops", "0.9.7"] {
             assert!(
                 parse_confidence(&format!("Confidence {token} against threshold 0.90")).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn confidence_from_november_release_records() {
+        for (text, score) in [
+            // sky130-ldo#710, loom-ui#6962, gf180-gate-driver#564, klayout-tools#7851
+            ("My confidence is 0.96 against the 0.90 threshold.", 0.96),
+            ("- **Confidence** is 0.99 against the effective 0.9 threshold.", 0.99),
+            ("I assessed review depth at 0.97 confidence against the 0.90 threshold.", 0.97),
+            (
+                "- **Confidence.** 0.97 against the repository's effective 0.90 threshold.",
+                0.97,
+            ),
+        ] {
+            let record = format!("{MERGE_RISK_SELF_RELEASE_MARKER}\n{text}");
+            assert_eq!(recorded_confidence(&[record]), Ok(Some(score)), "{text}");
         }
     }
 

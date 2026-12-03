@@ -128,6 +128,8 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
         (169, "OWNER", "Confidence — 1.3 (threshold 0.90)"),
         (170, "OWNER", "Confidence — 0.93 (threshold 0.90)"),
         (171, "NONE", "Confidence 0.99"),
+        (172, "OWNER", "Minimum confidence: 0.90."),
+        (173, "OWNER", "Required confidence: 0.90. Actual confidence: 0.97."),
     ];
     let mut merged = Vec::new();
     let mut comments = json!({});
@@ -159,8 +161,10 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
         "PR #170 confidence=0.93",
         "PR #168 omitted: missing confidence",
         "PR #169 omitted: confidence 1.3 is outside [0,1]",
+        "PR #172 omitted: missing confidence",
+        "PR #173 confidence=0.97",
         "[0.90,0.95) 1 0 100%",
-        "[0.95,1.00] 1 0 100%",
+        "[0.95,1.00] 2 0 100%",
     ] {
         assert!(report.contains(expected), "{report}");
     }
