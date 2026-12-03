@@ -277,7 +277,6 @@ pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;
 pub mod health;
-pub mod health_monitor;
 pub mod hooks_home;
 pub mod host_affinity;
 pub mod host_identity;
