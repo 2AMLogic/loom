@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 
 use super::{
     gh_config_dir_for_owner_slug, gh_config_dir_for_root, github_app_gh_config_dir_for_owner,
-    nwo_from_git_remote, owner_of_nwo, plan_cross_owner_credentials, publish_outcome,
-    register_owner_gh_config_dir, register_owner_refresh_source, register_root_gh_config_dir,
-    unregister_owner_gh_config_dir, CrossOwnerCredentialPlan, GithubAppMinter, GithubAppOutcome,
-    RealGithubAppMinter,
+    normalize_registry_key, nwo_from_git_remote, owner_of_nwo, plan_cross_owner_credentials,
+    publish_outcome, register_owner_gh_config_dir, register_owner_refresh_source,
+    register_root_gh_config_dir, unregister_owner_gh_config_dir, CrossOwnerCredentialPlan,
+    GithubAppMinter, GithubAppOutcome, RealGithubAppMinter,
 };
 
 /// What one establishment pass did.
@@ -390,6 +390,67 @@ fn invalidate_write_scope(dirs: &[Option<PathBuf>]) {
         installation::forget(&installation::Credential::writer(dir.clone()));
         probe::expire_credential(dir.as_deref(), &probe::CacheScope::GitHub);
     }
+}
+
+/// Bind a registered root that no establishment plan covered to its owner's
+/// registered writer, the first time the daemon needs it (#13306).
+///
+/// A workspace registered while the daemon runs — over IPC
+/// (`RegisterWorkspace`), by the roster pass, or through a registry file
+/// another process wrote — is saved to `WorkspaceRegistry` alone: the pass
+/// that binds every other root to its owner's writer ran at startup and
+/// never sees it. Left alone the root fell through to the process
+/// credential, the workspace-root owner's writer, and its dispatch was
+/// refused "not in this App installation" until a restart — the 2026-11-05
+/// fleet incident, where a 2AMLogic repository was asked of the rjwalters
+/// installation.
+///
+/// `root` is resolved from its own `origin`, so only the writer registered
+/// for *that* owner can be bound, never another owner's, and only a
+/// registered workspace root is resolved at all. It is then registered and
+/// the write-scope answers cached under the process credential are expired,
+/// as [`register_plan`] does for a planned root, so the dispatch probe and
+/// every write it authorizes carry one installation. The binding is recorded
+/// for the owner-drift watch, so a later re-point of the root's `origin` is
+/// cured like a startup-bound root's. An owner with no registered writer
+/// binds nothing: the root stays on the process credential and is refused,
+/// as before — this reuses a writer, it never mints one.
+pub fn bind_root_to_owner_credential(root: &Path) -> Option<PathBuf> {
+    let key = normalize_registry_key(root);
+    if !is_registered_workspace_root(&key) {
+        return None;
+    }
+    let owner_repo = nwo_from_git_remote(root)?;
+    let owner_dir = gh_config_dir_for_owner_slug(&owner_repo)?;
+    let before = super::owner_root_config_registry()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    if before.as_deref() == Some(owner_dir.as_path()) {
+        return Some(owner_dir);
+    }
+    register_root_gh_config_dir(root, &owner_dir);
+    invalidate_write_scope(&[before, Some(owner_dir.clone())]);
+    super::remember_lookup_bound_root(&key, &owner_repo);
+    log::info!(
+        "credential_preflight: bound {} ({owner_repo}) to its owner's registered writer at {} — \
+         a workspace registered after startup, resolved at first use — #13306",
+        root.display(),
+        owner_dir.display()
+    );
+    Some(owner_dir)
+}
+
+/// Whether the machine workspace registry names `key` (a canonical root,
+/// like the registry keys here): only such a root is resolved at lookup time
+/// (#13306). The owner-drift watch re-resolves a registered root whose
+/// `origin` moves ([`super::owner_drift`]); nothing maintains any other path.
+fn is_registered_workspace_root(key: &Path) -> bool {
+    crate::workspace_registry::WorkspaceRegistry::load_default()
+        .map(|registry| registry.roots())
+        .unwrap_or_default()
+        .iter()
+        .any(|root| root == key)
 }
 
 /// Longest gap between retries, in primary refresh ticks (12 × ~5 min ≈ 1 h).
