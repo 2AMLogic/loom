@@ -39,9 +39,7 @@ pub(super) fn env_or_config_bool(
 /// must decide. Read on its own by a resolver that can then answer without
 /// touching the config tiers at all.
 pub(super) fn env_bool_override(env_key: &str) -> Option<bool> {
-    std::env::var(env_key)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    crate::env_flag::env_flag(env_key)
 }
 
 /// A strictly-positive `u64` brake knob (a duration in seconds) resolved

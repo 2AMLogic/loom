@@ -406,6 +406,8 @@ Dispatch up to `min(resolved-wave-size, surviving-candidates-in-wave-needing-bui
 
 **Tell each Builder the claim is the sweep's (#11863).** Every brief starts `/loom:builder N` and includes, verbatim: `This /loom:sweep pre-flighted #N and holds its claim and lease.` Otherwise its gate reads this sweep's Step 1b lease as `LEASE_ALREADY_HELD` and refuses (a Task cannot get `LOOM_SWEEP_CLAIM_OWNED`, #3719; `worker run --role builder` sets it).
 
+For each attended Builder Task, include the literal co-author line from “Commit attribution for attended Builder and Doctor Tasks” in the Execution Model.
+
 Each builder is responsible for:
 
 - Claiming its issue (`loom:issue` → `loom:building`).
@@ -703,6 +705,7 @@ If Judge requests changes on PR `#X` mid-wave, **or `CHECKPOINT_PHASE == "judge-
 - **In-session sweep (#13222):** before the first Doctor dispatch for `#X`, release the closing issue's lease (`loom-daemon lease release N`) — the Builder has opened the PR, and a live `loom:lease` on the closing issue otherwise makes the Doctor stand down with `PEER_ACTIVE`. Dispatch the Doctor with `LOOM_DOCTOR_PUSH_WINDOW_MINUTES=0`: every role pushes as the operator's one GitHub login, so the Builder's own recent push would otherwise count as another actor (15-minute wait).
 - **If a previous Doctor attempt for `#X` died mid-flight without writing a fresh `doctor-done` checkpoint** (rate limit, crash), re-verify forge state (pushed commit? already re-labeled `loom:review-requested`?) and complete only the missing steps rather than dispatching a fresh Doctor that would duplicate the pushed fix — see "Mid-phase-death recovery" above.
 - **Model escalation (#3481)**: this Doctor is dispatched because of a Judge rejection, so resolve its model per "Model escalation on Judge rejection" in the Execution Model — pass `ladder[min(attempt - 1, len - 1)]` from `sweep.escalation` (cycle 1 → `ladder[1]`) via the Task tool's `model` parameter, **unless** a tier-1/tier-2 pin applies (pins win) or escalation is disabled (`[]`/`false`). Run a pinned ID through `resolve-model.sh --task-alias` (#4282). **A Doctor dispatched from a resumed `judge-rejected` checkpoint resolves this identically** — read `attempt` from the checkpoint (`sweep-checkpoint.sh attempt N`); an absent `attempt` field means this is the first cycle, equivalent to attempt 2 (same convention as every other checkpoint reader in this doc).
+- Include this attended Doctor Task's literal co-author line from “Commit attribution for attended Builder and Doctor Tasks” in the Execution Model.
 - **GLM Doctor rejections (#11359)**: when a GLM tap can serve Doctor, run the record/route steps of `sweep-doctor-glm-escalation.md` (`sweep-checkpoint.sh doctor-*`) around each Doctor; `route=claude` replaces the role preference for that dispatch only, and K never extends the cap.
 - Doctor addresses the judge's feedback, commits the fixes, and pushes.
 - **On successful Doctor completion**, write the `doctor-done` checkpoint for the issue (carrying the PR number, the attempt counter, and the model the Doctor actually ran on — escalated or pinned, #3482) **before** re-invoking Judge:
