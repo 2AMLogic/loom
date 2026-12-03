@@ -256,6 +256,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // gh_lifecycle.rs`) filters through `TrustPolicy::for_root` before
         // `extract_latest_verdict_sha` sees a body.
         ("forge_merge_queue/lifecycle_tests.rs", "test fixture"),
+        // #16590: fixture only. Builds a canned verdict-marker body per trusted
+        // issuer to prove the grant and verdict readers follow the target
+        // checkout's comment policy; it reads no forge comments itself.
+        ("forge_merge_queue/authz_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
