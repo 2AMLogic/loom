@@ -142,7 +142,8 @@ pub fn list_issues_only_cached_as(
     list_issues_cached_as(caller, gh_bin, cwd, repo_override, label, state).map(issues_only)
 }
 
-/// List open/closed issues carrying `label`, via the ETag cache.
+/// List open/closed issues carrying `label`, via the ETag cache, with every
+/// forge call recorded against `caller` in [`crate::forge_call_stats`] (#9251).
 ///
 /// - `cwd`: the workspace root `gh` resolves `{owner}/{repo}` placeholders
 ///   from (its `git remote`). `None` uses the daemon's own cwd.
@@ -152,20 +153,7 @@ pub fn list_issues_only_cached_as(
 /// - `state`: `"open"`, `"closed"`, or `"all"` (REST accepts all three).
 ///
 /// Errors carry the `gh` stderr tail so [`crate::rate_limit_breaker`]'s
-/// classifier sees rate-limit text unchanged. Calls are attributed to the
-/// generic `forge_listing` caller; daemon loops use [`list_issues_cached_as`].
-pub fn list_issues_cached(
-    gh_bin: &Path,
-    cwd: Option<&Path>,
-    repo_override: Option<&str>,
-    label: &str,
-    state: &str,
-) -> Result<Vec<RestIssue>> {
-    list_issues_cached_as("forge_listing", gh_bin, cwd, repo_override, label, state)
-}
-
-/// [`list_issues_cached`], with every forge call recorded against `caller` in
-/// [`crate::forge_call_stats`] (#9251).
+/// classifier sees rate-limit text unchanged.
 pub fn list_issues_cached_as(
     caller: &'static str,
     gh_bin: &Path,
@@ -653,7 +641,7 @@ impl ListedPage {
 }
 
 /// One unconditional attempt at the ETag-cached REST listing — the pre-#6171
-/// body of [`list_issues_cached`], split out so the public function can retry
+/// body of [`list_issues_cached_as`], split out so the public function can retry
 /// it exactly once after a forced credential refresh.
 ///
 /// Keyed by resolved identity ([`store::daemon_cache_key`], #9252) and backed
@@ -1071,9 +1059,10 @@ pub struct CachedListing {
 
 /// List issues carrying `label` (comma-joined AND when multiple) in `state`,
 /// via the **disk-persistent** ETag cache — the agent-facing analogue of
-/// [`list_issues_cached`].
+/// [`list_issues_cached_as`], with every forge call recorded against `caller`
+/// in [`crate::forge_call_stats`] (#9251).
 ///
-/// Semantics match [`list_issues_cached`] (conditional `GET`, `304` served
+/// Semantics match [`list_issues_cached_as`] (conditional `GET`, `304` served
 /// free, `200` re-cached) but the ETag/body survive process exit, so the
 /// second short-lived CLI process on a host pays zero rate-limit cost when the
 /// queue is unchanged. Returns [`CachedListing`] so the caller can decline on a
@@ -1095,18 +1084,6 @@ pub struct CachedListing {
 /// immediate re-fetch confirms (e.g. an issue was genuinely un-labeled or
 /// closed between reads) still goes through normally — this only filters a
 /// single-request disagreement, it never blocks a corroborated change.
-pub fn list_issues_cached_persistent(
-    gh_bin: &Path,
-    cwd: Option<&Path>,
-    repo_override: Option<&str>,
-    label: &str,
-    state: &str,
-) -> Result<CachedListing> {
-    list_issues_cached_persistent_as("persistent_listing", gh_bin, cwd, repo_override, label, state)
-}
-
-/// [`list_issues_cached_persistent`], with every forge call recorded against
-/// `caller` in [`crate::forge_call_stats`] (#9251).
 pub fn list_issues_cached_persistent_as(
     caller: &'static str,
     gh_bin: &Path,
