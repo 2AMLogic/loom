@@ -45,29 +45,27 @@ pub fn recorded_confidence(trusted: &[String]) -> Result<Option<f64>, String> {
 /// Prefer the canonical bullet when present. In prose, read the value next to
 /// "confidence" so a threshold elsewhere in the sentence cannot supply it.
 pub fn parse_confidence(body: &str) -> Result<f64, String> {
-    if let Some(line) = body
-        .lines()
-        .find_map(|l| l.trim_start().strip_prefix("- **Confidence**:"))
-    {
-        return parse_value(line);
-    }
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:\*\*)?\bconfidence\b(?:\.?\*\*)?").expect("confidence label regex")
     });
-    let mut error = "missing confidence".to_string();
+    let mut prose = Err("missing confidence".to_string());
     for line in body.lines() {
         for label in LABEL.find_iter(line) {
             let Some(token) = prose_score_token(&line[..label.start()], &line[label.end()..])
             else {
                 continue;
             };
-            match parse_value(token) {
-                Ok(value) => return Ok(value),
-                Err(reason) => error = reason,
+            if line[..label.start()].trim() == "-"
+                && line[label.start()..].starts_with("**Confidence**:")
+            {
+                return parse_value(token);
+            }
+            if prose.is_err() {
+                prose = parse_value(token);
             }
         }
     }
-    Err(error)
+    prose
 }
 
 /// Read an adjacent score in either order, unless the label describes a limit.
@@ -76,36 +74,49 @@ fn prose_score_token<'a>(prefix: &'a str, suffix: &'a str) -> Option<&'a str> {
         Regex::new(r"(?i)^(?:[ \t]+is\b)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—]+)")
             .expect("confidence value regex")
     });
-    let mut words = prefix
-        .split_ascii_whitespace()
-        .rev()
-        .map(|word| word.trim_start_matches('(').trim_matches('*'));
-    let previous = words.next().unwrap_or_default();
-    let next = VALUE_AFTER
-        .captures(suffix)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str());
-    if threshold_word(previous)
-        || next
-            .is_some_and(|s| threshold_word(s.trim_end_matches([':', ',', '.']).trim_matches('*')))
+    static LIMIT_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:minimum|min|required|threshold)\b[* \t:=—]*(?:(?:is|of)\b[ \t]*)?$")
+            .expect("preceding threshold qualifier regex")
+    });
+    static LIMIT_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:(?:is|was)[ \t]+)?(?:the[ \t]+)?\**(?:minimum|min|required|threshold)\b",
+        )
+        .expect("following threshold qualifier regex")
+    });
+    if LIMIT_BEFORE.is_match(prefix)
+        || LIMIT_AFTER.is_match(suffix.trim_start_matches([' ', '\t', ':', '=', '—']))
     {
         return None;
     }
-    // Only look left for a bare label or prose continuation ("0.97 confidence
-    // against ..."). An explicit value on the right belongs to the label.
-    let continues_prose = next.is_none_or(|word| {
-        word.starts_with(char::is_alphabetic) && suffix.trim_start().starts_with(word)
-    });
-    if continues_prose && previous.parse::<f64>().is_ok() {
-        return (!words.next().is_some_and(threshold_word)).then_some(previous);
+    if let Some(value) = VALUE_AFTER.captures(suffix).and_then(|c| c.get(1)) {
+        let word = value.as_str();
+        let explicit = !suffix[..value.start()].trim().is_empty();
+        // Without a separator or "is", an ordinary word ("confidence was
+        // not recorded", "0.97 confidence against ...") is prose.
+        let token = word.trim_end_matches([',', ';', '.']).trim_matches('*');
+        if explicit || !token.starts_with(char::is_alphabetic) || token.parse::<f64>().is_ok() {
+            // A comma or sentence boundary can introduce a separate limit,
+            // as in "confidence 0.98, threshold 0.90".
+            let rest = &suffix[value.end()..];
+            if !word.ends_with([',', ';', '.'])
+                && rest.starts_with(char::is_whitespace)
+                && LIMIT_AFTER.is_match(rest.trim_start())
+            {
+                return None;
+            }
+            return Some(word);
+        }
     }
-    next
-}
 
-fn threshold_word(word: &str) -> bool {
-    ["minimum", "min", "required", "threshold"]
-        .iter()
-        .any(|w| word.eq_ignore_ascii_case(w))
+    let prefix = prefix.trim_end();
+    let (before, word) = prefix
+        .rsplit_once(char::is_whitespace)
+        .unwrap_or(("", prefix));
+    let score = word.trim_start_matches('(').trim_matches('*');
+    // A trailing period ends a sentence or a Markdown list marker ("1.").
+    (!score.ends_with('.') && score.parse::<f64>().is_ok() && !LIMIT_BEFORE.is_match(before))
+        .then_some(score)
 }
 
 fn parse_value(field: &str) -> Result<f64, String> {
@@ -226,6 +237,11 @@ mod tests {
             "Threshold 0.90 — confidence: 0.97.",
             "**Confidence** — 0.97—threshold 0.90",
             "Reviewed option 1. Confidence is 0.97.",
+            "1. Confidence: 0.97.",
+            "Confidence 0.97, threshold 0.90.",
+            "Threshold: **0.90** confidence. Actual confidence: 0.97.",
+            "- **Confidence**: 0.90 minimum. Actual confidence: 0.97.",
+            "Confidence 0.91 in prose.\n- **Confidence**: 0.97 (threshold 0.90)",
         ] {
             assert_eq!(parse_confidence(text), Ok(0.97), "{text}");
         }
@@ -234,6 +250,13 @@ mod tests {
             "(minimum confidence: 0.90)",
             "Required 0.90 confidence",
             "0.90 confidence is required.",
+            "Threshold: 0.90 confidence.",
+            "The threshold is 0.90 confidence.",
+            "Confidence: 0.90 minimum.",
+            "Confidence 0.90 was the minimum.",
+            "- **Confidence**: threshold 0.90.",
+            "1. Confidence was not recorded.",
+            "2) **Confidence** was not recorded.",
         ] {
             assert_eq!(parse_confidence(text), Err("missing confidence".into()), "{text}");
         }
