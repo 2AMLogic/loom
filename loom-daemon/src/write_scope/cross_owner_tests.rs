@@ -186,6 +186,27 @@ impl TwoOwners {
         .unwrap();
     }
 
+    /// Verify both the installation probed by the first dispatch and the
+    /// credential a subsequent write from the same checkout carries.
+    fn assert_dispatch_uses_b_writer(&self, root: &Path) {
+        assert!(gate_root_with(root, &default_gh(), "dispatch"), "{}", root.display());
+        let calls = self.calls();
+        let b = Self::dir(&self.b_cfg);
+        assert!(
+            calls
+                .iter()
+                .any(|(_, argv)| argv.contains("installation/repositories")),
+            "expected an installation probe: {calls:?}"
+        );
+        assert!(calls.iter().all(|(dir, _)| dir == &b), "expected only B's writer: {calls:?}");
+
+        let mut cmd = std::process::Command::new("true");
+        crate::credential_preflight::apply_gh_config_for_root(&mut cmd, root);
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "GH_CONFIG_DIR" && v == Some(self.b_cfg.as_os_str())));
+    }
+
     /// `(GH_CONFIG_DIR, argv)` of every `gh` call so far.
     fn calls(&self) -> Vec<(String, String)> {
         std::fs::read_to_string(&self.log)
@@ -218,7 +239,7 @@ impl Drop for TwoOwners {
 // `write_scope_cache` group outside, because `TwoOwners` sets the
 // process-global `LOOM_WRITE_SCOPE_CACHE_DIR` every writer in that group
 // shares, and the default key inside, because the gate reads `LOOM_REPO` /
-// `GH_REPO`, whose writers hold it. The five wrappers below nest the same
+// `GH_REPO`, whose writers hold it. The other TwoOwners tests nest the same
 // two keys for the same reasons.
 #[serial_test::serial(write_scope_cache)]
 fn the_ladder_write_on_a_cross_owner_repo_runs_and_is_vetted_under_the_item_owners_writer() {
@@ -433,35 +454,7 @@ fn a_workspace_registered_at_runtime_is_gated_under_its_owners_writer_at_first_u
         let late = h.checkout("late", &late_repo, true);
         h.register_at_runtime(&late, via_ipc);
 
-        assert!(
-            gate_root_with(&late, &default_gh(), "dispatch"),
-            "via_ipc={via_ipc}: the first dispatch gate admits it, with no restart"
-        );
-
-        let calls = h.calls();
-        let (a, b) = (TwoOwners::dir(&h.a_cfg), TwoOwners::dir(&h.b_cfg));
-        assert!(
-            calls
-                .iter()
-                .any(|(dir, argv)| dir == &b && argv.contains("installation/repositories")),
-            "probed under B's writer: {calls:?}"
-        );
-        assert!(
-            calls.iter().all(|(dir, _)| dir == &b),
-            "A's writer ({a}) was never asked: {calls:?}"
-        );
-        // The write the gate admitted carries the installation its probe used.
-        assert_eq!(
-            crate::credential_preflight::gh_config_dir_for_root(&late),
-            Some(h.b_cfg.clone())
-        );
-        let mut cmd = std::process::Command::new("true");
-        crate::credential_preflight::apply_gh_config_for_root(&mut cmd, &late);
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == "GH_CONFIG_DIR" && v == Some(h.b_cfg.as_os_str())),
-            "a write from the new root carries B's writer"
-        );
+        h.assert_dispatch_uses_b_writer(&late);
     }
 }
 
@@ -542,8 +535,7 @@ fn a_root_refused_before_its_owner_had_a_writer_is_admitted_once_it_has_one() {
 fn a_root_refused_before_its_owner_had_a_writer_is_admitted_once_it_has_one_body() {
     let late_repo = format!("{OWNER_B}/late-{}", unique());
     let h = TwoOwners::build(false, true, vec![late_repo.clone()]);
-    // B's writer is not registered yet; another owner's is, so a lookup has
-    // something to resolve against and remembers its answer.
+    // Keep another writer registered on both sides of B's registration.
     crate::credential_preflight::clear_owner_root_registry();
     let d_cfg = h.tmp.join("gh-config-by-owner/xowner-d");
     std::fs::create_dir_all(&d_cfg).unwrap();
@@ -605,6 +597,11 @@ fn the_probe_reads_stay_on_the_gated_writes_credential() {
 #[test]
 #[serial_test::serial(write_scope_cache)]
 fn a_lookup_before_registration_does_not_pin_the_root_to_the_process_credential() {
+    a_lookup_before_registration_does_not_pin_the_root_to_the_process_credential_body();
+}
+
+#[serial_test::serial]
+fn a_lookup_before_registration_does_not_pin_the_root_to_the_process_credential_body() {
     let late_repo = format!("{OWNER_B}/late-{}", unique());
     let h = TwoOwners::build(true, true, vec![late_repo.clone()]);
     let late = h.checkout("late", &late_repo, true);
@@ -621,6 +618,11 @@ fn a_lookup_before_registration_does_not_pin_the_root_to_the_process_credential(
 #[test]
 #[serial_test::serial(write_scope_cache)]
 fn an_origin_spelling_the_owner_in_another_case_finds_its_writer() {
+    an_origin_spelling_the_owner_in_another_case_finds_its_writer_body();
+}
+
+#[serial_test::serial]
+fn an_origin_spelling_the_owner_in_another_case_finds_its_writer_body() {
     let late_repo = format!("{}/late-{}", OWNER_B.to_uppercase(), unique());
     let h = TwoOwners::build(true, true, Vec::new());
     let late = h.checkout("late", &late_repo, true);
@@ -638,6 +640,11 @@ fn an_origin_spelling_the_owner_in_another_case_finds_its_writer() {
 #[test]
 #[serial_test::serial(write_scope_cache)]
 fn a_binding_is_revalidated_when_the_workspace_is_replaced() {
+    a_binding_is_revalidated_when_the_workspace_is_replaced_body();
+}
+
+#[serial_test::serial]
+fn a_binding_is_revalidated_when_the_workspace_is_replaced_body() {
     use crate::workspace_registry::WorkspaceRegistry;
     let c_repo = format!("{OWNER_C}/rc-{}", unique());
     let h = TwoOwners::build(true, true, Vec::new());
@@ -678,6 +685,11 @@ fn a_binding_is_revalidated_when_the_workspace_is_replaced() {
 #[test]
 #[serial_test::serial(write_scope_cache)]
 fn a_bind_after_the_writer_was_evicted_binds_nothing() {
+    a_bind_after_the_writer_was_evicted_binds_nothing_body();
+}
+
+#[serial_test::serial]
+fn a_bind_after_the_writer_was_evicted_binds_nothing_body() {
     let h = TwoOwners::build(true, true, Vec::new());
     let late = h.checkout("late", &format!("{OWNER_B}/late-{}", unique()), true);
     crate::credential_preflight::unregister_owner_gh_config_dir(&h.b_cfg);
@@ -687,4 +699,71 @@ fn a_bind_after_the_writer_was_evicted_binds_nothing() {
     )
     .is_none());
     assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&late), None);
+}
+
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn first_dispatch_after_reregistering_a_process_owned_path_uses_the_new_owner() {
+    first_dispatch_after_reregistering_a_process_owned_path_uses_the_new_owner_body();
+}
+
+#[serial_test::serial]
+fn first_dispatch_after_reregistering_a_process_owned_path_uses_the_new_owner_body() {
+    use crate::workspace_registry::WorkspaceRegistry;
+
+    let repo = format!("{OWNER_B}/new-{}", unique());
+    let h = TwoOwners::build(true, true, vec![repo.clone()]);
+    // This checkout is managed through the registry alone.
+    let root = h.checkout("reused", "owner-a/old", false);
+    h.register_at_runtime(&root, false);
+    assert_eq!(crate::credential_preflight::gh_config_dir_for_root(&root), None);
+
+    // The old registration may already have gone through dispatch, caching
+    // its target remotes as well as looking up its writer.
+    assert!(!gate_root_with(&root, &default_gh(), "dispatch"));
+    let prior_calls = h.calls();
+    assert!(!prior_calls.is_empty());
+    assert!(prior_calls
+        .iter()
+        .all(|(dir, _)| dir == &TwoOwners::dir(&h.a_cfg)));
+    std::fs::write(&h.log, "").unwrap();
+
+    let mut registry = WorkspaceRegistry::load(&h.registry).unwrap();
+    assert!(registry.remove(&root));
+    registry.save(&h.registry).unwrap();
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://github.com/{repo}.git"),
+        ],
+    );
+    h.register_at_runtime(&root, false);
+
+    h.assert_dispatch_uses_b_writer(&root);
+}
+
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn dispatch_uses_the_replacement_writer_for_an_already_bound_root() {
+    dispatch_uses_the_replacement_writer_for_an_already_bound_root_body();
+}
+
+#[serial_test::serial]
+fn dispatch_uses_the_replacement_writer_for_an_already_bound_root_body() {
+    use crate::credential_preflight::{gh_config_dir_for_root, register_owner_gh_config_dir};
+
+    let repo = format!("{OWNER_B}/new-{}", unique());
+    let h = TwoOwners::build(true, true, vec![repo.clone()]);
+    let root = h.checkout("late", &repo, true);
+    h.register_at_runtime(&root, true);
+    let old_writer = h.tmp.join("old-writer");
+    std::fs::create_dir(&old_writer).unwrap();
+    register_owner_gh_config_dir(OWNER_B, &old_writer);
+    assert_eq!(gh_config_dir_for_root(&root), Some(old_writer));
+
+    register_owner_gh_config_dir(OWNER_B, &h.b_cfg);
+    h.assert_dispatch_uses_b_writer(&root);
 }

@@ -88,7 +88,7 @@
 //!   path unchanged; that flag is explicit follow-up work once this core
 //!   lands (#4430 scope note).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -1321,19 +1321,6 @@ fn owner_root_config_registry() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Process-global set of roots a lookup resolved to this process's own
-/// credential (#13306): their `origin` names an owner with no registered
-/// writer — the workspace-root owner's repos, or a cross-owner repo whose
-/// writer is not established. [`gh_config_dir_for_root`] answers `None` for
-/// them without reading the remote again. Every entry is dropped when an
-/// owner gains a writer ([`register_owner_gh_config_dir`]), so each root is
-/// resolved again against the new registration, and a root's entry goes with
-/// its registration ([`unregister_root_gh_config_dir`]).
-fn roots_on_process_credential() -> &'static Mutex<HashSet<PathBuf>> {
-    static ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    ROOTS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// Process-global `(root, owner/repo)` of every root bound at lookup time
 /// (#13306), each with the remote it was bound for. The owner-drift watch
 /// adopts them as its baseline ([`owner_drift::DriftWatch::adopt`]), so a
@@ -1389,9 +1376,6 @@ pub(crate) fn bind_root_to_registered_owner(
         .lock()
         .ok()?
         .insert(root.to_path_buf(), dir.clone());
-    if let Ok(mut roots) = roots_on_process_credential().lock() {
-        roots.remove(root);
-    }
     remember_lookup_bound_root(root, owner_repo);
     drop(owners);
     Some((before, dir))
@@ -1416,15 +1400,11 @@ fn normalize_registry_key(root: &Path) -> PathBuf {
 
 /// Register that `root`'s per-repo `gh`/`git` children should carry
 /// `config_dir` as their `GH_CONFIG_DIR` (#5401). Idempotent; the refresh path
-/// re-registers the same mapping harmlessly. A root remembered as having no
-/// owner writer is forgotten here (#13306): its registration now answers.
+/// re-registers the same mapping harmlessly.
 pub fn register_root_gh_config_dir(root: &Path, config_dir: &Path) {
     let key = normalize_registry_key(root);
     if let Ok(mut map) = owner_root_config_registry().lock() {
-        map.insert(key.clone(), config_dir.to_path_buf());
-    }
-    if let Ok(mut roots) = roots_on_process_credential().lock() {
-        roots.remove(&key);
+        map.insert(key, config_dir.to_path_buf());
     }
 }
 
@@ -1432,9 +1412,7 @@ pub fn register_root_gh_config_dir(root: &Path, config_dir: &Path) {
 /// inherit the process-global credential again — the owner-drift cure for a
 /// root re-pointed back at the workspace-root owner (#14223), whose stale
 /// mapping no establish pass covers (`plan_cross_owner_credentials`' filter
-/// drops root-owner repos). A no-op for an unregistered root. That the root
-/// was resolved to the process credential is forgotten too (#13306), so a
-/// later lookup resolves it from its `origin` again. The per-owner
+/// drops root-owner repos). A no-op for an unregistered root. The per-owner
 /// `GH_CONFIG_DIR` itself is left on disk: other roots may still use it, and
 /// the next mint overwrites it.
 pub fn unregister_root_gh_config_dir(root: &Path) {
@@ -1442,16 +1420,11 @@ pub fn unregister_root_gh_config_dir(root: &Path) {
     if let Ok(mut map) = owner_root_config_registry().lock() {
         map.remove(&key);
     }
-    if let Ok(mut roots) = roots_on_process_credential().lock() {
-        roots.remove(&key);
-    }
 }
 
 /// Drop every per-owner registration — the root-keyed (#5401), the
-/// owner-slug-keyed (#5431), the refresh-source (#6171) maps, the roots
-/// resolved to the process credential and the ones bound at lookup time
-/// (#13306). Used by tests to isolate the process-global registries between
-/// cases.
+/// owner-slug-keyed (#5431), the refresh-source (#6171) maps, and the roots
+/// bound at lookup time (#13306). Tests use this to isolate the registries.
 pub fn clear_owner_root_registry() {
     if let Ok(mut map) = owner_root_config_registry().lock() {
         map.clear();
@@ -1461,9 +1434,6 @@ pub fn clear_owner_root_registry() {
     }
     if let Ok(mut map) = owner_refresh_registry().lock() {
         map.clear();
-    }
-    if let Ok(mut roots) = roots_on_process_credential().lock() {
-        roots.clear();
     }
     if let Ok(mut roots) = lookup_bound_roots().lock() {
         roots.clear();
@@ -1479,11 +1449,8 @@ pub fn clear_owner_root_registry() {
 /// so nothing registered it here: on a miss it is resolved from its own
 /// `origin` and bound to its owner's registered writer, the first time the
 /// daemon needs it ([`cross_owner::bind_root_to_owner_credential`], #13306).
-/// A root confirmed to have no owner writer is remembered as resolved to the
-/// process credential, so that costs one `git remote get-url` per root, not
-/// one per call. A lookup that could not resolve the root (it is not in the
-/// registry yet, or the registry or `origin` could not be read) is not
-/// remembered and is retried.
+/// Misses are retried because the registry or origin can change outside this
+/// process and an owner can register a writer between lookups.
 #[must_use]
 pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
     let key = normalize_registry_key(root);
@@ -1496,7 +1463,7 @@ pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
         // registration it was made for: the registry is rewritten behind the
         // daemon's back, so a root removed and added again (possibly with a
         // new `origin`) is revalidated rather than returned by path alone.
-        if !cross_owner::lookup_binding_is_stale(&key) {
+        if !cross_owner::lookup_binding_is_stale(&key, &dir) {
             return Some(dir);
         }
         cross_owner::unbind_lookup_bound_root(&key);
@@ -1504,25 +1471,10 @@ pub fn gh_config_dir_for_root(root: &Path) -> Option<PathBuf> {
     let no_owner_writer = owner_slug_config_registry()
         .lock()
         .map_or(true, |owners| owners.is_empty());
-    let resolved = roots_on_process_credential()
-        .lock()
-        .map_or(true, |roots| roots.contains(&key));
-    if no_owner_writer || resolved {
+    if no_owner_writer {
         return None;
     }
-    match cross_owner::bind_root_to_owner_credential(root) {
-        cross_owner::Binding::Bound(dir) => Some(dir),
-        cross_owner::Binding::NoWriter => {
-            if let Ok(mut roots) = roots_on_process_credential().lock() {
-                roots.insert(key);
-            }
-            None
-        }
-        // Not resolved (not registered yet, or the registry/origin could not
-        // be read): answer the process credential for this call only, and
-        // look again next time.
-        cross_owner::Binding::Unresolved => None,
-    }
+    cross_owner::bind_root_to_owner_credential(&key)
 }
 
 /// Point `cmd`'s child `GH_CONFIG_DIR` at the credential scoped to `root`'s
@@ -1673,17 +1625,10 @@ fn owner_slug_config_registry() -> &'static Mutex<HashMap<String, PathBuf>> {
 /// `--repo <owner>/<repo>` flag or an `owner/repo`-in-path `gh api`, rather
 /// than a checkout-root `current_dir`) should carry `config_dir` as its
 /// `GH_CONFIG_DIR` (#5431). Idempotent; the refresh path re-registers the same
-/// mapping harmlessly. A registration that names a new directory for `owner`
-/// forgets every root remembered as having no owner writer (#13306): each is
-/// resolved again, and the ones under `owner` find the new writer.
+/// mapping harmlessly.
 pub fn register_owner_gh_config_dir(owner: &str, config_dir: &Path) {
-    let changed = owner_slug_config_registry().lock().is_ok_and(|mut map| {
-        map.insert(owner_key(owner), config_dir.to_path_buf()) != Some(config_dir.to_path_buf())
-    });
-    if changed {
-        if let Ok(mut roots) = roots_on_process_credential().lock() {
-            roots.clear();
-        }
+    if let Ok(mut map) = owner_slug_config_registry().lock() {
+        map.insert(owner_key(owner), config_dir.to_path_buf());
     }
 }
 
@@ -2619,14 +2564,16 @@ mod tests {
         clear_owner_root_registry();
     }
 
-    /// #13306: a registered root under an owner with no writer is resolved
-    /// once and remembered. An owner gaining a writer forgets every
-    /// remembered root, so each is resolved again; the same registration
-    /// again keeps them. A bound root is recorded for the drift watch, and
-    /// evicting its writer's directory unbinds it.
+    /// #13306: a registered checkout can acquire a writer when its origin
+    /// changes. Record the binding for the drift watch and drop it on eviction.
     #[test]
+    #[serial_test::serial(write_scope_cache)]
+    fn a_root_acquires_its_new_owners_writer_after_an_origin_change() {
+        a_root_acquires_its_new_owners_writer_after_an_origin_change_body();
+    }
+
     #[serial_test::serial]
-    fn a_root_without_an_owner_writer_is_remembered_until_an_owner_gains_one() {
+    fn a_root_acquires_its_new_owners_writer_after_an_origin_change_body() {
         use crate::env_test_support::EnvGuard;
         use crate::test_git_helpers::run as git;
         use crate::workspace_registry::WorkspaceRegistry;
@@ -2664,19 +2611,6 @@ mod tests {
                 "origin",
                 "https://github.com/xowner-13306/app.git",
             ],
-        );
-        assert_eq!(gh_config_dir_for_root(&root), None, "remembered, not re-read");
-        register_owner_gh_config_dir("xowner-13306", &owner_dir);
-        assert_eq!(
-            gh_config_dir_for_root(&root),
-            None,
-            "the same registration again keeps the memory"
-        );
-        register_owner_gh_config_dir("yowner", &dir.path().join("gh-config-by-owner/yowner"));
-        assert_eq!(
-            gh_config_dir_for_root(&root),
-            Some(owner_dir.clone()),
-            "resolved again, and bound"
         );
         assert_eq!(gh_config_dir_for_root(&root), Some(owner_dir.clone()));
         let key = std::fs::canonicalize(&root).unwrap();

@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 
 use super::{
     gh_config_dir_for_owner_slug, gh_config_dir_for_root, github_app_gh_config_dir_for_owner,
-    normalize_registry_key, nwo_from_git_remote, owner_of_nwo, plan_cross_owner_credentials,
-    publish_outcome, register_owner_gh_config_dir, register_owner_refresh_source,
-    register_root_gh_config_dir, unregister_owner_gh_config_dir, CrossOwnerCredentialPlan,
-    GithubAppMinter, GithubAppOutcome, RealGithubAppMinter,
+    nwo_from_git_remote, owner_of_nwo, plan_cross_owner_credentials, publish_outcome,
+    register_owner_gh_config_dir, register_owner_refresh_source, register_root_gh_config_dir,
+    unregister_owner_gh_config_dir, CrossOwnerCredentialPlan, GithubAppMinter, GithubAppOutcome,
+    RealGithubAppMinter,
 };
 
 /// What one establishment pass did.
@@ -415,17 +415,12 @@ fn invalidate_write_scope(dirs: &[Option<PathBuf>]) {
 /// cured like a startup-bound root's. An owner with no registered writer
 /// binds nothing: the root stays on the process credential and is refused,
 /// as before — this reuses a writer, it never mints one.
-pub(crate) fn bind_root_to_owner_credential(root: &Path) -> Binding {
-    let key = normalize_registry_key(root);
-    if !is_registered_workspace_root(&key) {
-        return Binding::Unresolved;
+pub(crate) fn bind_root_to_owner_credential(root: &Path) -> Option<PathBuf> {
+    if !is_registered_workspace_root(root) {
+        return None;
     }
-    let Some(owner_repo) = nwo_from_git_remote(root) else {
-        return Binding::Unresolved;
-    };
-    let Some((before, owner_dir)) = super::bind_root_to_registered_owner(&key, &owner_repo) else {
-        return Binding::NoWriter;
-    };
+    let owner_repo = nwo_from_git_remote(root)?;
+    let (before, owner_dir) = super::bind_root_to_registered_owner(root, &owner_repo)?;
     if before.as_deref() != Some(owner_dir.as_path()) {
         invalidate_write_scope(&[before, Some(owner_dir.clone())]);
         log::info!(
@@ -435,31 +430,21 @@ pub(crate) fn bind_root_to_owner_credential(root: &Path) -> Binding {
             owner_dir.display()
         );
     }
-    Binding::Bound(owner_dir)
-}
-
-/// What resolving a root at lookup time found (#13306).
-pub(crate) enum Binding {
-    /// Bound to its owner's registered writer.
-    Bound(PathBuf),
-    /// Confirmed: the root's owner has no registered writer, so it stays on
-    /// the process credential until one is registered.
-    NoWriter,
-    /// Could not be resolved (not a registered workspace yet, or the registry
-    /// or `origin` could not be read): not an answer, so not remembered.
-    Unresolved,
+    Some(owner_dir)
 }
 
 /// Whether a root bound at lookup time no longer matches the registration it
 /// was bound for: it left the workspace registry, or its `origin` now names a
-/// different owner. A root not bound at lookup time (a startup plan's, kept
-/// current by the owner-drift watch) is never stale here. An `origin` that
-/// cannot be read proves nothing and keeps the binding.
-pub(crate) fn lookup_binding_is_stale(key: &Path) -> bool {
+/// different owner, or the owner registered a different writer. Startup
+/// bindings are maintained by the owner-drift watch. An unreadable `origin`
+/// alone keeps the binding while the same writer is registered.
+pub(crate) fn lookup_binding_is_stale(key: &Path, dir: &Path) -> bool {
     let Some(bound) = super::lookup_bound_owner_repo(key) else {
         return false;
     };
-    if !is_registered_workspace_root(key) {
+    if gh_config_dir_for_owner_slug(&bound).as_deref() != Some(dir)
+        || !is_registered_workspace_root(key)
+    {
         return true;
     }
     nwo_from_git_remote(key).is_some_and(|now| {
