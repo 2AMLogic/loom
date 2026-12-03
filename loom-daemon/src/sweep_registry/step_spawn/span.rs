@@ -51,7 +51,8 @@ use crate::role_runner::RoleTickOutcome;
 use crate::step_dispatch::outcome_ledger::{self, OutcomeClass, PostState, StepOutcome};
 use crate::step_role::StepRole;
 use crate::sweep_registry::reaper::pid_identity;
-use crate::sweep_registry::{LockOwner, SweepRegistry};
+use crate::sweep_registry::resume_handle::ResumeHandle;
+use crate::sweep_registry::{LockOwner, SweepKind, SweepRegistry};
 use crate::telemetry::trace::{TraceAttributes, TraceContext};
 
 /// Why a step failed, on its `loom.sweep` close. A step whose provider
@@ -242,12 +243,36 @@ fn ledger_class(class: StepOutcomeClass) -> OutcomeClass {
 }
 
 impl SweepRegistry {
+    /// Read this launch's persisted handle while the lock is still available.
+    /// A superseding owner supplies no evidence for the previous launch.
+    pub(crate) fn session_handle(&self, sweep_id: &str, kind: &SweepKind) -> Option<ResumeHandle> {
+        let (namespace, item) = match kind {
+            SweepKind::Issue(item) => ("issue", item),
+            SweepKind::Step { item, role } => {
+                (if role.acts_on_pr() { "pr" } else { "issue" }, item)
+            }
+            SweepKind::PrSet(_) => return None,
+        };
+        let path = self
+            .config
+            .locks_dir()
+            .join(format!("{namespace}-{item}/owner.json"));
+        let owner: LockOwner = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if owner.sweep_id == sweep_id {
+            owner.resume_handle
+        } else {
+            None
+        }
+    }
+
     /// Gather launch-scoped session evidence for `sweep_id` from its own
     /// dispatch log region, its noted Claude session (or lock `resume_handle`
     /// for adopted runs / issue sweeps), and its Codex handle file (#16652).
     pub(crate) fn session_evidence(
         &self,
         sweep_id: &str,
+        log_path: Option<&Path>,
+        lock_handle: Option<&ResumeHandle>,
     ) -> lifecycle::role_session::OwnedSessionEvidence {
         let info = self.entries.get(sweep_id);
         let runtime = info
@@ -255,44 +280,22 @@ impl SweepRegistry {
             .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("unknown"))
             .map(str::to_owned);
         let log_region =
-            info.and_then(|i| outcome_ledger::read_dispatch_region(&i.log_path, sweep_id));
+            log_path.and_then(|path| outcome_ledger::read_dispatch_region(path, sweep_id));
         let noted = crate::step_dispatch::session_ledger::peek_session(
             &self.config.workspace_root,
             sweep_id,
         );
-        let lock_handle = info.and_then(|i| {
-            let (ns, item) = match i.kind {
-                crate::sweep_registry::SweepKind::Issue(n) => ("issue", n),
-                crate::sweep_registry::SweepKind::Step { item, role } => {
-                    (if role.acts_on_pr() { "pr" } else { "issue" }, item)
-                }
-                crate::sweep_registry::SweepKind::PrSet(_) => return None,
-            };
-            let owner_path = self
-                .config
-                .workspace_root
-                .join(".loom/locks")
-                .join(format!("{ns}-{item}"))
-                .join("owner.json");
-            let owner: LockOwner =
-                serde_json::from_str(&std::fs::read_to_string(owner_path).ok()?).ok()?;
-            (owner.sweep_id == sweep_id)
-                .then_some(owner.resume_handle)
-                .flatten()
-        });
         let (claude_session_id, claude_resumed) = match noted {
             Some(n) => (Some(n.session_id), n.resumed),
-            None => match lock_handle.as_ref().filter(|h| h.runtime == "claude") {
+            None => match lock_handle.filter(|h| h.runtime == "claude") {
                 Some(h) => (h.session_id.clone(), h.resume_count > 0),
                 None => (None, false),
             },
         };
         let codex_account = lock_handle
-            .as_ref()
             .filter(|h| h.runtime == "codex")
             .and_then(|h| h.account.clone());
         let codex_home = lock_handle
-            .as_ref()
             .filter(|h| h.runtime == "codex")
             .and_then(|h| h.session_store.as_deref())
             .map(std::path::PathBuf::from);
@@ -324,6 +327,7 @@ impl SweepRegistry {
         pid: Option<u32>,
         result: String,
         mut close: TraceAttributes,
+        evidence: &lifecycle::role_session::LaunchSessionEvidence<'_>,
     ) -> Option<TraceContext> {
         let result = match pid.and_then(roll_interruption::take_stopped) {
             Some(roll) => {
@@ -347,15 +351,13 @@ impl SweepRegistry {
                 .filter(|r| r.as_str() != "unknown")
                 .cloned(),
         });
-        let evidence = self.session_evidence(sweep_id);
-        let evidence_ref = evidence.as_ref();
         lifecycle::finish_execution_observing_with_evidence(
             &self.config.workspace_root,
             sweep_id,
             &result,
             close,
             observed.as_ref(),
-            Some(&evidence_ref),
+            Some(evidence),
         )
     }
 }

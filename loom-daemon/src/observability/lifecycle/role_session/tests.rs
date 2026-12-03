@@ -19,6 +19,7 @@ use crate::telemetry::trace::{
     journal::Journal, store::TraceStore, SpanName, SpanRecord, SpanStatus, TraceAttributes,
     TraceContext,
 };
+use crate::tokens_pool::opencode_db_env::OpencodeDbEnv;
 
 const CLAUDE_UUID: &str = "823a1f28-c723-4ee6-9524-1295b54dc71d";
 const CODEX_UUID: &str = "019b1234-5678-7000-8000-000000000001";
@@ -293,18 +294,19 @@ fn codex_uses_the_actual_store_when_the_adapter_names_the_home() {
 #[serial_test::serial]
 fn opencode_locates_matching_db_and_classifies_store_without_paths() {
     let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::env_test_support::EnvGuard::set("HOME", tmp.path());
     let managed_db = tmp
         .path()
-        .join("opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
+        .join(".loom/opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
     let seat_root = tmp.path().join("opencode-seats");
     let seat_db = seat_root.join("seat-beta/data/opencode/opencode.db");
-    let xdg_db = tmp.path().join("xdg/opencode/opencode.db");
+    let xdg_db = tmp.path().join(".local/share/opencode/opencode.db");
 
     seed_opencode_db(&managed_db, &[OPENCODE_ID]);
     seed_opencode_db(&seat_db, &["ses_seat_only"]);
     seed_opencode_db(&xdg_db, &["ses_xdg_only"]);
 
-    let candidates = vec![managed_db.clone(), seat_db.clone(), xdg_db.clone()];
+    let candidates = [managed_db, seat_db, xdg_db];
     assert_eq!(
         locate_opencode_session_store(OPENCODE_ID, &candidates, Some(&seat_root)).as_deref(),
         Some("opencode-db:1.18.31")
@@ -321,18 +323,50 @@ fn opencode_locates_matching_db_and_classifies_store_without_paths() {
         locate_opencode_session_store("ses_missing", &candidates, Some(&seat_root)),
         None
     );
-    // Never leaks filesystem paths.
-    for store in [
-        classify_opencode_db_path(&managed_db, Some(&seat_root)),
-        classify_opencode_db_path(&seat_db, Some(&seat_root)),
-        classify_opencode_db_path(&xdg_db, Some(&seat_root)),
-        classify_opencode_db_path(
-            Path::new("/home/u/.local/state/loom/native-tools/ws/uuid/data/opencode/opencode.db"),
-            Some(&seat_root),
+}
+
+#[test]
+#[serial_test::serial]
+fn opencode_pinned_db_requires_a_known_store_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _env = crate::env_test_support::EnvGuard::set("HOME", root)
+        .and_set(
+            crate::tokens_pool::opencode_seat::SEAT_ROOT_ENV,
+            Some(root.join("seats").as_os_str()),
+        )
+        .and_set("LOOM_NATIVE_TOOLS_DIR", Some(root.join("native").as_os_str()))
+        .and_set("XDG_DATA_HOME", Some(root.join("custom-xdg").as_os_str()));
+    let log = format!(r#"{{"type":"step_finish","sessionID":"{OPENCODE_ID}"}}"#);
+    let evidence = LaunchSessionEvidence {
+        runtime: Some("opencode"),
+        log_region: Some(&log),
+        ..Default::default()
+    };
+    for (path, store) in [
+        ("alternate/opencode-9.9.9/other.db", None),
+        ("alternate/opencode-9.9.9/xdg/data/opencode/opencode.db", None),
+        ("alternate/other.db", None),
+        ("seats/alpha/backup.db", None),
+        ("native/backup.db", None),
+        ("native/launch/data/opencode/opencode.db", None),
+        ("custom-xdg/opencode/opencode.db", None),
+        (
+            ".loom/opt/opencode-9.9.9/xdg/data/opencode/opencode.db",
+            Some("opencode-db:9.9.9"),
         ),
+        (".local/share/opencode/opencode.db", Some("opencode-db")),
+        ("seats/alpha/data/opencode/opencode.db", Some("opencode-seat:alpha")),
+        ("native/ws/launch/data/opencode/opencode.db", Some("opencode-db:ephemeral")),
     ] {
-        assert!(!store.contains('/'), "path leaked into session_store: {store}");
-        assert!(!store.contains('\\'), "path leaked into session_store: {store}");
+        let db = root.join(path);
+        seed_opencode_db(&db, &[OPENCODE_ID]);
+        let _pin = OpencodeDbEnv::set(&db);
+        assert_eq!(
+            resolve(&evidence),
+            store.and_then(|label| RuntimeSession::new(OPENCODE_ID, label)),
+            "{path}"
+        );
     }
 }
 
@@ -403,8 +437,8 @@ fn guarded_opencode_role_tick_stamps_the_matching_database_on_both_spans() {
     seed_opencode_db(&db, &[OPENCODE_ID]);
     let xdg = dir.path().join("xdg");
     seed_opencode_db(&xdg.join("opencode/opencode.db"), &["ses_unrelated"]);
+    let _db = OpencodeDbEnv::unset();
     let _env = crate::env_test_support::EnvGuard::clear(&[
-        crate::opencode_usage::OPENCODE_DB_ENV,
         crate::tokens_pool::opencode_seat::SEAT_ROOT_ENV,
     ])
     .and_set("HOME", Some(dir.path().as_os_str()))
@@ -417,11 +451,12 @@ fn guarded_opencode_role_tick_stamps_the_matching_database_on_both_spans() {
 #[serial_test::serial]
 fn role_tick_with_runtime_run_child_stamps_both_spans_identically() {
     let dir = traced_root();
+    let _home = crate::env_test_support::EnvGuard::set("HOME", dir.path());
     let db = dir
         .path()
-        .join("opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
+        .join(".loom/opt/opencode-1.18.31/xdg/data/opencode/opencode.db");
     seed_opencode_db(&db, &[OPENCODE_ID]);
-    let _pin = crate::env_test_support::EnvGuard::set(crate::opencode_usage::OPENCODE_DB_ENV, &db);
+    let _pin = OpencodeDbEnv::set(&db);
     assert_opencode_session_on_both_spans(dir.path(), "opencode-db:1.18.31");
 }
 

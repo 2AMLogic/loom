@@ -273,7 +273,9 @@ attempt close via `role_session::by_parent` (the same parentage rule as
 isolated launch evidence. The worker records the span context at launch so a
 sibling attempt cannot inherit this session. Both keys stay unset on a preflight
 refusal, an ambiguous launch, or an explicit Codex home outside the ambient
-store and the direct children of the configured profile root.
+store and the direct children of the configured profile root. An OpenCode
+database pin must point to a known store layout for its session to be recorded.
+The default archive covers `~/.local/share/opencode/opencode.db`.
 
 A launched **Judge** role-runner `loom.role_attempt` (#12362) also says whether
 the tick did anything, from local state only (its pick journal and role log;

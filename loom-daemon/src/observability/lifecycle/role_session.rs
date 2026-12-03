@@ -496,10 +496,10 @@ pub fn locate_opencode_session_store(
     candidates: &[PathBuf],
     seat_root: Option<&Path>,
 ) -> Option<String> {
-    let db = candidates
-        .iter()
-        .find(|db| opencode_db_has_session(db, session_id))?;
-    Some(classify_opencode_db_path(db, seat_root))
+    candidates.iter().find_map(|db| {
+        let store = classify_opencode_db_path(db, seat_root)?;
+        opencode_db_has_session(db, session_id).then_some(store)
+    })
 }
 
 fn opencode_db_has_session(db_path: &Path, session_id: &str) -> bool {
@@ -518,17 +518,6 @@ fn opencode_db_has_session(db_path: &Path, session_id: &str) -> bool {
         .is_ok()
 }
 
-/// Extract a validated `<ver>` token from any path component shaped
-/// `opencode-<ver>` (e.g. `~/.loom/opt/opencode-1.18.31/...`).
-#[must_use]
-pub fn opencode_version_from_path(path: &Path) -> Option<String> {
-    path.components().find_map(|c| {
-        let name = c.as_os_str().to_str()?;
-        let ver = name.strip_prefix("opencode-")?;
-        valid_version_token(ver).then(|| ver.to_owned())
-    })
-}
-
 fn valid_version_token(ver: &str) -> bool {
     !ver.is_empty()
         && ver.len() <= 64
@@ -538,30 +527,41 @@ fn valid_version_token(ver: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// Path-free OpenCode store identifier from a matched `opencode.db` path.
-#[must_use]
-pub fn classify_opencode_db_path(db_path: &Path, seat_root: Option<&Path>) -> String {
-    if let Some(root) = seat_root {
-        if let Ok(rel) = db_path.strip_prefix(root) {
-            if let Some(name) = rel
-                .components()
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                .filter(|n| is_account_name(n))
-            {
-                return format!("opencode-seat:{name}");
-            }
-        }
-    }
-    if crate::native_tools::provision::reap::default_base()
-        .is_some_and(|root| db_path.starts_with(root))
+/// Classify only the database at a known store's exact layout. A DB pin
+/// controls where to look for the row, but does not create an archive mapping.
+fn classify_opencode_db_path(db_path: &Path, seat_root: Option<&Path>) -> Option<String> {
+    let home = dirs::home_dir();
+    if home
+        .as_ref()
+        .is_some_and(|h| db_path == h.join(".local/share/opencode/opencode.db"))
     {
-        return "opencode-db:ephemeral".to_owned();
+        return Some("opencode-db".into());
     }
-    if let Some(ver) = opencode_version_from_path(db_path) {
-        return format!("opencode-db:{ver}");
+    // The seat and native stores share this suffix with the versioned
+    // store (whose data root is the version's xdg directory).
+    if !db_path.ends_with("data/opencode/opencode.db") {
+        return None;
     }
-    "opencode-db".to_owned()
+    let store = db_path.ancestors().nth(3)?;
+    if seat_root.is_some_and(|root| store.parent() == Some(root)) {
+        let seat = store.file_name()?.to_str().filter(|s| is_account_name(s))?;
+        return Some(format!("opencode-seat:{seat}"));
+    }
+    let parent = store.parent()?;
+    let name = store.file_name()?;
+    // A guarded store has two directory names below the configured base:
+    // the workspace and the individual launch.
+    if parent.file_name().is_some()
+        && crate::native_tools::provision::reap::default_base()
+            .is_some_and(|base| parent.parent() == Some(base.as_path()))
+    {
+        return Some("opencode-db:ephemeral".into());
+    }
+    if name != "xdg" || parent.parent()? != home?.join(".loom/opt") {
+        return None;
+    }
+    let version = parent.file_name()?.to_str()?.strip_prefix("opencode-")?;
+    valid_version_token(version).then(|| format!("opencode-db:{version}"))
 }
 
 #[cfg(test)]

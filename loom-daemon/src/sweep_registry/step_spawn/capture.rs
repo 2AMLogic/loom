@@ -664,6 +664,7 @@ impl SweepRegistry {
         role: StepRole,
         started_at: DateTime<Utc>,
         end: StepEnd,
+        handle: Option<&crate::sweep_registry::resume_handle::ResumeHandle>,
     ) -> Option<StepOutcomeLine> {
         let end = if super::timeout::take_timed_out(sweep_id) {
             StepEnd::TimedOut
@@ -914,7 +915,9 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             close.extend(at_ceiling.attributes());
         }
-        let trace_context = self.close_step_span(sweep_id, info.map(|i| i.pid), result, close);
+        let evidence = self.session_evidence(sweep_id, Some(&log_path), handle);
+        let trace_context =
+            self.close_step_span(sweep_id, info.map(|i| i.pid), result, close, &evidence.as_ref());
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.
         if !self.config.skip_label_flip {

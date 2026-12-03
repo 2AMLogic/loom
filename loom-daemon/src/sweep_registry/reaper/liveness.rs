@@ -40,13 +40,16 @@ impl SweepRegistry {
                     };
                     let code = exit_code_of(status);
                     self.children.remove(sweep_id);
-                    let evidence = self.session_evidence(sweep_id);
+                    let info = self.entries.get(sweep_id);
+                    let log_path = info.map(|i| i.log_path.as_path());
+                    let handle = info.and_then(|i| self.session_handle(sweep_id, &i.kind));
+                    let evidence = self.session_evidence(sweep_id, log_path, handle.as_ref());
                     let evidence_ref = evidence.as_ref();
                     crate::observability::lifecycle::child_exited_with_evidence(
                         &self.config.workspace_root,
                         sweep_id,
                         result,
-                        self.entries.get(sweep_id).map(|i| i.log_path.as_path()),
+                        log_path,
                         Some(&evidence_ref),
                     );
                     (true, code)

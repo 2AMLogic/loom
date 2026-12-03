@@ -1418,7 +1418,8 @@ fn a_step_found_dead_at_startup_runs_its_end() {
     let file = crate::pr_lease_reap::path_for(dir.path(), id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, format!("31 judge host-a {id}\n")).unwrap();
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, id, Utc::now());
+    let owner = crate::sweep_registry::LockOwner::new(31, 1, id);
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
         "the dead step's lease file is reaped and removed"
@@ -1484,7 +1485,8 @@ fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
         std::fs::set_permissions(&fake_daemon, perms).unwrap();
         let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
 
-        let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        let line =
+            reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
         let own = recorded_by == id;
         assert_eq!(
             line.is_some(),
@@ -1530,7 +1532,7 @@ fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
 
     let id = "step-builder-16599-model-redraw";
     super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
-    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
     let _ = super::ended::take(&root);
 }
@@ -1621,7 +1623,7 @@ fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
 
     // The reaper's death pass: the exit-time provider feedback, then the end.
     reg.apply_provider_health_feedback(&id.to_string(), Some(1));
-    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)));
+    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(line.is_none(), "the provider ended the session before it wrote a line");
 
     // The ledger's input: the refusal, under its own token, and no claim
@@ -2602,6 +2604,7 @@ mod captain {
             StepRole::Judge,
             Utc::now(),
             StepEnd::Exited(Some(0)),
+            None,
         );
         let released = server.wait_for(RELEASE_PATH, 1);
         assert_eq!(released.len(), 1);
@@ -2645,7 +2648,14 @@ mod captain {
         )
         .unwrap();
         let line = reg
-            .end_step(&sweep_id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)))
+            .end_step(
+                &sweep_id,
+                ITEM,
+                StepRole::Builder,
+                Utc::now(),
+                StepEnd::Exited(Some(0)),
+                None,
+            )
             .expect("the synthetic outcome line");
         assert_eq!(line.class, StepOutcomeClass::Failed);
         assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
