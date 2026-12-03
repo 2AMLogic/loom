@@ -92,7 +92,8 @@ env:
 jobs:
   # Detect Changes: one job for every change decision a run makes.
   #   - (PR) cancel superseded queued/in_progress runs of this PR (#6683);
-  #   - (PR) path groups for the filtered jobs (`backend`, `mcp`, `scripts`);
+  #   - (PR) path groups for the filtered jobs (`backend`, `rust`, `mcp`,
+  #     `quickstarts`, `scripts`);
   #     the diff-API read retries once, and if GitHub's diff API stays
   #     unavailable the outputs fail OPEN to 'true' (full matrix, ::warning::)
   #     instead of red-ing the run into an unverified tree (#13969);
@@ -143,14 +144,63 @@ jobs:
           # glob covers the class so the next `include_str!` cannot reopen
           # the gap.
           - 'defaults/**'
+          # Test-only `include_str!` targets outside the two trees above
+          # (#16340); the comment over each entry names its include site. All
+          # of them join `backend`, none is left out as an accepted gap: each
+          # is a compile-time input of a `loom-daemon` test target, which the
+          # `scripts` group's jobs do not build, and the gap's failure mode is
+          # a red main (#7808, #14301).
+          # loom-daemon/tests/issue_effort_artifacts.rs
           - '.github/labels.yml'
+          # loom-daemon/tests/common/hub_image.rs, pulled into every
+          # Docker-backed integration test (`mod common;` / `mod hub_image;`)
+          - '.github/ci-images.txt'
+          # loom-daemon/src/runtime_preference/excluded_role_tests.rs
+          - '.loom/config.json'
+          # loom-daemon/src/init/credential_class_tests.rs, for both installers
+          - 'install.sh'
+          - 'scripts/install-loom.sh'
+          # loom-daemon/src/init/hook_wiring.rs, #[cfg(test)]
+          - 'scripts/install/provision-hooks.sh'
+          # loom-daemon/src/install_compat_harness/tests.rs
+          - 'scripts/check-daemon-subcommand-versions.sh'
           - 'Cargo.toml'
           - 'Cargo.lock'
           - 'rust-toolchain.toml'
           - '.config/nextest.toml'
+          # An input to every cargo invocation in this workflow (`rustflags`
+          # for all targets, the aarch64-apple-darwin runner, `[env]`) and
+          # `include_str!`-ed by loom-daemon/tests/agent_gh_front.rs. In no
+          # group before #16340: a config-only PR ran no Rust job on the PR.
+          - '.cargo/config.toml'
           - '.github/workflows/ci.yml'
           # Native workflow_identity_tests also read the release guards.
           - '.github/workflows/release.yml'
+        # `rust` (#16316): the compile-only Rust jobs -- `backend-lint-and-check`
+        # (fmt, clippy --all-targets, doctests) and `macos-check`
+        # (`otlp-collector` joined `backend-tests` and `release-build` in #16315)
+        # -- gate on this, not on `backend`, so a
+        # `defaults/**`-only PR skips them. `defaults/**` is deliberately
+        # absent: none of the three reads it at runtime (fmt reads only .rs;
+        # every fenced doc block that names defaults/ is `sh` or `text`, which
+        # rustdoc never runs; otlp_collector reads only
+        # loom-daemon/tests/fixtures/otlp_transport), and at compile time it
+        # reaches them only through the lib's own `include_str!`s and build.rs's
+        # payload pack, which `backend-tests` compiles identically. `backend`
+        # keeps `defaults/**`, so a deletion that breaks an embed still turns
+        # `backend-tests` red and with it `CI Result`. backend's other entries
+        # (labels.yml, release.yml, nextest.toml) matter only to the test jobs,
+        # which keep gating on `backend`. The two entries no group carried are
+        # compile inputs rule 3 of ci-principles.md requires here:
+        # `.cargo/config.toml` (rustflags, the darwin runner) and `rustfmt.toml`.
+        rust:
+          - 'loom-daemon/**'
+          - 'Cargo.toml'
+          - 'Cargo.lock'
+          - 'rust-toolchain.toml'
+          - '.cargo/config.toml'
+          - 'rustfmt.toml'
+          - '.github/workflows/ci.yml'
         mcp:
           - 'mcp-loom/**'
           - '.github/workflows/ci.yml'
@@ -196,6 +246,7 @@ jobs:
       # unavailable — resolves to 'true' and runs the full matrix instead of
       # verifying nothing.
       backend: ${{ steps.filter.outputs.backend || steps.filter-retry.outputs.backend || 'true' }}
+      rust: ${{ steps.filter.outputs.rust || steps.filter-retry.outputs.rust || 'true' }}
       mcp: ${{ steps.filter.outputs.mcp || steps.filter-retry.outputs.mcp || 'true' }}
       quickstarts: ${{ steps.filter.outputs.quickstarts || steps.filter-retry.outputs.quickstarts || 'true' }}
       scripts: ${{ steps.filter.outputs.scripts || steps.filter-retry.outputs.scripts || 'true' }}
@@ -279,7 +330,7 @@ jobs:
       - name: Warn on diff-API fail-open
         if: steps.filter.outcome == 'failure' && steps.filter-retry.outcome == 'failure'
         run: |
-          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
+          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/rust/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -413,7 +464,7 @@ jobs:
   macos-check:
     name: macOS Compile Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     # release.yml builds aarch64-apple-darwin; nothing else in CI compiles for
     # macOS (`shell-syntax` has no Rust toolchain), so a Linux-only dependency
     # feature (#12129's tokio `taskdump`) sat red there for hours. Same package,
@@ -492,7 +543,7 @@ jobs:
   backend-lint-and-check:
     name: Rust Linting & Build Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -521,18 +572,34 @@ jobs:
     name: Rust Unit Tests (${{ matrix.partition }}/${{ strategy.job-total }})
     needs: changes
     if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
-    # Partitioned five ways (#9065, widened from three by #12012). Running the
-    # suite one-process-each is CPU-bound on a 4-vCPU runner: 222s of the job's
-    # 402s was test execution alone, on the critical path of every backend PR.
-    # `--partition count:k/N` is deterministic, so every test runs in exactly
-    # one leg: the legs' "N tests run" lines sum to the unpartitioned total. Each leg compiles
-    # for itself rather than sharing a nextest archive: 73 debug test binaries
-    # are several GB to hand between jobs, and a local build is the dumber of
-    # the two mechanisms (ci-principles.md rule 1).
+    # Partitioned three ways (#9065; widened to five by #12012 for PR wall
+    # time, narrowed back by #16314 for runner-minutes). Running the suite
+    # one-process-each is CPU-bound on a 4-vCPU runner, and each leg compiles
+    # the whole workspace for itself: 304-508s of a 519-820s leg across seven
+    # green `main` push runs on 2026-12-01, i.e. 32-38 of the matrix's 53-61
+    # runner-minutes per run. Compiling costs a leg about twice its test
+    # execution (163-299s at five legs), so the fourth and fifth legs bought
+    # about 2.5 minutes of PR wall time for about 14 runner-minutes per run.
+    # A shared build was measured the same day (scratch run 46704173222) and
+    # rejected: the `cargo nextest archive` of the 180 test binaries is
+    # 2,041,703,111 bytes compressed and 11.69 GB extracted, costing about 35s
+    # to archive, 16s to upload, 24-50s per leg to download and 38-58s per
+    # `--archive-file` invocation to extract, so it wins no wall time over
+    # three legs. It is not a drop-in either: tests bake
+    # `env!("CARGO_BIN_EXE_loom-daemon")` at compile time
+    # (loom-daemon/tests/common/mod.rs), so each of three legs measured
+    # failed 105-152 tests, 87% of them `NotFound` on that binary, and none
+    # wrote target/nextest/ci/junit.xml. A local build stays the dumber of the
+    # two mechanisms (ci-principles.md rule 1).
+    # `--partition count:k/N` is deterministic -- within each binary, the
+    # tests sorted by name go round-robin to the N legs -- so every test runs
+    # in exactly one leg: the legs' "N tests run" lines sum to the
+    # unpartitioned total. The split is by count, not duration: the heaviest
+    # third carries about 1.3x the summed test time of the lightest.
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4, 5]
+        partition: [1, 2, 3]
         # The denominator is `strategy.job-total`, never a literal: editing
         # this list alone cannot silently drop a slice (a gap such as [1, 3]
         # yields an out-of-range k/N, which fails loudly).
@@ -593,7 +660,9 @@ jobs:
         id: run-tests
         # Includes merge_group_ci::workflow_identity_tests: native regression
         # coverage for this repo's cache/release identity guards (#14158).
-        # Healthy discovery plus execution is about 80s per leg (#11121).
+        # Healthy discovery plus execution was 163-299s per leg at five legs
+        # (seven `main` push runs, 2026-12-01) and projects to roughly
+        # 320-440s at three (#16314); the cap below is unchanged.
         timeout-minutes: 10
         run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
       # Evidence for the next stall, captured before the runner tears down.
@@ -2291,6 +2360,13 @@ jobs:
       - name: spawn-claude ambient credential scrub (#10413)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-claude-ambient-scrub.sh
+      # #15975: the launcher draws an unpinned Claude launch's seat and hands
+      # it to spawn-claude.sh as a pinned credential — the adapter must then
+      # never select a second time. Drives the real adapter with a real
+      # `loom-daemon` behind a shim, so it needs the binary this job downloads.
+      - name: spawn-claude pinned seat is the only draw (#15975)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-claude-pinned-seat.sh
       # #9979: spawn-codex.sh drops Codex's sandbox in a session container only
       # after `loom-daemon session-exec posture` has verified the container's
       # label AND HostConfig, so this suite needs the binary this job downloads.

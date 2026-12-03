@@ -423,41 +423,24 @@ assert_deny_env "env cd <worktree> is not the builtin: the commit stays in the p
 assert_deny_env "timeout 5 cd <worktree> is not the builtin: the commit stays in the primary" "$AGENT" \
     "timeout 5 cd $PC_WT && git commit -m z" "$PC_REPO"
 
-# --- #16138: pcm_blank() + segment trim stay linear on single-line substitution bodies ---
-PC_BLANK_AWK=$(sed -n '/^    function pcm_blank(/,/^    }$/p' "$GUARD")
-assert_pcm_blank() {
-    local desc="$1" input="$2" from="$3" to="$4" expected="$5" got
-    got=$(awk -v s="$input" -v f="$from" -v e="$to" "$PC_BLANK_AWK"'
-        BEGIN { printf "%s", pcm_blank(s, f + 0, e + 0) }
-    ')
-    TOTAL=$((TOTAL + 1))
-    if [[ "$got" == "$expected" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc (expected '$expected', got '$got')"
-    fi
-}
-assert_pcm_blank "pcm_blank: empty range (to < from) returns input unchanged" "abcdef" 4 2 "abcdef"
-assert_pcm_blank "pcm_blank: range of length 1 blanks that byte" "abcdef" 3 3 "ab def"
-assert_pcm_blank "pcm_blank: range at start of string" "abcdef" 1 3 "   def"
-assert_pcm_blank "pcm_blank: range at end of string" "abcdef" 4 6 "abc   "
-assert_pcm_blank "pcm_blank: whole string of non-power-of-two length" "abcdefg" 1 7 "       "
-
+# --- #16138: the cwd tracker blanks a substitution body exactly, and stays
+# linear on single-line bodies. Pinned through the guard's VERDICT rather than
+# by extracting the awk helper by name (#16469), so the suite also runs against
+# a guard that implements the behaviour differently. Two failure modes are
+# observable: OVER-blanking eats the text AFTER the body (the commit vanishes
+# -> allowed in the primary); UNDER-blanking leaves a `cd` inside the body
+# visible (the tracker follows it -> allowed in the primary). Both deny; the
+# same command in a worktree allows. Body lengths are deliberately not powers
+# of two -- the blanker grows its pad by doubling, so an off-by-one in that
+# loop shows on these lengths first.
 _pc_40k=$(printf '%*s' 40960 '' | tr ' ' a)
-_pc_blank_40k=$(awk -v body="$_pc_40k" "$PC_BLANK_AWK"'
-    BEGIN {
-        s = "pre<" body ">suf"
-        r = pcm_blank(s, 5, 4 + length(body))
-        nonsp = r; gsub(/ /, "", nonsp)
-        printf "%d:%s", length(r), nonsp
-    }
-')
-TOTAL=$((TOTAL + 1))
-if [[ "$_pc_blank_40k" == "40968:pre<>suf" ]]; then
-    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: pcm_blank: 40 KB interior range preserves length and bounds"
-else
-    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: pcm_blank: 40 KB interior range (got '$_pc_blank_40k')"
-fi
+_pc_7=$(printf '%*s' 7 '' | tr ' ' a)
+for _pcm_pad in 'aaa' "$_pc_7" "$_pc_40k"; do
+    assert_deny_env "#16138: ${#_pcm_pad}-byte substitution body ending in cd <worktree>; primary commit after it is denied" "$AGENT" \
+        "echo \"\$(echo ${_pcm_pad}; cd $PC_WT && echo hi)\"; git commit -m z" "$PC_REPO"
+    assert_allow_env "#16138: ${#_pcm_pad}-byte substitution body ending in cd <worktree>; worktree commit after it is allowed" "$AGENT" \
+        "echo \"\$(echo ${_pcm_pad}; cd $PC_WT && echo hi)\"; git commit -m z" "$PC_WT"
+done
 
 assert_deny_env "empty substitution body before primary commit is denied (#16138)" "$AGENT" \
     'echo "$()"; git commit -m z' "$PC_REPO"
@@ -502,7 +485,46 @@ else
 fi
 wait "$_pc_100k_pid" 2>/dev/null || true
 rm -f "$PC_REGISTRY_DIR/pcm-100k.in" "$_pc_100k_out"
-unset _pc_40k _pc_blank_40k _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+unset _pc_40k _pc_7 _pcm_pad _pc_100k _pc_100k_out _pc_100k_pid _pc_100k_timed_out _pc_i
+
+# Source-shape pin for the quadratic behind that row (#16267). The one-true-awk
+# makes every substr() walk the string -- u8_char2byte from its start, then
+# u8_strlen over all of it (upstream d322b2b 2022-05-31, 56dbbc2 2023-10-28) --
+# so a substr-per-character walk over a 100 KB body is O(n^2) there: 1 s on
+# gawk and > 60 s on one-true-awk 20251225 / 20260426 / 20261106, in every
+# locale (0.04 s per 40 KB on 20200816, Apple awk's lineage, which predates the
+# change -- hence the green macOS leg). gawk cannot see that by timing (its
+# substr is O(1)), so what CI on gawk CAN see is the shape: each hot walker
+# below indexes an array from split(s, C, "") and holds no per-character
+# substr(x, i, 1). Comment lines are skipped so prose may name the idiom.
+# pcm_only_help is deliberately not listed: its short-flag loop walks a flag
+# bundle, not a command body, and still uses substr(arg, j, 1).
+_pcm_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
+for _pc_fn in qsplit has_live_subst mask_ws mask_gt pcm_close pcm_bodies pcm_heredoc pcm_parens pcm_word pcm_trim; do
+    _pc_body=$(awk -v f="function $_pc_fn(" '
+        index($0, f) && !/^#/ { p = 1; indent = ($0 ~ /^ /) ? 4 : 0 }
+        p { print }
+        p && ((indent == 0 && /^}/) || (indent == 4 && /^    }/)) { exit }
+    ' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: awk walker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: awk walker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+# The three positional-argument maskers walk `rest` inline in an END block, so
+# they are checked by shell function rather than by awk function.
+for _pc_fn in mask_ask_positional_args mask_catastrophic_positional_args mask_stash_scan_positional_args; do
+    _pc_body=$(awk -v f="$_pc_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_pc_body" ]] && ! printf '%s\n' "$_pc_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_pcm_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: masker $_pc_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: masker $_pc_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+unset _pc_fn _pc_body _pcm_walk_pat
 
 # --- #15003 gap 1: a quoted positional is unquoted before classification ---
 assert_allow_env "git checkout '<quoted pathspec>' is allowed" "$AGENT" "git checkout '*.md'" "$PC_REPO"
@@ -634,47 +656,48 @@ assert_deny_env "git commit -m\"\$VAR\" without help stays denied" "$AGENT" \
 
 # Exercise raw argument words directly. Both operand boundaries must establish
 # help, including when the same option is parsed before the gh subcommand.
-PC_PARSER=$(sed -n '/^    function pcm_word(/,/^    }$/p
-    /^    function pcm_reach(/,/^    }$/p
-    /^    function pcm_only_help(/,/^    }$/p' "$GUARD")
-assert_parser_help() {
-    local expected="$1" subcommand="$2" result
+# Driven through the guard's VERDICT (#16469) rather than by extracting the
+# parser's awk functions by name: a command that reaches help is ALLOWED in the
+# primary, one that stays ordinary is DENIED there. `$EMPTY`/`$SET` are bound
+# by an assignment prefix in the same command (the shell shape of the parser
+# table's bindings); `$UNKNOWN` is left unbound -- its unresolvable value.
+assert_env_help() { # <help|ordinary> <subcommand> <shell words...>
+    local expected="$1" subcmd="$2" cmd
     shift 2
-    result=$(printf '%s\n' "$@" | awk -v subcmd="$subcommand" "$PC_PARSER"'
-        BEGIN {
-            UNKNOWN = sprintf("%c", 1); SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
-            binding["EMPTY"] = ""; binding["SET"] = "sample"
-        }
-        { argv[NR] = pcm_word($0, "argument") }
-        END { print pcm_only_help(subcmd, 1, NR, 0) ? "help" : "ordinary" }
-    ')
-    TOTAL=$((TOTAL + 1))
-    if [[ "$result" == "$expected" ]]; then
-        PASS=$((PASS + 1))
+    case "$subcmd" in
+        commit) cmd="git commit" ;;
+        switch) cmd="git switch" ;;
+        checkout) cmd="git checkout" ;;
+        gh-pr-checkout) cmd="gh pr checkout" ;;
+        gh-global) cmd="gh" ;;
+        *) FAIL=$((FAIL + 1)); printf 'FAIL: unknown parser subcommand %s\n' "$subcmd"; return ;;
+    esac
+    cmd="EMPTY= SET=sample; $cmd $*"
+    if [[ "$expected" == "help" ]]; then
+        assert_allow_env "parser: $subcmd $* reaches help" "$AGENT" "$cmd" "$PC_REPO"
     else
-        FAIL=$((FAIL + 1))
-        printf 'FAIL: %s %s expected %s, got %s\n' "$subcommand" "$*" "$expected" "$result"
+        assert_deny_env "parser: $subcmd $* stays ordinary" "$AGENT" "$cmd" "$PC_REPO"
     fi
 }
 for spec in 'commit:-m' 'commit:-qF' 'switch:-c' 'checkout:-b' 'gh-pr-checkout:-b' 'gh-pr-checkout:-R'; do
     subcmd="${spec%:*}"
     flag="${spec#*:}"
-    assert_parser_help ordinary "$subcmd" "$flag"'$EMPTY' --help
-    assert_parser_help help "$subcmd" "$flag"'"$SET"' --help
-    assert_parser_help ordinary "$subcmd" "$flag"'"$UNKNOWN"' --help
-    assert_parser_help help "$subcmd" "$flag"'"$UNKNOWN"' sample --help
+    assert_env_help ordinary "$subcmd" "${flag}"'$EMPTY' --help
+    assert_env_help help    "$subcmd" "${flag}"'"$SET"' --help
+    assert_env_help ordinary "$subcmd" "${flag}"'"$UNKNOWN"' --help
+    assert_env_help help    "$subcmd" "${flag}"'"$UNKNOWN"' sample --help
 done
-assert_parser_help ordinary gh-global '-R"$UNKNOWN"' sample pr checkout
-assert_parser_help ordinary gh-global '-R"$UNKNOWN"' --help pr checkout
-assert_parser_help help gh-global '-R"$UNKNOWN"' --help pr checkout --help
-assert_parser_help ordinary gh-global '-R"$EMPTY"' --help pr checkout
-assert_parser_help help gh-global '-R"$SET"' --help pr checkout
+assert_env_help ordinary gh-global '-R"$UNKNOWN"' sample pr checkout
+assert_env_help ordinary gh-global '-R"$UNKNOWN"' --help pr checkout
+assert_env_help help    gh-global '-R"$UNKNOWN"' --help pr checkout --help
+assert_env_help ordinary gh-global '-R"$EMPTY"' --help pr checkout
+assert_env_help help    gh-global '-R"$SET"' --help pr checkout
 for flag in -h --help; do
-    assert_parser_help ordinary gh-global --help "$flag="'$UNKNOWN' pr checkout
-    assert_parser_help ordinary gh-global --help pr checkout "$flag="'$UNKNOWN'
-    assert_parser_help help gh-global "$flag="'$UNKNOWN' --help pr checkout
-    assert_parser_help help gh-global "$flag="'$UNKNOWN' pr checkout --help
-    assert_parser_help help gh-pr-checkout "$flag="'$UNKNOWN' "$flag=true"
+    assert_env_help ordinary gh-global --help "${flag}=\"\$UNKNOWN\"" pr checkout
+    assert_env_help ordinary gh-global --help pr checkout "${flag}=\"\$UNKNOWN\""
+    assert_env_help help    gh-global "${flag}=\"\$UNKNOWN\"" --help pr checkout
+    assert_env_help help    gh-global "${flag}=\"\$UNKNOWN\"" --help pr checkout --help
+    assert_env_help help    gh-pr-checkout "${flag}=\"\$UNKNOWN\"" "${flag}=true"
 done
 
 # Optional attached operands (git commit -S[<key-id>] / -u[<mode>]): letters in
@@ -1581,6 +1604,63 @@ if ! echo "$PC_OUT" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: toggle off via env allows: $PC_OUT"
 fi
+
+# --- #16371: a role-runner step is an agent step too ---
+# The role runner starts every tick in the workspace's PRIMARY checkout
+# (role_runner/launch.rs: current_dir(workspace_root)) and exports LOOM_WORKSPACE,
+# LOOM_ROLE and LOOM_RUNTIME into it — never LOOM_SWEEP_ID or LOOM_WORKTREE_PATH,
+# the two markers this guard gated on. So a reviewer that fetched a PR head and
+# ran `git checkout prN` in the cwd it was given was allowed, and the primary
+# checkout stayed parked on that PR branch (three chip checkouts, 17–22 h).
+# LOOM_WORKSPACE is the third marker: every Loom-spawned session exports it
+# (sweep dispatch, role-runner tick, tmux/MOM launch, phase run) and an
+# operator's interactive session has none. LOOM_SWEEP_ID is unset here.
+RR_ENV=(LOOM_WORKSPACE="$PC_REPO" LOOM_ROLE=ratification-ee LOOM_RUNTIME=claude)
+pc_verdict deny "role-runner step: git commit in the primary is denied" "git commit -m x" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git fetch :prN && git checkout prN in the primary is denied" \
+    "git fetch origin pull/7/head:pr7 && git checkout pr7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <branch> in the primary is denied" "git checkout other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <sha> in the primary is denied" \
+    "git checkout $(git -C "$PC_REPO" rev-parse HEAD)" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git switch <branch> in the primary is denied" "git switch other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: gh pr checkout in the primary is denied" "gh pr checkout 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git -C <primary> checkout from a worktree cwd is denied" \
+    "git -C $PC_REPO checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: cd <primary> && git commit from a worktree cwd is denied" \
+    "cd $PC_REPO && git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: LOOM_WORKSPACE alone (no role or runtime) marks the step" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=$PC_REPO"
+pc_verdict deny "role-runner step: an unusable LOOM_WORKSPACE value still marks the step (fail closed)" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=." "LOOM_ROLE=judge"
+# The deny a reviewer sees names the sanctioned way to read a PR tree.
+RR_OUT=$(make_input "git checkout pr7" "$PC_REPO" | env "${RR_ENV[@]}" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'pr-worktree.sh <PR>' \
+   && echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'git show'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: role-runner deny names pr-worktree.sh and git show"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: role-runner deny names pr-worktree.sh and git show: $RR_OUT"
+fi
+
+pc_verdict allow "role-runner step: git checkout main in the primary is allowed" "git checkout main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout -B main origin/main (the Auditor's refresh) is allowed" \
+    "git checkout -B main origin/main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a file restore in the primary is allowed" "git checkout -- somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git show <ref>:<path> in the primary is allowed" "git show other:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a fetch and git show FETCH_HEAD in the primary is allowed" \
+    "git fetch origin pull/7/head && git show FETCH_HEAD:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: pr-worktree.sh from the primary is allowed" "./.loom/scripts/pr-worktree.sh 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git commit inside a linked worktree is allowed" "git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout <branch> inside a linked worktree is allowed" "git checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: gh pr checkout inside a linked worktree is allowed" "gh pr checkout 7" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: LOOM_WORKSPACE naming a linked worktree allows a commit there" \
+    "git commit -m x" "$PC_WT" "LOOM_WORKSPACE=$PC_WT" "LOOM_ROLE=judge"
+pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still opts out" \
+    "git checkout other" "$PC_REPO" "${RR_ENV[@]}" "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0"
+
+# The predicate widened, the operator's session did not: no dispatcher marker.
+pc_verdict allow "operator session git checkout <branch> (no agent env) is untouched" "git checkout other" "$PC_REPO"
+pc_verdict allow "operator session git switch <branch> (no agent env) is untouched" "git switch other" "$PC_REPO"
 
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"

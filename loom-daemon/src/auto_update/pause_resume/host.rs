@@ -393,6 +393,8 @@ pub(crate) mod sweeps {
             return;
         };
         let only = HashSet::from([issue]);
+        // audited (#16431): the arm only logs; nothing re-locks the registry
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Err(e) = locked(registry).reconstruct_issues(Some(&only)) {
             log::warn!("pause_resume: {}: restart recovery failed: {e:#}", item.id);
         }

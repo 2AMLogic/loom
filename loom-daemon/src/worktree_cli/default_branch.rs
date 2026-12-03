@@ -54,16 +54,7 @@ pub fn resolve_for_remote(repo: &Path, remote: &str) -> Option<String> {
         }
     }
 
-    if let Some(sref) = git_stdout(
-        repo,
-        &[
-            "symbolic-ref",
-            "--short",
-            &format!("refs/remotes/{remote}/HEAD"),
-        ],
-    )
-    .filter(|s| !s.is_empty())
-    {
+    if let Some(sref) = crate::git_utils::remote_head_short(repo, remote) {
         return Some(
             sref.strip_prefix(&format!("{remote}/"))
                 .unwrap_or(&sref)

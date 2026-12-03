@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use super::outcome_ledger::{self, PostState};
 use super::session_ledger;
+use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_ledger::StepRun;
 use crate::sweep_registry::step_spawn::ended::{self, EndedStep};
@@ -184,15 +185,43 @@ pub fn run_of(
             _ => outcome,
         }
     };
+    // #16273: a death at the scope's memory ceiling is the item's own,
+    // deterministic failure whatever the exit otherwise read as (`failed` /
+    // `unclassified`, or a provider exhaustion the dead session's text
+    // resembled): the same work hits the same ceiling, so the ledger's reason
+    // names it and takes the fast-fail brake. A verdict or a deliberate no-op
+    // the forge or the marker confirms stays the story.
+    let outcome = match (outcome, step.attempt.memory_ceiling.as_ref()) {
+        (
+            outcome_ledger::StepOutcome {
+                class: outcome_ledger::OutcomeClass::Failed | outcome_ledger::OutcomeClass::Refused,
+                ..
+            },
+            Some(_),
+        ) => outcome_ledger::StepOutcome::new(
+            outcome_ledger::OutcomeClass::Failed,
+            outcome_ledger::MEMORY_CEILING,
+        ),
+        (outcome, _) => outcome,
+    };
+    let memory_ceiling = (outcome.reason == outcome_ledger::MEMORY_CEILING)
+        .then(|| {
+            step.attempt
+                .memory_ceiling
+                .as_ref()
+                .map(|m| format!("{MEMORY_CEILING_CLASS}: {}", m.describe()))
+        })
+        .flatten();
     StepRun {
         item: step.item,
         step: step.role,
         sweep_id: step.sweep_id.clone(),
         outcome,
         ran_for: step.ran_for,
-        failure_class: step
-            .timed_out
-            .then(|| crate::pr_lease_reap::REASON_TIMEOUT.to_string()),
+        failure_class: memory_ceiling.or_else(|| {
+            step.timed_out
+                .then(|| crate::pr_lease_reap::REASON_TIMEOUT.to_string())
+        }),
         attempt: Some(step.attempt.clone()),
     }
 }
@@ -380,6 +409,24 @@ mod tests {
 
     fn labels(ls: &[&str]) -> Vec<String> {
         ls.iter().map(|l| (*l).to_string()).collect()
+    }
+
+    #[test]
+    fn builder_rescope_requires_a_real_handoff_to_triage() {
+        let role = StepRole::Builder;
+        let line = outcome_ledger::parse_outcome_line(
+            "LOOM_STEP_OUTCOME role=builder target=42 class=verdict reason=rescoped",
+            role,
+            42,
+        )
+        .unwrap();
+        let classify = |ls: &[&str]| {
+            outcome_ledger::classify(Some(&line), Some(post_state(role, &labels(ls), false)))
+        };
+
+        assert_eq!(classify(&["loom:triage"]), line);
+        assert_eq!(classify(&["loom:triage", "loom:building"]).class, OutcomeClass::Failed);
+        assert_eq!(classify(&["loom:issue"]).class, OutcomeClass::Failed);
     }
 
     #[test]
@@ -804,6 +851,93 @@ mod tests {
         }
     }
 
+    /// #16273: a Builder step the kernel killed at its scope's memory ceiling
+    /// records `failed` / `memory_ceiling` with the ceiling and the peak in
+    /// the ledger's class, and takes the fast-fail ladder however long it ran
+    /// — the brake that backs off and then parks naming both — never the
+    /// repeat cap's unbacked retries. Another step takes the ledger's own
+    /// window; a verdict or a no-op the marker confirmed stays the story.
+    #[test]
+    fn a_memory_ceiling_death_takes_the_fast_fail_brake_however_long_it_ran() {
+        use crate::ram_peaks::{MemoryEvents, ScopeMemory};
+        let killed = ScopeMemory {
+            peak_bytes: 8 * 1024 * 1024 * 1024,
+            limit_bytes: Some(8 * 1024 * 1024 * 1024),
+            events: MemoryEvents {
+                max: 3,
+                oom_kill: 1,
+            },
+        };
+        let step = EndedStep {
+            sweep_id: "step-builder-16273-1".into(),
+            item: 16273,
+            role: StepRole::Builder,
+            log_path: "/nonexistent".into(),
+            // Minutes in: past the fast-fail window an ordinary death needs.
+            ran_for: std::time::Duration::from_secs(9 * 60),
+            timed_out: false,
+            provider_exhausted: false,
+            launch_rejection: None,
+            sandbox_unavailable: false,
+            attempt: ended::AttemptEvidence {
+                termination: ended::Termination::Status(137),
+                memory_ceiling: Some(killed),
+                ..ended::AttemptEvidence::default()
+            },
+        };
+        let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);
+        assert!(post.claim_held, "fixture: the claim is still held");
+        let run = run_of(&step, None, Some(post));
+        assert_eq!(run.outcome.class, OutcomeClass::Failed);
+        assert_eq!(run.outcome.reason, outcome_ledger::MEMORY_CEILING);
+        assert_eq!(
+            run.failure_class.as_deref(),
+            Some("memory-ceiling: MemoryMax=8589934592, peak=8589934592")
+        );
+        let cfg = outcome_ledger::LedgerConfig::default();
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &run.outcome, run.ran_for, &cfg),
+            outcome_ledger::Effect::FastFailLadder
+        );
+        assert!(outcome_ledger::counts_as_run(&run.outcome));
+        // A non-Builder step takes the ledger's own doubling window.
+        let mut curator = run.clone();
+        curator.step = StepRole::Curator;
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Curator, &curator.outcome, curator.ran_for, &cfg),
+            outcome_ledger::Effect::FastFailWindow
+        );
+        // The same exit without the scope's facts is the ordinary slow
+        // failure: the repeat cap only.
+        let mut unflagged = step.clone();
+        unflagged.attempt.memory_ceiling = None;
+        let plain = run_of(&unflagged, None, Some(post));
+        assert_eq!(plain.outcome.reason, outcome_ledger::UNCLASSIFIED);
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &plain.outcome, plain.ran_for, &cfg),
+            outcome_ledger::Effect::Failed
+        );
+        // An exhaustion the dead session's text resembled does not outrank
+        // the kernel's kill: the pair must back off, not retry at once.
+        let mut exhausted = step.clone();
+        exhausted.provider_exhausted = true;
+        assert_eq!(
+            run_of(&exhausted, None, Some(post)).outcome.reason,
+            outcome_ledger::MEMORY_CEILING
+        );
+        // A no-op the marker confirmed stays a no-op.
+        let released = SweepRegistry::step_post_state(
+            StepRole::Builder,
+            &labels(&["loom:building"]),
+            false,
+            false,
+            true,
+        );
+        let noop = run_of(&step, None, Some(released));
+        assert_eq!(noop.outcome.class, OutcomeClass::Noop);
+        assert_eq!(noop.failure_class, None);
+    }
+
     fn classify_with(line: Option<&outcome_ledger::StepOutcome>) -> outcome_ledger::StepOutcome {
         // An unchanged item whose claim is still held: the dead step's shape.
         let post = post_state(StepRole::Curator, &labels(&["loom:curating"]), false);
@@ -1038,6 +1172,7 @@ mod tests {
                 ran_for: std::time::Duration::from_secs(9),
                 log: ".loom/logs/step-builder-15413.log".into(),
                 launch_rejected,
+                memory_ceiling: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

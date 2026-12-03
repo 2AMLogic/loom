@@ -84,6 +84,9 @@ use std::time::Duration;
 use crate::comment_trust::{records::AUTHOR_JQ, TrustPolicy};
 use crate::forge_call_stats::{ops, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::sweep_registry::step_lease_owner::{
+    parse_role_lease_rows, role_lease_fields, RoleLeaseFields, RoleLeaseKind, RoleLeaseRow,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -92,9 +95,9 @@ pub(crate) mod backstop;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
-pub(crate) const LEASE_PREFIX: &str = "<!-- loom:pr-lease role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_LEASE_PREFIX as LEASE_PREFIX;
 /// First-line prefix of a tie-break loser's standdown record.
-pub(crate) const YIELD_PREFIX: &str = "<!-- loom:pr-lease-yield role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_YIELD_PREFIX as YIELD_PREFIX;
 /// The one-line `release`/`reap` summary. A release that patched nothing
 /// because this identity's own rows already carry the released marker (the
 /// verdict step released first) says so, rather than "released 0" (#14392);
@@ -110,7 +113,7 @@ fn release_summary(verb: &str, released: usize, already_released: usize, stopped
 }
 
 /// First-line prefix a released lease's marker is rewritten to.
-pub(crate) const RELEASED_PREFIX: &str = "<!-- loom:pr-lease-released role=";
+pub(crate) use crate::sweep_registry::step_lease_owner::ROLE_RELEASED_PREFIX as RELEASED_PREFIX;
 /// The common prefix all three share — the read's `--jq` pre-filter.
 const FAMILY_PREFIX: &str = "<!-- loom:pr-lease";
 
@@ -275,7 +278,7 @@ impl Identity {
 
     /// The lease marker, for a Doctor carrying the head its claim found
     /// ([`lease_head`], #15967): the token is a fifth one after `step=`, so
-    /// [`parse_fields`] and an older binary never read it.
+    /// [`parse_record`] and an older binary never read it.
     pub(crate) fn lease_marker_at(&self, head: Option<&str>) -> String {
         let head = head.map(|h| format!(" head={h}")).unwrap_or_default();
         format!("{LEASE_PREFIX}{}{head} -->", self.fields())
@@ -303,31 +306,6 @@ impl Identity {
     }
 }
 
-/// `<role> host=<h> sweep=<s>[ more…] -->` after a family prefix. Only the
-/// first three tokens are read; nothing past `-->` ever is.
-fn parse_fields(rest: &str) -> Option<Identity> {
-    let rest = rest.trim_end().strip_suffix("-->")?;
-    let mut tokens = rest.split_whitespace();
-    let role = Role::parse(tokens.next()?)?;
-    let host = tokens.next()?.strip_prefix("host=")?;
-    let sweep = tokens.next()?.strip_prefix("sweep=")?;
-    if host.is_empty() || sweep.is_empty() {
-        return None;
-    }
-    // #11898: an optional `step=` fourth token. Anything else there (a
-    // yield's `earliest_host=`, a release's backstop fields) is not a step.
-    let step = tokens
-        .next()
-        .and_then(|t| t.strip_prefix("step="))
-        .and_then(|s| s.parse().ok());
-    Some(Identity {
-        role,
-        host: host.to_string(),
-        sweep: sweep.to_string(),
-        step,
-    })
-}
-
 /// What one comment's first line says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -336,26 +314,34 @@ pub(crate) enum Record {
     Released(Identity),
 }
 
+/// Parse a comment body's first line: the family's shared required tokens
+/// ([`role_lease_fields`]) with the role checked against [`Role`] and the
+/// optional `step=` fourth token read (#11898). Anything else in that
+/// position (a yield's `earliest_host=`, a release's backstop fields) is
+/// not a step, and nothing past `-->` ever is read. Pure.
 pub(crate) fn parse_record(body: &str) -> Option<Record> {
-    let first = body.lines().next()?;
-    if let Some(rest) = first.strip_prefix(LEASE_PREFIX) {
-        return parse_fields(rest).map(Record::Lease);
-    }
-    if let Some(rest) = first.strip_prefix(YIELD_PREFIX) {
-        return parse_fields(rest).map(Record::Yield);
-    }
-    first
-        .strip_prefix(RELEASED_PREFIX)
-        .and_then(parse_fields)
-        .map(Record::Released)
-}
-
-/// One `loom:pr-lease*` comment as read off the forge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) id: u64,
-    pub(crate) updated_at: DateTime<Utc>,
-    pub(crate) body: String,
+    let RoleLeaseFields {
+        kind,
+        role,
+        host,
+        sweep,
+        mut rest,
+    } = role_lease_fields(body)?;
+    let step = rest
+        .next()
+        .and_then(|t| t.strip_prefix("step="))
+        .and_then(|s| s.parse().ok());
+    let who = Identity {
+        role: Role::parse(role)?,
+        host: host.to_string(),
+        sweep: sweep.to_string(),
+        step,
+    };
+    Some(match kind {
+        RoleLeaseKind::Lease => Record::Lease(who),
+        RoleLeaseKind::Yield => Record::Yield(who),
+        RoleLeaseKind::Released => Record::Released(who),
+    })
 }
 
 /// The head a live Doctor lease recorded at its claim (`head=<sha>` on the
@@ -376,27 +362,6 @@ pub(crate) fn lease_head(body: &str) -> Option<String> {
     Some(head.to_ascii_lowercase())
 }
 
-/// Parse the read's NDJSON (one `{id, updated_at, body}` per line — never a
-/// `[...]` array, which `--paginate` corrupts, #4637). Malformed lines drop.
-pub(crate) fn parse_rows(ndjson: &str) -> Vec<Row> {
-    ndjson
-        .lines()
-        .filter_map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let id = v.get("id")?.as_u64()?;
-            let updated_at = DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
-                .ok()?
-                .with_timezone(&Utc);
-            let body = v.get("body")?.as_str()?.to_string();
-            Some(Row {
-                id,
-                updated_at,
-                body,
-            })
-        })
-        .collect()
-}
-
 /// A live lease: in-TTL by its forge `updated_at`, not followed by a yield
 /// record from the same identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,7 +372,7 @@ pub(crate) struct LiveLease {
 
 /// Every live lease of `role`, earliest comment `id` first. Pure.
 pub(crate) fn live_leases(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     role: Role,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -444,14 +409,14 @@ pub(crate) fn live_leases(
 /// or a yield whose identity has no unexpired lease. A live lease, another
 /// host's record and the newest `keep` dead ones are never listed. Pure.
 pub(crate) fn prune_candidates(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     host: &str,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
     keep: usize,
 ) -> Vec<u64> {
-    let live = |r: &Row| now.signed_duration_since(r.updated_at) < ttl;
-    let parsed: Vec<(&Row, Record)> = rows
+    let live = |r: &RoleLeaseRow| now.signed_duration_since(r.updated_at) < ttl;
+    let parsed: Vec<(&RoleLeaseRow, Record)> = rows
         .iter()
         .filter_map(|r| parse_record(&r.body).map(|rec| (r, rec)))
         .collect();
@@ -501,7 +466,7 @@ impl ClaimState {
 
 /// Decide [`ClaimState`] for `me` from a read (`None` = read failed). Pure.
 pub(crate) fn claim_state(
-    rows: Option<&[Row]>,
+    rows: Option<&[RoleLeaseRow]>,
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -535,7 +500,7 @@ pub(crate) enum Fence {
 
 /// Fence decision. Pure.
 pub(crate) fn fence(
-    rows: Option<&[Row]>,
+    rows: Option<&[RoleLeaseRow]>,
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -769,13 +734,17 @@ impl Gh {
     }
 
     /// Every trusted `loom:pr-lease*` comment on `pr`; `None` on any failure.
-    pub(crate) fn read_rows(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<Row>> {
+    pub(crate) fn read_rows(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
         self.read_rows_why(pr, policy).ok()
     }
 
     /// [`read_rows`](Self::read_rows), naming why a failed read failed (a
     /// shed, a timeout, or the exit status) so a stand-down is diagnosable.
-    pub(crate) fn read_rows_why(&self, pr: u64, policy: &TrustPolicy) -> Result<Vec<Row>, String> {
+    pub(crate) fn read_rows_why(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Result<Vec<RoleLeaseRow>, String> {
         let jq = format!(
             r#".[] | select(.body != null and (.body | startswith("{FAMILY_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#
         );
@@ -810,11 +779,15 @@ impl Gh {
         };
         // #9548/#9631: an untrusted author's marker is prose.
         let trusted = policy.trusted_ndjson(&out.stdout);
-        Ok(parse_rows(&String::from_utf8_lossy(&trusted)))
+        Ok(parse_role_lease_rows(&trusted))
     }
 
     /// [`read_rows`](Self::read_rows) with the bounded retry.
-    pub(crate) fn read_rows_retrying(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<Row>> {
+    pub(crate) fn read_rows_retrying(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Option<Vec<RoleLeaseRow>> {
         self.read_rows_retrying_why(pr, policy).ok()
     }
 
@@ -825,7 +798,7 @@ impl Gh {
         &self,
         pr: u64,
         policy: &TrustPolicy,
-    ) -> Result<Vec<Row>, String> {
+    ) -> Result<Vec<RoleLeaseRow>, String> {
         let mut last = String::new();
         for attempt in 1..=READ_ATTEMPTS {
             match self.read_rows_why(pr, policy) {
@@ -1348,7 +1321,7 @@ impl Ctx {
         self.common.pr
     }
 
-    fn state_of(&self, rows: Option<&[Row]>) -> ClaimState {
+    fn state_of(&self, rows: Option<&[RoleLeaseRow]>) -> ClaimState {
         claim_state(rows, &self.me, (self.now)(), self.ttl)
     }
 
@@ -1502,7 +1475,7 @@ impl Ctx {
 
     /// Delete this host's dead lease records beyond the newest
     /// [`KEEP_DEAD_RECORDS`] (#13245). Non-fatal: a failed delete is ignored.
-    fn prune_dead(&self, rows: Option<&[Row]>) {
+    fn prune_dead(&self, rows: Option<&[RoleLeaseRow]>) {
         let Some(rows) = rows else { return };
         let ids = prune_candidates(rows, &self.me.host, (self.now)(), self.ttl, KEEP_DEAD_RECORDS);
         let gone = ids.iter().filter(|id| self.gh.delete(**id)).count();
@@ -1873,7 +1846,7 @@ impl Ctx {
     fn no_change_hold(
         &self,
         pr_state: Option<&(bool, String, Vec<String>)>,
-        rows: &[Row],
+        rows: &[RoleLeaseRow],
         recorded: &[(String, crate::judge_backstop::PassRole)],
         reaped: Option<&str>,
     ) {

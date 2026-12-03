@@ -41,7 +41,7 @@
 //!
 //! | Exit | Meaning | stdout | What the caller must do |
 //! |---|---|---|---|
-//! | `0` | BLOCKED — reason token: `OPEN_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` / `BRANCH_EXISTS feature/issue-N` / `MERGED_PR #X` / `TRIAGE` | the token | **Hard-abort the claim.** |
+//! | `0` | BLOCKED — reason token: `OPEN_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRACKER` / `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` / `BRANCH_EXISTS feature/issue-N` / `MERGED_PR #X` / `TRIAGE` | the token | **Hard-abort the claim.** |
 //! | [`EX_SAFE_TO_CLAIM`] (1) | verified safe to claim | empty | Claim. |
 //! | [`EX_PROBE_FAILED`] (5) | no verdict — any leg's read failed, or the current directory could not be resolved | empty | **Fail closed.** Treat as blocked; check by hand. |
 //!
@@ -84,6 +84,18 @@
 //! is a no-op for every role and only a human removes it, so like `FROZEN` it
 //! is never overridable. `FROZEN` wins when both are present.
 //!
+//! `TRACKER` (#10886, #16137) is read off the same snapshot: the issue body
+//! carries `<!-- loom:tracker -->` alone on a line, outside a code fence — a
+//! living tracker or governance hub, never a Builder deliverable (#13244
+//! taught the step classifier that; this leg closes the hand-claim and
+//! finding-work paths, which both gate here). The body rides beside `labels`
+//! on the one read leg 2 already makes, and is matched by the classifier's
+//! own [`crate::step_dispatch::gather::has_tracker_marker`], so a quoted,
+//! inline or fenced mention does not count. A response with no readable
+//! `body` is an incomplete answer (`LabelLeg::Unknown`), never evidence
+//! that the marker is absent. Like `FROZEN` it is never overridable, and
+//! `FROZEN`/`OPERATOR` win when both are present.
+//!
 //! `CLOSED` (#11863) comes off the same read (`state` rides beside `labels`
 //! and `url`, zero extra calls): a closed issue has no work left to claim,
 //! and a targeted `/loom:builder <N>` on one would build a PR whose
@@ -108,10 +120,10 @@
 //! `LEASE_ALREADY_HELD` **when the lease's host is this host's published
 //! lease host** (another host's fresh lease is a real cross-host race and
 //! still blocks), and `BRANCH_EXISTS`. Nothing else is touched: `OPEN_PR`,
-//! `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN`, `OPERATOR` and `TRIAGE`
-//! refuse whoever claimed (`TRIAGE` is read ahead of the claim label for an
-//! owned claim, so the label cannot hide it), and an unreadable leg still
-//! fails closed. The exception used to live only in the Builder prompt's
+//! `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN`, `OPERATOR`, `TRACKER` and
+//! `TRIAGE` refuse whoever claimed (`TRIAGE` is read ahead of the claim label
+//! for an owned claim, so the label cannot hide it), and an unreadable leg
+//! still fails closed. The exception used to live only in the Builder prompt's
 //! prose, which a low-effort session did not apply and so refused its own
 //! dispatcher's claim on every step; see [`OwnedClaim`].
 //!
@@ -225,6 +237,9 @@ pub(crate) enum LabelLeg {
     /// Read succeeded and the issue carries the operator hold (#11861): a
     /// human must act, and no role does. Never overridable.
     OperatorHold,
+    /// Read succeeded and the issue body carries the tracker marker
+    /// (#10886): a living tracker, never Builder work. Never overridable.
+    Tracker,
     /// Read succeeded and the issue carries `loom:triage` (#12713): Curator
     /// has not decided it yet, so no Builder may claim it.
     AwaitingCurator,
@@ -563,6 +578,16 @@ pub(crate) fn decide_for(
                             .to_string(),
                     );
                 }
+                LabelLeg::Tracker => {
+                    return blocked(
+                        issue,
+                        "TRACKER",
+                        "the issue body carries `<!-- loom:tracker -->` alone on a line (#10886): \
+                         a living tracker or governance hub, never a Builder deliverable. \
+                         --force-claim never overrides it."
+                            .to_string(),
+                    );
+                }
                 LabelLeg::AwaitingCurator => {
                     stop = overridable(
                         "the issue carries `loom:triage` (#12713): Curator has not decided it \
@@ -728,6 +753,11 @@ pub(crate) fn url_is_pull_request(url: &str) -> bool {
 /// without complaint, so this is the only point in the claim walk where the
 /// target's *kind* is observable at all.
 ///
+/// The body rides on the same read for the third question (#10886): a body
+/// carrying the tracker marker is [`LabelLeg::Tracker`]. An absent or
+/// non-string `body` is an incomplete answer ([`LabelLeg::Unknown`]), never
+/// evidence that the marker is absent.
+///
 /// The unowned read; [`handle`] calls [`read_claim_labels_for`].
 #[cfg(test)]
 pub(crate) fn read_claim_labels(gh_bin: &Path, root: &Path, issue: u32) -> LabelLeg {
@@ -755,7 +785,7 @@ pub(crate) fn read_claim_labels_for(
             "view",
             &issue.to_string(),
             "--json",
-            "labels,state,url",
+            "labels,state,url,body",
         ])
         .args(crate::claim_reconciliation::gh_call::loom_repo_flag());
     let out = match crate::claim_reconciliation::gh_call::graphql_output(inv) {
@@ -766,8 +796,8 @@ pub(crate) fn read_claim_labels_for(
         }
         _ => return LabelLeg::Unknown,
     };
-    // `gh issue view --json labels,state,url` emits
-    // `{"labels":[{"name":"..."},…],"state":"OPEN","url":"https://…/issues/42"}`.
+    // `gh issue view --json labels,state,url,body` emits
+    // `{"labels":[{"name":"..."},…],"state":"OPEN","url":"https://…/issues/42","body":"…"}`.
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
         return LabelLeg::Unknown;
     };
@@ -794,7 +824,22 @@ pub(crate) fn read_claim_labels_for(
         .iter()
         .filter_map(|l| l.get("name").and_then(|n| n.as_str()).map(String::from))
         .collect();
-    classify_claim_labels(&labels, claim_owned)
+    let Some(body) = readable_body(&parsed) else {
+        return LabelLeg::Unknown;
+    };
+    classify_claim_labels_with_body(&labels, claim_owned, body)
+}
+
+/// The `body` field of an issue snapshot as the tracker leg reads it
+/// (#10886): a string is the body, `null` is an empty one, and anything else
+/// — the field absent, or not a string — is `None`: an incomplete answer,
+/// not evidence that no marker is there.
+fn readable_body(snapshot: &serde_json::Value) -> Option<Option<&str>> {
+    match snapshot.get("body") {
+        Some(serde_json::Value::String(body)) => Some(Some(body.as_str())),
+        Some(serde_json::Value::Null) => Some(None),
+        _ => None,
+    }
 }
 
 fn read_claim_labels_rest(
@@ -833,7 +878,8 @@ fn read_claim_labels_rest(
             (!name.is_empty()).then(|| name.to_owned())
         })
         .collect::<Option<_>>()?;
-    Some(classify_claim_labels(&labels, claim_owned))
+    let body = readable_body(&json)?;
+    Some(classify_claim_labels_with_body(&labels, claim_owned, body))
 }
 
 pub(crate) fn classify_claim_labels(labels: &[String], claim_owned: bool) -> LabelLeg {
@@ -855,6 +901,24 @@ pub(crate) fn classify_claim_labels(labels: &[String], claim_owned: bool) -> Lab
         LabelLeg::AwaitingCurator
     } else {
         LabelLeg::Clean
+    }
+}
+
+/// [`classify_claim_labels`] with the one question only the body can answer
+/// (#10886): a body carrying the tracker marker — alone on a line, outside a
+/// code fence, by the step classifier's own matcher, #13244 — is
+/// [`LabelLeg::Tracker`], ahead of any claim label so an owned claim cannot
+/// hide it. A label that refuses harder (`Frozen`, `OperatorHold`) still wins.
+pub(crate) fn classify_claim_labels_with_body(
+    labels: &[String],
+    claim_owned: bool,
+    body: Option<&str>,
+) -> LabelLeg {
+    let leg = classify_claim_labels(labels, claim_owned);
+    match leg {
+        LabelLeg::Frozen | LabelLeg::OperatorHold => leg,
+        _ if crate::step_dispatch::gather::has_tracker_marker(body) => LabelLeg::Tracker,
+        _ => leg,
     }
 }
 
@@ -1034,7 +1098,7 @@ pub(crate) fn remote_branch_leg(git_bin: &Path, root: &Path, issue: u32) -> Bran
         .arg("origin")
         .arg(format!("feature/issue-{issue}"))
         .current_dir(root);
-    match cmd.output() {
+    match crate::proc_exec::output(&mut cmd) {
         Ok(out) => classify_ls_remote(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
         Err(_) => BranchLeg::ProbeFailed,
     }
@@ -1317,6 +1381,47 @@ mod tests {
                 force,
             );
             assert_eq!((v.code, v.stdout.as_str()), (0, "OPERATOR"), "force={force}");
+        }
+    }
+
+    /// #10886/#16137: a tracker-marked body is `TRACKER`, exit 0, and
+    /// `--force-claim` never overrides it — the gate every claim path runs,
+    /// so no Builder session is spent on a living tracker again.
+    #[test]
+    fn a_tracker_marked_issue_is_blocked_with_the_tracker_token_even_when_forced() {
+        for force in [false, true] {
+            let v = decide(
+                16137,
+                &evidence(OpenPrProbe::NoneOpen, Some(LabelLeg::Tracker), None, None),
+                force,
+            );
+            assert_eq!((v.code, v.stdout.as_str()), (0, "TRACKER"), "force={force}");
+            assert!(v.stderr.contains("loom:tracker"), "{}", v.stderr);
+            assert!(v.stderr.contains("never overrides"), "{}", v.stderr);
+            assert!(v.stderr.contains("Hard-abort"), "{}", v.stderr);
+        }
+    }
+
+    /// The tracker verdict is decided on the label leg alone: a fresh lease
+    /// or a remote branch behind it never changes the token, forced or not.
+    #[test]
+    fn a_tracker_verdict_wins_over_the_later_legs() {
+        for force in [false, true] {
+            let v = decide(
+                16137,
+                &evidence(
+                    OpenPrProbe::NoneOpen,
+                    Some(LabelLeg::Tracker),
+                    Some(LeaseLeg::Held {
+                        host: "host-a".to_string(),
+                        sweep_id: "sweep-x".to_string(),
+                    }),
+                    Some(BranchLeg::Exists),
+                ),
+                force,
+            );
+            assert_eq!((v.code, v.stdout.as_str()), (0, "TRACKER"), "force={force}");
+            assert!(!v.stderr.contains("--force-claim overriding"), "{}", v.stderr);
         }
     }
 
@@ -1649,6 +1754,7 @@ mod tests {
             (label(LabelLeg::Closed), "CLOSED"),
             (label(LabelLeg::Frozen), "FROZEN"),
             (label(LabelLeg::OperatorHold), "OPERATOR"),
+            (label(LabelLeg::Tracker), "TRACKER"),
             (label(LabelLeg::AwaitingCurator), "TRIAGE"),
         ] {
             let v = decide_for(20, &ev, false, Some(&owned));
@@ -1801,14 +1907,7 @@ mod tests {
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
-        }
+        crate::exec_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}"));
         path
     }
 
@@ -1886,7 +1985,7 @@ mod tests {
         let real_issue = write_exec(
             dir.path(),
             "gh-issue.sh",
-            r#"echo '{"labels":[{"name":"loom:issue"}],"url":"https://github.com/o/r/issues/42"}'"#,
+            r#"echo '{"labels":[{"name":"loom:issue"}],"url":"https://github.com/o/r/issues/42","body":""}'"#,
         );
         assert_eq!(read_claim_labels(&real_issue, dir.path(), 42), LabelLeg::Clean);
     }
@@ -1898,7 +1997,7 @@ mod tests {
         let claimed = write_exec(
             dir.path(),
             "gh-claimed.sh",
-            r#"echo '{"labels":[{"name":"loom:issue"},{"name":"loom:building"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:issue"},{"name":"loom:building"}],"body":""}'"#,
         );
         assert_eq!(
             read_claim_labels(&claimed, dir.path(), 42),
@@ -1908,7 +2007,7 @@ mod tests {
         let clean = write_exec(
             dir.path(),
             "gh-clean.sh",
-            r#"echo '{"labels":[{"name":"loom:issue"},{"name":"loom:curated"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:issue"},{"name":"loom:curated"}],"body":""}'"#,
         );
         assert_eq!(read_claim_labels(&clean, dir.path(), 42), LabelLeg::Clean);
 
@@ -1917,7 +2016,7 @@ mod tests {
         let triaged = write_exec(
             dir.path(),
             "gh-triaged.sh",
-            r#"echo '{"labels":[{"name":"loom:triage"},{"name":"loom:building"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:triage"},{"name":"loom:building"}],"body":""}'"#,
         );
         assert_eq!(
             read_claim_labels_for(&triaged, dir.path(), 42, true),
@@ -1936,18 +2035,22 @@ mod tests {
         let frozen = write_exec(
             dir.path(),
             "gh-frozen.sh",
-            r#"echo '{"labels":[{"name":"loom:building"},{"name":"loom:frozen"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:building"},{"name":"loom:frozen"}],"body":""}'"#,
         );
         assert_eq!(read_claim_labels(&frozen, dir.path(), 42), LabelLeg::Frozen);
-        let near =
-            write_exec(dir.path(), "gh-near.sh", r#"echo '{"labels":[{"name":"loom:frozen-x"}]}'"#);
+        let near = write_exec(
+            dir.path(),
+            "gh-near.sh",
+            r#"echo '{"labels":[{"name":"loom:frozen-x"}],"body":""}'"#,
+        );
         assert_eq!(read_claim_labels(&near, dir.path(), 42), LabelLeg::Clean);
 
         // #11861: the operator hold, under its name or a retired one, is
         // OperatorHold; frozen still wins beside it.
         for (i, hold) in ["loom:operator", "loom:operator-only"].iter().enumerate() {
-            let script =
-                format!(r#"echo '{{"labels":[{{"name":"loom:issue"}},{{"name":"{hold}"}}]}}'"#);
+            let script = format!(
+                r#"echo '{{"labels":[{{"name":"loom:issue"}},{{"name":"{hold}"}}],"body":""}}'"#
+            );
             let held = write_exec(dir.path(), &format!("gh-operator-{i}.sh"), &script);
             assert_eq!(read_claim_labels(&held, dir.path(), 42), LabelLeg::OperatorHold, "{hold}");
         }
@@ -1955,13 +2058,13 @@ mod tests {
         let triage = write_exec(
             dir.path(),
             "gh-triage.sh",
-            r#"echo '{"labels":[{"name":"loom:triage"},{"name":"loom:issue"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:triage"},{"name":"loom:issue"}],"body":""}'"#,
         );
         assert_eq!(read_claim_labels(&triage, dir.path(), 42), LabelLeg::AwaitingCurator);
         let both = write_exec(
             dir.path(),
             "gh-both.sh",
-            r#"echo '{"labels":[{"name":"loom:operator"},{"name":"loom:frozen"}]}'"#,
+            r#"echo '{"labels":[{"name":"loom:operator"},{"name":"loom:frozen"}],"body":""}'"#,
         );
         assert_eq!(read_claim_labels(&both, dir.path(), 42), LabelLeg::Frozen);
 
@@ -1976,7 +2079,7 @@ mod tests {
         let open = write_exec(
             dir.path(),
             "gh-open.sh",
-            r#"echo '{"labels":[{"name":"loom:issue"}],"state":"OPEN","url":"https://github.com/o/r/issues/42"}'"#,
+            r#"echo '{"labels":[{"name":"loom:issue"}],"state":"OPEN","url":"https://github.com/o/r/issues/42","body":""}'"#,
         );
         assert_eq!(read_claim_labels(&open, dir.path(), 42), LabelLeg::Clean);
         // A closed PR is still the kind refusal: kind is asked first.
@@ -2002,12 +2105,124 @@ mod tests {
             dir.path(),
             "gh-counting.sh",
             &format!(
-                r#"echo ran >> '{}'; echo '{{"labels":[{{"name":"loom:issue"}}]}}'"#,
+                r#"echo ran >> '{}'; echo '{{"labels":[{{"name":"loom:issue"}}],"body":""}}'"#,
                 ran.display()
             ),
         );
         assert_eq!(read_claim_labels(&counting, dir.path(), 42), LabelLeg::Clean);
         assert!(ran.is_file(), "the stub itself executed");
+    }
+
+    /// #10886/#16137: the tracker marker — alone on a line, outside a code
+    /// fence — is read off the same `gh issue view` snapshot as the labels,
+    /// whatever `loom:issue`/`points:N` the tracker has picked up. The
+    /// classifier's own matcher decides: quoted, inline and fenced mentions do
+    /// not count; surrounding whitespace and CRLF line endings do.
+    #[test]
+    fn read_claim_labels_refuses_a_tracker_marked_body() {
+        let dir = tempdir().unwrap();
+        let leg = |name: &str, labels: &str, body: &str| {
+            let script = format!(r#"echo '{{"labels":{labels},"body":"{body}"}}'"#);
+            let gh = write_exec(dir.path(), name, &script);
+            read_claim_labels(&gh, dir.path(), 42)
+        };
+        let issue = r#"[{"name":"loom:issue"}]"#;
+        let points = r#"[{"name":"loom:issue"},{"name":"points:1"}]"#;
+        // The standalone marker, with and without a points label.
+        assert_eq!(leg("gh-tracker.sh", issue, "<!-- loom:tracker -->"), LabelLeg::Tracker);
+        assert_eq!(leg("gh-tracker-points.sh", points, "<!-- loom:tracker -->"), LabelLeg::Tracker);
+        // The hub shape (prose, then the marker), padded, and CRLF.
+        assert_eq!(
+            leg("gh-hub.sh", issue, r"Track the gap.\n<!-- loom:tracker -->\n- [ ] #1"),
+            LabelLeg::Tracker
+        );
+        assert_eq!(leg("gh-padded.sh", issue, "  <!-- loom:tracker -->  "), LabelLeg::Tracker);
+        assert_eq!(leg("gh-crlf.sh", issue, r"x\r\n<!-- loom:tracker -->\r\n"), LabelLeg::Tracker);
+        // An owned claim label cannot hide it.
+        let owned = write_exec(
+            dir.path(),
+            "gh-owned-tracker.sh",
+            r#"echo '{"labels":[{"name":"loom:issue"},{"name":"loom:building"}],"body":"<!-- loom:tracker -->"}'"#,
+        );
+        assert_eq!(read_claim_labels_for(&owned, dir.path(), 42, true), LabelLeg::Tracker);
+        // Quoted, inline and fenced mentions do not count.
+        assert_eq!(leg("gh-quoted.sh", issue, "> <!-- loom:tracker -->"), LabelLeg::Clean);
+        assert_eq!(leg("gh-inline.sh", issue, "see <!-- loom:tracker --> inline"), LabelLeg::Clean);
+        assert_eq!(leg("gh-fenced.sh", issue, r"```\n<!-- loom:tracker -->\n```"), LabelLeg::Clean);
+        // A null body is an empty one, not an unreadable one.
+        let null_body = write_exec(
+            dir.path(),
+            "gh-null-body.sh",
+            r#"echo '{"labels":[{"name":"loom:issue"}],"body":null}'"#,
+        );
+        assert_eq!(read_claim_labels(&null_body, dir.path(), 42), LabelLeg::Clean);
+        // No readable body: an incomplete answer fails closed — never the
+        // all-clear.
+        let no_body = write_exec(
+            dir.path(),
+            "gh-no-body.sh",
+            r#"echo '{"labels":[{"name":"loom:issue"}],"body":7}'"#,
+        );
+        assert_eq!(read_claim_labels(&no_body, dir.path(), 42), LabelLeg::Unknown);
+        // A label that refuses harder still wins over the marker.
+        assert_eq!(
+            leg("gh-frozen-tracker.sh", r#"[{"name":"loom:frozen"}]"#, "<!-- loom:tracker -->"),
+            LabelLeg::Frozen
+        );
+        assert_eq!(
+            leg(
+                "gh-operator-tracker.sh",
+                r#"[{"name":"loom:operator"}]"#,
+                "<!-- loom:tracker -->"
+            ),
+            LabelLeg::OperatorHold
+        );
+    }
+
+    /// The marker outranks a claim label, owned or not, and `loom:triage`;
+    /// `Frozen` and `OperatorHold` outrank it. Without the marker the label
+    /// reading is unchanged. Pure.
+    #[test]
+    fn classify_with_body_ranks_the_marker_between_holds_and_claims() {
+        let labels = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let marker = Some("<!-- loom:tracker -->");
+        for (names, owned) in [
+            (vec!["loom:issue"], false),
+            (vec!["loom:issue", "points:1"], false),
+            (vec!["loom:building"], false),
+            (vec!["loom:building"], true),
+            (vec!["loom:triage", "loom:building"], true),
+        ] {
+            assert_eq!(
+                classify_claim_labels_with_body(&labels(&names), owned, marker),
+                LabelLeg::Tracker,
+                "{names:?} owned={owned}"
+            );
+        }
+        assert_eq!(
+            classify_claim_labels_with_body(&labels(&["loom:frozen"]), false, marker),
+            LabelLeg::Frozen
+        );
+        assert_eq!(
+            classify_claim_labels_with_body(&labels(&["loom:operator"]), false, marker),
+            LabelLeg::OperatorHold
+        );
+        assert_eq!(
+            classify_claim_labels_with_body(
+                &labels(&["loom:issue", "points:1"]),
+                false,
+                Some("see <!-- loom:tracker --> inline")
+            ),
+            LabelLeg::Clean
+        );
+        assert_eq!(
+            classify_claim_labels_with_body(&labels(&["loom:building"]), false, None),
+            LabelLeg::Claimed(vec!["loom:building".to_string()])
+        );
+        assert_eq!(
+            classify_claim_labels_with_body(&labels(&["loom:triage"]), false, None),
+            LabelLeg::AwaitingCurator
+        );
     }
 
     fn claim_label_fallback(
@@ -2043,29 +2258,40 @@ esac"#,
             ),
             (r#"{"number":42,"state":"closed","labels":[]}"#, LabelLeg::Closed),
             (
-                r#"{"number":42,"state":"open","labels":[{"name":"loom:frozen"}]}"#,
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:frozen"}],"body":"<!-- loom:tracker -->"}"#,
                 LabelLeg::Frozen,
             ),
             (
-                r#"{"number":42,"state":"open","labels":[{"name":"loom:operator"}]}"#,
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:operator"}],"body":""}"#,
                 LabelLeg::OperatorHold,
             ),
             (
-                r#"{"number":42,"state":"open","labels":[{"name":"loom:triage"}]}"#,
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:triage"}],"body":""}"#,
                 LabelLeg::AwaitingCurator,
             ),
-            (r#"{"number":42,"state":"open","labels":[]}"#, LabelLeg::Clean),
+            (r#"{"number":42,"state":"open","labels":[],"body":""}"#, LabelLeg::Clean),
+            // #10886: the marker alone on a line is TRACKER on the REST path
+            // too, whatever `loom:issue`/`points:N` the tracker has picked up.
+            (
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:issue"}],"body":"Tracker.\n<!-- loom:tracker -->\n"}"#,
+                LabelLeg::Tracker,
+            ),
+            (
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:issue"},{"name":"points:1"}],"body":"<!-- loom:tracker -->"}"#,
+                LabelLeg::Tracker,
+            ),
         ] {
             assert_eq!(rest(payload, false), expected);
         }
         for label in ["loom:building", "loom:reviewing", "loom:treating"] {
-            let payload =
-                format!(r#"{{"number":42,"state":"open","labels":[{{"name":"{label}"}}]}}"#);
+            let payload = format!(
+                r#"{{"number":42,"state":"open","labels":[{{"name":"{label}"}}],"body":""}}"#
+            );
             assert_eq!(rest(&payload, false), LabelLeg::Claimed(vec![label.into()]));
         }
         assert_eq!(
             rest(
-                r#"{"number":42,"state":"open","labels":[{"name":"loom:building"},{"name":"loom:triage"}]}"#,
+                r#"{"number":42,"state":"open","labels":[{"name":"loom:building"},{"name":"loom:triage"}],"body":""}"#,
                 true
             ),
             LabelLeg::AwaitingCurator
@@ -2081,6 +2307,11 @@ esac"#,
             r#"{"number":42,"labels":[]}"#,
             r#"{"number":42,"state":"open","labels":[{}]}"#,
             r#"{"number":42,"state":"open","labels":[],"pull_request":false}"#,
+            // #10886: a snapshot with no readable `body` cannot say the
+            // tracker marker is absent — incomplete, not clean.
+            r#"{"number":42,"state":"open","labels":[]}"#,
+            r#"{"number":42,"state":"open","labels":[],"body":42}"#,
+            r#"{"number":42,"state":"open","labels":[],"body":["<!-- loom:tracker -->"]}"#,
         ] {
             assert_eq!(
                 claim_label_fallback(dir.path(), GRAPHQL_EXHAUSTED, payload, false),
@@ -2180,5 +2411,30 @@ exit 1"#,
 
         let failing = write_exec(dir.path(), "git-fail.sh", "echo 'no network' >&2\nexit 128");
         assert_eq!(remote_branch_leg(&failing, dir.path(), 42), BranchLeg::ProbeFailed);
+    }
+
+    #[test]
+    fn remote_branch_leg_waits_out_a_fixture_still_open_for_writing() {
+        let dir = tempdir().unwrap();
+        let exists =
+            write_exec(dir.path(), "git-busy.sh", r#"echo "aef1c2 refs/heads/feature/issue-42""#);
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exists)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(writer);
+        });
+        crate::exec_test_support::reset_refused_execs();
+
+        let leg = remote_branch_leg(&exists, dir.path(), 42);
+        releaser.join().unwrap();
+
+        assert_eq!(leg, BranchLeg::Exists);
+        assert!(
+            crate::exec_test_support::take_refused_execs() >= 1,
+            "the exec was never refused, so no wait was exercised"
+        );
     }
 }

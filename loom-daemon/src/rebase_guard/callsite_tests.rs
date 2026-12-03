@@ -80,7 +80,13 @@ fn judge_no_longer_carries_its_own_empty_diff_predicate() {
 fn every_prompt_call_site_warns_when_the_guard_gives_no_answer() {
     for (rel, base, expected) in [
         ("defaults/.claude/commands/loom/judge.md", "origin/main", 2),
-        ("defaults/.claude/commands/loom/doctor.md", "\"$BASE_TIP\"", 2),
+        // A fork checkout has no `@{push}` or `origin/<branch>`: the Doctor names
+        // the head its push replaces, or the guard cannot answer there.
+        (
+            "defaults/.claude/commands/loom/doctor.md",
+            "\"$BASE_TIP\" --old \"$PUSH_LEASE_SHA\"",
+            2,
+        ),
     ] {
         let text = shipped(rel);
         let call = format!("RG=0; loom-daemon forge rebase-guard --base {base} || RG=$?");

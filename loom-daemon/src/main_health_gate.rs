@@ -214,10 +214,10 @@ const MAX_STATUS_REASON_CHARS: usize = 240;
 /// Cheaply-checked halt flag shared between the gate loop (writer) and the
 /// [`crate::work_finder`] loop (reader).
 ///
-/// Modeled on [`crate::health_monitor::TmuxHealthState`]'s `Arc<Atomic*>`
-/// idiom: safe under concurrent access from the gate-check thread and the
-/// work-finder tick with no mutex. `halted == true` means "a `buildGate` run
-/// against `main` most recently failed — do not dispatch new work."
+/// `halted` is a plain `AtomicBool` behind the shared `Arc<MainHealthState>`:
+/// safe under concurrent access from the gate-check thread and the work-finder
+/// tick with no mutex. `halted == true` means "a `buildGate` run against `main`
+/// most recently failed — do not dispatch new work."
 pub struct MainHealthState {
     /// Whether autonomous dispatch is currently halted due to a **verified-red**
     /// `main` — a gate command that ran to completion and reported failure.

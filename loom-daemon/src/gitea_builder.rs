@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::comment_trust::{allowlist_from_config, trusted_by, Author};
-use crate::forge_check_claim::{classify_claim_labels, lease_leg, LabelLeg, LeaseLeg, LeaseRow};
+use crate::forge_check_claim::{
+    classify_claim_labels_with_body, lease_leg, LabelLeg, LeaseLeg, LeaseRow,
+};
 use crate::forge_cmd::GiteaConfig;
 use crate::parent_link::{parent_marker, split_state_from_children, SplitState};
 use crate::worktree_ops::gh::{
@@ -117,7 +119,7 @@ impl Repository {
             .iter()
             .map(|l| Ok(string(l, "name")?.to_owned()))
             .collect::<Result<Vec<_>>>()?;
-        Ok(classify_claim_labels(&labels, owned))
+        Ok(classify_claim_labels_with_body(&labels, owned, Some(body(&row)?)))
     }
 
     /// The same pull listing supplies both PR legs. Inspect promotion history

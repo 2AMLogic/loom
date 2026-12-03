@@ -6,6 +6,7 @@ use crate::doctor_handback::held_review::{
     self as held, Forge, Intent, Mode, Observation, Outcome,
 };
 use crate::forge_merge_queue::github::GhQueueApi;
+use crate::sweep_registry::step_lease_owner::parse_role_lease_rows;
 use chrono::Utc;
 use serde_json::Value;
 use std::path::Path;
@@ -58,7 +59,7 @@ fn can_act(comments: &[Value], mode: Mode, explicit_pid: Option<u32>) -> Option<
             count += 1;
         }
     }
-    let rows = pr_lease::parse_rows(&listing);
+    let rows = parse_role_lease_rows(listing.as_bytes());
     if rows.len() != count
         || rows
             .iter()

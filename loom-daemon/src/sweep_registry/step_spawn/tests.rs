@@ -545,26 +545,18 @@ fn a_step_past_its_timeout_is_reaped_and_its_claim_restored() {
         reg.entries.insert(
             id.clone(),
             SweepInfo {
-                sweep_id: id.clone(),
-                kind: SweepKind::Step {
-                    item,
-                    role: StepRole::Judge,
-                },
-                pid,
                 pgid: Some(pid),
-                token_name: "unknown".into(),
                 runtime: "claude".into(),
-                runtime_source: None,
-                log_path: reg.compute_step_log_path(item, StepRole::Judge),
-                idempotency_key: None,
                 started_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
+                ..SweepInfo::test_fixture(
+                    id.clone(),
+                    SweepKind::Step {
+                        item,
+                        role: StepRole::Judge,
+                    },
+                    pid,
+                    reg.compute_step_log_path(item, StepRole::Judge),
+                )
             },
         );
         (id, pid)
@@ -1197,6 +1189,66 @@ fn a_provider_exhausted_step_carries_the_exhaustion_class() {
     );
 }
 
+/// #16273: only a SIGKILL-shaped end (137) whose scope hit its memory
+/// ceiling is a memory-ceiling death; a timeout, a cancel, any other exit,
+/// or a plain SIGKILL with no ceiling behind it keeps its class.
+#[test]
+fn a_sigkill_behind_a_scope_at_its_ceiling_is_a_memory_ceiling_death() {
+    use crate::ram_peaks::{MemoryEvents, ScopeMemory};
+    let killed = ScopeMemory {
+        peak_bytes: 8,
+        limit_bytes: Some(8),
+        events: MemoryEvents {
+            max: 2,
+            oom_kill: 1,
+        },
+    };
+    let plain = ScopeMemory {
+        events: MemoryEvents::default(),
+        ..killed
+    };
+    let ceiling = |end, memory| super::capture::step_memory_ceiling(end, memory);
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&killed)),
+        Some(killed),
+        "the kernel's kill at the ceiling"
+    );
+    let touched = ScopeMemory {
+        events: MemoryEvents {
+            max: 1,
+            oom_kill: 0,
+        },
+        ..killed
+    };
+    assert_eq!(
+        ceiling(StepEnd::Exited(Some(137)), Some(&touched)),
+        Some(touched),
+        "a limit touched, no kill counted at the last read"
+    );
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), Some(&plain)), None, "a plain SIGKILL");
+    assert_eq!(ceiling(StepEnd::Exited(Some(137)), None), None, "no scope to read");
+    for end in [
+        StepEnd::Exited(Some(1)),
+        StepEnd::Exited(None),
+        StepEnd::TimedOut,
+        StepEnd::Cancelled,
+    ] {
+        assert_eq!(ceiling(end, Some(&killed)), None, "{end:?} is not the kill's shape");
+    }
+    assert_eq!(super::capture::exit_code_of(StepEnd::Exited(Some(137))), Some(137));
+    assert_eq!(super::capture::exit_code_of(StepEnd::TimedOut), None);
+    assert_eq!(super::capture::exit_code_of(StepEnd::Cancelled), None);
+    // The end's fold: the sized failure replaces the exit shape on both
+    // vocabularies, and carries the code and the two sizes.
+    let failure = crate::observability::lifecycle::RoleFailure::memory_ceiling(
+        &killed,
+        super::capture::exit_code_of(StepEnd::Exited(Some(137))),
+    );
+    assert_eq!(failure.class(), crate::observability::lifecycle::MEMORY_CEILING_CLASS);
+    assert_eq!(failure.exit_code(), Some(137));
+    assert_eq!(failure.scope(), Some((8, Some(8))));
+}
+
 /// #13966: the bridge-to-end hand-off is a take-once read of a bounded map.
 #[test]
 fn a_noted_provider_exhaustion_is_taken_once() {
@@ -1743,7 +1795,7 @@ if [[ "$1 $2" == 'issue edit' ]]; then
 fi
 if [[ "$1 $2" == 'issue view' ]]; then
   [[ -f '{root}/unreadable' ]] && exit 1
-  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",labels:map({{name:.}})}}' "$labels"
+  jq '{{state:"OPEN",url:"https://github.com/rjwalters/loom/issues/12133",body:"",labels:map({{name:.}})}}' "$labels"
   exit 0
 fi
 if [[ "$1" == api && "$*" == *closed_at* ]]; then

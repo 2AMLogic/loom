@@ -448,15 +448,13 @@ fn plan_from(
     cache: &Path,
     registered: &[Registered],
 ) -> anyhow::Result<crate::fleet_store::roster::Plan> {
-    roster_pass(
-        forge,
-        cache,
-        &location(),
+    let loaded = fetch::load(forge, cache, &location(), Policy::FailClosed, Utc::now())?;
+    plan_snapshot(
+        &loaded.snapshot,
         Path::new("/home/op"),
         registered,
         &|p: &Path| p.to_path_buf(),
         &|_: &Path| true,
-        Utc::now(),
     )
 }
 
@@ -466,7 +464,7 @@ fn roster_drift_is_reported_without_applying_by_default() {
     let cache = tempfile::tempdir().expect("cache");
     let plan = plan_from(&forge, cache.path(), &[]).expect("plan");
     let mut applied: Vec<String> = Vec::new();
-    let pass = summarize_roster(&plan, false, &mut |c| {
+    let pass = roster_clone::summarize(&plan, false, &roster_clone::Clones::off(), &mut |c| {
         applied.push(roster::describe(c));
         Ok(())
     });
@@ -483,7 +481,7 @@ fn auto_apply_applies_every_appliable_change() {
     // Registered at the wrong weight -> one SetWeight change.
     let plan = plan_from(&forge, cache.path(), &[registered("/srv/src/app", 100)]).expect("plan");
     let mut applied: Vec<String> = Vec::new();
-    let pass = summarize_roster(&plan, true, &mut |c| {
+    let pass = roster_clone::summarize(&plan, true, &roster_clone::Clones::off(), &mut |c| {
         applied.push(roster::describe(c));
         Ok(())
     });
@@ -497,19 +495,18 @@ fn auto_apply_applies_every_appliable_change() {
 fn a_missing_clone_is_counted_unapplied_and_never_applied() {
     let forge = FakeForge::new(sample_files());
     let cache = tempfile::tempdir().expect("cache");
-    let plan = roster_pass(
-        &forge,
-        cache.path(),
-        &location(),
+    let loaded = fetch::load(&forge, cache.path(), &location(), Policy::FailClosed, Utc::now())
+        .expect("load");
+    let plan = plan_snapshot(
+        &loaded.snapshot,
         Path::new("/home/op"),
         &[],
         &|p: &Path| p.to_path_buf(),
         &|_: &Path| false, // nothing is cloned
-        Utc::now(),
     )
     .expect("plan");
     let mut applied = 0usize;
-    let pass = summarize_roster(&plan, true, &mut |_| {
+    let pass = roster_clone::summarize(&plan, true, &roster_clone::Clones::off(), &mut |_| {
         applied += 1;
         Ok(())
     });

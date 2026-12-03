@@ -1,6 +1,7 @@
 //! The multi-workspace loop's `work_finder: tick` INFO line, split out of the
 //! size-frozen `work_finder.rs`.
 
+use super::tick_watchdog::Stall;
 use super::TickReport;
 use crate::eager_reclaim::EagerReclaimReport;
 use crate::step_dispatch::gather_budget::millis;
@@ -123,6 +124,30 @@ impl TickTiming<'_> {
     }
 }
 
+/// The token that distinguishes the watchdog's stall line from every other
+/// `work_finder:` line. Those all mean the loop is alive; this one means it is
+/// not, so `health`'s log-corroboration probe must skip it (#16434).
+pub const STALL_LINE_MARKER: &str = " stalled host_id=";
+
+/// The watchdog's ERROR line for a tick that started and never completed
+/// (#16434). It names the tick and its age so an operator can pair it with the
+/// tick's `start` line.
+pub(super) fn stall_line(host_id: &str, process_id: Uuid, stall: &Stall) -> String {
+    format!(
+        "work_finder: tick {} stalled host_id={:?} process_instance_id={} age_s={} deadline_s={} \
+         ({}x the tick deadline + {}s pre-dispatch allowance, #16434) — started but not complete: blocked on a call the #12074 \
+         deadline cannot interrupt (#16431); no later tick runs until it returns. Report only: the \
+         daemon is not exited, as a restart's safety for in-flight sweeps is unverified",
+        stall.tick,
+        host_id,
+        process_id,
+        stall.age.as_secs(),
+        stall.budget.as_secs(),
+        stall.factor,
+        stall.allowance.as_secs(),
+    )
+}
+
 /// The tick-level figures the line reports beside `report`'s counters.
 #[derive(Debug, Clone)]
 pub struct TickLine {
@@ -203,6 +228,19 @@ pub fn log(report: &TickReport, t: &TickLine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stall_line_carries_the_marker_health_skips() {
+        let stall = super::super::tick_watchdog::Stall {
+            tick: 17,
+            age: std::time::Duration::from_secs(1200),
+            budget: std::time::Duration::from_secs(90),
+            factor: 3,
+            allowance: std::time::Duration::from_secs(900),
+        };
+        let line = stall_line("host-a", Uuid::nil(), &stall);
+        assert!(line.contains(STALL_LINE_MARKER), "{line}");
+    }
 
     #[test]
     fn the_tick_line_names_the_cap() {

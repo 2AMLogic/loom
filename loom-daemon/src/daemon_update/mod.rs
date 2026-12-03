@@ -62,6 +62,7 @@ pub mod verify;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::release_resolve::{build_time_repo, Inputs};
 use args::{Args, FetchMode};
 use supervisor::{Detected, Manager};
 
@@ -612,9 +613,27 @@ impl Stage {
 /// resolved" branch, which cannot occur when the resolver and the caller are
 /// the same binary.
 fn resolve_json_and_exit(a: &Args, repo_root: &Path, installed_bin: Option<&Path>) -> ! {
-    use crate::release_resolve::{build_time_repo, emit, resolve, Inputs, Resolution};
+    use crate::release_resolve::{emit, resolve, Resolution};
 
-    let inputs = Inputs {
+    let resolution = resolve(&resolve_inputs(a, repo_root, installed_bin));
+    // Exactly one line on stdout, and nothing else ever written there.
+    println!("{}", emit::to_json(&resolution));
+    exit(match resolution {
+        Resolution::Resolved(_) => 0,
+        Resolution::Unresolved(_) | Resolution::Unavailable(_) => 1,
+    })
+}
+
+/// What `--resolve-json` asks the resolver, built from the same `Args` a real
+/// run proceeds on (#16290): `Args::parse` already read
+/// `LOOM_DAEMON_UPDATE_FETCH` through the shell's own token set, with argv
+/// after env, and a real run gates the artifact path on `fetch_mode` alone.
+fn resolve_inputs<'a>(
+    a: &Args,
+    repo_root: &'a Path,
+    installed_bin: Option<&'a Path>,
+) -> Inputs<'a> {
+    Inputs {
         repo_root,
         target_override: std::env::var("LOOM_DAEMON_UPDATE_TARGET").ok(),
         repo_override: std::env::var("LOOM_DAEMON_UPDATE_GH_REPO").ok(),
@@ -623,17 +642,9 @@ fn resolve_json_and_exit(a: &Args, repo_root: &Path, installed_bin: Option<&Path
             .map(PathBuf::from),
         build_time_repo: build_time_repo(),
         installed_bin: installed_bin.map(Path::to_path_buf),
-        fetch_disabled: a.fetch_mode == FetchMode::Off
-            || !crate::env_flag::env_default_on("LOOM_DAEMON_UPDATE_FETCH"),
+        fetch_disabled: a.fetch_mode == FetchMode::Off,
         min_version: None,
-    };
-    let resolution = resolve(&inputs);
-    // Exactly one line on stdout, and nothing else ever written there.
-    println!("{}", emit::to_json(&resolution));
-    exit(match resolution {
-        Resolution::Resolved(_) => 0,
-        Resolution::Unresolved(_) | Resolution::Unavailable(_) => 1,
-    })
+    }
 }
 
 /// From `--check` onwards.
@@ -1103,4 +1114,78 @@ pub fn args_or_none(restart_args: &[String]) -> String {
 /// `${RESTART_ARGS[*]:-}` — the joined flags, or the empty string.
 pub fn args_or_empty(restart_args: &[String]) -> String {
     restart_args.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release_resolve::{emit, resolve};
+    use serial_test::serial;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn fetch_disabled(argv: &[String]) -> bool {
+        resolve_inputs(&Args::parse(argv), Path::new("."), None).fetch_disabled
+    }
+
+    /// Run `f` with `LOOM_DAEMON_UPDATE_FETCH` set to `value` (unset when
+    /// `None`), restoring the prior value afterward.
+    fn with_fetch_env<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let prev = std::env::var("LOOM_DAEMON_UPDATE_FETCH").ok();
+        match value {
+            Some(v) => std::env::set_var("LOOM_DAEMON_UPDATE_FETCH", v),
+            None => std::env::remove_var("LOOM_DAEMON_UPDATE_FETCH"),
+        }
+        let result = f();
+        match prev {
+            Some(p) => std::env::set_var("LOOM_DAEMON_UPDATE_FETCH", p),
+            None => std::env::remove_var("LOOM_DAEMON_UPDATE_FETCH"),
+        }
+        result
+    }
+
+    /// #16290: a real run gates the artifact path on `Args::fetch_mode` alone,
+    /// so `--resolve-json` must derive `fetch_disabled` from that one field.
+    /// A second env read lost argv precedence (`--fetch` under an ambient `0`)
+    /// and widened the token set past the shell's (`off`, ` 0 `, `FALSE`).
+    #[test]
+    #[serial]
+    fn resolve_json_predicts_the_run_through_args_alone() {
+        // argv beats env, both directions.
+        with_fetch_env(Some("0"), || {
+            assert!(!fetch_disabled(&argv(&["--fetch"])), "--fetch must beat an ambient 0");
+            assert!(fetch_disabled(&argv(&[])), "env 0 alone disables the fetch");
+        });
+        // The emitted line for env 0 alone: the payload `--resolve-json`
+        // prints reports the fetch as disabled. `resolve` answers this gate
+        // before asking the forge anything, so it renders offline.
+        let line = with_fetch_env(Some("0"), || {
+            let inputs = resolve_inputs(&Args::parse(&argv(&[])), Path::new("."), None);
+            emit::to_json(&resolve(&inputs))
+        });
+        assert_eq!(line["ok"], serde_json::json!(false), "{line}");
+        assert!(
+            line["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("artifact-fetch is disabled")),
+            "{line}"
+        );
+        with_fetch_env(Some("1"), || {
+            assert!(fetch_disabled(&argv(&["--no-fetch"])), "--no-fetch must beat an ambient 1");
+            assert!(!fetch_disabled(&argv(&[])));
+        });
+        // Outside the shell-parity set a real run stays `auto` and fetches;
+        // the JSON must not report the fetch as disabled.
+        for v in ["off", " 0 ", "FALSE", "OFF", "NO", " Off "] {
+            with_fetch_env(Some(v), || {
+                assert_eq!(Args::parse(&argv(&[])).fetch_mode, FetchMode::Auto, "{v:?}");
+                assert!(!fetch_disabled(&argv(&[])), "{v:?} must not disable the fetch");
+            });
+        }
+        with_fetch_env(None, || {
+            assert!(!fetch_disabled(&argv(&[])), "unset: auto, fetch enabled");
+        });
+    }
 }

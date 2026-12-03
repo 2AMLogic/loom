@@ -25,12 +25,7 @@ uuid = { version = "1.23", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 base64 = "0.23"
-# `functions` enables `create_scalar_function`, which the landed-size
-# execution test (`tests/landed_size_sqlite.rs`) uses to provide the `ln`/`exp`
-# math functions D1 ships and the bundled build does not (#9934). `limits`
-# enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
-# compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
-rusqlite = { version = "0.43", features = ["bundled", "functions", "limits"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
@@ -103,6 +98,12 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 tokio-test = "0.4"
 serial_test = "4.0"
+# `functions` enables `create_scalar_function`, which the landed-size
+# execution test (`tests/landed_size_sqlite.rs`) uses to provide the `ln`/`exp`
+# math functions D1 ships and the bundled build does not (#9934). `limits`
+# enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
+# compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
+rusqlite = { version = "0.43", features = ["functions", "limits"] }
 
 # Explicit so `loom-daemon` keeps its name and path now that a second bin exists.
 [[bin]]
@@ -129,3 +130,10 @@ otlp = []
 # `tokio_unstable` is set via `--cfg` in `.cargo/config.toml` for the SIGUSR1
 # task dump (#12079); declare it so `-D warnings` does not trip unexpected_cfgs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[lints.clippy]
+# A guard created in a `match`/`if let` scrutinee lives to the end of the
+# `match`, so an arm that locks the same `std::sync::Mutex` again waits on
+# itself forever (hold_release.rs, #16431). `deny`, not `warn`, so a bare local
+# `cargo clippy` fails the same way CI's `-D warnings` does.
+significant_drop_in_scrutinee = "deny"

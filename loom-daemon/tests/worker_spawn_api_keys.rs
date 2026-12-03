@@ -626,7 +626,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         /// updater kill switch the child saw (`updater`).
         fn assert_launches_with_pinned_policy(&self, args: &[String], updater: &str) {
             // The guarded policy leads the argv: the per-launch settings
-            // file, then containment.
+            // file, then containment, then the output stream.
             assert_eq!(args[0], "--settings", "{args:?}");
             let settings = PathBuf::from(&args[1]);
             assert!(settings.is_file(), "settings file missing: {settings:?}");
@@ -637,6 +637,11 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             );
             assert_eq!(args[2], "--sandbox", "{args:?}");
             assert_eq!(args.iter().filter(|a| *a == "--sandbox").count(), 1, "{args:?}");
+            // The stream the launch log is read from (#16152): the CLI's
+            // default `text` carries no usage counters.
+            assert_eq!(args[3], "--output-format", "{args:?}");
+            assert_eq!(args[4], "stream-json", "{args:?}");
+            assert_eq!(args.iter().filter(|a| *a == "--output-format").count(), 1, "{args:?}");
             assert_eq!(self.policy(), expected_policy(&self.workspace()));
             // The same policy sits at the CLI's documented default settings
             // location, so it holds whether or not the binary honours
@@ -754,12 +759,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         // The Loom-only permission flag is consumed by the template, never
         // forwarded to the CLI.
         let args = w.args();
-        assert_eq!(args.len(), 7, "{args:?}");
+        assert_eq!(args.len(), 9, "{args:?}");
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-        assert_eq!(args[3], "--model");
-        assert_eq!(args[4], "gemini-4-neon");
-        assert_eq!(args[5], "-p");
-        assert_eq!(args[6], "hello");
+        assert_eq!(args[5], "--model");
+        assert_eq!(args[6], "gemini-4-neon");
+        assert_eq!(args[7], "-p");
+        assert_eq!(args[8], "hello");
         w.assert_launches_with_pinned_policy(&args, "true");
         // HOME was redirected outside every checkout.
         let home = w.fact("HOME=");
@@ -893,12 +898,12 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
         let args = w.args();
-        assert_eq!(args.len(), 7, "{args:?}");
+        assert_eq!(args.len(), 9, "{args:?}");
         w.assert_launches_with_pinned_policy(&args, "true");
-        assert_eq!(args[3], "--model");
-        assert_eq!(args[4], "gemini-4-neon");
-        assert_eq!(args[5], "-p");
-        assert_eq!(args[6], "hello");
+        assert_eq!(args[5], "--model");
+        assert_eq!(args[6], "gemini-4-neon");
+        assert_eq!(args[7], "-p");
+        assert_eq!(args[8], "hello");
     }
 
     /// Extra arguments that do not touch the policy survive it, ahead of the
@@ -909,7 +914,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         w.register_pool("alpha");
         let out = w
             .worker()
-            .env("LOOM_GENERIC_EXTRA_ARGS", "--output-format json --print-timeout=5m")
+            .env("LOOM_GENERIC_EXTRA_ARGS", "--print-timeout=5m")
             .args(["-p", "hello"])
             .output()
             .unwrap();
@@ -925,7 +930,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 &settings.display().to_string(),
                 "--sandbox",
                 "--output-format",
-                "json",
+                "stream-json",
                 "--print-timeout=5m",
                 "--model",
                 "gemini-4-neon",
@@ -970,8 +975,13 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             ("--settings /elsewhere/settings.json", "--settings"),
             ("--settings=/elsewhere/settings.json", "--settings=/elsewhere/settings.json"),
             ("--sandbox=false", "--sandbox=false"),
+            // #16152: the stream is guarded like the policy — an operator's
+            // own `--output-format` would replace the one the usage is read
+            // from, whatever its value.
+            ("--output-format json", "--output-format"),
+            ("--output-format=stream-json", "--output-format=stream-json"),
             (
-                "--output-format json --dangerously-skip-permissions",
+                "--print-timeout=5m --dangerously-skip-permissions",
                 "--dangerously-skip-permissions",
             ),
         ] {
@@ -1004,6 +1014,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             (vec!["--mode", "auto", "-p", "hello"], "--mode"),
             (vec!["--settings", "/elsewhere/settings.json", "-p", "hello"], "--settings"),
             (vec!["--sandbox=false", "-p", "hello"], "--sandbox=false"),
+            (vec!["--output-format", "json", "-p", "hello"], "--output-format"),
             (
                 vec!["--dangerously-skip-permissions=true", "-p", "hello"],
                 "--dangerously-skip-permissions=true",
@@ -1096,11 +1107,14 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{role}: {stderr}");
-            // The guarded policy still leads the argv: settings, containment.
+            // The guarded policy still leads the argv: settings, containment,
+            // the stream.
             let args = w.args();
             assert_eq!(args[0], "--settings", "{role}: {args:?}");
             assert_eq!(args[2], "--sandbox", "{role}: {args:?}");
             assert_eq!(args.iter().filter(|a| *a == "--sandbox").count(), 1, "{role}: {args:?}");
+            assert_eq!(args[3], "--output-format", "{role}: {args:?}");
+            assert_eq!(args[4], "stream-json", "{role}: {args:?}");
             // The server is named after the per-launch HOME, so the allow
             // rule and the registration can only name the same server.
             let home = w.fact("HOME=");

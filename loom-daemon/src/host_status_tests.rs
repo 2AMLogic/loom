@@ -84,6 +84,7 @@ fn readings() -> Readings {
         }),
         volume_free_bytes: Some(1_000_000),
         gpu: None,
+        daemon_rss_bytes: None,
     }
 }
 
@@ -194,6 +195,125 @@ fn a_failed_reading_is_absent_never_zero() {
     let r = s.step(&readings(), 10.0);
     assert!(r.raw.contains_key("mem_used_bytes"));
     assert!(!r.raw.contains_key("cpu_utilisation"));
+}
+
+// ---- #16592: the daemon's own resident set size ----
+
+#[test]
+fn parse_vm_rss_converts_the_current_kib_value_to_bytes() {
+    let status = "\
+Name:\tloom-daemon
+VmHWM:\t   2048 kB
+VmRSS:\t  1536 kB
+RssAnon:\t   512 kB
+RssFile:\t  1024 kB
+";
+    assert_eq!(parse_vm_rss_bytes(status), Some(1536 * 1024));
+}
+
+#[test]
+fn parse_vm_rss_is_absent_for_malformed_input_and_never_reads_another_line() {
+    // No `VmRSS` line at all: an empty read, or a zombie's status.
+    assert_eq!(parse_vm_rss_bytes(""), None);
+    // The lifetime peak (`VmHWM`) and the anon/file split are other lines:
+    // neither stands in for the current RSS.
+    assert_eq!(parse_vm_rss_bytes("VmHWM:\t  2048 kB\nRssAnon:\t  512 kB\n"), None);
+    for malformed in [
+        "VmRSS:\n",
+        "VmRSS:\t  abc kB\n",
+        "VmRSS:\t  -1 kB\n",
+        "VmRSS:\t  1.5 kB\n",
+        "VmRSS:\t  1536\n",
+        "VmRSS:\t  1536 MB\n",
+    ] {
+        assert_eq!(parse_vm_rss_bytes(malformed), None, "{malformed:?}");
+    }
+}
+
+#[test]
+fn parse_vm_rss_overflow_is_absent_not_wrapped() {
+    // 2^54 KiB is 2^64 bytes: one past what a `u64` byte count holds.
+    assert_eq!(parse_vm_rss_bytes("VmRSS:\t 18014398509481984 kB\n"), None);
+    assert_eq!(parse_vm_rss_bytes(&format!("VmRSS:\t {} kB\n", u64::MAX)), None);
+    // The largest value that fits converts exactly.
+    let max_kib = u64::MAX / 1024;
+    assert_eq!(parse_vm_rss_bytes(&format!("VmRSS:\t {max_kib} kB\n")), Some(max_kib * 1024));
+}
+
+#[test]
+fn current_rss_bytes_reads_the_calling_process_and_read_os_carries_it() {
+    let rss = current_rss_bytes();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let rss = rss.expect("a live process can read its own resident set size");
+        assert!(rss >= 4096, "a running process has at least one page resident: {rss}");
+        if let Some(total) = crate::host_pressure::mem_total_bytes() {
+            assert!(rss < total, "a process's RSS is below the host's memory: {rss} >= {total}");
+        }
+        // The host-status tick reads it through `read_os`, on Linux and macOS alike.
+        let readings = read_os(Path::new("/nonexistent/loom"));
+        assert!(readings.daemon_rss_bytes.is_some(), "read_os must carry the RSS read");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        assert_eq!(rss, None, "an unsupported platform is honestly absent");
+        assert_eq!(read_os(Path::new("/nonexistent/loom")).daemon_rss_bytes, None);
+    }
+}
+
+#[test]
+fn daemon_rss_is_carried_as_read_and_a_failed_read_is_a_missing_point() {
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let mut high = readings();
+    high.daemon_rss_bytes = Some(8_000_000);
+    let r = s.step(&high, 0.0);
+    assert_eq!(r.daemon_rss_bytes, Some(8_000_000));
+
+    // The read failed: nothing is held over, smoothed or zeroed.
+    let r = s.step(&readings(), 5.0);
+    assert_eq!(r.daemon_rss_bytes, None);
+    // ...while every other host signal is sampled as usual.
+    assert!(approx(r.raw["mem_used_bytes"], 4_000.0));
+    assert!(r.filtered.contains_key("cpu_load_per_core"));
+    assert_eq!(r.volumes.len(), 1);
+
+    // The next successful read recovers, and a lower value is reported as it
+    // is: the current RSS, not a peak.
+    let mut low = readings();
+    low.daemon_rss_bytes = Some(4_000_000);
+    let r = s.step(&low, 10.0);
+    assert_eq!(r.daemon_rss_bytes, Some(4_000_000));
+    // Not a table signal, so it has no raw or filtered map entry.
+    assert!(
+        !r.raw.contains_key("daemon_rss_bytes") && !r.filtered.contains_key("daemon_rss_bytes"),
+        "{:?}",
+        r.raw.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_pre_change_record_decodes_with_rss_absent_and_an_unread_rss_is_omitted() {
+    let pre_change = r#"{
+        "captured_at": "2026-12-03T01:00:00Z",
+        "interval_secs": 5,
+        "raw": {"mem_used_bytes": 4000.0},
+        "filtered": {"mem_used_bytes": 4000.0},
+        "volumes": []
+    }"#;
+    let r: HostStatusRecord = serde_json::from_str(pre_change).unwrap();
+    assert_eq!(r.daemon_rss_bytes, None);
+
+    // A tick whose read failed serialises exactly as a pre-change record.
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let unread = serde_json::to_value(s.step(&readings(), 0.0)).unwrap();
+    assert!(unread.get("daemon_rss_bytes").is_none(), "{unread}");
+    // A read one carries its exact byte count.
+    let mut read = readings();
+    read.daemon_rss_bytes = Some(1_048_576);
+    let value = serde_json::to_value(s.step(&read, 5.0)).unwrap();
+    assert_eq!(value["daemon_rss_bytes"], serde_json::json!(1_048_576));
+    let back: HostStatusRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(back.daemon_rss_bytes, Some(1_048_576));
 }
 
 #[test]

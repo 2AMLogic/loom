@@ -120,32 +120,53 @@ pub(super) fn spawn_primary_refresh(
     // #15327: gauges and the expired-token alert, on their own ticker so a
     // wedged tick cannot silence them.
     primary_token::spawn_monitor();
-    tokio::spawn(drive_ticks(interval, PRIMARY_TICK_DEADLINE, None, move || {
-        let (ctx, state) = (ctx.clone(), state.clone());
-        async move {
-            let mut state = state.lock().await;
-            let primary_minted = refresh_mint(&ctx, &mut state).await;
-            owner_passes(&ctx, &mut state, primary_minted).await;
-        }
-    }));
+    let (tick_ctx, tick_state) = (ctx.clone(), state.clone());
+    tokio::spawn(drive_ticks(
+        interval,
+        PRIMARY_TICK_DEADLINE,
+        None,
+        move || {
+            let (ctx, state) = (tick_ctx.clone(), tick_state.clone());
+            async move {
+                let mut state = state.lock().await;
+                let primary_minted = refresh_mint(&ctx, &mut state).await;
+                owner_passes(&ctx, &mut state, primary_minted).await;
+            }
+        },
+        // #15642: the #14936 diagnostic for an abandoned tick, on the latch
+        // the tick's own failures keep.
+        move |deadline| {
+            let (ctx, state) = (ctx.clone(), state.clone());
+            async move { diagnose_overrun(&ctx, &state, deadline).await }
+        },
+    ));
 }
 
 /// The loop: sleep `interval`, run `tick` under `deadline`, beat. `max_ticks`
-/// bounds it for tests; production passes `None`.
-async fn drive_ticks<F, Fut>(
+/// bounds it for tests; production passes `None`. A tick that overruns is
+/// reported to `on_overrun` once its future has been dropped, so whatever the
+/// abandoned tick held is free for the report to inspect.
+async fn drive_ticks<F, Fut, G, Fut2>(
     interval: Duration,
     deadline: Duration,
     max_ticks: Option<u32>,
     mut tick: F,
+    mut on_overrun: G,
 ) where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
+    G: FnMut(Duration) -> Fut2,
+    Fut2: Future<Output = ()>,
 {
     let mut ran = 0u32;
     loop {
         tokio::time::sleep(interval).await;
-        if tokio::time::timeout(deadline, tick()).await.is_err() {
+        // The `Timeout` leaves with this statement, dropping the abandoned
+        // tick future and the state lock it held before `on_overrun` runs.
+        let overran = tokio::time::timeout(deadline, tick()).await.is_err();
+        if overran {
             on_tick_deadline(deadline);
+            on_overrun(deadline).await;
         }
         // Beats whether the tick finished or was abandoned: the *loop* is
         // alive; the abandoned tick is reported as a credential failure.
@@ -159,14 +180,14 @@ async fn drive_ticks<F, Fut>(
 
 /// A tick overran [`PRIMARY_TICK_DEADLINE`]: its futures are dropped (the
 /// blocking threads under them finish or hang on their own), the failure is
-/// recorded against the primary source, and the loop goes on.
+/// recorded against the primary source, and the loop goes on. The #14936
+/// diagnostic is the caller's to emit ([`diagnose_overrun`]): it names the
+/// workspace and directory the tick renews, which this free function does
+/// not have (#15642).
 fn on_tick_deadline(deadline: Duration) {
     credential_preflight::record_forge_credential_failure(
         credential_preflight::CREDENTIAL_SOURCE_PRIMARY,
-        &format!(
-            "github-app refresh tick exceeded its {}s deadline and was abandoned",
-            deadline.as_secs()
-        ),
+        &tick_overrun_reason(deadline),
     );
     liveness::fault(task_liveness::GITHUB_APP_REFRESH, Fault::Overrun);
     log::warn!(
@@ -175,6 +196,33 @@ fn on_tick_deadline(deadline: Duration) {
          held for up to {}s while this persists — #15327",
         deadline.as_secs(),
         credential_preflight::resolve_forge_credential_stale_grace().as_secs()
+    );
+}
+
+/// The reason recorded for a tick abandoned at `deadline`: the same text for
+/// the credential-failure streak and the #14936 diagnostic.
+fn tick_overrun_reason(deadline: Duration) -> String {
+    format!(
+        "github-app refresh tick exceeded its {}s deadline and was abandoned",
+        deadline.as_secs()
+    )
+}
+
+/// The #14936 diagnostic for a tick abandoned at `deadline` (#15642), on the
+/// same per-source latch as the tick's own failures: a mixed streak — an
+/// overrun then a mint failure, or the reverse — is diagnosed once, and a
+/// later success re-arms it.
+async fn diagnose_overrun(
+    ctx: &Arc<PrimaryCtx>,
+    state: &Arc<tokio::sync::Mutex<PrimaryState>>,
+    deadline: Duration,
+) {
+    let mut state = state.lock().await;
+    state.diagnostics.failure(
+        &ctx.pass_workspace,
+        credential_preflight::CREDENTIAL_SOURCE_PRIMARY,
+        &ctx.config_dir,
+        &tick_overrun_reason(deadline),
     );
 }
 
@@ -521,14 +569,58 @@ mod tests {
         }
     }
 
+    /// Wedges its `wedge_on`-th mint for longer than a tick's deadline, like
+    /// a hung helper script; every other mint returns `outcome` at once.
+    struct WedgingMinter {
+        outcome: GithubAppOutcome,
+        wedge_on: u32,
+        delay: Duration,
+        calls: AtomicU32,
+    }
+
+    impl credential_preflight::GithubAppMinter for WedgingMinter {
+        fn mint(&self, _owner_repo: &str) -> GithubAppOutcome {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.wedge_on {
+                std::thread::sleep(self.delay);
+            }
+            self.outcome.clone()
+        }
+    }
+
     fn ctx(dir: &std::path::Path, outcome: GithubAppOutcome) -> Arc<PrimaryCtx> {
+        ctx_with(dir, Arc::new(FixedMinter(outcome)))
+    }
+
+    fn ctx_with(
+        dir: &std::path::Path,
+        minter: Arc<dyn credential_preflight::GithubAppMinter + Send + Sync>,
+    ) -> Arc<PrimaryCtx> {
         Arc::new(PrimaryCtx {
-            minter: Arc::new(FixedMinter(outcome)),
+            minter,
             owner_repo: "2AMLogic/loom".into(),
             config_dir: dir.join("gh-config"),
             pass_workspace: dir.to_path_buf(),
             pass_script: dir.join("none.sh"),
         })
+    }
+
+    fn wedging_ctx(dir: &std::path::Path, wedge_on: u32) -> Arc<PrimaryCtx> {
+        ctx_with(
+            dir,
+            Arc::new(WedgingMinter {
+                outcome: GithubAppOutcome::Error("mint timed out".into()),
+                wedge_on,
+                delay: Duration::from_millis(600),
+                calls: AtomicU32::new(0),
+            }),
+        )
+    }
+
+    /// The production tick's mint, under the state lock it holds across its
+    /// awaits — which an abandoned tick must have released.
+    async fn mint_under_lock(ctx: &Arc<PrimaryCtx>, state: &Arc<tokio::sync::Mutex<PrimaryState>>) {
+        let mut state = state.lock().await;
+        refresh_mint(ctx, &mut state).await;
     }
 
     fn state() -> PrimaryState {
@@ -556,23 +648,148 @@ mod tests {
         clear_primary_failure();
         let calls = Arc::new(AtomicU32::new(0));
         let seen = calls.clone();
-        drive_ticks(Duration::from_millis(5), Duration::from_millis(40), Some(2), move || {
-            let n = seen.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if n == 0 {
-                    // the wedge: an await that never returns
-                    std::future::pending::<()>().await;
+        let reported = Arc::new(AtomicU32::new(0));
+        let seen_reported = reported.clone();
+        drive_ticks(
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+            Some(2),
+            move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        // the wedge: an await that never returns
+                        std::future::pending::<()>().await;
+                    }
                 }
-            }
-        })
+            },
+            move |deadline| {
+                assert_eq!(deadline, Duration::from_millis(40), "the overrun names its deadline");
+                seen_reported.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the loop ran the tick after the wedged one");
+        assert_eq!(
+            reported.load(Ordering::SeqCst),
+            1,
+            "the overrun is reported back to the caller"
+        );
         assert!(credential_preflight::forge_credential_stale());
         let summary = credential_preflight::forge_credential_stale_summary().unwrap();
         assert!(summary.contains("deadline"), "{summary}");
         assert!(
             summary.starts_with(credential_preflight::CREDENTIAL_SOURCE_PRIMARY),
             "{summary}"
+        );
+        clear_primary_failure();
+    }
+
+    /// #15642: a tick abandoned at its deadline gets the #14936 diagnostic on
+    /// the tick's own per-source latch, so a mixed streak — an overrun then
+    /// mint failures, or a mint failure then an overrun — is diagnosed once,
+    /// and a success re-arms it.
+    #[test]
+    #[serial]
+    fn an_abandoned_tick_is_diagnosed_once_per_continuous_failure() {
+        clear_primary_failure();
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (interval, deadline) = (Duration::from_millis(5), Duration::from_millis(100));
+        let state = Arc::new(tokio::sync::Mutex::new(state()));
+        let diagnostics = |records: &[(log::Level, String)]| -> Vec<String> {
+            records
+                .iter()
+                .filter(|(_, line)| line.starts_with("writer refresh diagnostic: "))
+                .map(|(_, line)| line.clone())
+                .collect()
+        };
+
+        // An overrun (the mint wedges on its blocking thread while the tick
+        // holds the state lock), then two mint failures: one diagnostic.
+        let overrun = wedging_ctx(tmp.path(), 0);
+        let (tick_ctx, tick_state) = (overrun.clone(), state.clone());
+        let (report_ctx, report_state) = (overrun.clone(), state.clone());
+        let records = crate::test_log_capture::capture_logs(|| {
+            runtime.block_on(drive_ticks(
+                interval,
+                deadline,
+                Some(3),
+                move || {
+                    let (ctx, state) = (tick_ctx.clone(), tick_state.clone());
+                    async move { mint_under_lock(&ctx, &state).await }
+                },
+                move |deadline| {
+                    let (ctx, state) = (report_ctx.clone(), report_state.clone());
+                    async move { diagnose_overrun(&ctx, &state, deadline).await }
+                },
+            ));
+        });
+        let lines = diagnostics(&records);
+        assert_eq!(lines.len(), 1, "one diagnostic for the whole streak: {records:?}");
+        let line = &lines[0];
+        assert!(
+            line.contains(&format!(
+                "writer refresh diagnostic: workspace={} source={} renews={} ",
+                overrun.pass_workspace.display(),
+                credential_preflight::CREDENTIAL_SOURCE_PRIMARY,
+                overrun.config_dir.display()
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "reason=github-app refresh tick exceeded its {}s deadline and was abandoned",
+                deadline.as_secs()
+            )),
+            "{line}"
+        );
+        assert!(line.contains("published credential: nothing is published there"), "{line}");
+        assert!(line.contains("#14936"), "{line}");
+
+        // A success re-arms the latch; a mint failure then an overrun is one
+        // new diagnostic again, by whichever cause came first.
+        let live = ctx(tmp.path(), minted("ghs_TESTONLY_15642", "2999-01-01T00:00:00Z"));
+        let failing = ctx(tmp.path(), GithubAppOutcome::Error("mint timed out".into()));
+        let wedge = wedging_ctx(tmp.path(), 0);
+        let (tick_ctx, tick_state) = (wedge.clone(), state.clone());
+        let (report_ctx, report_state) = (wedge.clone(), state.clone());
+        let records = crate::test_log_capture::capture_logs(|| {
+            runtime.block_on(async {
+                mint_under_lock(&live, &state).await;
+                mint_under_lock(&failing, &state).await;
+                drive_ticks(
+                    interval,
+                    deadline,
+                    Some(1),
+                    move || {
+                        let (ctx, state) = (tick_ctx.clone(), tick_state.clone());
+                        async move { mint_under_lock(&ctx, &state).await }
+                    },
+                    move |deadline| {
+                        let (ctx, state) = (report_ctx.clone(), report_state.clone());
+                        async move { diagnose_overrun(&ctx, &state, deadline).await }
+                    },
+                )
+                .await;
+            })
+        });
+        let lines = diagnostics(&records);
+        assert_eq!(
+            lines.len(),
+            1,
+            "re-armed by the success, then one diagnostic for the new streak: {records:?}"
+        );
+        assert!(lines[0].contains("reason=mint timed out"), "{}", lines[0]);
+        assert!(lines[0].contains("published credential: age "), "{}", lines[0]);
+        assert!(
+            !lines[0].contains("ghs_TESTONLY_15642"),
+            "a token value never reaches the log: {}",
+            lines[0]
         );
         clear_primary_failure();
     }

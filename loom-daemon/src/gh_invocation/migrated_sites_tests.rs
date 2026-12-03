@@ -12,7 +12,11 @@ use serial_test::serial;
 #[test]
 fn claim_check_legs_are_counted_and_keep_their_classification() {
     let tmp = tempfile::tempdir().unwrap();
-    let labels = stub(tmp.path(), "gh-labels", r#"echo '{"labels":[{"name":"loom:issue"}]}'"#);
+    let labels = stub(
+        tmp.path(),
+        "gh-labels",
+        r#"echo '{"labels":[{"name":"loom:issue"}],"body":""}'"#,
+    );
     let failing = stub(tmp.path(), "gh-fail", "echo boom >&2; exit 1");
     let now = chrono::Utc::now();
     let mut leg = None;
@@ -144,7 +148,15 @@ fn worktree_ops_probes_are_counted_and_keep_their_classification() {
     let (mut state, mut closed_at, mut building) = (None, None, None);
     let rows = rows_after(|| {
         state = Some(crate::worktree_ops::gh::issue_state_rest(tmp.path(), 7));
-        closed_at = Some(crate::worktree_ops::gh::issue_closed_at_rest(tmp.path(), 7));
+        closed_at = Some(
+            crate::worktree_ops::forge_state::issue_facts(
+                tmp.path(),
+                7,
+                "worktree.issue_closed_at",
+            )
+            .ok()
+            .and_then(|f| f.closed_at),
+        );
         building = Some(crate::worktree_ops::gh::list_building_issues(tmp.path()).is_err());
     });
     std::env::remove_var("LOOM_GH_BIN");
