@@ -185,7 +185,8 @@ For each issue `N` in the wave, before any role skill is invoked:
    - If the issue has `loom:blocked`, skip it. Log a warning. Does NOT contribute to this wave.
    - If the issue has `loom:operator` or `loom:frozen`, skip it — a human must act or decide (credentials, infra rotations, manual deploys, hardware access, a ruling), or it is frozen. Log a warning with reason "operator" / "frozen". Does NOT contribute to this wave. **Checked before the existing-PR probe** so held issues aren't probed at all.
    - **Claim-CAS probe (#9453)** — `loom-daemon forge check-claim "$N"` (uncached) replaces the `loom:building` and open-PR skips and front-runs Step 1b's race window. Run only when Step 1a did **not** fire (`--claim-owned` claims carry their own label/lease):
-     - **Exit 0 — skip `N`**, log the token: `BUILDING`, `LEASE_ALREADY_HELD <host> <sweep-id>`, `BRANCH_EXISTS feature/issue-N` (never a suffix branch — #9447), or `OPEN_PR #X` — which routes instead (Existing-PR probe below, never a Builder).
+     - **Exit 0 — skip `N`** (except `TRIAGE`, below), log the token: `BUILDING`, `LEASE_ALREADY_HELD <host> <sweep-id>`, `BRANCH_EXISTS feature/issue-N` (never a suffix branch — #9447), or `OPEN_PR #X` — which routes instead (Existing-PR probe below, never a Builder).
+     - **Exit 0 with `TRIAGE` — continue pre-flight.** Curator has not decided `N` yet, so step 2 gives it a Curator pass, and step 2's route keeps a still-triaged issue away from the Builder. The token stops the probe before its lease and branch legs: Step 1b's exit `4` still skips a peer's fresh lease, and the Builder's own `check-claim` still refuses an existing branch.
      - **Exit 1 — verified safe** (no open PR — the probe below is moot — no label, lease, or branch): go to step 2.
      - **Any other exit — skip `N`** (unanswered/Gitea, never an all-clear).
      - `--force-claim` (operator only) overrides label/lease/branch legs, never `OPEN_PR`.
@@ -273,7 +274,7 @@ For each issue `N` in the wave, before any role skill is invoked:
 
    The record is byte-compatible with the daemon's (`defaults/docs/lease-record.md`), so every reader consumes it: the reclamation gate (#6286) refuses to reclaim while it is fresh, dispatch-time ordering (#6287) yields to it, and this sweep's pre-push fence (`sweep-lease-fence.sh`, #6309) has a lease to fence against in-session too.
 
-> **Pre-flight skip rule.** If `K` of the wave's `N` candidates are skipped at pre-flight (closed, claim-CAS `0` (#9453), `loom:blocked`, `loom:operator`, `loom:frozen`, `loom:epic`, a fresh peer lease from Step 1b's exit `4` (#6320), or multi-PR ambiguity), dispatch only `N - K` builders for this wave. Issues routed to Judge or Merge via the existing-PR rules consume a wave slot but skip the Builder dispatch. **Do not pull a candidate forward** from the next wave to backfill. Wave boundaries stay clean, and the next wave runs at its originally planned size.
+> **Pre-flight skip rule.** If `K` of the wave's `N` candidates are skipped at pre-flight (closed, claim-CAS `0` other than `TRIAGE` (#9453), `loom:blocked`, `loom:operator`, `loom:frozen`, `loom:epic`, a fresh peer lease from Step 1b's exit `4` (#6320), or multi-PR ambiguity), dispatch only `N - K` builders for this wave. Issues routed to Judge or Merge via the existing-PR rules consume a wave slot but skip the Builder dispatch. **Do not pull a candidate forward** from the next wave to backfill. Wave boundaries stay clean, and the next wave runs at its originally planned size.
 
 > **This per-issue check is not the only re-verification point.** When a daemon/champion is active in the repo (roleRunner/champion-on-idle, or the legacy daemon), the wave *plan* itself can go stale between waves — see "8a. Wave-boundary candidate re-verification" below, which re-runs this same existing-PR probe and these same skip rules across the **whole remaining candidate list** once per wave boundary, complementing (not replacing) this per-issue check (#4884).
 
@@ -282,31 +283,50 @@ For each issue `N` in the wave, before any role skill is invoked:
 For each surviving issue `N` in the wave:
 
 - **Premise gate, BEFORE any Curator dispatch (#8396).** `./.loom/scripts/premise-check.sh --issue N` — `0` proceeds; anything else means **do not dispatch a Curator for this issue**. On `11`, file the ruling with `loom-daemon operator-decision apply N --input d.json` (ranked options whose whys name the disagreement axis; adds `loom:operator`); on `10`/`12`/`13`/`1`, drop it from the wave, with the reason. After enrichment a reversal is already scoped and Champion is the next place it can be caught (#7855). Contract: `.loom/docs/premise-gate.md`.
-- A `curator-done` or later checkpoint skips the Curator invocation. Otherwise invoke Curator for `N` only if it carries none of `loom:curated`, `loom:issue` or `loom:building`. Load `.claude/commands/loom/curator.md`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
-- Set `CURATOR_OUTCOME` to the final outcome line returned by this invocation, or empty when skipped or unavailable. In one shell call for this issue, pass its checkpoint phase, run ID and optional `CURATOR_MODEL`. Re-read the live issue even on resume and use the printed route (#16379).
+- Decide the Curator invocation from the live issue with the block below; it prints `curate` or `skip`. A triaged issue gets a pass even when it already carries approval or a `curator-done` checkpoint: a Curator deferral keeps both labels, and only a new pass reads the filer's reply. An issue held by a Builder (`loom:building`) or past the build never gets one. On `curate`, load `.claude/commands/loom/curator.md` for `N`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
+
+```bash
+curator_needed() {
+  local issue
+  issue=$(gh issue view "$N" --json state,labels) || { echo skip; return; }
+  jq -er --arg phase "${CHECKPOINT_PHASE:-}" '
+    [.labels[].name] as $labels |
+    if .state != "OPEN" or ($labels | index("loom:building")) != null
+       or (["builder-done","judge-rejected","judge-done","doctor-done","merge-done"] | index($phase)) != null then "skip"
+    elif ($labels | index("loom:triage")) != null then "curate"
+    elif $phase == "curator-done" or any($labels[]; . == "loom:curated" or . == "loom:issue") then "skip"
+    else "curate" end' <<< "$issue" || echo skip
+}
+curator_needed
+```
+
+- Set `CURATOR_OUTCOME` to the final outcome line returned by this invocation, or empty when skipped or unavailable. In one shell call for this issue, pass its checkpoint phase, run ID and optional `CURATOR_MODEL`, plus step 1a's `CLAIM_OWNED` when `--claim-owned` was passed. Re-read the live issue even on resume and use the printed route (#16379). Step 1a's ownership decides `loom:building`: the daemon's claim for this session routes `owned`, any other claim routes `building`.
 
 ```bash
 curator_route() {
-  local issue route
+  local issue route owned=false
+  if [[ "${CLAIM_OWNED:-}" = "$N" || "${LOOM_SWEEP_CLAIM_OWNED:-}" = "$N" ]]; then owned=true; fi
   issue=$(gh issue view "$N" --json state,labels) || { echo unreadable; return; }
-  route=$(jq -er --arg phase "${CHECKPOINT_PHASE:-}" '
+  route=$(jq -er --arg phase "${CHECKPOINT_PHASE:-}" --argjson owned "$owned" '
     [.labels[].name] as $labels |
     (["builder-done","judge-rejected","judge-done","doctor-done"] | index($phase)) as $later |
+    (($labels | index("loom:building")) != null) as $building |
     if .state == "CLOSED" then "closed"
     elif .state != "OPEN" then "unreadable"
     elif any($labels[]; . == "loom:blocked" or . == "loom:frozen" or startswith("loom:operator")) then "blocked"
-    elif ($labels | index("loom:building")) != null and $later == null then "building"
+    elif $building and $later == null and ($owned | not) then "building"
     elif ($labels | index("loom:triage")) != null then "deferred"
     elif $later != null then "resume"
+    elif $building then "owned"
     elif any($labels[]; . == "loom:curated" or . == "loom:issue") then "ready"
     else "deferred" end' <<< "$issue") || { echo unreadable; return; }
-  if [[ ( "$route" = ready || "$route" = resume ) && "${CURATOR_OUTCOME:-}" = "LOOM_STEP_OUTCOME role=curator target=$N class=noop reason=needs_reproduction" ]]; then
+  if [[ ( "$route" = ready || "$route" = owned || "$route" = resume ) && "${CURATOR_OUTCOME:-}" = "LOOM_STEP_OUTCOME role=curator target=$N class=noop reason=needs_reproduction" ]]; then
     route=deferred
   fi
   echo "$route"
 }
 CURATOR_ROUTE=$(curator_route)
-if [[ "$CURATOR_ROUTE" = ready && -z "${CHECKPOINT_PHASE:-}" ]]; then
+if [[ ( "$CURATOR_ROUTE" = ready || "$CURATOR_ROUTE" = owned ) && -z "${CHECKPOINT_PHASE:-}" ]]; then
   checkpoint_args=(write "$N" curator-done --task-id "$RUN_ID")
   if [[ -n "${CURATOR_MODEL:-}" ]]; then checkpoint_args+=(--model "$CURATOR_MODEL"); fi
   ./.loom/scripts/sweep-checkpoint.sh "${checkpoint_args[@]}" >&2 || CURATOR_ROUTE=unreadable
@@ -318,7 +338,8 @@ printf '%s\n' "$CURATOR_ROUTE"
 
 - **closed** — delete the live checkpoint and end lease renewal. A Curator that just closed the issue contributes `closed (curator: <reason>)`; a closure discovered on resume is external. Skip steps 3–7.
 - **blocked** — record `blocked (curator parked: <reason>)` for a hold applied by this pass, end renewal and skip steps 3–7.
-- **building** — the Builder already holds the issue and has no completed build checkpoint yet. Leave its claim and checkpoint in place and skip promotion and dispatch for this candidate.
+- **building** — another Builder already holds the issue and has no completed build checkpoint yet. Leave its claim and checkpoint in place and skip promotion and dispatch for this candidate.
+- **owned** — step 1a's daemon claim for this session replaced `loom:issue` with `loom:building`. The dispatch already approved it, so skip step 3 and dispatch its Builder in step 4.
 - **deferred** or **unreadable** — retain the issue labels, end renewal and skip steps 3–7. Verified deferral clears a stale `curator-done` so a future sweep can retry. A failed read preserves the checkpoint.
 - **resume** — skip approval and use step 4’s checkpoint to locate the existing PR. The Builder may already have replaced `loom:issue` with `loom:building`.
 - **ready** — continue to step 3.
@@ -331,7 +352,7 @@ Decomposition children a Curator files for an oversized candidate are **not** sw
 
 Each issue must reach `loom:issue` before the Builder can claim it. This promotion is authorized — see `.loom/roles/curator.md` § "Who promotes `loom:curated` → `loom:issue`" for the full rule. In short: the orchestrator only ever promotes an issue that is already a member of *this sweep's own resolved candidate set*, so the promotion executes an approval already given one step earlier in this same run (the operator named or confirmed the issue, or the daemon dispatch that started this sweep did) — it is not independent agent judgment, and it is not the Curator acting.
 
-Only an issue routed `ready` in step 2 reaches this gate. Promotion is also confined to the **frozen candidate set** — never an issue created during this run ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)), however relevant it looks.
+Only an issue routed `ready` in step 2 reaches this gate; an `owned` issue goes straight to step 4. Promotion is also confined to the **frozen candidate set** — never an issue created during this run ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)), however relevant it looks.
 
 - If the issue already has `loom:issue`, proceed.
 - Otherwise, promote it (add-only — matches Champion promotion):

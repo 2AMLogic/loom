@@ -218,13 +218,22 @@ assert_eq $'triage\nrelease-claim' "$(cat "$scratch/writes")" 'standalone Curato
 if defer_case 1 1 > "$scratch/outcome"; then fail 'cleanup failure must refuse'; else pass 'cleanup failure refuses'; fi
 assert_eq '' "$(cat "$scratch/outcome")" 'failed cleanup cannot emit a successful no-op'
 assert_eq $'triage\nrelease-lease' "$(cat "$scratch/writes")" 'failed lease release preserves the claim for retry'
+prompt_block "$wave" 'curator_needed()' > "$scratch/needed"
+# Optional 4th/5th args: step 1a's --claim-owned value and LOOM_SWEEP_CLAIM_OWNED.
 sweep_case() (
     cd "$scratch" || exit 1
     : > writes
     export N=42 ISSUE="$1" CURATOR_OUTCOME="$2" CHECKPOINT_PHASE="$3" RUN_ID=fixture
+    export CLAIM_OWNED="${4:-}" LOOM_SWEEP_CLAIM_OWNED="${5:-}"
     gh() { [[ "$*" = 'issue view 42 --json state,labels' ]] && printf '%s\n' "$ISSUE"; }
     source ./route
     cat writes
+)
+needed_case() (
+    cd "$scratch" || exit 1
+    export N=42 ISSUE="$1" CHECKPOINT_PHASE="$2"
+    gh() { [[ "$*" = 'issue view 42 --json state,labels' ]] && printf '%s\n' "$ISSUE"; }
+    source ./needed
 )
 ready='{"state":"OPEN","labels":[{"name":"loom:curated"}]}'
 approved='{"state":"OPEN","labels":[{"name":"loom:issue"}]}'
@@ -245,6 +254,37 @@ assert_eq building "$(sweep_case '{"state":"OPEN","labels":[{"name":"loom:curate
 assert_eq building "$(sweep_case "$building" '' '')" 'an active Builder without a checkpoint is left in place'
 assert_eq resume "$(sweep_case "$building" '' builder-done)" 'built issue resumes its existing PR without another promotion'
 assert_eq deferred "$(sweep_case "$building" "$outcome" builder-done)" 'an explicit deferral suppresses even a resumed PR'
+
+# Step 1a's daemon claim is this session's own: dispatch its Builder (#16566 review).
+owned_claim='{"state":"OPEN","labels":[{"name":"loom:curated"},{"name":"loom:building"}]}'
+assert_eq skip "$(needed_case "$owned_claim" '')" 'a daemon-claimed issue skips Curator'
+assert_eq $'owned\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$owned_claim" '' '' 42 42)" 'fresh owned claim records a checkpoint and dispatches its Builder'
+assert_eq $'owned\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$owned_claim" '' '' '' 42)" 'the environment signal alone carries ownership'
+assert_eq $'owned\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$owned_claim" '' '' 42 '')" 'the --claim-owned signal alone carries ownership'
+assert_eq owned "$(sweep_case "$owned_claim" '' curator-done 42 42)" 'restarted owned session keeps its checkpoint and dispatches its Builder'
+assert_eq building "$(sweep_case "$owned_claim" '' curator-done)" 'restart beside a live Builder without ownership leaves it in place'
+assert_eq building "$(sweep_case "$owned_claim" '' '' 41 41)" 'ownership of another issue does not claim this one'
+assert_eq resume "$(sweep_case "$owned_claim" '' builder-done 42 42)" 'owned claim past the build resumes its PR'
+
+# A deferred issue keeps approval and triage; a later sweep must re-curate it.
+deferred_approved='{"state":"OPEN","labels":[{"name":"loom:issue"},{"name":"loom:triage"}]}'
+reproduced='{"state":"OPEN","labels":[{"name":"loom:issue"},{"name":"loom:curated"}]}'
+assert_eq curate "$(needed_case "$triage" '')" 'a new triage issue gets a Curator pass'
+assert_eq skip "$(needed_case "$approved" '')" 'an approved issue without triage skips Curator'
+assert_eq skip "$(needed_case "$ready" curator-done)" 'completed curation skips Curator'
+assert_eq curate "$(needed_case "$deferred_approved" curator-done)" 'triage outranks a stale curation checkpoint'
+assert_eq skip "$(needed_case "$building" '')" 'an active Builder claim skips Curator'
+assert_eq skip "$(needed_case '{"state":"OPEN","labels":[{"name":"loom:triage"},{"name":"loom:building"}]}' '')" 'triage cannot pull an active Builder claim back to Curator'
+assert_eq skip "$(needed_case "$deferred_approved" builder-done)" 'a built issue is not re-curated'
+assert_eq skip "$(needed_case '{}' '')" 'an unreadable issue skips Curator'
+# First sweep: evidence is missing, so Curator defers and the issue keeps both labels.
+assert_eq curate "$(needed_case "$deferred_approved" '')" 'first sweep curates the approved triage issue'
+assert_eq deferred "$(sweep_case "$deferred_approved" "$outcome" '')" 'first sweep defers on missing evidence'
+assert_eq '' "$(cat "$scratch/writes")" 'first sweep writes no checkpoint'
+# Second sweep: the filer replied, so Curator runs again and completes.
+assert_eq curate "$(needed_case "$deferred_approved" '')" 'second sweep re-curates after the filer replies'
+assert_eq $'ready\nwrite 42 curator-done --task-id fixture' "$(sweep_case "$reproduced" 'LOOM_STEP_OUTCOME role=curator target=42 class=verdict reason=curated' '')" 'second sweep advances once the reproduction is supplied'
+expect 'pre-flight passes a TRIAGE token on to the Curator pass' "$(cat "$wave")" '**Exit 0 with `TRIAGE` — continue pre-flight.**'
 
 echo "================================"
 echo "Tests run:    $TESTS_RUN"
