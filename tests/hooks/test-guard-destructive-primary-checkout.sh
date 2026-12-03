@@ -1605,6 +1605,63 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: toggle off via env allows: $PC_OUT"
 fi
 
+# --- #16371: a role-runner step is an agent step too ---
+# The role runner starts every tick in the workspace's PRIMARY checkout
+# (role_runner/launch.rs: current_dir(workspace_root)) and exports LOOM_WORKSPACE,
+# LOOM_ROLE and LOOM_RUNTIME into it — never LOOM_SWEEP_ID or LOOM_WORKTREE_PATH,
+# the two markers this guard gated on. So a reviewer that fetched a PR head and
+# ran `git checkout prN` in the cwd it was given was allowed, and the primary
+# checkout stayed parked on that PR branch (three chip checkouts, 17–22 h).
+# LOOM_WORKSPACE is the third marker: every Loom-spawned session exports it
+# (sweep dispatch, role-runner tick, tmux/MOM launch, phase run) and an
+# operator's interactive session has none. LOOM_SWEEP_ID is unset here.
+RR_ENV=(LOOM_WORKSPACE="$PC_REPO" LOOM_ROLE=ratification-ee LOOM_RUNTIME=claude)
+pc_verdict deny "role-runner step: git commit in the primary is denied" "git commit -m x" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git fetch :prN && git checkout prN in the primary is denied" \
+    "git fetch origin pull/7/head:pr7 && git checkout pr7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <branch> in the primary is denied" "git checkout other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git checkout <sha> in the primary is denied" \
+    "git checkout $(git -C "$PC_REPO" rev-parse HEAD)" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git switch <branch> in the primary is denied" "git switch other" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: gh pr checkout in the primary is denied" "gh pr checkout 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: git -C <primary> checkout from a worktree cwd is denied" \
+    "git -C $PC_REPO checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: cd <primary> && git commit from a worktree cwd is denied" \
+    "cd $PC_REPO && git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict deny "role-runner step: LOOM_WORKSPACE alone (no role or runtime) marks the step" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=$PC_REPO"
+pc_verdict deny "role-runner step: an unusable LOOM_WORKSPACE value still marks the step (fail closed)" \
+    "git checkout other" "$PC_REPO" "LOOM_WORKSPACE=." "LOOM_ROLE=judge"
+# The deny a reviewer sees names the sanctioned way to read a PR tree.
+RR_OUT=$(make_input "git checkout pr7" "$PC_REPO" | env "${RR_ENV[@]}" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'pr-worktree.sh <PR>' \
+   && echo "$RR_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason' | grep -q 'git show'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: role-runner deny names pr-worktree.sh and git show"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: role-runner deny names pr-worktree.sh and git show: $RR_OUT"
+fi
+
+pc_verdict allow "role-runner step: git checkout main in the primary is allowed" "git checkout main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout -B main origin/main (the Auditor's refresh) is allowed" \
+    "git checkout -B main origin/main" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a file restore in the primary is allowed" "git checkout -- somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git show <ref>:<path> in the primary is allowed" "git show other:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: a fetch and git show FETCH_HEAD in the primary is allowed" \
+    "git fetch origin pull/7/head && git show FETCH_HEAD:somefile" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: pr-worktree.sh from the primary is allowed" "./.loom/scripts/pr-worktree.sh 7" "$PC_REPO" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git commit inside a linked worktree is allowed" "git commit -m x" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: git checkout <branch> inside a linked worktree is allowed" "git checkout other" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: gh pr checkout inside a linked worktree is allowed" "gh pr checkout 7" "$PC_WT" "${RR_ENV[@]}"
+pc_verdict allow "role-runner step: LOOM_WORKSPACE naming a linked worktree allows a commit there" \
+    "git commit -m x" "$PC_WT" "LOOM_WORKSPACE=$PC_WT" "LOOM_ROLE=judge"
+pc_verdict allow "role-runner step: LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0 still opts out" \
+    "git checkout other" "$PC_REPO" "${RR_ENV[@]}" "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION=0"
+
+# The predicate widened, the operator's session did not: no dispatcher marker.
+pc_verdict allow "operator session git checkout <branch> (no agent env) is untouched" "git checkout other" "$PC_REPO"
+pc_verdict allow "operator session git switch <branch> (no agent env) is untouched" "git switch other" "$PC_REPO"
+
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"
 printf '%s' '{"guards":{"primaryCheckoutMutation":false}}' > "$PC_CFG/.loom/config.json"
