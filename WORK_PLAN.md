@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-03T16:13:03Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T17:59:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -44,8 +44,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16680**: perf(guard): build awk scanner outputs in verbatim runs *(held: champion merge-risk hold)*
 - **#16682**: feat(telemetry): authenticated telemetry-reader headers file and telemetry-query verb *(held: champion merge-risk hold)*
 - **#16683**: feat: record forge outputs on closing loom.role_attempt spans *(held: champion merge-risk hold)*
+- **#16685**: feat(daemon): restart through a supervised pause above a configured RSS threshold *(held: champion merge-risk hold)*
 - **#16687**: perf(session_reconcile): converge each account's private-clone bindings in one leased batch *(held: champion merge-risk hold)*
-- **#16688**: fix(merge-queue): keep broker-required merges off private clones *(held: champion merge-risk hold)*
 - **#16689**: feat(agy): copy resolved model-alias line into Loom launch log *(held: champion merge-risk hold)*
 - **#16691**: fix: harden linked-install verification and hook JSON escaping *(held: champion merge-risk hold)*
 - **#16692**: fix: anchor generated project hook commands to CLAUDE_PROJECT_DIR *(held: champion merge-risk hold)*
@@ -91,7 +91,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace
 - **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate
-- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip
+- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip *(held)*
 - **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
 - **#16638**: Cache the origin URL: `git remote get-url origin` is now the daemon's largest git spawn (~25/s)
@@ -153,7 +153,6 @@ Issues currently being built (`loom:building`).
 - **#16546**: Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon
 - **#16550**: session_reconcile registers private clones one at a time (~40 s each), so a new host's seats take ~19 h to serve every repo
 - **#16556**: Prevent resync from opening another PR for a previously closed head SHA
-- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip
 - **#16590**: Bind merge-queue authorization to the trusted status writer
 - **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon
 - **#16593**: Allow an opt-in drained restart above a daemon RSS threshold
@@ -171,6 +170,10 @@ Issues currently being built (`loom:building`).
 - **#16679**: Anchor generated project hook commands to CLAUDE_PROJECT_DIR
 - **#16697**: Champion can merge with a self-release marker that records no numerical confidence
 - **#16698**: Champion released-hold census returns HTTP 502 on a 152-PR queue
+- **#16709**: Judge: collect and verify two runtime-attributed approvals for one protected PR head
+- **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
+- **#16712**: Champion: apply protected merge safeguards and reserve human approval for permission increases
+- **#16715**: Ratification hold: show both key verdicts in Champion's hold comment, and give the ee request-changes to Doctor routing an automatic trigger
 
 ## PRs Awaiting Review
 
@@ -179,6 +182,7 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#12969**: feat: age-bound Codex rollout history in live profiles *(held)*
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
+- **#16676**: feat: gate champion and guide role ticks on empty work queues
 - **#16690**: feat: record runtime session id and store on attempt spans
 
 ## Approved (Awaiting Merge)
@@ -218,9 +222,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16680**: perf(guard): build awk scanner outputs in verbatim runs — closes #16488 *(held: champion merge-risk hold)*
 - **#16682**: feat(telemetry): authenticated telemetry-reader headers file and telemetry-query verb — closes #16173 *(held: champion merge-risk hold)*
 - **#16683**: feat: record forge outputs on closing loom.role_attempt spans — closes #16653 *(held: champion merge-risk hold)*
-- **#16685**: feat(daemon): restart through a supervised pause above a configured RSS threshold — closes #16593
+- **#16685**: feat(daemon): restart through a supervised pause above a configured RSS threshold — closes #16593 *(held: champion merge-risk hold)*
 - **#16687**: perf(session_reconcile): converge each account's private-clone bindings in one leased batch — closes #16550 *(held: champion merge-risk hold)*
-- **#16688**: fix(merge-queue): keep broker-required merges off private clones *(held: champion merge-risk hold)*
 - **#16689**: feat(agy): copy resolved model-alias line into Loom launch log *(held: champion merge-risk hold)*
 - **#16691**: fix: harden linked-install verification and hook JSON escaping — closes #16677 *(held: champion merge-risk hold)*
 - **#16692**: fix: anchor generated project hook commands to CLAUDE_PROJECT_DIR — closes #16679 *(held: champion merge-risk hold)*
@@ -354,7 +357,7 @@ Issues carrying `loom:curated`.
 - **#16539**: Resolve cross-repository linked issues in the verdict stale-read gate *(curated)*
 - **#16550**: session_reconcile registers private clones one at a time (~40 s each), so a new host's seats take ~19 h to serve every repo *(curated)*
 - **#16556**: Prevent resync from opening another PR for a previously closed head SHA *(curated)*
-- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip *(curated)*
+- **#16588**: Champion retries can reach a session without the required queue status broker and report an unspecified skip *(curated)* *(held)*
 - **#16590**: Bind merge-queue authorization to the trusted status writer *(curated)*
 - **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon *(curated)*
 - **#16592**: Export current daemon process RSS in bytes for each host *(curated)* *(held)*
@@ -374,6 +377,10 @@ Issues carrying `loom:curated`.
 - **#16679**: Anchor generated project hook commands to CLAUDE_PROJECT_DIR *(curated)*
 - **#16697**: Champion can merge with a self-release marker that records no numerical confidence *(curated)*
 - **#16698**: Champion released-hold census returns HTTP 502 on a 152-PR queue *(curated)*
+- **#16709**: Judge: collect and verify two runtime-attributed approvals for one protected PR head *(curated)*
+- **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure *(curated)*
+- **#16712**: Champion: apply protected merge safeguards and reserve human approval for permission increases *(curated)*
+- **#16715**: Ratification hold: show both key verdicts in Champion's hold comment, and give the ee request-changes to Doctor routing an automatic trigger *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -401,11 +408,11 @@ Issues carrying `loom:curated`.
 | Very important | 3 |
 | Important | 28 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 58 |
-| Held, no other bucket | 57 |
-| PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 44 |
-| Curated | 140 |
+| In Progress (`loom:building`) | 61 |
+| Held, no other bucket | 58 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 43 |
+| Curated | 144 |
 | Architect / Hermit proposals | 5 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

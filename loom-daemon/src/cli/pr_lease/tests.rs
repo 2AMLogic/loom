@@ -636,6 +636,7 @@ case " $* " in
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$cid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows.tmp"
     mv "$D/rows.tmp" "$D/rows" ;;
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
+  *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
   *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
   *"/pulls/"*) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
   *"/comments"*)
@@ -2614,4 +2615,60 @@ fn judge_claim_without_identity_warns_about_watch_pid() {
     assert!(w.contains("--watch-pid") && w.contains("post-verdict.sh"));
     assert!(unknown_identity_warning(Role::Judge, "sweep-x").is_none());
     assert!(unknown_identity_warning(Role::Doctor, "pr-lease-unknown").is_none());
+}
+
+/// #16721: a Judge pass that stood down for pending CI on a head whose CI
+/// reads settled is exempt from the no-verdict record (the #11972 race) —
+/// unless the base branch requires a context that never registered there
+/// and CI began past the 6 h cap: the pass's `wait-checks` snapshot waited
+/// on that context, nothing will register it, and exempting every such pass
+/// redrew sky130-ble-baseband PR #301 46 times in a day. The control: the
+/// same release with the context present stays exempt.
+#[test]
+fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded() {
+    for (why, present, recorded) in [
+        ("required context missing, CI began 20 h ago", false, true),
+        ("required context present", true, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(
+            dir.path().join("pull"),
+            format!(
+                r#"{{"state":"open","head":"{HEAD}","base":"main","labels":["loom:review-requested","loom:reviewing"]}}"#
+            ),
+        )
+        .unwrap();
+        let old = stamp(Utc::now() - chrono::Duration::hours(20));
+        let name = if present { "sim" } else { "CodeQL" };
+        fs::write(
+            dir.path().join("checks"),
+            format!(
+                r#"{{"total_count":1,"check_runs":[{{"name":"{name}","status":"completed","conclusion":"success","started_at":"{old}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("rules"),
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"sim"}]}}]"#,
+        )
+        .unwrap();
+        let judge = on("host-a", "run-1");
+        assert_eq!(ctx(dir.path(), judge.clone()).claim(), EXIT_HELD);
+        assert_eq!(
+            ctx(dir.path(), judge).release(
+                Some(crate::judge_backstop::SKIP_CI_PENDING),
+                None,
+                None
+            ),
+            EXIT_HELD
+        );
+        let patch = patched(dir.path());
+        assert_eq!(patch.contains("verdict=none"), recorded, "{why}: {patch}");
+        assert!(
+            fs::read_to_string(dir.path().join("ruled"))
+                .is_ok_and(|r| r.contains("rules/branches/main")),
+            "{why}: the base's rules were read"
+        );
+    }
 }
