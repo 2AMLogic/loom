@@ -56,7 +56,66 @@ impl Gh {
 
     /// `sha`'s CI as the backstop sees it ([`backstop::ci_state`]).
     pub(crate) fn ci_state(&self, sha: &str) -> CiState {
-        backstop::ci_state(sha, Utc::now(), |kind, path| {
+        self.ci_state_required(sha, &[])
+    }
+
+    /// `sha`'s CI as a release of PR `pr` grades it for the no-verdict
+    /// exemption: [`Self::ci_state`], except that a pass which stood down for
+    /// pending CI (`skipped`) on CI that reads settled also has the base
+    /// branch's required contexts read (#16721). One that never registered
+    /// is what the pass's `wait-checks` snapshot waited on, and past the 6 h
+    /// cap it is stuck, not settling: [`CiState::Stuck`] exempts nothing, so
+    /// such a PR is cooled like any other no-verdict pass instead of being
+    /// redrawn every tick (sky130-ble-baseband PR #301: 46 Judge steps in a
+    /// day). Every other release reads what it read before; a failed read
+    /// keeps the first answer.
+    pub(crate) fn release_ci_state(&self, pr: u64, sha: &str, skipped: bool) -> CiState {
+        let state = self.ci_state(sha);
+        if !skipped || state != CiState::Settled {
+            return state;
+        }
+        let required = self.required_contexts(pr).unwrap_or_default();
+        if required.is_empty() {
+            return state;
+        }
+        self.ci_state_required(sha, &required)
+    }
+
+    /// The status-check contexts the rulesets in force on PR `pr`'s base
+    /// branch require; `None` when either read fails.
+    fn required_contexts(&self, pr: u64) -> Option<Vec<String>> {
+        let out = self
+            .inv("pr_lease.pr_base", AccessIntent::Read, ops::PR_VIEW_STATE)
+            .args([
+                "api",
+                &format!("repos/{{owner}}/{{repo}}/pulls/{pr}"),
+                "--jq",
+                "{base: .base.ref}",
+            ])
+            .run();
+        let v: serde_json::Value = serde_json::from_slice(&out.ok_output()?.stdout).ok()?;
+        let base = v
+            .get("base")?
+            .as_str()
+            .filter(|b| !b.is_empty())?
+            .to_string();
+        let out = self
+            .inv(
+                "pr_lease.required_contexts",
+                AccessIntent::Read,
+                ops::PROTECTION_READ_EFFECTIVE_RULES,
+            )
+            .args([
+                "api",
+                &format!("repos/{{owner}}/{{repo}}/rules/branches/{base}"),
+            ])
+            .run();
+        let body = String::from_utf8_lossy(&out.ok_output()?.stdout).into_owned();
+        crate::merge_pr::stale_checks::fetch::ruleset_contexts(&body).ok()
+    }
+
+    fn ci_state_required(&self, sha: &str, required: &[String]) -> CiState {
+        backstop::ci_state_required(sha, Utc::now(), required, |kind, path| {
             let (name, op) = match kind {
                 CiRead::CheckRuns => ("pr_lease.checks_pending", ops::CI_CHECK_RUNS_FOR_SHA),
                 CiRead::CommitStatus => ("pr_lease.commit_status", ops::CI_COMMIT_STATUS),
@@ -673,12 +732,14 @@ mod tests {
     #[test]
     fn a_pass_that_never_reached_a_review_does_not_stamp_a_judge_no_verdict() {
         use crate::pr_lease_reap::{
-            REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_SANDBOX_UNAVAILABLE,
+            REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED,
+            REASON_SANDBOX_UNAVAILABLE,
         };
         let waiting = ["loom:review-requested", "loom:reviewing"];
         for reason in [
             REASON_LAUNCH_REJECTED,
             REASON_PROVIDER_EXHAUSTED,
+            REASON_RATE_LIMITED,
             REASON_SANDBOX_UNAVAILABLE,
         ] {
             assert_eq!(
