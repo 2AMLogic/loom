@@ -71,22 +71,33 @@ pub fn parse_confidence(body: &str) -> Result<f64, String> {
 /// Read an adjacent score in either order, unless the label describes a limit.
 fn prose_score_token<'a>(prefix: &'a str, suffix: &'a str) -> Option<&'a str> {
     static VALUE_AFTER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:[ \t]+is\b)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—]+)")
+        Regex::new(r"(?i)^(?:[ \t]+is\b)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—(]+)")
             .expect("confidence value regex")
     });
     static LIMIT_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:minimum|min|required|threshold)\b[* \t:=—]*(?:(?:is|of)\b[ \t]*)?$")
-            .expect("preceding threshold qualifier regex")
+        Regex::new(
+            r"(?ix)(?:
+                \b(?:minimum|min|require[sd]?|requirement|needs?|threshold|policy|at\s+(?:least|most))\b
+                [*\s:=—]* (?:(?:is|of|a)\b\s*)?
+                | [<>≤≥]=?\s*
+            )$",
+        )
+        .expect("preceding threshold qualifier regex")
     });
     static LIMIT_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        // A parenthetical can qualify this value (minimum) or supply a
+        // separate value (threshold 0.90). Only the former makes it a limit.
         Regex::new(
-            r"(?i)^(?:(?:is|was)[ \t]+)?(?:the[ \t]+)?\**(?:minimum|min|required|threshold)\b",
+            r"(?ix)^ (?:(?:is|was)\s+)? (?:the\s+)? \** (?:
+                (?:minimum|min|required|threshold|at\s+least)\b
+                | \( [\s*]* (?:(?:minimum|min|required|threshold)\b[\s*]*)+
+                     (?:(?:for|by|to)\b [^\d()]*)? \)
+            )",
         )
         .expect("following threshold qualifier regex")
     });
-    if LIMIT_BEFORE.is_match(prefix)
-        || LIMIT_AFTER.is_match(suffix.trim_start_matches([' ', '\t', ':', '=', '—']))
-    {
+    let after_label = suffix.trim_start_matches([' ', '\t', ':', '=', '—']);
+    if LIMIT_BEFORE.is_match(prefix) || LIMIT_AFTER.is_match(after_label) {
         return None;
     }
     if let Some(value) = VALUE_AFTER.captures(suffix).and_then(|c| c.get(1)) {
@@ -95,14 +106,14 @@ fn prose_score_token<'a>(prefix: &'a str, suffix: &'a str) -> Option<&'a str> {
         // Without a separator or "is", an ordinary word ("confidence was
         // not recorded", "0.97 confidence against ...") is prose.
         let token = word.trim_end_matches([',', ';', '.']).trim_matches('*');
+        if token.starts_with(['<', '>', '≤', '≥']) {
+            return None;
+        }
         if explicit || !token.starts_with(char::is_alphabetic) || token.parse::<f64>().is_ok() {
             // A comma or sentence boundary can introduce a separate limit,
             // as in "confidence 0.98, threshold 0.90".
             let rest = &suffix[value.end()..];
-            if !word.ends_with([',', ';', '.'])
-                && rest.starts_with(char::is_whitespace)
-                && LIMIT_AFTER.is_match(rest.trim_start())
-            {
+            if !word.ends_with([',', ';', '.']) && LIMIT_AFTER.is_match(rest.trim_start()) {
                 return None;
             }
             return Some(word);
@@ -239,6 +250,9 @@ mod tests {
             "Reviewed option 1. Confidence is 0.97.",
             "1. Confidence: 0.97.",
             "Confidence 0.97, threshold 0.90.",
+            "Confidence 0.97 (minimum 0.90).",
+            "Confidence: 0.97 >= 0.90 threshold.",
+            "Assessed at 0.97 confidence (threshold 0.90).",
             "Threshold: **0.90** confidence. Actual confidence: 0.97.",
             "- **Confidence**: 0.90 minimum. Actual confidence: 0.97.",
             "Confidence 0.91 in prose.\n- **Confidence**: 0.97 (threshold 0.90)",
@@ -249,6 +263,14 @@ mod tests {
             "Confidence threshold: 0.90",
             "(minimum confidence: 0.90)",
             "Required 0.90 confidence",
+            "Self-release requires confidence: 0.90.",
+            "Self-release requires at least 0.90 confidence.",
+            "Confidence must be at least 0.90.",
+            "Confidence >= 0.90.",
+            "Policy: ≥ 0.90 confidence.",
+            "0.90 confidence (minimum required).",
+            "Confidence: 0.90(minimum).",
+            "Confidence: 0.90 (minimum for self-release).",
             "0.90 confidence is required.",
             "Threshold: 0.90 confidence.",
             "The threshold is 0.90 confidence.",
