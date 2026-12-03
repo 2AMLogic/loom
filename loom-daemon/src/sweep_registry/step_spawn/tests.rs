@@ -6,8 +6,9 @@
 use super::capture::{
     emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
     read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
-    step_exit_evidence, step_failure, step_outcome_projection, tick_outcome, unlined_release_class,
-    StepCapture, StepEnd, StepOutcomeClass, StepOutcomeLine,
+    section_outcome, section_release_class, step_exit_evidence, step_failure,
+    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
+    StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::ProviderRefusal;
 use super::lease::{claim_args, claim_verdict, ClaimRun};
@@ -154,6 +155,7 @@ fn fake_ci_gh(dir: &Path) -> (PathBuf, PathBuf) {
              *check-runs*) cat '{dir}/checks.json';;\n\
              */status*) printf '%s\\n' '{{\"state\":\"pending\",\"statuses\":[]}}';;\n\
              *pulls/*) if [ -f '{dir}/pr.json' ]; then cat '{dir}/pr.json'; else exit 1; fi;;\n\
+             *rules/branches/*) if [ -f '{dir}/rules.json' ]; then cat '{dir}/rules.json'; else exit 1; fi;;\n\
              *) exit 1;;\n\
              esac\n",
             calls = calls.display(),
@@ -327,6 +329,67 @@ fn the_judge_spawn_gate_fails_open_like_the_draw() {
         assert_eq!(asked.is_some(), held, "{why}: {}", asked.unwrap_or_default());
         let log = std::fs::read_to_string(&calls).unwrap();
         assert_eq!(log.matches("pulls/7").count(), 1, "{why}: one head read: {log}");
+        drop(reg);
+    }
+}
+
+/// #16721: a head where a context the base branch requires has not
+/// registered is what the Judge's `wait-checks` snapshot reads as pending
+/// (sky130-ble-baseband PR #301: only CodeQL ran, `sim` never did, and 46
+/// Judge steps a day each ended `ci_pending`). The production entrypoint
+/// refuses it before any claim while CI on the head is young, and draws it
+/// once the context registers, once CI began past the 6 h cap, and when the
+/// base's rules cannot be read.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_judge_step_whose_required_context_never_registered_is_refused_then_drawn() {
+    let checks = |name: &str, hours: i64| {
+        let at = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        format!(
+            r#"{{"total_count":1,"check_runs":[{{"name":"{name}","status":"completed","conclusion":"success","started_at":"{at}"}}]}}"#
+        )
+    };
+    let rules = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"sim"}]}}]"#;
+    let setup = |dir: &Path, checks_json: String, with_rules: bool| {
+        let (gh, calls) = fake_ci_gh(dir);
+        let (reg, record) = judge_spawn_registry(dir, gh.clone());
+        std::fs::write(
+            dir.join("pr.json"),
+            r#"{"number":7,"head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"base":{"ref":"main"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("checks.json"), checks_json).unwrap();
+        if with_rules {
+            std::fs::write(dir.join("rules.json"), rules).unwrap();
+        }
+        (gh, calls, reg, record)
+    };
+
+    let dir = tempdir().unwrap();
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (_, calls, reg, record) = setup(dir.path(), checks("CodeQL", 1), true);
+    let registry = Arc::new(Mutex::new(reg));
+    let refusal =
+        SweepRegistry::spawn_step_unlocked(&registry, &StepSpawnRequest::new(7, StepRole::Judge))
+            .expect_err("a head missing a required context must not spawn a Judge")
+            .downcast::<StepRefusal>()
+            .unwrap();
+    assert_eq!(refusal.reason, CI_PENDING_REASON);
+    assert!(registry.lock().unwrap().entries.is_empty());
+    assert!(!record.exists(), "nothing launched");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("rules/branches/main"), "the base's rules were read: {log}");
+    assert!(!log.contains("comments"), "no claim ran: {log}");
+
+    for (why, checks_json, with_rules) in [
+        ("the context registered", checks("sim", 1), true),
+        ("CI began past the cap", checks("CodeQL", 7), true),
+        ("the rules are unreadable", checks("CodeQL", 1), false),
+    ] {
+        let dir = tempdir().unwrap();
+        let (gh, _, reg, _) = setup(dir.path(), checks_json, with_rules);
+        let target = (gh, dir.path().to_path_buf(), "acme/widgets".to_string());
+        assert_eq!(ci_pending_at_spawn(&target, 7), None, "{why}: drawn");
         drop(reg);
     }
 }
@@ -566,15 +629,66 @@ fn a_runtime_rejected_refusal_carries_the_one_line_candidate_rendering() {
 #[test]
 fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
     let root = Path::new("/ws");
-    let args = claim_args(root, 42, StepRole::ChampionPromote, "step-champion_promote-42-1", None);
+    let args = claim_args(
+        root,
+        42,
+        StepRole::ChampionPromote,
+        "step-champion_promote-42-1",
+        None,
+        Some("codex"),
+    );
+    // #16709: only a Judge step's lease records the admitted runtime.
     assert_eq!(
         args.join(" "),
         "lease pr claim 42 --role champion --step champion_promote --sweep-id \
          step-champion_promote-42-1 --workspace /ws"
     );
-    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777));
+    let renew = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some(777), Some("codex"));
     assert!(renew.join(" ").starts_with("lease pr attach 42 "), "renew-only");
     assert!(renew.join(" ").contains("--watch-pid 777"));
+    assert!(renew.join(" ").contains("--runtime codex"), "the renewal keeps the runtime");
+    let pre = claim_args(root, 42, StepRole::Judge, "step-judge-42-1", None, Some("claude"));
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         claude --workspace /ws"
+    );
+}
+
+/// #16709: an independent second-review Judge step refuses a launch on a
+/// runtime that already approved the head, and one with no admitted runtime.
+#[test]
+fn a_second_review_refuses_an_excluded_runtime() {
+    use crate::runtime_preference::DispatchAdmission;
+    let launch = |runtime: Option<&str>| StepLaunch {
+        admission: DispatchAdmission {
+            admitted: runtime.map(|r| crate::runtime_admission::ResolvedRuntime {
+                role: "judge".into(),
+                runtime: r.into(),
+                source: crate::runtime_admission::RuntimeSource::Preference,
+                adapter: std::path::PathBuf::from("/adapter"),
+                role_manifest: std::path::PathBuf::from("/role.json"),
+                runtime_manifest: std::path::PathBuf::from("/runtime.json"),
+                suggested_worker_type: None,
+                preference: None,
+                execution: None,
+            }),
+            ..DispatchAdmission::none()
+        },
+        model: None,
+        effort: None,
+        model_configured: None,
+        model_fallback: None,
+        profile_model: None,
+        selection: None,
+    };
+    let mut req = StepSpawnRequest::new(7, StepRole::Judge);
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("claude"))).is_none());
+    req.exclude_runtimes = vec!["claude".into()];
+    let r = super::excluded_runtime_refusal(&req, &launch(Some("claude"))).unwrap();
+    assert_eq!(r.reason, "runtime_excluded");
+    assert!(super::excluded_runtime_refusal(&req, &launch(Some("codex"))).is_none());
+    assert!(super::excluded_runtime_refusal(&req, &launch(None)).is_some());
 }
 
 #[test]
@@ -841,6 +955,80 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
     std::fs::write(&log, earlier).unwrap();
     assert_eq!(release_class_fallback(&log, "s-2", role, 7), "failed");
     assert_eq!(release_class_fallback(&dir.path().join("none.log"), "s-1", role, 7), "failed");
+}
+
+/// #16720: the section outcome the release and the span close share. A
+/// stop's gate is bounded; a non-stop, a placement stop and every
+/// unreadable shape carry none, and a missing line is `None`, never a
+/// fabricated `failed`.
+#[test]
+fn a_champion_section_outcome_carries_its_bounded_gate() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let header = "==== loom-daemon dispatch: t sweep_id=s-1 item=7 step=champion_merge ====\n";
+    let read = |body: &str| {
+        std::fs::write(&log, format!("{header}{body}")).unwrap();
+        section_outcome(&log, "s-1", StepRole::ChampionMerge, 7)
+            .map(|o| (o.outcome.class.as_str(), o.outcome.reason, o.gate))
+    };
+    let some = |class, reason: &str, gate: Option<&str>| {
+        Some((class, reason.to_string(), gate.map(str::to_string)))
+    };
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=merged\n"),
+        some("verdict", "merged", None)
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7\n"),
+        some("noop", "requeued", Some("merge_rc7"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=ci_pending\n"),
+        some("noop", "skipped", Some("ci_pending"))
+    );
+    // Free text from the line never reaches the gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=whatever_you_like\n"),
+        some("noop", "skipped", Some("unspecified"))
+    );
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=requeued\n"),
+        some("noop", "requeued", Some("unspecified"))
+    );
+    // The placement stop's reason already is its gate.
+    assert_eq!(
+        read("CHAMPION-STEP mode=pr item=7 outcome=skipped reason=broker_unavailable\n"),
+        some("noop", "broker_unavailable", None)
+    );
+    // A runtime's JSON text event wraps the line; the prefix is still found.
+    assert_eq!(
+        read("{\"type\":\"text\",\"text\":\"CHAMPION-STEP mode=pr item=7 outcome=held\"}\n"),
+        some("noop", "held", None)
+    );
+    for not_this_step in [
+        "CHAMPION-STEP mode=pr item=8 outcome=merged\n",
+        "CHAMPION-STEP mode=issue item=7 outcome=promoted\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=banana\n",
+        "",
+    ] {
+        assert_eq!(read(not_this_step), None, "{not_this_step:?}");
+        assert_eq!(section_release_class(None), "failed");
+    }
+    // A headerless log has no section of this sweep.
+    std::fs::write(&log, "CHAMPION-STEP mode=pr item=7 outcome=merged\n").unwrap();
+    assert_eq!(section_outcome(&log, "s-1", StepRole::ChampionMerge, 7), None);
+    // An issue-mode Champion step reads its own mode.
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=s-1 item=8 step=champion_promote ====\n\
+         CHAMPION-STEP mode=issue item=8 outcome=promoted\n",
+    )
+    .unwrap();
+    let promoted = section_outcome(&log, "s-1", StepRole::ChampionPromote, 8).unwrap();
+    assert_eq!(
+        (promoted.outcome.class.as_str(), promoted.outcome.reason.as_str(), promoted.gate),
+        ("verdict", "promoted", None)
+    );
 }
 
 /// #14874: the release fallback reads only the requested dispatch's own
@@ -1892,7 +2080,7 @@ const PEER_LEASE: &str = "<!-- loom:lease host=peer-host sweep=sweep-peer -->";
 fn builder_claim(reg: &mut SweepRegistry, sweep: &str) -> std::result::Result<(), StepRefusal> {
     // A Builder's claim is a label flip and a lease comment: it has no
     // `lease pr claim` facts to carry (#12183).
-    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep)
+    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep, None)
         .map(|claim| assert!(claim.is_none(), "a Builder claim carries no facts"))
 }
 

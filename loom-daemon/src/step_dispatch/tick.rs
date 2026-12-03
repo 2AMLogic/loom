@@ -51,7 +51,8 @@
 //! its limit.
 //!
 //! A **captain refusal** (#12450, fleet dispatch on): `captain_held`,
-//! `captain_cooldown` and `captain_not_eligible` are cheap passes made
+//! `captain_cooldown`, `skipped_unchanged` (#16722) and
+//! `captain_not_eligible` are cheap passes made
 //! with no forge call. They draw on their own bound,
 //! [`MAX_FREE_CAPTAIN_REFUSALS_PER_TICK`], not on the lost-claim one (#12700):
 //! the captain's highest-weight cooled-down items are drawn first every tick,
@@ -186,6 +187,10 @@ pub const REFUSAL_CAPTAIN_HELD: &str = "captain_held";
 /// The fleet-dispatch server's refusal of an item under the no-progress
 /// hold (#12541, #12581): a cheap pass like [`REFUSAL_CAPTAIN_HELD`] (#12700).
 pub const REFUSAL_CAPTAIN_COOLDOWN: &str = "captain_cooldown";
+/// The fleet-dispatch server's refusal of an item whose inputs are unchanged
+/// since the last no-progress run of its kind (#16722): a hold like
+/// [`REFUSAL_CAPTAIN_COOLDOWN`], decided by input instead of by time alone.
+pub const REFUSAL_SKIPPED_UNCHANGED: &str = "skipped_unchanged";
 /// A captain does not consider this worker eligible for the requested role.
 pub const REFUSAL_CAPTAIN_NOT_ELIGIBLE: &str = "captain_not_eligible";
 /// The fleet-dispatch server's refusal of a host at its cap (#12450): every
@@ -462,7 +467,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "peer_active"
         | "backstop_hold"
         | REFUSAL_CAPTAIN_HELD
-        | REFUSAL_CAPTAIN_COOLDOWN => Qd::LeaseHeld,
+        | REFUSAL_CAPTAIN_COOLDOWN
+        | REFUSAL_SKIPPED_UNCHANGED => Qd::LeaseHeld,
         REFUSAL_CAPTAIN_NOT_ELIGIBLE => Qd::HostConstraint,
         REFUSAL_CAPTAIN_CAP | "captain_grace" | "captain_refused" => Qd::DeferredCapacity,
         // #13746: a writer rate limit is a waiting state, not an error — the
@@ -474,10 +480,15 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // #16709: an independent second review refused because this draw
+        // admitted a runtime the first approval already used
+        // (`runtime_excluded`) waits for another runtime or host, like
+        // `runtime_rejected`; it is not a dispatch error.
         "pool_exhausted"
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
+        | "runtime_excluded"
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
@@ -881,6 +892,12 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            exclude_runtimes: c
+                .item
+                .second_review
+                .as_ref()
+                .map(|r| r.exclude_runtimes.clone())
+                .unwrap_or_default(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1049,6 +1066,12 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        exclude_runtimes: picked
+                            .item
+                            .second_review
+                            .as_ref()
+                            .map(|r| r.exclude_runtimes.clone())
+                            .unwrap_or_default(),
                     },
                     key,
                 });
@@ -1147,6 +1170,7 @@ pub(crate) fn run_with_role_holds(
                         reason.as_str(),
                         REFUSAL_CAPTAIN_HELD
                             | REFUSAL_CAPTAIN_COOLDOWN
+                            | REFUSAL_SKIPPED_UNCHANGED
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
