@@ -1687,7 +1687,7 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "doctor.md",
             include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
-            6,
+            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
         ),
         (
             "judge.md",
@@ -1697,7 +1697,7 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "loom-doctor/SKILL.md",
             include_str!("../../../../defaults/.agents/skills/loom-doctor/SKILL.md"),
-            6,
+            5, // Targeted Doctor uses the same guarded claim as the primary workflow.
         ),
         (
             "loom-judge/SKILL.md",

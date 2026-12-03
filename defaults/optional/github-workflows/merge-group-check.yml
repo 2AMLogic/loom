@@ -79,24 +79,20 @@ jobs:
 
       - name: Install loom-daemon
         env:
-          GH_TOKEN: ${{ github.token }}
-          # Pin to the release your fleet runs; it must include `forge merge-queue group-check`.
-          LOOM_VERSION: latest
+          # Pinned (#14159); bump deliberately, version and checksum together.
+          # Must include `forge merge-queue group-check`. The checksum is
+          # recorded here, not read from the release it verifies.
+          LOOM_VERSION: v0.20.65
+          LOOM_SHA256: f2407f1989fedcab6b15d8ae61abe6834f85c9924e722a0e72b63a12e0dafacc
         run: |
           set -euo pipefail
           asset=loom-daemon-x86_64-unknown-linux-gnu
-          if [ "$LOOM_VERSION" = latest ]; then
-            gh release download --repo 2AMLogic/loom --pattern "$asset*" --dir "$RUNNER_TEMP"
-          else
-            gh release download "$LOOM_VERSION" --repo 2AMLogic/loom --pattern "$asset*" --dir "$RUNNER_TEMP"
-          fi
-          # Integrity only: the .sha256 comes from the same release and the
-          # published .sig/.pem are not verified, so a pinned LOOM_VERSION is the guard.
-          # A fixed LOOM_VERSION can pin the digest too: record LOOM_SHA256 in the
-          # env above and check the asset against it, as 2AMLogic/loom's installed
-          # copy (.github/workflows/merge-group-check.yml) does.
-          (cd "$RUNNER_TEMP" && sha256sum -c "$asset.sha256")
-          install -m 0755 "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/loom-daemon"
+          binary="$RUNNER_TEMP/loom-daemon"
+          curl --fail --silent --show-error --location --proto '=https' \
+            "https://github.com/2AMLogic/loom/releases/download/$LOOM_VERSION/$asset" \
+            --output "$binary"
+          printf '%s  %s\n' "$LOOM_SHA256" "$binary" | sha256sum --check -
+          chmod 0755 "$binary"
 
       - name: Check merge-group authorization
         env:

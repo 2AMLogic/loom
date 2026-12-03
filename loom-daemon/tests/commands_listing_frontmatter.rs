@@ -72,6 +72,7 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "architect-reference",
     "champion-reference",
     "ci-refusals-reference",
+    "guide-documents",
     "hermit-patterns",
     "judge-docs-only-fast-path",
     "judge-reference",

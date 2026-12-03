@@ -100,13 +100,22 @@ if ! command -v jq &>/dev/null; then
     exit 0
 fi
 
+allocate_fixture() {
+    local template="${TMPDIR:-/tmp}/$1.XXXXXX" dir
+    if ! dir=$(mktemp -d "$template") || [[ ! -d "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
+        printf 'ERROR: could not allocate fixture directory (%s)\n' "$template" >&2
+        return 1
+    fi
+    printf '%s\n' "$dir"
+}
+
 # Seed a temp git repo with a Loom install. Args set which optional bits exist.
 # Writes CLAUDE.md with a Loom marker block flanked by sibling sections, one
 # Loom agent, one sibling agent shim, settings.json, a user-edited config.json,
 # and an install-metadata.json listing only Loom-owned paths.
 seed_repo() {
     local tmp
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/loom-vscope.XXXXXX")
+    tmp=$(allocate_fixture loom-vscope) || return 1
     (
         cd "$tmp" || exit 1
         git init -q .
@@ -142,7 +151,7 @@ EOF
   "installed_files": [".claude/agents/loom-builder.md",".claude/settings.json","CLAUDE.md",".loom/config.json"]
 }
 EOF
-    )
+    ) || return 1
     echo "$tmp"
 }
 
@@ -150,7 +159,7 @@ EOF
 # Case 1: sibling agent shim never enters the manifest.
 # ---------------------------------------------------------------------------
 echo "Case 1: sibling agent shim excluded from manifest"
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 MANIFEST=$(cat "$REPO/.loom/manifest.json")
 assert_not_contains "$MANIFEST" "anvil-foo.md" "Case 1: anvil-foo.md absent from .loom/manifest.json"
@@ -165,7 +174,7 @@ echo ""
 # Case 2: sibling CLAUDE.md edit outside markers is clean; inside is drift.
 # ---------------------------------------------------------------------------
 echo "Case 2: CLAUDE.md region-scoped hashing"
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 
 # Edit OUTSIDE the Loom markers (both the intro and the tail sibling sections).
@@ -213,7 +222,7 @@ echo ""
 # Case 3: a v1-schema manifest reports "schema outdated", not false drift.
 # ---------------------------------------------------------------------------
 echo "Case 3: outdated v1 manifest schema"
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 # Downgrade the recorded schema version to 1 in place.
 sed 's/"version": 2/"version": 1/' "$REPO/.loom/manifest.json" > "$REPO/.loom/manifest.json.tmp"
@@ -240,7 +249,7 @@ echo ""
 # Case 4: no install-metadata.json -> warned legacy directory-walk fallback.
 # ---------------------------------------------------------------------------
 echo "Case 4: legacy fallback when metadata absent"
-FBTMP=$(mktemp -d "${TMPDIR:-/tmp}/loom-vscope-fb.XXXXXX")
+FBTMP=$(allocate_fixture loom-vscope-fb) || exit 1
 (
     cd "$FBTMP" || exit 1
     git init -q .
@@ -250,7 +259,7 @@ FBTMP=$(mktemp -d "${TMPDIR:-/tmp}/loom-vscope-fb.XXXXXX")
     echo "builder role" > .loom/roles/builder.md
     echo "helper script" > .loom/scripts/helper.sh
     printf '# top\n\n<!-- BEGIN LOOM ORCHESTRATION -->\nloom\n<!-- END LOOM ORCHESTRATION -->\n' > CLAUDE.md
-)
+) || exit 1
 FB_OUT=$( cd "$FBTMP" && bash "$VERIFY_SCRIPT" generate 2>&1 )
 assert_contains "$FB_OUT" "falling back to legacy directory walk" "Case 4a: warns about fallback"
 FB_COUNT=$(jq '.file_count' "$FBTMP/.loom/manifest.json" 2>/dev/null || echo 0)
@@ -278,7 +287,7 @@ echo ""
 echo "Case 5: marker-integrity check (issue #6195)"
 
 # 5a: duplicated BEGIN/END pair, baked in at generate time.
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 cat > "$REPO/CLAUDE.md" <<'EOF'
 # Consumer Project
 
@@ -319,7 +328,7 @@ rm -rf "$REPO"
 echo ""
 
 # 5b: BEGIN present with no matching END, baked in at generate time.
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 cat > "$REPO/CLAUDE.md" <<'EOF'
 # Consumer Project
 
@@ -341,7 +350,7 @@ rm -rf "$REPO"
 echo ""
 
 # 5c: well-formed markers still verify clean -- no false positive from the new check.
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" verify --quiet )
 assert_eq "0" "$?" "Case 5c: well-formed marker pair -> verify exit 0 (no false positive)"
@@ -352,7 +361,7 @@ echo ""
 
 # 5d: content edited OUTSIDE the markers is not reported as a marker-integrity
 # problem -- the check must not police repo-authored content (AC #2).
-REPO=$(seed_repo)
+REPO=$(seed_repo) || exit 1
 ( cd "$REPO" && bash "$VERIFY_SCRIPT" generate --quiet )
 cat > "$REPO/CLAUDE.md" <<'EOF'
 # Consumer Project
@@ -391,19 +400,19 @@ echo "Case 6: an installed_files entry with no file fails verify (#15714)"
 
 seed_repo_shipped() {
     local tmp
-    tmp=$(seed_repo)
+    tmp=$(seed_repo) || return 1
     (
         cd "$tmp" || exit 1
         mkdir -p .loom/docs .loom/scripts .claude/commands/loom
         echo "shipped doc" > .loom/docs/kept.md
         echo "#!/usr/bin/env bash" > .loom/scripts/kept.sh
         echo "shipped command" > .claude/commands/loom/kept.md
-    )
+    ) || return 1
     echo "$tmp"
 }
 
 # 6a: two Loom-shipped entries with no file -> exit 1, each path named.
-REPO=$(seed_repo_shipped)
+REPO=$(seed_repo_shipped) || exit 1
 cat > "$REPO/.loom/install-metadata.json" <<'EOF'
 {
   "loom_version": "0.10.9",
@@ -444,7 +453,7 @@ rm -rf "$REPO"
 echo ""
 
 # 6b: install-once and runtime-denylist entries with no file are never flagged.
-REPO=$(seed_repo_shipped)
+REPO=$(seed_repo_shipped) || exit 1
 cat > "$REPO/.loom/install-metadata.json" <<'EOF'
 {
   "loom_version": "0.10.9",
