@@ -309,6 +309,7 @@ fn host_record(raw: &[(&str, f64)]) -> crate::telemetry::kinds::host_status::Hos
         raw: raw.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
         filtered: Default::default(),
         volumes: Vec::new(),
+        daemon_rss_bytes: None,
     }
 }
 
