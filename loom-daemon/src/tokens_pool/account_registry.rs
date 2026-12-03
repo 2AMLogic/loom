@@ -855,7 +855,8 @@ pub(crate) fn codex_inventory_observed(workspace: &Path) -> Result<(Vec<AccountD
 /// selection must never fail closed on an unrecognized name.
 ///
 /// An empty candidate set fails the same way an all-unhealthy pool does, never
-/// by widening.
+/// by widening. A seat `keep` accepted but the host sandbox cannot contain is
+/// still named as a reason when the draw fails (issue #16458).
 pub fn select_codex_account_where(
     workspace: &Path,
     model: Option<&str>,
@@ -863,9 +864,14 @@ pub fn select_codex_account_where(
 ) -> Result<SelectedAccount> {
     let provider = AccountProvider::Codex;
     use super::session_lifecycle::liveness;
-    let inventory: Vec<AccountDescriptor> = account_inventory(workspace, provider)?
+    let (inventory, sandbox_blocked): (Vec<AccountDescriptor>, Vec<AccountDescriptor>) =
+        account_inventory(workspace, provider)?
+            .into_iter()
+            .filter(|account| keep(account))
+            .partition(|account| !liveness::bare_sandbox_blocked(account));
+    let mut sandbox_blocked: Vec<String> = sandbox_blocked
         .into_iter()
-        .filter(|account| keep(account) && !liveness::bare_sandbox_blocked(account))
+        .map(|account| format!("{}=host_sandbox_blocked", account.id.name))
         .collect();
     let now = now_epoch_secs();
     // Proactive in-container auth probe (issue #6927): a session-managed
@@ -887,7 +893,15 @@ pub fn select_codex_account_where(
     let descriptor = match live {
         Some(descriptor) => descriptor,
         None => {
-            super::health::select_healthy_for_model_at(workspace, provider, &inventory, model, now)?
+            super::health::select_healthy_for_model_at(workspace, provider, &inventory, model, now)
+                .map_err(|mut error| {
+                    if let Some(no_healthy) =
+                        error.downcast_mut::<super::health::NoHealthyAccountError>()
+                    {
+                        no_healthy.reasons.append(&mut sandbox_blocked);
+                    }
+                    error
+                })?
         }
     };
     Ok(SelectedAccount {

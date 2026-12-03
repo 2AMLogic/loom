@@ -173,6 +173,67 @@ fn selection_prefers_a_live_session_account() {
     }
 }
 
+/// Issue #16458: a bare-metal seat the host sandbox refuses leaves the
+/// candidate set, and when nothing else is drawable the operator is told why —
+/// the failure is still a `NoHealthyAccountError`, naming the seat instead of
+/// carrying an empty reasons list. A seat the health surface already explains
+/// keeps its reason alongside the sandbox's.
+#[test]
+#[serial]
+fn a_bare_seat_the_host_sandbox_refuses_is_named_in_the_no_healthy_error() {
+    let workspace = tempfile::tempdir().unwrap();
+    let profiles = tempfile::tempdir().unwrap();
+    let _root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let prior_probe = std::env::var_os("LOOM_CODEX_SESSION_PROBE");
+    // The in-container auth probe is a separate concern and would shell out.
+    std::env::set_var("LOOM_CODEX_SESSION_PROBE", "0");
+    account(profiles.path(), "bare", false);
+
+    let draw = || {
+        crate::tokens_pool::account_registry::select_codex_account_where(
+            workspace.path(),
+            None,
+            |_| true,
+        )
+    };
+    assert_eq!(draw().unwrap().id.name, "bare");
+    let _blocked = host_sandbox::test_support::block();
+    let error = draw().unwrap_err();
+    assert!(error.is::<crate::tokens_pool::health::NoHealthyAccountError>(), "{error:#}");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::tokens_pool::health::NoHealthyAccountError>()
+            .unwrap()
+            .reasons,
+        ["bare=host_sandbox_blocked"]
+    );
+    assert!(error.to_string().ends_with(": bare=host_sandbox_blocked"), "{error}");
+
+    // One bare seat plus one the registry disables: both reasons.
+    account(profiles.path(), "off", false);
+    let registry = workspace.path().join(".loom/accounts.json");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(
+        &registry,
+        r#"{"version":1,"accounts":[{"provider":"codex","name":"bare","credential_kind":"codex_home","credential_reference":"bare","enabled":true},{"provider":"codex","name":"off","credential_kind":"codex_home","credential_reference":"off","enabled":false}]}"#,
+    )
+    .unwrap();
+    let error = draw().unwrap_err();
+    assert!(error.is::<crate::tokens_pool::health::NoHealthyAccountError>(), "{error:#}");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::tokens_pool::health::NoHealthyAccountError>()
+            .unwrap()
+            .reasons,
+        ["off=disabled", "bare=host_sandbox_blocked"]
+    );
+
+    match prior_probe {
+        Some(value) => std::env::set_var("LOOM_CODEX_SESSION_PROBE", value),
+        None => std::env::remove_var("LOOM_CODEX_SESSION_PROBE"),
+    }
+}
+
 /// A restarting container is passed over, a stale-mounts one is not, and a
 /// held account stays out of the preferred set like any other down one.
 #[test]
