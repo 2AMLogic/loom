@@ -173,6 +173,18 @@ for f in "$CMDS/builder.md" "$SKILLS/loom-builder/SKILL.md"; do
     nexpect="skip the label checks"
     if grep -qF "$nexpect" "$f"; then fail "user exception, builder: still says '$nexpect'"; else pass "user exception, builder: no blanket label-check skip"; fi
 done
+# A copied example must not reapply the verdict labels after post-verdict.sh
+# has checked the reviewed head. Caller-owned companion labels are allowed.
+judge_wrapper="$REPO_ROOT/defaults/.claude/agents/loom-judge.md"
+expect "Judge wrapper uses the verdict writer" "$(cat "$judge_wrapper")" "post-verdict.sh"
+for f in "$CMDS"/judge*.md; do
+    if grep -Eq '^[[:space:]]*gh pr edit .*--add-label[ =]"?loom:(pr|changes-requested)"?([[:space:]]|$)' "$f"; then
+        fail "$(basename "$f") writes workflow verdict labels directly"
+    else
+        pass "$(basename "$f") leaves workflow verdict labels to post-verdict.sh"
+    fi
+done
+
 for tok in target_is_pr target_is_issue pool_gate frozen closed claimed probe_failed; do
     expect "doc: reason token $tok"                    "$D" "\`$tok\`"
 done
