@@ -269,10 +269,50 @@ fn in_progress_guard() -> InProgressGuard {
     new_in_progress_guard()
 }
 
-/// Each admitted champion run records `loom:pr` exactly once, and an empty
-/// listing still invokes the runner: the count never gates champion.
+/// Each invoked champion run records `loom:pr` exactly once, and an empty
+/// `loom:pr` listing alone still invokes the runner when another Champion queue
+/// (e.g. `loom:curated`) has work: the merge count never gates champion (#9392,
+/// #16651).
 #[test]
-fn champion_records_merge_debt_once_per_run_and_is_never_gated() {
+fn champion_records_merge_debt_once_per_run_and_is_never_gated_by_merge_count() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let (_dirs, roots) = workspaces(ENABLED, 2);
+    let ledger = ledger();
+    let (merge, merge_calls) = counting(Ok(0));
+    let (factory, invoked) = counting_factory();
+    let mut d = RoleDispatcher::with_decide(
+        spec("champion"),
+        Duration::from_secs(300),
+        factory,
+        Arc::new(|_, _| Ok(true)),
+        None,
+        admit_with("champion", ledger),
+    )
+    .with_demand(ledger, merge);
+    let in_progress = in_progress_guard();
+    for _ in 0..2 {
+        assert_eq!(d.dispatch_tick(roots.clone(), &in_progress).spawned.len(), 2);
+        drain(&rt, &mut d);
+    }
+    assert_eq!(
+        invoked.load(Ordering::SeqCst),
+        4,
+        "an empty loom:pr alone never starves champion"
+    );
+    assert_eq!(merge_calls.load(Ordering::SeqCst), 4, "one listing per invoked run");
+    assert_eq!(
+        ledger.host_debt(Duration::from_secs(60)).merge,
+        Some(demand::AxisDebt::default()),
+        "the empty listing is recorded as an observed 0"
+    );
+}
+
+/// When every Champion queue is empty, the queue gate ends the tick
+/// `QueueEmpty` without invoking an agent or running a redundant post-run
+/// `merge_probe` (#16651).
+#[test]
+fn champion_with_all_queues_empty_spends_no_agent() {
     let rt = runtime();
     let _enter = rt.enter();
     let (_dirs, roots) = workspaces(ENABLED, 2);
@@ -289,17 +329,10 @@ fn champion_records_merge_debt_once_per_run_and_is_never_gated() {
     )
     .with_demand(ledger, merge);
     let in_progress = in_progress_guard();
-    for _ in 0..2 {
-        assert_eq!(d.dispatch_tick(roots.clone(), &in_progress).spawned.len(), 2);
-        drain(&rt, &mut d);
-    }
-    assert_eq!(invoked.load(Ordering::SeqCst), 4, "an empty loom:pr never gates");
-    assert_eq!(merge_calls.load(Ordering::SeqCst), 4, "one listing per admitted run");
-    assert_eq!(
-        ledger.host_debt(Duration::from_secs(60)).merge,
-        Some(demand::AxisDebt::default()),
-        "the empty listing is recorded as an observed 0"
-    );
+    assert_eq!(d.dispatch_tick(roots, &in_progress).spawned.len(), 2);
+    drain(&rt, &mut d);
+    assert_eq!(invoked.load(Ordering::SeqCst), 0, "no agent spawned when all queues empty");
+    assert_eq!(merge_calls.load(Ordering::SeqCst), 0, "no redundant post-run merge listing");
 }
 
 // -- reservation through the walk ----------------------------------------------

@@ -59,29 +59,73 @@ use tokio::task::{Id, JoinError, JoinSet};
 /// `forge_call_stats` caller name for the queue-gate listing.
 pub const QUEUE_GATE_CALLER: &str = "role_queue_gate";
 
+/// Champion's work-queue labels (#16651): every label-backed queue Champion
+/// serves across batch and `--non-item` passes, so gating never starves
+/// `loom:curated` or any other Champion queue.
+///
+/// - `loom:pr`: Priority 1 safe-PR auto-merge (non-held PRs).
+/// - `loom:curated`: Priority 2 issue promotion and Pass 0c reconciliation
+///   (open issues not already promoted, claimed, held or a tracker).
+/// - `loom:architect`, `loom:hermit`, `loom:auditor`: Priority 3 proposals
+///   (open issues not already promoted, curated, triaged, claimed, held or a
+///   tracker).
+/// - `loom:epic`: Priority 4 epic evaluation (open non-frozen, non-operator
+///   epics).
+/// - `loom:evaluating`: Pass 0b stale claim reclaim.
+/// - `loom:blocked,loom:changes-requested`: Priority 5 Doctor-cycle-capped PR
+///   recovery (open non-frozen, non-operator PRs).
+pub const CHAMPION_QUEUE_LABELS: &[&str] = &[
+    "loom:pr",
+    "loom:curated",
+    "loom:architect",
+    "loom:hermit",
+    "loom:auditor",
+    "loom:epic",
+    "loom:evaluating",
+    "loom:blocked,loom:changes-requested",
+];
+
+/// Guide's work-queue labels (#16651): every label-backed queue Guide checks
+/// on a scheduled triage pass (`guide.md`).
+///
+/// - `loom:issue`: priority assignment and backlog balance check.
+/// - `loom:building`: orphan recovery.
+/// - `loom:blocked`: dependency unblocking (both issues and pull requests,
+///   #8925, excluding standing Champion holds, #10937).
+/// - `loom:epic`: epic progress tracking.
+pub const GUIDE_QUEUE_LABELS: &[&str] =
+    &["loom:issue", "loom:building", "loom:blocked", "loom:epic"];
+
 /// The work-queue labels a role is gated on, or `None` for an ungated role
 /// (dispatched every tick, as before #9391).
 ///
-/// Only judge and doctor are gated in Phase 1: each has exactly one queue
-/// label. Champion also promotes `loom:curated` issues and curator works
-/// unlabeled issues, so a single-label gate would starve part of their work
-/// (`role_collision::probe_target_for_role` is deliberately not reused — its
-/// curator target is the in-flight marker, not the queue).
+/// - `judge`, `doctor`: single PR-lifecycle queue (#9391).
+/// - `champion`: every PR, promotion, proposal, epic, reclaim and capped-PR
+///   queue it serves (#16651).
+/// - `guide`: ready, building, blocked (issues + PRs) and epic queues (#16651).
+/// - `hermit`: deliberately ungated — `hermit.md` and `hermit-patterns.md`
+///   have no pre-launch forge-state queue or proposal-backlog cap; its early
+///   exit is a post-inspection judgment on sampled code.
+/// - `curator`, `auditor`: ungated here (gated optionally by `triggers`).
 #[must_use]
 pub fn work_queue_labels(role: &str) -> Option<&'static [&'static str]> {
     match role {
         "judge" => Some(&["loom:review-requested"]),
         "doctor" => Some(&["loom:changes-requested"]),
+        "champion" => Some(CHAMPION_QUEUE_LABELS),
+        "guide" => Some(GUIDE_QUEUE_LABELS),
         _ => None,
     }
 }
 
 /// Whether `label`'s work queue is a queue of **pull requests** (#9929).
 ///
-/// The three PR-lifecycle labels are the queues the PR roles drain —
+/// The PR-lifecycle labels are the queues the PR roles drain —
 /// `loom:review-requested` (Judge), `loom:changes-requested` (Doctor),
-/// `loom:pr` (Champion's merge queue). Every other `loom:` workflow label
-/// belongs to the *issue* lifecycle.
+/// `loom:pr` (Champion's merge queue), and `loom:blocked,loom:changes-requested`
+/// (Champion's Doctor-cycle-capped PR recovery queue). Every other `loom:`
+/// workflow label belongs to the *issue* lifecycle (with `loom:blocked` serving
+/// both issues and PRs in Guide's unblock pass, #8925).
 ///
 /// This distinction has to be made explicitly because the queue probe reads
 /// the REST issues listing, which returns **both** kinds (see
@@ -90,7 +134,20 @@ pub fn work_queue_labels(role: &str) -> Option<&'static [&'static str]> {
 /// treated as a curation candidate in #9929.
 #[must_use]
 pub fn queue_label_holds_prs(label: &str) -> bool {
-    matches!(label, "loom:review-requested" | "loom:changes-requested" | "loom:pr")
+    matches!(
+        label,
+        "loom:review-requested"
+            | "loom:changes-requested"
+            | "loom:pr"
+            | "loom:blocked,loom:changes-requested"
+    )
+}
+
+/// Whether `row` belongs to `label`'s lifecycle kind: PR-only for PR queues,
+/// issue-only for issue queues, and either kind for `loom:blocked` (Guide
+/// unblocks both blocked issues and blocked PRs, #8925).
+fn queue_row_matches_kind(label: &str, row: &crate::forge_listing::RestIssue) -> bool {
+    label == "loom:blocked" || row.is_pull_request == queue_label_holds_prs(label)
 }
 
 /// Whether a REST issues listing for `label` contains work for that queue:
@@ -99,8 +156,105 @@ pub fn queue_label_holds_prs(label: &str) -> bool {
 /// Pure, so the kind decision is unit-testable without a forge.
 #[must_use]
 pub fn queue_rows_have_work(label: &str, rows: &[crate::forge_listing::RestIssue]) -> bool {
-    let want_pr = queue_label_holds_prs(label);
-    rows.iter().any(|r| r.is_pull_request == want_pr)
+    rows.iter().any(|r| queue_row_matches_kind(label, r))
+}
+
+/// Whether a filtered issue queue keeps its label permanently after promotion
+/// (#5285), so an unpromoted item may sit past page 1 on a busy repository and
+/// the probe must walk every page.
+fn needs_all_pages(label: &str) -> bool {
+    matches!(label, "loom:curated" | "loom:architect" | "loom:hermit" | "loom:auditor")
+}
+
+fn has_label(row: &crate::forge_listing::RestIssue, name: &str) -> bool {
+    row.labels.iter().any(|l| l == name)
+}
+
+fn has_any_hold(row: &crate::forge_listing::RestIssue) -> bool {
+    row.labels
+        .iter()
+        .any(|l| crate::work_finder::HOLD_NAMES.contains(&l.as_str()))
+}
+
+/// Whether `rows` (already filtered to `label`'s own lifecycle kind by
+/// [`queue_rows_have_work`]) contain at least one actionable open item for the
+/// owning role's queue gate (#9435, #16651).
+///
+/// Pure over `(label, rows)`, so every role's eligibility filter matches its
+/// role prompt verbatim and is unit-testable without a forge:
+///
+/// - PR debt axes (`loom:review-requested`, `loom:changes-requested`,
+///   `loom:pr`): delegated to [`demand::listing_has_work`].
+/// - `loom:curated` (Champion Priority 2 / Pass 0c): open issue without
+///   `loom:evaluating`, `loom:issue`, `loom:building`, any hold label, or a
+///   standalone `<!-- loom:tracker -->` marker (`champion.md`).
+/// - `loom:architect` / `loom:hermit` / `loom:auditor` (Champion Priority 3):
+///   same, also excluding `loom:curated` and `loom:triage` (`champion.md`,
+///   #11922, #13906).
+/// - `loom:epic` (Champion Priority 4 / Guide): open issue without
+///   `loom:frozen` or `loom:operator`.
+/// - `loom:evaluating` (Champion Pass 0b): open issue without `loom:frozen`.
+/// - `loom:blocked,loom:changes-requested` (Champion Priority 5): open PR
+///   carrying both a blocked hold and `loom:changes-requested`, without
+///   `loom:frozen` or `loom:operator`.
+/// - `loom:issue` (Guide): open issue without `loom:frozen` or `loom:operator`.
+/// - `loom:building` (Guide orphan verification): open issue without
+///   `loom:frozen`.
+/// - `loom:blocked` (Guide unblocking, #8925): open issue or PR without
+///   `loom:frozen` or `loom:operator`, excluding standing Champion-held
+///   `loom:pr` PRs (#10937).
+#[must_use]
+pub fn queue_listing_has_work(label: &str, rows: &[crate::forge_listing::RestIssue]) -> bool {
+    if demand::DebtAxis::for_label(label).is_some() {
+        return demand::listing_has_work(label, rows);
+    }
+    let open = |r: &&crate::forge_listing::RestIssue| r.state.eq_ignore_ascii_case("open");
+    match label {
+        "loom:curated" => rows.iter().filter(open).any(|r| {
+            !r.is_pull_request
+                && !has_label(r, "loom:evaluating")
+                && !has_label(r, "loom:issue")
+                && !has_label(r, "loom:building")
+                && !has_any_hold(r)
+                && !crate::step_dispatch::gather::has_tracker_marker(r.body.as_deref())
+        }),
+        "loom:architect" | "loom:hermit" | "loom:auditor" => rows.iter().filter(open).any(|r| {
+            !r.is_pull_request
+                && !has_label(r, "loom:evaluating")
+                && !has_label(r, "loom:issue")
+                && !has_label(r, "loom:building")
+                && !has_label(r, "loom:curated")
+                && !has_label(r, "loom:triage")
+                && !has_any_hold(r)
+                && !crate::step_dispatch::gather::has_tracker_marker(r.body.as_deref())
+        }),
+        "loom:epic" | "loom:issue" => rows.iter().filter(open).any(|r| {
+            !r.is_pull_request
+                && !crate::work_finder::is_frozen(&r.labels)
+                && !crate::work_finder::is_operator_hold(&r.labels)
+        }),
+        "loom:evaluating" | "loom:building" => rows
+            .iter()
+            .filter(open)
+            .any(|r| !r.is_pull_request && !crate::work_finder::is_frozen(&r.labels)),
+        "loom:blocked,loom:changes-requested" => rows.iter().filter(open).any(|r| {
+            r.is_pull_request
+                && crate::work_finder::is_blocked_hold(&r.labels)
+                && has_label(r, "loom:changes-requested")
+                && !crate::work_finder::is_frozen(&r.labels)
+                && !crate::work_finder::is_operator_hold(&r.labels)
+        }),
+        "loom:blocked" => rows.iter().filter(open).any(|r| {
+            !crate::work_finder::is_frozen(&r.labels)
+                && !crate::work_finder::is_operator_hold(&r.labels)
+                && !(r.is_pull_request
+                    && has_label(r, "loom:pr")
+                    && r.body
+                        .as_deref()
+                        .is_some_and(crate::champion_hold::body_declares_hold))
+        }),
+        _ => demand::listing_has_work(label, rows),
+    }
 }
 
 /// Parse `autonomous.roleRunner.roleMaxConcurrent` (`{"<role>": N}`).
@@ -485,14 +639,25 @@ pub fn forge_queue_probe() -> QueueProbe {
     Arc::new(|root, labels| {
         let gh_bin = gate_gh_bin();
         for label in labels {
-            let listed = crate::forge_listing::list_issues_cached_as(
-                QUEUE_GATE_CALLER,
-                &gh_bin,
-                Some(root),
-                None,
-                label,
-                "open",
-            )
+            let listed = if needs_all_pages(label) {
+                crate::forge_listing::list_issues_cached_all_as(
+                    QUEUE_GATE_CALLER,
+                    &gh_bin,
+                    Some(root),
+                    None,
+                    label,
+                    "open",
+                )
+            } else {
+                crate::forge_listing::list_issues_cached_as(
+                    QUEUE_GATE_CALLER,
+                    &gh_bin,
+                    Some(root),
+                    None,
+                    label,
+                    "open",
+                )
+            }
             .map_err(|e| e.to_string());
             let rows = match listed {
                 Ok(rows) => rows,
@@ -514,10 +679,10 @@ pub fn forge_queue_probe() -> QueueProbe {
             // of the wrong lifecycle stand in for real queue work.
             let own_kind: Vec<_> = rows
                 .iter()
-                .filter(|r| queue_rows_have_work(label, std::slice::from_ref(*r)))
+                .filter(|r| queue_row_matches_kind(label, r))
                 .cloned()
                 .collect();
-            if demand::listing_has_work(label, &own_kind) {
+            if queue_listing_has_work(label, &own_kind) {
                 // #11855: a review listing whose every PR the Judge
                 // no-verdict backstop holds is no work — dispatching would
                 // only start a Judge whose `pr-queue` serves nothing.
@@ -1063,11 +1228,14 @@ impl RoleDispatcher {
                         .map_or(RoleTickOutcome::QueueEmpty, |run| run.outcome.clone())
                 },
             );
+            let launched = invocation.is_some();
             let (resolved, trace, unlaunched) = invocation
                 .map(|run| (run.resolved, run.trace, run.unlaunched))
                 .unwrap_or_default();
-            if name == "champion" {
-                // Count-only, after the run: it never gates champion (#9392).
+            if name == "champion" && launched {
+                // Count-only, after an invoked run: it never gates champion (#9392).
+                // On a `QueueEmpty` tick `forge_queue_probe` already listed `loom:pr`
+                // and recorded its count in the demand ledger.
                 demand::record_merge_debt(&merge_probe, ledger, &task_root);
             }
             // Durable `role_tick.outcome` record (#8056), best-effort.
