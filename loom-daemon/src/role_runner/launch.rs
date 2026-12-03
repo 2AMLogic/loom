@@ -186,6 +186,7 @@ pub(super) fn run_role_with_timeout(
     // Issue #8504: `Z`, not `+00:00`, matching every other UTC stamp this
     // crate writes — `tick_anchor` is used purely as an opaque string anchor
     // (never re-parsed as a datetime), so this is a pure formatting change.
+    let log_start = std::fs::metadata(&log_path).map_or(0, |m| m.len());
     let tick_anchor = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
     let service_tier = model_resolution::resolve_role_runner_service_tier_for_runtime(
         workspace_root,
@@ -473,12 +474,8 @@ pub(super) fn run_role_with_timeout(
         }
     };
 
-    let build_session_evidence = |full_log: &str| {
-        let log_region = crate::observability::lifecycle::role_session::isolate_role_tick_region(
-            full_log,
-            &tick_anchor,
-        )
-        .map(str::to_owned);
+    let build_session_evidence = || {
+        let log_region = read_tick_session_region(&log_path, log_start, &tick_anchor);
         let (claude_session_id, claude_resumed) = match session.as_ref() {
             Some(s) => match s.resume.as_ref() {
                 Some(r) if r.runtime == "claude" => (Some(r.session_id.clone()), true),
@@ -518,11 +515,11 @@ pub(super) fn run_role_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                let full_log = read_role_log(&log_path);
-                let evidence = build_session_evidence(&full_log);
+                let evidence = build_session_evidence();
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
                     "success",
+                    Some(&log_path),
                     Some(&evidence_ref),
                 );
                 // Issue #8443: feed this tick's own terminal record back into
@@ -580,7 +577,7 @@ pub(super) fn run_role_with_timeout(
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
                 let full_log = read_role_log(&log_path);
-                let evidence = build_session_evidence(&full_log);
+                let evidence = build_session_evidence();
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
                     if status.code().is_some() {
@@ -588,6 +585,7 @@ pub(super) fn run_role_with_timeout(
                     } else {
                         "signal"
                     },
+                    Some(&log_path),
                     Some(&evidence_ref),
                 );
                 let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
@@ -647,12 +645,27 @@ pub(super) fn run_role_with_timeout(
                     // deterministically.
                     let load_per_core =
                         load_per_core_override.or_else(crate::host_status::load_per_core_or_raw);
-                    let outcome =
-                        terminate_timed_out(&mut child, pid, script, &log_path, load_per_core);
-                    let full_log = read_role_log(&log_path);
-                    let evidence = build_session_evidence(&full_log);
-                    let evidence_ref = evidence.as_ref();
-                    crate::observability::lifecycle::role_note_session_evidence(&evidence_ref);
+                    let outcome = terminate_timed_out(
+                        &mut child,
+                        pid,
+                        script,
+                        &log_path,
+                        load_per_core,
+                        |observed_exit| {
+                            let evidence = build_session_evidence();
+                            if observed_exit {
+                                crate::observability::lifecycle::role_child_exited_with_evidence(
+                                    "timeout",
+                                    Some(&log_path),
+                                    Some(&evidence.as_ref()),
+                                );
+                            } else {
+                                crate::observability::lifecycle::role_note_session_evidence(
+                                    &evidence.as_ref(),
+                                );
+                            }
+                        },
+                    );
                     // #11931: the agent never reached `lease pr release`; do
                     // it on its behalf, before any peer can take the PR.
                     lease_reap.reap_with_daemon(crate::pr_lease_reap::REASON_TIMEOUT);
@@ -675,10 +688,33 @@ pub(super) fn run_role_with_timeout(
     }
 }
 
+pub(crate) fn read_tick_session_region(
+    path: &Path,
+    log_start: u64,
+    tick_anchor: &str,
+) -> Option<String> {
+    let appended = super::invocation::read_log_since(path, log_start)?;
+    crate::observability::lifecycle::role_session::isolate_role_tick_region(&appended, tick_anchor)
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // #9548: gate-reaching tests hold the default serial key; see `crate::write_scope_test_support`.
+
+    #[test]
+    fn role_session_reader_isolates_bytes_after_the_tick_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("role.log");
+        let previous = b"==== loom-daemon role_runner: older role=judge ====\n\xff\n";
+        let current = b"==== loom-daemon role_runner: current role=judge ====\nsession event\n==== loom-daemon role_runner: later role=judge ====\n\xfe\n";
+        std::fs::write(&path, [previous.as_slice(), current.as_slice()].concat()).unwrap();
+        assert_eq!(
+            read_tick_session_region(&path, previous.len() as u64, "current").as_deref(),
+            Some("session event\n")
+        );
+    }
 
     /// #8787: an admission satisfied by private-clone containment can only
     /// launch through the selection that proved it. Without one, the tick

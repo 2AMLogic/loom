@@ -1093,30 +1093,31 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
     log_path: &Path,
     load_per_core: Option<f64>,
+    on_terminated: impl FnOnce(bool),
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
-    }
+    };
+    on_terminated(observed_exit);
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
         Some(lpc) if lpc.is_finite() && lpc >= ROLE_TIMEOUT_LOAD_SATURATION_THRESHOLD => {

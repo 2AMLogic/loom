@@ -348,33 +348,52 @@ pub enum DispatchSection<'a> {
 /// a prefix of another's does not match. Pure.
 #[must_use]
 pub fn dispatch_section<'a>(text: &'a str, sweep_id: &str) -> DispatchSection<'a> {
-    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER;
-    let names = |line: &str| {
-        line.split_whitespace()
-            .any(|kv| kv.strip_prefix("sweep_id=").is_some_and(|v| v == sweep_id))
-    };
-    let mut section: Option<usize> = None;
-    let mut any_header = false;
+    match dispatch_bounds(text.as_bytes(), sweep_id) {
+        Ok(range) => DispatchSection::Section(&text[range]),
+        Err(MissingSection::Absent) => DispatchSection::Absent,
+        Err(MissingSection::Headerless) => DispatchSection::Headerless(text),
+    }
+}
+
+enum MissingSection {
+    Absent,
+    Headerless,
+}
+
+/// Locate a dispatch before decoding its output. An unmatched log reports
+/// whether it contained any dispatch headers.
+fn dispatch_bounds(bytes: &[u8], sweep_id: &str) -> Result<std::ops::Range<usize>, MissingSection> {
+    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER.as_bytes();
+    let mut section = None;
+    let mut missing = MissingSection::Headerless;
     let mut cursor = 0;
-    for raw in text.split_inclusive('\n') {
-        let next = cursor + raw.len();
-        let line = raw.trim_end_matches(['\r', '\n']);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let next = cursor + line.len();
         if line.starts_with(marker) {
             if let Some(start) = section {
-                return DispatchSection::Section(&text[start..cursor]);
+                return Ok(start..cursor);
             }
-            any_header = true;
-            if names(line) {
+            missing = MissingSection::Absent;
+            if std::str::from_utf8(line).is_ok_and(|header| {
+                header
+                    .split_whitespace()
+                    .any(|field| field.strip_prefix("sweep_id=") == Some(sweep_id))
+            }) {
                 section = Some(next);
             }
         }
         cursor = next;
     }
-    match section {
-        Some(start) => DispatchSection::Section(&text[start..]),
-        None if any_header => DispatchSection::Absent,
-        None => DispatchSection::Headerless(text),
+    section.map(|start| start..bytes.len()).ok_or(missing)
+}
+
+pub(crate) fn read_dispatch_region(path: &std::path::Path, sweep_id: &str) -> Option<String> {
+    if sweep_id.is_empty() {
+        return None;
     }
+    let bytes = std::fs::read(path).ok()?;
+    let range = dispatch_bounds(&bytes, sweep_id).ok()?;
+    Some(String::from_utf8_lossy(&bytes[range]).into_owned())
 }
 
 /// A framing-tolerant `key=value` value: the token's first run of value

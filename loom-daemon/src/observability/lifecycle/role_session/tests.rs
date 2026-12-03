@@ -225,16 +225,18 @@ fn codex_resolves_banner_and_profile_from_span_log_or_ambient_home() {
 
     // Ambient ~/.codex (no profile) -> codex-sessions.
     assert_eq!(
-        classify_codex_store(None, Some(Path::new("/home/u/.codex")), None),
-        "codex-sessions"
+        classify_codex_store(None, Some(&dirs::home_dir().unwrap().join(".codex")), None)
+            .as_deref(),
+        Some("codex-sessions")
     );
     assert_eq!(
         classify_codex_store(
             None,
             Some(Path::new("/home/u/.loom/codex-profiles/agent-3")),
             Some(Path::new("/home/u/.loom/codex-profiles"))
-        ),
-        "codex-profile:agent-3"
+        )
+        .as_deref(),
+        Some("codex-profile:agent-3")
     );
 
     // Preflight refusal (no banner, no handle) -> None.
@@ -281,8 +283,9 @@ fn codex_uses_the_actual_store_when_the_adapter_names_the_home() {
             Some("alias"),
             Some(Path::new("/profiles/agent-3")),
             Some(Path::new("/profiles"))
-        ),
-        "codex-profile:agent-3"
+        )
+        .as_deref(),
+        Some("codex-profile:agent-3")
     );
 }
 
@@ -431,21 +434,24 @@ fn assert_opencode_session_on_both_spans(root: &Path, expected_store: &str) {
         let mut cmd = Command::new("true");
         role_command(&mut cmd);
         role_child_spawned(std::process::id());
-        ROLE_CONTEXT.with(|slot| {
+        let run_context = ROLE_CONTEXT.with(|slot| {
             let slot = slot.borrow();
             let Some(RoleSlot::Open(attempt)) = slot.as_ref() else {
                 panic!("attempt open");
             };
-            let _run = attempt
+            attempt
                 .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", "opencode")]))
-                .unwrap();
+                .unwrap()
+                .context()
+                .traceparent()
         });
+        let log = format!("{SPAN_MARKER}{run_context}\n{log}");
         let ev = LaunchSessionEvidence {
             runtime: Some("opencode"),
             log_region: Some(&log),
             ..Default::default()
         };
-        role_child_exited_with_evidence("success", Some(&ev));
+        role_child_exited_with_evidence("success", None, Some(&ev));
         RoleTickOutcome::Success
     });
 
@@ -482,7 +488,7 @@ fn role_tick_without_runtime_run_attaches_session_directly_from_launch_evidence(
             log_region: Some(&log),
             ..Default::default()
         };
-        role_child_exited_with_evidence("success", Some(&ev));
+        role_child_exited_with_evidence("success", None, Some(&ev));
         RoleTickOutcome::Success
     });
 
@@ -511,22 +517,25 @@ fn role_tick_preflight_refusal_leaves_session_attributes_unset() {
         let mut cmd = Command::new("true");
         role_command(&mut cmd);
         role_child_spawned(std::process::id());
-        ROLE_CONTEXT.with(|slot| {
+        let run_context = ROLE_CONTEXT.with(|slot| {
             let slot = slot.borrow();
             let Some(RoleSlot::Open(attempt)) = slot.as_ref() else {
                 panic!("attempt open");
             };
-            let _run = attempt
+            attempt
                 .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", "claude")]))
-                .unwrap();
+                .unwrap()
+                .context()
+                .traceparent()
         });
+        let header = format!("{SPAN_MARKER}{run_context}\n");
         let ev = LaunchSessionEvidence {
             runtime: Some("claude"),
-            log_region: Some("spawn-claude: token pool exhausted (exit 78)\n"),
+            log_region: Some(&header),
             claude_session_id: Some(CLAUDE_UUID),
             ..Default::default()
         };
-        role_child_exited_with_evidence("failure", Some(&ev));
+        role_child_exited_with_evidence("failure", None, Some(&ev));
         RoleTickOutcome::Failure("exit 78".into())
     });
 
@@ -560,17 +569,21 @@ fn timeout_and_adopted_step_close_stamp_active_runtime_run_and_parent_attempt() 
     let (_, trace) = role_invocation(dir.path(), "doctor", || {
         let mut cmd = Command::new("true");
         role_command(&mut cmd);
-        ROLE_CONTEXT.with(|slot| {
+        let run_context = ROLE_CONTEXT.with(|slot| {
             let slot = slot.borrow();
             let Some(RoleSlot::Open(attempt)) = slot.as_ref() else {
                 panic!("attempt open");
             };
-            let _run = attempt
+            attempt
                 .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", "claude")]))
-                .unwrap();
+                .unwrap()
+                .context()
+                .traceparent()
         });
+        let header = format!("{SPAN_MARKER}{run_context}\n");
         let ev = LaunchSessionEvidence {
             runtime: Some("claude"),
+            log_region: Some(&header),
             claude_session_id: Some(CLAUDE_UUID),
             ..Default::default()
         };
@@ -627,7 +640,7 @@ fn timeout_and_adopted_step_close_stamp_active_runtime_run_and_parent_attempt() 
             TraceAttributes::new(),
         )
         .unwrap();
-    let _run = journal
+    let run = journal
         .start(
             attempt.record.context.child(),
             Some(&attempt.record.context),
@@ -642,7 +655,12 @@ fn timeout_and_adopted_step_close_stamp_active_runtime_run_and_parent_attempt() 
         claude_session_id: Some(CLAUDE_UUID),
         ..Default::default()
     };
-    child_exited_with_evidence(dir.path(), sweep_id, "success", Some(&ev));
+    let header = format!("{SPAN_MARKER}{}\n", run.record.context.traceparent());
+    let ev = LaunchSessionEvidence {
+        log_region: Some(&header),
+        ..ev
+    };
+    child_exited_with_evidence(dir.path(), sweep_id, "success", None, Some(&ev));
     let step_end = StepEndObserved {
         result: "success".into(),
         runtime: Some("claude".into()),
@@ -669,4 +687,174 @@ fn timeout_and_adopted_step_close_stamp_active_runtime_run_and_parent_attempt() 
     assert_eq!(run.attributes.get(SESSION_STORE).map(String::as_str), Some("claude-projects"));
     assert_eq!(attempt.attributes.get(SESSION_ID), run.attributes.get(SESSION_ID));
     assert_eq!(attempt.attributes.get(SESSION_STORE), run.attributes.get(SESSION_STORE));
+}
+
+#[test]
+#[serial_test::serial]
+fn only_the_launch_named_in_the_log_receives_the_session() {
+    let dir = traced_root();
+    // Exercise both close paths, including sibling runs with the same owner PID.
+    for child_exit in [false, true] {
+        let execution = if child_exit {
+            "child-exit"
+        } else {
+            "step-close"
+        };
+        let store = TraceStore::new(dir.path());
+        let root = store.load_or_create(dir.path(), execution).unwrap().context;
+        let journal = Journal::for_context(&store.path(dir.path(), execution));
+        journal
+            .start(root.clone(), None, SpanName::Sweep, chrono::Utc::now(), Default::default())
+            .unwrap();
+        let open = |parent: &TraceContext, name, attrs| {
+            journal
+                .start(parent.child(), Some(parent), name, chrono::Utc::now(), attrs)
+                .unwrap()
+                .record
+                .context
+        };
+        let attempt = open(&root, SpanName::RoleAttempt, Default::default());
+        let run = open(&attempt, SpanName::RuntimeRun, attributes(&[("loom.runtime", "codex")]));
+        for runtime in ["codex", "opencode"] {
+            let sibling = open(&root, SpanName::RoleAttempt, Default::default());
+            open(&sibling, SpanName::RuntimeRun, attributes(&[("loom.runtime", runtime)]));
+        }
+        open(&root, SpanName::RoleAttempt, Default::default());
+
+        let mut log = Vec::new();
+        write_binding(&mut log, &run, Some("codex-profile:alpha")).unwrap();
+        let log = format!("{}session id: {CODEX_UUID}\n", String::from_utf8(log).unwrap());
+        let evidence = LaunchSessionEvidence {
+            runtime: Some("codex"),
+            log_region: Some(&log),
+            ..Default::default()
+        };
+        if child_exit {
+            child_exited_with_evidence(dir.path(), execution, "success", None, Some(&evidence));
+        }
+        finish_execution_observing_with_evidence(
+            dir.path(),
+            execution,
+            "success",
+            Default::default(),
+            None,
+            (!child_exit).then_some(&evidence),
+        );
+        let spans = drained(dir.path(), execution);
+        assert_eq!(spans.len(), 8);
+        for span in spans {
+            if child_exit && span.context == run {
+                assert_eq!(span.attributes["loom.timing_source"], "child_exit_observed");
+            }
+            let expected = span.context == run || span.context == attempt;
+            assert_eq!(
+                span.attributes.get(SESSION_ID).map(String::as_str),
+                expected.then_some(CODEX_UUID)
+            );
+            assert_eq!(
+                span.attributes.get(SESSION_STORE).map(String::as_str),
+                expected.then_some("codex-profile:alpha")
+            );
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn step_evidence_requires_a_unique_matching_launch_even_for_a_childless_attempt() {
+    let dir = traced_root();
+    let store = TraceStore::new(dir.path());
+    let execution = "step-attempt-binding";
+    let root = store.load_or_create(dir.path(), execution).unwrap().context;
+    let journal = Journal::for_context(&store.path(dir.path(), execution));
+    let attempt = journal
+        .start(
+            root.child(),
+            Some(&root),
+            SpanName::RoleAttempt,
+            chrono::Utc::now(),
+            attributes(&[("loom.runtime", "codex")]),
+        )
+        .unwrap();
+    let sibling = journal
+        .start(
+            root.child(),
+            Some(&root),
+            SpanName::RoleAttempt,
+            chrono::Utc::now(),
+            attributes(&[("loom.runtime", "opencode")]),
+        )
+        .unwrap();
+    let active = journal.active().unwrap();
+    let banner = format!("session id: {CODEX_UUID}\n");
+    let bind_region = |region: &str| {
+        bind(
+            &LaunchSessionEvidence {
+                runtime: Some("codex"),
+                log_region: Some(region),
+                ..Default::default()
+            },
+            &active,
+            None,
+        )
+    };
+    let header = format!("{SPAN_MARKER}{}\n", attempt.record.context.traceparent());
+    let other = format!("{SPAN_MARKER}{}\n", sibling.record.context.traceparent());
+    assert!(bind_region(&banner).is_none());
+    assert!(bind_region(&format!("{header}{other}{banner}")).is_none());
+    assert!(bind_region(&format!("{other}{banner}")).is_none());
+    assert!(bind_region(&format!("{banner}{header}")).is_none());
+    assert!(bind_region(&format!("{header}{CODEX_STORE_MARKER}unmapped\n{banner}")).is_none());
+    let log = format!("{header}{banner}");
+    let evidence = LaunchSessionEvidence {
+        runtime: Some("codex"),
+        log_region: Some(&log),
+        ..Default::default()
+    };
+    finish_execution_observing_with_evidence(
+        dir.path(),
+        execution,
+        "success",
+        Default::default(),
+        None,
+        Some(&evidence),
+    );
+    let spans = drained(dir.path(), execution);
+    assert_eq!(spans.len(), 2);
+    for span in spans {
+        assert_eq!(
+            span.attributes.get(SESSION_ID).map(String::as_str),
+            (span.context == attempt.record.context).then_some(CODEX_UUID)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn explicit_codex_home_must_be_an_exact_archive_location() {
+    let root = Path::new("/fixture/profiles");
+    for account in [Some("alpha"), None] {
+        for unknown in [
+            "/fixture/external/alpha",
+            "/fixture/profiles/alpha/alternate",
+            "/other/codex-profiles/alpha",
+        ] {
+            assert_eq!(classify_codex_store(account, Some(Path::new(unknown)), Some(root)), None);
+        }
+        assert_eq!(
+            classify_codex_store(account, Some(&root.join("alpha")), Some(root)).as_deref(),
+            Some("codex-profile:alpha")
+        );
+    }
+}
+
+#[test]
+fn dispatch_session_reader_ignores_invalid_bytes_outside_this_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("step.log");
+    std::fs::write(&path, b"==== loom-daemon dispatch: sweep_id=older ====\n\xff\n==== loom-daemon dispatch: sweep_id=current ====\nsession event\n==== loom-daemon dispatch: sweep_id=later ====\n\xfe\n").unwrap();
+    assert_eq!(
+        crate::step_dispatch::outcome_ledger::read_dispatch_region(&path, "current").as_deref(),
+        Some("session event\n")
+    );
 }

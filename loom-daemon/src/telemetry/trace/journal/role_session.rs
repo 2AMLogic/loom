@@ -1,10 +1,10 @@
 //! The runtime session identity a role attempt launched with, on its
 //! `loom.role_attempt` and `loom.runtime.run` spans (#16652).
 //!
-//! Mirror of [`super::role_model`]: when a `loom.runtime.run` child carries
+//! Mirror of [`crate::telemetry::trace::journal::role_model`]: when a `loom.runtime.run` child carries
 //! `loom.runtime.session_id` and `loom.runtime.session_store`, closing its
-//! parent `loom.role_attempt` (via [`super::Journal::finish`] or
-//! [`super::Journal::finish_abandoned`]) copies the agreed identity onto the
+//! parent `loom.role_attempt` (via [`crate::telemetry::trace::journal::Journal::finish`] or
+//! [`crate::telemetry::trace::journal::Journal::finish_abandoned`]) copies the agreed identity onto the
 //! attempt under the same two keys. An attempt with no `loom.runtime.run`
 //! child attaches the identity directly at close from its own launch evidence.
 //!
@@ -98,8 +98,8 @@ pub fn agreed_session<'a>(
 
 /// Per span that has `loom.runtime.run` spans directly under it, their
 /// [`agreed_session`], keyed by that parent's span id. Mirrors
-/// [`super::role_model::by_parent`].
-pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, RuntimeSession> {
+/// [`crate::telemetry::trace::journal::role_model::by_parent`].
+pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, Option<RuntimeSession>> {
     let mut runs: BTreeMap<&str, Vec<&SpanRecord>> = BTreeMap::new();
     for record in entries.iter().filter_map(|entry| match entry {
         Entry::Started(active) => Some(&active.record),
@@ -113,29 +113,7 @@ pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, RuntimeSession> {
         }
     }
     runs.into_iter()
-        .filter_map(|(parent, runs)| Some((parent.to_owned(), agreed_session(runs)?)))
-        .collect()
-}
-
-/// Every parent span id that has at least one `loom.runtime.run` child in
-/// `entries` (active or completed). Used at attempt close so an attempt with
-/// run children takes its session exclusively from them via [`by_parent`],
-/// while an attempt with no run child can attach its launch evidence directly.
-pub(super) fn parents_with_runs(entries: &[Entry]) -> BTreeSet<String> {
-    entries
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Started(active) => Some(&active.record),
-            Entry::Completed(record) => Some(record),
-            Entry::Owner { .. } | Entry::Supervisor { .. } => None,
-        })
-        .filter(|record| record.name == SpanName::RuntimeRun)
-        .filter_map(|record| {
-            record
-                .parent_span_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-        })
+        .map(|(parent, runs)| (parent.to_owned(), agreed_session(runs)))
         .collect()
 }
 

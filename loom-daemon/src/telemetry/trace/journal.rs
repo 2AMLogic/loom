@@ -440,13 +440,6 @@ impl Journal {
         }
         Ok(())
     }
-    /// Parent span ids in this journal that have at least one direct
-    /// `loom.runtime.run` child (active or completed, #16652).
-    pub fn parents_with_runtime_runs(&self) -> Result<std::collections::BTreeSet<String>> {
-        let mut file = self.lock()?;
-        let entries = Self::entries(&mut file)?;
-        Ok(role_session::parents_with_runs(&entries))
-    }
     /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
     /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`
     /// beside it — read off the entries the close already holds, so whichever
@@ -477,13 +470,18 @@ impl Journal {
     /// metadata (`loom.runtime.session_id` and `loom.runtime.session_store`).
     fn carry_launched_session(
         record: &mut SpanRecord,
-        sessions: &BTreeMap<String, role_session::RuntimeSession>,
+        sessions: &BTreeMap<String, Option<role_session::RuntimeSession>>,
     ) {
-        if record.attributes.contains_key(role_session::SESSION_ID) {
-            return;
-        }
-        if let Some(session) = sessions.get(record.context.span_id.as_str()) {
-            session.stamp(&mut record.attributes);
+        // Make this decision under the same lock as the close. Only a
+        // childless attempt can supply its own identity.
+        match sessions.get(record.context.span_id.as_str()) {
+            Some(Some(session)) => session.stamp(&mut record.attributes),
+            Some(None) => {
+                for key in role_session::KEYS {
+                    record.attributes.remove(key);
+                }
+            }
+            None => {}
         }
     }
     fn drain_lock(&self) -> Result<File> {

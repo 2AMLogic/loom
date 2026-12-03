@@ -254,12 +254,8 @@ impl SweepRegistry {
             .map(|i| i.runtime.as_str())
             .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("unknown"))
             .map(str::to_owned);
-        let log_region = info
-            .and_then(|i| std::fs::read_to_string(&i.log_path).ok())
-            .and_then(|contents| {
-                lifecycle::role_session::isolate_dispatch_region(&contents, sweep_id)
-                    .map(str::to_owned)
-            });
+        let log_region =
+            info.and_then(|i| outcome_ledger::read_dispatch_region(&i.log_path, sweep_id));
         let noted = crate::step_dispatch::session_ledger::peek_session(
             &self.config.workspace_root,
             sweep_id,

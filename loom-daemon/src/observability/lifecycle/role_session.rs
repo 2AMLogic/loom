@@ -27,7 +27,7 @@ use rusqlite::{Connection, OpenFlags};
 pub use crate::telemetry::trace::journal::role_session::{
     RuntimeSession, KEYS, SESSION_ID, SESSION_STORE,
 };
-use crate::telemetry::trace::TraceAttributes;
+use crate::telemetry::trace::{journal::ActiveSpan, SpanName, TraceAttributes, TraceContext};
 use crate::worker_spawn::egress_proxy::rotation::is_account_name;
 
 /// Short read-only lock timeout for primary-key lookups in `opencode.db`:
@@ -35,8 +35,32 @@ use crate::worker_spawn::egress_proxy::rotation::is_account_name;
 /// bounded timeout keeps span close from stalling on a busy writer.
 const OPENCODE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Written by spawn-worker immediately before the adapter starts. A close can
+/// use the evidence only for this exact span, even when siblings share a PID.
+pub(crate) const SPAN_MARKER: &str = "# LOOM_SESSION_TRACEPARENT ";
+
+const CODEX_STORE_MARKER: &str = "# LOOM_CODEX_SESSION_STORE ";
+
+pub(crate) fn write_binding(
+    log: &mut impl std::io::Write,
+    target: &TraceContext,
+    codex_store: Option<&str>,
+) -> std::io::Result<()> {
+    writeln!(log, "{SPAN_MARKER}{}", target.traceparent())?;
+    if let Some(store) = codex_store {
+        writeln!(log, "{CODEX_STORE_MARKER}{store}")?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BoundSession {
+    pub target: TraceContext,
+    pub session: RuntimeSession,
+}
+
 thread_local! {
-    static NOTED: RefCell<Option<RuntimeSession>> = const { RefCell::new(None) };
+    static NOTED: RefCell<Option<BoundSession>> = const { RefCell::new(None) };
 }
 
 /// Drop any note left behind so a role tick starts clean.
@@ -45,14 +69,14 @@ pub(super) fn clear() {
 }
 
 /// Note the confirmed session identity for this thread's closing role tick.
-pub fn note(session: Option<RuntimeSession>) {
+pub(super) fn note(session: Option<BoundSession>) {
     NOTED.with(|slot| {
         *slot.borrow_mut() = session;
     });
 }
 
 /// Take this tick's noted session identity.
-pub(super) fn take() -> Option<RuntimeSession> {
+pub(super) fn take() -> Option<BoundSession> {
     NOTED.with(|slot| slot.borrow_mut().take())
 }
 
@@ -137,6 +161,37 @@ pub fn isolate_role_tick_region<'a>(contents: &'a str, tick_anchor: &str) -> Opt
     crate::role_runner::model_resolution::role_log_section(contents, tick_anchor)
 }
 
+/// A role runner that directly launched a childless attempt already knows its
+/// context from role_command. Step roots are sweeps and have no such fallback.
+pub(super) fn bind(
+    evidence: &LaunchSessionEvidence<'_>,
+    active: &[ActiveSpan],
+    role_attempt: Option<&TraceContext>,
+) -> Option<BoundSession> {
+    let region = evidence.log_region.unwrap_or_default();
+    let mut markers = region
+        .match_indices(SPAN_MARKER)
+        .filter(|(at, _)| *at == 0 || region[..*at].ends_with('\n'));
+    let mut scoped = evidence.clone();
+    let target = if let Some((at, _)) = markers.next() {
+        if markers.next().is_some() {
+            return None; // Multiple launches contributed to this evidence.
+        }
+        let (marker, body) = region[at + SPAN_MARKER.len()..].split_once('\n')?;
+        let context = TraceContext::parse(marker.trim_end_matches('\r')).ok()?;
+        scoped.log_region = Some(body);
+        context
+    } else {
+        role_attempt?.clone()
+    };
+    let record = &active.iter().find(|s| s.record.context == target)?.record;
+    if !matches!(record.name, SpanName::RuntimeRun | SpanName::RoleAttempt) {
+        return None;
+    }
+    let session = resolve_with_run_attributes(&scoped, &record.attributes)?;
+    Some(BoundSession { target, session })
+}
+
 /// Resolve a confirmed [`RuntimeSession`] from `evidence` alone (for a launch
 /// with no `loom.runtime.run` span).
 #[must_use]
@@ -152,6 +207,12 @@ pub fn resolve_with_run_attributes(
     evidence: &LaunchSessionEvidence<'_>,
     run_attrs: &TraceAttributes,
 ) -> Option<RuntimeSession> {
+    let run_runtime = clean_runtime(run_attrs.get("loom.runtime").map(String::as_str));
+    if let (Some(expected), Some(actual)) = (clean_runtime(evidence.runtime), run_runtime) {
+        if !expected.eq_ignore_ascii_case(actual) {
+            return None;
+        }
+    }
     let runtime = effective_runtime(evidence, run_attrs);
     let span_codex_account = (runtime.as_deref() == Some("codex"))
         .then(|| {
@@ -343,7 +404,21 @@ fn resolve_codex(
             .map(PathBuf::from)
     });
     let profile_root = codex_profiles_root();
-    let store = classify_codex_store(account, codex_home.as_deref(), profile_root.as_deref());
+    let recorded = evidence
+        .log_region
+        .and_then(|r| r.lines().next())
+        .and_then(|line| line.strip_prefix(CODEX_STORE_MARKER));
+    let store = match recorded {
+        Some(s)
+            if s == "codex-sessions"
+                || s.strip_prefix("codex-profile:")
+                    .is_some_and(is_account_name) =>
+        {
+            s.to_owned()
+        }
+        Some(_) => return None,
+        None => classify_codex_store(account, codex_home.as_deref(), profile_root.as_deref())?,
+    };
     RuntimeSession::new(session_id, store)
 }
 
@@ -355,50 +430,28 @@ fn codex_profiles_root() -> Option<PathBuf> {
 }
 
 /// Path-free Codex store identifier: `codex-profile:<name>` for a pooled
-/// profile, else `codex-sessions` for ambient `~/.codex/sessions`.
+/// profile and `codex-sessions` for ambient `~/.codex/sessions`. An explicit
+/// home outside either archive location has no store label.
 #[must_use]
 pub fn classify_codex_store(
     account: Option<&str>,
     codex_home: Option<&Path>,
     profile_root: Option<&Path>,
-) -> String {
+) -> Option<String> {
     if let Some(home) = codex_home {
         if dirs::home_dir().is_some_and(|dir| home == dir.join(".codex")) {
-            return "codex-sessions".to_owned();
+            return Some("codex-sessions".into());
         }
-        if let Some(root) = profile_root {
-            if let Ok(rel) = home.strip_prefix(root) {
-                if let Some(name) = rel
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .filter(|n| is_account_name(n))
-                {
-                    return format!("codex-profile:{name}");
-                }
-            }
+        if home.parent()? != profile_root? {
+            return None;
         }
-        if home
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            == Some("codex-profiles")
-        {
-            if let Some(name) = home
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| is_account_name(n))
-            {
-                return format!("codex-profile:{name}");
-            }
-        }
+        let name = home.file_name()?.to_str()?;
+        return is_account_name(name).then(|| format!("codex-profile:{name}"));
     }
-    // spawn-codex reports the basename as its account for an explicitly set
-    // CODEX_HOME, including ".codex" for the default store.
-    match account.filter(|n| *n != ".codex" && is_account_name(n)) {
+    Some(match account.filter(|n| *n != ".codex" && is_account_name(n)) {
         Some(name) => format!("codex-profile:{name}"),
         None => "codex-sessions".to_owned(),
-    }
+    })
 }
 
 fn resolve_opencode(evidence: &LaunchSessionEvidence<'_>) -> Option<RuntimeSession> {

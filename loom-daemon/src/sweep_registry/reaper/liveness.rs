@@ -46,6 +46,7 @@ impl SweepRegistry {
                         &self.config.workspace_root,
                         sweep_id,
                         result,
+                        self.entries.get(sweep_id).map(|i| i.log_path.as_path()),
                         Some(&evidence_ref),
                     );
                     (true, code)
@@ -112,3 +113,6 @@ mod tests {
         assert_eq!(exit_code_of(status), Some(3), "an ordinary exit is unchanged");
     }
 }
+
+#[cfg(test)]
+mod opencode_tests;
