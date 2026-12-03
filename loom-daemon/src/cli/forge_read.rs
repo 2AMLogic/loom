@@ -148,6 +148,9 @@ impl ForgeAction {
     pub(crate) fn is_served(&self) -> bool {
         match self {
             Self::OperatorHolds(_) => false,
+            // #16709: new, read-only; served by `loom-daemon` only until a
+            // consumer (#16712) needs it on the tools path.
+            Self::VerdictProof { .. } => false,
             Self::Issue { .. }
             | Self::Pr { .. }
             | Self::Auth { .. }
@@ -258,6 +261,7 @@ impl ForgeAction {
             Self::WorkflowWriteAllCheck => "workflow-write-all-check",
             Self::WorkflowSecretsCheck => "workflow-secrets-check",
             Self::VerdictGate { .. } => "verdict-gate",
+            Self::VerdictProof { .. } => "verdict-proof",
             Self::VerdictLabels { .. } => "verdict-labels",
             Self::DoctorHandback { .. } => "doctor-handback",
             Self::VerdictReconcile { .. } => "verdict-reconcile",

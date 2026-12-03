@@ -2926,11 +2926,7 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
     let outcome = runner.invoke(role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    let invocation = invocation::InvocationOutcome::capture(outcome, runner);
-    if role == "champion" {
-        ratification_lane::tick_for_root(root, runner);
-    }
-    invocation
+    invocation::InvocationOutcome::capture(outcome, runner)
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its
@@ -2957,6 +2953,9 @@ fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
 ) -> RoleTickOutcome {
     let started_at = begin_role_tick();
     let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    if role == "champion" {
+        ratification_lane::tick_for_root(root, runner);
+    }
     close_role_tick(root, role, started_at, invocation)
 }
 
