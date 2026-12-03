@@ -333,7 +333,21 @@ pub(crate) fn verdict_reconcile(
 /// `forge verdict-proof` (#16709, read-only): are there approvals from two
 /// different runtimes at the PR's live head, read from its trusted comments?
 /// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
-pub(crate) fn verdict_proof(pr: u64, repo: &str, sha: Option<&str>) -> Result<()> {
+pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+    // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
+    // checkout's own vetted origin, as `doctor-handback` resolves it.
+    let cwd = std::env::current_dir()?;
+    let repo = match crate::write_scope::may_write_from(&cwd, repo) {
+        crate::write_scope::Verdict::Allow(nwo) => nwo,
+        crate::write_scope::Verdict::Deny(why) => {
+            println!(
+                "{} UNREAD pr={pr} the repository could not be resolved: {why}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+    };
+    let repo = repo.as_str();
     let root = super::forge_identity_cmd::workspace();
     let path = format!("repos/{repo}/pulls/{pr}");
     let head = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)

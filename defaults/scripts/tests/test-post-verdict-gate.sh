@@ -697,6 +697,11 @@ proof
 check "two runtimes: proof exit 0" 0 "$PRC"
 contains "two runtimes: COMPLETE" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
 contains "two runtimes: each attributed to its session" "$PROOF" "claude:$JUDGE_A@1,codex:$JUDGE_B@2"
+# #16712's Champion seam: the same verb as `distinct-runtime-approvals <pr> --head S`, repo from the checkout.
+"$LOOM_DAEMON_BIN" forge distinct-runtime-approvals 16709 --head "$HEAD" >/dev/null 2>&1
+check "Champion seam: distinct-runtime-approvals exits 0" 0 "$?"
+"$LOOM_DAEMON_BIN" forge distinct-runtime-approvals 16709 --head "$MOVED" >/dev/null 2>&1
+check "Champion seam: another head is not proven" 10 "$?"
 
 echo "== #16709: a stale head leaves the proof incomplete =="
 printf %s "$MOVED" > "$STUB_DIR/cur-sha"

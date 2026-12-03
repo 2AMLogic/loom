@@ -1086,16 +1086,17 @@ pub(crate) enum ForgeAction {
     /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
     /// (keep waiting for review: the line names what is missing) or 1.
     /// `--sha` is the head the caller means; a PR that has moved off it is
-    /// INCOMPLETE (stale-head).
-    #[command(name = "verdict-proof")]
+    /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
+    /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).
+    #[command(name = "verdict-proof", visible_alias = "distinct-runtime-approvals")]
     VerdictProof {
         /// The PR number.
         pr: u64,
-        /// `owner/name`.
+        /// `owner/name` (default: this checkout's vetted origin).
         #[arg(long)]
-        repo: String,
+        repo: Option<String>,
         /// The head the caller expects the approvals to be for.
-        #[arg(long)]
+        #[arg(long, visible_alias = "head")]
         sha: Option<String>,
     },
 
@@ -1365,7 +1366,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             return super::forge_verdict_cmd::verdict_lock(&action, pr, &repo);
         }
         ForgeAction::VerdictProof { pr, repo, sha } => {
-            return super::forge_verdict_cmd::verdict_proof(pr, &repo, sha.as_deref());
+            return super::forge_verdict_cmd::verdict_proof(pr, repo.as_deref(), sha.as_deref());
         }
         ForgeAction::VerdictReconcile {
             pr,
