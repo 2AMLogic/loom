@@ -330,3 +330,62 @@ fn file_kinds() {
     assert_eq!(kind("loom-daemon/src/x_tests.rs"), Kind::Skip);
     assert_eq!(kind("README.md"), Kind::Skip);
 }
+
+// ---- review findings (#16717): false negatives the detector must not have
+
+const MINT_BASE: &str = "jobs:\n  pin:\n    runs-on: x\n    permissions: {contents: read}\n    steps:\n      - uses: actions/create-github-app-token@v1\n        with:\n          repositories: ${{ github.event.repository.name }}\n          permission-contents: write\n          permission-pull-requests: write\n";
+
+#[test]
+fn app_token_minting_inputs_are_compared() {
+    let dropped =
+        MINT_BASE.replace("          repositories: ${{ github.event.repository.name }}\n", "");
+    assert!(widens(MINT_BASE, &dropped)
+        .iter()
+        .any(|w| w.starts_with("new mint-repository:*")));
+    let raised = format!("{MINT_BASE}          permission-administration: write\n");
+    assert_eq!(widens(MINT_BASE, &raised), vec!["mint:administration: none -> write"]);
+    let owner = format!("{MINT_BASE}          owner: someorg\n");
+    assert_eq!(widens(MINT_BASE, &owner), vec!["new mint-owner:someorg"]);
+    assert!(widens(MINT_BASE, MINT_BASE).is_empty());
+    // Narrowing a minted grant is not a widening.
+    let narrower =
+        MINT_BASE.replace("permission-pull-requests: write", "permission-pull-requests: read");
+    assert!(widens(MINT_BASE, &narrower).is_empty());
+}
+
+#[test]
+fn a_jobs_own_widening_is_not_hidden_by_the_file_maximum() {
+    let base =
+        "jobs: {deploy: {permissions: {contents: write}}, lint: {permissions: {contents: read}}}\n";
+    let head = "jobs: {deploy: {permissions: {contents: write}}, lint: {permissions: {contents: write}}}\n";
+    assert_eq!(widens(base, head), vec!["job lint: token:contents: read -> write"]);
+    // A job only at head is judged against the base file's maximum: a rename or split is quiet.
+    let renamed = "jobs: {deploy: {permissions: {contents: write}}, lint2: {permissions: {contents: read}}}\n";
+    assert!(widens(base, renamed).is_empty());
+    let split = "jobs: {deploy: {permissions: {contents: write}}, lint: {permissions: {contents: read}}, extra: {permissions: {contents: write}}}\n";
+    assert!(widens(base, split).is_empty());
+}
+
+#[test]
+fn removing_a_structural_restriction_widens() {
+    let base = r#"{"repositories":["loom"],"permissions":{"contents":"read"}}"#;
+    let g = |t: &str| config_grants(t).unwrap();
+    let no_perms = widenings(&g(base), &g(r#"{"repositories":["loom"]}"#));
+    assert_eq!(no_perms, vec!["removed restriction /permissions"]);
+    let no_repos = widenings(&g(base), &g(r#"{"permissions":{"contents":"read"}}"#));
+    assert_eq!(no_repos, vec!["removed restriction /repositories"]);
+    assert!(widenings(&g(base), &g(base)).is_empty());
+    // The map that held the restriction going away entirely is not a removed restriction.
+    assert!(widenings(&g(base), &g(r#"{"other":1}"#)).is_empty());
+}
+
+#[test]
+fn a_grant_removed_from_a_skipped_file_does_not_excuse_adding_it_elsewhere() {
+    let list = entries(serde_json::json!([
+        {"filename": "docs/example.md", "status": "modified",
+         "patch": "@@\n-  \"contents\": \"write\",\n"},
+        {"filename": "scripts/mint-token.sh", "status": "modified",
+         "patch": "@@\n+  \"contents\": \"write\",\n"}
+    ]));
+    assert!(matches!(decide_files(&list, no_read, no_read), Verdict::Widening(_)));
+}

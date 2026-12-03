@@ -289,7 +289,7 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
 - **Permission increase (human approval, #16712)**: ${PROTECTED_MERGE_WHY}" ;;
         WAIT) CF_PROTECTED_NOTE="
 <!-- champion:protected-merge state=waiting head=$HEAD_SHA -->
-- **Awaiting automatic safeguards (#16712)**: ${PROTECTED_MERGE_WHY}. No operator action is needed; Champion re-checks every tick and the hold clears once the evidence exists." ;;
+- **Awaiting automatic safeguards (#16712)**: ${PROTECTED_MERGE_WHY}. $(case "$PROTECTED_MERGE_WHY" in "reversal not established"*) printf 'This waits for rework or evidence: Champion re-checks every tick, but a reversal that is not established does not resolve by itself.' ;; *) printf 'No operator action is needed; Champion re-checks every tick and the hold clears once the evidence exists.' ;; esac)" ;;
       esac
       CF_WF_NOTE=""   # #10539
       gh pr diff "$PR_NUMBER" --name-only 2>/dev/null | grep -q '^\.github/workflows/' &&

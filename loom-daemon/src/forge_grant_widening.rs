@@ -115,6 +115,14 @@ impl Level {
 pub struct Grants {
     scopes: BTreeMap<String, Level>,
     resources: BTreeSet<String>,
+    /// Each workflow job's own token grants, by job id (a job holds its own `GITHUB_TOKEN`).
+    jobs: BTreeMap<String, Grants>,
+    /// Restriction keys a structural config declares (`repositories`, a `permissions` map):
+    /// path -> the path of the map holding it. Absence of the key means "no restriction".
+    restrictions: BTreeMap<String, String>,
+    /// Every map path of a structural config, so a removed restriction is only read as one when
+    /// the map that held it still exists.
+    containers: BTreeSet<String>,
 }
 
 impl Grants {
@@ -146,8 +154,31 @@ pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
             out.push(format!("{scope}: {} -> {}", before.name(), level.name()));
         }
     }
+    // A job present on both sides is compared against its own base grants: the per-file maximum
+    // above would hide `lint` gaining write while `deploy` already had it.
+    for (id, head_job) in &head.jobs {
+        let Some(base_job) = base.jobs.get(id) else {
+            continue; // renamed or split: covered by the per-file maximum
+        };
+        for (scope, &level) in &head_job.scopes {
+            let before = base_job.effective(scope);
+            let already = head
+                .scopes
+                .get(scope)
+                .is_some_and(|&l| l > base.effective(scope));
+            if level > before && !already {
+                let line = format!("job {id}: {scope}: {} -> {}", before.name(), level.name());
+                out.push(line);
+            }
+        }
+    }
     for resource in head.resources.difference(&base.resources) {
         out.push(format!("new {resource}"));
+    }
+    for (path, parent) in &base.restrictions {
+        if !head.restrictions.contains_key(path) && head.containers.contains(parent) {
+            out.push(format!("removed restriction {path}"));
+        }
     }
     out
 }
@@ -343,19 +374,23 @@ pub fn workflow_grants(text: &str) -> Result<Grants, String> {
     let Some(Y::Map(jobs)) = root.get("jobs") else {
         return Err("workflow has no jobs mapping".into());
     };
-    for (_, job) in jobs {
+    for (job_key, job) in jobs {
         if !matches!(job, Y::Map(_)) {
             return Err("a job is not a mapping".into());
         }
         let own = parse_perm(job.get("permissions"))?;
-        apply_perm(
-            if matches!(own, Perm::Unspecified) {
-                &top
-            } else {
-                &own
-            },
-            &mut grants,
-        );
+        let effective = if matches!(own, Perm::Unspecified) {
+            &top
+        } else {
+            &own
+        };
+        apply_perm(effective, &mut grants);
+        let mut job_grants = Grants::default();
+        apply_perm(effective, &mut job_grants);
+        grants
+            .jobs
+            .insert(scalar(job_key).unwrap_or_else(|| "?".into()), job_grants);
+        collect_token_minting(job, &mut grants);
         match job.get("environment") {
             None => {}
             Some(Y::Str(name)) => {
@@ -379,6 +414,52 @@ pub fn workflow_grants(text: &str) -> Result<Grants, String> {
     }
     collect_secret_refs(&root, &mut grants.resources);
     Ok(grants)
+}
+
+/// A step that mints a GitHub App installation token states that token's grant in its `with:`
+/// inputs: `permission-<scope>` levels, and the `repositories` / `owner` it spans. A token that
+/// loses `repositories` spans every repository of the installation.
+fn collect_token_minting(job: &Y, grants: &mut Grants) {
+    let Some(Y::Seq(steps)) = job.get("steps") else {
+        return;
+    };
+    for step in steps {
+        let Some(Y::Str(uses)) = step.get("uses") else {
+            continue;
+        };
+        let uses = uses.to_ascii_lowercase();
+        if !(uses.contains("app-token") || uses.contains("github-app")) {
+            continue;
+        }
+        let mut restricted = false;
+        if let Some(Y::Map(inputs)) = step.get("with") {
+            for (k, v) in inputs {
+                let (Y::Str(key), Some(value)) = (k, scalar(v)) else {
+                    continue;
+                };
+                let key = key.trim().to_ascii_lowercase().replace('_', "-");
+                if let Some(name) = key.strip_prefix("permission-") {
+                    if let Some(level) = Level::parse(&value) {
+                        grants.raise(format!("mint:{name}"), level);
+                    }
+                } else if matches!(key.as_str(), "repositories" | "repository") {
+                    restricted = true;
+                    for repo in value.split(|c: char| c.is_whitespace() || c == ',') {
+                        if !repo.is_empty() {
+                            grants.resources.insert(format!("mint-repository:{repo}"));
+                        }
+                    }
+                } else if key == "owner" {
+                    grants.resources.insert(format!("mint-owner:{value}"));
+                }
+            }
+        }
+        if !restricted {
+            grants
+                .resources
+                .insert("mint-repository:* (no `repositories` input)".into());
+        }
+    }
 }
 
 // ---------------------------------------------------------------- secrets
@@ -517,11 +598,18 @@ fn element_id(node: &Y, index: usize) -> String {
 fn walk_config(node: &Y, path: &str, grants: &mut Grants) {
     match node {
         Y::Map(pairs) => {
+            grants.containers.insert(path.to_string());
             for (k, v) in pairs {
                 let key = scalar(k).unwrap_or_else(|| "?".into());
                 let here = format!("{path}/{key}");
                 match key.to_ascii_lowercase().as_str() {
-                    "permissions" | "default_permissions" => grant_map(v, &here, grants),
+                    "permissions" | "default_permissions" => {
+                        let before = grants.scopes.len();
+                        grant_map(v, &here, grants);
+                        if grants.scopes.len() > before {
+                            grants.restrictions.insert(here.clone(), path.to_string());
+                        }
+                    }
                     "repository_selection" => {
                         if let Some(value) = scalar(v) {
                             let level = match value.to_ascii_lowercase().as_str() {
@@ -532,7 +620,10 @@ fn walk_config(node: &Y, path: &str, grants: &mut Grants) {
                         }
                     }
                     "repositories" | "repository_ids" | "repository_names" | "scopes"
-                    | "oauth_scopes" | "token_scopes" => list_resources(v, &here, grants),
+                    | "oauth_scopes" | "token_scopes" => {
+                        list_resources(v, &here, grants);
+                        grants.restrictions.insert(here.clone(), path.to_string());
+                    }
                     _ => {}
                 }
                 walk_config(v, &here, grants);
@@ -783,9 +874,15 @@ where
     B: FnMut(&str) -> Result<String, String>,
     H: FnMut(&str) -> Result<String, String>,
 {
+    // A line only "moved" when it left one file and entered another that is itself examined:
+    // deleting a grant from prose or a test must not excuse adding it to a script.
     let collect = |sign: char| -> HashSet<String> {
         entries
             .iter()
+            .filter(|e| {
+                let base_path = e.previous_filename.as_deref().unwrap_or(&e.filename);
+                kind(base_path) != Kind::Skip || kind(&e.filename) != Kind::Skip
+            })
             .filter_map(|e| e.patch.as_deref())
             .flat_map(|p| patch_lines(p, sign))
             .map(str::to_string)

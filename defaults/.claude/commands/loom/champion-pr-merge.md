@@ -402,6 +402,8 @@ Full convention and rationale: `.loom/docs/untrusted-external-content.md`. A mar
 
 For each `loom:pr` PR, verify ALL of the safety criteria (`judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency`, `ci-green`), plus the `ratification` hold. If ANY criterion fails, do NOT merge.
 
+**Load the protected-merge functions first (#16712).** Before the first PR's criteria run, once per pass, read [`champion-protected-merge.md`](champion-protected-merge.md) and define its functions in the shell the criteria run in. `merge-risk` and `critical-files` call them; an undefined function holds the PR, so skipping this step is safe but leaves the kept-set path inert.
+
 ### 0. PR facts: one read for every criterion (#12242)
 
 Run this once per PR, after the Verdict-State Janitor and before `judge-approval`.
@@ -1745,7 +1747,7 @@ elif kept_set_hit "$PR_NUMBER"; then
     else
       PROTECTED_MERGE_NOTE="
 <!-- champion:protected-merge state=waiting head=$PROTECTED_MERGE_HEAD -->
-- **Awaiting automatic safeguards (#16712)**: $PROTECTED_MERGE_WHY. No operator action is needed; Champion re-checks every pass and merges once the evidence exists."
+- **Awaiting automatic safeguards (#16712)**: $PROTECTED_MERGE_WHY. $(case "$PROTECTED_MERGE_WHY" in "reversal not established"*) printf 'This waits for rework or evidence: Champion re-checks every pass, but a reversal that is not established does not resolve by itself.' ;; *) printf 'No operator action is needed; Champion re-checks every pass and merges once the evidence exists.' ;; esac)"
     fi
   fi
 elif [ "$OPEN_CONDITION" = true ]; then
@@ -3023,7 +3025,8 @@ A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
 **A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
 whose `loom:blocked` a human removed is released (precheck (e)) and merges
 next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
-operator's own merge (`champion-critical-file-hold.md`, #9016); a ratification
+protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
+(`champion-critical-file-hold.md`, #9016, #16712); a ratification
 one is released only by the operator's own `clear the hold —` comment
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being

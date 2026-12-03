@@ -64,12 +64,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// merge gate fails closed on (#14915, #15639). 0.20.58 is the first with
 /// `branch-update apply`, which the Doctor prompt's update blocks call (#15913).
 /// 0.20.62 is the first with `forge pr-stack`, which the Guide and Champion
-/// prompts call (#15970).
+/// prompts call (#15970). 0.20.83 is the first release with `forge
+/// grant-widening` and `forge revert-safety`, which the Champion protected-merge
+/// prompts call (#16712).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.62";
+pub const REQUIRES_DAEMON: &str = "0.20.83";
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree
