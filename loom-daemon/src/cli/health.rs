@@ -62,9 +62,9 @@
 //! [`crate::limit_calibration::compute_with_fallback`]: claude-monitor's
 //! `usage_history` where that companion is installed, else #8347's persisted
 //! `weekly_point_samples` joined against #8062's daily cost-equivalent by
-//! #8348's pure `calibrate()` — one more best-effort *local* input, never
-//! part of the IPC round-trip, degrading to `None` ("not collected") when
-//! neither source is readable.
+//! the same [`crate::limit_calibration::join_daily_series`] — one more
+//! best-effort *local* input, never part of the IPC round-trip, degrading to
+//! `None` ("not collected") when neither source is readable.
 //!
 //! It is **conditional**, the same way [`health::assess_observability`]
 //! (#4830) is: no line at all renders when the signal is simply not
@@ -363,8 +363,9 @@ async fn collect(window: Duration) -> HealthReport {
     //    best-effort *local* input, never part of the IPC round-trip:
     //    claude-monitor's `usage_history` (#8366) where that companion is
     //    installed, else #8347's persisted `weekly_point_samples` joined
-    //    against the activity DB's daily cost-equivalent (#8062) by #8348's
-    //    pure `calibrate()`. Assessed as a conditional section by
+    //    against the activity DB's daily cost-equivalent (#8062) by the same
+    //    `join_daily_series` + `detect_step_change` the claude-monitor path
+    //    uses. Assessed as a conditional section by
     //    `health::assess_limit_calibration`; neither source readable means
     //    `None` ("not collected") — no section, no exit-code impact.
     let since =

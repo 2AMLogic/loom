@@ -532,8 +532,8 @@ pub struct HealthInputs {
     /// `loom-daemon health` CLI collector via
     /// [`crate::limit_calibration::compute_with_fallback`] — claude-monitor's
     /// `usage_history` where present, else #8347's persisted
-    /// `weekly_point_samples` joined by #8348's
-    /// [`crate::activity::calibrate`] — and rendered by
+    /// `weekly_point_samples`, both joined by
+    /// [`crate::limit_calibration::join_daily_series`] — and rendered by
     /// [`calibration_section::assess_limit_calibration`].
     ///
     /// `None` means "not collected": neither source was readable on this
