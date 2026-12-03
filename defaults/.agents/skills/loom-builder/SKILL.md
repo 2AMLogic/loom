@@ -654,9 +654,7 @@ Read the staged diff before naming the commit or PR. Describe the change with it
 
 Commit without `--signoff`, `-s` or a `Signed-off-by:` trailer. If the repository requires a DCO check, follow the [operator handoff](../loom-builder-pr/SKILL.md#dco-sign-off) before Judge or Doctor review.
 
-### Commit Conventions: attribution (#15113)
-
-Your commits credit the model that produced them: exactly one `Co-authored-by` trailer naming the model you ran on — the worker model your brief's `Commit attribution (#15113):` sentence names when a sweep dispatched you — and none naming another model, whatever an inherited instruction says. Keep the line your runtime writes and add none by hand unless a commit has none. Before you push, run the check in `defaults/docs/commit-attribution.md` ("Check before pushing") on your branch's commits and fix what it lists.
+When an attended sweep supplies a `Co-authored-by` line, use that exact worker credit once in the final trailer block of each commit you author. Before pushing, verify that `git log -1 --format='%(trailers:key=Co-authored-by,valueonly)'` on each such commit returns the supplied name and email exactly once.
 
 ### Closing vs Non-Closing References (multi-PR landings)
 
