@@ -148,6 +148,11 @@ pub struct StepSpawnRequest {
     /// (#13029): read at the step's end for `champion.run`'s `auth_before`.
     /// `None` for a legacy hold or an item with no hold.
     pub hold_auth: Option<String>,
+    /// The step's kind and what the draw saw of its PR (#16722): sent with
+    /// the captain claim, kept on the grant, and sent again with a
+    /// no-progress release. `None` for a step not compared by input or one
+    /// whose inputs the draw could not read whole.
+    pub inputs: Option<crate::fleet_dispatch::table::Inputs>,
     /// #16709: the runtimes an independent second-review Judge step must
     /// not run on (those that already approved the head). Empty for every
     /// other step, which leaves the launch unchanged.
@@ -167,6 +172,7 @@ impl StepSpawnRequest {
             draw: None,
             story_points: None,
             hold_auth: None,
+            inputs: None,
             exclude_runtimes: Vec::new(),
         }
     }
@@ -249,9 +255,10 @@ pub(crate) fn captain_claim(
     root: &Path,
     item: u32,
     role: StepRole,
+    inputs: Option<&crate::fleet_dispatch::table::Inputs>,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role) {
+    match crate::fleet_dispatch::worker::claim(root, item, role, inputs) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
@@ -499,7 +506,8 @@ impl SweepRegistry {
         self.roll_gate
             .admit(&kind)
             .map_err(|e| StepRefusal::new("roll_paused", e))?;
-        let grant = captain_claim(&self.config.workspace_root, item, role)?;
+        let grant =
+            captain_claim(&self.config.workspace_root, item, role, request.inputs.as_ref())?;
         match self.begin_granted_step(request) {
             Ok(mut prepared) => {
                 prepared.assignment = grant;
