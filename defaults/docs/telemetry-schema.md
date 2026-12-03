@@ -3167,7 +3167,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v2`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715) |
 | `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
@@ -3178,17 +3178,38 @@ projected reason, so `passVerdictQuery` still parses both):
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
 
-**Champion merge gate (`champion_merge_v2`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
-`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`, `merge_rc<N>`,
+`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
+`broker_unavailable`, `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
 `failed` or `unclassified`. A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
+
+**`broker_unavailable` (v3, #16588).** The session that ran the step could not
+resolve or probe the status broker the target requires
+(`forge.mergeQueue.statusCommand` invisible from its checkout — a private-clone
+container or another isolated checkout — or a broker whose `--dry-run` probe
+refused). `forge merge-queue step` prints
+`LOOM-MERGE-QUEUE-REFUSED pr=<N> reason=broker_unavailable` before any grant,
+direct status write or enqueue; Step 3 surfaces it as
+`CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE`; the step ends
+`CHAMPION-STEP … outcome=requeued reason=broker_unavailable` and releases its
+lease with the same token. The ledger reads the token from that line
+(`ledger_reason=broker_unavailable`, class `noop`), the captain's release is
+the neutral outcome `broker_unavailable` (the row ends, nothing held, no
+no-progress rung, the fast-fail streak untouched), and the local ledger cools
+the pair for the refusal window only — a placement miss is never a repeat-cap
+run. A `champion_merge` step refused at spawn for the same cause (no
+host-checkout runtime on the worker: `loom.dispatch.step`
+`loom.dispatch.reason=broker_unavailable`) takes the same cooldown. v2
+(#12715) had no token for this stop: it projected `unspecified` and, on
+`skipped`, climbed the no-progress ladder.
 
 **Champion PR triage (`champion_triage_v1`, `step=champion_pr`, #12499).**
 A `--pr` step on an open, non-draft PR with no stage label and no hold.

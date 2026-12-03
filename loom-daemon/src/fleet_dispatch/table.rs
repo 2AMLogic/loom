@@ -219,6 +219,16 @@ pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
 /// was (#14506).
 pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
 
+/// The `release` outcome of a Champion merge step whose session could not
+/// resolve or probe the status broker its target requires (#16588): the
+/// step was placed where the handoff cannot complete. Not progress, but not
+/// the item's fault either — the next attempt belongs on a host-checkout
+/// session — so, like [`SANDBOX_UNAVAILABLE_OUTCOME`], the row ends and
+/// nothing is held: no no-progress rung, and the fast-fail streak is left as
+/// it was.
+pub const BROKER_UNAVAILABLE_OUTCOME: &str =
+    crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE;
+
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
@@ -1116,6 +1126,7 @@ impl Table {
             PROVIDER_EXHAUSTED_OUTCOME,
             RATE_LIMITED_OUTCOME,
             SANDBOX_UNAVAILABLE_OUTCOME,
+            BROKER_UNAVAILABLE_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
@@ -1187,11 +1198,13 @@ impl Table {
         let (repo, item) = key;
         // Host or seat failures end the row without a fleet-wide hold, so
         // another worker can pick the item on its next draw: a lost host
-        // (#12876), an exhausted seat (#13966), a rate-limited one (#16599)
-        // or a seat whose sandbox refused every tool call (#14506).
+        // (#12876), an exhausted seat (#13966), a rate-limited one (#16599),
+        // a seat whose sandbox refused every tool call (#14506), or a Champion
+        // session placed where its status broker is unreachable (#16588).
         if host_lost
             || provider_refused
             || outcome == SANDBOX_UNAVAILABLE_OUTCOME
+            || outcome == BROKER_UNAVAILABLE_OUTCOME
             || outcome == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;
