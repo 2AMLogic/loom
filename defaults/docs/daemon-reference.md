@@ -2821,17 +2821,15 @@ and authoritative arm stamping in outcome records remain tracked on #8055.
 
 ## Token pool provisioning for managed repos (#3938)
 
-The multi-workspace work finder measures the token pool **once per tick from the
-daemon's primary workspace** (`fallback_root`) and uses it as the single global
-concurrency budget — token accounts are a *machine-level* resource, so the cap is
-never replicated per repo. Each dispatched sweep runs `spawn-claude.sh` from **its
-own** repo root, where the pool resolved is the **shared machine-level pool**
-(`~/.loom/tokens/`, override `LOOM_SHARED_TOKENS_DIR`) — a pool inside a checkout
-is refused (issue #9135). Every managed repository therefore shares one set of
-account quotas and one set of pool-state files (`.bad_tokens`, `.failure_counts`,
-`.ranking`, `.allowlist`): a consumer repo needs no `.loom/tokens/` of its own, the
-token-capacity backpressure accounting (#3907/#3930) sees one truth, and the
-daemon's `token_pool_size` matches what the spawn path can pick.
+The work finder reads `autonomous.workFinder.maxConcurrent` each tick and applies
+that sweep limit across all managed repositories.
+
+The daemon and Claude workers resolve the same machine-level pool directory
+(`~/.loom/tokens/` by default, or `LOOM_SHARED_TOKENS_DIR`). Claude workers
+across repositories share account quotas and selection state, including the
+ranking, allowlist, and accounts marked bad. The daemon's `token_pool_size`
+counts `*.token` files in that directory, including files for accounts that
+selection skips.
 
 Provision that pool **once per machine** with the
 [bootstrap recipe](token-pool.md#bootstrapping-the-pool) (`loom-daemon tokens
