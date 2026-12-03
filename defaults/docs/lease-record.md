@@ -1021,10 +1021,13 @@ release can tell a pass that pushed (the head moved) from one that did not.
   `launch_rejected` (a typed `LOOM_LAUNCH_REJECTED` report, or an untyped
   exit 78, a spawn script's preflight refusal, inside the fast-fail window
   with no outcome line), `provider_exhausted` (#13966: the run died on
-  the provider, not on the PR) and `sandbox_unavailable` (#16163: the step's
-  own terminal record said its seat's sandbox refused every tool call, #14455,
-  so it exited 0 having reviewed nothing) each say the step never reached a
-  review, so its reap writes no no-verdict record at all and counts toward
+  the provider, not on the PR), `rate_limited` (#16599: the launch ended on
+  a provider rate limit the harness never recovered from — before any model
+  step, or after a Builder had already made edits) and `sandbox_unavailable`
+  (#16163: the step's own terminal record said its seat's sandbox refused
+  every tool call, #14455, so it exited 0 having reviewed nothing) each say
+  the run ended on a fault that is not the PR's, so its reap writes no
+  no-verdict record at all and counts toward
   neither the 1 h / 4 h ladder nor the window cap: the backstop bounds
   re-runs of a Judge that ran and ended without a verdict (`exited`,
   `timeout`), not a runtime fault unrelated to the PR. A record from an
