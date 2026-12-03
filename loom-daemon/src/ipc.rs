@@ -2448,6 +2448,11 @@ fn handle_request(
     match request {
         Request::Ping => Response::Pong,
 
+        Request::AllocatorStats => Response::AllocatorStats {
+            pid: std::process::id(),
+            stats: crate::allocator::jemalloc_stats(),
+        },
+
         // Structurally unreachable: `handle_client` answers it from
         // `fallback_root` before dispatching here (#14534).
         Request::GetPrimaryWorkspaceRoot => Response::Error {
