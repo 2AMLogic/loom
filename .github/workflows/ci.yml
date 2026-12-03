@@ -92,7 +92,8 @@ env:
 jobs:
   # Detect Changes: one job for every change decision a run makes.
   #   - (PR) cancel superseded queued/in_progress runs of this PR (#6683);
-  #   - (PR) path groups for the filtered jobs (`backend`, `mcp`, `scripts`);
+  #   - (PR) path groups for the filtered jobs (`backend`, `rust`, `mcp`,
+  #     `quickstarts`, `scripts`);
   #     the diff-API read retries once, and if GitHub's diff API stays
   #     unavailable the outputs fail OPEN to 'true' (full matrix, ::warning::)
   #     instead of red-ing the run into an unverified tree (#13969);
@@ -175,6 +176,30 @@ jobs:
           - '.github/workflows/ci.yml'
           # Native workflow_identity_tests also read the release guards.
           - '.github/workflows/release.yml'
+        # `rust` (#16316): the compile-only Rust jobs -- `backend-lint-and-check`
+        # (fmt, clippy --all-targets, doctests), `macos-check` and
+        # `otlp-collector` -- gate on this, not on `backend`, so a
+        # `defaults/**`-only PR skips them. `defaults/**` is deliberately
+        # absent: none of the three reads it at runtime (fmt reads only .rs;
+        # every fenced doc block that names defaults/ is `sh` or `text`, which
+        # rustdoc never runs; otlp_collector reads only
+        # loom-daemon/tests/fixtures/otlp_transport), and at compile time it
+        # reaches them only through the lib's own `include_str!`s and build.rs's
+        # payload pack, which `backend-tests` compiles identically. `backend`
+        # keeps `defaults/**`, so a deletion that breaks an embed still turns
+        # `backend-tests` red and with it `CI Result`. backend's other entries
+        # (labels.yml, release.yml, nextest.toml) matter only to the test jobs,
+        # which keep gating on `backend`. The two entries no group carried are
+        # compile inputs rule 3 of ci-principles.md requires here:
+        # `.cargo/config.toml` (rustflags, the darwin runner) and `rustfmt.toml`.
+        rust:
+          - 'loom-daemon/**'
+          - 'Cargo.toml'
+          - 'Cargo.lock'
+          - 'rust-toolchain.toml'
+          - '.cargo/config.toml'
+          - 'rustfmt.toml'
+          - '.github/workflows/ci.yml'
         mcp:
           - 'mcp-loom/**'
           - '.github/workflows/ci.yml'
@@ -220,6 +245,7 @@ jobs:
       # unavailable — resolves to 'true' and runs the full matrix instead of
       # verifying nothing.
       backend: ${{ steps.filter.outputs.backend || steps.filter-retry.outputs.backend || 'true' }}
+      rust: ${{ steps.filter.outputs.rust || steps.filter-retry.outputs.rust || 'true' }}
       mcp: ${{ steps.filter.outputs.mcp || steps.filter-retry.outputs.mcp || 'true' }}
       quickstarts: ${{ steps.filter.outputs.quickstarts || steps.filter-retry.outputs.quickstarts || 'true' }}
       scripts: ${{ steps.filter.outputs.scripts || steps.filter-retry.outputs.scripts || 'true' }}
@@ -303,7 +329,7 @@ jobs:
       - name: Warn on diff-API fail-open
         if: steps.filter.outcome == 'failure' && steps.filter-retry.outcome == 'failure'
         run: |
-          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
+          echo "::warning::GitHub's PR-diff API was unavailable on both filter attempts (transient server-side outage); Detect Changes falls OPEN — backend/rust/mcp/quickstarts/scripts resolve to 'true' and every path-filtered job runs. No verdict was silently weakened: the full matrix verifies the tree."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -416,7 +442,7 @@ jobs:
   macos-check:
     name: macOS Compile Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     # release.yml builds aarch64-apple-darwin; nothing else in CI compiles for
     # macOS (`shell-syntax` has no Rust toolchain), so a Linux-only dependency
     # feature (#12129's tokio `taskdump`) sat red there for hours. Same package,
@@ -437,7 +463,7 @@ jobs:
   otlp-collector:
     name: OTLP Collector Test (release step)
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     # release.yml's "Decode released binary telemetry" step, via the same script
     # (`--release --features otlp`, `--ignored`), so the release cannot hit a
     # test failure PR CI never saw (#12123 vs v0.19.1168).
@@ -514,7 +540,7 @@ jobs:
   backend-lint-and-check:
     name: Rust Linting & Build Check
     needs: changes
-    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
