@@ -417,6 +417,9 @@ pub mod runtime_launch;
 pub mod runtime_preference;
 #[cfg(test)]
 pub(crate) mod runtime_selection_test_support;
+/// Test-only gate for the Rust cache prune plan (#16319).
+#[cfg(test)]
+mod rust_cache_prune_tests;
 pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
