@@ -433,6 +433,15 @@ impl ApplyArgs {
         let mut forge = writer.forge(default_repo_root(), self.repo);
         let code = apply(&mut forge, &req, &mut std::io::stdout(), &mut std::io::stderr());
         crate::park_record::apply::journal_applied(&req, is_pr, code);
+        if code == crate::park_record::apply::exit::OK && !req.dry_run {
+            crate::telemetry::trace::journal::forge_output::record_ambient(
+                &crate::telemetry::trace::journal::forge_output::ForgeOutput::Labels {
+                    item: req.number,
+                    added: vec!["loom:blocked".to_owned()],
+                    removed: req.remove_labels.clone(),
+                },
+            );
+        }
         std::process::exit(code)
     }
 }

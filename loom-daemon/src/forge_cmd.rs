@@ -400,7 +400,67 @@ fn is_issue_create(entity: &str, args: &[String]) -> bool {
     entity == "issue" && args.first().is_some_and(|a| a == "create")
 }
 
+/// Whether `gh issue|pr create` reads its body from stdin (`-F -` / `--body-file -`).
+fn passthrough_reads_stdin(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if (a == "-F" || a == "--body-file") && args.get(i + 1).is_some_and(|v| v == "-") {
+            return true;
+        }
+        if a == "--body-file=-" || a == "-F-" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Stage stdin into a private temp file and swap `-` in `-F -` / `--body-file -`
+/// so a captured `gh issue|pr create` preserves stdin verbatim.
+fn stage_passthrough_stdin(
+    args: &[String],
+) -> std::io::Result<(Option<tempfile::NamedTempFile>, Vec<String>)> {
+    use std::io::{Read, Write};
+    if !passthrough_reads_stdin(args) {
+        return Ok((None, args.to_vec()));
+    }
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf)?;
+    let mut tmp = tempfile::NamedTempFile::new()?;
+    tmp.write_all(&buf)?;
+    tmp.flush()?;
+    let tmp_path = tmp.path().to_string_lossy().into_owned();
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if (a == "-F" || a == "--body-file") && args.get(i + 1).is_some_and(|v| v == "-") {
+            out.push(args[i].clone());
+            out.push(tmp_path.clone());
+            i += 2;
+            continue;
+        }
+        if a == "--body-file=-" {
+            out.push(format!("--body-file={tmp_path}"));
+            i += 1;
+            continue;
+        }
+        if a == "-F-" {
+            out.push(format!("-F{tmp_path}"));
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    Ok((Some(tmp), out))
+}
+
 fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
+    use crate::telemetry::trace::journal::forge_output;
+    use std::io::{IsTerminal, Write};
+
     decline_gitea(None);
 
     // #5047: `forge issue` is a byte-identical passthrough to `gh issue`, so
@@ -417,6 +477,42 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
              is exhausted, use `.loom/scripts/create-issue.sh` instead (see \
              docs/github-authentication.md → \"Filing issues under GraphQL exhaustion\")."
         );
+    }
+
+    // #16653: for non-interactive `issue create` / `pr create`, capture stdout
+    // and replay it verbatim so we observe the created item number for the
+    // attempt's `loom.output.*` telemetry. Interactive TTYs keep raw passthrough.
+    let capture_create = matches!(entity, "issue" | "pr")
+        && args.first().is_some_and(|a| a == "create")
+        && !std::io::stdout().is_terminal();
+    if capture_create {
+        let (_staged, effective_args) =
+            stage_passthrough_stdin(args).map_err(|e| anyhow!("failed to stage stdin: {e}"))?;
+        let outcome = crate::gh_invocation::GhInvocation::new(
+            crate::gh_invocation::Operation::new("forge.passthrough"),
+            crate::gh_invocation::AccessIntent::Write,
+            crate::gh_invocation::GhTarget::None,
+            FORGE_CMD_TIMEOUT,
+        )
+        .args(std::iter::once(entity).chain(effective_args.iter().map(String::as_str)))
+        .run();
+        match outcome {
+            CmdOutcome::Ran(out) => {
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().write_all(&out.stderr);
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(output) =
+                        forge_output::parse_passthrough_output(entity, args, Some(&stdout))
+                    {
+                        forge_output::record_ambient(&output);
+                    }
+                }
+                std::process::exit(out.status.code().unwrap_or(1));
+            }
+            CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
+        }
     }
 
     // NOT migrated to the shared bounded runner (#7810 PR 2), deliberately.
@@ -443,6 +539,11 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     let crate::gh_invocation::GhCompletion::Passthrough(status) = completion else {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
+    if status.success() {
+        if let Some(output) = forge_output::parse_passthrough_output(entity, args, None) {
+            forge_output::record_ambient(&output);
+        }
+    }
     std::process::exit(status.code().unwrap_or(1));
 }
 

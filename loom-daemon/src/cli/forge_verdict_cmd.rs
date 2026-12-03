@@ -334,6 +334,14 @@ pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: Option<&st
             // Telemetry only (#12362): the verdict the run observed, from this
             // write; no forge call.
             crate::observability::pick_journal::record_verdict(pr, journal_action(kind), sha);
+            let (add, remove) = gate::transition(kind);
+            crate::telemetry::trace::journal::forge_output::record_ambient(
+                &crate::telemetry::trace::journal::forge_output::ForgeOutput::Labels {
+                    item: pr,
+                    added: add.iter().map(|s| (*s).to_owned()).collect(),
+                    removed: remove.iter().map(|s| (*s).to_owned()).collect(),
+                },
+            );
             println!("{} OK {}", gate::LABELS_SENTINEL, gate::transition(kind).0.join(","));
             Ok(())
         }
@@ -683,6 +691,19 @@ fn journal_handback(
     confirmed_head: Option<&str>,
     recover_held: bool,
 ) {
+    if !recover_held && matches!(outcome, crate::doctor_handback::Outcome::HandedBack) {
+        crate::telemetry::trace::journal::forge_output::record_ambient(
+            &crate::telemetry::trace::journal::forge_output::ForgeOutput::Labels {
+                item: pr,
+                added: vec![crate::doctor_handback::QUEUE.to_owned()],
+                removed: vec![
+                    crate::doctor_handback::CHANGES.to_owned(),
+                    crate::doctor_handback::CI_FAILURE.to_owned(),
+                    crate::doctor_handback::CLAIM.to_owned(),
+                ],
+            },
+        );
+    }
     if recover_held || !outcome.at_pushed_head() {
         return;
     }

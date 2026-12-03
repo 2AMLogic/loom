@@ -202,6 +202,23 @@ impl CurationCompleteArgs {
         let points = resolve_points(body, policy.trusts_json(&issue), &comments)
             .map_err(|e| anyhow::anyhow!("issue {}#{}: {e}", self.repo, self.issue))?;
         project(&issue, points)?;
+        let wanted = format!("{POINTS_LABEL_PREFIX}{points}");
+        let removed: Vec<String> = issue
+            .get("labels")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.get("name").and_then(serde_json::Value::as_str))
+            .filter(|name| name.starts_with(POINTS_LABEL_PREFIX) && *name != wanted)
+            .map(str::to_owned)
+            .collect();
+        crate::telemetry::trace::journal::forge_output::record_ambient(
+            &crate::telemetry::trace::journal::forge_output::ForgeOutput::Labels {
+                item: u64::from(self.issue),
+                added: vec![wanted, "loom:curated".to_owned()],
+                removed,
+            },
+        );
         println!(
             "{}",
             serde_json::json!({"recorded":true,"points":points,"completion_id":self.completion_id})

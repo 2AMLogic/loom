@@ -676,6 +676,10 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);
+    // #16653: record the commented item number (never body text) on the attempt span.
+    crate::telemetry::trace::journal::forge_output::record_ambient(
+        &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+    );
     // The response is the new comment's JSON; `html_url` is the friendliest
     // one-line confirmation. A shape change must never fail the POST, so a
     // parse miss just echoes the raw response.
@@ -717,6 +721,18 @@ fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
     let gh = crate::forge_cmd::gh_bin();
     let current = gh_api_get(gh.as_str(), &format!("repos/{nwo}/issues/{number}"))
         .map_err(anyhow::Error::msg)?;
+    // #16653: `create-pr.sh` / `create-issue.sh` call `--patch-created` right
+    // after creating the object; once confirmed on the forge, record it on the
+    // attempt span (deduplicated with `forge create-issue`).
+    {
+        use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput};
+        let output = if is_pr {
+            ForgeOutput::PrOpened(number)
+        } else {
+            ForgeOutput::IssueCreated(number)
+        };
+        forge_output::record_ambient(&output);
+    }
     let body = serde_json::from_str::<serde_json::Value>(current.trim())
         .map_err(|e| anyhow::anyhow!("could not parse the created object's JSON: {e}"))?["body"]
         .as_str()

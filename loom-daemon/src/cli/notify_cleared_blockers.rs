@@ -200,6 +200,11 @@ impl NotifyClearedBlockersArgs {
         let mut closed = self.closed.clone();
         let mut unread: Vec<String> = Vec::new();
         if let Some(pr) = self.pr {
+            if !self.dry_run && pr > 0 {
+                crate::telemetry::trace::journal::forge_output::record_ambient(
+                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::Merged(pr as u64),
+                );
+            }
             closed.push(pr);
             match pr_close_targets(pr, scanned.as_deref(), &root) {
                 Ok(targets) => closed.extend(targets),
@@ -293,7 +298,22 @@ impl NotifyClearedBlockersArgs {
                     posted,
                     unparked,
                     why,
-                } => (posted, unparked, why),
+                } => {
+                    if g.number > 0 {
+                        use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput};
+                        if posted {
+                            forge_output::record_ambient(&ForgeOutput::Comment(g.number as u64));
+                        }
+                        if unparked {
+                            forge_output::record_ambient(&ForgeOutput::Labels {
+                                item: g.number as u64,
+                                added: vec!["loom:curated".to_owned()],
+                                removed: vec!["loom:blocked".to_owned()],
+                            });
+                        }
+                    }
+                    (posted, unparked, why)
+                }
             };
             notified.push(Notified {
                 kind: g.kind,

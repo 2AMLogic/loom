@@ -135,6 +135,11 @@ impl PostMergeCleanupArgs {
                 std::process::exit(NEED_EXIT);
             }
             Outcome::Done { records, cd } => {
+                if let Ok(pr) = inputs.pr_number.trim().parse::<u64>() {
+                    crate::telemetry::trace::journal::forge_output::record_ambient(
+                        &crate::telemetry::trace::journal::forge_output::ForgeOutput::Merged(pr),
+                    );
+                }
                 for (level, text) in records {
                     // A message never carries a newline here (every producer
                     // splits per line), but a stray one must not forge a record.

@@ -1363,3 +1363,43 @@ uncached fleet-store read through the gateway from a separately launched
 reader on a session-only host (issue #14884's fourth criterion) needs the
 live fleet reader and gateway; it is tracked in 2AMLogic/2am#8152, whose
 receipt the issue accepts.
+
+## 18. Forge-output telemetry on `loom.role_attempt` spans (#16653)
+
+Every forge write performed through the shared `loom-tools` / `loom-daemon`
+dispatcher is recorded against the active enclosing `loom.role_attempt` span in
+the execution's trace journal (`LOOM_TRACE_CONTEXT_FILE`) and carried onto the
+completed span at close (`Journal::finish` / `Journal::finish_abandoned`). No
+`Loom-*` trailer or marker is written to the forge; consumers join on item
+number against GitHub's own state.
+
+### 18.1 Attributes
+
+All six keys are allowlisted in `telemetry::trace::span::bounded_attributes`
+(256-byte cap per value, enforced at fold time) and in the gateway collector's
+span `keep_keys` (`defaults/observability/collector/config.yaml`,
+contract-tested). Every key is absent when empty/zero.
+
+| Attribute | Format | Sources |
+| --- | --- | --- |
+| `loom.output.issues_created` | Comma-separated issue numbers (deduplicated) | `forge create-issue`, `forge issue create`, `forge comment --patch-created` (issues) |
+| `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `forge comment --patch-created` (PRs, called by `create-pr.sh`) |
+| `loom.output.comments` | Comma-separated item numbers (no body text) | `forge comment`, `forge issue\|pr comment`, `notify-cleared-blockers` |
+| `loom.output.labels` | `<item>:+<add>,-<remove>;…` (merged per item) | `forge verdict-labels`, `forge doctor-handback`, `forge issue\|pr edit`, `curation-complete`, `park-record apply`, `operator-decision apply`, `notify-cleared-blockers` |
+| `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge`, `notify-cleared-blockers --pr`, `merge-pr post-merge-cleanup --pr` |
+| `loom.output.unattributed_writes` | Integer count (absent when `0`) | Direct `gh` forge writes observed by `agent_gh` without `LOOM_GH_BOOKED=1` (writes bypassing the shared dispatcher) |
+
+### 18.2 Journal compatibility and bypass accounting
+
+`Journal::record_forge_output` walks `parent_span_id` from the caller's
+`LOOM_TRACEPARENT` up to its active `loom.role_attempt` ancestor and appends an
+updated `Entry::Started` record (the same backward-compatible mechanism as
+`Journal::annotate_active`, #15418 — no new journal entry variant).
+
+Writes made through the dispatcher run `gh` via `GhInvocation`, which exports
+`LOOM_GH_BOOKED=1`; `agent_gh` skips those and counts only unbooked direct `gh`
+writes (`forge_output::is_gh_write`) as `loom.output.unattributed_writes`.
+Because `forge_call_stats.rs` is a host-wide hourly sink with no trace or
+attempt identity, counting bypasses at `agent_gh` (inside the attempt's own
+process tree with `LOOM_TRACEPARENT` + `LOOM_TRACE_CONTEXT_FILE`) attributes
+each bypass to the exact attempt that ran it.

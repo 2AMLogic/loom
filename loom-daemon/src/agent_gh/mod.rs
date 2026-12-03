@@ -274,8 +274,15 @@ pub fn run(raw: &[OsString]) -> i32 {
                 cwd.as_deref(),
                 booked_repo.as_deref(),
             ) {
+                if code == 0 {
+                    record_bypass_write_if_unbooked(raw);
+                }
                 return code;
             }
+            // #16653: writes that bypass the shared dispatcher (`LOOM_GH_BOOKED != 1`)
+            // and exec `gh` directly have no "after"; count them as unattributed
+            // on the active `loom.role_attempt` span before exec.
+            record_bypass_write_if_unbooked(raw);
         }
         // #11858: a role tick's passed-through `--json` listing runs
         // captured, so its rows reach the tick's `pick.decision`.
@@ -290,6 +297,31 @@ pub fn run(raw: &[OsString]) -> i32 {
     );
     eprintln!("gh (loom front): failed to exec {}: {err}", next.display());
     127
+}
+
+/// #16653: count a direct `gh` forge write that bypassed the shared dispatcher
+/// (`LOOM_GH_BOOKED != "1"`) as an unattributed write on the active
+/// `loom.role_attempt` span in the ambient trace journal.
+pub(crate) fn record_bypass_write_if_unbooked(raw: &[OsString]) -> bool {
+    let booked = std::env::var_os(crate::gh_invocation::BOOKED_ENV).is_some_and(|v| v == "1");
+    record_bypass_write_with(raw, booked)
+}
+
+pub(crate) fn record_bypass_write_with(raw: &[OsString], booked: bool) -> bool {
+    if booked {
+        return false;
+    }
+    let words: Vec<String> = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if !crate::telemetry::trace::journal::forge_output::is_gh_write(&words) {
+        return false;
+    }
+    crate::telemetry::trace::journal::forge_output::record_ambient(
+        &crate::telemetry::trace::journal::forge_output::ForgeOutput::UnattributedWrite,
+    );
+    true
 }
 
 /// The ETag-served output, or `None` to pass through. Every failure of the

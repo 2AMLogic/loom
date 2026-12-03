@@ -132,8 +132,18 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         labels: a.labels.clone(),
     };
     match create(&RealGh, &req, &since) {
-        Ok(c) if a.json => println!("{}", serde_json::json!({"number": c.number, "url": c.url})),
-        Ok(c) => println!("{}", c.url),
+        Ok(c) => {
+            crate::telemetry::trace::journal::forge_output::record_ambient(
+                &crate::telemetry::trace::journal::forge_output::ForgeOutput::IssueCreated(
+                    c.number,
+                ),
+            );
+            if a.json {
+                println!("{}", serde_json::json!({"number": c.number, "url": c.url}));
+            } else {
+                println!("{}", c.url);
+            }
+        }
         Err(e) => fail(&e, a.json),
     }
     Ok(())

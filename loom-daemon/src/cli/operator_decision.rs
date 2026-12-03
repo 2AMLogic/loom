@@ -286,6 +286,19 @@ impl OperatorDecisionCommand {
                         let code = apply(&mut forge, &text, &req, &mut out, &mut err);
                         // #12027: best-effort, never the exit code.
                         crate::operator_decision::cli::journal_applied(&req, code);
+                        if code == cli::exit::OK && !req.dry_run {
+                            if let Target::Existing(item) = req.target {
+                                let mut added = vec!["loom:operator".to_owned()];
+                                added.extend(req.also_labels.iter().cloned());
+                                crate::telemetry::trace::journal::forge_output::record_ambient(
+                                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::Labels {
+                                        item,
+                                        added,
+                                        removed: req.remove_labels.clone(),
+                                    },
+                                );
+                            }
+                        }
                         code
                     }
                     Err(e) => {
