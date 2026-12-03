@@ -416,6 +416,19 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy sends here.
     CheckGuardWiring(super::check_guard_wiring::CheckGuardWiringArgs),
 
+    /// The drift gate between a vendored file and its pinned upstream source
+    /// (#16457): `defaults/hooks/guard-destructive-generic.sh` against the
+    /// Repo Skills commit its header pins (tag + full SHA + sha256). The
+    /// source is fetched at exactly that commit and refused unless its sha256
+    /// matches; every differing function is allowed only when the allowlist
+    /// beside the file names it and pins both sides' sha256. Exit 0 within
+    /// the allowlist, 1 on drift, 2 when the check could not run (unreachable
+    /// pin included); a check that could not run never exits 0.
+    /// `write-allowlist` regenerates the allowlist for a deliberate change.
+    /// Not a port: new logic, native from the start per the shell-language
+    /// policy.
+    VendoredDrift(super::vendored_drift::VendoredDriftArgs),
+
     /// CI gate (#8858): the private-control `POLICY` map in `bundle.rs` may only
     /// change semantically together with a strictly greater `CONTROL_VERSION`,
     /// measured against the merge base of `--base` and `--head` straight from
@@ -646,6 +659,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckStaleBlocked(args) => args.run(),
             ScriptPortCommand::GuardMcpTools(args) => args.run(),
             ScriptPortCommand::CheckGuardWiring(args) => args.run(),
+            ScriptPortCommand::VendoredDrift(args) => args.run(),
             ScriptPortCommand::CheckPrivateControlVersion(args) => args.run(),
             ScriptPortCommand::CheckRenovateLabels(args) => args.run(),
             ScriptPortCommand::Guards(cmd) => cmd.run(),
