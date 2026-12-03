@@ -45,6 +45,9 @@ const PROBE_SHA: &str = "0000000000000000000000000000000000000000";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusCommand {
     argv: Vec<String>,
+    /// Independently enrolled App that this broker posts as. Older routes
+    /// can still publish and revoke if the identity has yet to be enrolled.
+    pub app_id: Option<u64>,
 }
 
 /// What the posting call states.
@@ -75,7 +78,13 @@ pub fn parse(effective: &serde_json::Value) -> Result<Option<StatusCommand>, Str
                 .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
                 .collect();
             match argv {
-                Some(argv) if !argv.is_empty() => Ok(Some(StatusCommand { argv })),
+                Some(argv) if !argv.is_empty() => Ok(Some(StatusCommand {
+                    argv,
+                    app_id: effective
+                        .pointer("/forge/mergeQueue/statusCommandAppId")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|id| *id > 0),
+                })),
                 _ => Err(bad()),
             }
         }
@@ -227,6 +236,7 @@ mod tests {
 
     fn script(body: &str) -> StatusCommand {
         StatusCommand {
+            app_id: None,
             argv: vec!["sh".into(), "-c".into(), body.into(), "stub".into()],
         }
     }
@@ -244,6 +254,7 @@ mod tests {
     #[test]
     fn unspawnable_command_is_an_error() {
         let c = StatusCommand {
+            app_id: None,
             argv: vec!["/nonexistent/loom-status-poster".into()],
         };
         assert!(c.post(&std::env::temp_dir(), &post(None)).is_err());

@@ -92,6 +92,55 @@ fn a_context_listed_by_name_alone_fails_qualification() {
 }
 
 #[test]
+fn ci_alone_cannot_qualify_a_pilot() {
+    let facts = with_writer(vec![mq_rule(), required_rule(&["Gate"])]);
+    assert_eq!(prereqs(&facts, &[qualified()]), [Prereq::AuthorizationSourceUnbound]);
+}
+
+#[test]
+fn live_eligibility_checks_the_registered_targets_broker_against_fresh_rules() {
+    use super::super::eligibility::probe_with_registry;
+    let target = tempfile::tempdir().unwrap();
+    let invocation = tempfile::tempdir().unwrap();
+    for (root, remote) in [
+        (target.path(), "https://github.com/acme/widgets.git"),
+        (invocation.path(), "https://github.com/other/checkout.git"),
+    ] {
+        crate::test_git_helpers::run(root, &["init", "-q"]);
+        crate::test_git_helpers::run(root, &["remote", "add", "origin", remote]);
+        std::fs::create_dir(root.join(".loom")).unwrap();
+    }
+    std::fs::write(
+        invocation.path().join(".loom/config.json"),
+        r#"{"forge":{"githubApp":{"appId":"77","privateKeyPath":"/unused"}}}"#,
+    )
+    .unwrap();
+    let repo =
+        r#"{"owner":{"type":"Organization"},"default_branch":"main","permissions":{"push":true}}"#;
+    let rules = serde_json::to_string(&[mq_rule(), bound(Some(WRITER))]).unwrap();
+    let (gh, _) = super::fake_gh(invocation.path(), Some(repo), Some(&rules));
+    let registered = [target.path().to_path_buf()];
+    std::fs::write(target.path().join("broker-enrollment"), "").unwrap();
+    for (id, failure) in [
+        (json!(WRITER), None),
+        (json!(OTHER), Some(Prereq::AuthorizationSourceMismatch)),
+        (json!(null), Some(Prereq::AuthorizationSourceUnknown)),
+    ] {
+        let cfg = json!({"forge":{"mergeQueue":{
+            "statusCommand":["sh", "-c", "test -f ./broker-enrollment"],
+            "statusCommandAppId":id
+        }}});
+        std::fs::write(target.path().join(".loom/config.json"), cfg.to_string()).unwrap();
+        let facts =
+            probe_with_registry(&gh, invocation.path(), "acme/widgets", None, Some(&registered));
+        assert_eq!(facts.status_route.as_deref(), Some("statusCommand"));
+        assert_eq!(facts.status_command_error, None);
+        assert_eq!(facts.writer_statuses, None);
+        assert_eq!(prereqs(&facts, &[qualified()]), failure.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn an_unresolved_placeholder_binds_nothing() {
     let placeholder = "RESOLVE_WRITER_APP_ID";
     let facts = with_writer(vec![

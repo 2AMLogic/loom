@@ -513,6 +513,18 @@ fn org_facts(rules: Vec<Rule>) -> RepoFacts {
     }
 }
 
+fn facts_with_authorization(mut rules: Vec<Rule>) -> RepoFacts {
+    let mut auth = required_rule(&[]);
+    auth.parameters = Some(json!({"required_status_checks": [{
+        "context": crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT,
+        "integration_id": 42
+    }]}));
+    rules.push(auth);
+    let mut facts = org_facts(rules);
+    facts.writer_app_id = Some("42".into());
+    facts
+}
+
 fn mq_rule() -> Rule {
     Rule {
         kind: "merge_queue".into(),
@@ -542,29 +554,36 @@ mod authorization_status;
 
 #[test]
 fn eligible_when_every_prerequisite_holds() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
     let e = evaluate(&facts, &[qualified()], &[]);
     assert!(e.eligible, "{:#?}", e.failures);
-    assert_eq!(e.required_checks, vec!["Gate", "Tests (1/2)"]);
+    assert_eq!(
+        e.required_checks,
+        vec![
+            "Gate",
+            "Tests (1/2)",
+            crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT
+        ]
+    );
     assert!(e.merge_queue.is_some());
 }
 
 #[test]
 fn user_owned_repository_is_rejected() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.owner_type = Some("User".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::OwnerNotOrganization]);
 }
 
 #[test]
 fn missing_queue_rule_is_rejected() {
-    let facts = org_facts(vec![required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![required_rule(&["Gate"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoMergeQueueRule]);
 }
 
 #[test]
 fn unknown_permission_and_unreadable_rules_are_rejected() {
-    let mut facts = org_facts(vec![]);
+    let mut facts = facts_with_authorization(vec![]);
     facts.can_push = None;
     facts.rules = None;
     facts.owner_type = None;
@@ -583,16 +602,16 @@ fn unknown_permission_and_unreadable_rules_are_rejected() {
 
 #[test]
 fn missing_and_skipped_required_suites_are_rejected() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::MissingRequiredSuite]);
 
     let pr_only = wf("ci.yml", include_str!("fixtures/pr_only.yml"));
-    let facts = org_facts(vec![mq_rule(), required_rule(&["PR Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["PR Gate"])]);
     let got = prereqs(&facts, std::slice::from_ref(&pr_only));
     assert!(got.contains(&Prereq::RequiredSuiteUncovered), "{got:?}");
     assert!(got.contains(&Prereq::WorkflowNotQualified), "{got:?}");
 
-    let facts = org_facts(vec![mq_rule()]);
+    let facts = facts_with_authorization(vec![mq_rule()]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoRequiredChecks]);
 }
 
@@ -668,7 +687,7 @@ fn probe_makes_only_get_reads_and_maps_facts() {
     assert_eq!(facts.branch.as_deref(), Some("main"));
     assert_eq!(facts.can_push, Some(true));
     assert_eq!(facts.rules.as_ref().unwrap().len(), 2);
-    assert!(evaluate(&facts, &[qualified()], &[]).eligible);
+    assert_eq!(prereqs(&facts, &[qualified()]), [Prereq::AuthorizationSourceUnbound]);
 }
 
 #[test]
@@ -717,7 +736,7 @@ fn probe_failures_fail_closed_with_zero_mutations() {
 fn evaluate_is_pure() {
     // `evaluate` takes no forge handle at all; this pins that it stays a pure
     // function of its inputs (same facts in, same verdict out).
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     let a = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     let b = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     assert_eq!(a, b);
@@ -725,7 +744,7 @@ fn evaluate_is_pure() {
 
 #[test]
 fn writer_app_with_statuses_read_is_not_eligible() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::WriterCannotPostStatuses]);
     assert_eq!(Prereq::WriterCannotPostStatuses.as_str(), "WRITER_CANNOT_POST_STATUSES");
@@ -735,7 +754,7 @@ fn writer_app_with_statuses_read_is_not_eligible() {
 
 #[test]
 fn status_command_route_replaces_the_writer_permission_prerequisite() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     facts.status_route = Some("statusCommand".into());
     assert!(prereqs(&facts, &[qualified()]).is_empty(), "writer permission is moot");

@@ -10,7 +10,7 @@ Publishes nothing (#16590). It is the authority-free replacement for copies of t
 
 **Install nothing.** A repository whose default branch has a merge queue and `champion.mergeMode: queue` needs the daemon and a ruleset binding, not a workflow:
 
-- **Publisher:** the queue-mode daemon on the host evaluates every live group on each tick and posts `loom/merge-authorization` on the merge-group head SHA as the writer App configured for the owner. Its credential never reaches Actions.
+- The queue-mode daemon evaluates each live group and posts `loom/merge-authorization` on its head SHA through the owner's writer or enrolled broker. Before cutover, verify that candidate workflows cannot mint the selected App's tokens or request statuses from its broker. Record the isolation evidence and the verified App ID as described in the pilot cutover guide.
 - **Ruleset:** list `loom/merge-authorization` and your CI check (for `2AMLogic/loom`, `CI Result`) as required, and set the authorization entry's `integration_id` to the writer's GitHub App ID. A same-name status from any other source, an Actions run included, does not satisfy the rule. `2AMLogic/loom`'s unapplied shape is `docs/merge-queue-pilot/desired-state.json`.
 - **Policy:** the daemon reads `.loom/config.json` from its protected base checkout, never from the merge-group commit.
 - **Check it:** `loom-daemon merge-group-ci eligibility --repo <org>/<repo>` fails with `AUTHORIZATION_SOURCE_UNBOUND`, `AUTHORIZATION_SOURCE_MISMATCH` or `AUTHORIZATION_SOURCE_UNKNOWN` while the binding is missing, wrong or unknowable, and with `ACTIONS_AUTHORIZATION_PUBLISHER` while any workflow still runs `forge merge-queue group-check` from Actions.

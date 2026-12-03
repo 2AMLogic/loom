@@ -27,7 +27,8 @@ forge, not by Loom's cadence.
    present, verdict current, no reviewing claim, no human hold, no contradicting
    label. Any fact that cannot be determined, an unreachable grant store, and a
    forge error all conclude `Failure`. A required check that fails, errors or
-   never reports blocks the merge, so outages block rather than allow merges.
+   never reports blocks the merge. If a withdrawal fails after a success, the
+   earlier status can still satisfy the rule until it is superseded.
 3. **External changes need no Loom cooperation.** A human removing a label,
    adding a hold or force-pushing changes the live facts the check reads.
 4. **Loom-owned transitions revoke first.** `revoke_then_dequeue` revokes the
@@ -183,7 +184,8 @@ files of its own commit, so a queued PR could otherwise edit a workflow,
 give it `statuses: write`, and post `success` for its own group without a
 grant. Reading `.loom/` from the protected branch fixes only the policy
 input; it does not change who may write the status. The correction is
-two-fold, and both halves are checked by `merge-group-ci eligibility`
+two-fold. The effective rule is checked by `merge-group-ci eligibility`.
+The operator verifies publisher isolation before cutover
 ([merge-queue-ci](merge-queue-ci.md)):
 
 | Concern | Where it lives | What a queued PR can change |
@@ -191,7 +193,7 @@ two-fold, and both halves are checked by `merge-group-ci eligibility`
 | Policy | `.loom/config.json` of the daemon's protected base checkout (`champion.mergeMode`, trusted commenters, `forge.mergeQueue.statusCommand`) | Nothing: the group commit is never checked out for policy |
 | Verdict | `group_check` over the grant store, the live group, the other required contexts and the member facts | Nothing: none of its inputs is a file of the merge group |
 | Commit receiving the status | The live group's head SHA, read from the queue; it identifies the group and nothing else | Nothing: an unknown SHA is not a live group and posts `failure` |
-| Writer credential | The daemon host (`forge.githubApp`, or the `forge.identities.writers[]` entry for the owner) | Nothing: it is never present in Actions |
+| Writer credential and posting authority | The isolated daemon or enrolled broker | Cutover requires evidence that candidate workflows can neither mint this App's tokens nor request a status through the broker |
 | Enforcement | The branch ruleset's `required_status_checks` entry for the context, bound to the writer's App | Nothing: a ruleset is a protected setting |
 
 The binding is the `integration_id` of the context's ruleset entry: the
@@ -205,16 +207,17 @@ determined (`AUTHORIZATION_SOURCE_UNKNOWN`). A workflow that still runs
 too (`ACTIONS_AUTHORIZATION_PUBLISHER`): the shipped
 `merge-group-check.yml` files publish nothing and hold no write permission.
 
-Fail closed, in every case. With green CI, a missing grant posts `failure`,
-a revoked grant posts `failure`, and an unavailable writer (a refused or
-unconfirmed status write) posts nothing confirmed, so the context never
-reports. A rule bound to the wrong App stalls the queue instead of
-enforcing it, which is why the binding is a prerequisite of the cutover.
+With green CI, a missing or revoked grant calls for a `failure` status.
+A failed first publication leaves the required context pending. A failed
+withdrawal can leave an earlier success effective on the same group SHA.
+Check the dequeue result and the writer's status before treating that group
+as withdrawn.
 
 Under `forge.mergeQueue.statusCommand` the broker's own credential is the
-publisher, so the entry must be bound to the broker's App. The daemon cannot
-derive that App, and reports `AUTHORIZATION_SOURCE_UNKNOWN`; record it as
-`writer_app_id` in a `--facts` file to check the binding.
+publisher. Record the App ID verified with the broker operator as a positive
+integer in `forge.mergeQueue.statusCommandAppId` in the registered target's
+configuration. Live eligibility compares it with the effective rules. An
+unenrolled broker reports `AUTHORIZATION_SOURCE_UNKNOWN` for a bound rule.
 
 ## External status poster (`forge.mergeQueue.statusCommand`, #12679)
 

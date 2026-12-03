@@ -17,7 +17,6 @@ use super::lifecycle::{handoff, reconcile_pr, sweep, Ctx, HandoffFailure, Reconc
 use super::mode::{resolve_merge_mode, MergeMode};
 use super::ops::PrState;
 use super::status_command::StatusCommand;
-use crate::cmd_out::CmdOutcome;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,6 +40,7 @@ pub struct GhLifecycleForge {
     /// itself a checkout of the target, else `root`. Broker probe/post
     /// invocations and the writer-identity read run with this root.
     command_root: PathBuf,
+    pub(super) publisher_app_id: Option<u64>,
     owner: String,
     name: String,
     /// `forge.mergeQueue.statusCommand` as read at construction **from the
@@ -100,11 +100,13 @@ impl GhLifecycleForge {
         match GhTarget::repo(nwo) {
             Ok(GhTarget::Repo { owner, repo }) => {
                 let route = super::status_route::resolve_with(root, nwo, registered);
+                let publisher_app_id = route.publisher_app_id(&owner);
                 let route_obs = super::status_route::observe(root, &route, nwo);
                 super::status_route::record(root, &route, nwo);
                 Ok(Self {
                     gh: gh.to_string(),
                     root: root.to_path_buf(),
+                    publisher_app_id,
                     command_root: route
                         .trusted_root
                         .clone()
@@ -180,25 +182,31 @@ impl GhLifecycleForge {
         format!("{}/{}", self.owner, self.name)
     }
 
-    fn call(&self, op: &'static str, intent: AccessIntent, args: &[String]) -> CmdOutcome {
-        let target = GhTarget::Repo {
-            owner: self.owner.clone(),
-            repo: self.name.clone(),
-        };
-        GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
-            .program(&self.gh)
-            .current_dir(&self.root)
-            .args(args)
-            .run()
-    }
-
     pub(super) fn ok(
         &self,
         op: &'static str,
         intent: AccessIntent,
         args: &[String],
     ) -> Result<String, String> {
-        let out = self.call(op, intent, args);
+        self.ok_in(&self.root, op, intent, args)
+    }
+
+    pub(super) fn ok_in(
+        &self,
+        root: &Path,
+        op: &'static str,
+        intent: AccessIntent,
+        args: &[String],
+    ) -> Result<String, String> {
+        let target = GhTarget::Repo {
+            owner: self.owner.clone(),
+            repo: self.name.clone(),
+        };
+        let out = GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
+            .program(&self.gh)
+            .current_dir(root)
+            .args(args)
+            .run();
         if out.succeeded() {
             Ok(out.stdout_trimmed())
         } else {

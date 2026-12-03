@@ -1204,7 +1204,7 @@ impl GroupForge for Groups {
         self.calls.set(self.calls.get() + 1);
         self.found.clone()
     }
-    fn latest_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
+    fn latest_writer_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
         Ok(None)
     }
 }

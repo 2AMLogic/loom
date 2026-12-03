@@ -37,23 +37,26 @@ pub trait GroupForge: StatusApi {
     /// The queue could not be read or parsed.
     fn groups(&self) -> Result<Vec<MergeGroup>, String>;
 
-    /// The newest [`REQUIRED_CHECK_CONTEXT`] status on `commit` (state and
-    /// description as stored), `None` when it has none.
+    /// State and description of the newest authorization status on `commit`,
+    /// only when its creator is attributable to the configured publisher App.
     ///
     /// # Errors
     ///
     /// The statuses could not be read or parsed.
-    fn latest_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String>;
+    fn latest_writer_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String>;
 }
 
-/// The newest [`REQUIRED_CHECK_CONTEXT`] entry of a commit's statuses listing
-/// (GitHub lists newest first). `None` when the context is absent from it.
+/// GitHub lists commit statuses newest first. The REST `creator.id` is a user
+/// ID, so resolve the App bot's slug to its integration ID before accepting
+/// the entry as evidence of a previous write.
 ///
 /// # Errors
 ///
 /// A shape it cannot read, or a status with an unknown state.
 pub fn parse_latest_status(
     statuses: &serde_json::Value,
+    expected_app: Option<u64>,
+    app_for_slug: impl FnOnce(&str) -> Result<u64, String>,
 ) -> Result<Option<(StatusState, String)>, String> {
     let list = statuses.as_array().ok_or("unexpected statuses shape")?;
     let Some(s) = list.iter().find(|s| {
@@ -61,6 +64,26 @@ pub fn parse_latest_status(
     }) else {
         return Ok(None);
     };
+    let Some(expected) = expected_app else {
+        return Ok(None);
+    };
+    let slug = s
+        .pointer("/creator/login")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|login| login.strip_suffix("[bot]"))
+        .filter(|slug| {
+            !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    let Some(slug) = slug.filter(|_| {
+        s.pointer("/creator/type")
+            .and_then(serde_json::Value::as_str)
+            == Some("Bot")
+    }) else {
+        return Ok(None);
+    };
+    if app_for_slug(slug)? != expected {
+        return Ok(None);
+    }
     let state = match s.get("state").and_then(serde_json::Value::as_str) {
         Some("success") => StatusState::Success,
         Some("pending") => StatusState::Pending,
@@ -363,7 +386,8 @@ impl GhLifecycleForge {
             }
             Ok(None) => {}
         }
-        self.ok(
+        self.ok_in(
+            self.command_root(),
             "merge_queue.post_status",
             AccessIntent::Write,
             &[
@@ -452,7 +476,7 @@ impl GhLifecycleForge {
 }
 
 impl GroupForge for GhLifecycleForge {
-    fn latest_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String> {
+    fn latest_writer_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String> {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("not a commit sha: {commit:?}"));
         }
@@ -466,7 +490,18 @@ impl GroupForge for GhLifecycleForge {
         )?;
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("unparseable statuses: {e}"))?;
-        parse_latest_status(&v)
+        parse_latest_status(&v, self.publisher_app_id, |slug| {
+            let text = self.ok(
+                "merge_queue.status_publisher",
+                AccessIntent::Read,
+                &["api".into(), format!("apps/{slug}")],
+            )?;
+            let app: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("unparseable publisher App: {e}"))?;
+            app["id"]
+                .as_u64()
+                .ok_or_else(|| "publisher App has no id".to_string())
+        })
     }
 
     fn groups(&self) -> Result<Vec<MergeGroup>, String> {

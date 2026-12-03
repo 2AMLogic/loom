@@ -288,7 +288,7 @@ see becomes a named `*_UNKNOWN` failure, never a pass.
 | Active `merge_queue` rule on the branch | `NO_MERGE_QUEUE_RULE`, `MERGE_QUEUE_UNKNOWN` |
 | Required status checks exist | `NO_REQUIRED_CHECKS` |
 | Each required check covers `merge_group` | `MISSING_REQUIRED_SUITE`, `REQUIRED_SUITE_UNCOVERED` |
-| `loom/merge-authorization`, when required, is bound to the external writer App | `AUTHORIZATION_SOURCE_UNBOUND`, `AUTHORIZATION_SOURCE_MISMATCH`, `AUTHORIZATION_SOURCE_UNKNOWN`, `ACTIONS_AUTHORIZATION_PUBLISHER` |
+| The rules require `loom/merge-authorization` from the external writer App | `AUTHORIZATION_SOURCE_UNBOUND`, `AUTHORIZATION_SOURCE_MISMATCH`, `AUTHORIZATION_SOURCE_UNKNOWN`, `ACTIONS_AUTHORIZATION_PUBLISHER` |
 | Writer App installation has `statuses: write` | `WRITER_CANNOT_POST_STATUSES` |
 | No other audit finding | `WORKFLOW_NOT_QUALIFIED` |
 
@@ -308,14 +308,15 @@ The authorization binding is checked against `writer_app_id`, the App ID of
 the writer the daemon posts as for the owner (`forge.githubApp`, or the
 `forge.identities.writers[]` entry whose `owners` names it). Every
 `required_status_checks` entry for the context must carry that ID as its
-`integration_id`. An entry without one, or with a value that is not an App
-ID (an unresolved placeholder in a desired-state file), is
-`AUTHORIZATION_SOURCE_UNBOUND`: any source would satisfy it. One bound to
+`integration_id`. An absent entry, a name-only entry or an unresolved
+placeholder reports `AUTHORIZATION_SOURCE_UNBOUND`. One bound to
 another App is `AUTHORIZATION_SOURCE_MISMATCH`: the writer's status could
-never satisfy it. With no writer App configured, or with
-`forge.mergeQueue.statusCommand` set (the broker's credential posts, and the
-daemon does not know its App), the binding is `AUTHORIZATION_SOURCE_UNKNOWN`
-and a `--facts` file carrying `writer_app_id` is the way to check it. No
+never satisfy it. The probe resolves the same registered target checkout and
+status route as the publisher. On a standalone host, invoke it from the
+target's trusted base checkout. `--root` selects the workflows to audit and
+the default repository name. A broker route takes its identity from
+`forge.mergeQueue.statusCommandAppId` in that target's trusted configuration.
+An unknown publisher reports `AUTHORIZATION_SOURCE_UNKNOWN`. No
 Actions job is required to publish the context; one that still does is
 `ACTIONS_AUTHORIZATION_PUBLISHER`. On success the report's
 `authorization_source` is the App the rule is bound to. The other required
@@ -420,9 +421,9 @@ change can edit: the `required_status_checks` entry for
 `loom/merge-authorization` carries the writer App's ID as `integration_id`,
 so only that App's status satisfies the rule
 ([required status check sources](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)).
-Nothing in Actions publishes the context: the writer's credential lives on
-the daemon host, the shipped `merge-group-check.yml` files hold no write
-permission, and `eligibility` reports a workflow that still publishes it.
+The shipped `merge-group-check.yml` files hold no write permission.
+`eligibility` detects a legacy publishing workflow. Establishing who can use
+the selected App or call its broker requires the separate evidence in step 4.
 Policy and verdict inputs are listed in
 [merge-queue-authorization](merge-queue-authorization.md#publisher-and-source-binding-16590).
 
@@ -445,8 +446,8 @@ daemon from its protected base checkout, never from the merge group.
    pilot repository (see "Pilot cutover" below for the full ordered procedure,
    including broker/App enrollment and the publisher version-bump path). That
    requires an organization owner, push permission, an active `merge_queue`
-   rule, required checks, a clean audit, and, when `loom/merge-authorization`
-   is required, its ruleset entry bound to the external writer App.
+   rule, a required CI check, a clean audit, and a required
+   `loom/merge-authorization` entry bound to the external writer App.
 3. **Operator authorization.** Adding a `merge_queue` rule, changing required
    checks, or transferring a repository are protected settings changes. No
    agent makes them, and nothing in this tooling attempts them.
@@ -496,9 +497,8 @@ failure, run still in progress, unreadable read, no group commit, retry spent).
 
 ## Pilot cutover (2AMLogic/loom)
 
-Every step is a read except step 4's edit of the desired-state file and step
-6, which are operator actions. Do not set `champion.mergeMode: queue` or add
-the `merge_queue` rule before steps 1-5 pass.
+The operator owns publisher enrollment, ruleset changes and activation. Keep
+`champion.mergeMode` in direct mode through the final live check in step 6.
 
 1. **Baseline (direct mode, one week or 20 merges).** Record: approval-to-merge
    time (median/p90, `loom:pr` label to merge), CI runs and runner-minutes per
@@ -513,7 +513,8 @@ the `merge_queue` rule before steps 1-5 pass.
    loom-daemon forge merge-queue preflight --repo 2AMLogic/loom
    loom-daemon forge merge-queue mode        # must still print direct
    ```
-   `NO_MERGE_QUEUE_RULE` is expected before step 6. `PERMISSION_UNKNOWN` is
+   `NO_MERGE_QUEUE_RULE` and `AUTHORIZATION_SOURCE_UNBOUND` are expected while
+   the effective rules require only `CI Result`. `PERMISSION_UNKNOWN` is
    also expected when the read uses a credential whose repository permissions
    are not visible (the fleet App token, whose `can_push` reads `null`); no
    other failure is allowed. Step 6's admin credential should show
@@ -536,9 +537,7 @@ the `merge_queue` rule before steps 1-5 pass.
    `--dry-run` probe passes (`eligibility` reports `facts.status_route`). The
    broker allowlist and App installation are outside this repository.
 
-   Then resolve the App ID the ruleset must bind the context to, and record it
-   in place of `RESOLVE_WRITER_APP_ID` in
-   `docs/merge-queue-pilot/desired-state.json` before step 6:
+   Identify the App that will post the status from the daemon or broker.
 
    - With the writer App posting, it is the App ID `loom-daemon forge
      identities` prints for the owner on the daemon host (`writer: <slug>
@@ -546,15 +545,23 @@ the `merge_queue` rule before steps 1-5 pass.
      i.e. `forge.githubApp.appId` of the daemon's effective config. Cross-check
      it against the org installation list `eligibility` reads:
      `gh api orgs/2AMLogic/installations --jq '.installations[] | {app_slug, app_id}'`.
-   - With `forge.mergeQueue.statusCommand` set, the broker's credential posts,
-     so the binding is the broker's App ID. The daemon cannot derive it:
-     `eligibility` reports `AUTHORIZATION_SOURCE_UNKNOWN` until that ID is
-     recorded as `writer_app_id` in a `--facts` file (start from the `facts`
-     object of its `--json` output).
+   - With a broker, obtain the App ID from the broker operator's installation
+     record. Enroll that positive integer as `forge.mergeQueue.statusCommandAppId`
+     alongside `statusCommand` in the trusted target configuration. The live
+     probe must report this ID in `facts.writer_app_id` and a successful broker
+     dry run. Deriving the expected ID from the ruleset would make the check circular.
 
-   An unresolved ID leaves cutover blocked: `eligibility` reports
-   `AUTHORIZATION_SOURCE_UNBOUND` for the placeholder, and the ruleset API
-   rejects a non-integer.
+   Record the App ID, installation, and evidence of who can mint its tokens
+   or request a status on the group's SHA. Check repository and organization
+   Actions secret access, environment protection, runner access and broker
+   caller policy. Record secret **names and access policies only**. The pilot's
+   Harness Pins job already uses the fleet dispatch App key without a protected
+   environment. Its requested token permissions do not isolate the underlying
+   key. An App accessible to candidate workflows is ineligible even when its
+   ID matches the ruleset. Use an isolated App and require broker requests to
+   authenticate the daemon. Leave `RESOLVE_WRITER_APP_ID` unresolved until
+   the operator verifies isolation for the selected route, then record the
+   verified ID in `docs/merge-queue-pilot/desired-state.json`.
 5. **Publisher version-bump / direct-push path (external, must be verified).**
    `version-bump-on-merge.yml` posts the bump to the fleet publisher, which
    commits to `main` directly. Under a `merge_queue` rule that direct commit must
@@ -565,14 +572,14 @@ the `merge_queue` rule before steps 1-5 pass.
 6. **Operator applies** `docs/merge-queue-pilot/desired-state.json`, with the
    writer App ID resolved (step 4): the `merge_queue` rule and the
    `required_status_checks` entries (`CI Result`, and `loom/merge-authorization`
-   bound to that App by `integration_id`), then sets `champion.mergeMode: queue`.
+   bound to that App by `integration_id`). Keep the daemon in direct mode.
    Verify the effective rule, not the request: `gh api
    repos/2AMLogic/loom/rules/branches/main --jq '.[] | select(.type ==
    "required_status_checks") | .parameters.required_status_checks'` must show
-   the App ID on the authorization entry. Re-run step 3; `eligibility` must now
-   exit 0 and report that ID as `authorization_source`. Do not cut over while
-   it reports an `AUTHORIZATION_SOURCE_*` failure or
-   `ACTIONS_AUTHORIZATION_PUBLISHER`.
+   the App ID on the authorization entry. Re-run the live step 3 commands from
+   the daemon host. Require `eligibility` to exit 0 and report the independently
+   verified step 4 ID in both `facts.writer_app_id` and `authorization_source`.
+   Only then set `champion.mergeMode: queue`.
 7. **Pilot week** compared to the step 1 baseline.
 
 ## Rollback to direct mode
