@@ -340,7 +340,8 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
     let (Some(number), Some(head)) = (row["number"].as_u64(), row["head"]["sha"].as_str()) else {
         return false;
     };
-    let pending = ci_pending_at_sha(root, gh, head);
+    let base = row["base"]["ref"].as_str();
+    let pending = ci_pending_on_base(root, gh, head, base);
     if pending {
         eprintln!(
             "Judge CI gate: PR #{number} skipped — CI is still running at head {} (#11971); \
@@ -359,15 +360,25 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
 /// reads only the first few heads in item order and draws the rest unread, so
 /// a Judge step about to spawn asks for its own head first — one conditional
 /// `pulls/{number}` read for the head, then the per-head rule and cache
-/// ([`ci_gate_at_sha`]). Unreadable is not pending, like every read here,
+/// ([`ci_gate_on_base`]). Unreadable is not pending, like every read here,
 /// and neither is CI pending past the 6 h cap: stuck CI is reviewed (the
 /// `ci_gate` rule, [`ci_pending`]).
+///
+/// The base branch's required contexts count too (#16721): one that has not
+/// registered on the head holds it like young pending CI, for the same 6 h
+/// from when CI began there, because the Judge's `wait-checks` snapshot
+/// waits on it ([`super::ci_gate::ci_pending_required`]).
 pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
-    let head = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}"))
-        .ok()
-        .and_then(|page| page.get("head")?.get("sha")?.as_str().map(str::to_string));
+    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
+    let head = pr
+        .as_ref()
+        .and_then(|pr| pr.get("head")?.get("sha")?.as_str())
+        .map(str::to_string);
+    let base = pr
+        .as_ref()
+        .and_then(|pr| pr.get("base")?.get("ref")?.as_str());
     let facts = match &head {
-        Some(sha) => ci_gate_at_sha(root, gh, sha),
+        Some(sha) => ci_gate_on_base(root, gh, sha, base),
         None => CiGateFacts::default(),
     };
     CiGateReading { head, facts }
@@ -387,6 +398,48 @@ impl CiGateReading {
             .then_some(self.head.as_deref())
             .flatten()
     }
+}
+
+/// [`ci_pending_at_sha`] for a PR into `base`, whose required contexts are
+/// read ([`required_contexts_on`]) and held on while missing (#16721).
+/// `None` reads no required set: [`ci_pending_at_sha`] itself. Cached apart
+/// from it, so the draw's cheaper answer never stands in for this one.
+pub fn ci_pending_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> bool {
+    ci_gate_on_base(root, gh, sha, base).pending()
+}
+
+pub fn ci_gate_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> CiGateFacts {
+    let Some(base) = base.filter(|b| !b.is_empty()) else {
+        return ci_gate_at_sha(root, gh, sha);
+    };
+    super::ci_gate::cached(root, &format!("{sha}@{base}"), || {
+        let required = required_contexts_on(root, gh, base);
+        super::ci_gate::ci_gate_required(sha, chrono::Utc::now(), &required, |kind, path| {
+            let op = match kind {
+                CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
+                CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
+            };
+            read(root, gh, op, path).ok()
+        })
+    })
+}
+
+/// The status-check contexts the rulesets in force on `base` require
+/// (`rules/branches/{base}`, the conditional read), reused for
+/// [`super::ci_gate::REQUIRED_TTL`]; empty when unreadable. Classic branch
+/// protection is not read here (a GraphQL read with no ETag on every spawn);
+/// a context only it requires is not held on, as before #16721.
+fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
+    super::ci_gate::required_cached(root, base, || {
+        let v = read(
+            root,
+            gh,
+            ops::PROTECTION_READ_EFFECTIVE_RULES,
+            &format!("rules/branches/{base}"),
+        )
+        .ok()?;
+        crate::merge_pr::stale_checks::fetch::ruleset_contexts(&v.to_string()).ok()
+    })
 }
 
 /// Whether CI is still running at head `sha` of the repository at `root`
