@@ -143,6 +143,14 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
         (180, "OWNER", "Self-release requires 0.90 confidence. Actual confidence: 0.97."),
         (181, "OWNER", "Release policy: >= 0.90 confidence. Actual confidence: 0.97."),
         (182, "OWNER", "Confidence: 0.90 (minimum). Actual confidence: 0.97."),
+        // Soft-wrapped counterparts to 179, 180 and the release on 167.
+        (183, "OWNER", "Self-release requires\n0.90 confidence."),
+        (184, "OWNER", "Self-release requires\n0.90 confidence. Actual confidence: 0.97."),
+        (
+            185,
+            "OWNER",
+            "**Champion self-release** at `e42f81f`. Confidence\n0.97 against the 0.90 threshold.",
+        ),
     ];
     let mut merged = Vec::new();
     let mut comments = json!({});
@@ -185,8 +193,11 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
         "PR #180 confidence=0.97",
         "PR #181 confidence=0.97",
         "PR #182 confidence=0.97",
+        "PR #183 omitted: missing confidence",
+        "PR #184 confidence=0.97",
+        "PR #185 confidence=0.97",
         "[0.90,0.95) 1 0 100%",
-        "[0.95,1.00] 8 0 100%",
+        "[0.95,1.00] 10 0 100%",
     ] {
         assert!(report.contains(expected), "{report}");
     }

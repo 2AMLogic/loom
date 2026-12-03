@@ -49,7 +49,8 @@ pub fn parse_confidence(body: &str) -> Result<f64, String> {
         Regex::new(r"(?i)(?:\*\*)?\bconfidence\b(?:\.?\*\*)?").expect("confidence label regex")
     });
     let mut prose = Err("missing confidence".to_string());
-    for line in body.lines() {
+    let paragraphs = join_soft_wraps(body);
+    for line in paragraphs.lines() {
         for label in LABEL.find_iter(line) {
             let Some(token) = prose_score_token(&line[..label.start()], &line[label.end()..])
             else {
@@ -66,6 +67,32 @@ pub fn parse_confidence(body: &str) -> Result<f64, String> {
         }
     }
     prose
+}
+
+/// Join continuation lines of release prose, including within a single list item.
+fn join_soft_wraps(body: &str) -> String {
+    static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)").expect("list item regex")
+    });
+    let mut text = String::with_capacity(body.len());
+    let mut can_continue = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        // A blank line, marker, heading, quote, table or fence separates fields.
+        let separate = line.is_empty()
+            || line.starts_with("<!--")
+            || line.starts_with(['#', '>', '|'])
+            || line.starts_with("```")
+            || line.starts_with("~~~");
+        if can_continue && !separate && !LIST_ITEM.is_match(line) {
+            text.push(' ');
+        } else {
+            text.push('\n');
+        }
+        text.push_str(line);
+        can_continue = !separate && !raw.ends_with("  ") && !raw.ends_with('\\');
+    }
+    text
 }
 
 /// Read an adjacent score in either order, unless the label describes a limit.
@@ -286,6 +313,21 @@ mod tests {
             assert!(
                 parse_confidence(&format!("Confidence {token} against threshold 0.90")).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_confidence_respects_record_boundaries() {
+        let record = "Confidence 0.91.\n- **Confidence**:\r\n  0.97 against the threshold.";
+        assert_eq!(parse_confidence(record), Ok(0.97));
+        for record in [
+            "Confidence\n \t\n0.97",
+            "Confidence  \n0.97",
+            "Confidence\n- 0.97",
+            "Confidence\n1. 0.97",
+            "Confidence\n<!-- champion:merge-risk-self-release -->\n0.97",
+        ] {
+            assert_eq!(parse_confidence(record), Err("missing confidence".into()), "{record}");
         }
     }
 
