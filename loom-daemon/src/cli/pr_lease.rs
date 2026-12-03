@@ -871,6 +871,8 @@ impl Gh {
     }
 
     /// Replace a comment's body. `Err(true)` = the comment is gone (404).
+    /// `Err(false)` = anything else, a rate limit (HTTP 403 or 429)
+    /// included: retryable, and never a renewal (#16621).
     pub(crate) fn patch(&self, comment_id: u64, body: &str) -> Result<(), bool> {
         let Ok(nwo) = self.write_repo.as_ref() else {
             return Err(false);

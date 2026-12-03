@@ -18,7 +18,9 @@
 //! two consecutive cycles. That last one is the backstop for a claimant that
 //! finished without calling `release`: the label is the projection the role
 //! removes when it is done, and two cycles tolerate a reclaim's
-//! remove-then-add.
+//! remove-then-add. A PATCH the forge refuses — a rate limit (HTTP 403 or
+//! 429) — stops nothing: the next cycle retries it, and the renewal clock
+//! waits for a PATCH that landed ([`after_patch`]).
 //!
 //! ## A renewal never revives an expired lease
 //!
@@ -174,6 +176,35 @@ pub(crate) fn pre_patch_guard(
         Step::Stop("the lease aged into the renewal margin during the forge read; renewing could revive it")
     } else {
         Step::Renew
+    }
+}
+
+/// What one renewal PATCH leaves the loop with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Patched {
+    /// `updated_at` advanced.
+    Renewed,
+    /// Retryable: a rate limit (HTTP 403 or 429), a 5xx, an unrunnable `gh`.
+    Retry,
+    /// The lease comment is gone (HTTP 404).
+    Gone,
+}
+
+/// Apply one PATCH's `result` to the renewal clock. Only a successful PATCH
+/// moves the clock to `attempt` (#16621). A retryable failure keeps the last
+/// successful renewal, so a quota outage that refuses every PATCH lets the
+/// next cycle retry inside the window, and the wall-clock guard stops the
+/// loop at the TTL margin — without a PATCH that could revive the lease.
+/// Pure.
+pub(crate) fn after_patch(
+    result: Result<(), bool>,
+    last_renewed: DateTime<Utc>,
+    attempt: DateTime<Utc>,
+) -> (DateTime<Utc>, Patched) {
+    match result {
+        Ok(()) => (attempt, Patched::Renewed),
+        Err(true) => (last_renewed, Patched::Gone),
+        Err(false) => (last_renewed, Patched::Retry),
     }
 }
 
@@ -476,16 +507,16 @@ pub(crate) fn run_loop(args: &RenewLoopArgs) {
                     return;
                 }
                 let body = lease_body(&me, args.pr, Some(attempt), args.head.as_deref());
-                match gh.patch(args.comment_id, &body) {
-                    Ok(()) => {
-                        last_renewed = attempt;
-                        say("renewed");
-                    }
-                    Err(true) => {
+                let (clock, patched) =
+                    after_patch(gh.patch(args.comment_id, &body), last_renewed, attempt);
+                last_renewed = clock;
+                match patched {
+                    Patched::Renewed => say("renewed"),
+                    Patched::Gone => {
                         say("renewer stopping: the lease comment is gone");
                         return;
                     }
-                    Err(false) => say("renewal PATCH failed; retrying next cycle"),
+                    Patched::Retry => say("renewal PATCH failed; retrying next cycle"),
                 }
             }
         }
