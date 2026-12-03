@@ -154,6 +154,31 @@ pub(super) fn origin_matches(actual: &str, expected: &str) -> bool {
     }
 }
 
+/// `text` with the userinfo of every `scheme://user:pass@host` URL blanked
+/// (#16000): an authenticated HTTPS `origin` must never reach the warning log
+/// or the published checkout transition, whether the URL is quoted directly or
+/// echoed back inside a Git error message.
+pub(super) fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '`')
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("[redacted]@");
+                rest = &tail[at + 1..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Verify that `root`'s `origin` URL matches the registered forge URL, and
 /// repair it when it does not (#16000: a container path such as
 /// `/ingress-origin` leaked into a primary checkout's config froze fetches for
@@ -197,7 +222,8 @@ pub(super) fn repair_origin(env: &Env<'_>, root: &Path, net: &mut Net) {
     match git::run(root, &["core.hooksPath=/dev/null"], &args, env.bound(git::LOCAL_TIMEOUT)) {
         Ok(out) if out.status.success() => {
             net.origin_repaired = true;
-            let was = actual.as_deref().unwrap_or("<missing>");
+            let was = redact_urls(actual.as_deref().unwrap_or("<missing>"));
+            let expected = redact_urls(&expected);
             say(
                 net,
                 root,
@@ -212,7 +238,11 @@ pub(super) fn repair_origin(env: &Env<'_>, root: &Path, net: &mut Net) {
                 root,
                 "repair-failed",
                 Level::Warn,
-                format!("could not repair `origin` URL to `{expected}`: {}", git::stderr(&out)),
+                format!(
+                    "could not repair `origin` URL to `{}`: {}",
+                    redact_urls(&expected),
+                    redact_urls(&git::stderr(&out))
+                ),
             );
         }
         Err(e) => {
@@ -221,7 +251,11 @@ pub(super) fn repair_origin(env: &Env<'_>, root: &Path, net: &mut Net) {
                 root,
                 "repair-failed",
                 Level::Warn,
-                format!("could not repair `origin` URL to `{expected}`: {e}"),
+                format!(
+                    "could not repair `origin` URL to `{}`: {}",
+                    redact_urls(&expected),
+                    redact_urls(&e.to_string())
+                ),
             );
         }
     }

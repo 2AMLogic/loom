@@ -1928,6 +1928,50 @@ fn a_drifted_origin_url_is_repaired_and_fast_forwarded_in_one_pass() {
 }
 
 #[test]
+fn a_repaired_origin_url_never_logs_the_embedded_credential() {
+    // An authenticated HTTPS origin pointing at the wrong repo must be repaired
+    // without its userinfo reaching the log line or the published transition.
+    let fx = loom_fixture();
+    let real_origin = git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]);
+    let secret = "FAKE-NOT-A-REAL-TOKEN-0000";
+    git(
+        &fx.host,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://x-access-token:{secret}@example.invalid/other/repo.git"),
+        ],
+    );
+
+    let knobs = Knobs {
+        expected_origin: Some(real_origin.clone()),
+        ..Knobs::default()
+    };
+    let found = pass_at(&fx, &knobs, &mut Memory::default(), Utc::now());
+
+    assert_eq!(git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]), real_origin);
+    let repaired = only_repair(&found, "origin-repaired");
+    assert!(repaired.line.contains("example.invalid/other/repo.git"), "{}", repaired.line);
+    for r in &found.transitions {
+        assert!(!r.line.contains(secret), "credential leaked: {}", r.line);
+    }
+    assert!(!format!("{found:?}").contains(secret), "credential leaked in report");
+}
+
+#[test]
+fn redact_urls_blanks_userinfo_wherever_a_url_appears() {
+    use super::super::self_heal::redact_urls;
+    assert_eq!(redact_urls("https://u:p@h/o/r.git"), "https://[redacted]@h/o/r.git");
+    assert_eq!(
+        redact_urls("fatal: unable to access 'https://tok@h/o/r.git/': nope"),
+        "fatal: unable to access 'https://[redacted]@h/o/r.git/': nope"
+    );
+    assert_eq!(redact_urls("/ingress-origin"), "/ingress-origin");
+    assert_eq!(redact_urls("git@github.com:o/r.git"), "git@github.com:o/r.git");
+}
+
+#[test]
 fn a_drifted_origin_url_is_left_alone_when_writes_are_disabled_or_held() {
     let fx = loom_fixture();
     let real_origin = git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]);
