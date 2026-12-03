@@ -17,13 +17,12 @@
 //! [`REASON_QUEUE_OVERFLOW`] is the exception and is no longer written here
 //! (#16738): a queue that sits at capacity evicts once per record, and a
 //! ledger write per eviction was two syncs per record on fleet hosts. The
-//! queue journal carries that count instead — its header holds it as of its
-//! last rewrite and its lines replay every eviction since — and
+//! queue journal carries that count in its header and each checkpoint, and
 //! [`super::queue::DurableQueue::dropped_by_reason`] joins the two. The key
 //! may still sit in a ledger file written before that; a daemon reading a
 //! journal of the current format ignores it.
 //!
-//! `dropped_total` in `host.export` is the ledger's sum plus that count, so
+//! `dropped_total` in `host.export` sums the other ledger reasons with that count, so
 //! the counter is durable across restarts, and `dropped_by_reason` carries
 //! the joined map. See `defaults/docs/telemetry-schema.md` § `host.export`
 //! for the reader contract.
@@ -154,17 +153,17 @@ impl LossLedger {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Remove `reason` from the ledger in memory and return its count, for a
-    /// reason that moves out of the ledger file (#16738: `queue_overflow` is
-    /// carried by the queue journal's header from now on). Not persisted: the
-    /// stale key goes with the ledger's next write, and a reader of a journal
-    /// of the current format never reads the key again.
-    pub fn take_reason(&self, reason: &str) -> u64 {
-        self.counts
+    /// Include the journal's overflow exactly once. The legacy key must
+    /// remain available if the journal migration needs to be retried.
+    pub(super) fn total_with_overflow(&self, overflow: u64) -> u64 {
+        let counts = self
+            .counts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(reason)
-            .unwrap_or(0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts
+            .iter()
+            .filter(|(key, _)| key.as_str() != REASON_QUEUE_OVERFLOW)
+            .fold(overflow, |total, (_, n)| total.saturating_add(*n))
     }
 
     /// A clone of the by-reason counts, for `host.export`'s
@@ -184,8 +183,24 @@ impl LossLedger {
 fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
     #[cfg(test)]
     tests::PERSISTS.with(|total| total.set(total.get() + 1));
-    let body = serde_json::to_string(counts).unwrap_or_default();
+    let body = serde_json::to_string(counts)?;
     crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
+}
+
+/// Write the authoritative journal count back for a previous daemon. Refuse
+/// to replace an unreadable ledger, which might hold other loss reasons.
+pub(super) fn restore_overflow(path: &std::path::Path, overflow: u64) -> std::io::Result<()> {
+    let mut counts: BTreeMap<String, u64> = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(err) => return Err(err),
+    };
+    if overflow != 0 {
+        counts.insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
+    } else {
+        counts.remove(REASON_QUEUE_OVERFLOW);
+    }
+    persist(path, &counts)
 }
 
 /// Test seams for the ledger's write cost (#16738): a burst that overflows

@@ -3776,10 +3776,9 @@ practice roster hosts where `LOOM_HOST_ID` equals `fleet.hostId`. On any other
 host the SigNoz-to-lease join misses for that host.
 
 **`dropped_total` is durable** (Issue #11527). It is the sum of the
-exporter's on-disk loss ledger (`observability-queue[.<name>].loss.json` next
+exporter's non-overflow losses in its on-disk ledger (`observability-queue[.<name>].loss.json` next
 to the queue file) and of the `queue_overflow` count its queue journal carries
-(the header's count as of its last rewrite plus the evictions its lines
-replay, #16738), so it survives a daemon restart instead of resetting to
+(the cumulative count in the newest journal checkpoint or compacted header, #16738), so it survives a daemon restart instead of resetting to
 0; HTTP 401/403 no longer drop batches (they are held for retry until the
 credential is fixed), and every remaining loss path — permanent status
 refusals, unreadable responses, partial rejection, queue overflow — is
