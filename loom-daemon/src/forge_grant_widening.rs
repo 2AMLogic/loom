@@ -570,6 +570,12 @@ const CONFIG_KEYWORDS: &[&str] = &[
 pub fn config_grants(text: &str) -> Result<Grants, String> {
     let mut grants = Grants::default();
     if !CONFIG_KEYWORDS.iter().any(|k| text.contains(k)) {
+        // No grant key, so nothing to grant, but the maps still exist: a removed restriction is
+        // only read as one when its enclosing map survives, which parsing (not the keyword gate)
+        // decides. An unparseable keyword-free file stays quiet.
+        if let Ok(root) = parse_yaml(text) {
+            walk_config(&root, "", &mut grants);
+        }
         return Ok(grants);
     }
     let root = parse_yaml(text)?;

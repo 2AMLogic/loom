@@ -376,7 +376,31 @@ fn removing_a_structural_restriction_widens() {
     assert_eq!(no_repos, vec!["removed restriction /repositories"]);
     assert!(widenings(&g(base), &g(base)).is_empty());
     // The map that held the restriction going away entirely is not a removed restriction.
-    assert!(widenings(&g(base), &g(r#"{"other":1}"#)).is_empty());
+    assert!(widenings(&g(base), &g(r#"[1]"#)).is_empty());
+}
+
+#[test]
+fn removing_the_last_grant_keyword_still_widens() {
+    let g = |t: &str| config_grants(t).unwrap();
+    let base = r#"{"name":"x","default_permissions":{"contents":"read"}}"#;
+    assert_eq!(
+        widenings(&g(base), &g(r#"{"name":"x"}"#)),
+        vec!["removed restriction /default_permissions"]
+    );
+    let only = r#"{"permissions":{"contents":"read"}}"#;
+    assert_eq!(
+        widenings(&g(only), &g(r#"{"note":"x"}"#)),
+        vec!["removed restriction /permissions"]
+    );
+    // End to end: the file keeps its map but loses its only restriction.
+    let list = entries(serde_json::json!([
+        {"filename": ".github/app-token-request.json", "status": "modified",
+         "patch": "@@\n-  \"permissions\": {\"contents\": \"read\"}\n"}
+    ]));
+    let read = |_: &str| Ok(r#"{"name":"fleet-dispatch"}"#.to_string());
+    let base_read =
+        |_: &str| Ok(r#"{"name":"fleet-dispatch","permissions":{"contents":"read"}}"#.to_string());
+    assert!(matches!(decide_files(&list, base_read, read), Verdict::Widening(_)));
 }
 
 #[test]
