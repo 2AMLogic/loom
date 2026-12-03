@@ -19,6 +19,75 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-03
 
+- **Issue #16706** (closed): Remove stale MCP sections from docs/guides/testing.md (document six removed tools)
+- **PR #16707**: docs: remove stale MCP sections from the testing guide
+- **PR #16688**: fix(merge-queue): keep broker-required merges off private clones
+- **Issue #16696** (closed): Self-release calibration aborts a repository report on confidence recorded in prose
+- **PR #16700**: fix: keep self-release calibration usable with prose and incomplete records
+- **Issue #16594** (closed): Report the failure class on OpenCode runtime spans
+- **PR #16686**: fix: attribute OpenCode runtime failures to the terminating session
+- **Issue #16681** (closed): Hook-wiring fixtures inherit LOOM_PROJECT_ROOT and report six false failures
+- **PR #16684**: test: clear inherited LOOM_PROJECT_ROOT in hook-wiring suite
+- **PR #16667**: docs: record offline coverage and live runbook for Curator hand-back
+- **Issue #16598** (closed): Role telemetry: record the selected API pool account label on each role attempt
+- **PR #16660**: feat: record the selected API pool label on each role attempt
+- **Issue #13859** (closed): Replace 47 inline env-truthy copies in loom-daemon with env_flag::parse_truthy (follow-up to #13376)
+- **PR #16639**: refactor: route loom-daemon env-truthy flags through env_flag helper (#13859)
+- **Issue #16665** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #16626** (closed): config cache follow-ups: don't cache transient failures; inode/ctime stamps; reftable worktrees
+- **PR #16675**: fix(config): resolve cache skips failed inputs, sturdier stamps
+- **Issue #16287** (closed): defaults/scripts bash-3.2 sweep misses the pattern-suffix and single-char case modifiers (${x,,pat}, ${x^}, ${x,})
+- **PR #16646**: test: widen bash-3.2 sweep to pattern and single-char case modifiers
+- **Issue #16372** (closed): Document the loom:masker-failed guard deny in defaults/docs/guard-hooks.md
+- **PR #16663**: docs: document the loom:masker-failed guard deny in the hook catalog
+- **PR #16668**: test(guards): pin awk regex literals against a bare / inside a bracket expression
+- **Issue #15113** (closed): Builder subagents write a different co-author trailer than the dispatching session's attribution line
+- **PR #16678**: fix(sweep): pass worker co-author trailers to attended Builders and Doctors
+- **Issue #16636** (closed): Remove superseded cached-listing wrappers (list_issues_cached, list_issues_cached_persistent, forge_cached_list::build_output_via)
+- **PR #16674**: refactor: remove superseded cached-listing wrappers
+- **Issue #16620** (closed): Prompt rewrite: non-blocking Judge notes left open across six roles
+- **PR #16642**: fix(roles): scope sweep operations and report incomplete hand-backs
+- **PR #16615**: feat: add allocator-probe and /proc memory attribution for the Linux daemon (#16591)
+- **Issue #16664** (closed): test-resync-installed-linked-dirs.sh fails on macOS: GNU find -printf empties snapshot() (host tree is empty; byte-identical checks vacuous)
+- **PR #16673**: test: make resync linked-dirs snapshot() portable to BSD find
+- **Issue #16661** (closed): Stop the linked install-scope cases when fixture allocation fails
+- **PR #16669**: fix: stop install-scope linked cases when fixture allocation fails
+- **Issue #16599** (closed): Carry terminal OpenCode request limits through step completion and release
+- **PR #16628**: fix(daemon): carry a terminal OpenCode rate limit to step completion
+- **Issue #16631** (closed): test harness: spawned test daemon inherits the sweep's LOOM_PID_FILE and refuses to start on fleet workers
+- **PR #16650**: fix: isolate LOOM_PID_FILE inside test daemon fixture
+- **Issue #13071** (closed): Peer claims: move machine coordination off rendered room messages (custom event type / state events)
+- **Issue #16621** (closed): Doctor PR lease expires when REST quota runs out mid-run, so hand-back is never recorded
+- **PR #16662**: fix(doctor): gate the completion write on its own lease fence in step 11
+- **Issue #14292** (closed): test flake: test-docs-guide-lock.sh Test 4 (#5573 race) fails on Shell Test Suites (hermetic, 2/2) — two concurrent acquires both win
+- **PR #16656**: fix(docs-guide-lock): route the lock mkdir through lib/atomic-mkdir.sh (#14292)
+- **Issue #15568** (closed): Remove three remaining senderless terminal IPC requests (GetTerminalOutput, GetTerminalActivity, GetCurrentCommit) and their unreachable output-scraping chain (~2,800 LOC)
+- **PR #16619**: refactor: retire three senderless terminal IPC requests
+- **Issue #12395** (closed): Commit sanitized OpenCode Z.ai exhaustion and rate-limit capture fixtures under docs/experiments/
+- **PR #16654**: docs: add OpenCode Z.ai exhaustion and rate-limit capture fixtures
+- **Issue #16474** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 1)
+- **Issue #16614** (closed): Stale loom:curating claims are never released when their only trusted Curator lease record predates the claim's labeled event (13 fleet items, incl. 2AMLogic/gf180-pll#753)
+- **PR #16659**: fix: release stale loom:curating claims held by a dead pre-label lease
+- **PR #16657**: test: gate install_compat_harness ETXTBSY wait test to Linux
+- **PR #16649**: fix(guide): route reason-only conflicting PR parks to Doctor
+- **Issue #16554** (closed): Consolidate duplicate weekly-point calibration engine (activity/weekly_point_calibration.rs) onto limit_calibration
+- **PR #16627**: refactor: consolidate the weekly-point calibration engine onto limit_calibration
+- **Issue #16382** (closed): jq reserved-word --arg guard only scans *.sh, missing inline jq in workflow YAML
+- **PR #16386**: fix: extend jq reserved-word guard to YAML and rename ci-daily's $label
+- **Issue #16513** (closed): Drop unused Tauri dialog and filesystem JS clients from the desktop starter
+- **PR #16548**: chore: drop unused Tauri dialog/fs JS clients from desktop starter
+- **Issue #16551** (closed): Curator enrichment stales a recorded operator resolution while the decision block is still in the body
+- **PR #16586**: fix: keep Curator enrichment in comments for approved decision blocks
+- **Issue #15458** (closed): scratch-root reaper: Linux process gate is inconclusive for any PID the daemon user cannot readlink, so the pass previews nothing on a Linux worker
+- **PR #16612**: test: pin EACCES cwd as inconclusive; document empty Linux preview
+- **Issue #16373** (closed): Guard hooks now depend on POSIX-undefined empty-FS split(); fail closed if the host awk lacks it
+- **Issue #16298** (closed): draw_claude_seat resolves --model from the process env, not the child env it reads everything else from
+- **Issue #16346** (closed): ci: read the three-way Rust Unit Tests partition's after-numbers from live CI runs (#16314 follow-up)
+- **Issue #16640** (closed): test flake: Build loom-worker base image times out on slow apt mirror (CI)
+- **PR #16645**: fix(daemon): use jemalloc as the global allocator on Linux (#16587)
+- **PR #16479**: fix: override ws to ^8.23.0 in webapp quickstart to clear npm audit
+- **Issue #16641** (closed): main red: workspace_resync_waiver.rs:1156 missing meta_admitted (semantic conflict #16383 x #16369)
+- **PR #16644**: test: add missing meta_admitted to symlinked-role Eligible verdict (main red)
 - **Issue #16475** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **PR #16489**: fix: port the primary-checkout guard and four suites to BSD userland
 - **Issue #16146** (closed): defaults/scripts: three live ${var,,} expansions are bash-4-only, violating the bash 3.2 target (#7749)

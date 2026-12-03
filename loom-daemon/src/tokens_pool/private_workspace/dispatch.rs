@@ -147,17 +147,14 @@ enum SeatPolicy<'a> {
     /// Containment admission (#8787): every eligible seat is tried at most
     /// once, and a candidate only wins when a containment proof can be taken
     /// for it — the winning lease, proof and launch stay bound to one seat.
-    Contained {
-        role: &'a str,
-    },
+    Contained { role: &'a str },
     /// Launch through the admitted runtime's own preparation: a busy seat is
     /// passed over for the next eligible one, with no containment requirement
     /// of its own.
-    Existing {
-        role: Option<&'a str>,
-    },
+    Existing { role: Option<&'a str> },
     Idle {
         role: &'a str,
+        host_only: Option<&'a str>,
     },
     /// The one account a caller resolved by name and must launch on: never
     /// walks, so a busy named seat refuses with its own reason instead of
@@ -335,6 +332,7 @@ impl Selection {
 
     /// Reserve a seat for a host-admitted read-only launch. Try each eligible
     /// seat at most once, and keep the successful lease through the spawn.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_idle(
         root: &Path,
         model: Option<&str>,
@@ -343,17 +341,26 @@ impl Selection {
         owner: &str,
         role: &str,
         need: ForgeNeed,
+        host_only: Option<&str>,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(
+        let selection = Self::prepare_with(
             root,
             "codex",
             model,
             kind,
             issue,
             owner,
-            SeatPolicy::Idle { role },
+            SeatPolicy::Idle { role, host_only },
             need,
-        )
+        )?;
+        // A launch without a selection can draw again in worker_spawn. Only
+        // leave that choice open when the inventory has no private seats.
+        if let (None, Some(why)) = (&selection, host_only) {
+            if uses_private(root)? {
+                bail!("{why}");
+            }
+        }
+        Ok(selection)
     }
 
     /// Prepare a selection for containment admission (#8787, #14578): the
@@ -421,13 +428,17 @@ impl Selection {
             export::check_failover(root, issue, "skip-resolution")?;
             return Ok(None);
         }
+        let host_only = match policy {
+            SeatPolicy::Idle { host_only, .. } => host_only,
+            _ => None,
+        };
         let pinned = std::env::var_os("LOOM_CODEX_HOME")
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()));
         if runtime == "codex" {
             if let Some(profile) = &pinned {
                 let profile = PathBuf::from(profile).canonicalize()?;
-                if !state_dir(&profile)?.join("workspace.json").exists() {
+                if host_only.is_none() && !state_dir(&profile)?.join("workspace.json").exists() {
                     export::check_failover(root, issue, "legacy-explicit-profile")?;
                     return Ok(None);
                 }
@@ -454,11 +465,11 @@ impl Selection {
                 }
             }
             let mut selection =
-                Self::prepare_profile(root, name, profile, kind, issue, owner, need)?;
+                Self::prepare_profile(root, name, profile, kind, issue, owner, need, host_only)?;
             match policy {
                 // A guarded read-only reservation must already prove
                 // containment for its own seat (#14481).
-                SeatPolicy::Idle { role }
+                SeatPolicy::Idle { role, .. }
                     if codex_guard::guarded(role) && selection.lease().is_some() =>
                 {
                     selection.contain(root)?;
@@ -516,7 +527,7 @@ impl Selection {
                 return prepare(config.account.clone(), config.profile.clone()).map(Some);
             }
             SeatPolicy::Existing { role } => role,
-            SeatPolicy::Idle { role } | SeatPolicy::Contained { role } => Some(role),
+            SeatPolicy::Idle { role, .. } | SeatPolicy::Contained { role } => Some(role),
         };
 
         let logical = logical_repository(root);
@@ -536,6 +547,9 @@ impl Selection {
                 if matches!(route, RepositoryRoute::Host) {
                     host_mode.set(host_mode.get() + 1);
                 }
+                if host_only.is_some() && !matches!(route, RepositoryRoute::Host) {
+                    return false;
+                }
                 let eligible = route.serves(contained);
                 if eligible != Some(false) {
                     routing_miss.set(false);
@@ -549,6 +563,11 @@ impl Selection {
                     // own diagnosis on every policy. It is judged from the
                     // selector's snapshot, before health/model filtering, and
                     // can only hold while nothing has been tried yet.
+                    if let Some(why) = host_only {
+                        if passed_over.is_empty() {
+                            bail!("{why}");
+                        }
+                    }
                     if contained && tried.is_empty() && (logical.is_none() || routing_miss.get()) {
                         return Err(
                             error.context(contained_refusal(logical.as_deref(), host_mode.get()))
@@ -613,6 +632,7 @@ impl Selection {
         issue: Option<u64>,
         owner: &str,
         need: ForgeNeed,
+        host_only: Option<&str>,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -624,6 +644,11 @@ impl Selection {
         if !dir.join("workspace.json").exists() {
             export::check_failover(root, issue, &selection.name)?;
             return Ok(selection);
+        }
+        // Recheck at preparation, including for an explicit profile pin
+        // that did not go through the inventory filter.
+        if let Some(why) = host_only {
+            bail!("{why}");
         }
         adapter::check(Some(&selection.profile))?;
         let (config, resolved_dir) = lifecycle::resolve(root, &selection.name)?;
