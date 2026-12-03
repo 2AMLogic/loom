@@ -519,18 +519,34 @@ jobs:
     name: Rust Unit Tests (${{ matrix.partition }}/${{ strategy.job-total }})
     needs: changes
     if: always() && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.backend == 'true')
-    # Partitioned five ways (#9065, widened from three by #12012). Running the
-    # suite one-process-each is CPU-bound on a 4-vCPU runner: 222s of the job's
-    # 402s was test execution alone, on the critical path of every backend PR.
-    # `--partition count:k/N` is deterministic, so every test runs in exactly
-    # one leg: the legs' "N tests run" lines sum to the unpartitioned total. Each leg compiles
-    # for itself rather than sharing a nextest archive: 73 debug test binaries
-    # are several GB to hand between jobs, and a local build is the dumber of
-    # the two mechanisms (ci-principles.md rule 1).
+    # Partitioned three ways (#9065; widened to five by #12012 for PR wall
+    # time, narrowed back by #16314 for runner-minutes). Running the suite
+    # one-process-each is CPU-bound on a 4-vCPU runner, and each leg compiles
+    # the whole workspace for itself: 304-508s of a 519-820s leg across seven
+    # green `main` push runs on 2026-12-01, i.e. 32-38 of the matrix's 53-61
+    # runner-minutes per run. Compiling costs a leg about twice its test
+    # execution (163-299s at five legs), so the fourth and fifth legs bought
+    # about 2.5 minutes of PR wall time for about 14 runner-minutes per run.
+    # A shared build was measured the same day (scratch run 46704173222) and
+    # rejected: the `cargo nextest archive` of the 180 test binaries is
+    # 2,041,703,111 bytes compressed and 11.69 GB extracted, costing about 35s
+    # to archive, 16s to upload, 24-50s per leg to download and 38-58s per
+    # `--archive-file` invocation to extract, so it wins no wall time over
+    # three legs. It is not a drop-in either: tests bake
+    # `env!("CARGO_BIN_EXE_loom-daemon")` at compile time
+    # (loom-daemon/tests/common/mod.rs), so each of three legs measured
+    # failed 105-152 tests, 87% of them `NotFound` on that binary, and none
+    # wrote target/nextest/ci/junit.xml. A local build stays the dumber of the
+    # two mechanisms (ci-principles.md rule 1).
+    # `--partition count:k/N` is deterministic -- within each binary, the
+    # tests sorted by name go round-robin to the N legs -- so every test runs
+    # in exactly one leg: the legs' "N tests run" lines sum to the
+    # unpartitioned total. The split is by count, not duration: the heaviest
+    # third carries about 1.3x the summed test time of the lightest.
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4, 5]
+        partition: [1, 2, 3]
         # The denominator is `strategy.job-total`, never a literal: editing
         # this list alone cannot silently drop a slice (a gap such as [1, 3]
         # yields an out-of-range k/N, which fails loudly).
@@ -591,7 +607,9 @@ jobs:
         id: run-tests
         # Includes merge_group_ci::workflow_identity_tests: native regression
         # coverage for this repo's cache/release identity guards (#14158).
-        # Healthy discovery plus execution is about 80s per leg (#11121).
+        # Healthy discovery plus execution was 163-299s per leg at five legs
+        # (seven `main` push runs, 2026-12-01) and projects to roughly
+        # 320-440s at three (#16314); the cap below is unchanged.
         timeout-minutes: 10
         run: cargo nextest run --workspace --features loom-daemon/otlp --profile ci --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
       # Evidence for the next stall, captured before the runner tears down.
