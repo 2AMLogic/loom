@@ -24,8 +24,7 @@ use serde_json::Value;
 
 use crate::forge_cmd::ForgeType;
 
-/// How long a root's forge stands before it is detected again, the window
-/// [`crate::forge_host::CACHE_TTL`] gives its host.
+/// How long a root's forge stands before it is detected again.
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Rows the planner's listing reads ask a page for: GitHub's `per_page`.

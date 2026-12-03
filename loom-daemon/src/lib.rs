@@ -149,6 +149,8 @@ pub mod agent_skills;
 pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
+/// Process-memory attribution from `/proc` (#16591).
+pub mod allocator;
 pub mod api_keys_pool;
 pub mod auto_update;
 pub mod autonomy_marker;
@@ -237,7 +239,6 @@ pub mod forge_disable_auto_merge;
 pub(crate) mod forge_etag_store;
 pub mod forge_gateway;
 pub(crate) mod forge_gitea_view;
-pub mod forge_host;
 pub mod forge_identity;
 pub mod forge_inventory;
 pub mod forge_listing;
@@ -246,7 +247,6 @@ pub mod forge_merge_config;
 pub mod forge_merge_method;
 pub mod forge_merge_queue;
 pub mod forge_mirror;
-pub mod forge_parser;
 pub mod forge_pr_congestion;
 pub(crate) mod forge_pr_diff;
 pub mod forge_pr_stack;

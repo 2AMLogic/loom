@@ -1,4 +1,3 @@
-use crate::activity::ActivityEntry;
 use crate::errors::DaemonError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,20 +40,8 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    GetTerminalOutput {
-        id: TerminalId,
-        start_byte: Option<usize>,
-    },
     CheckSessionHealth {
         id: TerminalId,
-    },
-    GetTerminalActivity {
-        id: TerminalId,
-        limit: usize,
-    },
-    /// Get the current git commit hash for a directory
-    GetCurrentCommit {
-        working_dir: String,
     },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
@@ -546,10 +533,6 @@ pub enum Response {
     TerminalList {
         terminals: Vec<TerminalInfo>,
     },
-    TerminalOutput {
-        output: String,
-        byte_count: usize,
-    },
     /// Response from `SendInput` with tracking info for git changes
     InputSent {
         input_id: i64,
@@ -557,13 +540,6 @@ pub enum Response {
     },
     SessionHealth {
         has_session: bool,
-    },
-    TerminalActivity {
-        entries: Vec<ActivityEntry>,
-    },
-    /// Response with current git commit hash
-    CurrentCommit {
-        commit: Option<String>,
     },
     Success,
     // ========================================================================

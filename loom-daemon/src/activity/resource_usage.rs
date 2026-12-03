@@ -1,28 +1,24 @@
-//! Resource usage parsing and cost calculation.
+//! Resource usage records and cost calculation.
 //!
 //! This module provides functionality for:
-//! - Parsing token usage from Claude Code terminal output
+//! - The `ResourceUsage` record written to the `resource_usage` table
 //! - Calculating costs based on model pricing
-//! - Creating `ResourceUsage` records
 //!
 //! # Usage
 //!
 //! ```ignore
-//! use loom_daemon::activity::resource_usage::{parse_resource_usage, ModelPricing};
+//! use loom_daemon::activity::resource_usage::ModelPricing;
 //!
-//! let output = "Tokens: 1,234 in / 567 out\nModel: claude-3-5-sonnet";
-//! if let Some(usage) = parse_resource_usage(output, Some(1500)) {
-//!     println!("Cost: ${:.4}", usage.cost_usd);
-//! }
+//! let pricing = ModelPricing::for_model("claude-3-5-sonnet");
+//! let cost = pricing.calculate_cost(1_234, 567, None, None);
+//! println!("Cost: ${cost:.4}");
 //! ```
 
 use chrono::{DateTime, Utc};
-use regex::Regex;
-use std::sync::LazyLock;
 
 use super::pricing_card::{self, PricingCard};
 
-/// Parsed resource usage data from terminal output
+/// One recorded turn's token usage and cost
 #[derive(Debug, Clone, Default)]
 pub struct ResourceUsage {
     pub input_id: Option<i64>,
@@ -757,187 +753,10 @@ pub fn detect_provider(model: &str) -> &'static str {
     }
 }
 
-// Regex patterns for parsing Claude Code output
-// These are compiled once and reused
-// Note: expect() is appropriate here since these are compile-time constant patterns
-
-/// Pattern: "Total tokens: 1,234 in / 567 out"
-#[allow(clippy::expect_used)]
-static TOKEN_PATTERN_SLASH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:total\s+)?tokens?:\s*([\d,]+)\s*(?:in|input)\s*/\s*([\d,]+)\s*(?:out|output)",
-    )
-    .expect("Invalid regex")
-});
-
-/// Pattern: "Input: 1,234 tokens, Output: 567 tokens"
-#[allow(clippy::expect_used)]
-static TOKEN_PATTERN_LABELED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)input:\s*([\d,]+)\s*tokens?.*?output:\s*([\d,]+)\s*tokens?")
-        .expect("Invalid regex")
-});
-
-/// Pattern: "Cache read: 1,234 tokens" or `cache_read_input_tokens`: 1234
-#[allow(clippy::expect_used)]
-static CACHE_READ_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Match both "cache read: 200 tokens" and "cache_read_input_tokens: 200"
-    Regex::new(r"(?i)cache[_\s]*read[_\s]*(?:input[_\s]*)?(?:tokens?)?[:\s]*([\d,]+)")
-        .expect("Invalid regex")
-});
-
-/// Pattern: "Cache write: 1,234 tokens" or `cache_creation_input_tokens`: 1234
-#[allow(clippy::expect_used)]
-static CACHE_WRITE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // Match both "cache write: 50 tokens" and "cache_creation_input_tokens: 50"
-    Regex::new(r"(?i)cache[_\s]*(?:write|creation)[_\s]*(?:input[_\s]*)?(?:tokens?)?[:\s]*([\d,]+)")
-        .expect("Invalid regex")
-});
-
-/// Pattern: Model name detection - "Model: claude-3-5-sonnet" or "using claude-sonnet-4"
-#[allow(clippy::expect_used)]
-static MODEL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:model[:\s]+|using\s+)(claude[a-z0-9-]+|gpt-[a-z0-9.-]+|o1[a-z0-9-]*|gemini[a-z0-9-]*)")
-        .expect("Invalid regex")
-});
-
-/// Pattern for extracting duration: "Duration: 5.2s" or "took 5200ms"
-#[allow(clippy::expect_used)]
-static DURATION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:duration|took|time)[:\s]*([\d.]+)\s*(ms|s|seconds?|milliseconds?)")
-        .expect("Invalid regex")
-});
-
-/// Parse a number that may contain commas
-fn parse_token_count(s: &str) -> Option<i64> {
-    s.replace(',', "").parse().ok()
-}
-
-/// Parse resource usage from terminal output
-///
-/// Attempts to extract token usage, model information, and timing from
-/// Claude Code or similar AI tool output.
-pub fn parse_resource_usage(output: &str, duration_ms: Option<i64>) -> Option<ResourceUsage> {
-    // Try to extract input/output tokens
-    let (tokens_input, tokens_output) = extract_tokens(output)?;
-
-    // Extract cache tokens (optional)
-    let tokens_cache_read = CACHE_READ_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .and_then(|m| parse_token_count(m.as_str()));
-
-    let tokens_cache_write = CACHE_WRITE_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .and_then(|m| parse_token_count(m.as_str()));
-
-    // Extract model name. When the output carries none, fall back to the
-    // current default tier rather than to a retired generation: before #8060
-    // this named `claude-sonnet-4`, so every model-less record was costed at a
-    // superseded rate forever.
-    let model = MODEL_PATTERN
-        .captures(output)
-        .and_then(|c| c.get(1))
-        .map_or_else(|| "claude-sonnet-5".to_string(), |m| m.as_str().to_string());
-
-    // Extract or use provided duration
-    let duration = duration_ms.or_else(|| extract_duration(output));
-
-    // Determine provider
-    let provider = detect_provider(&model).to_string();
-
-    // Calculate cost
-    let pricing = ModelPricing::for_model(&model);
-    let cost_usd =
-        pricing.calculate_cost(tokens_input, tokens_output, tokens_cache_read, tokens_cache_write);
-
-    Some(ResourceUsage {
-        input_id: None,
-        model,
-        tokens_input,
-        tokens_output,
-        tokens_cache_read,
-        tokens_cache_write,
-        cost_usd,
-        duration_ms: duration,
-        provider,
-        timestamp: Utc::now(),
-    })
-}
-
-/// Extract input and output token counts from text
-fn extract_tokens(text: &str) -> Option<(i64, i64)> {
-    // Try "X in / Y out" pattern first
-    if let Some(caps) = TOKEN_PATTERN_SLASH.captures(text) {
-        let input = caps.get(1).and_then(|m| parse_token_count(m.as_str()))?;
-        let output = caps.get(2).and_then(|m| parse_token_count(m.as_str()))?;
-        return Some((input, output));
-    }
-
-    // Try "Input: X, Output: Y" pattern
-    if let Some(caps) = TOKEN_PATTERN_LABELED.captures(text) {
-        let input = caps.get(1).and_then(|m| parse_token_count(m.as_str()))?;
-        let output = caps.get(2).and_then(|m| parse_token_count(m.as_str()))?;
-        return Some((input, output));
-    }
-
-    None
-}
-
-/// Extract duration from text
-#[allow(clippy::cast_possible_truncation)]
-fn extract_duration(text: &str) -> Option<i64> {
-    let caps = DURATION_PATTERN.captures(text)?;
-    let value: f64 = caps.get(1)?.as_str().parse().ok()?;
-    let unit = caps.get(2)?.as_str().to_lowercase();
-
-    let ms = if unit.starts_with("ms") || unit.starts_with("milli") {
-        value as i64
-    } else {
-        // Assume seconds
-        (value * 1000.0) as i64
-    };
-
-    Some(ms)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_tokens_slash_format() {
-        let output = "Tokens: 1,234 in / 567 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1234);
-        assert_eq!(usage.tokens_output, 567);
-    }
-
-    #[test]
-    fn test_parse_tokens_labeled_format() {
-        let output = "Input: 1500 tokens, Output: 800 tokens";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1500);
-        assert_eq!(usage.tokens_output, 800);
-    }
-
-    #[test]
-    fn test_parse_cache_tokens() {
-        let output = "Tokens: 1000 in / 500 out\nCache read: 200 tokens\nCache write: 50 tokens";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.tokens_input, 1000);
-        assert_eq!(usage.tokens_output, 500);
-        assert_eq!(usage.tokens_cache_read, Some(200));
-        assert_eq!(usage.tokens_cache_write, Some(50));
-    }
-
-    #[test]
-    fn test_parse_model_name() {
-        let output = "Model: claude-3-5-sonnet\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.model, "claude-3-5-sonnet");
-    }
 
     #[test]
     fn test_detect_provider() {
@@ -1787,47 +1606,5 @@ mod tests {
                 "{id} must still price off the compiled fallback"
             );
         }
-    }
-
-    #[test]
-    fn test_parse_duration_seconds() {
-        let output = "Tokens: 1000 in / 500 out\nDuration: 5.2s";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.duration_ms, Some(5200));
-    }
-
-    #[test]
-    fn test_parse_duration_milliseconds() {
-        let output = "Tokens: 1000 in / 500 out\ntook 3500ms";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.duration_ms, Some(3500));
-    }
-
-    #[test]
-    fn test_provided_duration_overrides() {
-        let output = "Tokens: 1000 in / 500 out\nDuration: 5s";
-        let usage = parse_resource_usage(output, Some(1234)).unwrap();
-        assert_eq!(usage.duration_ms, Some(1234));
-    }
-
-    #[test]
-    fn test_no_tokens_returns_none() {
-        let output = "Some random output without token information";
-        assert!(parse_resource_usage(output, None).is_none());
-    }
-
-    #[test]
-    fn test_cost_calculation_included() {
-        let output = "Model: claude-3-5-sonnet\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert!(usage.cost_usd > 0.0);
-        assert!((usage.cost_usd - 0.0105).abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_provider_set_correctly() {
-        let output = "Model: claude-opus-4\nTokens: 1000 in / 500 out";
-        let usage = parse_resource_usage(output, None).unwrap();
-        assert_eq!(usage.provider, "anthropic");
     }
 }
