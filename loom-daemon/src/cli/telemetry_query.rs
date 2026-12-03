@@ -97,24 +97,34 @@ impl QueryArgs {
 
     /// Resolve the reader transport: a flag wins over `configured` (the
     /// environment, then configuration).
+    ///
+    /// A configured headers file is bound to the configured endpoint's
+    /// origin. A `--reader-url` naming a different origin (or one with no
+    /// configured endpoint to bind to) refuses to inherit it, so the
+    /// credential never follows a changed destination; an explicit
+    /// `--headers-file` is the caller's own choice of pairing.
     fn reader(&self, configured: EndpointConfig) -> Result<TelemetryReader> {
-        let endpoint = self
+        let flag_url = self
             .reader_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or(configured.endpoint)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no telemetry-reader: pass --reader-url, set TELEMETRY_READER_URL, or set \
-                     telemetry.signoz.endpoint"
-                )
-            })?;
+            .map(String::from);
+        let inherited = if self.headers_file.is_some() {
+            configured.headers_file.clone()
+        } else {
+            crate::signoz_read::bound_headers_file(flag_url.as_deref(), &configured)?
+        };
+        let endpoint = flag_url.or(configured.endpoint).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no telemetry-reader: pass --reader-url, set TELEMETRY_READER_URL, or set \
+                 telemetry.signoz.endpoint"
+            )
+        })?;
         Ok(TelemetryReader {
             endpoint,
             timeout: Duration::from_secs(self.timeout),
-            headers_file: self.headers_file.clone().or(configured.headers_file),
+            headers_file: self.headers_file.clone().or(inherited),
         })
     }
 

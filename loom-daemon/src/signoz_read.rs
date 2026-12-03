@@ -300,3 +300,43 @@ impl EndpointConfig {
 #[cfg(test)]
 #[path = "signoz_read_tests.rs"]
 mod tests;
+
+/// Whether two reader URLs share one origin (scheme, host, port). An
+/// unparseable or opaque URL never matches.
+#[must_use]
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// The configured headers file a command may send to its reader, given an
+/// optional `--reader-url` override.
+///
+/// The credential is bound to the configured endpoint's origin: a flag naming
+/// the same origin (or no flag) keeps it, while a different origin, or no
+/// configured endpoint to bind to, is refused rather than carrying the
+/// credential to a changed destination. With no configured headers file there
+/// is nothing to withhold.
+///
+/// # Errors
+///
+/// The override is a different origin from the configured reader and a
+/// headers file is configured.
+pub fn bound_headers_file(
+    flag_url: Option<&str>,
+    configured: &EndpointConfig,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(headers) = &configured.headers_file else {
+        return Ok(None);
+    };
+    match (flag_url, &configured.endpoint) {
+        (None, _) => Ok(Some(headers.clone())),
+        (Some(flag), Some(bound)) if same_origin(flag, bound) => Ok(Some(headers.clone())),
+        _ => anyhow::bail!(
+            "--reader-url is a different origin from the configured reader, so the configured \
+             headers file is not sent to it; the credential is bound to the configured reader"
+        ),
+    }
+}

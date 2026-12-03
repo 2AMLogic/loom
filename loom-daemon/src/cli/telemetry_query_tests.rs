@@ -247,3 +247,56 @@ fn a_reader_error_status_is_a_failure_with_its_answer() {
     assert!(err.contains("403") && err.contains("unknown_caller"), "{err}");
     server.join().unwrap();
 }
+
+#[test]
+fn the_configured_headers_file_is_bound_to_the_configured_origin() {
+    let configured = EndpointConfig {
+        endpoint: Some("https://configured.internal:14341".into()),
+        headers_file: Some(PathBuf::from("/configured/headers")),
+        ignored: Vec::new(),
+    };
+    let with_url = |url: &str| QueryArgs {
+        reader_url: Some(url.into()),
+        ..args()
+    };
+    // A different host, port or scheme withholds the credential: an error,
+    // never an unauthenticated or credentialed request elsewhere.
+    for other in [
+        "https://other.example:14341",
+        "https://configured.internal:9",
+        "http://configured.internal:14341",
+    ] {
+        let err = with_url(other)
+            .reader(configured.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("different origin"), "{other}: {err}");
+    }
+    // The same origin keeps it, as does an explicit --headers-file.
+    let reader = with_url(" https://configured.internal:14341 ")
+        .reader(configured.clone())
+        .unwrap();
+    assert_eq!(reader.headers_file.as_deref(), Some(Path::new("/configured/headers")));
+    let reader = QueryArgs {
+        headers_file: Some(PathBuf::from("/flag/headers")),
+        ..with_url("https://other.example:14341")
+    }
+    .reader(configured.clone())
+    .unwrap();
+    assert_eq!(reader.headers_file.as_deref(), Some(Path::new("/flag/headers")));
+    // No configured endpoint to bind to: the inherited file is refused too.
+    let headers_only = EndpointConfig {
+        endpoint: None,
+        ..configured
+    };
+    assert!(with_url("https://other.example")
+        .reader(headers_only)
+        .is_err());
+    // With no configured headers file there is nothing to withhold.
+    let none = EndpointConfig::default();
+    assert!(with_url("https://other.example")
+        .reader(none)
+        .unwrap()
+        .headers_file
+        .is_none());
+}
