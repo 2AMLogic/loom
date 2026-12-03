@@ -626,9 +626,9 @@ pub(crate) async fn run_daemon() -> Result<()> {
     //
     // Best-effort and never fatal — see `startup_adoption`'s module docs.
     {
-        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_default()
-            .unwrap_or_default()
-            .effective_roots(&sweep_workspace);
+        let roots = loom_daemon::workspace_registry::WorkspaceRegistry::load_effective_roots(
+            &sweep_workspace,
+        );
         let _ = loom_daemon::startup_adoption::seed_capacity_from_journal(&workspace_pool, &roots);
     }
 

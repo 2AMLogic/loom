@@ -266,9 +266,7 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
     if checkout.join(".loom").is_dir() && checkout_origin.is_some_and(|o| eq(o, repo)) {
         return true;
     }
-    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    registry
-        .effective_roots(checkout)
+    crate::workspace_registry::WorkspaceRegistry::load_effective_roots(checkout)
         .iter()
         .filter_map(|r| origin_of(r))
         .any(|o| eq(&o, repo))
