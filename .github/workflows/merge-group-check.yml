@@ -1,110 +1,52 @@
 name: Merge-queue group check
 
-# Posts the `loom/merge-authorization` commit status on a merge-group commit
-# (Phase C of #9978; #12323). Install it only in a repo whose default branch has
-# a merge queue and `champion.mergeMode: queue`. See defaults/optional/README.md.
+# INSTALLED for the merge-queue pilot (#14159), retired as a publisher (#16590).
+# This copy is the authority-free replacement for the one that ran
+# `forge merge-queue group-check` here with `statuses: write`: it publishes
+# nothing and holds no write permission. `loom/merge-authorization` is posted
+# by the queue-mode daemon's trusted writer, outside Actions, and the ruleset
+# accepts it only from that GitHub App's integration ID
+# (docs/merge-queue-pilot/desired-state.json).
 #
-# INSTALLED DORMANT for the merge-queue pilot (#14159): `merge_group` only fires
-# on a queue-enabled branch, and the job gate below skips every `workflow_run`
-# that did not come from a same-repo merge-group CI run, so in direct mode the
-# job never runs. It is adapted from the template with `workflows: ["CI"]` (this
-# repo's ci.yml name) and a pinned LOOM_VERSION (checksum-verified, not
-# signature-verified: the pin is the protection).
+# Why Actions must not publish it: for `merge_group`, GitHub runs the workflow
+# file from the merge-group commit, so a queued PR can edit this workflow and
+# post `loom/merge-authorization: success` for its own group without a grant.
+# Reading `.loom/` from the protected base branch fixes only the policy input;
+# it does not change who may write the status. Moving the write to
+# `workflow_run` does not either, while the rule lists the context by name
+# alone.
 #
-# Trust boundary: the job-level `if:` is what keeps untrusted code away from the
-# `statuses: write` token, NOT the `branches:` filter. A `workflow_run` runs in
-# base-repo, default-branch context, and its `branches:` filter matches the
-# triggering run's head branch, which a fork PR author names freely (a fork
-# branch `gh-readonly-queue/x` passes it). The job names that run's head as the
-# commit to judge, so a fork head must never reach it. `group-check` reads
-# `.loom/config.json` (including any `forge.mergeQueue.statusCommand`) from
-# protected `main`, not from the commit it is judging. The gate accepts a
-# `workflow_run` only when the CI run it reacts to was itself a `merge_group`
-# run of this repository (merge groups exist only in the base repo). Anything
-# else is skipped and posts nothing, which authorizes nothing (fail-closed).
+# Protocol (defaults/docs/merge-queue-authorization.md):
 #
-# This job must NOT wait for CI. `checks_requested` posts `pending` while the
-# required checks run, and the `workflow_run` trigger below posts the final status
-# when CI completes, so no runner is held for the length of your checks.
-# Migrating a copy that has a wait/poll step: delete the step, add the
-# `workflow_run` trigger with `workflows:` set to your CI workflow's name, and keep
-# the `concurrency` group. A missing, pending, failed or cancelled required check
-# still yields no authorization (fail-closed).
+# - Policy: the daemon reads `.loom/config.json` from its protected base
+#   checkout, never from the merge-group commit.
+# - Verdict: a live grant for every PR head in the group, with the required CI
+#   green. A missing or revoked grant, an unreadable queue, or a writer that
+#   cannot post leaves the group unauthorized.
+# - Status: posted on the merge-group head SHA by the writer App configured for
+#   the owner. Bind the context to that App in the ruleset
+#   (`required_status_checks[].integration_id`). `loom-daemon merge-group-ci
+#   eligibility` fails while the context is unbound, is bound to another App,
+#   or a workflow still publishes it from Actions.
+# - CI: the test verdict is the separate `CI Result` check run from ci.yml's
+#   `merge_group` run. Keep both contexts required.
 
 on:
-  merge_group:
-    types: [checks_requested]
-  # Re-run when CI finishes: `checks_requested` fires while merge-group CI is still
-  # running, so the first run posts `pending` and nothing else would re-evaluate it.
-  # Replace "CI" with the name of the workflow that runs your required checks.
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-    branches: ['gh-readonly-queue/**']
+  workflow_dispatch:
 
-# `group-check` reads the merge queue and PRs (pull-requests), the CI check-runs on
-# the group commit (checks), and posts the status (statuses).
-permissions:
-  statuses: write
-  pull-requests: read
-  checks: read
-  contents: read
-
-# One run per group head; never cancel a distinct commit's run.
-concurrency:
-  group: merge-group-check-${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
+# No `statuses: write`: nothing in this workflow can publish the required
+# status.
+permissions: {}
 
 jobs:
   group-check:
-    name: Merge authorization
-    # Security gate (see "Trust boundary" above): never relax to the branch filter.
-    if: >-
-      github.event_name == 'merge_group' ||
-      (github.event_name == 'workflow_run' &&
-      github.event.workflow_run.event == 'merge_group' &&
-      github.event.workflow_run.head_repository.full_name == github.repository)
+    name: Merge authorization (retired publisher)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 1
     steps:
-      # `group-check` refuses to post a status unless it runs inside a checkout
-      # that has `.loom/` and whose origin is this repository (write_scope, #9548).
-      # Sparse + depth 1 keeps it cheap. The configuration that decides the
-      # authorization (trusted commenters, any statusCommand) is read from
-      # protected `main`, never from the merge-group commit being judged: the
-      # group commit is named only as `--commit` below.
-      - name: Check out trusted .loom from main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/heads/main
-          sparse-checkout: .loom
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Install loom-daemon
-        env:
-          # Pinned (#14159); bump deliberately, version and checksum together.
-          # Must include `forge merge-queue group-check`. The checksum is
-          # recorded here, not read from the release it verifies.
-          LOOM_VERSION: v0.20.65
-          LOOM_SHA256: f2407f1989fedcab6b15d8ae61abe6834f85c9924e722a0e72b63a12e0dafacc
+      # Manual runs only, and they fail rather than authorize: the job holds
+      # no write permission.
+      - name: Retired as a publisher (#16590)
         run: |
-          set -euo pipefail
-          asset=loom-daemon-x86_64-unknown-linux-gnu
-          binary="$RUNNER_TEMP/loom-daemon"
-          curl --fail --silent --show-error --location --proto '=https' \
-            "https://github.com/2AMLogic/loom/releases/download/$LOOM_VERSION/$asset" \
-            --output "$binary"
-          printf '%s  %s\n' "$LOOM_SHA256" "$binary" | sha256sum --check -
-          chmod 0755 "$binary"
-
-      - name: Check merge-group authorization
-        env:
-          # The workflow token carries `statuses: write`, `pull-requests: read` and
-          # `checks: read` (above), which cover the queue, PR and check-run reads.
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          GROUP_SHA: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
-        run: |
-          "$RUNNER_TEMP/loom-daemon" forge merge-queue group-check \
-            --commit "$GROUP_SHA" --repo "$GH_REPO"
+          echo "::error::merge-group-check.yml no longer publishes loom/merge-authorization; the daemon's writer App does (#16590)" >&2
+          exit 1

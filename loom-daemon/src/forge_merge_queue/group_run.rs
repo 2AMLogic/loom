@@ -625,6 +625,24 @@ mod tests {
         assert_eq!(last(&f), StatusState::Failure);
     }
 
+    /// #16590: the verdict is a function of the grant store, the live group,
+    /// the required checks and the member facts. Nothing a queued PR edits
+    /// (its workflow, its `.loom/` config) is an input, so with green CI and
+    /// no grant for the exact group under review nothing is authorized.
+    #[test]
+    fn missing_grant_posts_failure_even_with_green_ci() {
+        let f = fake(Ok(vec![group()]), true);
+        let r =
+            run_group_check(&MemoryGrantStore::default(), &f, &ci(CheckState::Success), &good, GC);
+        assert!(matches!(r, RunOutcome::Posted(GroupConclusion::Failure(_))), "{r:?}");
+        assert_eq!(last(&f), StatusState::Failure);
+        assert!(!f
+            .posted
+            .borrow()
+            .iter()
+            .any(|(_, s)| *s == StatusState::Success));
+    }
+
     #[test]
     fn hold_added_after_grant_posts_failure() {
         let f = fake(Ok(vec![group()]), true);

@@ -268,28 +268,53 @@ fn group_check_without_a_workflow_run_trigger_needs_no_gate() {
 }
 
 #[test]
-fn shipped_group_check_template_pins_permissions_and_recheck_trigger() {
-    let template =
-        include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml");
-    // Uncommented lines only, so the explanatory comments cannot satisfy a pin.
-    let live: Vec<&str> = template
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
-        .collect();
-    for needed in [
-        "statuses: write",
-        "pull-requests: read",
-        "checks: read",
-        "contents: read",
-        "workflow_run:",
-        "types: [completed]",
-        "branches: ['gh-readonly-queue/**']",
-        // `.loom/` comes from the protected branch, not the commit being judged.
-        "ref: refs/heads/main",
-        "persist-credentials: false",
+fn shipped_group_check_workflows_hold_no_authority_to_publish() {
+    // Both shipped copies: the optional template and this repository's
+    // installed one. Uncommented lines only, so an explanatory comment cannot
+    // fail (or satisfy) a pin.
+    for (label, text) in [
+        (
+            "template",
+            include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml"),
+        ),
+        ("installed", include_str!("../../../.github/workflows/merge-group-check.yml")),
     ] {
-        assert!(live.contains(&needed), "template lost `{needed}`");
+        let live: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        let joined = live.join("\n");
+        for forbidden in [
+            "statuses: write",
+            "forge merge-queue group-check",
+            "statuses:",
+        ] {
+            assert!(!joined.contains(forbidden), "{label} copy still carries `{forbidden}`");
+        }
+        assert!(
+            live.contains(&"permissions: {}"),
+            "{label} copy must disable every workflow permission"
+        );
+        // No `merge_group` trigger: nothing runs for a group, so no check run
+        // named like the context appears beside the real status.
+        assert!(
+            !live.iter().any(|l| l.starts_with("merge_group:")),
+            "{label} copy must not trigger on merge_group"
+        );
+        let w = wf("merge-group-check.yml", text);
+        let perms = w.permissions.as_deref().unwrap_or_default();
+        assert!(
+            !perms.contains("statuses") && !perms.contains("write"),
+            "{label} copy: workflow permissions `{perms}`"
+        );
+        assert!(
+            w.jobs
+                .iter()
+                .all(|j| j.permissions.is_none() && w.trigger("merge_group").is_none()),
+            "{label} copy: a job-level permission or merge_group trigger is back"
+        );
+        assert!(super::authorization_status::producer(std::slice::from_ref(&w)).is_none());
     }
 }
 
@@ -484,6 +509,7 @@ fn org_facts(rules: Vec<Rule>) -> RepoFacts {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     }
 }
 
@@ -582,6 +608,7 @@ fn this_repository_shape_is_ineligible() {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     };
     let got = prereqs(&facts, &[]);
     assert!(got.contains(&Prereq::OwnerNotOrganization));
@@ -733,6 +760,39 @@ fn installation_permissions_fixture_decides_the_statuses_level() {
     assert_eq!(installation_statuses(&body, "11", None).as_deref(), Some("write"));
     assert_eq!(installation_statuses(&body, "99", None), None, "not listed: unknown");
     assert_eq!(installation_statuses(&json!({"message": "x"}), "42", None), None);
+}
+
+#[test]
+fn writer_app_id_follows_the_per_owner_writer_then_the_default() {
+    use super::eligibility::writer_app_id;
+    use crate::forge_identity::{from_config, Roster};
+    assert_eq!(writer_app_id(&Roster::default(), "acme"), None);
+    let key = "/tmp/none.pem";
+    let single = from_config(
+        &json!({"forge": {"githubApp": {"appId": "424242", "privateKeyPath": key}}}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&single, "acme").as_deref(), Some("424242"));
+    assert_eq!(
+        writer_app_id(&single, "ACME").as_deref(),
+        Some("424242"),
+        "owner is case-insensitive"
+    );
+    // `writers[]` entries write for the owners they list (#12446); every other
+    // owner keeps the default writer.
+    let per_owner = from_config(
+        &json!({"forge": {
+            "githubApp": {"appId": "424242", "privateKeyPath": key},
+            "identities": {"writers": [
+                {"appId": 99, "privateKeyPath": key, "owners": ["gizmo"]}
+            ]}
+        }}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&per_owner, "gizmo").as_deref(), Some("99"));
+    assert_eq!(writer_app_id(&per_owner, "acme").as_deref(), Some("424242"));
 }
 
 /// Static shape of the `changes` job's fail-open Detect Changes (#13969):

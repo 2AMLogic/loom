@@ -11,6 +11,12 @@
 //! Every prerequisite fails closed: a fact that could not be read is a named
 //! failure (`*_UNKNOWN`), never a pass, so an unreadable repository can never
 //! come out "eligible".
+//!
+//! When [`REQUIRED_CHECK_CONTEXT`] is required, the rules must bind it to the
+//! external writer App ([`Source`]): a `merge_group` workflow is the merge
+//! group's own file, so a queued PR can edit it, and a context listed by name
+//! alone is satisfied by a status from any source (#16590). No Actions job is
+//! asked to publish it; one that still does fails the prerequisite.
 
 use std::time::Duration;
 
@@ -70,6 +76,41 @@ pub struct RepoFacts {
     /// a refused `--dry-run` probe. Only set with `status_route`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_command_error: Option<String>,
+    /// The GitHub App ID of the external writer for the owner (`forge.githubApp`,
+    /// or the `forge.identities.writers[]` entry whose `owners` names it): the
+    /// identity the queue-mode daemon posts `loom/merge-authorization` as, so
+    /// the App the rules must bind that context to. `None` when no writer is
+    /// configured, the roster could not be read, or posts are routed through
+    /// `forge.mergeQueue.statusCommand` (the broker's own credential posts, and
+    /// nothing here declares its App); the binding is then unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_app_id: Option<String>,
+}
+
+/// Who may satisfy one required status-check context, per its rule entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Only this GitHub App's status or check run satisfies the rule
+    /// (`integration_id`).
+    App(u64),
+    /// The entry names no App, so GitHub accepts the context from any source.
+    Any,
+    /// The entry's `integration_id` is not an App ID: an unresolved
+    /// desired-state placeholder. It binds nothing.
+    Unresolved(String),
+}
+
+impl Source {
+    pub(super) fn of(entry: &Json) -> Self {
+        match entry.get("integration_id") {
+            None | Some(Json::Null) => Source::Any,
+            Some(Json::String(raw)) => Source::Unresolved(raw.clone()),
+            Some(v) => match v.as_u64() {
+                Some(id) => Source::App(id),
+                None => Source::Unresolved(v.to_string()),
+            },
+        }
+    }
 }
 
 /// [`RepoFacts::status_route`] when a status command is configured.
@@ -96,6 +137,18 @@ pub enum Prereq {
     /// `forge.mergeQueue.statusCommand` is set but malformed or refused its
     /// `--dry-run` probe, so the handoff could not post the head status.
     StatusCommandRefused,
+    /// The rules list `loom/merge-authorization` with no GitHub App (or an
+    /// unresolved placeholder), so a status from any source would satisfy it.
+    AuthorizationSourceUnbound,
+    /// The rules bind `loom/merge-authorization` to a GitHub App other than
+    /// the external writer, whose status could then never satisfy them.
+    AuthorizationSourceMismatch,
+    /// The App the `loom/merge-authorization` binding must name could not be
+    /// determined, so the binding cannot be checked.
+    AuthorizationSourceUnknown,
+    /// A workflow still publishes `loom/merge-authorization` from Actions.
+    /// Only the external writer may.
+    ActionsAuthorizationPublisher,
 }
 
 impl Prereq {
@@ -114,6 +167,10 @@ impl Prereq {
             Prereq::WorkflowNotQualified => "WORKFLOW_NOT_QUALIFIED",
             Prereq::WriterCannotPostStatuses => "WRITER_CANNOT_POST_STATUSES",
             Prereq::StatusCommandRefused => "STATUS_COMMAND_REFUSED",
+            Prereq::AuthorizationSourceUnbound => "AUTHORIZATION_SOURCE_UNBOUND",
+            Prereq::AuthorizationSourceMismatch => "AUTHORIZATION_SOURCE_MISMATCH",
+            Prereq::AuthorizationSourceUnknown => "AUTHORIZATION_SOURCE_UNKNOWN",
+            Prereq::ActionsAuthorizationPublisher => "ACTIONS_AUTHORIZATION_PUBLISHER",
         }
     }
 }
@@ -130,9 +187,10 @@ pub struct Eligibility {
     pub facts: RepoFacts,
     /// Required status-check contexts from the branch's rules.
     pub required_checks: Vec<String>,
-    /// Native commit-status publisher when the authorization context is required.
+    /// The GitHub App the rules bind `loom/merge-authorization` to, when that
+    /// context is required and every entry for it names the external writer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub authorization_workflow: Option<String>,
+    pub authorization_source: Option<u64>,
     /// The `merge_queue` rule's parameters, when one is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<Json>,
@@ -140,19 +198,91 @@ pub struct Eligibility {
     pub audit: AuditReport,
 }
 
-fn required_contexts(rules: &[Rule]) -> Vec<String> {
-    let mut out: Vec<String> = rules
+/// Every `required_status_checks` entry of `rules` as `(context, source)`.
+fn required_sources(rules: &[Rule]) -> Vec<(String, Source)> {
+    rules
         .iter()
         .filter(|r| r.kind == "required_status_checks")
         .filter_map(|r| r.parameters.as_ref())
         .filter_map(|p| p.get("required_status_checks").and_then(Json::as_array))
         .flatten()
-        .filter_map(|c| c.get("context").and_then(Json::as_str))
-        .map(str::to_string)
+        .filter_map(|entry| {
+            entry
+                .get("context")
+                .and_then(Json::as_str)
+                .map(|context| (context.to_string(), Source::of(entry)))
+        })
+        .collect()
+}
+
+fn required_contexts(rules: &[Rule]) -> Vec<String> {
+    let mut out: Vec<String> = required_sources(rules)
+        .into_iter()
+        .map(|(c, _)| c)
         .collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// The GitHub App the rules bind [`REQUIRED_CHECK_CONTEXT`] to, when that is
+/// the external writer (`writer_app_id`). Pure.
+///
+/// Every entry for the context must name the writer. One with no App accepts
+/// a status from any source, and one bound to another App can never be
+/// satisfied by the writer, so either leaves the queue unenforced or stalled.
+///
+/// # Errors
+///
+/// The first entry that does not name the writer, as a named prerequisite
+/// with its remedy.
+fn authorization_binding(
+    sources: &[(String, Source)],
+    writer_app_id: Option<&str>,
+) -> Result<u64, (Prereq, String)> {
+    let context = REQUIRED_CHECK_CONTEXT;
+    let writer = writer_app_id.and_then(|id| id.parse::<u64>().ok());
+    let mut bound = None;
+    for (entry, source) in sources {
+        if entry != context {
+            continue;
+        }
+        match (source, writer) {
+            (Source::App(id), Some(writer)) if *id == writer => bound = Some(*id),
+            (Source::App(id), Some(writer)) => {
+                return Err((
+                    Prereq::AuthorizationSourceMismatch,
+                    format!("required commit status `{context}` is bound to GitHub App {id}, but the external writer configured for this owner is App {writer}, so a status the writer posts can never satisfy it (bind the context to App {writer})"),
+                ));
+            }
+            (Source::App(_), None) => {
+                return Err((
+                    Prereq::AuthorizationSourceUnknown,
+                    format!("required commit status `{context}` is bound to a GitHub App, but the external writer's App ID could not be determined (no writer App is configured for this owner, or posts go through `forge.mergeQueue.statusCommand`, whose credential is not declared here); record it as `writer_app_id` in a `--facts` file to check the binding"),
+                ));
+            }
+            (Source::Unresolved(raw), _) => {
+                return Err((
+                    Prereq::AuthorizationSourceUnbound,
+                    format!("required commit status `{context}` has `integration_id: {raw:?}`, which is not a GitHub App ID; resolve it to the external writer's App ID before applying the ruleset"),
+                ));
+            }
+            (Source::Any, _) => {
+                return Err((
+                    Prereq::AuthorizationSourceUnbound,
+                    format!("required commit status `{context}` is bound to no GitHub App (`integration_id`), so a status from any source would satisfy it, a queued PR's own workflow included; bind the context to the external writer's App ID"),
+                ));
+            }
+        }
+    }
+    bound.ok_or_else(|| {
+        (
+            Prereq::AuthorizationSourceUnknown,
+            format!(
+                "the rules on the branch carry no entry for required commit status `{context}`"
+            ),
+        )
+    })
 }
 
 /// Decide eligibility from facts alone. Pure: no I/O, no forge access.
@@ -202,13 +332,13 @@ pub fn evaluate(
         );
     }
     let branch = facts.branch.as_deref().unwrap_or("the default branch");
-    let (merge_queue, required) = match &facts.rules {
+    let (merge_queue, required, sources) = match &facts.rules {
         None => {
             fail(
                 Prereq::MergeQueueUnknown,
                 format!("the active rules on {branch} could not be read; whether a merge queue is configured is unknown"),
             );
-            (None, Vec::new())
+            (None, Vec::new(), Vec::new())
         }
         Some(rules) => {
             let mq = rules.iter().find(|r| r.kind == "merge_queue");
@@ -225,18 +355,29 @@ pub fn evaluate(
                     format!("no required CI checks on {branch}; a queue needs a test check on the combined tree"),
                 );
             }
-            (mq.map(|r| r.parameters.clone().unwrap_or(Json::Null)), req)
+            (
+                mq.map(|r| r.parameters.clone().unwrap_or(Json::Null)),
+                req,
+                required_sources(rules),
+            )
         }
     };
 
     let mut suites = required.clone();
     suites.retain(|c| c != REQUIRED_CHECK_CONTEXT);
-    let mut authorization_workflow = None;
+    let mut authorization_source = None;
     if suites.len() != required.len() {
-        authorization_workflow =
-            super::authorization_status::producer(workflows).map(str::to_owned);
-        if authorization_workflow.is_none() {
-            fail(Prereq::WorkflowNotQualified, format!("required commit status `{REQUIRED_CHECK_CONTEXT}` has no runnable merge-group workflow that posts it with `forge merge-queue group-check`"));
+        // The external writer is the only publisher: the rule must name it,
+        // and no workflow may hold the authority to post the context.
+        match authorization_binding(&sources, facts.writer_app_id.as_deref()) {
+            Ok(app) => authorization_source = Some(app),
+            Err((prereq, detail)) => fail(prereq, detail),
+        }
+        if let Some(publisher) = super::authorization_status::producer(workflows) {
+            fail(
+                Prereq::ActionsAuthorizationPublisher,
+                format!("workflow `{publisher}` runs `forge merge-queue group-check` from Actions with `statuses: write`; only the external writer may publish `{REQUIRED_CHECK_CONTEXT}`, so remove that step and the permission"),
+            );
         }
     }
     let report = audit::audit(workflows, unparseable, &suites);
@@ -253,7 +394,7 @@ pub fn evaluate(
         eligible: failures.is_empty(),
         facts: facts.clone(),
         required_checks: required,
-        authorization_workflow,
+        authorization_source,
         merge_queue,
         failures,
         audit: report,
@@ -356,6 +497,13 @@ pub fn writer_statuses(gh: &str, root: &std::path::Path, owner: &str) -> Option<
     }
 }
 
+/// The App ID of the external writer for `owner` ([`crate::forge_identity::writer_for_owner`]),
+/// or `None` when no writer is configured for it.
+#[must_use]
+pub fn writer_app_id(roster: &crate::forge_identity::Roster, owner: &str) -> Option<String> {
+    crate::forge_identity::writer_for_owner(roster, owner).map(|w| w.app_id.clone())
+}
+
 /// Gather [`RepoFacts`] with read-only API calls. Any read that fails leaves
 /// its fact `None`, which [`evaluate`] reports as a named unknown.
 #[must_use]
@@ -377,9 +525,11 @@ pub fn probe(gh: &str, nwo: &str, branch: Option<&str>) -> RepoFacts {
         Ok(None) => {
             if let Some((owner, _)) = nwo.split_once('/') {
                 facts.writer_statuses = writer_statuses(gh, &root, owner);
+                facts.writer_app_id = writer_app_id(&crate::forge_identity::cached(&root), owner);
             }
         }
-        // Posts go through the command, so the writer App's permission is moot.
+        // Posts go through the command, so neither the writer App's permission
+        // nor its identity decides what the ruleset must bind the context to.
         Ok(Some(cmd)) => {
             facts.status_route = Some(ROUTE_STATUS_COMMAND.to_string());
             facts.status_command_error = cmd

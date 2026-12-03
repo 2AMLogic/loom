@@ -143,9 +143,8 @@ a queue-mode PR merged directly, bypassing the authorization protocol.
 
 The grant store is PR comments. That survives a daemon restart, but it is
 not tamper-proof: a trusted author who deletes or edits a revoke comment
-brings the grant back. The `merge_group` check workflow is an optional template
-(`defaults/optional/github-workflows/merge-group-check.yml`); the B4
-group protocol is wired through `group-check`. `judge.md` is not wired either:
+brings the grant back. The B4 group protocol is wired through the daemon's
+group pass (below). `judge.md` is not wired either:
 review claims and revocations reach the queue through `forge
 disable-auto-merge`, the claim-reconciliation revoke, and the live
 `loom/merge-authorization` check. The post-check-pass window above is
@@ -167,18 +166,55 @@ every member, and posts `success`/`pending`/`failure`. Exit 0 = success posted,
 1 = failure, 6 = pending, 3 = nothing confirmed posted; every non-zero exit
 leaves the context unsatisfied, so the merge stays blocked. A commit that is
 not a live group posts `failure`; a group-discovery outage posts nothing. The
-daemon tick also evaluates every live group (queue mode only) so a group does
-not wait on a workflow; that pass is an accelerator, not the enforcement.
-Run `group-check` from a `merge_group` workflow with `statuses: write`
-(Phase C, `merge-queue-ci.md`). The installable template is
-`defaults/optional/github-workflows/merge-group-check.yml`; this repository's
-installed, dormant copy is `.github/workflows/merge-group-check.yml`.
+daemon tick evaluates every live group (queue mode only, `tick_groups`); that
+pass is the publisher.
 
 `loom/merge-authorization` is an authorization context, separate from test
 success: it is a commit status (not a CI job) that turns `success` only while
 every PR head in the group still has a live Judge/Champion grant and the
 required CI checks are green, and `failure` on revocation or head change. Test
 success is the separate `CI Result` context; both must be required.
+
+## Publisher and source binding (#16590)
+
+Only the daemon's trusted writer publishes `loom/merge-authorization`, and the
+ruleset accepts it only from that writer. A merge group runs the workflow
+files of its own commit, so a queued PR could otherwise edit a workflow,
+give it `statuses: write`, and post `success` for its own group without a
+grant. Reading `.loom/` from the protected branch fixes only the policy
+input; it does not change who may write the status. The correction is
+two-fold, and both halves are checked by `merge-group-ci eligibility`
+([merge-queue-ci](merge-queue-ci.md)):
+
+| Concern | Where it lives | What a queued PR can change |
+|---|---|---|
+| Policy | `.loom/config.json` of the daemon's protected base checkout (`champion.mergeMode`, trusted commenters, `forge.mergeQueue.statusCommand`) | Nothing: the group commit is never checked out for policy |
+| Verdict | `group_check` over the grant store, the live group, the other required contexts and the member facts | Nothing: none of its inputs is a file of the merge group |
+| Commit receiving the status | The live group's head SHA, read from the queue; it identifies the group and nothing else | Nothing: an unknown SHA is not a live group and posts `failure` |
+| Writer credential | The daemon host (`forge.githubApp`, or the `forge.identities.writers[]` entry for the owner) | Nothing: it is never present in Actions |
+| Enforcement | The branch ruleset's `required_status_checks` entry for the context, bound to the writer's App | Nothing: a ruleset is a protected setting |
+
+The binding is the `integration_id` of the context's ruleset entry: the
+GitHub App ID whose status alone satisfies the rule. A same-name status from
+any other source, a GitHub Actions run included, leaves the expected check
+unsatisfied. An entry with no `integration_id` accepts any source and fails
+eligibility (`AUTHORIZATION_SOURCE_UNBOUND`), as does one bound to another
+App (`AUTHORIZATION_SOURCE_MISMATCH`) or one whose expected App cannot be
+determined (`AUTHORIZATION_SOURCE_UNKNOWN`). A workflow that still runs
+`forge merge-queue group-check` from Actions with `statuses: write` fails it
+too (`ACTIONS_AUTHORIZATION_PUBLISHER`): the shipped
+`merge-group-check.yml` files publish nothing and hold no write permission.
+
+Fail closed, in every case. With green CI, a missing grant posts `failure`,
+a revoked grant posts `failure`, and an unavailable writer (a refused or
+unconfirmed status write) posts nothing confirmed, so the context never
+reports. A rule bound to the wrong App stalls the queue instead of
+enforcing it, which is why the binding is a prerequisite of the cutover.
+
+Under `forge.mergeQueue.statusCommand` the broker's own credential is the
+publisher, so the entry must be bound to the broker's App. The daemon cannot
+derive that App, and reports `AUTHORIZATION_SOURCE_UNKNOWN`; record it as
+`writer_app_id` in a `--facts` file to check the binding.
 
 ## External status poster (`forge.mergeQueue.statusCommand`, #12679)
 

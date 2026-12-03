@@ -4,8 +4,12 @@
   "branch": "main",
   "champion": { "mergeMode": "direct", "_cutover_value": "queue" },
   "required_status_checks": {
-    "_note": "loom/merge-authorization is a commit status posted by `forge merge-queue group-check` (merge-group-check.yml), not a CI job: it records the Judge/Champion grant, never test success. CI Result is the test verdict.",
-    "contexts": ["CI Result", "loom/merge-authorization"]
+    "_note": "The ruleset's `required_status_checks` entries. `loom/merge-authorization` is a commit status posted by the queue-mode daemon's writer App (outside Actions), never by a workflow: it records the Judge/Champion grant, never test success. `CI Result` is the test verdict from ci.yml's merge-group run and stays a separate required context.",
+    "_source": "`integration_id` is the GitHub App ID whose status alone satisfies the context; a same-name status from any other source, an Actions workflow included, does not. The authorization entry is deliberately unresolved: replace RESOLVE_WRITER_APP_ID with the App ID of the writer the daemon posts as for this owner (`forge.githubApp.appId`, or the `forge.identities.writers[]` entry whose `owners` lists `2amlogic`; see 'Pilot cutover' step 4), then confirm `loom-daemon merge-group-ci eligibility --repo 2AMLogic/loom` reports it as `authorization_source`. Cutover is blocked while it is unresolved: `eligibility` reports AUTHORIZATION_SOURCE_UNBOUND, and the ruleset API rejects a non-integer.",
+    "required_status_checks": [
+      { "context": "CI Result" },
+      { "context": "loom/merge-authorization", "integration_id": "RESOLVE_WRITER_APP_ID" }
+    ]
   },
   "merge_queue_rule": {
     "type": "merge_queue",

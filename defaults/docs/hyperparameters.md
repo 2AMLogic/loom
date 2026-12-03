@@ -374,8 +374,11 @@ Exit codes are 0 for ok, 1 for failed or not capable, 2 for an invalid config,
 **Opt-in.** Queue execution is compiled on (`QUEUE_EXECUTION_ENABLED = true`,
 #12323). Under `direct` (the default), `enqueue` and `dequeue` refuse with
 `NOT_QUEUE_MODE` before any forge call. Under `queue`, they reach the forge;
-the repo also needs the `merge_group` check workflow
-(`defaults/optional/github-workflows/merge-group-check.yml`).
+the repo also needs the daemon running (its group pass publishes
+`loom/merge-authorization` as the writer App, #16590) and a ruleset entry for
+that context bound to the writer's App ID. No workflow publishes it:
+`defaults/optional/github-workflows/merge-group-check.yml` is retired as a
+publisher.
 
 ## Tranche roadmap
 
