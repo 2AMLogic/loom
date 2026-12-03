@@ -421,43 +421,60 @@ pub fn token_value(token: &str) -> &str {
 /// Advisory only: [`classify`] decides with the forge post-state.
 #[must_use]
 pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<StepOutcome> {
-    let champion = step.role_name() == "champion";
+    if step.role_name() == "champion" {
+        return parse_champion_line(output, step, target).map(|(outcome, _)| outcome);
+    }
     output.lines().rev().find_map(|line| {
         let line = line.trim();
-        let rest = |prefix: &str| line.find(prefix).map(|at| &line[at + prefix.len()..]);
-        if champion {
-            let f = fields(rest(CHAMPION_LINE_PREFIX)?);
-            let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
-            if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
-                return None;
-            }
-            champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|outcome| {
-                // #16588: a stop that names the placement miss carries that
-                // typed token as its reason, so the ledger and the captain
-                // release read `broker_unavailable`, never a bare `skipped`
-                // that climbs the no-progress ladder.
-                if is_no_write_stop(&outcome) && f.get("reason") == Some(&BROKER_UNAVAILABLE) {
-                    StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
-                } else {
-                    outcome
-                }
-            })
-        } else {
-            let f = fields(rest(OUTCOME_LINE_PREFIX)?);
-            if f.get("role") != Some(&step.role_name())
-                || f.get("target")?.parse::<u32>().ok()? != target
-            {
-                return None;
-            }
-            let class = OutcomeClass::parse(f.get("class")?)?;
-            Some(StepOutcome::new(
-                class,
-                &f.get("reason")
-                    .copied()
-                    .unwrap_or(UNCLASSIFIED)
-                    .replace('-', "_"),
-            ))
+        let at = line.find(OUTCOME_LINE_PREFIX)?;
+        let f = fields(&line[at + OUTCOME_LINE_PREFIX.len()..]);
+        if f.get("role") != Some(&step.role_name())
+            || f.get("target")?.parse::<u32>().ok()? != target
+        {
+            return None;
         }
+        let class = OutcomeClass::parse(f.get("class")?)?;
+        Some(StepOutcome::new(
+            class,
+            &f.get("reason")
+                .copied()
+                .unwrap_or(UNCLASSIFIED)
+                .replace('-', "_"),
+        ))
+    })
+}
+
+/// A Champion step's last `CHAMPION-STEP` line for `(target, step)`, as
+/// [`parse_outcome_line`] reads it, beside the raw `reason=` token the line
+/// named, if any (#16720). The token is unvalidated free text: a reader that
+/// records it bounds it first (`step_verdict::champion::stop_reason`).
+#[must_use]
+pub fn parse_champion_line(
+    output: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<&str>)> {
+    output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let at = line.find(CHAMPION_LINE_PREFIX)?;
+        let f = fields(&line[at + CHAMPION_LINE_PREFIX.len()..]);
+        let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
+        if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+            return None;
+        }
+        let reason = f.get("reason").copied();
+        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|outcome| {
+            // #16588: a stop that names the placement miss carries that
+            // typed token as its reason, so the ledger and the captain
+            // release read `broker_unavailable`, never a bare `skipped`
+            // that climbs the no-progress ladder.
+            let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
+                StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
+            } else {
+                outcome
+            };
+            (outcome, reason)
+        })
     })
 }
 
