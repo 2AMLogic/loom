@@ -7,8 +7,9 @@
 //! it survives the ETA subsystem's removal (#11098); nothing in this module
 //! may depend on the `eta` module.
 
+use crate::observability::request_headers::{entry_policy, RequestHeaders};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why a query could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,17 +24,24 @@ pub enum ReadError {
 /// with the statement as the body and each bound value as a `param_<name>`
 /// URL parameter.
 ///
-/// It carries **no credential**: the reader identifies the caller by its
-/// network identity and runs the statement as that caller's read-only store
-/// account, so no Loom component holds a ClickHouse password (#11357,
-/// #11178). The base comes from `--endpoint`, `TELEMETRY_READER_URL` or
-/// `telemetry.signoz.endpoint` ([`EndpointConfig`]); no address is built in.
+/// It holds **no ClickHouse credential**: the reader runs the statement as
+/// the caller's read-only store account, so no Loom component holds a
+/// ClickHouse password (#11357, #11178). By default the caller is identified
+/// by its network identity alone. When `headers_file` is set (#16173) the
+/// reader's own front door credential (an Access service-token pair, a
+/// Bearer token, an API-key header) is read from that owner-only file and
+/// sent on the request; `X-ClickHouse-*` headers are refused. The base comes
+/// from `--endpoint`, `TELEMETRY_READER_URL` or `telemetry.signoz.endpoint`
+/// ([`EndpointConfig`]); no address is built in.
 #[derive(Debug, Clone)]
 pub struct TelemetryReader {
     /// The reader's base, a bare `http(s)://host[:port]`.
     pub endpoint: String,
     /// Per-request timeout.
     pub timeout: std::time::Duration,
+    /// Owner-only `Name: value` headers file sent with each request; `None`
+    /// sends no authentication header.
+    pub headers_file: Option<PathBuf>,
 }
 
 /// The reader's one query route, joined onto [`TelemetryReader::endpoint`].
@@ -75,13 +83,65 @@ impl TelemetryReader {
         Ok(url)
     }
 
+    /// Load and vet the configured headers file; `None` when none is set.
+    ///
+    /// Everything is checked before a request exists, in an order that keeps
+    /// the file unopened for a bad endpoint or path: endpoint policy (https
+    /// or loopback, no reserved placeholder host), path confinement (no `..`,
+    /// outside every repository), owner, then the file's own mode and syntax
+    /// ([`RequestHeaders::load`]). Any failure is `Unavailable`: a broken
+    /// credential never degrades to an unauthenticated request. No message
+    /// here carries text read from the file.
+    fn load_headers(&self) -> Result<Option<RequestHeaders>, ReadError> {
+        let Some(path) = &self.headers_file else {
+            return Ok(None);
+        };
+        let refuse = |why: String| ReadError::Unavailable(format!("headers file refused: {why}"));
+        let endpoint = self.endpoint.trim();
+        entry_policy(endpoint, Some(&path.to_string_lossy())).map_err(refuse)?;
+        if let Some(host) =
+            crate::observability::endpoint_policy::reserved_placeholder_host(endpoint)
+        {
+            return Err(refuse(format!("the reader endpoint is a placeholder host ({host})")));
+        }
+        crate::telemetry_join::ensure_external_path(path).map_err(|e| refuse(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).map_err(|e| {
+                refuse(format!("could not read headers file {}: {e}", path.display()))
+            })?;
+            // SAFETY: geteuid only reads the caller's effective user id.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(refuse(format!(
+                    "headers file {} is not owned by the current user",
+                    path.display()
+                )));
+            }
+        }
+        let headers = RequestHeaders::load(path).map_err(|e| refuse(e.to_string()))?;
+        // The reader fronts a read-only broker; a ClickHouse credential here
+        // would reopen the direct-store path #11357 closed.
+        if let Some(name) = headers
+            .names()
+            .find(|name| name.starts_with("x-clickhouse-"))
+        {
+            return Err(refuse(format!(
+                "it carries {name}; Loom holds no ClickHouse credential (#11357)"
+            )));
+        }
+        Ok(Some(headers))
+    }
+
     /// `POST` `sql` with `params` bound; the response body.
     ///
     /// # Errors
     ///
-    /// The reader is unreachable or answered with an error status.
+    /// The reader is unreachable or answered with an error status, or the
+    /// configured headers file was refused (nothing is sent in that case).
     pub fn post_with(&self, sql: &str, params: &[(String, String)]) -> Result<String, ReadError> {
         let url = self.url_with(params)?;
+        let headers = self.load_headers()?;
         let timeout = self.timeout;
         let sql = sql.to_string();
         // A private current-thread runtime on its own thread: callers are
@@ -102,18 +162,17 @@ impl TelemetryReader {
                             .redirect(reqwest::redirect::Policy::none())
                             .build()
                             .map_err(|e| ReadError::Unavailable(format!("client: {e}")))?;
-                        let response = client
+                        let request = client
                             .post(url)
                             .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                            .body(sql)
-                            .send()
-                            .await
-                            .map_err(|e| {
-                                ReadError::Unavailable(format!(
-                                    "request failed: {}",
-                                    e.without_url()
-                                ))
-                            })?;
+                            .body(sql);
+                        let request = match &headers {
+                            Some(headers) => headers.apply(request, None),
+                            None => request,
+                        };
+                        let response = request.send().await.map_err(|e| {
+                            ReadError::Unavailable(format!("request failed: {}", e.without_url()))
+                        })?;
                         let status = response.status();
                         let body = response.text().await.map_err(|e| {
                             ReadError::Unavailable(format!("body: {}", e.without_url()))
@@ -132,9 +191,11 @@ impl TelemetryReader {
 }
 
 /// Where the telemetry-reader is: `TELEMETRY_READER_URL`, else
-/// `telemetry.signoz.endpoint` (a `--endpoint` flag overrides both).
+/// `telemetry.signoz.endpoint` (a `--endpoint` flag overrides both); and the
+/// optional owner-only headers file carrying its front-door credential:
+/// `TELEMETRY_READER_HEADERS_FILE`, else `telemetry.signoz.headersFile`.
 ///
-/// There is no credential to configure. Every other key under
+/// There is no ClickHouse credential to configure. Every other key under
 /// `telemetry.signoz` (the old ClickHouse user and password-file settings)
 /// and the retired `autonomous.eta.fleetRefresh.signoz` block are not read;
 /// `ignored` names any that are still set, so the caller can say so once.
@@ -142,6 +203,9 @@ impl TelemetryReader {
 pub struct EndpointConfig {
     /// The reader's base, `http(s)://host[:port]`.
     pub endpoint: Option<String>,
+    /// The headers file, named (never its contents) so a caller can pass it
+    /// to [`TelemetryReader::headers_file`].
+    pub headers_file: Option<PathBuf>,
     /// Retired keys still present in the configuration (dotted paths).
     pub ignored: Vec<String>,
 }
@@ -151,14 +215,31 @@ pub const ENDPOINT_CONFIG_KEY: &str = "telemetry.signoz";
 /// The environment variable naming the reader's base (the reader clients'
 /// convention); it wins over the configuration.
 pub const ENDPOINT_ENV: &str = "TELEMETRY_READER_URL";
+/// The environment variable naming the reader's owner-only headers file; it
+/// wins over the configuration.
+pub const HEADERS_FILE_ENV: &str = "TELEMETRY_READER_HEADERS_FILE";
 /// The retired ETA-era block, no longer read.
 const RETIRED_CONFIG_KEY: &str = "autonomous.eta.fleetRefresh.signoz";
 
 impl EndpointConfig {
     /// Resolve from an effective config document and the value of
-    /// [`ENDPOINT_ENV`] (`None` or blank: unset).
+    /// [`ENDPOINT_ENV`] (`None` or blank: unset). Reads no headers-file
+    /// environment value; see [`Self::resolve_with_headers`].
     #[must_use]
     pub fn resolve(config: &Value, env: Option<&str>) -> Self {
+        Self::resolve_with_headers(config, env, None)
+    }
+
+    /// Resolve from an effective config document, the value of
+    /// [`ENDPOINT_ENV`] and the value of [`HEADERS_FILE_ENV`] (`None` or
+    /// blank: unset).
+    #[must_use]
+    pub fn resolve_with_headers(
+        config: &Value,
+        endpoint_env: Option<&str>,
+        headers_env: Option<&str>,
+    ) -> Self {
+        let env = endpoint_env;
         let block = |path: &str| {
             path.split('.')
                 .try_fold(config, |node, key| node.get(key))
@@ -175,12 +256,22 @@ impl EndpointConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let headers_configured = neutral
+            .as_ref()
+            .and_then(|b| b.get("headersFile"))
+            .and_then(Value::as_str);
+        let headers_file = [headers_env, headers_configured]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(PathBuf::from);
         let mut ignored = Vec::new();
         if let Some(Value::Object(block)) = &neutral {
             ignored.extend(
                 block
                     .keys()
-                    .filter(|key| *key != "endpoint")
+                    .filter(|key| !matches!(key.as_str(), "endpoint" | "headersFile"))
                     .map(|key| format!("{ENDPOINT_CONFIG_KEY}.{key}")),
             );
         }
@@ -189,6 +280,7 @@ impl EndpointConfig {
         }
         EndpointConfig {
             endpoint: env.or(configured),
+            headers_file,
             ignored,
         }
     }
@@ -197,9 +289,10 @@ impl EndpointConfig {
     /// process environment.
     #[must_use]
     pub fn read(repo_root: &Path) -> Self {
-        Self::resolve(
+        Self::resolve_with_headers(
             &crate::config_resolver::resolve_effective_config(repo_root),
             std::env::var(ENDPOINT_ENV).ok().as_deref(),
+            std::env::var(HEADERS_FILE_ENV).ok().as_deref(),
         )
     }
 }

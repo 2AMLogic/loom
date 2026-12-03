@@ -84,9 +84,10 @@ impl JoinArgs {
     /// Resolve the reader transport from `--reader-url`, then
     /// `TELEMETRY_READER_URL`, then `telemetry.signoz.endpoint`.
     fn reader(&self) -> Result<ReaderProbe> {
+        let configured = EndpointConfig::read(Path::new("."));
         let url = match &self.reader_url {
             Some(url) => Some(url.clone()),
-            None => EndpointConfig::read(Path::new(".")).endpoint,
+            None => configured.endpoint,
         };
         let endpoint = url.ok_or_else(|| {
             anyhow::anyhow!(
@@ -98,6 +99,7 @@ impl JoinArgs {
             reader: TelemetryReader {
                 endpoint,
                 timeout: Duration::from_secs(10),
+                headers_file: configured.headers_file,
             },
             sql: self
                 .probe_sql

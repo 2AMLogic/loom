@@ -385,9 +385,18 @@ impl HoldTransitionsArgs {
         let env = std::env::var(crate::signoz_read::ENDPOINT_ENV).ok();
         let config = crate::config_resolver::resolve_effective_config(Path::new("."));
         let endpoint = resolve_endpoint(self.reader_url.as_deref(), env.as_deref(), &config)?;
+        let headers_file = EndpointConfig::resolve_with_headers(
+            &config,
+            env.as_deref(),
+            std::env::var(crate::signoz_read::HEADERS_FILE_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .headers_file;
         let reader = TelemetryReader {
             endpoint,
             timeout: Duration::from_secs(self.timeout),
+            headers_file,
         };
         let (sql, params) =
             build_query(since_ns, until_ns, &repos, reason_code.as_deref(), self.max_rows);
