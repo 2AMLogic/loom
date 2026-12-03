@@ -71,6 +71,17 @@ fn unseal_private(profile: &Path) {
     fs::write(path, hooks.to_string()).unwrap();
 }
 
+/// The enabled Codex accounts whose guard is not ready for this workspace.
+fn unready_enabled(root: &Path) -> Vec<String> {
+    use crate::tokens_pool::{account_inventory_quiet, AccountProvider};
+    account_inventory_quiet(root, AccountProvider::Codex)
+        .unwrap()
+        .into_iter()
+        .filter(|account| account.enabled && !ready(root, &account.credential_reference))
+        .map(|account| account.id.name)
+        .collect()
+}
+
 /// The key Codex records trust for Loom's entry under in a private session.
 const SESSION_KEY: &str = "/home/loom/.codex-profile/hooks.json:pre_tool_use:0:0";
 
@@ -197,7 +208,7 @@ fn mutable_and_merging_roles_are_guarded() {
 #[serial_test::serial]
 fn shared_profiles_are_checked_individually_and_private_ones_only_for_missing_trust() {
     let f = Fixture::new();
-    let mut unready = unready_profiles(f.root.path()).unwrap();
+    let mut unready = unready_enabled(f.root.path());
     unready.sort();
     assert_eq!(
         unready,
@@ -208,20 +219,20 @@ fn shared_profiles_are_checked_individually_and_private_ones_only_for_missing_tr
     // role — the draw excludes it before any Docker call, exactly as it
     // excludes an unprovisioned shared profile.
     unseal_private(&f.profile("private"));
-    let mut unready = unready_profiles(f.root.path()).unwrap();
+    let mut unready = unready_enabled(f.root.path());
     unready.sort();
     assert_eq!(unready, ["missing", "private", "untrusted"]);
     f.ready_everything();
     private_registration(&f.profile("private"));
-    assert_eq!(unready_profiles(f.root.path()).unwrap(), Vec::<String>::new());
+    assert_eq!(unready_enabled(f.root.path()), Vec::<String>::new());
     // Only the stale profile loses readiness.
     fs::write(f.profile("missing").join("hooks.json"), "{}").unwrap();
-    assert_eq!(unready_profiles(f.root.path()).unwrap(), ["missing"]);
+    assert_eq!(unready_enabled(f.root.path()), ["missing"]);
     // ...and so does a checkout with no bridge for the entry to run.
     f.ready_everything();
     unseal_private(&f.profile("private"));
     fs::remove_file(f.root.path().join(".loom/hooks/guard-codex-bridge.sh")).unwrap();
-    let mut unready = unready_profiles(f.root.path()).unwrap();
+    let mut unready = unready_enabled(f.root.path());
     unready.sort();
     // The shared profiles need the checkout's bridge; the private one does
     // not (its bridge is the image's), but it stays `missing`.
@@ -304,7 +315,7 @@ fn a_sealed_session_seat_is_guarded_without_recorded_trust() {
     let f = Fixture::new();
     sealed_session_seat(&f.profile("missing"));
     sealed_session_seat(&f.profile("untrusted"));
-    assert_eq!(unready_profiles(f.root.path()).unwrap(), Vec::<String>::new());
+    assert_eq!(unready_enabled(f.root.path()), Vec::<String>::new());
     assert!(f.codex_for("judge").is_spawnable());
     // An extra hook beside Loom's: no seal, no recorded trust, not guarded.
     let hooks = f.profile("missing").join("hooks.json");
@@ -314,12 +325,12 @@ fn a_sealed_session_seat_is_guarded_without_recorded_trust() {
         {"type": "command", "command": "true", "timeout": 30}
     ]}]);
     fs::write(&hooks, value.to_string()).unwrap();
-    assert_eq!(unready_profiles(f.root.path()).unwrap(), ["missing"]);
+    assert_eq!(unready_enabled(f.root.path()), ["missing"]);
 }
 
 /// #15397: a private-clone profile with `missing` trust is excluded from the
-/// guarded draw (`ready`, `unready_profiles`, `select`) before any Docker
-/// call, while `sealed` and `recorded` private seats stay eligible.
+/// guarded draw (`ready`, `select`) before any Docker call, while `sealed` and
+/// `recorded` private seats stay eligible.
 #[test]
 #[serial_test::serial]
 fn a_missing_trust_private_clone_profile_is_excluded_from_the_guarded_draw() {
