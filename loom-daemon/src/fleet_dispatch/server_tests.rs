@@ -74,6 +74,25 @@ fn open_server(node_name: &str) -> Arc<Server<StaticIdentity>> {
     s
 }
 
+/// An open server whose pool registers the accounts the key-mark tests use.
+fn open_key_server(node_name: &str) -> Arc<Server<StaticIdentity>> {
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity(node_name),
+            clock.clone() as Arc<dyn Clock>,
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_account_registry(|provider, account| {
+            matches!((provider, account), ("zai", "agent-7" | "agent-8") | ("openai", "agent-7"))
+        }),
+    );
+    clock.set(91);
+    s
+}
+
 async fn listen<I: Identity>(server: Arc<Server<I>>) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1893,7 +1912,7 @@ fn find<'a>(records: &'a [Value], provider: &str, account: &str, class: Option<&
 #[tokio::test]
 async fn a_report_is_readable_by_another_host_before_any_heartbeat() {
     let _wall = pinned_wall(T0);
-    let s = open_server("node-a");
+    let s = open_key_server("node-a");
     let addr = listen(Arc::clone(&s)).await;
 
     let body = key_report(A, json!([observation("exhausted", T0, Some(T0 + 3_600))]));
@@ -1936,7 +1955,7 @@ async fn a_report_is_readable_by_another_host_before_any_heartbeat() {
 fn a_mark_is_live_immediately_before_its_reset_and_gone_at_the_instant() {
     for kind in ["exhausted", "rate_limited"] {
         let wall = pinned_wall(T0);
-        let s = open_server("node-a");
+        let s = open_key_server("node-a");
         let failure = observation(kind, T0, Some(T0 + 120));
         assert_eq!(report(&s, A, std::slice::from_ref(&failure)), (1, 0));
 
@@ -1962,7 +1981,7 @@ fn a_mark_is_live_immediately_before_its_reset_and_gone_at_the_instant() {
 #[test]
 fn providers_accounts_and_model_classes_are_independent_scopes() {
     let _wall = pinned_wall(T0);
-    let s = open_server("node-a");
+    let s = open_key_server("node-a");
     let other_provider =
         with(observation("exhausted", T0, Some(T0 + 100)), "provider", json!("openai"));
     let other_account =
@@ -2031,7 +2050,7 @@ fn providers_accounts_and_model_classes_are_independent_scopes() {
 #[test]
 fn a_recovery_clears_a_failure_and_replays_and_empty_reports_change_nothing() {
     let _wall = pinned_wall(T0);
-    let s = open_server("node-a");
+    let s = open_key_server("node-a");
 
     let failure = observation("exhausted", T0, Some(T0 + 3_600));
     assert_eq!(report(&s, A, std::slice::from_ref(&failure)), (1, 0));
@@ -2088,7 +2107,7 @@ fn a_recovery_clears_a_failure_and_replays_and_empty_reports_change_nothing() {
 #[tokio::test]
 async fn rejected_writes_leave_prior_observations_intact() {
     let _wall = pinned_wall(T0);
-    let s = open_server("node-a");
+    let s = open_key_server("node-a");
     let addr = listen(Arc::clone(&s)).await;
     assert_eq!(report(&s, A, &[observation("exhausted", T0, Some(T0 + 3_600))]), (1, 0));
     let before = read(&s, B);
@@ -2107,6 +2126,11 @@ async fn rejected_writes_leave_prior_observations_intact() {
         (
             "an unregistered account",
             with(observation("recovered", T0 + 5, None), "account", json!("../etc")),
+            "observations[1].account",
+        ),
+        (
+            "a well-formed account that is not registered",
+            with(observation("recovered", T0 + 5, None), "account", json!("never-registered")),
             "observations[1].account",
         ),
         (
@@ -2217,10 +2241,10 @@ async fn an_old_worker_heartbeats_and_claims_against_the_extended_captain_unchan
 #[test]
 fn a_restarted_captain_starts_the_exchange_empty() {
     let _wall = pinned_wall(T0);
-    let first = open_server("node-a");
+    let first = open_key_server("node-a");
     let failure = observation("exhausted", T0, Some(T0 + 3_600));
     assert_eq!(report(&first, A, std::slice::from_ref(&failure)), (1, 0));
-    let second = open_server("node-a");
+    let second = open_key_server("node-a");
     assert!(read(&second, B).is_empty());
     assert_eq!(report(&second, A, &[failure]), (1, 0));
     assert_eq!(read(&second, B).len(), 1);

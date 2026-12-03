@@ -39,11 +39,14 @@
 //! - `observed_at` may lead the captain's clock by at most
 //!   [`MAX_CLOCK_SKEW_SECS`] and lag it by at most [`MAX_OBSERVATION_AGE_SECS`]:
 //!   an older observation is not accepted, however it arrives.
-//! - A failure is kept until its deadline, a recovery for
-//!   [`MAX_OBSERVATION_AGE_SECS`]. That retention is what makes the age
-//!   bound enough: by the time a recovery is forgotten, every failure older
-//!   than it is too old to be accepted, so a discarded or forgotten recovery
-//!   can never let an older, still-live failure back in.
+//! - Every record is kept for [`MAX_OBSERVATION_AGE_SECS`] after its
+//!   `observed_at`; a failure is *visible* to readers only until its
+//!   deadline. An expired failure stays as ordering history, so a replay of
+//!   an older observation cannot take its place while it could still be
+//!   accepted. That retention is what makes the age bound enough: by the
+//!   time a record is forgotten, every observation older than it is too old
+//!   to be accepted, so a forgotten record can never let an older
+//!   observation back in.
 //!
 //! # Bounds
 //!
@@ -188,12 +191,14 @@ impl Exchange {
     ///
     /// # Errors
     ///
-    /// [`Rejection`] when the report is malformed; nothing was applied.
+    /// [`Rejection`] when the report is malformed or names an account that
+    /// `registered(provider, account)` does not confirm; nothing was applied.
     pub fn report(
         &mut self,
         host: &str,
         observations: &[KeyObservation],
         now: u64,
+        registered: &dyn Fn(&str, &str) -> bool,
     ) -> Result<Outcome, Rejection> {
         if observations.len() > MAX_OBSERVATIONS_PER_REPORT {
             return Err(Rejection::TooMany);
@@ -201,7 +206,7 @@ impl Exchange {
         let checked: Vec<_> = observations
             .iter()
             .enumerate()
-            .map(|(i, observation)| check(observation, i))
+            .map(|(i, observation)| check(observation, i, registered))
             .collect::<Result<_, _>>()?;
         self.prune(now);
         let mut outcome = Outcome::default();
@@ -238,11 +243,15 @@ impl Exchange {
 
     /// Every live observation at `now`, sorted by scope: failures whose
     /// deadline is still ahead, and recoveries not yet
-    /// [`MAX_OBSERVATION_AGE_SECS`] old. The rest are dropped from the
-    /// exchange as they are skipped here.
+    /// [`MAX_OBSERVATION_AGE_SECS`] old. An expired failure is hidden here
+    /// but kept as ordering history until it is too old to be replayed.
     pub fn snapshot(&mut self, now: u64) -> Vec<ReportedObservation> {
         self.prune(now);
-        self.records.values().cloned().collect()
+        self.records
+            .values()
+            .filter(|record| is_live(record, now))
+            .cloned()
+            .collect()
     }
 
     /// How many records are held, live or not.
@@ -257,22 +266,38 @@ impl Exchange {
         self.records.is_empty()
     }
 
-    /// Drop the records whose time has passed: a failure at its deadline, a
-    /// recovery past the age bound.
+    /// Forget the records too old to matter: one is kept, live or not, while
+    /// an observation it supersedes could still be accepted — that is, for
+    /// [`MAX_OBSERVATION_AGE_SECS`] after its `observed_at`. An expired
+    /// failure stays as a tombstone, hidden from readers by [`is_live`], so a
+    /// replay of an older observation cannot take its place.
     fn prune(&mut self, now: u64) {
-        self.records.retain(|_, record| match record.resets_at {
-            Some(resets_at) => resets_at > now,
-            None => now.saturating_sub(record.observed_at) <= MAX_OBSERVATION_AGE_SECS,
-        });
+        self.records
+            .retain(|_, record| now.saturating_sub(record.observed_at) <= MAX_OBSERVATION_AGE_SECS);
     }
+}
+
+/// Whether readers still see `record` at `now`: a failure until its
+/// deadline, a recovery until the age bound (which `prune` enforces).
+fn is_live(record: &ReportedObservation, now: u64) -> bool {
+    record.resets_at.is_none_or(|resets_at| resets_at > now)
 }
 
 /// Validate one observation and normalize its scope: the class a reporter
 /// names is the class the exchange keys on, so two spellings of one
 /// allowance are one scope.
-fn check(observation: &KeyObservation, i: usize) -> Result<(Scope, KeyObservation), Rejection> {
+fn check(
+    observation: &KeyObservation,
+    i: usize,
+    registered: &dyn Fn(&str, &str) -> bool,
+) -> Result<(Scope, KeyObservation), Rejection> {
     validate_provider(&observation.provider).map_err(|_| Rejection::Provider(i))?;
     validate_account(&observation.account).map_err(|_| Rejection::Account(i))?;
+    // A well-formed name is not yet a registered one: the exchange would
+    // otherwise echo a label no host holds a key for.
+    if !registered(&observation.provider, &observation.account) {
+        return Err(Rejection::Account(i));
+    }
     // An explicitly invalid class is refused, never widened to account-wide:
     // quietly marking a whole account for a class that was asked for is the
     // failure `mark_bad_for_class` refuses too.
@@ -345,7 +370,9 @@ mod tests {
     }
 
     fn report(exchange: &mut Exchange, host: &str, observations: &[KeyObservation]) -> Outcome {
-        exchange.report(host, observations, NOW).unwrap()
+        exchange
+            .report(host, observations, NOW, &|_, _| true)
+            .unwrap()
     }
 
     fn live(exchange: &mut Exchange, now: u64) -> Vec<ReportedObservation> {
@@ -382,7 +409,7 @@ mod tests {
             report(&mut exchange, A, &[failure(kind, NOW, NOW + 60)]);
             assert_eq!(live(&mut exchange, NOW + 59).len(), 1, "{kind:?}");
             assert!(live(&mut exchange, NOW + 60).is_empty(), "{kind:?} at the instant");
-            assert!(exchange.is_empty(), "and it is dropped, not hidden");
+            assert_eq!(exchange.len(), 1, "hidden from readers, kept as ordering history");
         }
     }
 
@@ -663,7 +690,7 @@ mod tests {
         ];
         for (rejection, observation) in cases {
             let err = exchange
-                .report(B, &[good.clone(), observation], NOW)
+                .report(B, &[good.clone(), observation], NOW, &|_, _| true)
                 .unwrap_err();
             assert_eq!(err, rejection);
             let message = err.message();
@@ -673,12 +700,12 @@ mod tests {
             assert_eq!(records[0].resets_at, Some(NOW + 100), "{message}");
         }
         let err = exchange
-            .report(B, &vec![good.clone(); MAX_OBSERVATIONS_PER_REPORT + 1], NOW)
+            .report(B, &vec![good.clone(); MAX_OBSERVATIONS_PER_REPORT + 1], NOW, &|_, _| true)
             .unwrap_err();
         assert_eq!(err, Rejection::TooMany);
         assert_eq!(
             exchange
-                .report(B, &vec![good.clone(); MAX_OBSERVATIONS_PER_REPORT], NOW)
+                .report(B, &vec![good.clone(); MAX_OBSERVATIONS_PER_REPORT], NOW, &|_, _| true)
                 .unwrap()
                 .counts(),
             (1, MAX_OBSERVATIONS_PER_REPORT as u32 - 1),
@@ -730,15 +757,80 @@ mod tests {
                 .unwrap_or_else(|| panic!("account-7 lost its record"))
         };
         assert_eq!(seventh(&mut exchange).kind, KeyMarkKind::Recovered);
-        // Once the held records' deadlines pass, the room is free again.
+        // Expired failures are ordering history, so they still hold their
+        // room; it frees once they are too old to be replayed.
         let mut fresh = failure(KeyMarkKind::Exhausted, NOW + 61, NOW + 120);
         fresh.account = "one-too-many".into();
-        assert_eq!(exchange.report(B, &[fresh], NOW + 61).unwrap().counts(), (1, 0));
-        assert_eq!(
-            exchange.len(),
-            2,
-            "the expired failures are gone; the recovery and the new record remain"
+        assert_discarded(
+            exchange
+                .report(B, std::slice::from_ref(&fresh), NOW + 61, &|_, _| true)
+                .unwrap(),
         );
+        let later = NOW + 1 + MAX_OBSERVATION_AGE_SECS + 1;
+        fresh.observed_at = later;
+        fresh.resets_at = Some(later + 60);
+        assert_eq!(
+            exchange
+                .report(B, &[fresh], later, &|_, _| true)
+                .unwrap()
+                .counts(),
+            (1, 0)
+        );
+        assert_eq!(exchange.len(), 1, "everything older was forgotten; the new record remains");
+    }
+
+    /// An expired failure is hidden from readers but keeps its place in the
+    /// order: a replay of an older failure cannot reappear in its stead, for
+    /// account-wide and model-scoped reports, with or without a read between.
+    #[test]
+    fn an_expired_failure_still_supersedes_an_older_replay() {
+        for class in [None, Some("glm-5.4")] {
+            for read_between in [false, true] {
+                let mut exchange = Exchange::new();
+                let mk = |o: KeyObservation| match class {
+                    Some(c) => scoped(o, c),
+                    None => o,
+                };
+                let exhausted = mk(failure(KeyMarkKind::Exhausted, NOW + 100, NOW + 200));
+                let recovered = mk(recovery(NOW + 101));
+                let limited = mk(failure(KeyMarkKind::RateLimited, NOW + 102, NOW + 105));
+                let at = |t: u64| NOW + t;
+                for (observation, now) in [(&exhausted, 100), (&recovered, 101), (&limited, 102)] {
+                    exchange
+                        .report(A, std::slice::from_ref(observation), at(now), &|_, _| true)
+                        .unwrap();
+                }
+                if read_between {
+                    assert!(exchange.snapshot(at(105)).is_empty());
+                }
+                let replay = exchange
+                    .report(B, std::slice::from_ref(&exhausted), at(105), &|_, _| true)
+                    .unwrap();
+                assert_eq!(replay.counts(), (0, 1), "{class:?} read_between={read_between}");
+                assert!(exchange.snapshot(at(105)).is_empty(), "no failure is visible");
+            }
+        }
+    }
+
+    /// A well-formed account the registry does not know is refused whole,
+    /// and the earlier snapshot is untouched.
+    #[test]
+    fn an_unregistered_account_is_refused_whole() {
+        let mut exchange = Exchange::new();
+        let known = |_: &str, account: &str| account == "agent-7";
+        let good = failure(KeyMarkKind::Exhausted, NOW, NOW + 100);
+        exchange
+            .report(A, std::slice::from_ref(&good), NOW, &known)
+            .unwrap();
+        let mut unknown = recovery(NOW + 1);
+        unknown.account = "never-registered".into();
+        let err = exchange
+            .report(B, &[recovery(NOW + 1), unknown], NOW, &known)
+            .unwrap_err();
+        assert_eq!(err, Rejection::Account(1));
+        let records = live(&mut exchange, NOW);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, KeyMarkKind::Exhausted, "the registered half was not applied");
     }
 
     /// The invariant the retention rule exists for: a recovery forgotten
@@ -758,7 +850,7 @@ mod tests {
         assert!(exchange.is_empty());
         assert_discarded(
             exchange
-                .report(A, std::slice::from_ref(&weekly), later)
+                .report(A, std::slice::from_ref(&weekly), later, &|_, _| true)
                 .unwrap(),
         );
         assert!(live(&mut exchange, later).is_empty(), "and nothing came back");

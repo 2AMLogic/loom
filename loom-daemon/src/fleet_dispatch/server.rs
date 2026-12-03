@@ -190,7 +190,14 @@ pub struct Server<I: Identity> {
     /// host reported about a shared key, one record per scope, kept on the
     /// wall clock. Soft state like the rest: a restart starts it empty.
     key_marks: Mutex<Exchange>,
+    /// Whether `(provider, account)` is registered in the captain's API-key
+    /// pool (#16596). `None` on a server built without one: no account can
+    /// be confirmed, so every key-mark report is refused (fail closed).
+    account_registry: Option<AccountRegistry>,
 }
+
+/// Answers whether a pool account is registered, from names alone.
+type AccountRegistry = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// What one on-demand probe left behind (#13943): why it failed (or did
 /// not) and the probe instant the fleet now carries.
@@ -238,7 +245,38 @@ impl<I: Identity> Server<I> {
             token_refresh: None,
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
+            account_registry: None,
         }
+    }
+
+    /// Accept key-mark reports only for accounts registered in the API-key
+    /// pool of `workspace` (#16596): an account is registered when its
+    /// `<account>.env` file exists under the provider's directory in any pool
+    /// root. Only file names are read, never credential values.
+    #[must_use]
+    pub fn with_api_key_pool(self, workspace: PathBuf) -> Self {
+        self.with_account_registry(move |provider, account| {
+            crate::api_keys_pool::paths::pool_roots(&workspace)
+                .iter()
+                .filter_map(|root| {
+                    crate::api_keys_pool::paths::list_account_files(
+                        &crate::api_keys_pool::paths::provider_dir(root, provider),
+                    )
+                    .ok()
+                })
+                .flatten()
+                .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(account))
+        })
+    }
+
+    /// Like [`Self::with_api_key_pool`], with the membership test supplied.
+    #[must_use]
+    pub fn with_account_registry(
+        mut self,
+        registry: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.account_registry = Some(Arc::new(registry));
+        self
     }
 
     /// Publish the token-pool probe of the pool at `tokens_dir` on every
@@ -937,8 +975,11 @@ impl<I: Identity> Server<I> {
                 .key_marks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let registry = self.account_registry.as_ref();
             exchange
-                .report(host, &req.observations, wall_epoch_now())
+                .report(host, &req.observations, wall_epoch_now(), &|provider, account| {
+                    registry.is_some_and(|known| known(provider, account))
+                })
                 .map_err(|rejection| self.error(400, &rejection.message()))?
         };
         if outcome.accepted > 0 {
