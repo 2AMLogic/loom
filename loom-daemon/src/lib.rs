@@ -149,7 +149,7 @@ pub mod agent_skills;
 pub mod agy_usage;
 /// Alert transitions as `alert.transition` OTLP log records (#11295, #12806).
 pub mod alerts;
-/// Process-memory attribution and the glibc arena policy (#16591).
+/// Process-memory attribution from `/proc` (#16591).
 pub mod allocator;
 pub mod api_keys_pool;
 pub mod auto_update;

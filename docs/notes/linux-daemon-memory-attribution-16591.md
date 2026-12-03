@@ -4,10 +4,22 @@ Dated 2026-12-03, one pass on one Linux host. This note extends
 [`ci-telemetry-memory-attribution-11114.md`](ci-telemetry-memory-attribution-11114.md),
 which measured idle and CI-telemetry polling and left the dispatch-time
 baseline unresolved. It records what a passive 32-minute window on a production
-daemon shows, what that does and does not establish, and the two changes this
-PR makes so the next window can decide: an `allocator:` log line with glibc's
-own counters, and a pinned mmap/trim threshold. **In this note "MB" means MiB
-(2^20 bytes)**, as in the October report.
+daemon shows and what that does and does not establish, and ships the
+read-only `loom-daemon allocator-probe` sampler for the next window.
+**In this note "MB" means MiB (2^20 bytes)**, as in the October report.
+
+> **Superseded for the current daemon (#16645).** The measurements below are of
+> v0.20.70 on glibc 2.39, where Rust's allocator was glibc malloc. #16645 has
+> since made jemalloc the Linux `loom-daemon` binary's global allocator
+> (`loom-daemon/src/main.rs`), so glibc `malloc_info(3)` counters,
+> `mallopt` thresholds and `malloc_trim` no longer describe the daemon's Rust
+> heap. An earlier revision of this PR wired such counters, a threshold pin and
+> a periodic trim into the daemon; they were removed before merge for that
+> reason. What remains is historical evidence plus `allocator-probe`, whose
+> `/proc` columns are allocator-neutral (its glibc 64 MB heap recognition
+> simply reports no heaps for a jemalloc process). Live-heap counters for
+> jemalloc (`stats.allocated` / `active` / `resident` / `retained`) are the
+> open part of #16591, as is the six-hour verification.
 
 ## Verdict
 
@@ -25,20 +37,18 @@ own counters, and a pinned mmap/trim threshold. **In this note "MB" means MiB
 - **The split between a growing live heap and pages the allocator merely
   retains is not observable from outside the process.** `/proc/<pid>/mem` is
   denied (`yama.ptrace_scope=1`), attaching a debugger to a shared production
-  daemon is not an option, and v0.20.70 has no allocator counters. The
-  daemon now logs glibc's `malloc_info` totals (`in_use_kb`, `free_kb`,
-  `system_kb`) beside the `/proc` figures every ten minutes, so the next
-  window reports live bytes directly.
-- **On the real path, the retention is allocator retention, and the pin removes
+  daemon is not an option, and v0.20.70 has no allocator counters. A
+  later window needs in-process counters for the allocator the daemon then
+  runs (jemalloc after #16645; see the note at the top).
+- **On the real path, the retention is allocator retention, and a glibc threshold pin removes
   it.** 20,000 `proc_exec::run_bounded` child processes replayed under glibc's
   default policy ended with a 0.55 MB live heap inside 145 MB of arena memory
   (RSS 179 MB); the same run with pinned thresholds ended with a 0.56 MB live
   heap inside 5.7 MB (RSS 61 MB).
-- **Fix shipped, verification pending.** The daemon pins glibc's mmap and trim
-  thresholds at their defaults at startup (which also switches off the dynamic
-  adjustment) and trims every ten minutes. The six-hour same-PID window the
-  issue requires cannot be run from a builder session on a daemon that
-  predates the change; #16591 stays open for it.
+- **Fix is #16645, verification pending.** Moving the daemon to jemalloc (not
+  a glibc threshold pin, which this PR does not ship) is the mitigation. The
+  six-hour same-PID window the issue requires cannot be run from a builder
+  session; #16591 stays open for it.
 
 ## Environment
 
@@ -68,7 +78,7 @@ start-of-window RSS at some earlier point.
 Net change +362.2 MB RSS, +362.2 MB anonymous, in 1,915 s. Least-squares
 slope +11.98 MB/min (RSS and anonymous alike). The series never fell more
 than 9 MB below its first sample; its maximum is its last sample, and
-`VmHWM` ended at 7,268 MB.
+Anonymous memory ended at 7,268 MB (the RSS maximum is 7,324.9 MB).
 
 5-minute medians (RSS / anonymous MB, threads):
 
@@ -165,33 +175,20 @@ live heap.**
 
 ## Changes in this PR
 
-1. **`allocator:` log line** (`loom-daemon/src/allocator/mod.rs`). At startup
-   and every ten minutes the daemon logs `rss_kb`, `anon_kb`, `arenas`,
-   `in_use_kb` (glibc `system` minus `fast` minus `rest`), `free_kb`,
-   `system_kb`, `mmap_kb`, `retained_kb` (resident heap bytes minus
-   `in_use_kb`), the heap-region counts and the owner breakdown. `in_use_kb`
-   rising with `rss_kb` is a live leak; `in_use_kb` flat with `retained_kb`
-   rising is allocator retention. Linux glibc only; other targets log nothing.
-2. **Pinned thresholds.** `mallopt(M_MMAP_THRESHOLD, 128 KiB)` and
-   `mallopt(M_TRIM_THRESHOLD, 128 KiB)` as soon as logging is up, before the
-   daemon starts its loops; either call also disables the dynamic adjustment.
-   `LOOM_DAEMON_MALLOC_PIN=0` restores glibc's defaults on a host.
-3. **Periodic trim.** Each monitor tick calls `malloc_trim(0)` after its first
-   sample and logs the second with `released_kb`, so what the trim returns is
-   observed rather than assumed. `LOOM_DAEMON_ALLOCATOR_MONITOR_SECS=0`
-   disables the monitor; glibc's own `MALLOC_ARENA_MAX` still applies through
-   the supervisor's environment for hosts that want fewer arenas.
-4. **`loom-daemon allocator-probe`** (`--pid`, `--duration-secs`,
-   `--interval-secs`, `--out`): the sampler used here, as a subcommand. It
-   writes the same columns against any PID, read-only, and exits `4` if the
-   PID changes mid-window. Against a daemon that predates this PR its
-   `heap_*` columns are the only available breakdown; against a new one the
-   log line carries the counters as well.
+**`loom-daemon allocator-probe`** (`--pid`, `--duration-secs`,
+`--interval-secs`, `--out`): the sampler used here, as a subcommand. It writes
+the same `/proc` columns against any PID, read-only, and exits `4` if the PID
+changes mid-window. Its `heap_*` columns are glibc-specific: they recognize
+64 MB thread-arena heaps and read zero for a jemalloc process, whose extents
+show up in `other_anon_rss_kb`.
+
+Not shipped: an in-daemon `allocator:` log line, a glibc threshold pin and a
+periodic `malloc_trim`. They were written against glibc and are superseded by
+#16645 (see the note at the top); jemalloc counters would be a follow-up.
 
 ## Isolated runs
 
-**Replay on the real path** (`allocator::tests::replay_run_bounded_churn`, ignored test, debug
-test build, same host): 20,000 child processes through `proc_exec::run_bounded`
+**Replay on the real path** (historical: a glibc-only ignored test, `allocator::tests::replay_run_bounded_churn`, that is not part of this tree because it exercised glibc thresholds; debug test build, same host): 20,000 child processes through `proc_exec::run_bounded`
 on 8 `spawn_blocking` workers over a 4-thread runtime, each output copied with
 `String::from_utf8_lossy` the way callers do; 1 KiB-192 KiB per output, every
 fortieth up to 3 MiB. The same run twice, differing only in the threshold policy:
@@ -214,21 +211,11 @@ That is the decision the issue asks for, made on this workload: allocator
 retention, not live growth, and the pin removes it. It does not transfer the
 production magnitude: this run retains 144 MB where the daemon holds 7 GB, so
 the daemon's mix has a component the replay does not model, and its live heap
-remains unmeasured until an `allocator:` line exists for it.
+remains unmeasured until in-process counters exist for it.
 
 Micro-workloads in C (`/tmp/loom-16591`, not committed) replayed the same shape
 without the crate and reached a flat 100-135 MB RSS within five seconds. They
-are recorded so the next attempt does not repeat them; the crate's replay test
-replaces them.
-
-```bash
-# pinned thresholds (the daemon's default)
-LOOM_ALLOCATOR_REPLAY_ITERS=20000 cargo test -p loom-daemon --lib -- \
-  --ignored --nocapture allocator::tests::replay_run_bounded_churn
-# glibc's dynamic thresholds
-LOOM_ALLOCATOR_REPLAY_PIN=0 LOOM_ALLOCATOR_REPLAY_ITERS=20000 cargo test -p loom-daemon --lib -- \
-  --ignored --nocapture allocator::tests::replay_run_bounded_churn
-```
+are recorded so the next attempt does not repeat them.
 
 ## Limits
 
@@ -241,7 +228,7 @@ LOOM_ALLOCATOR_REPLAY_PIN=0 LOOM_ALLOCATOR_REPLAY_ITERS=20000 cargo test -p loom
   over-counted.
 - PSS depends on which children map the same binary and swings with them;
   Anonymous is the comparable column.
-- The fix is unverified on a live daemon. Its acceptance is the six-hour
+- The jemalloc fix (#16645) is unverified on a live daemon. Its acceptance is the six-hour
   same-PID window the issue defines: restart mitigation disabled, hourly
   medians and peaks reported, first and last post-warm-up medians within
   300 MB.
@@ -251,9 +238,6 @@ LOOM_ALLOCATOR_REPLAY_PIN=0 LOOM_ALLOCATOR_REPLAY_ITERS=20000 cargo test -p loom
 ```bash
 # the series and the breakdown, against the running daemon (read-only)
 loom-daemon allocator-probe --duration-secs 1920 --interval-secs 5 --out /tmp/alloc-probe.tsv
-
-# after this PR: the daemon's own counters, every ten minutes
-grep '\] allocator: ' ~/.loom/daemon.log | tail -3
 ```
 
 The scratch sampler, the per-heap map snapshotter and the analysis script
@@ -264,13 +248,13 @@ raw outputs stay on the host under `/tmp/loom-16591/run1`.
 
 - Time series for one PID, 30+ minutes, build/allocator/workload/state sizes,
   RSS/PSS/anonymous: Environment, Time series, Workload. The "comparable early
-  and late live-heap profiles or allocator counters" half is what the
-  `allocator:` line supplies from the next deployment onward.
+  and late live-heap profiles or allocator counters" half is **open**: it needs
+  jemalloc counters in the daemon, a follow-up on #16591.
 - Growing live allocations versus allocator-retained pages: decided for the
-  replay workload (live flat, free chunks 99.6 % of arena bytes under the
-  default policy) and **open for the production daemon**, whose counters no
-  passive reader can obtain; "What this establishes" keeps the two apart.
-- Fix the implicated source with a repeatable workload: the pin and the trim,
-  with the replay workload in "Isolated runs"; whether they are *the* fix at
-  production scale is what the daemon's own `allocator:` line will say.
+  replay workload under glibc (live flat, free chunks 99.6 % of arena bytes)
+  and **open for the production daemon**; "What this establishes" keeps the
+  two apart.
+- Fix the implicated source with a repeatable workload: #16645 (jemalloc)
+  landed independently; whether it is *the* fix at production scale is what the
+  six-hour window will say.
 - Six continuous hours post-fix: **open**, tracked on #16591.

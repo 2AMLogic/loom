@@ -937,27 +937,20 @@ and their `LOOM_TMPFS_SCRATCH_GC*` env overrides — is tabulated in
 for as long as it dispatches (one host reached 11.86 GB of anonymous memory),
 and a restart only resets the clock.
 
-**Read the counters before touching anything.** On a daemon that carries the
-`allocator:` line, the last ten-minute tick says which of the two causes it is:
+**Measure from outside, read-only.** The Linux daemon binary runs on jemalloc
+(#16587, #16645); the daemon does not log allocator counters, and glibc's
+`MALLOC_*` / `mallopt` knobs do not govern its Rust heap. Sample the process
+with:
 
 ```bash
-grep '\] allocator: ' ~/.loom/daemon.log | tail -2
+loom-daemon allocator-probe --duration-secs 1800
 ```
 
-`in_use_kb` rising with `rss_kb` is a live heap (a leak — profile the call
-paths). `in_use_kb` flat while `retained_kb` (resident glibc heap bytes minus
-the live heap) and `heap_regions` rise is the allocator keeping pages:
-glibc's dynamic mmap/trim thresholds ratchet up to the largest chunk ever
-freed, after which thread arenas stop returning memory. The daemon pins both
-thresholds at glibc's 128 KiB defaults and trims every ten minutes; on a
-daemon that predates that, `loom-daemon allocator-probe --duration-secs 1800`
-gives the external series and the per-heap breakdown read-only.
-
-Knobs: `LOOM_DAEMON_MALLOC_PIN=0` restores glibc's dynamic thresholds on a
-host; `LOOM_DAEMON_ALLOCATOR_MONITOR_SECS=0` silences the monitor line;
-`MALLOC_ARENA_MAX` reaches glibc unchanged through the supervisor's
-environment for hosts that want fewer arenas. The measurements behind the pin,
-and what is still unverified, are in
+It writes RSS, PSS, anonymous memory, thread count and a per-region breakdown
+to a TSV and exits `4` if the PID changes mid-window. The glibc `heap_*`
+columns apply to a glibc-malloc process (an older daemon, or a child); for the
+jemalloc daemon read `anon_kb` and `other_anon_rss_kb`. The measurements and
+what is still unverified are in
 [`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).
 
 ### A worktree vanished mid-session — who removed it? (#5950)
