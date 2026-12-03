@@ -353,6 +353,94 @@ fn an_alias_line_in_the_launch_log_names_the_resolved_id_for_that_launch() {
     );
 }
 
+/// #16152 AC 4 (post-result adapter copy): `spawn-agy.sh` emits this launch's
+/// `model alias "<requested>" resolved to "<resolved>"` line onto `stderr`
+/// after `spawn-generic-launch.sh` exits, so in a real launch log the alias
+/// line lands after `{"event":"result",...}` and `# LOOM_TERMINAL_RESULT`.
+/// `results_in_stream`, `close` and `close_last_invocation` must resolve that
+/// launch's model without leaking across `# LOOM_LAUNCH` boundaries in either
+/// direction, and keep the first valid alias line within a segment.
+#[test]
+fn an_alias_line_copied_after_result_resolves_that_launch_without_crossing_launch_boundaries() {
+    let adapter_region = format!("{}{ALIAS_LINE}\n", region(RECORDED_STREAM));
+    let launches = results_in_stream(&adapter_region).unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].model, "gemini-4-neon-medium");
+
+    let expected = ModelUsageTotals {
+        model: "gemini-4-neon-medium".to_string(),
+        ..recorded_row()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let step = write(tmp.path(), "step-builder-16152.log", &adapter_region);
+    assert_eq!(close(&step), Ok(vec![expected.clone()]));
+
+    let role = write(
+        tmp.path(),
+        "role-guide.log",
+        &format!(
+            "{}{}",
+            invocation("role-guide-1-1", &launch("gemini-4-neon-high", small_usage())),
+            invocation("role-guide-1-2", &format!("{RECORDED_STREAM}\n{ALIAS_LINE}")),
+        ),
+    );
+    assert_eq!(close_last_invocation(&role), Ok(vec![expected]));
+
+    // No forward leak: a post-result alias in launch 1 never rewrites launch 2.
+    let no_forward_leak = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{ALIAS_LINE}\n\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}",
+        launch("gemini-4-neon", recorded_usage()),
+        launch("gemini-4-neon-low", small_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&no_forward_leak)
+            .unwrap()
+            .iter()
+            .map(|l| l.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini-4-neon-medium", "gemini-4-neon-low"]
+    );
+
+    // No backward leak: a post-result alias in launch 2 never rewrites launch 1.
+    let second_alias =
+        "I1202 02:13:00.000001       1 model_resolver.go:155] model alias \"gemini-4-neon-low\" resolved to \"gemini-4-neon-high\"";
+    let no_backward_leak = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{second_alias}\n",
+        launch("gemini-4-neon", recorded_usage()),
+        launch("gemini-4-neon-low", small_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&no_backward_leak)
+            .unwrap()
+            .iter()
+            .map(|l| l.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini-4-neon", "gemini-4-neon-high"]
+    );
+
+    // Within one segment, the first valid alias line wins over a later one.
+    let two_aliases_in_one_segment = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}{ALIAS_LINE}\n\
+         I1202 02:12:26.000000       1 model_resolver.go:155] model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-xhigh\"\n",
+        launch("gemini-4-neon", recorded_usage()),
+    );
+    assert_eq!(
+        results_in_stream(&two_aliases_in_one_segment).unwrap()[0].model,
+        "gemini-4-neon-medium"
+    );
+
+    // An alias line in the NEXT launch never attributes a model-less result in
+    // the previous launch.
+    let across_boundary = format!(
+        "# LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{}\n\
+         # LOOM_LAUNCH {{\"runtime\":\"agy\"}}\n{ALIAS_LINE}\n",
+        result_event(recorded_usage()),
+    );
+    assert_eq!(results_in_stream(&across_boundary), None);
+}
+
 /// The per-role log is append-only: a tick's close reads its last invocation,
 /// so the second tick reports its own launch and not the first tick's too.
 #[test]
