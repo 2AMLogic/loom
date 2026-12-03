@@ -1719,6 +1719,11 @@ fn run_preflight(
     // `llm.account` (and, on Codex, `loom.codex.account` beside it). Each
     // runtime names the one site that actually resolved it — never a name
     // this process merely inherited, which may be a seat the pool refuses.
+    // #16598: the API-key pool label alone — a native harness's pool draw or
+    // a pooled tier-3 adapter's — on its own key, before `llm.account` below
+    // combines it with a Claude or Codex subscription seat. A credential from
+    // the environment, the gateway or a subscription names none.
+    crate::observability::llm_account::stamp_pool_key(&mut trace_identity, pool_account.as_deref());
     let launch_account = match runtime.as_str() {
         // The launcher's own Codex draw or the binding the caller pinned.
         "codex" => codex_account,
@@ -1911,6 +1916,9 @@ fn run_preflight(
                 )
             })
         {
+            if runtime == "opencode" {
+                crate::observability::lifecycle::opencode::bind(&mut command, run.context());
+            }
             run.command(&mut command);
             runtime_span = Some(run);
         }
@@ -1926,7 +1934,15 @@ fn run_preflight(
         exec(command)
     };
     if let Some(span) = runtime_span {
-        span.finish("spawn_failed", crate::telemetry::trace::SpanStatus::Error);
+        let mut attrs =
+            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+        if runtime == "opencode" {
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+        }
+        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
     }
     result
 }
