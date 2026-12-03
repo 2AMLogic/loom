@@ -101,6 +101,80 @@ fn hold_diagnostics_read_only_parity() {
 }
 
 #[test]
+fn calibration_reports_incomplete_records_alongside_valid_releases() {
+    use serde_json::json;
+    let f = Forge::new();
+    let git = |args: &[&str]| super::worktree_fixture_git(f.root(), f.root(), args);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    let marker = "<!-- champion:merge-risk-self-release -->";
+    let cases = [
+        (
+            167,
+            "OWNER",
+            "**Champion self-release** at `e42f81f`. Confidence 0.97 against the 0.90 threshold.",
+        ),
+        (168, "OWNER", "Threshold 0.90"),
+        (169, "OWNER", "Confidence — 1.3 (threshold 0.90)"),
+        (170, "OWNER", "Confidence — 0.93 (threshold 0.90)"),
+        (171, "NONE", "Confidence 0.99"),
+    ];
+    let mut merged = Vec::new();
+    let mut comments = json!({});
+    for (pr, association, text) in cases {
+        merged.push(json!({
+            "number": pr,
+            "mergedAt": "2025-01-01T00:00:00Z",
+            "mergeCommit": {"oid": "abc"}
+        }));
+        comments[pr.to_string()] = json!([{
+            "user": {"login": "reviewer"},
+            "author_association": association,
+            "body": format!("{marker}\n{text}")
+        }]);
+    }
+    f.set("merged-prs", &json!(merged).to_string());
+    f.set("calibration-comments", &comments.to_string());
+    let args = [
+        "champion-hold",
+        "self-release-calibration",
+        "--repo",
+        "acme/role-probe",
+    ];
+    let out = f.call(DAEMON, &args, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let report = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "PR #167 confidence=0.97",
+        "PR #170 confidence=0.93",
+        "PR #168 omitted: missing confidence",
+        "PR #169 omitted: confidence 1.3 is outside [0,1]",
+        "[0.90,0.95) 1 0 100%",
+        "[0.95,1.00] 1 0 100%",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(!report.contains("#171"), "{report}");
+
+    merged[3]["mergeCommit"] = json!(null);
+    f.set("merged-prs", &json!(merged).to_string());
+    let out = f.call(DAEMON, &args, &[]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR #170: merge commit unreadable"));
+}
+
+#[test]
 fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() {
     const ARGV: &[&str] = &[
         "champion-hold",

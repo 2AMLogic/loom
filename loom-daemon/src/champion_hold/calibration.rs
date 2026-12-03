@@ -9,6 +9,8 @@
 //! `Reverts owner/repo#N` PR body); the verb's header says so.
 
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
+use std::sync::LazyLock;
 
 use super::MERGE_RISK_SELF_RELEASE_MARKER;
 
@@ -20,7 +22,7 @@ pub const REVERT_WINDOW_DAYS: i64 = 7;
 pub const BUCKET_EDGES: [f64; 2] = [0.90, 0.95];
 
 /// The confidence in the last self-release record among `trusted` comment
-/// bodies (oldest first) that has the marker and a valid `Confidence` line.
+/// bodies (oldest first) that carries the standalone marker.
 /// With several records (one per head) the last one is the one on the merged
 /// head. `Err` when a marker is present but no confidence parses.
 pub fn recorded_confidence(trusted: &[String]) -> Result<Option<f64>, String> {
@@ -40,13 +42,45 @@ pub fn recorded_confidence(trusted: &[String]) -> Result<Option<f64>, String> {
     found.transpose()
 }
 
-/// Parse the `- **Confidence**: <0-1> (threshold ...)` line.
+/// Prefer the canonical bullet when present. In prose, read the value next to
+/// "confidence" so a threshold elsewhere in the sentence cannot supply it.
 pub fn parse_confidence(body: &str) -> Result<f64, String> {
-    let line = body
+    if let Some(line) = body
         .lines()
         .find_map(|l| l.trim_start().strip_prefix("- **Confidence**:"))
-        .ok_or("self-release record has no Confidence line")?;
-    let tok = line.split_whitespace().next().unwrap_or("");
+    {
+        return parse_value(line);
+    }
+    static PROSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bconfidence\b(?:\*\*)?(?:[ \t]*[:=—][ \t]*|[ \t]+)([^\s—]+)")
+            .expect("confidence field regex")
+    });
+    let mut error = "missing confidence".to_string();
+    for field in PROSE.captures_iter(body) {
+        let token = &field[1];
+        if token
+            .trim_end_matches([':', ',', '.'])
+            .eq_ignore_ascii_case("threshold")
+        {
+            continue;
+        }
+        match parse_value(token) {
+            Ok(value) => return Ok(value),
+            Err(reason) => error = reason,
+        }
+    }
+    Err(error)
+}
+
+fn parse_value(field: &str) -> Result<f64, String> {
+    let tok = field
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '—')
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing confidence")?;
+    let tok = tok.trim_end_matches([',', ';']);
+    let tok = tok.strip_suffix('.').unwrap_or(tok).trim_matches('*');
     let v: f64 = tok
         .parse()
         .map_err(|_| format!("confidence {tok:?} is not a number"))?;
@@ -147,6 +181,26 @@ mod tests {
         assert!(parse_confidence(&rec("1.5")).is_err());
         assert!(parse_confidence(&rec("-0.1")).is_err());
         assert!(parse_confidence(MERGE_RISK_SELF_RELEASE_MARKER).is_err());
+    }
+
+    #[test]
+    fn prose_confidence_is_distinct_from_the_threshold() {
+        for text in [
+            "Confidence 0.97 against the 0.90 threshold.",
+            "Threshold 0.90 — confidence: 0.97.",
+            "**Confidence** — 0.97—threshold 0.90",
+        ] {
+            assert_eq!(parse_confidence(text), Ok(0.97), "{text}");
+        }
+        assert_eq!(
+            parse_confidence("Confidence threshold: 0.90"),
+            Err("missing confidence".into())
+        );
+        for token in ["unknown", "NaN", "-0.2", "1.3", "0.97oops", "0.9.7"] {
+            assert!(
+                parse_confidence(&format!("Confidence {token} against threshold 0.90")).is_err()
+            );
+        }
     }
 
     #[test]
