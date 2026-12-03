@@ -8,12 +8,19 @@ def clears_threshold:
   | (.threshold | tonumber + 0) as $threshold
   | 0 < $threshold and $threshold < 1 and $threshold <= $score and $score <= 1;
 
-split("\n") | map(gsub("\\A\\s+|\\s+\\z"; ""))
-| any(.[]; . == "<!-- champion:merge-risk-self-release -->") as $marker
-| if $self_release == "true" then
-    "- **Confidence**:" as $prefix
-    | $marker and ((first(.[] | select(startswith($prefix)))
-                    | ltrimstr($prefix) | clears_threshold) // false)
-  else
-    $marker | not
-  end
+def release_record:
+  "- **Confidence**:" as $prefix
+  | split("\n") | map(gsub("\\A\\s+|\\s+\\z"; ""))
+  | {marker: any(.[]; . == "<!-- champion:merge-risk-self-release -->"),
+     confidence: (first(.[] | select(startswith($prefix)) | ltrimstr($prefix)) // "")};
+
+def complete: .marker and ((.confidence | clears_threshold) // false);
+
+def can_post($self_release; $block):
+  release_record
+  | if $self_release == "true" then
+      ($block | release_record) as $current
+      | ($current | complete) and .marker and (.confidence == $current.confidence)
+    else
+      .marker | not
+    end;

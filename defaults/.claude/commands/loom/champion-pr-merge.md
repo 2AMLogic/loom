@@ -1687,7 +1687,7 @@ self_release_clears() {
 
 # Check the decision block with the same writer rule Step 2 applies to the full comment.
 self_release_record_valid() {
-  jq -Rse --arg self_release true -f ./.loom/scripts/lib/champion-self-release-record.jq <<<"$1" >/dev/null
+  jq -Rse -L ./.loom/scripts/lib 'include "champion-self-release-record"; release_record | complete' <<<"$1" >/dev/null
 }
 
 # Exit 0 (= HOLD) on any kept-set hit, an unreadable list or an empty one.
@@ -3470,12 +3470,12 @@ posts nothing naming an actor. The one durable signal is this comment. Therefore
   `HOLD_REVERSAL_BLOCK` built there. That block is never suppressed by the
   hold-notice idempotency guard — see "Sticky holds" (#4742).
 - **If the PR cleared `merge-risk` via self-release** (`SELF_RELEASE=true`,
-  #12950/#16697), `PRE_MERGE_BODY` must pass the shared record check
-  (standalone `<!-- champion:merge-risk-self-release -->` plus a numeric
-  `- **Confidence**: <0-1> (threshold <0-1>)` line clearing its threshold)
-  before `post-comment.sh` runs. If it does not, treat it as a hold: do not
-  post the marker and do not merge. Never post a standalone self-release marker
-  from any other path.
+  #12950/#16697), `SELF_RELEASE_BLOCK` must contain the standalone marker and
+  this decision’s score and threshold. Calibration reads the first confidence
+  line in `PRE_MERGE_BODY`, so put the current block before the reversal and
+  verify that the assembled comment reports the same line before posting.
+  A failed check holds the PR before posting or merging. Only a self-release
+  may post a standalone self-release marker.
 
 **Every bullet below is a claim about a specific criterion's result, not
 boilerplate praise — only write it if that criterion's check-loop actually ran
@@ -3556,8 +3556,8 @@ ${RESYNC_BULLET:+$RESYNC_BULLET
 - Updated recently ($HOURS_AGO hours ago)
 - $CI_STATUS
 
-$HOLD_REVERSAL_BLOCK
 ${SELF_RELEASE_BLOCK:-}
+$HOLD_REVERSAL_BLOCK
 **Proceeding with merge...** If this was merged in error, you can revert with:
 \`git revert -m 1 <merge-sha>\`
 
@@ -3566,11 +3566,9 @@ ${SELF_RELEASE_BLOCK:-}
 EOF
 )
 
-# Self-release record gate (#16697): when SELF_RELEASE=true, require a complete
-# record (standalone marker + valid `- **Confidence**: <0-1> (threshold <0-1>)`);
-# otherwise reject any body carrying the standalone marker. Fail closed: hold,
-# post nothing, merge nothing.
-if ! jq -Rse --arg self_release "${SELF_RELEASE:-false}" -f ./.loom/scripts/lib/champion-self-release-record.jq \
+# A quoted prior assessment must never supply the current release record (#16697).
+if ! jq -Rse -L ./.loom/scripts/lib --arg self_release "${SELF_RELEASE:-false}" --arg block "${SELF_RELEASE_BLOCK:-}" \
+    'include "champion-self-release-record"; can_post($self_release; $block)' \
     <<<"$PRE_MERGE_BODY" >/dev/null; then
   echo "Self-release record incomplete or unauthorized for #$PR_NUMBER — holding, NOT posting or merging" >&2
   exit 1

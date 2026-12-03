@@ -164,7 +164,7 @@ assert_eq hold  "$(record_valid $'<!-- champion:merge-risk-self-release -->\n- *
 # Run the shipped Step 2 posting block in a fresh shell, including on paths
 # that skip the optional self-release section. Only the forge writer is stubbed.
 awk '/^PRE_MERGE_BODY=\$\(cat <<EOF/{f=1} f{print} f&&/^}$/{exit}' "$CHAMPION_MD" >"$STEP2_SNIP"
-if grep -qF 'champion-self-release-record.jq' "$STEP2_SNIP" && grep -qF 'post-comment.sh' "$STEP2_SNIP"; then
+if grep -qF 'champion-self-release-record' "$STEP2_SNIP" && grep -qF 'post-comment.sh' "$STEP2_SNIP"; then
     pass "Step 2 checks the assembled comment before posting"
 else
     fail "Step 2 checks the assembled comment before posting"
@@ -172,7 +172,7 @@ fi
 
 cat >"$STEP2_RUN_DIR/.loom/scripts/post-comment.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '%s' "$*" > "$POST_LOG"
+printf '%s' "$4" > "$POST_LOG"
 EOF
 chmod +x "$STEP2_RUN_DIR/.loom/scripts/post-comment.sh"
 
@@ -185,7 +185,7 @@ run_step2() {
         cd "$STEP2_RUN_DIR" || exit 2
         POST_LOG="$log" \
         PR_NUMBER=9988 TOTAL_LINES=10 ADDITIONS=6 DELETIONS=4 \
-        CRITICAL_BULLET="No critical files modified" RESYNC_BULLET="" \
+        CRITICAL_BULLET="${4:-No critical files modified}" RESYNC_BULLET="" \
         HOURS_AGO=0 CI_STATUS="All CI checks passing" \
         HOLD_REVERSAL_BLOCK="${3:-}" SELF_RELEASE="$sr" SELF_RELEASE_BLOCK="$block" \
         bash "$STEP2_SNIP" >/dev/null 2>&1
@@ -196,7 +196,8 @@ run_step2() {
 }
 
 assert_eq "rc=1,posted=no"  "$(run_step2 true "$KICAD_9988_BODY")" "Step 2: kicad-tools#9988 missing score neither posts marker nor proceeds to merge"
-assert_eq "rc=1,posted=no"  "$(run_step2 true $'<!-- champion:merge-risk-self-release -->\n- **Confidence**: 0.93')" "Step 2: missing threshold neither posts marker nor proceeds to merge"
+MISSING_THRESHOLD=$'<!-- champion:merge-risk-self-release -->\n- **Confidence**: 0.93'
+assert_eq "rc=1,posted=no"  "$(run_step2 true "$MISSING_THRESHOLD")" "Step 2: missing threshold neither posts marker nor proceeds to merge"
 assert_eq "rc=0,posted=yes" "$(run_step2 true "$VALID_SELF_RELEASE_BLOCK")" "Step 2: valid score + threshold posts comment and allows merge"
 assert_eq "rc=0,posted=yes" "$(run_step2 false "")" "Step 2: normal merge (SELF_RELEASE=false) posts comment as usual"
 assert_eq "rc=1,posted=no"  "$(run_step2 false "$VALID_SELF_RELEASE_BLOCK")" "Step 2: SELF_RELEASE=false refuses to post standalone marker"
@@ -204,6 +205,21 @@ assert_eq "rc=1,posted=no"  "$(run_step2 false "$VALID_SELF_RELEASE_BLOCK")" "St
 assert_eq "rc=1,posted=no" "$(run_step2 true "")" "Step 2 holds when the required self-release block is absent"
 assert_eq "rc=0,posted=yes" "$(run_step2 false "" 'Reverses a hold about <!-- champion:merge-risk-self-release --> comments.')" "an inline mention in a hold reversal can post"
 assert_eq "rc=1,posted=no" "$(run_step2 false "" "$KICAD_9988_BODY")" "a hold reversal cannot introduce a standalone marker"
+
+# A reversal quotes an older assessment. Calibration reads the first score in
+# the posted body, while the current block must supply its own marker and score.
+PRIOR_SCORE='- **Confidence**: 0.98 (threshold 0.95)'
+REVERSAL="<!-- champion:merge-risk-hold-cleared -->
+Original assessment:
+$PRIOR_SCORE"
+assert_eq "rc=0,posted=yes" "$(run_step2 true "$VALID_SELF_RELEASE_BLOCK" "$REVERSAL")" "a self-release can post alongside the prior assessment"
+assert_eq '- **Confidence**: 0.93 (threshold 0.9)' "$(awk '/^- \*\*Confidence\*\*:/ {print; exit}' "$STEP2_RUN_DIR/posted.log")" "first posted confidence and threshold describe the current decision"
+assert_contains "$(cat "$STEP2_RUN_DIR/posted.log")" "$REVERSAL" "the posted comment preserves the reversal"
+assert_eq "rc=1,posted=no" "$(run_step2 true "$KICAD_9988_BODY" "$REVERSAL")" "a quoted score cannot supply the missing current score"
+assert_eq "rc=1,posted=no" "$(run_step2 true "$MISSING_THRESHOLD" "$REVERSAL")" "a quoted score cannot supply the missing current threshold"
+assert_eq "rc=1,posted=no" "$(run_step2 true "" "$VALID_SELF_RELEASE_BLOCK")" "a complete prior record cannot replace an absent current block"
+EARLIER_BULLET=$'Waived files:\n- **Confidence**: 0.93 (threshold 0.8)'
+assert_eq "rc=1,posted=no" "$(run_step2 true "$VALID_SELF_RELEASE_BLOCK" "" "$EARLIER_BULLET")" "an earlier bullet with the same score and a different threshold holds"
 
 # Calibration trims Unicode whitespace on each LF-delimited line. Only the
 # first Confidence line counts, even if a subsequent line has a valid score.
