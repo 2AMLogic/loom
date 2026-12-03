@@ -255,7 +255,7 @@ pub fn required_contexts_in(
 }
 
 /// The contexts a `rules/branches/{ref}` answer requires, in rule order.
-fn ruleset_contexts(body: &str) -> Result<Vec<String>, String> {
+pub(crate) fn ruleset_contexts(body: &str) -> Result<Vec<String>, String> {
     let v: serde_json::Value = serde_json::from_str(body.trim())
         .map_err(|e| format!("rulesets response was not JSON: {e}"))?;
     let rules = v.as_array().ok_or("rulesets response was not an array")?;
