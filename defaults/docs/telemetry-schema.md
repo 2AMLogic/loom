@@ -983,6 +983,13 @@ same key and the same rules, so step duration and load can be read by size:
   is the model the child's run span names). Absent, never empty, when neither
   names one. `loom.role_draw.model` / `loom.step.model_selected` stay the
   draw's selection beside them.
+- **The API account that launched** (#16598), so a provider-exhausted attempt
+  is countable per account with no join: a `loom.role_attempt` carries
+  `loom.pool.key` — copied off its own `loom.runtime.run` child at the close
+  like `loom.model`, and independently of it — whenever the launch selected
+  an API-key pool account (see [Pool seat](#pool-seat-15291-15418)). Absent,
+  never empty, for an environment credential, a gateway route, a subscription
+  seat, or when the attempt's run spans disagree on the label.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
@@ -2726,6 +2733,7 @@ failures and usage can be counted per seat instead of per provider:
 |---|---|---|
 | `llm.account` | a validated account name (`agent-2`, `zai-seat-7`, …) | Present whenever the launch resolved a pool seat. |
 | `loom.codex.account` | the identical value | Codex only: #15291's original key, kept as a transition alias. |
+| `loom.pool.key` | a validated account name | #16598: the API-key pool's selection alone, on `loom.runtime.run` (and the accepted `loom.runtime.preflight`, the same launch identity) and — copied at its close — on the `loom.role_attempt` above. Absent for a Claude or Codex subscription seat, an environment credential and a gateway route. |
 
 The value is the seat **resolved for the child**, never a name the launcher
 merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
@@ -2733,6 +2741,14 @@ merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
 passes the conservative account charset the egress proxy accepts; otherwise the
 key is absent, never redacted or rewritten. No key, token or path is emitted
 under either key.
+
+`loom.pool.key` (#16598) is the API-key pool's own decision under its own
+key. `llm.account` names whichever seat the launch resolved, a Claude or Codex
+subscription seat included, so it cannot group provider-exhausted attempts by
+API account; `loom.pool.key` carries the label only when the pool selected it,
+and the `loom.role_attempt` above the run takes it at its close (see
+[`tracing.md`](tracing.md)), beside `loom.model` and on the same agreement
+rule.
 
 Where each runtime's seat is resolved:
 
