@@ -176,10 +176,24 @@ impl Entry for Origin {
     }
 }
 
+/// Ordinary callers honor repository overrides. Fleet telemetry always asks about
+/// the given checkout, using its existing environment and spawn attribution.
+#[derive(Clone, Copy)]
+enum Git<'a> {
+    Ambient(&'a str),
+    Checkout { site: &'static str },
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct CacheKey {
+    dir: PathBuf,
+    repository_overrides: [Option<OsString>; 3],
+}
+
 #[derive(Default)]
 struct Cache {
-    layouts: HashMap<PathBuf, Arc<Layout>>,
-    origins: HashMap<PathBuf, Arc<Origin>>,
+    layouts: HashMap<CacheKey, Arc<Layout>>,
+    origins: HashMap<CacheKey, Arc<Origin>>,
 }
 
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -214,11 +228,20 @@ fn remember(cache: &mut Cache) {
 
 /// The key: `dir` as given, or anchored at the current directory when
 /// relative, so a later `chdir` is a different key rather than a stale answer.
-fn key(dir: &Path) -> PathBuf {
-    if dir.is_absolute() {
+fn key(git: Git<'_>, dir: &Path) -> CacheKey {
+    let dir = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| dir.to_path_buf(), |cwd| cwd.join(dir))
+    };
+    // Both policies can use the same entry unless the ambient repository differs.
+    let repository_overrides = match git {
+        Git::Ambient(_) => ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].map(git_env),
+        Git::Checkout { .. } => Default::default(),
+    };
+    CacheKey {
+        dir,
+        repository_overrides,
     }
 }
 
@@ -232,16 +255,13 @@ pub(crate) fn common_dir_as(
     dir: &Path,
     timeout: Option<Duration>,
 ) -> Option<PathBuf> {
-    layout_as(program, dir, timeout).map(|l| l.common_dir.clone())
-}
-
-fn layout_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
     let (program, dir) = (program.to_string(), dir.to_path_buf());
-    run_within(timeout, move || layout_lookup(&program, &dir, timeout))
+    run_within(timeout, move || layout_lookup(Git::Ambient(&program), &dir, timeout))
+        .map(|l| l.common_dir.clone())
 }
 
-fn layout_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
-    let key = key(dir);
+fn layout_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Layout>> {
+    let key = key(git, dir);
     if let Some(hit) = live(with_cache(|c| c.layouts.get(&key).cloned())) {
         return Some(hit);
     }
@@ -251,14 +271,15 @@ fn layout_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
     // `.git` is watched, not only the lookup directory's own: a nearer
     // checkout initialised between `dir` and the one found changes the answer.
     let mut watched: Vec<Watched> = key
+        .dir
         .ancestors()
         .map(|a| Watched::new(a.join(".git")))
         .collect();
     // One path per child: with two on one stdout a newline inside a path is
     // indistinguishable from the separator (`rev-parse -z` is newer than the
     // git this runs on).
-    let common_dir = one_path(program, dir, COMMON_DIR_ARGS, timeout, started)?;
-    let git_dir = one_path(program, dir, GIT_DIR_ARGS, timeout, started)?;
+    let common_dir = one_path(git, dir, COMMON_DIR_ARGS, timeout, started)?;
+    let git_dir = one_path(git, dir, GIT_DIR_ARGS, timeout, started)?;
     if git_dir != common_dir {
         watched.push(Watched::new(git_dir.join("commondir")));
     }
@@ -279,13 +300,13 @@ fn layout_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
 /// trailing line terminator is stripped, the bytes are kept raw. `None` on a
 /// failed or timed-out child, or an empty answer.
 fn one_path(
-    program: &str,
+    git: Git<'_>,
     dir: &Path,
     args: &[&str],
     timeout: Option<Duration>,
     started: Instant,
 ) -> Option<PathBuf> {
-    let out = spawn(program, dir, args, timeout, started)?;
+    let out = spawn(git, dir, args, timeout, started)?;
     if !out.status.success() {
         return None;
     }
@@ -328,12 +349,23 @@ pub(crate) fn origin_url_bounded_as(
 }
 
 fn origin_url_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<String> {
-    origin_as(program, dir, timeout).and_then(|o| o.url.clone())
+    let (program, dir) = (program.to_string(), dir.to_path_buf());
+    run_within(timeout, move || origin_lookup(Git::Ambient(&program), &dir, timeout))
+        .and_then(|o| o.url.clone())
 }
 
-fn origin_as(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
-    let (program, dir) = (program.to_string(), dir.to_path_buf());
-    run_within(timeout, move || origin_lookup(&program, &dir, timeout))
+/// Effective origin of the given checkout, ignoring inherited repository overrides.
+/// On a miss the fleet runner attributes the Git reads to the requesting site.
+pub(crate) fn checkout_origin_url(
+    site: &'static str,
+    dir: &Path,
+    timeout: Duration,
+) -> Option<String> {
+    let dir = dir.to_path_buf();
+    run_within(Some(timeout), move || {
+        origin_lookup(Git::Checkout { site }, &dir, Some(timeout))
+    })
+    .and_then(|o| o.url.clone())
 }
 
 /// Run `f` and return its answer. With a budget, bounded callers must not be
@@ -372,17 +404,17 @@ fn run_within<T: Send + 'static>(
     found
 }
 
-fn origin_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
-    let key = key(dir);
+fn origin_lookup(git: Git<'_>, dir: &Path, timeout: Option<Duration>) -> Option<Arc<Origin>> {
+    let key = key(git, dir);
     if let Some(hit) = live(with_cache(|c| c.origins.get(&key).cloned())) {
         return Some(hit);
     }
     let started = Instant::now();
-    let layout = layout_lookup(program, dir, timeout)?;
+    let layout = layout_lookup(git, dir, timeout)?;
     let mut watched = layout.watched.clone();
     // Stamped before the URL is asked for, so an edit made while git runs is
     // a mismatch on the next call rather than being hidden.
-    let listed = spawn(program, dir, CONFIG_ARGS, timeout, started)?;
+    let listed = spawn(git, dir, CONFIG_ARGS, timeout, started)?;
     if !listed.status.success() {
         return None;
     }
@@ -394,7 +426,7 @@ fn origin_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
         layout.git_dir.join("HEAD"),
     ]);
     files.extend(ambient_config_files());
-    let root = worktree_root(&layout, &key);
+    let root = worktree_root(&layout, &key.dir);
     for (file, k, value) in config_entries(&listed.stdout, &root) {
         let is_include =
             k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path"));
@@ -406,12 +438,17 @@ fn origin_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
         files.insert(file);
     }
     watched.extend(files.into_iter().map(Watched::new));
-    let out = spawn(program, dir, ORIGIN_ARGS, timeout, started)?;
+    let out = spawn(git, dir, ORIGIN_ARGS, timeout, started)?;
     // Absence is an answer only when git says so: `remote get-url` exits 2 for
     // an unknown remote. Any other failure (128: a transient fatal) is not one,
     // and caches nothing, so the next call asks again.
     let url = if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|u| !u.is_empty())
+        let url = String::from_utf8_lossy(&out.stdout);
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        Some(url.to_owned())
     } else if out.status.code() == Some(2) {
         None
     } else {
@@ -429,30 +466,31 @@ fn origin_lookup(program: &str, dir: &Path, timeout: Option<Duration>) -> Option
     Some(entry)
 }
 
+fn git_env(name: &str) -> Option<OsString> {
+    #[cfg(test)]
+    if let Some(v) = GIT_ENV.with(|g| {
+        g.borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| OsString::from(v))
+    }) {
+        return Some(v);
+    }
+    std::env::var_os(name)
+}
+
 /// The user and system config files git may read, present or not: one that
 /// does not exist yet is not listed by `config --list`, but creating it
 /// changes the effective URL. Mirrors git's own lookup (`GIT_CONFIG_GLOBAL`,
 /// `GIT_CONFIG_SYSTEM`, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`).
 fn ambient_config_files() -> Vec<PathBuf> {
-    let var = |name: &str| -> Option<OsString> {
-        #[cfg(test)]
-        if let Some(v) = GIT_ENV.with(|g| {
-            g.borrow()
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| OsString::from(v))
-        }) {
-            return Some(v);
-        }
-        std::env::var_os(name)
-    };
     let mut out = Vec::new();
-    match var("GIT_CONFIG_GLOBAL") {
+    match git_env("GIT_CONFIG_GLOBAL") {
         Some(g) => out.push(PathBuf::from(g)),
         None => {
-            if let Some(home) = var("HOME") {
+            if let Some(home) = git_env("HOME") {
                 out.push(PathBuf::from(&home).join(".gitconfig"));
-                match var("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+                match git_env("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
                     Some(x) => out.push(PathBuf::from(x).join("git/config")),
                     None => out.push(PathBuf::from(&home).join(".config/git/config")),
                 }
@@ -460,7 +498,7 @@ fn ambient_config_files() -> Vec<PathBuf> {
         }
     }
     out.push(
-        var("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from),
+        git_env("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from),
     );
     out
 }
@@ -482,8 +520,9 @@ fn path_from_raw_bytes(bytes: Vec<u8>) -> PathBuf {
 /// `.git` file, a main checkout's git dir is its root's `.git`, and a bare
 /// repository has no root beyond `dir`.
 fn worktree_root(layout: &Layout, dir: &Path) -> PathBuf {
-    if let Ok(text) = std::fs::read_to_string(layout.git_dir.join("gitdir")) {
-        if let Some(root) = Path::new(text.trim()).parent() {
+    if let Ok(bytes) = std::fs::read(layout.git_dir.join("gitdir")) {
+        let path = path_from_raw_bytes(bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec());
+        if let Some(root) = layout.git_dir.join(path).parent() {
             return root.to_path_buf();
         }
     }
@@ -543,7 +582,7 @@ fn config_entries(listed: &[u8], root: &Path) -> Vec<(PathBuf, String, Vec<u8>)>
 /// A child that outlives its budget says so on stderr before it is dropped
 /// (#9715).
 fn spawn(
-    program: &str,
+    git: Git<'_>,
     dir: &Path,
     args: &[&str],
     timeout: Option<Duration>,
@@ -552,6 +591,14 @@ fn spawn(
     #[cfg(test)]
     SPAWNS.with(|c| c.set(c.get() + 1));
 
+    let program = match git {
+        Git::Checkout { site } => {
+            let remaining = timeout?.checked_sub(started.elapsed())?;
+            return crate::fleet_sync::checkout_ff::git::read_output_as(site, dir, args, remaining)
+                .ok();
+        }
+        Git::Ambient(program) => program,
+    };
     let mut cmd = Command::new(program);
     cmd.arg("-C")
         .arg(dir)
@@ -950,27 +997,31 @@ mod tests {
                 at: Instant::now().checked_sub(ago).unwrap(),
             })
         };
+        let key = |path: &str| CacheKey {
+            dir: PathBuf::from(path),
+            repository_overrides: Default::default(),
+        };
         let mut cache = Cache::default();
         for i in 0..SWEEP_AT {
             cache
                 .layouts
-                .insert(PathBuf::from(format!("/old/{i}")), layout_at(TTL * 2));
+                .insert(key(&format!("/old/{i}")), layout_at(TTL * 2));
         }
         cache
             .layouts
-            .insert(PathBuf::from("/live"), layout_at(Duration::ZERO));
+            .insert(key("/live"), layout_at(Duration::ZERO));
         cache
             .origins
-            .insert(PathBuf::from("/live-origin"), origin_at(Duration::ZERO));
+            .insert(key("/live-origin"), origin_at(Duration::ZERO));
         remember(&mut cache);
         assert_eq!(cache.layouts.len(), 1, "the expired roots are dropped");
-        assert!(cache.layouts.contains_key(Path::new("/live")));
+        assert!(cache.layouts.contains_key(&key("/live")));
         assert_eq!(cache.origins.len(), 1, "a live entry is kept");
 
         for i in 0..MAX_ROOTS {
             cache
                 .origins
-                .insert(PathBuf::from(format!("/o/{i}")), origin_at(Duration::ZERO));
+                .insert(key(&format!("/o/{i}")), origin_at(Duration::ZERO));
         }
         remember(&mut cache);
         assert!(
@@ -1161,17 +1212,115 @@ mod tests {
         assert_eq!(origin_url(&root).as_deref(), Some(URL));
     }
 
-    /// Finding 5: a lookup that stalls on the filesystem costs the caller its
-    /// budget and no more.
+    #[cfg(unix)]
     #[test]
-    fn a_stalled_lookup_costs_the_caller_its_budget() {
-        let started = Instant::now();
-        let got: Option<u8> = run_within(Some(Duration::from_millis(100)), || {
-            std::thread::sleep(Duration::from_secs(3));
-            Some(1)
+    #[parallel(loom_config_env)]
+    fn an_edit_to_a_non_utf8_include_changes_the_effective_origin() {
+        use std::ffi::OsStr;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        let _iso = isolated();
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let included = root.join(".git").join(OsStr::from_bytes(b"url-\xff.cfg"));
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
+        config
+            .write_all(b"\n[include]\n\tpath = url-\xff.cfg\n")
+            .unwrap();
+        for base in ["https://first.invalid/", "https://second.invalid/"] {
+            std::fs::write(&included, instead_of(base, "https://github.com/acme/")).unwrap();
+            assert_eq!(origin_url(&root), Some(format!("{base}app.git")));
+        }
+    }
+
+    #[test]
+    #[parallel(loom_config_env)]
+    fn telemetry_uses_the_requested_checkout_after_an_overridden_ambient_lookup() {
+        let tree = checkout(false);
+        let root = main_of(tree.path());
+        let other = checkout(false);
+        let other_root = main_of(other.path());
+        let other_dir = other_root.join(".git");
+        let expected = "https://checkout.invalid/app.git";
+        let redirected = "https://other.invalid/app.git";
+        git(&root, &["remote", "add", "origin", expected]);
+        git(&other_root, &["remote", "add", "origin", redirected]);
+
+        set_test_git_env(&[
+            ("GIT_DIR", other_dir.to_str().unwrap()),
+            ("GIT_WORK_TREE", other_root.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        let _iso = Isolated;
+
+        assert_eq!(origin_url(&root).as_deref(), Some(redirected));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(checkout_origin_url("prompt_tree", &root, timeout).as_deref(), Some(expected));
+        let (again, forks) = spawns_of(|| checkout_origin_url("external_change", &root, timeout));
+        assert_eq!(again.as_deref(), Some(expected));
+        assert_eq!(forks, 0);
+        assert_eq!(origin_url(&root).as_deref(), Some(redirected));
+        git(&root, &["remote", "set-url", "origin", "https://new.invalid/app.git"]);
+        assert_eq!(
+            checkout_origin_url("prompt_tree", &root, timeout).as_deref(),
+            Some("https://new.invalid/app.git")
+        );
+    }
+
+    /// Keep the metadata read open on a FIFO until after the public bounded
+    /// lookup has returned. Dropping the writer also releases a regressed reader.
+    #[cfg(unix)]
+    #[test]
+    #[parallel(loom_config_env)]
+    fn a_blocked_gitdir_file_read_costs_the_caller_only_its_budget() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        let tree = checkout(true);
+        let root = main_of(tree.path());
+        let fifo = root.join(".git/gitdir");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        let budget = Duration::from_secs(1);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _iso = isolated();
+                let started = Instant::now();
+                let url = origin_url_bounded(&root, budget);
+                tx.send((url, started.elapsed())).unwrap();
+            });
+            let started = Instant::now();
+            let writer = loop {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    Ok(writer) => break writer,
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::ENXIO)
+                            && started.elapsed() < Duration::from_secs(5) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("gitdir reader failed to arrive: {e}"),
+                }
+            };
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+            let (url, elapsed) = result.expect("the caller waited for the stalled filesystem");
+            assert_eq!(url, None);
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         });
-        assert_eq!(got, None);
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-        assert_eq!(run_within(None, || Some(7u8)), Some(7));
     }
 }
