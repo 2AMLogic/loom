@@ -4,7 +4,6 @@
 //! recording and querying agent activity data.
 //!
 //! Domain-specific operations are delegated to submodules:
-//! - [`super::claims`]: Issue claim registry
 //! - [`super::usage_report`]: Token/cost usage report
 //! - [`super::weekly_point_history`]: Daily weekly-limit-point samples
 
@@ -13,9 +12,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
-use super::models::{AgentInput, ClaimResult, ClaimType, IssueClaim};
+use super::models::AgentInput;
 use super::schema::init_schema;
-use super::{claims, usage_report, weekly_point_history};
+use super::{usage_report, weekly_point_history};
 
 /// Activity database for tracking agent inputs and results
 pub struct ActivityDb {
@@ -128,85 +127,6 @@ impl ActivityDb {
         since: NaiveDate,
     ) -> Result<Vec<weekly_point_history::WeeklyPointSample>> {
         weekly_point_history::get_weekly_point_series(&self.conn, since)
-    }
-
-    // ========================================================================
-    // Issue Claim Registry Methods (Issue #1159)
-    // Delegated to claims module
-    // ========================================================================
-
-    /// Attempt to claim an issue or PR for a terminal.
-    pub fn claim_issue(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: &str,
-        label: Option<&str>,
-        agent_role: Option<&str>,
-        stale_threshold_secs: Option<i64>,
-    ) -> Result<ClaimResult> {
-        claims::claim_issue(
-            &self.conn,
-            number,
-            claim_type,
-            terminal_id,
-            label,
-            agent_role,
-            stale_threshold_secs,
-        )
-    }
-
-    /// Release a claim on an issue or PR.
-    pub fn release_claim(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: Option<&str>,
-    ) -> Result<bool> {
-        claims::release_claim(&self.conn, number, claim_type, terminal_id)
-    }
-
-    /// Update the heartbeat for an active claim.
-    pub fn heartbeat_claim(
-        &self,
-        number: i32,
-        claim_type: ClaimType,
-        terminal_id: &str,
-    ) -> Result<bool> {
-        claims::heartbeat_claim(&self.conn, number, claim_type, terminal_id)
-    }
-
-    /// Get a specific claim if it exists.
-    pub fn get_claim(&self, number: i32, claim_type: ClaimType) -> Result<Option<IssueClaim>> {
-        claims::get_claim(&self.conn, number, claim_type)
-    }
-
-    /// Get all active claims.
-    pub fn get_all_claims(&self) -> Result<Vec<IssueClaim>> {
-        claims::get_all_claims(&self.conn)
-    }
-
-    /// Get claims for a specific terminal.
-    pub fn get_claims_by_terminal(&self, terminal_id: &str) -> Result<Vec<IssueClaim>> {
-        claims::get_claims_by_terminal(&self.conn, terminal_id)
-    }
-
-    /// Release all stale claims and return the count of claims released.
-    pub fn release_stale_claims(&self, stale_threshold_secs: i64) -> Result<usize> {
-        claims::release_stale_claims(&self.conn, stale_threshold_secs)
-    }
-
-    /// Release all claims for a specific terminal.
-    pub fn release_terminal_claims(&self, terminal_id: &str) -> Result<usize> {
-        claims::release_terminal_claims(&self.conn, terminal_id)
-    }
-
-    /// Get a summary of all claims for visibility.
-    pub fn get_claims_summary(
-        &self,
-        stale_threshold_secs: i64,
-    ) -> Result<super::models::ClaimsSummary> {
-        claims::get_claims_summary(&self.conn, stale_threshold_secs)
     }
 }
 
@@ -332,6 +252,4 @@ mod tests {
 
         Ok(())
     }
-
-    // Issue Claim Registry tests: see claims.rs
 }
