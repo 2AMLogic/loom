@@ -9251,15 +9251,19 @@ _extract_rm_targets_scan() {
             }
         }
     }
-    function pop_fn(   n, arr, i) {
+    function pop_fn(   n, arr, i, lk) {
         if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_body[fdepth])
         # A call of a nested definition starts in the directory the
         # enclosing body leaves active, not the one at the definition (#16365).
         # prevlink is the link before the `;` that precedes the closing brace.
         if (fn_kind[fdepth] == "b" && (fdepth in fn_defs)) {
             n = split(fn_defs[fdepth], arr, " ")
+            # A plain group closed just before this brace ran a literal cd in
+            # this shell: the `;` before this `}` cleared cdlink, so carry the
+            # link the close of the group saw (grp_carry_fd/grp_carry_link).
+            lk = prevlink || (grp_carry_fd == fdepth && grp_carry_link)
             for (i = 1; i <= n; i++) {
-                if (prevlink && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
+                if (lk && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
                 else { delete fn_base[arr[i]]; fn_baseunres[arr[i]] = 1 }
             }
             delete fn_defs[fdepth]
@@ -9269,6 +9273,8 @@ _extract_rm_targets_scan() {
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
             curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
             off = fn_off[fdepth]
+        } else {
+            grp_carry_fd = fdepth - 1; grp_carry_link = prevlink
         }
         fdepth--
     }
@@ -9330,7 +9336,7 @@ _extract_rm_targets_scan() {
         if (startunres != 1) cdlink = 0
         # Only frames opened on THIS line are closed on it (see pop_fn()): a
         # body spanning lines is attributed per line, never across the reset.
-        fdepth = 0
+        fdepth = 0; grp_carry_fd = 0
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
         # newline records none: when the counts disagree the operators cannot be
@@ -9345,6 +9351,7 @@ _extract_rm_targets_scan() {
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
+            if (seg !~ /^\}/) grp_carry_fd = 0
             # THE `}` OF A BRACE FRAME (#15463, #16191). Bash requires `;`
             # (or a newline) before it, and qsplit() makes that `;` a segment
             # separator, so the operator test above zeroed cdlink for it: a

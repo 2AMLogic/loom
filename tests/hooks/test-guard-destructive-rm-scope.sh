@@ -434,6 +434,10 @@ assert_allow "#16365: restoring an installer restores its own pending definition
     'g() { :; }; configure() { g() { :; }; }; ( configure() { cd /usr && g() { rm -f fixture-note; }; }; : ); configure; g' "$REPO_ROOT"
 assert_allow "#16365: a later cd in the installer body decides the call directory" \
     'f() { cd /usr && g() { rm -f judge-fixture; } && cd /tmp; } && f && g' "$REPO_ROOT"
+assert_allow "#16365: a cd in a plain group at the end of the installer body decides the call directory" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; }; } && f && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a group cd that is not last leaves the later directory judged" \
+    'f() { cd /tmp && g() { rm -f a; } && { cd /usr; }; } && f && g' '/usr/a$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: the directory the installer leaves active is the one judged" \
     'f() { cd /tmp && g() { rm -f a; } && cd /usr; } && f && g' '/usr/a$' "$REPO_ROOT"
 # Row 2 (false deny): a second `name() { … }` header resets the record.
