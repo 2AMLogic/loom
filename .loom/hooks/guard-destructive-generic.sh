@@ -2690,6 +2690,9 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         break
     }
     if (j > m) return ""
+    # A quoted absolute path with literal bytes and simple variable expansions
+    # is one external executable name even when its basename is dynamic.
+    if (w ~ /^"\/([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
     if (cls != "cd") return ""
@@ -2763,6 +2766,65 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
         }
         if (i > n) return n + 1
     }
+}
+# Keep qsplit output and its operator table intact for the operation scanners.
+# Only the cwd trackers need to distinguish expression operands from commands.
+function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, first, kind, j, depth, endpos, chars, nch, op) {
+    buf = qsplit(s, 0, 1)
+    nl_cont_flags(buf, contseg)
+    if (!index(s, "[[") && !index(s, "((")) return buf
+    n = split(buf, a, "\n")
+    for (i = 1; i <= n; i++) {
+        p = a[i]
+        # Require an unambiguous command boundary. qsplit deliberately also
+        # splits escaped operators and live substitutions. Leave such input,
+        # comments, heredocs and unfinished quotes to the conservative scan.
+        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "var", p)
+        if (p ~ /[\\`]|\$[({]|[<>]\(|<</) break
+        gsub(/"[^"]*"|\047[^\047]*\047/, "word", p)
+        if (p ~ /["\047#]/) break
+        if (!first) {
+            if (i > 1 && qsplit_op[i - 1] !~ /^(;|&&|\|\||\n)$/) continue
+            sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*/, "", p)
+            if (sub(/^\[\[([ \t]+|$)/, "", p)) kind = "test"
+            else if (sub(/^\(\(/, "", p)) kind = "arith"
+            else continue
+            first = i
+            depth = 0
+        }
+        endpos = 0
+        if (kind == "test") {
+            j = index(p, "]]")
+            if (j && (j == 1 || substr(p, j - 1, 1) ~ /[ \t()]/)) endpos = j + 2
+            else if (j) first = 0
+        } else if (p ~ /[()]/) {
+            # A single unmatched close can be a subshell. Require both
+            # arithmetic closers together, after balancing interior parens.
+            nch = split(p, chars, "")
+            for (j = 1; j <= nch; j++) {
+                if (chars[j] == "(") depth++
+                else if (chars[j] == ")") {
+                    if (depth) depth--
+                    else {
+                        if (chars[j + 1] == ")") endpos = j + 2
+                        else first = 0
+                        break
+                    }
+                }
+            }
+        }
+        if (endpos) {
+            # Only the condition and its own file redirections may occupy
+            # this segment. The write scanner still sees every redirect.
+            if (substr(p, endpos) ~ /^[ \t]*([0-9]*(>>?|<)[ \t]*[A-Za-z0-9_.$\/+-]+[ \t]*)*$/) {
+                for (j = first; j <= i; j++) testseg[j] = 1
+            }
+            first = 0
+        }
+        op = qsplit_op[i]
+        if (op != "&&" && op != "||" && op != "\n" && !(kind == "arith" && (op == "&" || op == "|"))) first = 0
+    }
+    return buf
 }
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
@@ -5501,9 +5563,8 @@ parse_force_ops() {
                                        # close is expected.
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        buf = qsplit(buf, 0, 1)
+        buf = cwd_qsplit(buf, contseg, testseg)
         n = split(buf, segs, "\n")
-        nl_cont_flags(buf, contseg)
         for (i = 1; i <= n; i++) {
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             seg = segs[i]
@@ -5651,7 +5712,7 @@ parse_force_ops() {
             # a word this scan cannot resolve (c$()d, ${C:-c}d, a cd behind a
             # group or conditional) makes the cwd UNKNOWN, which the caller
             # turns into an ask instead of judging a stale cwd.
-            cdk = contseg[i] ? "" : cd_seg_class(seg)
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(seg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -5807,8 +5868,7 @@ resolve_stash_cwd() {
     BEGIN { curcwd = startcwd; UNK = unknown_cwd() }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
-        buf = qsplit(buf, 0, 1)
-        nl_cont_flags(buf, contseg)
+        buf = cwd_qsplit(buf, contseg, testseg)
         n = split(mask_ws(buf), segs, "\n")
         for (i = 1; i <= n; i++) {
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
@@ -5846,7 +5906,7 @@ resolve_stash_cwd() {
             # --git-dir is prefixed with the sentinel, which the caller
             # detects. wseg (whitespace in quotes masked) is passed so a
             # quoted cd argument with a space stays ONE word (#6552).
-            cdk = contseg[i] ? "" : cd_seg_class(wseg)
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -11082,7 +11142,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
         buf = mask_heredoc_bodies_selective(buf, 1)
-        $0 = qsplit(buf)   # quote-aware segmentation (#3755)
+        $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #
@@ -11112,7 +11172,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
         wbuf = mask_ws($0)
         gbuf = mask_gt(wbuf)
         n = split($0, segs, "\n")
-        nl_cont_flags($0, contseg)   # segment begins inside a quoted span (repo#600)
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11150,12 +11209,12 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                 sw_pending = 0
             }
             while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
-            while (seg ~ /^\(/ && seg !~ /^\(\(/) {
+            while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                 sw_depth++
                 sw_stack[sw_depth] = curcwd
                 sub(/^\([ \t]*/, "", seg)
             }
-            if (sw_depth > 0) {
+            if (!testseg[i] && sw_depth > 0) {
                 _pq = seg
                 gsub(/"[^"]*"/, "", _pq)
                 gsub(/'"'"'[^'"'"']*'"'"'/, "", _pq)
@@ -11173,7 +11232,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
-            cdk = contseg[i] ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
@@ -11242,7 +11301,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             mm = split(mseg, mtoks, /[ \t]+/)
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082).
-            if (toks[1] == "popd") {
+            if (!testseg[i] && toks[1] == "popd") {
                 if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
                 continue
             }
@@ -11254,7 +11313,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # literal-word arm. An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
-            if (cdk == "cd" || (toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+            if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {

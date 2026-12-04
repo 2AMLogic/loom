@@ -376,6 +376,35 @@ for separator in '; ' $'\n'; do
         "$PEER_PIN" "${multiline_echo}${separator}git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
 done
 
+# Compound test operands cannot change the shell cwd. Exercise each reader of
+# the command-word classifier using its normal hook entry point.
+for condition in \
+    'mode=build; [[ -n "$mode" && "$mode" == build ]]' \
+    'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
+    'count=1; (( 1 && $count ))' \
+    'count=1; (( ($count + 1) && ($count || 0) ))' \
+    'mode=build; if [[ -n "$mode" && "$mode" == build ]]; then true; fi'; do
+    assert_allow_env "relative write after $condition" \
+        "$PEER_PIN" "$condition && printf ok > notes.txt" "$PEER_WT1"
+    assert_allow_env "stash recovery after $condition" \
+        "$PEER_PIN" "$condition && git stash pop" "$PEER_WT1"
+    LOOM_FORCE_SCOPE=protected assert_allow_env "own-branch push after $condition" \
+        "$PEER_PIN" "$condition && git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
+done
+assert_deny_env "a cd after the closing test delimiter changes the write directory" \
+    "$PEER_PIN" "count=1; (( 1 && \$count )) && cd $PEER_REPO && printf ok > notes.txt" "$PEER_WT1"
+assert_allow_env "a cd after the closing test delimiter can restore the worktree" \
+    "$PEER_PIN" 'mode=build; [[ -n "$mode" && "$mode" == build ]]'" && cd $PEER_WT1 && printf ok > notes.txt" "$PEER_REPO"
+assert_allow_env "quoted test delimiters and a newline after && are operands" \
+    "$PEER_PIN" 'mode=build; [[ "]]" == "]]" &&
+        "$mode" == build ]] && printf ok > notes.txt' "$PEER_WT1"
+assert_allow_env "a condition with its own redirection preserves cwd for the next write" \
+    "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt && printf ok > second.txt' "$PEER_WT1"
+assert_deny_env "a condition still checks its own redirection in the main checkout" \
+    "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt' "$PEER_REPO"
+assert_allow_env "a quoted external executable path preserves the working directory" \
+    "$PEER_PIN" 'tool=true; "/usr/bin/$tool" && printf ok > notes.txt' "$PEER_WT1"
+
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true
 rm -rf "$PEER_EXT_BASE" "$PEER_REPO"
