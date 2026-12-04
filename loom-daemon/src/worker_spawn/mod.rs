@@ -1681,10 +1681,7 @@ fn run_preflight(
                 LaunchError::config(format!("Codex account selection failed: {error}"))
                     .with_stage(LaunchStage::Credential)
             })?;
-            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding
-            else {
-                unreachable!("Codex selection returned a non-Codex binding");
-            };
+            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
             // Match tokens select --export. A normal pool draw sets CODEX_HOME
             // without introducing the higher-priority LOOM_CODEX_HOME pin.
             command
@@ -1916,6 +1913,9 @@ fn run_preflight(
                 )
             })
         {
+            if runtime == "opencode" {
+                crate::observability::lifecycle::opencode::bind(&mut command, run.context());
+            }
             run.command(&mut command);
             runtime_span = Some(run);
         }
@@ -1931,7 +1931,15 @@ fn run_preflight(
         exec(command)
     };
     if let Some(span) = runtime_span {
-        span.finish("spawn_failed", crate::telemetry::trace::SpanStatus::Error);
+        let mut attrs =
+            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+        if runtime == "opencode" {
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+        }
+        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
     }
     result
 }

@@ -249,17 +249,20 @@ pub(crate) fn never_started_reason(
 /// not the telemetry projection, so a Champion `requeued` holds for any gate
 /// (`ci_pending`, `merge_rc<N>`, `pin_missing`): not merged, still approved,
 /// retry shortly. A Champion `skipped` stop is not listed and climbs the
-/// no-progress ladder.
+/// no-progress ladder — except the typed broker-unavailable stop (#16588),
+/// which releases as its own neutral outcome.
 const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 
 /// The captain release outcome for a step that ended `class` / `reason`: the
 /// class, except that a `noop` waiting on CI is `ci_wait` (#12551), which the
-/// captain holds briefly instead of climbing its no-progress ladder, and a
+/// captain holds briefly instead of climbing its no-progress ladder; a
 /// `failed` whose seat's sandbox refused every tool call is
-/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506),
-/// which the captain holds not at all and charges to no streak — the same
-/// nothing the ledger charges it (`effect_of`, #14455). Keyed on the line
-/// like the ledger, so the two never disagree about one step.
+/// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506);
+/// and a Champion stop whose session could not reach its status broker is
+/// [`crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME`] (#16588) —
+/// both held not at all and charged to no streak: the seat's or the
+/// placement's fault, never the item's. Keyed on the line like the ledger, so
+/// the two never disagree about one step.
 fn release_token(class: &'static str, reason: &str) -> &'static str {
     if class == "noop" && CI_WAIT_REASONS.contains(&reason) {
         crate::fleet_dispatch::table::CI_WAIT_OUTCOME
@@ -267,6 +270,9 @@ fn release_token(class: &'static str, reason: &str) -> &'static str {
         && reason == crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE
     {
         crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME
+    } else if class == "noop" && reason == crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE
+    {
+        crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME
     } else {
         class
     }
@@ -341,29 +347,74 @@ pub(crate) fn unlined_release_class(marker_noop: bool, fallback: &'static str) -
     }
 }
 
+/// The outcome a step that wrote no `LOOM_STEP_OUTCOME` line left in its own
+/// dispatch's section of the log (#14874): a Champion step's `CHAMPION-STEP`
+/// outcome folded onto the four classes
+/// ([`crate::step_dispatch::outcome_ledger::parse_champion_line`]). Read once
+/// per end and shared by the captain release and the `loom.sweep` close
+/// (#16720), so the two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SectionOutcome {
+    pub(crate) outcome: crate::step_dispatch::outcome_ledger::StepOutcome,
+    /// The bounded gate a `requeued` / `skipped` Champion stop named
+    /// ([`crate::observability::step_verdict::champion::stop_reason`]:
+    /// a known token, `merge_rc<N>`, else `unspecified`). `None` for any
+    /// other outcome, `broker_unavailable` included (its reason already is
+    /// the gate). The line's free text never rides here.
+    pub(crate) gate: Option<String>,
+}
+
+/// `log`'s outcome for `(role, item)` in `sweep_id`'s own dispatch section
+/// ([`SectionOutcome`]). `None` for an unreadable log, a log with no section
+/// of this sweep (none, or only other dispatches'), and a section with no
+/// matching line.
+pub(crate) fn section_outcome(
+    log: &Path,
+    sweep_id: &str,
+    role: StepRole,
+    item: u32,
+) -> Option<SectionOutcome> {
+    use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
+    let bytes = std::fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // No section of this sweep in the log — none, or only other
+    // dispatches' — so a later dispatch's outcome is not its own.
+    let DispatchSection::Section(section) = outcome_ledger::dispatch_section(&text, sweep_id)
+    else {
+        return None;
+    };
+    if role.role_name() != "champion" {
+        return outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| {
+            SectionOutcome {
+                outcome,
+                gate: None,
+            }
+        });
+    }
+    outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
+        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
+            .then(|| crate::observability::step_verdict::champion::stop_reason(raw));
+        SectionOutcome { outcome, gate }
+    })
+}
+
+/// The captain release class of a [`section_outcome`]; `failed` when there
+/// is none. Pure.
+pub(crate) fn section_release_class(outcome: Option<&SectionOutcome>) -> &'static str {
+    outcome.map_or("failed", |o| release_token(o.outcome.class.as_str(), &o.outcome.reason))
+}
+
 /// The release class of a step that wrote no `LOOM_STEP_OUTCOME` line: a
-/// Champion step's `CHAMPION-STEP` outcome folded onto the four classes
-/// ([`crate::step_dispatch::outcome_ledger::parse_outcome_line`]), read in
-/// its own dispatch's section of the log (#14874); else `failed`.
+/// Champion step's `CHAMPION-STEP` outcome folded onto the four classes,
+/// read in its own dispatch's section of the log (#14874); else `failed`.
+#[cfg(test)]
 pub(crate) fn release_class_fallback(
     log: &Path,
     sweep_id: &str,
     role: StepRole,
     item: u32,
 ) -> &'static str {
-    let Ok(bytes) = std::fs::read(log) else {
-        return "failed";
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
-        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => {
-            crate::step_dispatch::outcome_ledger::parse_outcome_line(section, role, item)
-                .map_or("failed", |o| release_token(o.class.as_str(), &o.reason))
-        }
-        // No section of this sweep in the log — none, or only other
-        // dispatches' — so a later dispatch's outcome is not its release.
-        _ => "failed",
-    }
+    section_release_class(section_outcome(log, sweep_id, role, item).as_ref())
 }
 
 /// Steps whose exit-time provider feedback classified the launch's failure
@@ -751,18 +802,19 @@ impl SweepRegistry {
                 started_at,
             )
             .is_some();
+        // #16720: a step with no line reads its own section's outcome once;
+        // the release below and the span close both take this value.
+        let unlined = line
+            .is_none()
+            .then(|| section_outcome(&log_path, sweep_id, role, item))
+            .flatten();
         let release_class = if let Some(reason) = seat_busy {
             reason
         } else if let Some(refusal) = provider_refusal {
             refusal.release_outcome()
         } else {
             line.as_ref().map_or_else(
-                || {
-                    unlined_release_class(
-                        marker_noop,
-                        release_class_fallback(&log_path, sweep_id, role, item),
-                    )
-                },
+                || unlined_release_class(marker_noop, section_release_class(unlined.as_ref())),
                 release_class_of_line,
             )
         };
@@ -795,7 +847,17 @@ impl SweepRegistry {
             ran_for,
             self.quarantine_config.insta_crash_secs,
         );
-        crate::fleet_dispatch::worker::release(sweep_id, release_class);
+        // #16722: the outcome line's reason (or its section's fold), which
+        // decides whether a no-progress release sends the claim's inputs. A
+        // seat or provider refusal has its own token and sends none.
+        let release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
+            None
+        } else {
+            line.as_ref()
+                .map(|l| l.reason.as_str())
+                .or_else(|| unlined.as_ref().map(|o| o.outcome.reason.as_str()))
+        };
+        crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
         if !self.config.skip_label_flip {
             let reason = seat_busy.or(never_started).unwrap_or(match end {
                 StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
@@ -907,6 +969,9 @@ impl SweepRegistry {
             provider_refusal,
             post,
             verdict.as_ref(),
+            // #16720: only a Champion step's section outcome rides its close;
+            // every other role closes as before.
+            unlined.as_ref().filter(|_| role.role_name() == "champion"),
         );
         // #16273: the same class on the `loom.sweep` close, with the scope's
         // peak and limit beside it; the exit code the close already carries

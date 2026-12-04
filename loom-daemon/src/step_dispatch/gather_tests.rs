@@ -582,6 +582,46 @@ mod held_at_head {
         HashMap::from([(5, v.to_string())])
     }
 
+    /// #16709: the second-review Judge step stands only at the approved head.
+    #[test]
+    fn a_second_review_stands_only_at_the_approved_head() {
+        let second = || {
+            let rows = vec![row(5, &["loom:pr", "loom:blocked"], "", true)];
+            let markers = PullMarkers {
+                champion_hold: true,
+                second_review: Some(step_item::SecondReview {
+                    head: HEAD.to_string(),
+                    exclude_runtimes: vec!["claude".to_string()],
+                }),
+                ..PullMarkers::default()
+            };
+            let pulls = vec![pull_from_row(&rows[0], markers)];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let items = step_item::classify(&inputs);
+            assert_eq!(items[0].step(), Some(Step::Judge), "{items:?}");
+            items
+        };
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &map(&HEAD[..12])), 0);
+        assert_eq!(items[0].step(), Some(Step::Judge));
+        assert!(items[0].second_review.is_some());
+        // The head moved: back to the Champion row, asking for nothing.
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 1);
+        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+        assert_eq!(items[0].second_review, None);
+        // An unknown head fails closed the same way.
+        let mut items = second();
+        assert_eq!(second_review_at_head(&mut items, &HashMap::new()), 1);
+        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+    }
+
     fn run(
         heads: &HashMap<u32, String>,
         hold: &HashMap<u32, String>,
@@ -796,4 +836,199 @@ fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
             .any(|(level, line)| *level == log::Level::Warn && line.contains("fail-open, #16162")),
         "{lines:?}"
     );
+}
+
+/// #16722: a drawn Judge step's inputs, from the draw's own reads only.
+mod judge_inputs {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-03T12:00:00Z".parse().unwrap()
+    }
+
+    fn pr_row(comments: u32) -> RestIssue {
+        RestIssue {
+            comments,
+            ..row(5, &["loom:review-requested", "loom:reviewing"], "", true)
+        }
+    }
+
+    fn rows(comments: u32) -> Vec<RestIssue> {
+        vec![pr_row(comments), row(2, &["loom:curated"], "", false)]
+    }
+
+    fn summaries(state: &str) -> std::collections::BTreeMap<u32, crate::discovery::ItemExtras> {
+        std::collections::BTreeMap::from([(
+            5,
+            crate::discovery::ItemExtras {
+                checks: Some(crate::discovery::Checks {
+                    state: state.to_string(),
+                    started_at: Some("2026-12-03T10:00:00Z".to_string()),
+                }),
+                ..Default::default()
+            },
+        )])
+    }
+
+    /// The PR's comments: one operator ruling and the step's own lease.
+    fn listing() -> Vec<Value> {
+        vec![
+            json!({"id": 1, "body": "Ruling: ship A", "updated_at": "2026-12-03T09:00:00Z"}),
+            json!({"id": 2, "body": "<!-- loom:pr-lease-released role=judge host=h -->",
+                   "updated_at": "2026-12-03T11:00:00Z"}),
+        ]
+    }
+
+    /// The draw's items: a Judge step on PR 5 and a curated issue. The rows
+    /// `fill` reads carry the step's own claim label on top.
+    fn items() -> Vec<Item> {
+        let rows = vec![
+            row(5, &["loom:review-requested"], "", true),
+            row(2, &["loom:curated"], "", false),
+        ];
+        let items = classify_rows(&rows, &IssueFacts::default());
+        assert!(items.iter().any(|i| i.step() == Some(Step::Judge)), "{items:?}");
+        items
+    }
+
+    fn fill(
+        rows: &[RestIssue],
+        summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+        listing: Option<Vec<Value>>,
+    ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
+        let mut items = items();
+        let heads = HashMap::from([(5, HEAD.to_string())]);
+        fill_judge_inputs(&mut items, &heads, rows, summaries, now(), |_| {
+            listing.clone().map(|l| {
+                let n = u32::try_from(l.len()).unwrap();
+                (l, n)
+            })
+        });
+        // Only the Judge step is ever given inputs.
+        assert!(items
+            .iter()
+            .filter(|i| i.step() != Some(Step::Judge))
+            .all(|i| i.inputs.is_none()));
+        items.into_iter().find(|i| i.pr == Some(5)).unwrap().inputs
+    }
+
+    #[test]
+    fn a_judge_step_read_whole_carries_complete_inputs() {
+        let fp = fill(&rows(2), Some(&summaries("success")), Some(listing())).unwrap();
+        assert!(fp.is_complete_for("judge"));
+        assert_eq!(fp.head.as_deref(), Some(HEAD));
+        // The claim label is bookkeeping: the same as without it.
+        assert_eq!(
+            fp.labels,
+            Some(crate::step_dispatch::input_fingerprint::labels_field(["loom:review-requested"]))
+        );
+        // The same reads give the same value: the next draw compares equal.
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), Some(listing())), Some(fp));
+    }
+
+    #[test]
+    fn each_input_the_draw_reads_moves_the_value() {
+        let base = fill(&rows(2), Some(&summaries("success")), Some(listing())).unwrap();
+        let ci = fill(&rows(2), Some(&summaries("failure")), Some(listing())).unwrap();
+        let mut more = listing();
+        more.push(
+            json!({"id": 3, "body": "Please re-check", "updated_at": "2026-12-03T11:30:00Z"}),
+        );
+        let comment = fill(&rows(3), Some(&summaries("success")), Some(more)).unwrap();
+        let mut relabel = rows(2);
+        relabel[0].labels.push("loom:important".into());
+        let labels = fill(&relabel, Some(&summaries("success")), Some(listing())).unwrap();
+        for other in [ci, comment, labels] {
+            assert_eq!(
+                base.compare(&other, "judge"),
+                crate::step_dispatch::input_fingerprint::Comparison::Changed
+            );
+        }
+        // A lease renewal moves nothing.
+        let mut renewed = listing();
+        renewed[1]["updated_at"] = json!("2026-12-03T11:45:00Z");
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), Some(renewed)), Some(base));
+    }
+
+    #[test]
+    fn a_missing_or_stale_read_sends_no_inputs() {
+        // Off the worklist: no check summary.
+        assert_eq!(fill(&rows(2), None, Some(listing())), None);
+        let no_checks =
+            std::collections::BTreeMap::from([(5, crate::discovery::ItemExtras::default())]);
+        assert_eq!(fill(&rows(2), Some(&no_checks), Some(listing())), None);
+        // No cached comment listing for the row's `updated_at`.
+        assert_eq!(fill(&rows(2), Some(&summaries("success")), None), None);
+        // A listing that counts fewer comments than the row (read before the
+        // newest one) is stale: never an input that could compare equal.
+        assert_eq!(fill(&rows(3), Some(&summaries("success")), Some(listing())), None);
+        // No head.
+        let mut items = items();
+        fill_judge_inputs(
+            &mut items,
+            &HashMap::new(),
+            &rows(2),
+            Some(&summaries("success")),
+            now(),
+            |_| Some((listing(), 2)),
+        );
+        assert!(items.iter().all(|i| i.inputs.is_none()));
+    }
+
+    /// #16709: a Judge step drawn as an independent second review sends no
+    /// inputs (time-only), so an input-equal captain hold left by the first
+    /// Judge at the same head can never suppress it. A normal Judge step at
+    /// the same head, with the same reads, still sends them.
+    #[test]
+    fn a_second_review_judge_step_sends_no_inputs() {
+        let fill_with = |second: bool| {
+            let mut items = items();
+            if second {
+                let judge = items.iter_mut().find(|i| i.pr == Some(5)).unwrap();
+                judge.second_review = Some(step_item::SecondReview {
+                    head: HEAD.to_string(),
+                    exclude_runtimes: vec!["claude".to_string()],
+                });
+            }
+            let heads = HashMap::from([(5, HEAD.to_string())]);
+            let set = fill_judge_inputs(
+                &mut items,
+                &heads,
+                &rows(2),
+                Some(&summaries("success")),
+                now(),
+                |_| Some((listing(), 2)),
+            );
+            let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
+            assert_eq!(judge.step(), Some(Step::Judge));
+            (set, judge.inputs)
+        };
+        let (set, inputs) = fill_with(true);
+        assert_eq!(set, 0);
+        assert_eq!(inputs, None);
+        let (set, inputs) = fill_with(false);
+        assert_eq!(set, 1);
+        assert!(inputs.is_some_and(|fp| fp.is_complete_for("judge")));
+    }
+
+    /// A head with no deciding check rows (the mirror's `none`, e.g. every
+    /// Actions run ended `startup_failure`, 2am#6467): the Judge's answer
+    /// there turns on the head's age, which no input records, so it sends
+    /// nothing and its `ci_pending` release stays time-only. An empty state
+    /// is treated the same way.
+    #[test]
+    fn a_head_with_no_check_rows_sends_no_inputs() {
+        for state in ["none", "NONE", " none ", ""] {
+            assert_eq!(
+                fill(&rows(2), Some(&summaries(state)), Some(listing())),
+                None,
+                "state {state:?}"
+            );
+        }
+        // A pending summary still sends them.
+        assert!(fill(&rows(2), Some(&summaries("pending")), Some(listing())).is_some());
+    }
 }

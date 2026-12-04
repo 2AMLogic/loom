@@ -917,6 +917,13 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // improvised prefixes. Own per-repo cooldown, shared with the eager tier.
     let _ = crate::target_orphan_reclaim::run_for(repo_root);
 
+    // #16376: the per-host OpenCode session store grows without bound (10–21 GB
+    // on the crew hosts). Host-level like the passes above, own host-wide
+    // evaluation cooldown; the expensive step runs only in a moment no process
+    // holds the store, so a busy host pays a `/proc` walk per tick. See
+    // `crate::opencode_db_rotation`'s module docs.
+    crate::opencode_db_rotation::run_for(repo_root);
+
     report
 }
 
@@ -1133,14 +1140,11 @@ pub fn spawn_multi_worktree_reaper_task(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "worktree_reaper: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "worktree_reaper",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots.clone() {
                 // Orphaned *process* trees first (#5110): a runaway driver
