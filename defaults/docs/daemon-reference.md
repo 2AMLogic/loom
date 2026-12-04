@@ -2709,9 +2709,12 @@ blocker is Loom-owned:
   the same repository. Repairs respect the checkout write gates and live Git
   check, preserve additional URLs, and omit URLs and Git stderr from repair
   diagnostics. Roster URLs containing credentials are ineligible for repair.
-  After changing the URL, the pass fetches the registered branch before
-  self-heal or fast-forward can use it. A marker in the Git directory keeps
-  that requirement across offline passes, fetch failures, and daemon restarts.
+  A missing origin is recreated. An existing origin with a missing fetch URL
+  keeps its fetch and push settings. After repair the pass asks the registered
+  remote for its default branch, fetches it, and updates the clone’s
+  `origin/HEAD` before self-heal or fast-forward can use it. A marker in the
+  Git directory keeps that requirement across offline passes, failed
+  verification, and daemon restarts.
 - **Escalation.** A hold in `mid-operation`, `fetch-failed`, `ahead`, `diverged`,
   `dirty` or `would-overwrite` that stays for 120 minutes
   (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`) produces one `escalated` event and an
@@ -2719,9 +2722,9 @@ blocker is Loom-owned:
   hold clears. A remote that `workspace_resync` has continuously backed off for
   that same threshold while the host is online also transitions to `fetch-failed`
   instead of silently comparing against a frozen `origin/<default>` (#16000).
-  Memory is per process, so a restart asks once more. A hold whose only blocker
-  is a tracked change does not get that far: the rescue above runs on the pass
-  that would have asked.
+  An offline pass resets that backoff timer. Memory is per process, so a
+  restart asks once more. A hold whose only blocker is a tracked change does
+  not get that far: the rescue above runs on the pass that would have asked.
 - **Telemetry.** Each step is an event on `fleet_sync.checkout` with kind
   `origin-repaired`, `rescue-ref`, `lock-removed`, `stash`, `rescued`, `abort`,
   `reattached`, `repaired`, `rehomed`, `still-held`, `repair-failed`,

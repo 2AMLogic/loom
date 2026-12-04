@@ -1834,6 +1834,32 @@ fn a_backed_off_remote_past_threshold_reports_fetch_failed() {
 }
 
 #[test]
+fn an_offline_pass_restarts_the_online_backoff_clock() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let online = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let offline = Knobs {
+        network: false,
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    for (mins, knobs, state) in [
+        (0, &online, CheckoutState::Current),
+        (1, &offline, CheckoutState::Current),
+        (121, &online, CheckoutState::Current),
+        (240, &online, CheckoutState::Current),
+        (241, &online, CheckoutState::FetchFailed),
+    ] {
+        let pass = pass_at(&fx, knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
 fn a_parked_non_default_branch_is_recorded_in_the_telemetry_store() {
     use crate::observability::ops::capture::{capture, without_global_sink};
     use crate::telemetry::TelemetryRecord;
@@ -2070,6 +2096,113 @@ fn repair_replaces_only_the_effective_fetch_url_and_preserves_mirrors() {
         format!("{expected}\n{expected}")
     );
     assert_eq!(git(&fx.host, &["remote", "get-url", "--push", "origin"]), "/push-mirror");
+}
+
+#[test]
+fn origin_repair_uses_the_registered_default_even_when_the_old_branch_exists() {
+    let fx = loom_fixture();
+    git(
+        &fx.base(),
+        &[
+            "clone",
+            "--bare",
+            fx.origin.to_str().unwrap(),
+            "registered.git",
+        ],
+    );
+    let registered = fx.base().join("registered.git");
+    let tip = fx.push("trunk.txt", "registered default\n");
+    git(
+        &fx.seed,
+        &[
+            "push",
+            registered.to_str().unwrap(),
+            "HEAD:refs/heads/trunk",
+        ],
+    );
+    git(&registered, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    let knobs = Knobs {
+        expected_origin: Some(registered.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+
+    let found = pass_at(&fx, &knobs, &mut Memory::default(), much_later());
+    assert_eq!(only(&found).branch.as_deref(), Some("trunk"), "{found:?}");
+    assert_eq!(
+        git(&fx.host, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/trunk"
+    );
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "trunk");
+    assert_eq!(fx.head(), tip);
+    assert!(!fx.host.join(".git/loom-origin-fetch-pending").exists());
+}
+
+#[test]
+fn origin_repair_recreates_a_missing_remote_and_its_default_branch() {
+    let fx = loom_fixture();
+    git(&fx.host, &["remote", "remove", "origin"]);
+    let tip = fx.push("registered.txt", "tip\n");
+    let knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+    let found = pass(&fx, &knobs);
+    assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
+    assert_eq!(
+        git(&fx.host, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/main"
+    );
+    assert_eq!(fx.head(), tip);
+    assert!(!fx.host.join(".git/loom-origin-fetch-pending").exists());
+}
+
+#[test]
+fn origin_repair_waits_for_a_usable_advertised_default_before_clearing_the_marker() {
+    let fx = loom_fixture();
+    let before = fx.head();
+    let tip = fx.push("registered.txt", "tip\n");
+    git(&fx.origin, &["branch", "release+temp", &tip]);
+    git(&fx.origin, &["symbolic-ref", "HEAD", "refs/heads/release+temp"]);
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+    let knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+    let marker = fx.host.join(".git/loom-origin-fetch-pending");
+    let held = pass(&fx, &knobs);
+    assert_eq!(only(&held).state, CheckoutState::FetchFailed, "{held:?}");
+    assert_eq!(held.fetches, 0);
+    assert_eq!(fx.head(), before);
+    assert!(marker.exists());
+
+    git(&fx.origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let retried = pass(&fx, &knobs);
+    assert_eq!(only(&retried).state, CheckoutState::FastForwarded, "{retried:?}");
+    assert_eq!(fx.head(), tip);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn origin_repair_restores_a_missing_url_without_reconfiguring_the_remote() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    let fetch = "+refs/heads/main:refs/remotes/origin/main";
+    git(&fx.host, &["config", "remote.origin.fetch", fetch]);
+    git(&fx.host, &["config", "remote.origin.pushurl", "/push-mirror"]);
+    git(&fx.host, &["config", "--unset-all", "remote.origin.url"]);
+    let tip = fx.push("registered.txt", "tip\n");
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), expected);
+    assert_eq!(git(&fx.host, &["config", "--get-all", "remote.origin.fetch"]), fetch);
+    assert_eq!(git(&fx.host, &["remote", "get-url", "--push", "origin"]), "/push-mirror");
+    assert_eq!(fx.head(), tip);
 }
 
 #[test]

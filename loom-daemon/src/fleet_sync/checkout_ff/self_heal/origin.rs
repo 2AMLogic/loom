@@ -104,7 +104,12 @@ fn effective(env: &Env<'_>, root: &Path) -> Result<Option<String>, &'static str>
 /// A single-valued remote can be replaced without passing its old URL to
 /// Git. For multiple URLs select only an unambiguous, credential-free first
 /// value; leave every mirror and push URL in place.
-fn set_url(env: &Env<'_>, root: &Path, expected: &str) -> Result<(), &'static str> {
+fn set_url(
+    env: &Env<'_>,
+    root: &Path,
+    expected: &str,
+    remote_exists: bool,
+) -> Result<(), &'static str> {
     const FAILED: &str = "could not update the local origin URL";
     let local = || env.bound(git::LOCAL_TIMEOUT);
     let read = git::run(
@@ -123,7 +128,7 @@ fn set_url(env: &Env<'_>, root: &Path, expected: &str) -> Result<(), &'static st
     let text = std::str::from_utf8(&read.stdout).map_err(|_| FAILED)?;
     let mut values = text.split_terminator('\0');
     let args = match (read.status.code(), values.next()) {
-        (Some(1), None) => vec!["remote", "add", "origin", expected],
+        (Some(1), None) if !remote_exists => vec!["remote", "add", "origin", expected],
         (Some(0), Some(first)) if values.clone().next().is_some() => {
             if values.any(|v| v == first) || !safe_git_argument(first) {
                 return Err("origin has multiple URLs and its first value cannot be replaced unambiguously and safely");
@@ -138,7 +143,7 @@ fn set_url(env: &Env<'_>, root: &Path, expected: &str) -> Result<(), &'static st
                 first,
             ]
         }
-        (Some(0), Some(_)) => vec!["remote", "set-url", "origin", expected],
+        (Some(1), None) | (Some(0), Some(_)) => vec!["remote", "set-url", "origin", expected],
         _ => return Err(FAILED),
     };
     git::ok(root, &args, local())
@@ -190,10 +195,9 @@ pub(in crate::fleet_sync::checkout_ff) fn prepare(
     if !safe_git_argument(&expected) {
         return Err("registered origin is not a credential-free repository URL");
     }
-    let matches = || {
-        effective(env, root).map(|url| url.is_some_and(|actual| origin_matches(&actual, &expected)))
-    };
-    let drifted = !matches()?;
+    let matches = |url: &str| origin_matches(url, &expected);
+    let actual = effective(env, root)?;
+    let drifted = !actual.as_deref().is_some_and(matches);
     if !drifted && !pending {
         return Ok(());
     }
@@ -216,11 +220,11 @@ pub(in crate::fleet_sync::checkout_ff) fn prepare(
             std::fs::File::create_new(&marker)
                 .map_err(|_| "could not mark origin for verification")?;
         }
-        if let Err(why) = set_url(env, root, &expected) {
+        if let Err(why) = set_url(env, root, &expected, actual.is_some()) {
             say(net, root, "repair-failed", Level::Warn, why.to_string());
             return Err(why);
         }
-        if !matches()? {
+        if !effective(env, root)?.as_deref().is_some_and(matches) {
             let why =
                 "the effective origin still differs from the registered endpoint after repair";
             say(net, root, "repair-failed", Level::Warn, why.to_string());
@@ -240,22 +244,35 @@ pub(in crate::fleet_sync::checkout_ff) fn prepare(
     if !env.network || net.misses >= UNREACHABLE_STOP || net.breaker_open {
         return Err("waiting to fetch the repaired origin before moving the checkout");
     }
-    let branch = git::default_branch(root, env.bound(git::LOCAL_TIMEOUT))
-        .ok_or("the repaired origin has no usable default branch")?;
     if crate::fetch_headroom::skip_reason(root).is_some() {
         net.low_disk += 1;
         return Err("insufficient disk space to fetch the repaired origin");
     }
+    net.probes += 1;
+    let branch =
+        git::advertised_default_branch(root, env.bound(git::PROBE_TIMEOUT)).ok_or_else(|| {
+            net.misses += 1;
+            "could not resolve a usable default branch from the repaired origin"
+        })?;
     net.fetches += 1;
     git::fetch(root, &branch, env.bound(git::FETCH_TIMEOUT)).map_err(|_| {
         net.misses += 1;
         "could not fetch the registered branch after origin repair"
     })?;
     net.misses = 0;
-    net.last_head = Some(
-        git::tracking_head(root, &branch, env.bound(git::LOCAL_TIMEOUT))
-            .ok_or("could not read the fetched branch after origin repair")?,
-    );
+    let head = git::tracking_head(root, &branch, env.bound(git::LOCAL_TIMEOUT))
+        .ok_or("could not read the fetched branch after origin repair")?;
+    git::ok(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            &git::tracking(&branch),
+        ],
+        env.bound(git::LOCAL_TIMEOUT),
+    )
+    .map_err(|_| "could not update origin/HEAD to the fetched default branch")?;
     std::fs::remove_file(marker).map_err(|_| "could not clear the origin verification marker")?;
+    net.last_head = Some(head);
     Ok(())
 }

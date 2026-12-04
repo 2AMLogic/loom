@@ -767,9 +767,11 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
     let mut pass = CheckoutPass::default();
     memory.seen.retain(|root, _| roots.contains(root));
     memory.reflogs.retain(|root, _| roots.contains(root));
+    // An offline pass breaks continuity for every checkout, including any
+    // that the pass budget won't reach.
     memory
         .backed_off_since
-        .retain(|root, _| roots.contains(root));
+        .retain(|root, _| env.network && roots.contains(root));
     let mut net = Net::default();
     let exporting = crate::observability::ops::records_exported();
     // A move made before anything could export it goes out now. That is the
@@ -801,12 +803,10 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
         let prior_backoff = memory.backed_off_since.get(root).copied();
         let found = attempt(env, root, held, prior_backoff, &mut net);
         let now = (env.clock)();
-        if env.network {
-            if net.backed_off {
-                memory.backed_off_since.entry(root.clone()).or_insert(now);
-            } else {
-                memory.backed_off_since.remove(root);
-            }
+        if net.backed_off {
+            memory.backed_off_since.entry(root.clone()).or_insert(now);
+        } else {
+            memory.backed_off_since.remove(root);
         }
         let fast_forward = net.fast_forward.take();
         let parked_branch = net.parked_branch.take();
