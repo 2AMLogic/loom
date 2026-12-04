@@ -114,7 +114,7 @@ make_repo_gitwt() {
 run_dispatcher() {
   local repo="$1" cmd="$2"
   printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$cmd" "$repo" \
-    | bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
+    | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
 }
 
 # Same as run_dispatcher, but JSON-encodes $2 via jq -n so a command containing
@@ -124,7 +124,7 @@ run_dispatcher_json() {
   local repo="$1" cmd="$2"
   jq -n --arg cmd "$cmd" --arg cwd "$repo" \
     '{tool_input: {command: $cmd}, cwd: $cwd}' \
-    | bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
+    | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
 }
 
 # --- Case 1: canonical absent → vendored generic denies the dangerous payload ---

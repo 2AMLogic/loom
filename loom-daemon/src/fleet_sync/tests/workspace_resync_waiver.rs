@@ -32,6 +32,10 @@ struct Fake {
     fail_reads: Vec<(String, String)>,
     /// Upstream paths whose blob read fails.
     upstream_fail: Vec<String>,
+    /// `(path, text)` at the tag in the upstream repo; a path not listed is absent.
+    upstream_texts: Vec<(String, String)>,
+    /// `(path, target)` of upstream entries that are symlinks at the tag.
+    symlinks: Vec<(String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -68,6 +72,8 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
+            upstream_texts: Vec::new(),
+            symlinks: Vec::new(),
         }
     }
 }
@@ -111,6 +117,26 @@ impl Source for Fake {
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
+    }
+    fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .symlinks
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone()))
+    }
+    fn upstream_text(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .upstream_texts
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.clone()))
     }
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
@@ -157,6 +183,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
             head: HEAD.to_string(),
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
+            meta_admitted: None,
         }
     );
 }
@@ -236,6 +263,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
             head: HEAD.to_string(),
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
+            meta_admitted: None,
         }
     );
     // One byte of difference still holds.
@@ -277,6 +305,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
             head: HEAD.to_string(),
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
+            meta_admitted: None,
         }
     );
     let mut f = repo_skills();
@@ -420,6 +449,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
             head: HEAD.to_string(),
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
+            meta_admitted: None,
         }
     );
     let fx = Fx::new(Checks::Green, Ok(()));
@@ -448,7 +478,7 @@ fn prose(comment: &str) -> &str {
 fn the_record_comment_without_settings_json_keeps_its_wording() {
     let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
     assert_eq!(
-        record_comment("v1.2.3", HEAD, &record, false),
+        record_comment("v1.2.3", HEAD, &record, false, None),
         "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
          (gate_paths_included=false, files=1).\n\n\
          Every changed file is byte-identical to its `defaults/` counterpart at the tag \
@@ -473,9 +503,13 @@ fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_cop
         vec![settings.clone(), guard.clone()],
         vec![settings.clone()],
     ] {
-        assert_eq!(prose(&record_comment("v1.2.3", HEAD, &record, false)), expected, "{record:?}");
+        assert_eq!(
+            prose(&record_comment("v1.2.3", HEAD, &record, false, None)),
+            expected,
+            "{record:?}"
+        );
     }
-    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false);
+    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false, None);
     assert!(comment.contains("files=2).\n\n"), "{comment}");
     assert!(
         comment.ends_with("```\n.claude/settings.json: s1\n.loom/hooks/guard-x.sh: b1\n```\n"),
@@ -484,6 +518,79 @@ fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_cop
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&settings_pr(), &fx, 1).word(), "landed-by-daemon");
     assert_eq!(prose(&fx.comments.borrow()[0]), expected);
+}
+
+#[test]
+fn the_record_comment_names_every_diff_proved_path_in_its_carve_out() {
+    let rec = |p: &str| (p.to_string(), "x1".to_string());
+    let all = vec![
+        rec(GITIGNORE),
+        rec(LABELS),
+        rec(SETTINGS),
+        rec(".loom/hooks/g.sh"),
+    ];
+    let p = record_comment("v1.2.3", HEAD, &all, false, None);
+    let p = prose(&p);
+    assert!(
+        p.starts_with(
+            "Every changed file except `.claude/settings.json`, `.github/labels.yml` and \
+             `.gitignore` is byte-identical"
+        ),
+        "{p}"
+    );
+    for how in [
+        "hook wiring",
+        "managed markers",
+        "Loom's own ignore patterns",
+    ] {
+        assert!(p.contains(how), "{how}: {p}");
+    }
+    let two = record_comment("v1.2.3", HEAD, &[rec(LABELS), rec(GITIGNORE)], false, None);
+    assert!(prose(&two)
+        .starts_with("Every changed file except `.github/labels.yml` and `.gitignore` is"));
+}
+
+#[test]
+fn the_record_comment_names_the_install_metadata_as_admitted_on_its_version_not_a_blob_copy() {
+    // Each kind reads with its own path (`Kind::meta_path()`) and version key.
+    for (kind, path, key) in [
+        (Kind::Loom, ".loom/install-metadata.json", "loom_version"),
+        (Kind::RepoSkills, ".claude/skills/repo/install-metadata.json", "version"),
+    ] {
+        let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
+        let expected = format!(
+            "Every changed file except `{path}` is byte-identical to its `defaults/` counterpart at \
+             the tag (blob SHA), and checks are green on this head. `{path}` has no `defaults/` \
+             counterpart: it was admitted on the head's `{key}` equalling the title's version, not \
+             by blob compare. The daemon merges this resync PR itself through `merge-pr.sh`; no \
+             Judge or Champion decision applies to a byte-copy of a tag."
+        );
+        let comment = record_comment("v1.2.3", HEAD, &record, false, Some(kind));
+        assert_eq!(prose(&comment), expected, "{kind:?}");
+        // Never blob-compared, so never in the record.
+        assert!(comment.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"), "{comment}");
+    }
+}
+
+#[test]
+fn the_record_comment_lists_settings_json_and_the_install_metadata_together() {
+    let record = vec![
+        (SETTINGS.to_string(), "s1".to_string()),
+        (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+    ];
+    let expected = "Every changed file except `.claude/settings.json` and `.loom/install-metadata.json` \
+                    is byte-identical to its `defaults/` counterpart at the tag (blob SHA), and \
+                    checks are green on this head. `.claude/settings.json` has no `defaults/` \
+                    counterpart: it was proved by recomputing the installer's hook wiring from the \
+                    base with the tag's `defaults/hooks/` scripts and comparing the head with it as \
+                    JSON, not by blob compare. `.loom/install-metadata.json` has no `defaults/` \
+                    counterpart: it was admitted on the head's `loom_version` equalling the title's \
+                    version, not by blob compare. The daemon merges this resync PR itself through \
+                    `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.";
+    assert_eq!(
+        prose(&record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom))),
+        expected
+    );
 }
 
 #[test]
@@ -653,12 +760,378 @@ fn the_settings_json_carve_out_is_the_loom_proofs_alone() {
     assert!(why(&evaluate(&f, 1)).contains("has no upstream counterpart"));
 }
 
+// ---- the co-owned files a resync rewrites through a managed block (#16325) ----
+
+const LABELS: &str = ".github/labels.yml";
+const LABELS_DEFAULTS: &str = "defaults/.github/labels.yml";
+const GITIGNORE: &str = ".gitignore";
+const GITIGNORE_BEGIN: &str = "# >>> loom-managed (do not edit) >>>";
+const GITIGNORE_HEADER: &str = "# Loom runtime state (don't commit these)";
+const GITIGNORE_END: &str = "# <<< loom-managed <<<";
+
+/// The tag's label entries, markers excluded.
+const TAG_BODY: &str = "# Loom's labels. Everything between the markers is the resync's to rewrite.\n- name: loom:issue\n  description: \"Approved, ready to build\"\n  color: \"0E8A16\"\n- name: loom:building\n  description: \"A builder has claimed it\"\n  color: \"FBCA04\"\n";
+
+/// The tag's `defaults/.github/labels.yml`: the block is the whole file.
+fn tag_labels() -> String {
+    format!("# BEGIN LOOM LABELS\n{TAG_BODY}# END LOOM LABELS\n")
+}
+
+/// The entries at the previous release: `loom:building` read differently.
+fn old_body() -> String {
+    TAG_BODY.replace("A builder has claimed it", "Under construction")
+}
+
+fn old_block() -> String {
+    format!("# BEGIN LOOM LABELS\n{}# END LOOM LABELS", old_body())
+}
+
+/// The block the resync splices in: the tag's, from its BEGIN to its END.
+fn tag_block() -> String {
+    use crate::init::payload::labels_block::{classify, Shape};
+    let source = tag_labels();
+    match classify(&source) {
+        Shape::Block { start, end } => source[start..end].to_string(),
+        _ => panic!("the tag's labels.yml has no Loom-managed block"),
+    }
+}
+
+/// A consumer's `.github/labels.yml`: its own label above the Loom-managed
+/// `block` and one below it.
+fn consumer_labels(block: &str) -> String {
+    const ABOVE: &str = "# the team's own label\n- name: team:review\n  description: \"Needs a team review\"\n  color: \"0000FF\"\n\n";
+    const BELOW: &str = "\n\n# and one after the block\n- name: team:qa\n  description: \"Needs QA\"\n  color: \"00FF00\"\n";
+    format!("{ABOVE}{block}{BELOW}")
+}
+
+/// A Loom resync that refreshes the Loom-managed block of `.github/labels.yml`
+/// to the tag's (the shape of sg13g2-sram#284), plus one kept-set file and one
+/// ordinary one. The base carries the previous release's block; `head` renders
+/// the head from the resync's output.
+fn labels_pr(head: impl FnOnce(String) -> String) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(LABELS, "l1", "modified"),
+        file(".loom/hooks/guard-x.sh", "b1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.changed = 3;
+    f.texts = vec![
+        (LABELS.to_string(), BASE.to_string(), Some(consumer_labels(&old_block()))),
+        (LABELS.to_string(), HEAD.to_string(), Some(head(consumer_labels(&tag_block())))),
+    ];
+    f.upstream_texts = vec![(LABELS_DEFAULTS.to_string(), tag_labels())];
+    f
+}
+
+#[test]
+fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligible() {
+    let f = labels_pr(|h| h);
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![
+                (LABELS.to_string(), "l1".to_string()),
+                (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+            ],
+            gate_paths_included: false,
+            meta_admitted: None,
+        }
+    );
+    // The daemon's strict landing merges on it; the record pins the head blob.
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    let comment = fx.comments.borrow()[0].clone();
+    assert!(comment.contains(".github/labels.yml: l1"));
+    // #16202 class: the comment must not call the diff-proved path a blob copy.
+    assert!(
+        prose(&comment)
+            .starts_with("Every changed file except `.github/labels.yml` is byte-identical"),
+        "{comment}"
+    );
+    assert!(
+        prose(&comment).contains("`.github/labels.yml` is co-owned with the repo"),
+        "{comment}"
+    );
+}
+
+#[test]
+fn a_labels_change_outside_the_block_or_a_block_that_differs_from_the_tags_holds() {
+    // One byte of the consumer's own label above the block.
+    holds(&labels_pr(|h| h.replacen("Needs a team review", "Needs review", 1)), LABELS);
+    // One byte of its own label below the block.
+    holds(&labels_pr(|h| h.replacen("color: \"00FF00\"", "color: \"FF0000\"", 1)), LABELS);
+    // The tag's block plus a hand edit inside it.
+    holds(&labels_pr(|h| h.replacen("ready to build", "ready to build today", 1)), LABELS);
+    // The block was not refreshed: the head still carries the previous one.
+    let old = consumer_labels(&old_block());
+    holds(&labels_pr(move |_| old.clone()), LABELS);
+}
+
+#[test]
+fn a_labels_file_with_a_malformed_or_absent_marker_pair_at_the_base_holds() {
+    let old = old_body();
+    // Shapes the resync must not guess at: a second BEGIN, END before BEGIN,
+    // a lone BEGIN, and a line that reads like a marker without being one.
+    for block in [
+        format!("# BEGIN LOOM LABELS\n# BEGIN LOOM LABELS\n{old}# END LOOM LABELS"),
+        format!("# END LOOM LABELS\n{old}# BEGIN LOOM LABELS"),
+        format!("# BEGIN LOOM LABELS\n{old}"),
+        format!("#BEGIN LOOM LABELS\n{old}# END LOOM LABELS"),
+    ] {
+        let mut f = labels_pr(|h| h);
+        f.texts[0].2 = Some(consumer_labels(&block));
+        holds(&f, LABELS);
+    }
+    // No pair at the base: the resync appends the block after a blank line.
+    // That is the installer's output, but not a change confined to a block.
+    let base = consumer_labels(&old_body());
+    let head = crate::init::payload::labels_block::refresh(Some(&base), &tag_labels())
+        .expect("the installer appends the block");
+    let mut f = labels_pr(move |_| head.clone());
+    f.texts[0].2 = Some(base);
+    holds(&f, LABELS);
+}
+
+#[test]
+fn a_labels_file_the_pr_adds_is_not_waived() {
+    let mut f = labels_pr(|h| h);
+    f.texts.remove(0);
+    let mut files = f.files.clone().expect("files");
+    files[0].status = "added".to_string();
+    f.files = Ok(files);
+    f.texts[0].2 = Some(tag_labels());
+    holds(&f, LABELS);
+}
+
+#[test]
+fn a_labels_file_unreadable_at_the_base_head_or_tag_holds() {
+    let mut f = labels_pr(|h| h);
+    f.fail_reads.push((LABELS.to_string(), BASE.to_string()));
+    holds(&f, &format!("{LABELS} unreadable at base"));
+    let mut f = labels_pr(|h| h);
+    f.fail_reads.push((LABELS.to_string(), HEAD.to_string()));
+    holds(&f, &format!("{LABELS} unreadable at head"));
+    let mut f = labels_pr(|h| h);
+    f.base = String::new();
+    holds(&f, &format!("{LABELS} unreadable at base"));
+    let mut f = labels_pr(|h| h);
+    f.upstream_fail.push(LABELS_DEFAULTS.to_string());
+    holds(&f, &format!("{LABELS_DEFAULTS} unreadable at v1.2.3"));
+    let mut f = labels_pr(|h| h);
+    f.upstream_texts.clear();
+    holds(&f, LABELS);
+    // The tag's own file has no usable block.
+    let mut f = labels_pr(|h| h);
+    f.upstream_texts[0].1 = "# no markers here\n".to_string();
+    holds(&f, LABELS);
+}
+
 #[test]
 fn a_resync_with_no_kept_set_file_has_nothing_to_waive() {
     let mut f = Fake::ok();
     f.files = Ok(vec![file(".loom/docs/readme.md", "b2", "modified")]);
     f.changed = 1;
     assert_eq!(why(&evaluate(&f, 1)), "no kept-set file to waive");
+}
+
+/// A consumer's `.gitignore`: its own rules, the Loom-managed block with the
+/// first `n` of the daemon's runtime patterns, and its own rules again.
+fn gitignore(n: usize) -> String {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let mut out = String::from("node_modules/\ndist/\n\n");
+    out.push_str(GITIGNORE_BEGIN);
+    out.push('\n');
+    out.push_str(GITIGNORE_HEADER);
+    out.push('\n');
+    for pattern in &EPHEMERAL_PATTERNS[..n] {
+        out.push_str(pattern);
+        out.push('\n');
+    }
+    out.push_str(GITIGNORE_END);
+    out.push_str("\n\n# the team's build cache\n.build/\n");
+    out
+}
+
+/// A Loom resync whose `.gitignore` goes from `base` to `head` (the shape of
+/// sg13g2-sram#284: one runtime pattern gained inside the managed block), plus
+/// one kept-set file and one ordinary one.
+fn gitignore_pr(base: String, head: String) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(".loom/hooks/guard-x.sh", "b1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+        file(GITIGNORE, "g1", "modified"),
+    ]);
+    f.changed = 3;
+    f.texts = vec![
+        (GITIGNORE.to_string(), BASE.to_string(), Some(base)),
+        (GITIGNORE.to_string(), HEAD.to_string(), Some(head)),
+    ];
+    f
+}
+
+#[test]
+fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    // Champion's proof checks the pattern too, though `.gitignore` is not
+    // kept-set and stays out of its record.
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+            gate_paths_included: false,
+            meta_admitted: None,
+        }
+    );
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    let comment = fx.comments.borrow()[0].clone();
+    assert!(comment.contains(".gitignore: g1"));
+    assert!(
+        prose(&comment).starts_with("Every changed file except `.gitignore` is byte-identical"),
+        "{comment}"
+    );
+    assert!(prose(&comment).contains("`.gitignore` is co-owned with the repo"), "{comment}");
+}
+
+#[test]
+fn a_gitignore_that_drops_moves_or_changes_a_line_or_adds_a_foreign_one_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let (base, head) = (gitignore(n), gitignore(n + 1));
+    // A line of the base is gone: an old pattern the resync dropped ...
+    let f =
+        gitignore_pr(base.clone(), head.replacen(&format!("{}\n", EPHEMERAL_PATTERNS[0]), "", 1));
+    holds(&f, GITIGNORE);
+    // ... or one of the consumer's own rules.
+    let f = gitignore_pr(base.clone(), head.replacen(".build/\n", "", 1));
+    holds(&f, GITIGNORE);
+    // Two lines are reordered.
+    let f = gitignore_pr(
+        base.clone(),
+        head.replacen("node_modules/\ndist/\n", "dist/\nnode_modules/\n", 1),
+    );
+    holds(&f, GITIGNORE);
+    // A line is changed.
+    let f = gitignore_pr(base.clone(), head.replacen("dist/\n", "dist\n", 1));
+    holds(&f, GITIGNORE);
+    // An added line is not one of the daemon's patterns, Loom-looking or not;
+    // the reason says the daemon may be older than the tag.
+    let f = gitignore_pr(base.clone(), head.replacen(".build/\n", ".build/\n.secret-build/\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".secret-build/\""));
+    let f =
+        gitignore_pr(base.clone(), head.replacen(".build/\n", ".build/\n.loom/not-a-pattern\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".loom/not-a-pattern\""));
+    assert!(why(&evaluate(&f, 1)).contains("older than v1.2.3"), "{}", why(&evaluate(&f, 1)));
+    // The managed block's own header is not a pattern either.
+    let f = gitignore_pr(
+        base,
+        head.replacen(GITIGNORE_END, "# a hand-written note\n# <<< loom-managed <<<", 1),
+    );
+    holds(&f, &format!("{GITIGNORE} adds \"# a hand-written note\""));
+}
+
+#[test]
+fn a_gitignore_the_pr_adds_is_not_waived() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    // No base file: the installer writes the managed block alone, whose marker
+    // and header lines are not patterns.
+    let mut f = gitignore_pr(String::new(), gitignore(EPHEMERAL_PATTERNS.len()));
+    f.texts.remove(0);
+    let mut files = f.files.clone().expect("files");
+    files[2].status = "added".to_string();
+    f.files = Ok(files);
+    holds(&f, GITIGNORE);
+}
+
+#[test]
+fn a_gitignore_unreadable_at_the_base_or_head_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    f.fail_reads.push((GITIGNORE.to_string(), BASE.to_string()));
+    holds(&f, &format!("{GITIGNORE} unreadable at base"));
+    let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+    f.fail_reads.push((GITIGNORE.to_string(), HEAD.to_string()));
+    holds(&f, &format!("{GITIGNORE} unreadable at head"));
+}
+
+#[test]
+fn a_removed_or_renamed_labels_file_or_gitignore_holds_in_both_proofs() {
+    for status in ["removed", "renamed"] {
+        let mut f = labels_pr(|h| h);
+        let mut files = f.files.clone().expect("files");
+        files[0].status = status.to_string();
+        f.files = Ok(files);
+        assert_eq!(why(&evaluate(&f, 1)), format!("{LABELS} is {status}"));
+        assert!(lane_reason(&f).contains(&format!("{LABELS} is {status}")));
+    }
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    for status in ["removed", "renamed"] {
+        let mut f = gitignore_pr(gitignore(n), gitignore(n + 1));
+        let mut files = f.files.clone().expect("files");
+        files[2].status = status.to_string();
+        f.files = Ok(files);
+        // `.gitignore` is not kept-set: the non-strict proof skips such a file
+        // unchecked, so its removal must be refused before that.
+        assert_eq!(why(&evaluate(&f, 1)), format!("{GITIGNORE} is {status}"));
+        assert!(lane_reason(&f).contains(&format!("{GITIGNORE} is {status}")));
+    }
+}
+
+#[test]
+fn the_gitignore_proof_runs_in_the_non_strict_proof_before_the_kept_set_skip() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    // Admitted to the install set alone, `.gitignore` would be waived in the
+    // non-strict proof with no content check at all.
+    let f = gitignore_pr(
+        gitignore(n),
+        gitignore(n + 1).replacen(".build/\n", ".build/\n.secret-build/\n", 1),
+    );
+    assert!(why(&evaluate(&f, 1)).starts_with(GITIGNORE), "{}", why(&evaluate(&f, 1)));
+}
+
+#[test]
+fn the_managed_block_proofs_are_the_loom_proofs_alone() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    // The Repo Skills kind lists `.gitignore` with no proof of its own, as before.
+    let mut f = repo_skills();
+    let mut files = f.files.clone().expect("files");
+    files.push(file(GITIGNORE, "g1", "modified"));
+    f.files = Ok(files);
+    f.changed = 2;
+    f.texts = vec![
+        (GITIGNORE.to_string(), BASE.to_string(), Some(gitignore(n))),
+        (
+            GITIGNORE.to_string(),
+            HEAD.to_string(),
+            Some(gitignore(n + 1).replacen(".build/\n", ".build/\n.secret-build/\n", 1)),
+        ),
+    ];
+    let strict = evaluate_strict(&f, 1);
+    assert!(
+        why(&strict).contains("has no upstream counterpart") && why(&strict).contains(GITIGNORE),
+        "{}",
+        why(&strict)
+    );
+    // `.github/labels.yml` is outside its install set.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(LABELS, "l1", "modified")]);
+    assert!(why(&evaluate_strict(&f, 1)).contains("outside the install set"));
 }
 
 #[test]
@@ -802,12 +1275,149 @@ fn a_realistic_resync_with_rewritten_install_metadata_lands() {
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
 }
 
+/// A normal version-bump resync: the kept-set file, an ordinary file, and the
+/// install metadata the bump rewrote.
+fn version_bump_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(".loom/install-metadata.json", "m1", "modified"),
+        file(".loom/hooks/guard-x.sh", "b1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.changed = 3;
+    f
+}
+
+#[test]
+fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record_comment() {
+    // The strict proof reports the metadata it admitted; the record never
+    // carries it, so the `files=` count and the `path: sha` lines are unchanged.
+    assert_eq!(
+        evaluate_strict(&version_bump_pr(), 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![
+                (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+                (".loom/docs/readme.md".to_string(), "b2".to_string()),
+            ],
+            gate_paths_included: false,
+            meta_admitted: Some(Kind::Loom),
+        }
+    );
+    // Champion's non-strict proof skips it as an ordinary file, not on the
+    // version check.
+    assert!(matches!(
+        evaluate(&version_bump_pr(), 1),
+        Verdict::Eligible {
+            meta_admitted: None,
+            ..
+        }
+    ));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&version_bump_pr(), &fx, 1).word(), "landed-by-daemon");
+    assert_eq!(
+        fx.comments.borrow()[0],
+        "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
+         (gate_paths_included=false, files=2).\n\n\
+         Every changed file except `.loom/install-metadata.json` is byte-identical to its \
+         `defaults/` counterpart at the tag (blob SHA), and checks are green on this head. \
+         `.loom/install-metadata.json` has no `defaults/` counterpart: it was admitted on the \
+         head's `loom_version` equalling the title's version, not by blob compare. The daemon \
+         merges this resync PR itself through `merge-pr.sh`; no Judge or Champion decision \
+         applies to a byte-copy of a tag.\n\n\
+         ```\n.loom/hooks/guard-x.sh: b1\n.loom/docs/readme.md: b2\n```\n"
+    );
+}
+
+#[test]
+fn a_repo_skills_bump_lands_naming_its_own_install_metadata() {
+    let mut f = repo_skills();
+    f.files = Ok(vec![
+        file(".claude/skills/repo/install-metadata.json", "m1", "modified"),
+        file(".claude/skills/repo/hooks/guard-y.sh", "r1", "modified"),
+    ]);
+    f.changed = 2;
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible {
+            meta_admitted: Some(Kind::RepoSkills),
+            ..
+        }
+    ));
+    assert_eq!(
+        prose(&fx.comments.borrow()[0]),
+        "Every changed file except `.claude/skills/repo/install-metadata.json` is byte-identical \
+         to its `defaults/` counterpart at the tag (blob SHA), and checks are green on this head. \
+         `.claude/skills/repo/install-metadata.json` has no `defaults/` counterpart: it was \
+         admitted on the head's `version` equalling the title's version, not by blob compare. The \
+         daemon merges this resync PR itself through `merge-pr.sh`; no Judge or Champion decision \
+         applies to a byte-copy of a tag."
+    );
+}
+
+#[test]
+fn a_resync_with_settings_json_and_the_install_metadata_lands_naming_both() {
+    let mut f = settings_pr();
+    f.files = Ok(vec![
+        file(".loom/install-metadata.json", "m1", "modified"),
+        file(SETTINGS, "s1", "modified"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.changed = 3;
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comments = fx.comments.borrow();
+    assert!(
+        comments[0].starts_with(
+            "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
+             (gate_paths_included=false, files=2).\n\n\
+             Every changed file except `.claude/settings.json` and `.loom/install-metadata.json` \
+             is byte-identical to its `defaults/` counterpart at the tag (blob SHA), and checks \
+             are green on this head. `.claude/settings.json` has no `defaults/` counterpart: it \
+             was proved by recomputing"
+        ),
+        "{}",
+        comments[0]
+    );
+    assert!(
+        comments[0].ends_with(
+            "not by blob compare. The daemon merges this resync PR itself through `merge-pr.sh`; \
+             no Judge or Champion decision applies to a byte-copy of a tag.\n\n\
+             ```\n.claude/settings.json: s1\n.loom/docs/readme.md: b2\n```\n"
+        ),
+        "{}",
+        comments[0]
+    );
+}
+
+#[test]
+fn a_resync_that_left_the_install_metadata_alone_gets_an_unscoped_record_comment() {
+    // Loom kind, but the PR does not touch the metadata: the clause follows
+    // what the proof admitted, not the kind.
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&Fake::ok(), &fx, 1).word(), "landed-by-daemon");
+    let record = vec![
+        (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+        (".loom/docs/readme.md".to_string(), "b2".to_string()),
+    ];
+    assert_eq!(fx.comments.borrow()[0], record_comment("v1.2.3", HEAD, &record, false, None));
+}
+
 /// The exact file list of 2AMLogic/fasterhenry#253 (a real
 /// `chore(loom): resync installed Loom` PR), every file byte-identical to the
 /// tag. It carries `.agents/skills/*`, `.loom/roles/*` and merge-gate paths
 /// (`*judge*`, `*champion*`, `merge-pr.sh`); under operator ruling r7-q33
 /// (#13665) the release tag is the review point, so it now lands and says it
 /// included gate paths. Before #13665 it took the Judge lane.
+///
+/// The roles it changes are symlinks at the tag (`defaults/roles/<name>` ->
+/// `../.claude/commands/loom/<name>`, #16338), so each is modelled with the
+/// link's own blob distinct from its target's, as `git ls-tree` reports them
+/// at `v0.20.65`: a fake that gives the link the head's SHA is what let this
+/// proof miss that the forge hands it the link's blob, never the target's.
 #[test]
 fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
     const REAL: &[(&str, &str)] = &[
@@ -839,14 +1449,47 @@ fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
         ("modified", ".loom/scripts/tests/test-merge-pr-stacked-child-branch-delete.sh"),
         ("modified", ".loom/scripts/tests/test-version-bump-workflow-identity.sh"),
     ];
+    // `(role, link blob, target blob)` as committed at `v0.20.65`.
+    const LINKED: &[(&str, &str, &str)] = &[
+        (
+            "doctor.md",
+            "c116e4217afc11c79e0318bf277efa9e1666778d",
+            "454aeb3b850ae0eff0d36f5d36b1821dd7a865ea",
+        ),
+        (
+            "judge.md",
+            "9fe7b4e789d58e8c825f65b1d5b40813f78729ce",
+            "6e94c06d7cc03ffd8b0d61769447ab30edfefea9",
+        ),
+    ];
     let mut f = Fake::ok();
     let mut files = Vec::new();
     let mut upstream = Vec::new();
+    let command = |role: &str| format!("defaults/.claude/commands/loom/{role}");
     for (i, (status, name)) in REAL.iter().enumerate() {
-        let sha = format!("s{i}");
-        if let Some(up) = strict_upstream_path(name) {
-            upstream.push((up, sha.clone()));
-        }
+        let linked = LINKED
+            .iter()
+            .find(|(role, _, _)| *name == format!(".loom/roles/{role}"));
+        let (sha, at): (String, Option<String>) = match linked {
+            Some((role, link, target)) => {
+                let link_path = format!("defaults/roles/{role}");
+                f.symlinks
+                    .push((link_path.clone(), format!("../.claude/commands/loom/{role}")));
+                upstream.push((link_path, (*link).to_string()));
+                ((*target).to_string(), Some(command(role)))
+            }
+            None => {
+                let at = strict_upstream_path(name);
+                // The link's target is itself on the list, as the command
+                // file it is: one blob for both.
+                let sha = LINKED
+                    .iter()
+                    .find(|(role, _, _)| at.as_deref() == Some(command(role).as_str()))
+                    .map_or_else(|| format!("s{i}"), |(_, _, target)| (*target).to_string());
+                (sha, at)
+            }
+        };
+        upstream.extend(at.map(|at| (at, sha.clone())));
         files.push(file(name, &sha, status));
     }
     f.changed = files.len();
@@ -859,6 +1502,168 @@ fn the_real_fasterhenry_253_file_list_lands_with_gate_paths_flagged() {
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
     let comments = fx.comments.borrow();
     assert!(comments[0].contains("gate_paths_included=true") && comments[0].contains("v1.2.3"));
+    for (role, _, target) in LINKED {
+        assert!(
+            comments[0].contains(&format!(".loom/roles/{role}: {target}")),
+            "the record pins the head blob, which is the target's"
+        );
+    }
+}
+
+/// `.loom/roles/judge-ci-red.md` as committed at `v0.20.65` (#16338): the
+/// upstream entry is a symlink whose own blob is [`JUDGE_CI_RED_LINK_BLOB`],
+/// and the file it points at, which `resync-installed.sh` copies
+/// dereferenced, is [`JUDGE_CI_RED_TARGET`]. The two are never equal.
+const JUDGE_CI_RED_ROLE: &str = ".loom/roles/judge-ci-red.md";
+const JUDGE_CI_RED_LINK: &str = "defaults/roles/judge-ci-red.md";
+const JUDGE_CI_RED_LINK_BLOB: &str = "8df9318f51c8210c439ab993e64e5dc63442db4f";
+const JUDGE_CI_RED_TARGET_TEXT: &str = "../.claude/commands/loom/judge-ci-red.md";
+const JUDGE_CI_RED_TARGET: &str = "defaults/.claude/commands/loom/judge-ci-red.md";
+const JUDGE_CI_RED_TARGET_BLOB: &str = "13aa8bc7ed9bfc72afef399b8492d27544b8ab9a";
+
+/// A resync changing only `.loom/roles/judge-ci-red.md` to `head`, against a
+/// tag where `defaults/roles/judge-ci-red.md` is a symlink to `target`; the
+/// blob at [`JUDGE_CI_RED_TARGET`] is `target_blob`, absent when `None`.
+fn symlinked_role(head: &str, target: &str, target_blob: Option<&str>) -> Fake {
+    let mut f = Fake::ok();
+    f.files = Ok(vec![file(JUDGE_CI_RED_ROLE, head, "modified")]);
+    f.changed = 1;
+    f.upstream = vec![(JUDGE_CI_RED_LINK.to_string(), JUDGE_CI_RED_LINK_BLOB.to_string())];
+    f.upstream
+        .extend(target_blob.map(|sha| (JUDGE_CI_RED_TARGET.to_string(), sha.to_string())));
+    f.symlinks = vec![(JUDGE_CI_RED_LINK.to_string(), target.to_string())];
+    f
+}
+
+fn holds_strict_and_non_strict(f: &Fake) -> String {
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(f, &fx, 1).word(), "handed-to-lane");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    let why = why(&evaluate(f, 1)).to_string();
+    assert!(!why.contains("ELIGIBLE"), "the non-strict proof waives it: {why}");
+    why
+}
+
+/// The forge reports a symlink as a file carrying the link's own blob, which
+/// can never equal the installed copy's (#16338): the proof compares the
+/// head to the target's blob instead, strict and non-strict alike, and the
+/// record pins the head blob it proved.
+#[test]
+fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
+    let f = symlinked_role(
+        JUDGE_CI_RED_TARGET_BLOB,
+        JUDGE_CI_RED_TARGET_TEXT,
+        Some(JUDGE_CI_RED_TARGET_BLOB),
+    );
+    assert_ne!(JUDGE_CI_RED_LINK_BLOB, JUDGE_CI_RED_TARGET_BLOB);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_eq!(out.word(), "landed-by-daemon", "{out:?}");
+    assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
+            gate_paths_included: true,
+            meta_admitted: None,
+        }
+    );
+}
+
+#[test]
+fn a_symlinked_role_whose_head_is_not_the_targets_blob_holds() {
+    // The link's own blob, which is what the proof used to compare against.
+    for head in [
+        JUDGE_CI_RED_LINK_BLOB,
+        "0000000000000000000000000000000000000000",
+    ] {
+        let f = symlinked_role(head, JUDGE_CI_RED_TARGET_TEXT, Some(JUDGE_CI_RED_TARGET_BLOB));
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!(
+                "{JUDGE_CI_RED_ROLE} differs from v1.2.3:{JUDGE_CI_RED_LINK} -> {JUDGE_CI_RED_TARGET}"
+            )),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_symlink_target_outside_defaults_holds() {
+    for target in ["../../etc/passwd", "/etc/passwd", "..", "../roles/../.."] {
+        let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, target, Some(JUDGE_CI_RED_TARGET_BLOB));
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!(
+                "{JUDGE_CI_RED_LINK} is a symlink to {target}, outside defaults/"
+            )),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_dangling_symlink_target_holds() {
+    let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, JUDGE_CI_RED_TARGET_TEXT, None);
+    let why = holds_strict_and_non_strict(&f);
+    assert!(
+        why.contains(&format!(
+            "{JUDGE_CI_RED_LINK} is a symlink to {JUDGE_CI_RED_TARGET}, which is absent at v1.2.3"
+        )),
+        "{why}"
+    );
+    // An empty blob is not a file the proof can vouch for either.
+    let f = symlinked_role(JUDGE_CI_RED_TARGET_BLOB, JUDGE_CI_RED_TARGET_TEXT, Some(""));
+    let why = holds_strict_and_non_strict(&f);
+    assert!(why.contains(&format!("{JUDGE_CI_RED_TARGET}, not a file at v1.2.3")), "{why}");
+}
+
+#[test]
+fn a_symlink_to_a_symlink_holds() {
+    let mut f = symlinked_role(
+        JUDGE_CI_RED_TARGET_BLOB,
+        JUDGE_CI_RED_TARGET_TEXT,
+        Some(JUDGE_CI_RED_TARGET_BLOB),
+    );
+    f.symlinks.push((
+        JUDGE_CI_RED_TARGET.to_string(),
+        "../../.claude/commands/loom/judge-ci-red.md".to_string(),
+    ));
+    let why = holds_strict_and_non_strict(&f);
+    assert!(
+        why.contains(&format!(
+            "{JUDGE_CI_RED_LINK} is a symlink to {JUDGE_CI_RED_TARGET}, itself a symlink"
+        )),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_unreadable_symlink_lookup_holds_naming_the_link() {
+    for unreadable in [JUDGE_CI_RED_LINK, JUDGE_CI_RED_TARGET] {
+        let mut f = symlinked_role(
+            JUDGE_CI_RED_TARGET_BLOB,
+            JUDGE_CI_RED_TARGET_TEXT,
+            Some(JUDGE_CI_RED_TARGET_BLOB),
+        );
+        f.upstream_fail = vec![unreadable.to_string()];
+        let why = holds_strict_and_non_strict(&f);
+        assert!(
+            why.contains(&format!("{JUDGE_CI_RED_LINK} unreadable at v1.2.3: HTTP 502")),
+            "{why}"
+        );
+    }
+}
+
+/// Resolving symlinks is the Loom proof's alone (#16338): a Repo Skills
+/// entry is compared as committed, target or no target.
+#[test]
+fn a_repo_skills_symlink_is_compared_as_committed() {
+    let mut f = repo_skills();
+    f.symlinks = vec![("hooks/repo/guard-y.sh".to_string(), "../guard-y.sh".to_string())];
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }));
 }
 
 fn gate_pr() -> Fake {
@@ -909,6 +1714,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
                 (".agents/skills/loom-judge/SKILL.md".to_string(), "g3".to_string()),
             ],
             gate_paths_included: true,
+            meta_admitted: None,
         }
     );
 }
@@ -981,6 +1787,7 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
         head: HEAD.to_string(),
         record,
         gate_paths_included: false,
+        meta_admitted: None,
     };
     assert_eq!(evaluate_strict(&f, 1), eligible(record));
     // The non-strict proof byte-checks only the kept set (#13668).

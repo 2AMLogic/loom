@@ -32,8 +32,8 @@ set -euo pipefail
 DISPATCHER="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 
 GUIDE_SOURCES=(
-    "$REPO_ROOT/defaults/.claude/commands/loom/guide.md"
-    "$REPO_ROOT/defaults/roles/guide.md"
+    "$REPO_ROOT/defaults/.claude/commands/loom/guide-documents.md"
+    "$REPO_ROOT/defaults/roles/guide-documents.md"
 )
 
 # Extract every ```bash fenced block of the Step 3 section into numbered

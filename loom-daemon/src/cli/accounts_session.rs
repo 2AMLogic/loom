@@ -164,6 +164,7 @@ pub(crate) fn handle_session_command(
     action: SessionAction,
     workspace: std::path::PathBuf,
 ) -> Result<()> {
+    use super::accounts_session_seat as seat;
     use crate::tokens_pool::session_lifecycle::{
         ProcessContainerRunner, SessionLifecycle, SessionStatus,
     };
@@ -432,26 +433,13 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_opencode::is_opencode(&provider) {
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
                 if private_clone.is_some() {
-                    anyhow::bail!("--private-clone is Codex-only; an OpenCode seat mounts its own state directories");
+                    anyhow::bail!("{}", seat_provider.private_clone_refusal());
                 }
-                return super::accounts_session_opencode::run(
-                    super::accounts_session_opencode::Op::Start {
-                        name,
-                        image,
-                        mount_workspace: workspace_arg,
-                    },
-                    workspace,
-                    json,
-                );
-            }
-            if super::accounts_session_claude::is_claude(&provider)? {
-                if private_clone.is_some() {
-                    anyhow::bail!("--private-clone is Codex-only; a Claude seat mounts its own state directory");
-                }
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Start {
+                return seat::run(
+                    seat_provider,
+                    seat::Op::Start {
                         name,
                         image,
                         mount_workspace: workspace_arg,
@@ -551,19 +539,8 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_opencode::is_opencode(&provider) {
-                return super::accounts_session_opencode::run(
-                    super::accounts_session_opencode::Op::Stop { name, force },
-                    workspace,
-                    json,
-                );
-            }
-            if super::accounts_session_claude::is_claude(&provider)? {
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Stop { name, force },
-                    workspace,
-                    json,
-                );
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
+                return seat::run(seat_provider, seat::Op::Stop { name, force }, workspace, json);
             }
             if private::configured(&workspace, &name)? {
                 return print_private(&private::stop(&workspace, &name, force)?, json);
@@ -604,19 +581,8 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_opencode::is_opencode(&provider) {
-                return super::accounts_session_opencode::run(
-                    super::accounts_session_opencode::Op::Status { name },
-                    workspace,
-                    json,
-                );
-            }
-            if super::accounts_session_claude::is_claude(&provider)? {
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Status { name },
-                    workspace,
-                    json,
-                );
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
+                return seat::run(seat_provider, seat::Op::Status { name }, workspace, json);
             }
             if private::configured(&workspace, &name)? {
                 return print_private(&private::status(&workspace, &name)?, json);

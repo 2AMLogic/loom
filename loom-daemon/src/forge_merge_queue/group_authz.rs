@@ -39,9 +39,24 @@
 //!
 //! # Production status
 //!
-//! Protocol and fake-forge demonstration only. The GitHub adapters (group
-//! discovery from `gh-readonly-queue/*` refs, the commit-status write) and
-//! the `merge_group` workflow that runs [`group_check`] are not wired yet.
+//! Wired. [`super::group_github`] is the discovery adapter:
+//! `GhLifecycleForge` reads the queue's entries (GraphQL
+//! `mergeQueue.entries`), and `build_groups` uses queue position to
+//! determine membership (the group at position *k* holds entries `1..=k`)
+//! and the entry's group commit (`headCommit`) to identify the group. No
+//! `gh-readonly-queue/*` ref name is parsed.
+//! [`super::group_run::run_group_check`] runs [`group_check`] and posts the
+//! `loom/merge-authorization` status through
+//! `loom-daemon forge merge-queue group-check`: the `merge_group` workflow
+//! (`.github/workflows/merge-group-check.yml`) runs it on
+//! `checks_requested`, which posts `pending` while the other required checks
+//! run, and again when the group's CI completes; the daemon tick repeats the
+//! pass in queue mode, as an accelerator only.
+//!
+//! Wired is not enabled: `merge_group` fires only on a queue-enabled branch
+//! and Loom enqueues only under `champion.mergeMode: queue` (the default is
+//! `direct`), so the check guards a merge only where the default branch has
+//! a merge queue whose ruleset requires [`REQUIRED_CHECK_CONTEXT`].
 
 use std::fmt;
 
@@ -99,30 +114,6 @@ impl GroupConclusion {
     pub fn is_success(&self) -> bool {
         matches!(self, GroupConclusion::Success)
     }
-}
-
-/// Parse a merge-group branch, `gh-readonly-queue/<base>/pr-<N>-<40 hex>`
-/// (with or without `refs/heads/`), into the top entry's PR and head.
-/// `None` for anything else: an unparseable ref identifies no member, and a
-/// caller with no members must fail.
-#[must_use]
-pub fn parse_queue_ref(r: &str) -> Option<(u32, String)> {
-    let r = r.strip_prefix("refs/heads/").unwrap_or(r);
-    let rest = r.strip_prefix("gh-readonly-queue/")?;
-    let (_base, last) = rest.rsplit_once('/')?;
-    let tail = last.strip_prefix("pr-")?;
-    let (n, sha) = tail.split_once('-')?;
-    let pr = n.parse::<u32>().ok()?;
-    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| (pr, sha.to_ascii_lowercase()))
-}
-
-/// Members of the group built for `top`: every queued entry up to and
-/// including it, in queue order. `None` when `top` is not in `queue`.
-#[must_use]
-pub fn members_for(top: u32, queue: &[Member]) -> Option<Vec<Member>> {
-    let idx = queue.iter().position(|m| m.pr == top)?;
-    Some(queue[..=idx].to_vec())
 }
 
 /// The member's grant, or why it does not authorize `m.head`. Reads only
@@ -305,6 +296,16 @@ pub trait StatusApi {
     /// permission.
     fn can_post_statuses(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether a [`Self::can_post_statuses`] refusal whose text is `why`
+    /// means the status broker the target requires could not be resolved or
+    /// probed **in this execution context** (#16588) — a session-placement
+    /// miss, not a credential that lacks a permission. Asked only after a
+    /// refusal, so the answer costs no second probe. The default is `false`.
+    fn broker_unavailable(&self, why: &str) -> bool {
+        let _ = why;
+        false
     }
 
     /// The handoff boundary: PR `pr` is about to be authorized at `head`

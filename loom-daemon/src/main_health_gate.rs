@@ -214,10 +214,10 @@ const MAX_STATUS_REASON_CHARS: usize = 240;
 /// Cheaply-checked halt flag shared between the gate loop (writer) and the
 /// [`crate::work_finder`] loop (reader).
 ///
-/// Modeled on [`crate::health_monitor::TmuxHealthState`]'s `Arc<Atomic*>`
-/// idiom: safe under concurrent access from the gate-check thread and the
-/// work-finder tick with no mutex. `halted == true` means "a `buildGate` run
-/// against `main` most recently failed — do not dispatch new work."
+/// `halted` is a plain `AtomicBool` behind the shared `Arc<MainHealthState>`:
+/// safe under concurrent access from the gate-check thread and the work-finder
+/// tick with no mutex. `halted == true` means "a `buildGate` run against `main`
+/// most recently failed — do not dispatch new work."
 pub struct MainHealthState {
     /// Whether autonomous dispatch is currently halted due to a **verified-red**
     /// `main` — a gate command that ran to completion and reported failure.
@@ -2797,9 +2797,7 @@ where
 /// env > config > default).
 #[must_use]
 pub fn enabled() -> bool {
-    std::env::var(MAIN_HEALTH_GATE_ENABLE_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_ENABLE_ENV).unwrap_or(false)
 }
 
 /// The subset of `.loom/config.json → autonomous.mainHealthGate` this module
@@ -2884,10 +2882,9 @@ pub fn resolve_ci_workflow(repo_root: &Path) -> Option<String> {
 /// letting a repo enable the gate entirely from committed config.
 #[must_use]
 pub fn resolve_enabled(config: &AutonomousGateConfig) -> bool {
-    if let Ok(v) = std::env::var(MAIN_HEALTH_GATE_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve whether the work-finder suppresses dispatch into a root while its
@@ -2899,11 +2896,8 @@ pub fn resolve_enabled(config: &AutonomousGateConfig) -> bool {
 /// env-master-switch shape.
 #[must_use]
 pub fn resolve_suppress_dispatch_during_gate(config: &AutonomousGateConfig) -> bool {
-    if let Ok(v) = std::env::var(MAIN_HEALTH_GATE_SUPPRESS_DISPATCH_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config
-        .suppress_dispatch_during_gate
+    crate::env_flag::env_flag(MAIN_HEALTH_GATE_SUPPRESS_DISPATCH_ENV)
+        .or(config.suppress_dispatch_during_gate)
         .unwrap_or(DEFAULT_SUPPRESS_DISPATCH_DURING_GATE)
 }
 
@@ -3049,14 +3043,11 @@ pub fn spawn_multi_main_health_gate_task(
 
             // Resolve the current workspace set fresh each tick so registry edits
             // (`workspace add|remove`) are hot-applied without a daemon restart.
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "main_health_gate: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "main_health_gate",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots {
                 // Per-root enablement (env > config > default). The env master

@@ -36,6 +36,10 @@
 #      the read-only policy; and a worker-role launch whose worktree path is
 #      unset, relative, missing, or unusable in the read rule refuses at 78
 #      before anything is created or run
+#  10. the output stream is guarded (#16152): every launch carries
+#      `--output-format stream-json`, whose `result` event the launch log is
+#      read for usage — and an override naming its own `--output-format`, any
+#      value, refuses at 78 before anything is created or run
 #
 # Usage:
 #   bash defaults/scripts/tests/test-spawn-agy.sh
@@ -187,8 +191,9 @@ fi
 # A fake repo with the adapter chain installed at `.loom/scripts/` — the layout
 # of a real consumer install, the same fixture shape as
 # test-spawn-generic-launch.sh (#8700): spawn-generic-launch.sh resolves the
-# manifest root from its OWN location, so the installed copy and the manifests
-# must be one tree.
+# manifest root through lib/repo-root.sh (#16397: $LOOM_PROJECT_ROOT, else the
+# cwd's git root), and every launch below runs with its cwd here, so the
+# resolved root and the manifests are one tree.
 FAKE_ROOT="$TMPROOT/fakerepo"
 mkdir -p "$FAKE_ROOT/.loom/runtimes" "$FAKE_ROOT/.loom/scripts"
 git init -q "$FAKE_ROOT" >/dev/null 2>&1 || {
@@ -331,6 +336,8 @@ assert_eq "0" "$rc" "the launch reaches the stub agy and exits with its status"
 assert_contains "$out" "stub-agy: settings=ok" \
     "the stub agy is handed a readable gemini settings file out of its HOME"
 assert_contains "$out" "--sandbox" "--sandbox is on the stub agy's argv"
+assert_contains "$out" "--output-format stream-json" \
+    "the stream whose result event the launch log is read for usage is on the stub agy's argv (#16152)"
 assert_contains "$out" "stub-agy: home=$HOMES/loom-agy-" \
     "the CLI's HOME is a loom-agy-* directory under TMPDIR"
 assert_contains "$out" "stub-agy: marker=live" \
@@ -601,20 +608,20 @@ echo "Testing operator extra args follow the guarded argv as whole tokens..."
 # The tokens that survive screening used to be re-joined into the same
 # space-delimited string as the guarded argv. They now travel as their own
 # argv elements after it — the exact order the daemon's own integration
-# suite pins (worker_spawn_api_keys.rs): settings, containment, every
-# surviving token (a bare --sandbox override is dropped as a duplicate),
-# then the model, then the prompt.
+# suite pins (worker_spawn_api_keys.rs): settings, containment, the stream
+# (#16152), every surviving token (a bare --sandbox override is dropped as a
+# duplicate), then the model, then the prompt.
 KEPT="$TMPROOT/homes-kept"
 mkdir -p "$KEPT"
 set +e
-out="$(AGY_TEST_EXTRA_ARGS="--output-format json --print-timeout=5m" AGY_TEST_MODEL=gemini-4-neon launch "$KEPT")"
+out="$(AGY_TEST_EXTRA_ARGS="--print-timeout=5m" AGY_TEST_MODEL=gemini-4-neon launch "$KEPT")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a launch with compatible operator extra args succeeds"
 assert_contains "$out" "stub-agy: settings=ok" "the guarded settings file is still handed over"
 KEPT_HOME="$(echo "$KEPT"/loom-agy-*)"
-assert_eq "--settings $KEPT_HOME/settings.json --sandbox --output-format json --print-timeout=5m --model gemini-4-neon -p hi" \
-    "$(stub_argv "$out")" "settings, containment, then every surviving token as one argv element each, then the model, then the prompt"
+assert_eq "--settings $KEPT_HOME/settings.json --sandbox --output-format stream-json --print-timeout=5m --model gemini-4-neon -p hi" \
+    "$(stub_argv "$out")" "settings, containment, the stream, then every surviving token as one argv element each, then the model, then the prompt"
 DUP="$TMPROOT/homes-dup"
 mkdir -p "$DUP"
 set +e
@@ -623,8 +630,35 @@ rc=$?
 set -e
 assert_eq "0" "$rc" "a launch with a bare --sandbox override succeeds"
 DUP_HOME="$(echo "$DUP"/loom-agy-*)"
-assert_eq "--settings $DUP_HOME/settings.json --sandbox --model gemini-4-neon -p hi" \
+assert_eq "--settings $DUP_HOME/settings.json --sandbox --output-format stream-json --model gemini-4-neon -p hi" \
     "$(stub_argv "$out")" "a bare --sandbox override is dropped as a duplicate of the guarded one, exactly once on the argv"
+
+echo ""
+echo "Testing an --output-format of the operator's own refuses before anything is created (#16152)..."
+# The launch log is read for the run's usage off the `result` event of
+# `--output-format stream-json`, which the adapter passes itself because the
+# CLI's default is `text`. An override naming its own format — any value, the
+# same one included — would replace it, so it refuses the way --settings does.
+OFMT="$TMPROOT/homes-output-format"
+mkdir -p "$OFMT"
+set +e
+out="$(AGY_TEST_EXTRA_ARGS="--output-format json" AGY_TEST_MODEL=gemini-4-neon launch "$OFMT")"
+rc=$?
+set -e
+assert_eq "78" "$rc" "an extra arg setting its own output format refuses at 78"
+assert_contains "$out" "spawn-agy: refusing to launch (exit 78): [LOOM_GENERIC_EXTRA_ARGS] '--output-format'" \
+    "the refusal names the source and the token"
+assert_contains "$out" "REMEDIATION" "the refusal says what to do instead"
+assert_not_contains "$out" "stub-agy:" "the CLI is never run"
+assert_eq "0" "$(count_homes "$OFMT")" "no per-launch HOME is created for a refused launch"
+set +e
+out="$(AGY_TEST_EXTRA_ARGS="--output-format=stream-json" AGY_TEST_MODEL=gemini-4-neon launch "$OFMT")"
+rc=$?
+set -e
+assert_eq "78" "$rc" "the guarded value under the operator's own flag refuses too: the argv already carries it"
+assert_contains "$out" "[LOOM_GENERIC_EXTRA_ARGS] '--output-format=stream-json'" \
+    "the refusal names the token as written"
+assert_eq "0" "$(count_homes "$OFMT")" "still no per-launch HOME"
 
 echo ""
 echo "Testing the policy profile follows the role's own runtimeRequirements (#16158)..."
@@ -695,6 +729,7 @@ set -e
 assert_eq "0" "$rc" "a Builder launch that names its worktree reaches the stub agy and exits with its status"
 assert_contains "$out" "stub-agy: settings=ok" "the worker launch still hands over the gemini settings file"
 assert_contains "$out" "--sandbox" "--sandbox stays on a worker launch's argv"
+assert_contains "$out" "--output-format stream-json" "the stream stays on a worker launch's argv (#16152)"
 WK_HOME="$(home_of "$out")"
 SERVER="$(basename "$WK_HOME")"
 case "$SERVER" in
@@ -786,7 +821,9 @@ echo "Testing a worker-role launch with an unusable worktree path refuses at 78 
 # HOME exists: unset, relative, missing, a control character, or a character
 # the read_file(<path>) rule cannot quote. This is also what keeps a
 # roleDraw or preference entry naming agy for a worker role from launching
-# anything until the dispatch wiring lands (#16159).
+# anything: no dispatched child is pinned to a worktree path (recorded
+# decision, #16159), so this refusal is the only gate until the live Builder
+# and Judge runs lift the restriction.
 mkdir -p "$FAKE_ROOT/star[*]" "$FAKE_ROOT/bracket[1]" "$FAKE_ROOT/brace{1}" "$FAKE_ROOT/paren(1)" \
     "$FAKE_ROOT/wt"$'\n'"line"
 REFUSE_SEQ=0
@@ -859,6 +896,207 @@ assert_doc_contains "$AGY_MANIFEST" 'journals no `loom.runtime.usage` or `usage_
     "the agy manifest note says a bare -p launch journals no usage or usage_missing span"
 assert_doc_contains "$AGY_MANIFEST" '`LOOM_RUNTIME_<ROLE>=agy`' \
     "the agy manifest note names the pinned role tick as the launch that journals a span"
+
+echo ""
+echo "Testing the docs and the manifest say the stream is on every launch's argv (#16152)..."
+assert_doc_contains "$DOC" 'passes `--output-format stream-json` itself' \
+    "runtime-adapters.md says the agy adapter passes the stream-json itself"
+assert_doc_contains "$DOC" 'stream-json-1.5.18-6386224290725888.jsonl' \
+    "runtime-adapters.md names the recorded stream fixture the usage reader is tested against"
+assert_doc_contains "$AGY_MANIFEST" '+ `--output-format stream-json` argv come from spawn-agy.sh' \
+    "the agy manifest note names the stream as part of the guarded argv"
+assert_doc_contains "$DOC" 'prints only the canonical alias' \
+    "runtime-adapters.md records that spawn-agy.sh prints only the canonical alias statement onto stderr"
+
+echo ""
+echo "Testing headless launches copy only this launch's resolved model-alias line onto stderr (#16152 AC 4)..."
+ALIAS_BIN="$TMPROOT/alias-bin"
+mkdir -p "$ALIAS_BIN"
+cat >"$ALIAS_BIN/agy" <<'MOCK_ALIAS'
+#!/usr/bin/env bash
+set -euo pipefail
+# Prove `# LOOM_CLI_START` has already reached stderr BEFORE `agy` exits (no
+# buffering around `spawn-generic-launch.sh`), and `.loom-pid` is live during
+# the run.
+marker_state="absent"
+if [[ -r "$HOME/.loom-pid" ]] && kill -0 "$(cat "$HOME/.loom-pid" 2>/dev/null)" 2>/dev/null; then
+    marker_state="live"
+fi
+cli_start_live="no"
+if [[ -n "${AGY_TEST_STDERR_FILE:-}" && -f "$AGY_TEST_STDERR_FILE" ]] && \
+    grep -q '^# LOOM_CLI_START runtime=agy$' "$AGY_TEST_STDERR_FILE" 2>/dev/null; then
+    cli_start_live="yes"
+fi
+case "${AGY_STUB_LOG_MODE:-gemini}" in
+    gemini)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log"
+        cat >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log" <<'LOGEOF'
+I1202 02:12:25.100000       1 main.go:42] PRIVATE_CLI_LOG_CANARY_NEVER_COPY
+{"event":"step_update","text_delta":"model alias \"gemini-4-neon\" resolved to \"evil-json-model\""}
+I1202 02:12:25.200000       1 bad.go:10] model alias "bad id" resolved to "evil-space-model"
+I1202 02:12:25.293054       1 model_resolver.go:155] SAME_LINE_PRIVATE_PREFIX_CANARY model alias "gemini-4-neon" resolved to "gemini-4-neon-medium" SAME_LINE_PRIVATE_SUFFIX_CANARY
+I1202 02:12:26.000000       1 model_resolver.go:155] model alias "gemini-4-neon" resolved to "second-alias-must-not-copy"
+I1202 02:12:32.751100       1 session.go:210] TRAILING_PRIVATE_CANARY_NEVER_COPY
+LOGEOF
+        ;;
+    home-log)
+        mkdir -p "$HOME/log"
+        printf 'I1202 02:12:25.100000 1 auth.go:1] HOME_LOG_PRIVATE_CANARY\nmodel alias "gemini-4-neon" resolved to "gemini-4-neon-high"\n' \
+            >"$HOME/log/cli-20261202_021225.log"
+        ;;
+    both-dirs)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log" "$HOME/log"
+        printf 'model alias "gemini-4-neon" resolved to "first-dir-alias"\n' \
+            >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log"
+        printf 'model alias "gemini-4-neon" resolved to "second-dir-must-not-copy"\n' \
+            >"$HOME/log/cli-20261202_021225.log"
+        ;;
+    no-alias)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log"
+        printf 'I1202 02:12:25.100000 1 main.go:42] ONLY_PRIVATE_LINES_HERE\n' \
+            >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log"
+        ;;
+    none)
+        ;;
+esac
+if [[ "${AGY_STUB_INTERACTIVE_PROBE:-0}" == "1" ]]; then
+    if [[ "$$" == "$(cat "$HOME/.loom-pid" 2>/dev/null)" ]]; then
+        echo "interactive-exec=yes"
+    else
+        echo "interactive-exec=no (self=$$ marker=$(cat "$HOME/.loom-pid" 2>/dev/null))"
+    fi
+    exit 0
+fi
+printf '{"event":"init","init":{"model":"gemini-4-neon"}}\n'
+printf '{"event":"step_update","marker":"%s","cli_start_live":"%s"}\n' "$marker_state" "$cli_start_live"
+exit "${AGY_STUB_EXIT:-0}"
+MOCK_ALIAS
+chmod +x "$ALIAS_BIN/agy"
+
+# run_alias_case <tmpdir> <stdout_file> <stderr_file> [spawn-agy args...]
+run_alias_case() {
+    local tmpd="$1" out_f="$2" err_f="$3"
+    shift 3
+    (cd "$FAKE_ROOT" && env -u LOOM_GENERIC_CLI_BIN \
+        -u LOOM_GENERIC_PROMPT_FLAG -u LOOM_ROLE -u LOOM_WORKTREE_PATH \
+        -u LOOM_WORKSPACE -u LOOM_NATIVE_GUARD_DIR \
+        PATH="$ALIAS_BIN:$PATH" TMPDIR="$tmpd" \
+        AGY_TEST_STDERR_FILE="$err_f" \
+        AGY_STUB_LOG_MODE="${AGY_STUB_LOG_MODE:-gemini}" \
+        AGY_STUB_EXIT="${AGY_STUB_EXIT:-0}" \
+        AGY_STUB_INTERACTIVE_PROBE="${AGY_STUB_INTERACTIVE_PROBE:-0}" \
+        LOOM_GENERIC_NO_EXEC="${AGY_TEST_NO_EXEC:-}" \
+        LOOM_MODEL="gemini-4-neon" \
+        LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" \
+        bash "$SPAWN_AGY" "$@" >"$out_f" 2>"$err_f")
+}
+
+ALIAS_HOMES="$TMPROOT/homes-alias"
+mkdir -p "$ALIAS_HOMES/c1" "$ALIAS_HOMES/c2" "$ALIAS_HOMES/c3" "$ALIAS_HOMES/c4" "$ALIAS_HOMES/c5" "$ALIAS_HOMES/c6" "$ALIAS_HOMES/c7"
+EXPECTED_ALIAS='model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"'
+
+# 1. Standard `.gemini/antigravity-cli/log/cli-*.log` under LOOM_SWEEP_NICE=1:
+#    copies only the first valid non-`{` alias line to stderr, streams
+#    `# LOOM_CLI_START` live before `agy` exits, keeps `.loom-pid` live during
+#    the run and gone after, and leaves stdout free of the alias line.
+set +e
+AGY_TEST_SWEEP_NICE=1 AGY_STUB_LOG_MODE=gemini \
+    run_alias_case "$ALIAS_HOMES/c1" "$TMPROOT/c1.out" "$TMPROOT/c1.err" -p "hi"
+rc=$?
+set -e
+c1_out="$(cat "$TMPROOT/c1.out")"
+c1_err="$(cat "$TMPROOT/c1.err")"
+assert_eq "0" "$rc" "headless launch with CLI alias log exits 0"
+assert_contains "$c1_out" '"marker":"live"' ".loom-pid is live during the headless child run (LOOM_SWEEP_NICE=1)"
+assert_contains "$c1_out" '"cli_start_live":"yes"' "# LOOM_CLI_START reaches stderr live before agy exits (unbuffered)"
+assert_contains "$c1_err" "$EXPECTED_ALIAS" "the resolved model-alias line is copied onto stderr"
+assert_eq "1" "$(grep -Fc 'model alias "' "$TMPROOT/c1.err" || true)" "at most one model-alias line is emitted onto stderr"
+assert_not_contains "$c1_out" "model alias" "the model-alias line is never emitted onto stdout"
+for canary in PRIVATE_CLI_LOG_CANARY_NEVER_COPY TRAILING_PRIVATE_CANARY_NEVER_COPY SAME_LINE_PRIVATE_PREFIX_CANARY SAME_LINE_PRIVATE_SUFFIX_CANARY model_resolver.go evil-json-model evil-space-model second-alias-must-not-copy; do
+    assert_not_contains "$c1_err" "$canary" "stderr excludes private/decoy CLI log text ($canary)"
+    assert_not_contains "$c1_out" "$canary" "stdout excludes private/decoy CLI log text ($canary)"
+done
+c1_pid="$(cat "$(echo "$ALIAS_HOMES/c1"/loom-agy-*)/.loom-pid" 2>/dev/null || true)"
+set +e
+kill -0 "$c1_pid" 2>/dev/null
+c1_alive=$?
+set -e
+assert_eq "1" "$c1_alive" ".loom-pid process is gone after the headless launch exits"
+
+# 2. Fallback `$HOME/log/cli-*.log` path works identically.
+set +e
+AGY_STUB_LOG_MODE=home-log \
+    run_alias_case "$ALIAS_HOMES/c2" "$TMPROOT/c2.out" "$TMPROOT/c2.err" --prompt=hi
+rc=$?
+set -e
+assert_eq "0" "$rc" "headless --prompt= launch with \$HOME/log/cli-*.log exits 0"
+assert_contains "$(cat "$TMPROOT/c2.err")" 'model alias "gemini-4-neon" resolved to "gemini-4-neon-high"' \
+    "resolved alias line from \$HOME/log/cli-*.log is copied onto stderr"
+assert_not_contains "$(cat "$TMPROOT/c2.err")" "HOME_LOG_PRIVATE_CANARY" \
+    "private lines in \$HOME/log/cli-*.log are never copied"
+assert_not_contains "$(cat "$TMPROOT/c2.out")" "model alias" \
+    "stdout stays free of the alias line under --prompt="
+
+# 3. Non-zero exit code preserved (both with an alias log and with no log at all).
+set +e
+AGY_STUB_LOG_MODE=gemini AGY_STUB_EXIT=23 \
+    run_alias_case "$ALIAS_HOMES/c3" "$TMPROOT/c3.out" "$TMPROOT/c3.err" -p "hi"
+rc=$?
+set -e
+assert_eq "23" "$rc" "non-zero child exit code (23) is preserved when an alias line is copied"
+assert_contains "$(cat "$TMPROOT/c3.err")" "$EXPECTED_ALIAS" \
+    "alias line is still copied when the child exits non-zero"
+
+set +e
+AGY_STUB_LOG_MODE=none AGY_STUB_EXIT=17 \
+    run_alias_case "$ALIAS_HOMES/c4" "$TMPROOT/c4.out" "$TMPROOT/c4.err" -p "hi"
+rc=$?
+set -e
+assert_eq "17" "$rc" "non-zero child exit code (17) is preserved when no CLI log exists"
+assert_not_contains "$(cat "$TMPROOT/c4.err")" "model alias" "no alias line emitted when no CLI log exists"
+
+# 4. Missing-alias and missing-log silent no-op on exit 0.
+set +e
+AGY_STUB_LOG_MODE=no-alias \
+    run_alias_case "$ALIAS_HOMES/c5" "$TMPROOT/c5.out" "$TMPROOT/c5.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "CLI log with no alias line is a silent no-op (exit 0)"
+assert_not_contains "$(cat "$TMPROOT/c5.err")" "ONLY_PRIVATE_LINES_HERE" "private CLI log lines are not copied when no alias line matches"
+assert_not_contains "$(cat "$TMPROOT/c5.err")" "model alias" "nothing alias-shaped is emitted when no alias line matches"
+
+# 5. Interactive (no -p/--prompt) and LOOM_GENERIC_NO_EXEC=1 keep `exec`.
+set +e
+AGY_STUB_LOG_MODE=none AGY_STUB_INTERACTIVE_PROBE=1 \
+    run_alias_case "$ALIAS_HOMES/c6" "$TMPROOT/c6.out" "$TMPROOT/c6.err"
+rc=$?
+set -e
+assert_eq "0" "$rc" "interactive launch (no -p/--prompt) exits 0"
+assert_contains "$(cat "$TMPROOT/c6.out")" "interactive-exec=yes" \
+    "interactive launch keeps pid-preserving exec down the adapter chain"
+
+set +e
+AGY_STUB_LOG_MODE=gemini AGY_TEST_NO_EXEC=1 \
+    run_alias_case "$ALIAS_HOMES/c7" "$TMPROOT/c7.out" "$TMPROOT/c7.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "LOOM_GENERIC_NO_EXEC=1 exits 0"
+assert_contains "$(cat "$TMPROOT/c7.out")" "spawn-generic would-exec: agy" \
+    "LOOM_GENERIC_NO_EXEC=1 still surfaces the resolved argv without running agy"
+
+# 6. A match in both supported log directories: the first directory wins.
+mkdir -p "$ALIAS_HOMES/c8"
+set +e
+AGY_STUB_LOG_MODE=both-dirs \
+    run_alias_case "$ALIAS_HOMES/c8" "$TMPROOT/c8.out" "$TMPROOT/c8.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "launch with alias matches in both log directories exits 0"
+assert_contains "$(cat "$TMPROOT/c8.err")" 'resolved to "first-dir-alias"' \
+    "the first log directory's alias is the one emitted"
+assert_not_contains "$(cat "$TMPROOT/c8.err")" "second-dir-must-not-copy" \
+    "a later log directory never overwrites the first match"
 
 echo ""
 echo "==================================="

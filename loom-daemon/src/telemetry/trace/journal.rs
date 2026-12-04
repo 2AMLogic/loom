@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
+pub mod role_model;
+
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -259,7 +262,8 @@ impl Journal {
         attributes: TraceAttributes,
     ) -> Result<()> {
         let mut file = self.lock()?;
-        if Self::entries(&mut file)?
+        let entries = Self::entries(&mut file)?;
+        if entries
             .iter()
             .any(|e| matches!(e, Entry::Completed(r) if r.context == active.record.context))
         {
@@ -269,6 +273,9 @@ impl Journal {
         record.ended_at = at.max(record.started_at);
         record.status = status;
         record.attributes.extend(attributes);
+        if active.record.name == SpanName::RoleAttempt {
+            Self::carry_launched(&mut record, &role_model::by_parent(&entries));
+        }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
     pub fn set_owner(&self, context: &TraceContext, pid: u32) -> Result<()> {
@@ -408,7 +415,9 @@ impl Journal {
         attributes: TraceAttributes,
     ) -> Result<()> {
         let mut file = self.lock()?;
-        let active = Self::active_entries(Self::entries(&mut file)?);
+        let entries = Self::entries(&mut file)?;
+        let launched = role_model::by_parent(&entries);
+        let active = Self::active_entries(entries);
         if active.is_empty() || !active.iter().all(abandoned) {
             return Ok(());
         }
@@ -418,9 +427,38 @@ impl Journal {
             record.ended_at = now.max(record.started_at);
             record.status = SpanStatus::Unset;
             record.attributes.extend(attributes.clone());
+            if record.name == SpanName::RoleAttempt {
+                Self::carry_launched(&mut record, &launched);
+            }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
         Ok(())
+    }
+    /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
+    /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`
+    /// beside it — read off the entries the close already holds, so whichever
+    /// code closes the attempt (the role runner, a step's sweep close, a
+    /// rejected launch, recovery) the facts land, with no second read of the
+    /// journal. `launched` is [`role_model::by_parent`] over those entries,
+    /// taken before a fold consumes them. Each key is copied on its own
+    /// terms: a close that already names one keeps its own, and a launch that
+    /// named none leaves that key absent. Every other span closes as it was.
+    fn carry_launched(record: &mut SpanRecord, launched: &BTreeMap<String, role_model::Launched>) {
+        let Some(launched) = launched.get(record.context.span_id.as_str()) else {
+            return;
+        };
+        if let Some(model) = &launched.model {
+            record
+                .attributes
+                .entry(role_model::MODEL.to_owned())
+                .or_insert_with(|| model.clone());
+        }
+        if let Some(label) = &launched.pool_key {
+            record
+                .attributes
+                .entry(role_model::POOL_KEY.to_owned())
+                .or_insert_with(|| label.clone());
+        }
     }
     fn drain_lock(&self) -> Result<File> {
         let mut options = OpenOptions::new();

@@ -57,12 +57,24 @@
 #      the child gets AGY_CLI_DISABLE_AUTO_UPDATE=true unless the environment
 #      already carries a non-empty value (env > adapter).
 #
-# The guarded argv — the settings argument, then containment — is no longer
-# a replaceable default. The operator's LOOM_GENERIC_EXTRA_ARGS and the
-# worker's own arguments are screened for a token that would replace or
-# contradict the policy, and such a launch REFUSES at 78 before anything is
-# created or run. Every other token is left alone, and the manifest's launch
-# object stays free of per-launch paths.
+# The guarded argv — the settings argument, then containment, then the
+# output stream — is no longer a replaceable default. The operator's
+# LOOM_GENERIC_EXTRA_ARGS and the worker's own arguments are screened for a
+# token that would replace or contradict the policy or the stream, and such a
+# launch REFUSES at 78 before anything is created or run. Every other token
+# is left alone, and the manifest's launch object stays free of per-launch
+# paths.
+#
+#   4. The output stream and resolved model alias (issue #16152). The CLI's
+#      default `--output-format` is `text`, which carries no usage counters, so
+#      every launch runs with `--output-format stream-json`: the launch's own
+#      log then holds the `result` event loom-daemon's `agy_usage` reader
+#      counts the run from. On build 1.5.18 the CLI logs `model alias "<req>"
+#      resolved to "<res>"` only to its private CLI log under the per-launch
+#      HOME, so on headless (`-p`/`--prompt`) launches this script runs
+#      `spawn-generic-launch.sh` as an unbuffered child and afterward copies
+#      only that single alias line onto stderr, keeping `agy_usage`
+#      launch-log-only (operator ruling 2026-12-02).
 #
 # The GEMINI_API_KEY itself is NOT handled here: `loom-daemon spawn-worker`
 # (>= 0.20.41, `0918138e9`) selects the gemini pool account and injects the key
@@ -185,6 +197,13 @@ _agy_screen() {
                 _agy_refuse "$label" "'$arg'" \
                     'overrides the execution mode the per-launch settings pin' \
                     'take it out; the default mode is part of the pinned policy (issue #15474)'
+                ;;
+            --output-format)
+                # The guarded argv already carries the stream the launch log
+                # is read from; a second one would replace it (#16152).
+                _agy_refuse "$label" "'$arg'" \
+                    'sets its own output format, while the guarded launch keeps the stream-json its usage is read from' \
+                    'take it out; spawn-agy.sh already passes --output-format stream-json'
                 ;;
             --sandbox)
                 # The guarded argv already carries the bare flag.
@@ -428,9 +447,9 @@ _agy_sweep_stale_homes() {
 
 # Per-launch isolated HOME: outside every checkout, owner-only, never reused,
 # and holding the settings file that selects the gemini provider -- so no
-# cached login under the operator's real HOME can be picked up. It does NOT
-# die with the launch: this script `exec`s down the adapter chain, so nothing
-# set here can run afterwards to remove it. What keeps it from accumulating is
+# cached login under the operator's real HOME can be picked up. Interactive
+# launches still `exec` down the adapter chain, so HOME is NOT deleted at exit;
+# what keeps it from accumulating across both launch modes is
 # the sweep, run at the NEXT launch: it reclaims a same-owner `loom-agy-*`
 # directory only once that directory is older than AGY_HOME_MAX_AGE_MIN and
 # its `.loom-pid` marker names a process confirmed gone. Anything whose
@@ -547,7 +566,8 @@ if [[ "$_AGY_PROFILE" == worker ]]; then
 fi
 
 # Guarded argv: the policy file, then containment (never agy's auto-approve
-# flag), then whatever survived screening, then the worker's own arguments.
+# flag), then the stream, then whatever survived screening, then the worker's
+# own arguments.
 # All of it travels as real argv elements: spawn-generic-launch.sh forwards
 # `"$@"` verbatim ahead of the model and the prompt, whereas
 # LOOM_GENERIC_EXTRA_ARGS is a space-delimited string it word-splits, so a
@@ -558,5 +578,87 @@ fi
 export LOOM_GENERIC_EXTRA_ARGS=""
 export HOME="$AGY_HOME"
 
-exec "${_SCRIPT_DIR}/spawn-generic-launch.sh" agy \
-    --settings "$AGY_SETTINGS" --sandbox ${_agy_kept[@]+"${_agy_kept[@]}"} "$@"
+# _agy_has_prompt <arg>... -- status 0 when spawn-generic.sh will treat this
+# invocation as headless (`HAS_PROMPT=true`), matching its option loop.
+_agy_has_prompt() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -p|--prompt|-p=*|--prompt=*)
+                return 0
+                ;;
+            --effort)
+                if [[ $# -ge 2 ]]; then shift 2; else shift; fi
+                ;;
+            --)
+                return 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+    return 1
+}
+
+# _agy_is_model_id <id> -- mirrors `agy_usage::is_model_id`: non-empty ASCII
+# alphanumeric plus `.`, `-`, `_`, `/`.
+_agy_is_model_id() {
+    local LC_ALL=C
+    [[ -n "$1" && "$1" =~ ^[A-Za-z0-9._/-]+$ ]]
+}
+
+# _agy_emit_resolved_model_alias -- inspect only this launch's private CLI log
+# under $AGY_HOME and copy at most the first non-`{` line matching
+# `model alias "<id>" resolved to "<id>"`, and print only the canonical alias
+# statement rebuilt from the two validated IDs onto stderr -- never the log
+# line itself, so private text before/after the alias on that line is dropped
+# (never stdout; issue #16152, operator ruling 2026-12-02). Guarded
+# end to end because the caller invokes it under `|| true`.
+_agy_emit_resolved_model_alias() {
+    local log_dir log_file line trimmed rest req res found=""
+    for log_dir in "$AGY_HOME/.gemini/antigravity-cli/log" "$AGY_HOME/log"; do
+        [[ -d "$log_dir" && ! -L "$log_dir" ]] || continue
+        for log_file in "$log_dir"/cli-*.log; do
+            [[ -f "$log_file" && ! -L "$log_file" && -r "$log_file" ]] || continue
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line="${line%$'\r'}"
+                trimmed="${line#"${line%%[![:space:]]*}"}"
+                [[ "$trimmed" != \{* && "$trimmed" == *'model alias "'* ]] || continue
+                rest="${trimmed#*model alias \"}"
+                [[ "$rest" == *'" resolved to "'* ]] || continue
+                req="${rest%%\" resolved to \"*}"
+                rest="${rest#*\" resolved to \"}"
+                [[ "$rest" == *'"'* ]] || continue
+                res="${rest%%\"*}"
+                if _agy_is_model_id "$req" && _agy_is_model_id "$res"; then
+                    found="model alias \"$req\" resolved to \"$res\""
+                    break 3
+                fi
+            done <"$log_file" 2>/dev/null || continue
+        done
+    done
+    if [[ -n "$found" ]]; then
+        printf '%s\n' "$found" >&2 || true
+    fi
+    return 0
+}
+
+# Interactive launches (no -p/--prompt) and LOOM_GENERIC_NO_EXEC probes keep
+# pid-preserving `exec`. Headless launches run spawn-generic-launch.sh as an
+# unbuffered child (`# LOOM_CLI_START` streams live and `.loom-pid` stays alive
+# for the whole run, `nice` re-exec included) so this launch's resolved
+# model-alias line can be copied onto stderr afterwards without altering the
+# child's exit code (#16152).
+if [[ -n "${LOOM_GENERIC_NO_EXEC:-}" ]] || ! _agy_has_prompt ${_agy_kept[@]+"${_agy_kept[@]}"} "$@"; then
+    exec "${_SCRIPT_DIR}/spawn-generic-launch.sh" agy \
+        --settings "$AGY_SETTINGS" --sandbox --output-format stream-json ${_agy_kept[@]+"${_agy_kept[@]}"} "$@"
+fi
+
+set +e
+"${_SCRIPT_DIR}/spawn-generic-launch.sh" agy \
+    --settings "$AGY_SETTINGS" --sandbox --output-format stream-json ${_agy_kept[@]+"${_agy_kept[@]}"} "$@"
+_agy_rc=$?
+set -e
+
+_agy_emit_resolved_model_alias || true
+exit "$_agy_rc"

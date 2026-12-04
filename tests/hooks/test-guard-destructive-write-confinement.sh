@@ -2537,11 +2537,16 @@ assert_deny "write-confinement (#12285 control): loop value from \$(...) stays d
     'cd /tmp/probe && for n in $(ls); do echo x > "$n.gds"; done' "$WT_REPO"
 
 # --- #12596: containment is a resolved path-component test, never a substring
-# of the path string; and an interpreter-fed heredoc body that opens a literal
-# path outside every repo is not a write into the checkout. Measured on main:
-# neither reported false deny reproduces, so these pin the current behaviour.
-# (An unexpanded `$HOME/...` target is a different, documented fail-closed
-# shape, #4921, and is deliberately not covered here.)
+# of the path string. (An unexpanded `$HOME/...` target is a different,
+# documented fail-closed shape, #4921, and is deliberately not covered here.)
+#
+# The interpreter-heredoc rows below changed with the repo#722 forward-port
+# (#16442): a python/perl/ruby/node body carrying a write-mode marker is no
+# longer masked out of the write-confinement scan, it is judged as a write to
+# the cwd -- the guard does not parse paths out of arbitrary source, so a
+# literal `/tmp/...` inside `open(...)` is not proof of where the script
+# writes. From the main checkout that denies; from a worktree or /tmp cwd it
+# allows. Full shape coverage: test-guard-destructive-peer-worktree.sh.
 _C12596_NAME=$(basename "$WT_REPO")
 _C12596_OUT=$(mktemp -d)
 _C12596_OUT="$_C12596_OUT/-home-user-GitHub-$_C12596_NAME/memory"
@@ -2550,11 +2555,16 @@ assert_allow "write-confinement (#12596): outside target whose dir name embeds t
     "echo x > $_C12596_OUT/note.md" "$WT_REPO"
 assert_allow "write-confinement (#12596): same, from inside the managed worktree" \
     "echo x > $_C12596_OUT/note.md" "$WT_DIR"
-assert_allow "write-confinement (#12596): python3 - <<'PY' open(literal /tmp path, 'w') allows" \
+assert_deny "write-confinement (#12596 -> #16442): python3 - <<'PY' open(literal /tmp path, 'w') from the main checkout now DENIES (repo#722 forward-port: a write-marker interpreter-heredoc is judged against the cwd, the guard does not parse paths out of python source; it allows from a worktree or /tmp cwd -- see test-guard-destructive-peer-worktree.sh)" \
     "python3 - <<'PY'
 with open('/tmp/loom-12596-scratch.txt', 'w') as f:
     f.write('x')
 PY" "$WT_REPO"
+assert_allow "write-confinement (#12596/#16442): the same literal-/tmp python heredoc ALLOWS from the managed worktree cwd (the #722 deny is a main-checkout confinement, not a python ban)" \
+    "python3 - <<'PY'
+with open('/tmp/loom-12596-scratch.txt', 'w') as f:
+    f.write('x')
+PY" "$WT_DIR"
 assert_deny "write-confinement (#12596 control): bash <<'EOF' redirect into the main checkout still denies" \
     "bash <<'EOF'
 echo x > $WT_REPO/defaults/hooks/f.sh
