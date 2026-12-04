@@ -1194,7 +1194,8 @@ fn strict_dispatched_admission_without_evidence_is_indeterminate_but_plain_ensur
     let mut strict = args(&dir);
     strict.require_ownership = true;
     assert_eq!(strict.ensure(&env).ownership(), Ownership::Indeterminate);
-    // Forge without `gh` rows (Gitea) keeps the daemon-publish trust.
+    // Gitea trusts the matching dispatch marker. See
+    // https://github.com/2AMLogic/loom/blob/main/defaults/docs/lease-record.md#builder-leases-on-a-gitea-checkout-14941
     let gitea = SessionEnv {
         lease_rows_unsupported: true,
         ..env
