@@ -68,6 +68,58 @@ const VALUE_FLAGS: &[&str] = &[
     "--env-file",
 ];
 
+/// Short flags that take a value in every classified command, on top of the
+/// short entries of [`VALUE_FLAGS`].
+const BASE_SHORT_VALUED: &[&str] = &["-B", "-S", "-l", "-L", "-a"];
+
+/// Short flags whose valued meaning is specific to one subcommand. Reading
+/// them as valued elsewhere would swallow a real positional (`gh pr merge -m`
+/// is boolean, `gh issue list -m` takes a milestone).
+fn verb_short_valued(group: &str, verb: Option<&str>, name: &str) -> bool {
+    matches!(
+        (group, verb, name),
+        ("release", Some("edit"), "-n")
+            | ("pr", Some("diff"), "-e")
+            | ("pr" | "issue", Some("list"), "-s")
+            | ("issue", Some("list"), "-m")
+    )
+}
+
+fn short_is_valued(group: &str, verb: Option<&str>, name: &str) -> bool {
+    BASE_SHORT_VALUED.contains(&name)
+        || (VALUE_FLAGS.contains(&name) && name.len() == 2)
+        || verb_short_valued(group, verb, name)
+}
+
+/// Positionals after the command group, for the groups whose class depends on
+/// the verb or tag. A short flag with text attached (`-Bnext`, `-nnext`) is one
+/// token: its first letter decides whether the rest is its value, and it never
+/// consumes the following argument, so a verb or tag is not lost to it.
+fn positionals_after_group<'a>(group: &str, rest: &'a [String]) -> Vec<&'a str> {
+    let mut pos = Vec::new();
+    let mut verb: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        i += 1;
+        if tok == "--" {
+            pos.extend(rest[i..].iter().map(String::as_str));
+            break;
+        }
+        if tok.len() < 2 || !tok.starts_with('-') {
+            verb.get_or_insert(tok);
+            pos.push(tok);
+        } else if tok.starts_with("--") {
+            if !tok.contains('=') && VALUE_FLAGS.contains(&tok) && i < rest.len() {
+                i += 1;
+            }
+        } else if tok.len() == 2 && short_is_valued(group, verb, tok) && i < rest.len() {
+            i += 1;
+        }
+    }
+    pos
+}
+
 fn porcelain_positionals(args: &[String]) -> Vec<&str> {
     let (pos, flags) = super::route::split_with(args, VALUE_FLAGS);
     if flags.iter().any(|flag| flag.name == "-f") {
@@ -82,7 +134,18 @@ fn porcelain_positionals(args: &[String]) -> Vec<&str> {
             return with_input;
         }
     }
-    pos
+    let Some(&group) = pos.first() else {
+        return pos;
+    };
+    if !matches!(group, "issue" | "pr" | "release" | "label" | "repo") {
+        return pos;
+    }
+    let Some(at) = args.iter().position(|a| std::ptr::eq(a.as_str(), group)) else {
+        return pos;
+    };
+    let mut out = vec![group];
+    out.extend(positionals_after_group(group, &args[at + 1..]));
+    out
 }
 
 /// Classify a `gh` argument vector (without the `gh` program itself).
@@ -263,6 +326,28 @@ mod tests {
         assert_eq!(kind(&["release", "create", "v1"]), "unknown");
         assert_eq!(kind(&["repo"]), "unknown");
         assert_eq!(kind(&["repo", "no-such-subcommand"]), "unknown");
+    }
+
+    /// Review of #15591: an attached short value must not consume the verb or tag.
+    #[test]
+    fn attached_short_values_keep_the_verb_and_tag() {
+        for (args, expected) in [
+            (&["pr", "-Bnext", "list"][..], "graphql"),
+            (&["pr", "-e*.zip", "diff", "15591", "--name-only"], "mixed"),
+            (&["issue", "-Shelp", "list"], "graphql"),
+            (&["label", "-Shelp", "list"], "graphql"),
+            (&["repo", "-lSwift", "list", "2AMLogic"], "graphql"),
+            (&["release", "edit", "-nnext", "v1"], "mixed"),
+            // Lost tag: with the tag consumed this would be `unknown`.
+            (&["release", "edit", "-n", "notes", "v1"], "mixed"),
+            (&["release", "edit", "-nnext"], "unknown"),
+            // Spaced values and subcommand-specific meanings.
+            (&["pr", "-B", "next", "diff", "7"], "mixed"),
+            (&["pr", "merge", "-m", "7"], "graphql"),
+            (&["issue", "list", "-m", "v1"], "graphql"),
+        ] {
+            assert_eq!(kind(args), expected, "{args:?}");
+        }
     }
 
     #[test]
