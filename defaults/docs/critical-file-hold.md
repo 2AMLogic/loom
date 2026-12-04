@@ -201,7 +201,11 @@ The handoff is gated, each leg failing closed:
 | `held`, `none`, `stands`, `rearm`, `defer` (untrusted or unreadable marker read) | no handoff |
 | `loom:blocked` present (it is shared with the `merge-risk` hold) | no handoff |
 | head moved after the release and not provably equivalent | re-armed hold, no handoff; Step 3 also re-reads the head and refuses a mismatch |
+| the step draw's Champion re-evaluation ladder: a `champion_merge` rung not yet due, written while the PR was at this head | no Champion step is dispatched, so no row above runs: no handoff and no comment. The daemon log names the PR, its head and the due time, once per rung: `champion_merge not drawn at head <sha>: re-evaluation ladder rung <n> holds until <time> (#16798)` |
+| a rung written while the PR was at another head | does not hold it (#16798): the draw dispatches Champion, and the rows above decide |
 | direct mode, an older daemon, an unreadable `mode` answer | no handoff; the operator merges with `merge-pr.sh`, as before |
+
+The two ladder rows are a gate **before** the tick: nothing in `champion-critical-file-hold.md` runs until the step draw dispatches the PR. Every Champion step that ends `held` writes its next rung into the PR body, beside the park record: `<!-- loom:reeval step=champion_merge rung=<n> next=<time> head=<sha> -->`, 1 h doubling to 7 d. Until #16798 nothing lifted a rung before its due time, not a new approval and not an operator's release: 2AMLogic/klayout-tools#7943 was approved at `79219f91a` and released at 16:42Z, and sat on rung 7 until the next day with no comment. A rung now records the head it was written at and holds only there; at another head the PR is drawn and the tick leaves one of its own records (a re-armed hold at the current head, a carried release and the handoff, or a line in the step log). Two limits stay, on purpose: a rung written before #16798 carries no head and keeps the time-only rule until the next `held` step rewrites it, and a release at the *same* head (the label taken off, a `clear the hold` comment) does not lift a rung — it waits for `next`.
 
 Step 3 never merges a handed-off PR directly: a `DIRECT` answer from `merge-queue step`
 is not a merge for it. Who may release and the hold criteria are unchanged.

@@ -299,6 +299,7 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         starvation: Starvation::default(),
         requests: None,
         recheck: crate::discovery::recheck::Shared::default(),
+        champion_gates: HashMap::new(),
     };
     let report = driver.tick(&TickInputs {
         pool: &pool,

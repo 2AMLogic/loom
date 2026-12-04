@@ -468,9 +468,45 @@ fi
 FIX_PR=$(pr_json "$HOLD_HEAD" loom:pr loom:blocked)
 FIX_COMMENTS="[$HOLD_COMMENT]"
 FIX_EVENTS='[]'
-echo
 
-echo "Test 13: operator release condition (#12594) — survives a new head, no prior hold marker needed"
+echo "Test 11e: #16798 — klayout-tools#7943's recorded sequence: dispatched, the merge-risk path is not silent"
+# What the PR carried on 2026-12-04, as the daemon's step_dispatch tests
+# replay it too: the merge-risk notice at an older head, the operator's
+# ruling and `clear the hold` comment, a new approval at a moved head, and
+# loom:blocked taken off by hand. No Champion step reached it for 12 h — the
+# step draw's re-evaluation ladder held it, at the head it was written
+# against — so these legs pin the other half: once drawn, every branch leaves
+# a record. $HOLD_HEAD stands for bdd091e26, $B for 79219f91a.
+RULING=$(jq -n '{author: {login: "rjwalters"}, body: "**Operator ruling** (rjwalters, 2026-12-04, attended `/fleet:decide` round 20261204-r25): ordinary `klt gen-compose` must report a net it cannot connect as unroutable.", createdAt: "2026-12-04T03:40:23Z"}')
+APPROVED_B=$(jq -n --arg b "<!-- loom:verdict-sha sha=$B verdict=approved -->
+✅ **Approved!** Both items from the 2026-12-04 operator ruling are satisfied at \`$B\`." '{author: {login: "loom-fleet-dispatch"}, body: $b, createdAt: "2026-12-04T04:26:16Z"}')
+CLEAR_HOLD=$(jq -n '{author: {login: "rjwalters"}, body: "clear the hold — **Operator ruling**: \"Once Judge approves the new head, merge it under this ruling\".", createdAt: "2026-12-04T16:42:30Z"}')
+FIX_PR=$(pr_json "$B" loom:pr loom:important)
+FIX_COMMENTS="[$HOLD_COMMENT, $RULING, $APPROVED_B, $CLEAR_HOLD]"
+FIX_EVENTS=$(unlabeled_event "2026-12-04T03:41:00Z")
+OUT=$(run_precheck)
+assert_contains "$OUT" "BLOCKED=false PRIOR=true" "the precheck does not bind: a release signal followed the hold"
+assert_contains "$OUT" "REASON=operator comment cleared the hold — rjwalters at 2026-12-04T16:42:30Z" "release path (b): the operator's instruction, by who and when"
+assert_contains "$OUT" "MANUAL=true" "release path (e): the human's label removal is on record"
+assert_lacks "$OUT" "EDIT" "no label write from the precheck"
+assert_lacks "$OUT" "PARK" "no park from the precheck"
+# Axes red again, but with the concern the human already released: a PASS
+# that names the release (Step 2's reversal block carries it) — no silent skip.
+OUT=$(run_hold_behavior "$BULLET")
+assert_contains "$OUT" "BLOCKED=false" "the same concern the human released passes on to critical-files"
+assert_lacks "$OUT" "POST" "no hold notice for a concern that was released"
+assert_lacks "$OUT" "PARK" "no label put back"
+# Axes red with a concern nobody released: a fresh notice AT THE NEW HEAD,
+# the record --release-hold reads, with the label.
+OUT=$(run_hold_behavior '- **Kept set (merge gate)**: edits `merge-pr.sh` verdict guard.')
+assert_contains "$OUT" "BLOCKED=true" "held"
+assert_contains "$OUT" "POST 10280 --pr --body" "a fresh hold notice is posted for the new head"
+assert_contains "$(cat "$WORK/last_post")" "<!-- champion:hold-state head=$B" "the notice records the current head: the record names PR and head"
+assert_contains "$OUT" "PARK park-record apply --pr 10280 --reason champion merge-risk hold --by champion" "label reasserted"
+FIX_PR=$(pr_json "$HOLD_HEAD" loom:pr loom:blocked)
+FIX_COMMENTS="[$HOLD_COMMENT]"
+FIX_EVENTS='[]'
+echo
 cond_comment() { # <marker-suffix ""|-met> <createdAt> <text> [author]
     jq -n --arg m "<!-- loom:release-condition$1 -->" --arg t "$3" --arg at "$2" --arg who "${4:-rjwalters}" \
         '{author: {login: $who}, body: ($m + "\n" + $t), createdAt: $at}'

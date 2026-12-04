@@ -29,7 +29,7 @@
 //! | `failed` inside the fast-fail window, Builder step | [`Effect::FastFailLadder`]: the #11854/#11872 ladder |
 //! | `failed` inside the fast-fail window, any other step | [`Effect::FastFailWindow`]: a ledger-local doubling window, never the issue quarantine |
 //! | `failed` later | [`Effect::Failed`]: counted toward the repeat cap only |
-//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]) |
+//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]); a PR's rung holds only at the head it was written at, and the local mirror of it goes with it (#16798) |
 //!
 //! Champion's other outcomes fold as: `merged`, `rejected`, `promoted`,
 //! `revise`, `operator`, `closed`, and a `--pr` triage's `triaged`,
@@ -132,7 +132,7 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -717,6 +717,24 @@ pub enum CooldownCause {
     CaptainHold,
 }
 
+impl CooldownCause {
+    /// The snake_case wire name (identical to the serde form), for the log
+    /// line that names why a step was not drawn (#16798).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Noop => "noop",
+            Self::Refused => "refused",
+            Self::FastFail => "fast_fail",
+            Self::Landed => "landed",
+            Self::RepeatCap => "repeat_cap",
+            Self::ForgeLadder => "forge_ladder",
+            Self::ForgeLadderFallback => "forge_ladder_fallback",
+            Self::CaptainHold => "captain_hold",
+        }
+    }
+}
+
 /// Counters the ledger keeps (for `pick.decision` and the gates).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerCounters {
@@ -1124,10 +1142,26 @@ impl OutcomeLedger {
     /// Every local cooldown in force at `at`, as the draw's query.
     #[must_use]
     pub fn snapshot(&self, at: DateTime<Utc>) -> StepCooldowns {
+        self.snapshot_unmirrored(at, &HashSet::new())
+    }
+
+    /// [`Self::snapshot`] without the forge-ladder mirror of the `lifted`
+    /// items (#16798): a PR whose forge rung was written against a head it
+    /// has left is drawn this tick whatever `next` says, so the mirror this
+    /// host wrote of that rung must not hold it instead. Only a
+    /// [`CooldownCause::ForgeLadder`] window goes: a
+    /// [`CooldownCause::ForgeLadderFallback`] one stands for a marker the
+    /// forge never got, and every other window on the pair (a no-op, a
+    /// refusal, the repeat cap, a captain's hold) is that brake's own.
+    #[must_use]
+    pub fn snapshot_unmirrored(&self, at: DateTime<Utc>, lifted: &HashSet<u32>) -> StepCooldowns {
         let mut out = StepCooldowns::default();
         for (&(item, step), e) in &self.entries {
-            if let Some((until, _)) = e.until.filter(|(u, _)| *u > at) {
-                out.insert(item, step, until);
+            if let Some((until, cause)) = e.until.filter(|(u, _)| *u > at) {
+                if lifted.contains(&item) && cause == CooldownCause::ForgeLadder {
+                    continue;
+                }
+                out.insert_caused(item, step, until, Some(cause));
             }
         }
         out
@@ -1140,12 +1174,38 @@ impl OutcomeLedger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepCooldowns {
     until: BTreeMap<(u32, StepRole), DateTime<Utc>>,
+    /// Why the window in force was armed, when this host's ledger armed it
+    /// (#16798). The forge ladder's entries carry none: a later window of
+    /// unknown cause replaces the cause of the one it extends.
+    cause: BTreeMap<(u32, StepRole), CooldownCause>,
 }
 
 impl StepCooldowns {
     /// Add a window; a longer one already present is kept.
     pub fn insert(&mut self, item: u32, step: StepRole, until: DateTime<Utc>) {
+        self.insert_caused(item, step, until, None);
+    }
+
+    /// [`Self::insert`] with the cause the ledger recorded for the window,
+    /// `None` for a window it did not arm.
+    fn insert_caused(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        cause: Option<CooldownCause>,
+    ) {
         let e = self.until.entry((item, step)).or_insert(until);
+        if until >= *e {
+            match cause {
+                Some(c) => {
+                    self.cause.insert((item, step), c);
+                }
+                None => {
+                    self.cause.remove(&(item, step));
+                }
+            }
+        }
         *e = (*e).max(until);
     }
 
@@ -1159,6 +1219,14 @@ impl StepCooldowns {
     #[must_use]
     pub fn until(&self, item: u32, step: StepRole) -> Option<DateTime<Utc>> {
         self.until.get(&(item, step)).copied()
+    }
+
+    /// Why `(item, step)` is cooling down, when this host's ledger armed the
+    /// window in force (#16798); `None` for a window with no recorded cause
+    /// (the forge ladder's) or none in force.
+    #[must_use]
+    pub fn cause(&self, item: u32, step: StepRole) -> Option<CooldownCause> {
+        self.cause.get(&(item, step)).copied()
     }
 
     #[must_use]

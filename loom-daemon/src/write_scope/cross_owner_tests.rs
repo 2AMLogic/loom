@@ -100,6 +100,7 @@ impl TwoOwners {
                  *installation/repositories*) printf '%s\\n' {listing}; exit 0;;\n\
                  'api repos/{repo} --jq'*) echo '{{}}'; exit 0;;\n\
                  'api repos/{repo}/issues/7') echo '{{\"body\":\"held\",\"labels\":[]}}'; exit 0;;\n\
+                 'api repos/{repo}/pulls/7') echo '{{\"head\":{{\"sha\":\"{head}\"}}}}'; exit 0;;\n\
                  'api -X PATCH repos/{repo}/issues/7'*) echo '{{}}'; exit 0;;\n\
                esac\n\
              fi\n\
@@ -110,6 +111,7 @@ impl TwoOwners {
              exit 1\n",
             log = log.display(),
             b = b_cfg.display(),
+            head = LADDER_HEAD,
             listing = listing.join(" "),
             repo = repo_b,
         );
@@ -230,6 +232,9 @@ impl Drop for TwoOwners {
     }
 }
 
+/// The head the fake forge answers for PR 7 (#16798): the rung names it.
+const LADDER_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
+
 /// The fleet case end to end: the Champion ladder marker written through the
 /// daemon's `GhForge` from B's checkout. The gate probes B's writer and
 /// admits the write, and the PATCH itself runs under B's writer. A's writer
@@ -255,8 +260,17 @@ fn the_ladder_write_on_a_cross_owner_repo_runs_and_is_vetted_under_the_item_owne
             .with_call_site("step_ledger.reeval_ladder");
         let rec = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now());
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
+        // #16798: the rung names the head the PR is at, read through the
+        // same per-owner writer as the body read.
+        assert_eq!(rec.unwrap().head.as_deref(), Some(LADDER_HEAD));
 
         let calls = h.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(_, a)| a.contains(&format!("api repos/{}/pulls/7", h.repo_b))),
+            "the head was read: {calls:?}"
+        );
         let b = TwoOwners::dir(&h.b_cfg);
         let patches: Vec<_> = calls.iter().filter(|(_, a)| a.contains("PATCH")).collect();
         assert_eq!(patches.len(), 1, "{calls:?}");

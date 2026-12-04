@@ -34,6 +34,7 @@
 //! history and this host's own windows.
 //!
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -119,8 +120,10 @@ impl SweepRegistry {
             }
             Effect::ForgeLadder => match reeval_ladder::record(forge, item, step, now) {
                 Ok(r) => {
+                    // #16798: a PR's rung names the head it was written at.
+                    let head = r.head.as_deref().unwrap_or("-");
                     log::info!(
-                        "step_ledger: #{item} {step} re-evaluation ladder rung {} until {}",
+                        "step_ledger: #{item} {step} re-evaluation ladder rung {} until {} (head {head})",
                         r.rung,
                         r.next
                     );
@@ -312,6 +315,19 @@ impl SweepRegistry {
     #[must_use]
     pub fn step_cooldowns(&self, now: DateTime<Utc>) -> StepCooldowns {
         self.step_ledger.snapshot(now)
+    }
+
+    /// [`Self::step_cooldowns`] without the forge-ladder mirror of the
+    /// `lifted` PRs (#16798): their forge rung was written against a head
+    /// they have left, so the rung this host mirrored locally must not hold
+    /// them after the forge's own no longer does.
+    #[must_use]
+    pub fn step_cooldowns_unmirrored(
+        &self,
+        now: DateTime<Utc>,
+        lifted: &HashSet<u32>,
+    ) -> StepCooldowns {
+        self.step_ledger.snapshot_unmirrored(now, lifted)
     }
 
     /// The ledger's counters.

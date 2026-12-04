@@ -56,6 +56,12 @@ pub trait Forge {
         body: &str,
         labels: &[String],
     ) -> Result<String, (i32, String)>;
+    /// The current head SHA of PR `issue` (#16798): `None` when it is not a
+    /// PR or the forge does not answer.
+    fn head(&mut self, issue: u64) -> Option<String> {
+        let _ = issue;
+        None
+    }
 }
 
 /// Where `apply` writes.
@@ -490,6 +496,27 @@ impl Forge for GhForge {
             body: raw.body.unwrap_or_default(),
             labels: raw.labels.into_iter().map(|l| l.name).collect(),
         })
+    }
+
+    /// One REST read of `pulls/N`: the issue object `view` reads carries no
+    /// head SHA for a PR. A read that fails answers nothing, never an error
+    /// the caller would have to treat as a failed write.
+    fn head(&mut self, issue: u64) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            head: Head,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct Head {
+            #[serde(default)]
+            sha: Option<String>,
+        }
+        let slug = self.repo.as_deref().unwrap_or("{owner}/{repo}");
+        let path = format!("repos/{slug}/pulls/{issue}");
+        let r = self.gh(AccessIntent::Read, &["api", &path]);
+        let o = r.ok_output()?;
+        serde_json::from_slice::<Raw>(&o.stdout).ok()?.head.sha
     }
 
     fn set_body(&mut self, issue: u64, body: &str) -> Result<(), String> {

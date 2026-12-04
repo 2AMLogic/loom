@@ -148,12 +148,12 @@ fn the_ladder_and_the_red_fix_marker_are_read_from_bodies() {
         .unwrap()
         .with_timezone(&Utc);
     let now = next - chrono::Duration::minutes(30);
-    let due = ladder_due(&rows, now);
+    let due = ladder_due(&rows, now, &HashMap::new());
     assert_eq!(due.len(), 1);
     assert_eq!((due[0].0, due[0].1, due[0].2), (70, StepRole::ChampionMerge, next));
     // #12513: four days out is past rung 1's 1 h, a pre-#12513 marker: due now.
     let early = next - chrono::Duration::days(4);
-    assert_eq!(ladder_due(&rows, early)[0].2, early);
+    assert_eq!(ladder_due(&rows, early, &HashMap::new())[0].2, early);
     assert!(has_red_fix_marker(Some("text\n<!-- loom:main-red-fix -->\n")));
     assert!(!has_red_fix_marker(Some("quoting <!-- loom:main-red-fix --> inline")));
 }
@@ -192,6 +192,306 @@ fn ladder_state_reads_rung_and_next_for_both_artifacts() {
     assert_eq!((state[&71].rung, state[&71].next), (3, t(issue_next)));
     assert!(!state.contains_key(&72));
     assert!(!state.contains_key(&73));
+}
+
+// ---------------------------------------- the ladder's head scope (#16798)
+
+mod ladder_head_scope {
+    use super::*;
+    use crate::step_dispatch::item_draw::{weigh, Exclusion, ItemWeights, WeighContext, Weighing};
+    use crate::step_dispatch::outcome_ledger::StepCooldowns;
+    use crate::step_dispatch::reeval_ladder::{render, Reeval};
+
+    /// klayout-tools#7943: a merge-risk hold at `bdd091e26`, approved again
+    /// at `79219f91a` (2026-12-04 04:26Z) and released by the operator.
+    const KLT_PR: u32 = 7943;
+    const KLT_HELD_AT: &str = "bdd091e260b59ff9a246355cb44eaf24b40d2908";
+    const KLT_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
+    /// loom-ui#7362: a critical-file hold at `d18b493db`, approved again at
+    /// `a997bad5b` (2026-12-04 04:38Z) and released by the operator.
+    const UI_PR: u32 = 7362;
+    const UI_HELD_AT: &str = "d18b493db892c36428e24a63106c0f28e3af4867";
+    const UI_HEAD: &str = "a997bad5b1dd0aff89ab2f5b064ee26b376ea532";
+
+    fn t(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// When the incident was read: both rungs hours off, and no Champion
+    /// step dispatched for either PR since its hold was posted.
+    fn incident() -> DateTime<Utc> {
+        t("2026-12-04T18:00:00Z")
+    }
+
+    /// The trusted comments of a PR whose hold stands by its notice while
+    /// the operator took `loom:blocked` off: the notice at the older head,
+    /// then the operator's release and the approval at the new head.
+    fn trusted(bodies: &[String]) -> TrustedComments {
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            Vec::new(),
+        );
+        TrustedComments::filtered(
+            &policy,
+            bodies
+                .iter()
+                .map(|b| {
+                    serde_json::json!({"body": b, "user": {"login": "rjwalters", "type": "User"},
+                        "author_association": "OWNER"})
+                })
+                .collect(),
+        )
+    }
+
+    /// A held PR's row as `park-record apply` and the last `held` step left
+    /// it: the hold's reason-only park record, then the rung that step wrote
+    /// against `held_at`, due at `next`.
+    fn held(
+        number: u32,
+        labels: &[&str],
+        reason: &str,
+        rung: u32,
+        next: &str,
+        held_at: &str,
+    ) -> RestIssue {
+        let park = crate::park_record::render_park(
+            &[],
+            Some(crate::champion_hold::HOLD_BY),
+            Some("2026-12-03T10:08:27Z"),
+            Some(reason),
+        );
+        let record = Reeval {
+            step: StepRole::ChampionMerge,
+            rung,
+            next: t(next),
+            head: Some(held_at.to_string()),
+        };
+        row(number, labels, &format!("A change.\n\n{park}\n\n{}", render(&record)), true)
+    }
+
+    fn heads(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
+        pairs.iter().map(|(pr, h)| (*pr, h.to_string())).collect()
+    }
+
+    /// The gate as the driver runs it for a listed workspace: the ladder's
+    /// due times into the draw's cooldowns, then `weigh`. Nothing here reads
+    /// the merge mode: a rung holds a PR alike in direct and queue mode, and
+    /// only in queue mode is Champion the sole route to a merge.
+    fn gate(
+        rows: &[RestIssue],
+        markers: &HashMap<u32, PullMarkers>,
+        heads: &HashMap<u32, String>,
+    ) -> Weighing {
+        let pulls = rows
+            .iter()
+            .filter(|r| r.is_pull_request)
+            .map(|r| pull_from_row(r, markers.get(&r.number).cloned().unwrap_or_default()))
+            .collect();
+        let items = step_item::classify(&build_inputs(
+            rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.verdict == Verdict::Step(Step::ChampionMerge)),
+            "`loom:pr` without `loom:blocked` is a merge step, whatever stands in its comments"
+        );
+        let inputs = draw_inputs(items, rows, |_, _| None);
+        let mut cooldowns = StepCooldowns::default();
+        for (item, role, until) in ladder_due(rows, incident(), heads) {
+            cooldowns.insert(item, role, until);
+        }
+        weigh(
+            &inputs,
+            &WeighContext {
+                now: incident(),
+                build_backoff_engaged: false,
+                pool_exhausted_roles: BTreeSet::new(),
+                parked_roles: BTreeSet::new(),
+                host_id: "host-a".into(),
+                workspace_idx: 0,
+                cooldowns,
+            },
+            &ItemWeights::default(),
+        )
+    }
+
+    /// #16798: both PRs the incident was found on, with the markers they
+    /// carried on 2026-12-04. Each hold stands by its notice at an older
+    /// head, `loom:blocked` is absent, `loom:pr` is kept, and the head has
+    /// moved and been approved again. The rung each last `held` step wrote
+    /// said "not before" 16 and 5 h away, and nothing told it the head had
+    /// moved: no Champion step was dispatched for either PR for over 12 h.
+    #[test]
+    fn a_rung_written_at_another_head_does_not_hold_the_pr() {
+        let klt = vec![
+            format!(
+                "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={KLT_HELD_AT} auth=4f53cda18c2baa0c -->\n**Champion is keeping the N-well compatibility hold on the approved commit** `bdd091e260b5`."
+            ),
+            "**Operator ruling** (rjwalters, 2026-12-04, attended `/fleet:decide` round 20261204-r25): ordinary `klt gen-compose` must report a net it cannot connect as unroutable.".to_string(),
+            format!("✅ **Approved!** Both items from the 2026-12-04 operator ruling are satisfied at `{KLT_HEAD}`."),
+            "clear the hold — **Operator ruling**: \"Once Judge approves the new head, merge it under this ruling\".".to_string(),
+        ];
+        let ui = vec![
+            format!(
+                "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head={UI_HELD_AT} auth=f2045b9eba13d482 -->\n**Champion: Holding for Human Merge — Critical File**"
+            ),
+            "clear the hold — re-affirming the operator release of 2026-12-03.".to_string(),
+            format!("✅ **Approved!** Reviewed `{UI_HEAD}` against `main`."),
+            "clear the hold — re-affirmed in round 20261204-r25.".to_string(),
+        ];
+        let markers: HashMap<u32, PullMarkers> = [(KLT_PR, &klt), (UI_PR, &ui)]
+            .into_iter()
+            .map(|(pr, bodies)| (pr, PullMarkers::from_trusted(&trusted(bodies))))
+            .collect();
+        // Each hold still stands by its notice, of the kind the PR was held
+        // under, and a release signal followed each record.
+        assert_eq!(
+            crate::champion_hold::standing_hold(&klt),
+            Some(crate::champion_hold::HoldKind::MergeRisk)
+        );
+        assert_eq!(
+            crate::champion_hold::standing_hold(&ui),
+            Some(crate::champion_hold::HoldKind::CriticalFile)
+        );
+        assert!(markers
+            .values()
+            .all(|m| m.champion_hold && m.hold_head.is_none()));
+
+        let rows = vec![
+            held(
+                KLT_PR,
+                &["loom:pr", "loom:important"],
+                "champion merge-risk hold",
+                7,
+                "2026-12-05T10:13:25Z",
+                KLT_HELD_AT,
+            ),
+            held(
+                UI_PR,
+                &["loom:pr"],
+                "champion critical-file hold",
+                6,
+                "2026-12-04T23:29:18Z",
+                UI_HELD_AT,
+            ),
+        ];
+        let now = heads(&[(KLT_PR, KLT_HEAD), (UI_PR, UI_HEAD)]);
+        // The rung on each body is not due yet ...
+        for r in &rows {
+            let rec = ladder_state(std::slice::from_ref(r), incident())
+                .remove(&r.number)
+                .unwrap();
+            assert!(rec.next > incident(), "rung {} is not due yet", rec.rung);
+        }
+        // ... and holds neither PR at the head it is at now.
+        assert!(
+            ladder_due(&rows, incident(), &now).is_empty(),
+            "no due time: neither rung binds at these heads"
+        );
+        let lifted: Vec<(u32, u32)> = ladder_lifted(&rows, incident(), &now)
+            .iter()
+            .map(|(pr, rec)| (*pr, rec.rung))
+            .collect();
+        assert_eq!(lifted, vec![(KLT_PR, 7), (UI_PR, 6)]);
+
+        let w = gate(&rows, &markers, &now);
+        let steps: Vec<(u32, Step)> = w.pool.iter().map(|c| (c.target(), c.step)).collect();
+        assert_eq!(
+            steps,
+            // The pool is in item order: 7362 before 7943.
+            vec![(UI_PR, Step::ChampionMerge), (KLT_PR, Step::ChampionMerge)],
+            "both are drawn for Champion this tick"
+        );
+        assert_eq!(w.excluded.get(&Exclusion::CoolingDown), None);
+    }
+
+    /// The lift is the head's alone. A rung binds while the PR stays at the
+    /// head it was written at, when it carries no head (written before
+    /// #16798), when the PR's head is unread, and an issue's rung always.
+    #[test]
+    fn a_rung_binds_at_its_own_head_unstamped_and_unread() {
+        let next = "2026-12-05T10:13:25Z";
+        let rung = |step, rung: u32, head: Option<&str>| {
+            render(&Reeval {
+                step,
+                rung,
+                next: t(next),
+                head: head.map(str::to_string),
+            })
+        };
+        let stamped =
+            row(KLT_PR, &["loom:pr"], &rung(StepRole::ChampionMerge, 7, Some(KLT_HELD_AT)), true);
+        let legacy = row(UI_PR, &["loom:pr"], &rung(StepRole::ChampionMerge, 6, None), true);
+        let issue = row(
+            7352,
+            &["loom:curated"],
+            &rung(StepRole::ChampionPromote, 3, Some(KLT_HELD_AT)),
+            false,
+        );
+        let rows = vec![stamped.clone(), legacy.clone(), issue.clone()];
+        let at_home = heads(&[(KLT_PR, KLT_HELD_AT), (UI_PR, UI_HELD_AT)]);
+        let moved = heads(&[(KLT_PR, KLT_HEAD), (UI_PR, UI_HEAD)]);
+        let every_due = vec![
+            (KLT_PR, StepRole::ChampionMerge),
+            (UI_PR, StepRole::ChampionMerge),
+            (7352, StepRole::ChampionPromote),
+        ];
+        // At the head each names, or with no head readable, every rung binds.
+        for heads in [&at_home, &HashMap::new()] {
+            let due: Vec<_> = ladder_due(&rows, incident(), heads)
+                .iter()
+                .map(|(n, r, _)| (*n, *r))
+                .collect();
+            assert_eq!(due, every_due, "heads {heads:?}");
+            assert!(ladder_lifted(&rows, incident(), heads).is_empty(), "heads {heads:?}");
+        }
+        // Heads moved: the stamped rung lets go; the unstamped one and the
+        // issue's, which name no head, bind as before.
+        let due: Vec<_> = ladder_due(&rows, incident(), &moved)
+            .iter()
+            .map(|(n, r, _)| (*n, *r))
+            .collect();
+        assert_eq!(
+            due,
+            vec![
+                (UI_PR, StepRole::ChampionMerge),
+                (7352, StepRole::ChampionPromote)
+            ]
+        );
+        let lifted: Vec<u32> = ladder_lifted(&rows, incident(), &moved)
+            .iter()
+            .map(|(pr, _)| *pr)
+            .collect();
+        assert_eq!(lifted, vec![KLT_PR]);
+        // At home the stamped rung is the gate, naming when it lifts ...
+        let stamped_rows = [stamped];
+        let held = gate(&stamped_rows, &HashMap::new(), &at_home);
+        assert!(held.pool.is_empty());
+        assert_eq!(held.excluded.get(&Exclusion::CoolingDown), Some(&1));
+        assert_eq!(held.excluded_items[0].gate_until, Some(t(next)));
+        // ... and at another head it is not.
+        let gone = gate(&stamped_rows, &HashMap::new(), &moved);
+        assert_eq!(gone.pool.iter().map(|c| c.target()).collect::<Vec<_>>(), vec![KLT_PR]);
+        assert_eq!(gone.excluded.get(&Exclusion::CoolingDown), None);
+        // A rung whose due time passed is returned in the past: it gates nothing.
+        let later = t(next) + chrono::Duration::minutes(1);
+        let lapsed = ladder_due(&rows, later, &at_home);
+        assert_eq!(lapsed.len(), 3);
+        assert!(lapsed.iter().all(|(_, _, until)| *until <= later));
+        let mut cooldowns = StepCooldowns::default();
+        for (item, role, until) in &lapsed {
+            cooldowns.insert(*item, *role, *until);
+        }
+        assert!(lapsed
+            .iter()
+            .all(|(item, role, _)| !cooldowns.is_cooling(*item, *role, later)));
+    }
 }
 
 // ------------------------------------------------- the Judge CI hold (#12042)

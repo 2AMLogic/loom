@@ -734,6 +734,73 @@ fn a_restored_ledger_drops_the_forge_ladder_mirror() {
     );
 }
 
+/// #16798: the mirror this host keeps of a forge rung goes with the rung. A
+/// PR whose rung was written against a head it has left is drawn, so
+/// [`OutcomeLedger::snapshot_unmirrored`] drops that one window; the
+/// write-failure fallback, another PR's mirror and every other brake on the
+/// pair stay.
+#[test]
+fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    l.arm(7943, StepRole::ChampionMerge, now + mins(120), CooldownCause::ForgeLadder, now);
+    l.arm(7362, StepRole::ChampionMerge, now + mins(300), CooldownCause::ForgeLadder, now);
+    l.arm(
+        9,
+        StepRole::ChampionMerge,
+        now + mins(60),
+        CooldownCause::ForgeLadderFallback,
+        now,
+    );
+    l.arm(9, StepRole::Judge, now + mins(45), CooldownCause::Noop, now);
+    let plain = l.snapshot(now);
+    assert_eq!(plain.len(), 4);
+    assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(
+        l.snapshot_unmirrored(now, &HashSet::new()),
+        plain,
+        "nothing lifted: the plain query"
+    );
+
+    let q = l.snapshot_unmirrored(now, &HashSet::from([7943, 9]));
+    assert_eq!(q.len(), 3);
+    assert!(
+        !q.is_cooling(7943, StepRole::ChampionMerge, now),
+        "the lifted PR's mirror is gone"
+    );
+    assert!(
+        q.is_cooling(7362, StepRole::ChampionMerge, now),
+        "a PR still at its rung's head keeps its mirror"
+    );
+    assert!(
+        q.is_cooling(9, StepRole::ChampionMerge, now),
+        "a marker the forge never got stands for itself (#12516)"
+    );
+    assert!(q.is_cooling(9, StepRole::Judge, now), "another step's brake on the PR stays");
+    assert_eq!(q.cause(9, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadderFallback));
+    assert_eq!(q.cause(9, StepRole::Judge), Some(CooldownCause::Noop));
+}
+
+/// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],
+/// with no cause. One that extends or equals a ledger window replaces its
+/// cause with none, so the line naming the gate reads the rung off the body
+/// instead of a stale reason (#16798); a shorter one changes nothing.
+#[test]
+fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    l.arm(7943, StepRole::ChampionMerge, now + mins(60), CooldownCause::ForgeLadder, now);
+    let mut q = l.snapshot(now);
+    q.insert(7943, StepRole::ChampionMerge, now + mins(60));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None, "an equal window of unknown cause");
+    q.insert(7943, StepRole::ChampionMerge, now + mins(90));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None);
+    let mut r = l.snapshot(now);
+    r.insert(7943, StepRole::ChampionMerge, now + mins(30));
+    assert_eq!(r.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(r.until(7943, StepRole::ChampionMerge), Some(now + mins(60)));
+}
+
 #[test]
 fn a_local_window_is_capped_at_24h_and_extend_only() {
     let mut l = OutcomeLedger::default();

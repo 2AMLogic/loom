@@ -26,8 +26,91 @@ fn the_cap_holds_at_7d_for_high_rungs() {
         step: StepRole::ChampionMerge,
         rung: 40,
         next: t0() + chrono::Duration::days(7),
+        head: None,
     };
     assert_eq!(r.due_at(t0()), r.next);
+}
+
+/// #16798 (2AMLogic/loom): a PR's rung is written against a head and holds
+/// only while the PR is at it. klt#7943 was held at `bdd091e26`, approved
+/// again at `79219f91a` and released by the operator, and sat on rung 7 for
+/// another 16 h because nothing told the ladder the head had moved.
+#[test]
+fn a_pr_rung_binds_only_at_the_head_it_was_written_at() {
+    let written = "bdd091e260b59ff9a246355cb44eaf24b40d2908";
+    let moved = "79219f91aa6cc9b41d3bb79a619789a655248539";
+    let rung = Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 7,
+        next: t0() + chrono::Duration::hours(48),
+        head: Some(written.into()),
+    };
+    assert!(rung.binds_at(Some(written)), "the head it was written at: held");
+    assert!(
+        rung.binds_at(Some(&written[..12])),
+        "an abbreviated live head matches by prefix"
+    );
+    assert!(
+        rung.binds_at(Some(&written.to_ascii_uppercase())),
+        "case-insensitive, like every SHA compare"
+    );
+    assert!(!rung.binds_at(Some(moved)), "another head: the rung does not hold it");
+    assert!(rung.binds_at(None), "an unreadable head fails closed: held");
+    // A rung with no head (an issue's, or one written before #16798) keeps
+    // the time-only rule at every head.
+    let legacy = Reeval {
+        head: None,
+        ..rung.clone()
+    };
+    assert!(legacy.binds_at(Some(moved)));
+    assert!(legacy.binds_at(None));
+    // A malformed stamped head is never read as "another head".
+    assert!(Reeval {
+        head: Some("nonsense".into()),
+        ..rung.clone()
+    }
+    .binds_at(Some(moved)));
+}
+
+/// #16798: the head rides the marker, so every host reads the same rung; a
+/// value that is not a SHA is left out rather than written into a body.
+#[test]
+fn the_head_rides_the_marker() {
+    let r = Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 3,
+        next: t0(),
+        head: Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532".into()),
+    };
+    let line = render(&r);
+    assert_eq!(
+        line,
+        "<!-- loom:reeval step=champion_merge rung=3 next=2026-10-14T12:00:00Z \
+         head=a997bad5b1dd0aff89ab2f5b064ee26b376ea532 -->"
+    );
+    assert_eq!(parse(&line), vec![r]);
+    // A marker written before #16798 parses as before, with no head.
+    assert_eq!(
+        parse("<!-- loom:reeval step=champion_merge rung=7 next=2026-10-14T12:00:00Z -->"),
+        vec![Reeval {
+            step: StepRole::ChampionMerge,
+            rung: 7,
+            next: t0(),
+            head: None
+        }]
+    );
+    for junk in [
+        "",
+        "abc",
+        "not-a-sha; rm -rf /",
+        "a997bad5b1dd0aff89ab2f5b064ee26b376ea532f",
+    ] {
+        let (body, rec) = advance("", StepRole::ChampionMerge, t0(), Some(junk));
+        assert_eq!(rec.head, None, "{junk:?} is no head");
+        assert!(!body.contains("head="), "{junk:?} stays out of the marker");
+    }
+    let (_, rec) = advance("", StepRole::ChampionMerge, t0(), None);
+    assert_eq!(rec.head, None);
 }
 
 /// #12513: a marker written under the old 6 h-doubling ladder (rung 3 was
@@ -43,6 +126,7 @@ fn a_marker_from_the_old_ladder_is_due_now_once() {
             step: StepRole::ChampionMerge,
             rung: 3,
             next: now + chrono::Duration::days(4),
+            head: None,
         })
     );
     assert_eq!(due(&old, StepRole::ChampionMerge, now), Some(now));
@@ -50,7 +134,7 @@ fn a_marker_from_the_old_ladder_is_due_now_once() {
     cooldowns.insert(9, StepRole::ChampionMerge, due(&old, StepRole::ChampionMerge, now).unwrap());
     assert!(!cooldowns.is_cooling(9, StepRole::ChampionMerge, now), "drawable this tick");
 
-    let (rewritten, rec) = advance(&old, StepRole::ChampionMerge, now);
+    let (rewritten, rec) = advance(&old, StepRole::ChampionMerge, now, None);
     assert_eq!(rec.rung, 4);
     assert_eq!(rec.next, now + chrono::Duration::hours(4));
     assert_eq!(due(&rewritten, StepRole::ChampionMerge, now), Some(rec.next));
@@ -69,6 +153,7 @@ fn a_marker_within_its_rung_delay_is_honoured() {
         step: StepRole::ChampionPromote,
         rung: 0,
         next: now + chrono::Duration::minutes(30),
+        head: None,
     });
     assert_eq!(
         due(&body, StepRole::ChampionPromote, now),
@@ -80,6 +165,7 @@ fn a_marker_within_its_rung_delay_is_honoured() {
         step: StepRole::ChampionPromote,
         rung: 0,
         next: now + chrono::Duration::minutes(64),
+        head: None,
     };
     assert_eq!(skewed.due_at(now), skewed.next);
     let stale = Reeval {
@@ -100,7 +186,7 @@ fn advance_appends_then_climbs_and_leaves_the_park_record_alone() {
     let park =
         "<!-- loom:park Blocked by: (unstated) by=champion reason=\"champion merge-risk hold\" -->";
     let body = format!("Fixes the thing.\n\n{park}\n");
-    let (b1, r1) = advance(&body, StepRole::ChampionMerge, t0());
+    let (b1, r1) = advance(&body, StepRole::ChampionMerge, t0(), None);
     assert_eq!(r1.rung, 0);
     assert_eq!(r1.next, t0() + chrono::Duration::hours(1));
     assert!(b1.contains(park), "{b1}");
@@ -109,7 +195,7 @@ fn advance_appends_then_climbs_and_leaves_the_park_record_alone() {
     assert_eq!(due(&b1, StepRole::ChampionPromote, t0()), None);
 
     let later = t0() + chrono::Duration::hours(7);
-    let (b2, r2) = advance(&b1, StepRole::ChampionMerge, later);
+    let (b2, r2) = advance(&b1, StepRole::ChampionMerge, later, None);
     assert_eq!(r2.rung, 1);
     assert_eq!(r2.next, later + chrono::Duration::hours(1));
     assert_eq!(parse(&b2).len(), 1, "one record, replaced in place");
@@ -122,6 +208,7 @@ fn render_and_parse_round_trip_and_garbage_is_ignored() {
         step: StepRole::ChampionPromote,
         rung: 3,
         next: t0(),
+        head: None,
     };
     let line = render(&r);
     assert_eq!(
@@ -143,7 +230,7 @@ fn strip_removes_only_the_marker() {
     let both = format!(
         "{body}\n<!-- loom:reeval step=champion_promote rung=1 next=2026-10-14T18:00:00Z -->"
     );
-    let (advanced, _) = advance(&both, StepRole::ChampionMerge, t0());
+    let (advanced, _) = advance(&both, StepRole::ChampionMerge, t0(), None);
     assert_eq!(
         due(&advanced, StepRole::ChampionPromote, t0()),
         due(&both, StepRole::ChampionPromote, t0())
@@ -156,6 +243,9 @@ struct FakeForge {
     body: String,
     writes: Vec<String>,
     fail_read: bool,
+    /// The head `head` answers (#16798); `None` is a forge that does not say.
+    head: Option<String>,
+    head_reads: usize,
 }
 
 impl BodyForge for FakeForge {
@@ -170,6 +260,49 @@ impl BodyForge for FakeForge {
         self.writes.push(body.to_string());
         Ok(())
     }
+    fn head(&mut self, _number: u64) -> Option<String> {
+        self.head_reads += 1;
+        self.head.clone()
+    }
+}
+
+/// #16798: a PR's rung is stamped with the head the step ended at, so the
+/// next draw at another head lifts it; an issue's rung costs no head read,
+/// and a forge that does not answer the head writes the rung unstamped.
+#[test]
+fn record_stamps_a_pr_rung_with_its_head() {
+    let head = "79219f91aa6cc9b41d3bb79a619789a655248539";
+    let mut forge = FakeForge {
+        body: "Body.".into(),
+        head: Some(head.into()),
+        ..FakeForge::default()
+    };
+    let r = record(&mut forge, 7943, StepRole::ChampionMerge, t0()).unwrap();
+    assert_eq!(r.head.as_deref(), Some(head));
+    assert_eq!(forge.head_reads, 1);
+    let stamped = parse(&forge.body);
+    assert_eq!(stamped, vec![r.clone()]);
+    assert!(!r.binds_at(Some("bdd091e260b59ff9a246355cb44eaf24b40d2908")));
+    assert!(r.binds_at(Some(head)));
+
+    let mut issue_forge = FakeForge::default();
+    let r = record(&mut issue_forge, 7352, StepRole::ChampionPromote, t0()).unwrap();
+    assert_eq!((r.head, issue_forge.head_reads), (None, 0), "an issue has no head to read");
+
+    let mut silent = FakeForge {
+        body: "Body.".into(),
+        ..FakeForge::default()
+    };
+    let r = record(&mut silent, 7362, StepRole::ChampionMerge, t0()).unwrap();
+    assert_eq!(
+        (r.head.clone(), silent.head_reads),
+        (None, 1),
+        "unreadable: the rung is written all the same"
+    );
+    assert!(
+        r.binds_at(Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532")),
+        "and keeps the time-only rule"
+    );
 }
 
 #[test]

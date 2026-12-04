@@ -15,6 +15,8 @@ const DAY: u64 = 24 * 3600;
 struct FakeForge {
     body: String,
     writes: usize,
+    /// The head `head` answers (#16798); `None` is a forge that does not say.
+    head: Option<String>,
 }
 
 impl BodyForge for FakeForge {
@@ -25,6 +27,9 @@ impl BodyForge for FakeForge {
         self.body = body.to_string();
         self.writes += 1;
         Ok(())
+    }
+    fn head(&mut self, _number: u64) -> Option<String> {
+        self.head.clone()
     }
 }
 
@@ -160,6 +165,44 @@ fn a_champion_verdict_clears_the_ladder() {
     assert!(!reg
         .step_cooldowns(now)
         .is_cooling(30, StepRole::ChampionMerge, now));
+}
+
+/// #16798: a `held` PR step writes its rung with the head the PR is at, and
+/// the draw's query for a PR lifted off that head drops the local mirror of
+/// the rung with it. The plain query, and the query for any other PR, keep it.
+#[test]
+fn a_held_pr_rung_names_its_head_and_its_mirror_lifts_with_it() {
+    let dir = tempdir().unwrap();
+    let mut reg = registry(dir.path());
+    let head = "79219f91aa6cc9b41d3bb79a619789a655248539";
+    let mut forge = FakeForge {
+        body: "Body.".into(),
+        head: Some(head.into()),
+        ..FakeForge::default()
+    };
+    reg.record_step_outcome(
+        &run(7943, StepRole::ChampionMerge, OutcomeClass::Noop, "held", 60),
+        &mut forge,
+    );
+    let written = reeval_ladder::parse(&forge.body);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].head.as_deref(), Some(head));
+    assert!(written[0].binds_at(Some(head)));
+    assert!(!written[0].binds_at(Some("bdd091e260b59ff9a246355cb44eaf24b40d2908")));
+
+    let now = Utc::now();
+    let plain = reg.step_cooldowns(now);
+    assert!(plain.is_cooling(7943, StepRole::ChampionMerge, now));
+    assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert!(!reg
+        .step_cooldowns_unmirrored(now, &HashSet::from([7943]))
+        .is_cooling(7943, StepRole::ChampionMerge, now));
+    assert!(reg
+        .step_cooldowns_unmirrored(now, &HashSet::new())
+        .is_cooling(7943, StepRole::ChampionMerge, now));
+    assert!(reg
+        .step_cooldowns_unmirrored(now, &HashSet::from([7362]))
+        .is_cooling(7943, StepRole::ChampionMerge, now));
 }
 
 /// The ladder goes on the forge; locally only up to 24 h,

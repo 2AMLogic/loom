@@ -40,6 +40,26 @@
 //!
 //! A Champion verdict that moves the item (`merged`, `rejected`, `promoted`,
 //! …) removes the marker ([`clear`]), so a later hold starts again at 1 h.
+//!
+//! # A rung is written against a head (#16798)
+//!
+//! The ladder spaces re-evaluations of an item that stays as it were. A PR
+//! does not stay as it was when its head moves: the hold on record was
+//! written against a tree that is gone, and what is on the PR now — a new
+//! approval, an operator's release — has not been looked at. So a PR's rung
+//! records the head it was written at ([`Reeval::head`]) and holds the PR
+//! only while it is at that head ([`Reeval::binds_at`]; the step draw applies
+//! it, [`super::gather::ladder_due`]). The due time is unchanged for as long
+//! as the PR stays there, and a step that ends `held` again writes the next
+//! rung at the head it saw, so there is one lift per head: a session that
+//! leaves the PR as it was cannot redraw itself. On a merge-queue repo this
+//! ladder was the only brake between an operator's release and a merge
+//! Champion alone can hand off: 2AMLogic/klayout-tools#7943 was held at
+//! `bdd091e26`, approved again at `79219f91a` and released, and sat on rung 7
+//! for 16 more hours with no comment (2AMLogic/loom#16798).
+//!
+//! A marker written before this carries no head. It keeps the time-only rule
+//! until the step after it rewrites it.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -86,6 +106,10 @@ pub struct Reeval {
     pub rung: u32,
     /// Not re-evaluated before this.
     pub next: DateTime<Utc>,
+    /// The PR head the rung was written against (#16798): `None` for an
+    /// issue's rung, a head the forge did not answer, or a marker written
+    /// before rungs were head-scoped.
+    pub head: Option<String>,
 }
 
 impl Reeval {
@@ -103,6 +127,29 @@ impl Reeval {
             self.next
         }
     }
+
+    /// Whether this rung still holds a PR whose head is `head` now (#16798):
+    /// it does while the PR is at the head it was written against, and not
+    /// at another. A rung with no recorded head, an unreadable one (`None`)
+    /// and a stamped value that is not a SHA are held, like
+    /// [`super::gather::hold_at_recorded_head`] reads them; an abbreviated
+    /// SHA on either side matches by prefix.
+    #[must_use]
+    pub fn binds_at(&self, head: Option<&str>) -> bool {
+        match (&self.head, head) {
+            (Some(written), Some(now)) => {
+                head_sha(written).is_none() || crate::verdict_gate::same_sha(written, now)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// `v` as a head SHA a marker may carry: 7 to 40 hex digits, else `None`.
+/// The marker is a wire format written into a body, so nothing else is ever
+/// put there.
+fn head_sha(v: &str) -> Option<String> {
+    ((7..=40).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_string())
 }
 
 fn marker_re() -> &'static Regex {
@@ -117,6 +164,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
     let mut step = None;
     let mut rung = None;
     let mut next = None;
+    let mut head = None;
     for kv in inner.split_whitespace() {
         match kv.split_once('=') {
             Some(("step", v)) => step = v.parse::<StepRole>().ok(),
@@ -126,6 +174,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
                     .ok()
                     .map(|t| t.with_timezone(&Utc));
             }
+            Some(("head", v)) => head = head_sha(v),
             _ => {}
         }
     }
@@ -133,6 +182,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
         step: step?,
         rung: rung?,
         next: next?,
+        head,
     })
 }
 
@@ -161,8 +211,13 @@ pub fn due(body: &str, step: StepRole, now: DateTime<Utc>) -> Option<DateTime<Ut
 /// Render one record as its body line.
 #[must_use]
 pub fn render(r: &Reeval) -> String {
+    let head = r
+        .head
+        .as_deref()
+        .map(|h| format!(" head={h}"))
+        .unwrap_or_default();
     format!(
-        "{MARKER_OPEN}step={} rung={} next={} -->",
+        "{MARKER_OPEN}step={} rung={} next={}{head} -->",
         r.step.as_str(),
         r.rung,
         r.next.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -202,10 +257,16 @@ pub fn strip(body: &str, step: StepRole) -> Option<String> {
 }
 
 /// Advance `step`'s ladder in `body` at `now`: the next rung after the one
-/// recorded (rung 0 when none is), due `now + rung_delay(rung)`. Returns the
-/// new body and the record written.
+/// recorded (rung 0 when none is), due `now + rung_delay(rung)`. A PR's rung
+/// records `head`, the head the step ended at (#16798); anything that is not
+/// a SHA records none. Returns the new body and the record written.
 #[must_use]
-pub fn advance(body: &str, step: StepRole, now: DateTime<Utc>) -> (String, Reeval) {
+pub fn advance(
+    body: &str,
+    step: StepRole,
+    now: DateTime<Utc>,
+    head: Option<&str>,
+) -> (String, Reeval) {
     let rung = parse(body)
         .into_iter()
         .filter(|r| r.step == step)
@@ -218,6 +279,7 @@ pub fn advance(body: &str, step: StepRole, now: DateTime<Utc>) -> (String, Reeva
         step,
         rung,
         next: now + delay,
+        head: head.and_then(head_sha),
     };
     let base = strip(body, step).unwrap_or_else(|| body.to_string());
     let base = base.trim_end_matches('\n');
@@ -234,6 +296,13 @@ pub fn advance(body: &str, step: StepRole, now: DateTime<Utc>) -> (String, Reeva
 pub trait BodyForge {
     fn body(&mut self, number: u64) -> Result<String, String>;
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String>;
+    /// The current head of PR `number` (#16798), or `None` when the forge
+    /// does not answer or it is not a PR: a rung then records no head and
+    /// keeps the time-only rule.
+    fn head(&mut self, number: u64) -> Option<String> {
+        let _ = number;
+        None
+    }
 }
 
 impl<F: crate::operator_decision::cli::Forge> BodyForge for F {
@@ -242,6 +311,9 @@ impl<F: crate::operator_decision::cli::Forge> BodyForge for F {
     }
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String> {
         crate::operator_decision::cli::Forge::set_body(self, number, body)
+    }
+    fn head(&mut self, number: u64) -> Option<String> {
+        crate::operator_decision::cli::Forge::head(self, number)
     }
 }
 
@@ -262,7 +334,9 @@ impl std::fmt::Display for RecordError {
 }
 
 /// Advance the ladder on the forge: read `item`'s body fresh, write the next
-/// rung. Returns the record written.
+/// rung. A PR's rung also records the head the PR is at now (#16798), read
+/// once more; a head the forge does not answer records none and never fails
+/// the write. Returns the record written.
 ///
 /// # Errors
 ///
@@ -274,11 +348,16 @@ pub fn record<F: BodyForge + ?Sized>(
     step: StepRole,
     now: DateTime<Utc>,
 ) -> Result<Reeval, RecordError> {
+    let head = if step.acts_on_pr() {
+        forge.head(u64::from(item))
+    } else {
+        None
+    };
     let body = forge.body(u64::from(item)).map_err(|error| RecordError {
-        attempted: advance("", step, now).1,
+        attempted: advance("", step, now, head.as_deref()).1,
         error,
     })?;
-    let (new_body, rec) = advance(&body, step, now);
+    let (new_body, rec) = advance(&body, step, now, head.as_deref());
     forge
         .set_body(u64::from(item), &new_body)
         .map_err(|error| RecordError {
