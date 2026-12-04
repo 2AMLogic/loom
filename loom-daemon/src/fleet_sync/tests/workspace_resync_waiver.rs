@@ -1043,6 +1043,71 @@ fn a_gitignore_that_drops_moves_or_changes_a_line_or_adds_a_foreign_one_holds() 
 }
 
 #[test]
+fn a_gitignore_that_adds_a_line_the_base_already_has_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let (base, head) = (gitignore(n), gitignore(n + 1));
+    // #16427's measured shape: a pattern again right after the `!` rule that
+    // negates it. `.gitignore` is last-match-wins, so the file the negation
+    // keeps visible is ignored again, while the head is still the base plus
+    // one line the daemon knows.
+    let negation = EPHEMERAL_PATTERNS
+        .iter()
+        .position(|p| p.starts_with('!'))
+        .expect("a negated pattern");
+    let pattern = EPHEMERAL_PATTERNS[negation - 1];
+    let negated = format!("{pattern}\n{}\n", EPHEMERAL_PATTERNS[negation]);
+    let again = format!("{GITIGNORE} adds {pattern:?} a second time");
+    // The three-line file the issue measured, then a consumer's whole file.
+    holds(&gitignore_pr(negated.clone(), format!("{negated}{pattern}\n")), &again);
+    let f =
+        gitignore_pr(base.clone(), head.replacen(&negated, &format!("{negated}{pattern}\n"), 1));
+    holds(&f, &again);
+    // Where the copy lands does not matter: after the consumer's last rule, or
+    // ahead of the block. The installer writes each pattern once.
+    holds(&gitignore_pr(base.clone(), format!("{head}{pattern}\n")), &again);
+    holds(&gitignore_pr(base.clone(), format!("node_modules/\n{pattern}\n{head}")), &again);
+    // A consumer's own rule twice is refused for the same reason, not read as
+    // a pattern a daemon might not know yet.
+    let f = gitignore_pr(base, head.replacen(".build/\n", ".build/\n.build/\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".build/\" a second time"));
+}
+
+#[test]
+fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let added = format!("{}\n", EPHEMERAL_PATTERNS[n]);
+    let workspace = tempfile::tempdir().expect("a workspace");
+    // The base carries blank lines of its own, the previous release's block,
+    // and ends with or without a newline: the installer adds the one pattern
+    // the daemon gained, inside the block.
+    for (name, base) in [
+        ("terminated", gitignore(n)),
+        ("unterminated", gitignore(n).trim_end_matches('\n').to_string()),
+    ] {
+        let target = workspace.path().join(name);
+        std::fs::create_dir(&target).expect("a staging dir");
+        std::fs::write(target.join(GITIGNORE), &base).expect("the base file");
+        crate::init::update_gitignore_in(&target, workspace.path())
+            .expect("the installer refreshes the block");
+        let head = std::fs::read_to_string(target.join(GITIGNORE)).expect("the head file");
+        assert!(head.contains(&added), "the installer adds the new pattern: {head}");
+        assert_eq!(
+            evaluate(&gitignore_pr(base, head), 1),
+            Verdict::Eligible {
+                tag: "v1.2.3".to_string(),
+                head: HEAD.to_string(),
+                record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+                gate_paths_included: false,
+                meta_admitted: None,
+            },
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_gitignore_the_pr_adds_is_not_waived() {
     use crate::init::EPHEMERAL_PATTERNS;
     // No base file: the installer writes the managed block alone, whose marker
