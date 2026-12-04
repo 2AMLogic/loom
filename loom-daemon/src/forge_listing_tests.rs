@@ -813,7 +813,10 @@ fn a_non_404_failure_never_attempts_a_retry() {
     assert_eq!(std::fs::read_to_string(&calls_log).unwrap().lines().count(), 1);
 }
 
+// The forced refresh publishes a writer that the pinned retry reads back.
+// Keep fixtures that clear the owner registry out of that interval.
 #[test]
+#[serial_test::serial]
 fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     // #6171 end-to-end (mirrors the reported repro): a per-owner
     // credential minted before a workspace was registered 404s on the
