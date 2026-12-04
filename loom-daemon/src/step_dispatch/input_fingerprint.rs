@@ -302,6 +302,126 @@ pub fn checks_field(state: &str, holds: bool, started_at: Option<&str>) -> Strin
     format!("s{}:{}", u8::from(holds), digest(&format!("{state}\n{started}")))
 }
 
+/// The `checks` field on the direct backend (#16781), from the facts the
+/// draw's own Judge CI hold read at the head
+/// ([`crate::pr_planning::CiGateFacts`]): `None` unless CI there is
+/// settled, every row was read ([`CiGateFacts::complete`]) and there is at
+/// least one row. Stuck CI and a head with no rows are the worklist's `none`
+/// case ([`crate::step_dispatch::gather::judge_fingerprint`]): the Judge's
+/// answer there turns on the head's age, which no input records. The value
+/// carries the row count and the per-row conclusion digest, so a settled
+/// head that goes from green to red with the same counts reads as a change;
+/// its `d` prefix keeps it from ever equalling a worklist value
+/// ([`checks_field`], `s0:`/`s1:`), so a host that changes backend reads
+/// `Changed`, never `Equal`. Pure.
+///
+/// [`CiGateFacts::complete`]: crate::pr_planning::CiGateFacts::complete
+#[must_use]
+pub fn checks_field_direct(facts: &crate::pr_planning::CiGateFacts) -> Option<String> {
+    let rows = facts.check_runs + facts.statuses;
+    (facts.state == Some(crate::judge_backstop::CiState::Settled)
+        && !facts.settled_red
+        && facts.complete
+        && rows > 0)
+        .then(|| format!("d{rows}:{:016x}", facts.rows_digest))
+}
+
+/// Why a drawn Judge step got no inputs (#16781): a closed set, one
+/// counter each on the dispatch tick span
+/// (`loom.dispatch.judge_inputs.skip.<reason>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeInputSkip {
+    /// No CI source for the backend at all.
+    BackendDirect,
+    /// No check summary, and no fresh, whole CI read at the head this pass.
+    NoChecks,
+    /// CI there is `none`, empty or stuck: the answer turns on head age.
+    ChecksUndecided,
+    /// The PR has no issue-listing row.
+    NoRow,
+    /// The open-PR listing named no head.
+    NoHead,
+    /// No cached comment listing for the row's `updated_at`.
+    NoListing,
+    /// The cached listing's total differs from the row's comment count.
+    CountMismatch,
+    /// A trusted comment could not be read whole.
+    UntrustedListing,
+    /// The fingerprint misses an input the kind uses.
+    Incomplete,
+    /// An independent second review (#16709): time-only by design.
+    SecondReview,
+}
+
+impl JudgeInputSkip {
+    /// Every reason, in counter order.
+    pub const ALL: [Self; 10] = [
+        Self::BackendDirect,
+        Self::NoChecks,
+        Self::ChecksUndecided,
+        Self::NoRow,
+        Self::NoHead,
+        Self::NoListing,
+        Self::CountMismatch,
+        Self::UntrustedListing,
+        Self::Incomplete,
+        Self::SecondReview,
+    ];
+
+    /// The reason's wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendDirect => "backend_direct",
+            Self::NoChecks => "no_checks",
+            Self::ChecksUndecided => "checks_undecided",
+            Self::NoRow => "no_row",
+            Self::NoHead => "no_head",
+            Self::NoListing => "no_listing",
+            Self::CountMismatch => "count_mismatch",
+            Self::UntrustedListing => "untrusted_listing",
+            Self::Incomplete => "incomplete",
+            Self::SecondReview => "second_review",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|r| *r == self)
+            .unwrap_or_default()
+    }
+}
+
+/// How many drawn Judge steps got inputs, and why the rest did not
+/// ([`JudgeInputSkip`]), summed over a tick's repos (#16781).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JudgeInputStats {
+    pub set: u64,
+    skip: [u64; JudgeInputSkip::ALL.len()],
+}
+
+impl JudgeInputStats {
+    /// Count one Judge step that got no inputs, for `reason`.
+    pub fn note_skip(&mut self, reason: JudgeInputSkip) {
+        self.skip[reason.index()] += 1;
+    }
+
+    /// How many Judge steps got no inputs for `reason`.
+    #[must_use]
+    pub fn skipped(&self, reason: JudgeInputSkip) -> u64 {
+        self.skip[reason.index()]
+    }
+
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &Self) {
+        self.set += other.set;
+        for (a, b) in self.skip.iter_mut().zip(other.skip) {
+            *a += b;
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "input_fingerprint_tests.rs"]
 mod tests;
