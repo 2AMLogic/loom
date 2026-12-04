@@ -9072,32 +9072,14 @@ extract_rm_targets() {
 }
 
 _extract_rm_targets_scan() {
-    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 0 || return $?
-    # A shell using lastpipe can execute its final foreground pipeline stage
-    # in the parent. When the option is in play, check both possible bindings.
-    # Only an actual enabling counts: `shopt -s ... lastpipe` in the command,
-    # or the option already on in BASHOPTS unless the command disables it.
-    # A bare mention of the word, or `shopt -u lastpipe`, is an ordinary argument.
-    if [[ "$1" == *'|'* ]]; then
-        local _lp=0
-        # `shopt` must itself be a command (start of text or right after an
-        # unquoted separator), not another command's argument, and the LAST
-        # enable/disable wins, so `shopt -s lastpipe; shopt -u lastpipe` is off.
-        [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && _lp=1
-        local _lp_any=$'(^|[;&|\n])[[:space:]]*shopt[[:space:]]+-([a-z]+)[[:space:]]+([^;&|\n]*[[:space:]])?lastpipe([[:space:]]|;|&|\\||$)'
-        local _lp_rest="$1"
-        while [[ "$_lp_rest" =~ $_lp_any ]]; do
-            case "${BASH_REMATCH[2]}" in
-                *u*) _lp=0 ;;
-                *s*) _lp=1 ;;
-            esac
-            _lp_rest="${_lp_rest#*"${BASH_REMATCH[0]}"}"
-        done
-        if [[ "$_lp" == 1 ]]; then
-            _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 1 || return $?
-        fi
-    fi
-    return 0
+    # `lastpipe` (the final foreground pipeline stage runs in the parent shell)
+    # is tracked by the awk pass itself, per command: it starts from BASHOPTS
+    # and follows each `shopt -s/-u ... lastpipe` COMMAND in order, so quoted
+    # prose, another command's argument, and an option change that happens
+    # AFTER a pipeline no longer change how that pipeline is judged.
+    local _lp=0
+    [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && _lp=1
+    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$_lp"
 }
 
 _extract_rm_targets_awk() {
@@ -9252,6 +9234,23 @@ _extract_rm_targets_awk() {
             delete changed_name[binding_count]
             binding_count--
         }
+    }
+    # `shopt [-s|-u] [-q] [-p] name...` as a command of this shell: update the
+    # lastpipe state. The whole option list is consumed, flags may be combined
+    # or separate, and `-s` with `-u` together (a bash error) or `-o` changes
+    # nothing. A pipeline member runs in a subshell and is skipped by the caller.
+    function track_shopt(text,   nw, w, k, word, set, unset, oflag, hit) {
+        nw = split(text, w, /[ \t]+/)
+        for (k = 2; k <= nw; k++) {
+            word = w[k]; gsub(/["\047]/, "", word)
+            if (word ~ /^-/) {
+                if (word ~ /s/) set = 1
+                if (word ~ /u/) unset = 1
+                if (word ~ /o/) oflag = 1
+            } else if (word ~ /^[<>&0-9]*[<>]/) break
+            else if (word == "lastpipe") hit = 1
+        }
+        if (hit && !oflag && set != unset) lastpipe = set ? 1 : 0
     }
     function start_fn_list() {
         list_bind[fdepth,sdepth] = cmd_bind[fdepth,sdepth] = binding_count
@@ -9540,6 +9539,9 @@ _extract_rm_targets_awk() {
                 wd = seg; sub(/[ \t].*$/, "", wd)
                 if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
                 # A call that `false &&` / `true ||` provably skips installs nothing.
+                if (wd == "shopt" && !(skip_on && skip_depth == fdepth) &&
+                    !(opsok && ((i > 1 && qsplit_op[i - 1] == "|") || (i < n && qsplit_op[i] == "|"))))
+                    track_shopt(seg)
                 if (wd != "" && !(skip_on && skip_depth == fdepth)) call_fn(wd)
             }
             for (q = lead; q < npush; q++) push_cwd()

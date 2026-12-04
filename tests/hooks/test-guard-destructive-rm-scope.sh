@@ -447,10 +447,17 @@ assert_deny_reason_matches "#16365: an installer in the final stage can update t
 # Disabled or merely mentioned lastpipe keeps ordinary pipeline isolation.
 for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
     'echo shopt -s lastpipe >/dev/null;' 'printf "%s\n" shopt -s lastpipe >/dev/null;' \
+    'printf "%s\n" '"'"'example; shopt -s lastpipe ; end'"'"' >/dev/null;' \
     'shopt -s lastpipe; shopt -u lastpipe;'; do
     assert_allow "#16365: '$pre' does not make the final stage update the parent" \
         "$pre g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g" "$REPO_ROOT"
 done
+# The option state is the one in effect when the pipeline runs, and separate
+# flags still enable it.
+assert_allow "#16365: lastpipe enabled AFTER the pipeline does not affect it" \
+    "g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g; shopt -s lastpipe" "$REPO_ROOT"
+assert_deny_reason_matches "#16365: separate shopt flags enable lastpipe" \
+    'shopt -s -q lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 # A call that a short-circuit operator provably skips installs nothing.
 for job in 'false && configure' 'true || configure' ': || configure' 'false && : && configure'; do
     assert_allow "#16365: the parent keeps its binding after skipped '$job'" \
