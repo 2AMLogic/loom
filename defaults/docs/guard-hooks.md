@@ -1426,11 +1426,12 @@ cannot expand what a known target is permitted to do.
 
 **Which shapes resolve same-command, and which stay genuinely ambiguous**
 (from ADR-0016's "Ambiguity behavior (fail-closed, no exceptions)" table —
-`docs/adr/0016-write-target-confinement-approach.md`):
+`docs/adr/0016-write-target-confinement-approach.md`, as amended 2026-12-02 by
+#15453):
 
 | Ambiguity | Behavior | Basis |
 |---|---|---|
-| Nested loops, loop-bound variables at all, shadowed loop names, multiple bindings via a loop construct | **Deny.** No loop-based binding inference exists in this design — never reintroduced. A bare `$VAR` write target with no same-command *literal assignment* is unresolved regardless of any surrounding loop. | Structural: the inference category that would resolve this does not exist. |
+| Nested loops, loop-bound variables at all, shadowed loop names, multiple bindings via a loop construct | **Deny** for every `$VAR`-rooted or directory-bearing path, and whenever any whole-command binding is non-literal, `/`-bearing, or a `.`/`..` component, any suffix carries `/` or `..`, or `ln` appears in the command — **except** the narrow `/tmp` scratch-loop leaf exception below (#12285, ratified by ADR-0016's 2026-12-02 amendment, #15453). Root/directory path inference and `do...done` body-boundary scanning remain permanently barred; `resolve_var()` itself never resolves loop bindings. | Structural (ADR-0016, amended 2026-12-02, #15453): `resolve_var()` performs zero loop inference; `wt_write_tmp_cwd_loop_var_safe()` admits only a whole-command all-bindings `/`-free leaf under an already-literal non-protected `/tmp/<dir>` with no `ln`. |
 | Unresolvable reassignment: command substitution (`$(...)`, backticks), `read`, a chained unresolved `$OTHER` | **Deny.** `resolve_var()` returns the token unchanged when the mapped value itself is not a plain literal (starts with `$`, or was never captured because `read`/pipelines don't produce a `NAME=value` token at all). | Verified directly (table above); Phase 2 adds this as a *named, tested* contract rather than an implicit one. |
 | Multiple/conflicting same-name assignments in one command | **Deny.** `record_assign()` poisons to `AMBIG` on the second differing assignment to the same name. | Verified directly (table above). |
 | No assignment found for the referenced name | **Deny.** Baseline #4921 behavior, unchanged. | Verified directly (table above). |
@@ -1478,19 +1479,31 @@ directory. Everything else still fails closed — a third assignment, the
 reverse order, `${NAME}` inside the `realpath` call, a canonicalization of a
 *different* variable, or any prefix/suffix around the admitted form.
 
-**`/tmp` scratch loops (#12285)**: `wt_write_tmp_cwd_loop_var_safe()` allows
+**`/tmp` scratch loops (#12285; ratified in ADR-0016's 2026-12-02 amendment, #15453)**:
+`wt_write_tmp_cwd_loop_var_safe()` allows
 `cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done`, i.e. a write
-target `$var`/`${var}` plus a literal suffix, when ALL hold: the tracked cwd is a
-literal `/tmp/<dir>` outside every managed worktree and the main checkout, set by
-an earlier `cd /tmp/<literal>` in the same command; the suffix has no `/`, `..`
-or expansion; every binding of `var` is a literal `for var in <words>` or
-`var=<word>` (non-absolute, `/`-free, `..`-free) and the first one precedes the
-write; and the command has no `ln` command word. Anything else (a variable
-directory component, `read`/`+=`/`eval` rebinding, no assignment, a `$`/`..` in the
-`cd` target, a write before the `cd`) still denies. **Residual gap**: a symlink
-that already exists in `/tmp/<dir>` from an *earlier* command is not seen — the
-guard is lexical and never resolves paths. No new toggle; it narrows an existing
-`worktreeIsolation` deny.
+target `$var`/`${var}` plus a literal suffix, when ALL hold across the **entire**
+command (no `do...done` body-boundary scan and no single-template loop regex): the
+tracked cwd is a literal `/tmp/<dir>` outside every managed worktree and the main
+checkout, set by an earlier `cd /tmp/<literal>` in the same command; every binding
+of `var` anywhere in the command (checked against the full bash rebinding set via
+`_mktemp_is_other_rebind()`) is a literal `for var in <words>` or `var=<word>`
+whose words match `^[A-Za-z0-9_][A-Za-z0-9._-]*$` (non-absolute, `/`-free, no
+leading `.` and hence no `.`/`..` component; embedded consecutive dots such as
+`foo..bar` are valid in a bound basename) and the first binding precedes the
+write; any appended literal suffix passes its separate suffix check (no `/`, no
+consecutive dots `..` anywhere, and no expansion or quotes); and the command has
+no `ln` command word. Unlike same-command literal declaration (`resolve_var()`),
+which only removes ambiguity for a single literal path, this exception grants an
+allow the unexpanded operand would not receive — its soundness rests on the
+whole-command lexical proof that the directory is already a non-protected literal
+`/tmp/<dir>` and no binding or suffix can form `/` or a `..` traversal component
+(#15453). Anything else (a variable root or directory component,
+`read`/`+=`/`eval`/`unset` rebinding, no assignment, a `$`/`..` in the `cd`
+target, a write before the `cd`) still denies. **Residual gap**: a symlink that
+already exists in `/tmp/<dir>` from an *earlier* command is not seen — the guard
+is lexical and never resolves paths. No new toggle; it narrows an existing
+`worktreeIsolation` deny (owned upstream by Repo Skills per #16455).
 
 **`$(cd "$NAME" && pwd -P)` is deliberately NOT admitted**, even though it
 looks like an equally safe canonicalization of the same shape: `cd ""` is a

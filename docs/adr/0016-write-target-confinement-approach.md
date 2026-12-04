@@ -7,6 +7,17 @@ is deliberately deferred to a Phase 2 follow-on issue — see "Consequences →
 Follow-on: Phase 2 implementation" below. No guard code changes ship in this
 ADR's PR.
 
+**Amended 2026-12-02 (#15453, operator ruling round 20261201-r23 / r23-loom15453)** —
+see [§Amendment (2026-12-02)](#amendment-2026-12-02) below. Reverses the
+blanket "no loop/control-flow binding inference, ever" prohibition in
+`## Decision`, `### What this explicitly does NOT do`, `## Ambiguity behavior`
+(row 1), and `## Alternatives Considered` (bullet 2) **only** for a variable in
+the leaf/basename position under an already-literal non-protected `/tmp/<dir>`
+when **every** binding across the whole command satisfies the `/`-free leaf rule
+and the command contains no `ln`. Root/directory path inference, `do...done`
+body-boundary scanning, and single-template loop regexes remain permanently
+barred. The 2026-08-14 text below is preserved as the historical record.
+
 ## Context
 
 `defaults/hooks/guard-destructive-generic.sh`'s Bash-tool write-confinement
@@ -117,6 +128,11 @@ any inference that tries to determine a variable's value from its
 relationship to surrounding control-flow structures (loops, conditionals,
 case statements, function bodies). That category, not "insufficiently precise
 parsing," is what made #5397 unsound.**
+_(Amended 2026-12-02, #15453: narrowed solely for a `/`-free leaf basename under
+an already-literal non-protected `/tmp/<dir>` when **every** binding across the
+whole command satisfies the leaf invariant and the command contains no `ln`;
+root/directory inference and `do...done` body-boundary scanning remain
+permanently barred. See [§Amendment (2026-12-02)](#amendment-2026-12-02).)_
 
 ### Why each half is sound
 
@@ -186,6 +202,10 @@ itself, not any one implementation of it, is what produced three
 independently-discovered bypasses in three review rounds; removing the
 category removes the risk at its source rather than patching its next
 manifestation.
+_(Amended 2026-12-02, #15453: `for`-loop/conditional body-boundary scanning and
+root/directory path inference remain permanently barred; only the whole-command
+all-bindings `/`-free leaf-under-literal-`/tmp` invariant is admitted. See
+[§Amendment (2026-12-02)](#amendment-2026-12-02).)_
 
 ## Ambiguity behavior (fail-closed, no exceptions)
 
@@ -202,6 +222,11 @@ mechanism — it falls out of the mechanism's own shape: there is no
 ambiguity-resolution code path left that could have a soundness bug, because
 the class of logic that previously tried to resolve ambiguity (control-flow
 inference) is not present at all.
+_(Amended 2026-12-02, #15453: row 1's blanket "loop-bound variables at all"
+refusal is narrowed solely for the whole-command all-bindings `/`-free
+leaf-under-literal-`/tmp` invariant; `resolve_var()` itself remains unchanged
+and performs zero loop inference. See
+[§Amendment (2026-12-02)](#amendment-2026-12-02).)_
 
 ## Sed / argument-position false positive (2026-08-14)
 
@@ -448,6 +473,11 @@ main-checkout denial floor for already-known targets.
   value-inference-from-text problem with a different shape to get subtly
   wrong next time — Champion's "defect list migrating around the same area"
   diagnosis applies to a fourth iteration exactly as it did to the third.
+  _(Amended 2026-12-02, #15453: continues to bar `do...done` body-boundary
+  scanning, single-template loop regexes, and any root/directory path
+  inference, while carving out the narrow whole-command all-bindings `/`-free
+  leaf-under-literal-`/tmp` invariant in
+  [§Amendment (2026-12-02)](#amendment-2026-12-02).)_
 - **A brand-new bespoke declaration syntax** (`# loom:write-root <path>`
   comment, or a dedicated `LOOM_WRITE_ROOT=` convention distinct from
   ordinary shell assignment). Considered, rejected in favor of reusing
@@ -504,3 +534,112 @@ main-checkout denial floor for already-known targets.
   still absolute" / "Quoted `cd` arguments are still absolute" subsections
   (#4921, #4926, #4933, #5363 — the guard's prior soundness-hardening
   history for this same check)
+
+## Amendment (2026-12-02)
+
+Ordered by operator ruling on 2026-12-02 UTC (#15453, attended `/fleet:decide`
+round `20261201-r23`, question `r23-loom15453`, option `a`).
+
+This amendment reverses the blanket "no loop/control-flow binding inference,
+ever" prohibition in `## Decision`, `### What this explicitly does NOT do`,
+`## Ambiguity behavior` (row 1), and `## Alternatives Considered` (bullet 2)
+**only** for a variable in the leaf/basename position of a write target under
+an already-literal temporary directory. Bounded per-idiom argument-position
+tokenization (restricted Option A), same-command literal declaration via
+`record_assign()`/`resolve_var()` (Option B), `#6252` comment-stripping tier
+safety, and the `#6123`/`#6110` main-checkout denial floor remain unchanged.
+
+### The whole-command all-bindings `/`-free leaf-under-literal-`/tmp` invariant
+
+A variable `$var` / `${var}` (optionally followed by a literal suffix) in the
+leaf/basename position of a write target may be allowed **only** when all four
+conditions hold across the **entire** command text (with heredoc bodies masked
+as in `COMMAND_WT_MKTEMP_SCAN`):
+
+1. **Already-literal non-protected `/tmp/<dir>` directory (zero root or
+   directory path inference).** The target's directory is already a literal
+   `/tmp/<dir>[/<dir>...]` path (each component matching
+   `[A-Za-z0-9_][A-Za-z0-9._-]*` — no `.` or `..` components, no `$`,
+   backticks, or quotes) outside every checkout and managed worktree
+   (`_wt_in_protected_area`), established either by a literal
+   `/tmp/<dir>/...` target prefix or by an earlier literal `cd /tmp/<dir>`
+   segment in the same command (`cdat < useat`) with no ambiguous intervening
+   `cd`.
+2. **Whole-command all-bindings basename rule plus separate suffix rule.**
+   **Every** binding of `var` anywhere in the command — checked across all
+   `qsplit` segments against `for var in <words>`, declaration-stripped
+   `var=<word>`, and the full bash rebinding set via
+   `_mktemp_is_other_rebind()` (`+=`, `var[i]=`, empty `var=`, `read`,
+   `mapfile`, `readarray`, `getopts`, `select`, `printf -v`, `unset`, plus
+   name-agnostic `eval`/`source`/`.`), with `total >= 1`, `total == valid`,
+   and the first binding preceding the first target use (`firstbind < useat`) —
+   yields one literal basename matching `^[A-Za-z0-9_][A-Za-z0-9._-]*$`. This
+   excludes `/`, the component `..` (and `.`), and any leading dot; embedded
+   consecutive dots are valid in a bound basename such as `foo..bar` (which
+   cannot traverse directories without `/`). Any literal suffix appended to the
+   variable must pass its **separate** suffix check
+   (`^[A-Za-z0-9._+@%,=:-]*$` and no `..` substring), which rejects both `/`
+   and the substring `..` anywhere (alongside `$`, backticks, and quotes).
+3. **No `do...done` / control-flow body-boundary scanning and no
+   single-template command regex.** The check never attempts to locate
+   `do ... done`, `then ... fi`, or `esac` boundaries, never asks whether a
+   write sits textually inside a particular loop body, and never relies on a
+   single contiguous command-template regex that ignores bindings elsewhere in
+   the command.
+4. **No `ln` command word anywhere in the command.** Any `ln` command word in
+   the command forces a deny so a symlink created in the same command cannot
+   redirect a `/tmp/<dir>/<leaf>` write outside `/tmp/<dir>`. **Known lexical
+   residual gap**: a symlink already created inside `/tmp/<dir>` by an
+   *earlier* command is invisible to this stateless lexical hook, which never
+   resolves filesystem paths.
+
+### What remains permanently barred
+
+- Root or directory path inference from loop or control-flow bindings
+  (`$var/...`, `cd /tmp/$var`, `cd $var`);
+- `do...done`, conditional (`if`/`case`), or function body-boundary scanning
+  to infer whether a binding governs a specific write occurrence;
+- Single-template loop regexes (`for ...; do ...; done`) that do not prove
+  **all** bindings of the variable across the entire command; and
+- All three PR #5397 bypass classes — throwaway loop + later non-literal
+  reassignment, decoy loop reference + later non-literal reassignment, and
+  `is_done=1` substring-`done` truncation + same-body traversal/non-literal
+  reassignment — both on `$VAR`-rooted paths and on `cd /tmp/<dir>` leaf
+  targets.
+
+### Soundness distinction from Option B (`record_assign()` / `resolve_var()`)
+
+Option B's soundness crux ("the mechanism only removes *ambiguity*; it never
+weakens containment — a false declaration gains nothing beyond writing the
+literal path outright") **does not hold** for this exception. A multi-word
+`for var in a b` binding has no single literal expansion, so the raw unexpanded
+operand (`"$var.gds"`) would fail closed under Option B alone; this exception
+grants an `allow` that the raw unexpanded operand would not receive.
+
+Soundness here instead rests on the **whole-command lexical confinement
+proof**: (1) the target directory is already a non-protected literal
+`/tmp/<dir>` established without variable inference, (2) *every* whole-command
+binding of the variable yields a basename satisfying
+`^[A-Za-z0-9_][A-Za-z0-9._-]*$` (no `/` and no `.`/`..` component), (3) any
+appended literal suffix passes its separate `/`-free, `..`-free check, so no
+binding + suffix combination can form a directory separator or parent-directory
+traversal out of `/tmp/<dir>`, and (4) the command contains no `ln` word
+(subject to the cross-command pre-existing symlink residual gap above).
+
+### Helper disposition and upstream ownership
+
+- **`wt_write_tmp_cwd_loop_var_safe()` (#12285, shipped in `19e57607f`)**:
+  **ratified** under this invariant. Its implementation in
+  `defaults/hooks/guard-destructive-generic.sh` already enforces all four
+  whole-command conditions above with zero `do...done` boundary scanning.
+- **PR #15446 (`resolve_loop_label_redirect()`, implementing #15417)**: **not
+  ratified** in its single-template / `do...done`-scanning form; it lands only
+  if reworked to satisfy the whole-command all-bindings `/`-free
+  leaf-under-literal-`/tmp` invariant above rather than a single-template
+  regex.
+- **Upstream guard ownership (`#16455`, `#16456`)**: per operator ruling
+  `#16455` (2026-12-02), Repo Skills (`2AMLogic/repo`) owns the generic
+  destructive-command guard going forward and Loom vendors a pinned copy. This
+  amended invariant moves with the guard and governs the `#16456` upstream
+  convergence slices (`#16468` / `2AMLogic/repo#891` porting
+  `write-confinement` including `#12285`/`#13608`, alongside `#16467`).
