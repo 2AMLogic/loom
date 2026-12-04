@@ -2350,15 +2350,14 @@ If any documents were updated, bundle all changes into a single PR.
 loom-daemon guide create-docs-pr --docs-worktree "$DOCS_WT"
 ```
 
-**Never hand-write the commit or the `gh pr create` call, and never stage,
-push or open the PR any other way** (issue #15851). This step used to be a
-274-line inline bash function, and a tick that read it as a description
-instead of pasting it wrote its own `gh pr create` body: the fast-path marker
-and some prose, no `WORK_PLAN check` receipt line, no footer. The #15220
-gate then sent every WORK_PLAN-touching docs PR it opened to a full review.
-The verb is the only producer of the commit message, the PR body and the
-receipt line — there is nothing left to reproduce, so there is nothing left
-to get wrong.
+**Never-list (#16436)**
+
+Only `loom-daemon guide create-docs-pr` composes
+the docs-PR body. Never stage or push the documents by hand or open the PR
+with a hand-run `gh pr create`. The `WORK_PLAN check:` line is never
+hand-typed. When Step 3 has left no machine receipt, the only permitted
+text is the verb's own `NOT RUN` fallback. A hand-written body can lose
+the receipt or footer and send a docs-only change to full review (#15851).
 
 The verb exits `0` when the tick is over — the PR is open, there was nothing
 to commit, the tick deferred for pool pressure (Step 4b), or another host's
@@ -2384,7 +2383,8 @@ spell out inline; none was dropped):
 4. Nothing staged: prints `No document changes to commit.` and stops.
 5. Pool pressure (#6135, Step 4b): at or above the threshold inside the
    max-defer ceiling, discards the diff, releases the lock and defers.
-6. Commits `docs: update WORK_LOG, WORK_PLAN, and README`, re-runs Step 1's
+6. Verifies write access to the docs worktree's repository, commits
+   `docs: update WORK_LOG, WORK_PLAN, and README`, re-runs Step 1's
    exact open-docs-PR check (#5615, #7354) — paged through the whole open
    listing and fail-closed, as Step 1's `find_open_docs_pr()` is (#15841,
    #15863) — and pushes the branch. A docs PR that appeared meanwhile

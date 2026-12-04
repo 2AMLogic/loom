@@ -51,6 +51,9 @@
 # LOOM_SHARED_TOKENS_DIR (so a fleet host's real ranking never defers a
 # test tick), and LOOM_REPO is unset so no reader routing is derived.
 
+# shellcheck source=write-scope-fixture.sh
+source "$(dirname "${BASH_SOURCE[0]}")/write-scope-fixture.sh"
+
 # shellcheck disable=SC2155
 loom_test_guide_docs_pr_daemon() {
     loom_test_require_daemon_bin --path "$1" "guide create-docs-pr"
@@ -95,6 +98,9 @@ STUB
     mkdir -p "$GDP_WT/.loom"
     printf '# Loom-managed worktree marker\n' > "$GDP_WT/.loom-managed"
     guide_docs_pr_gh "[]" "[]"
+    # Exercise the normal permission check while keeping git transport local.
+    (WRITE_SCOPE_INNER_GH="$GDP_BIN/gh" write_scope_register "$GDP_WT" example/repo)
+    git -C "$GDP_WT" config "url.$GDP_SANDBOX/origin.git.insteadOf" https://github.com/example/repo.git
 }
 
 # shellcheck disable=SC2155
@@ -196,7 +202,9 @@ guide_docs_pr_run() {
     # shellcheck disable=SC2034
     GDP_OUT="$(
         cd "$GDP_ROOT" &&
-            env -u LOOM_REPO LOOM_GH_BIN="$GDP_BIN/gh" LOOM_SHARED_TOKENS_DIR="$GDP_SANDBOX/pool" \
+            env -u LOOM_REPO -u GH_REPO LOOM_GH_BIN="$GDP_WT/.git/loom-write-scope/gh" \
+                LOOM_INSTALLATION_SNAPSHOT=0 LOOM_WRITE_SCOPE_CACHE_DIR="$GDP_WT/.git/loom-write-scope/cache" \
+                LOOM_SHARED_TOKENS_DIR="$GDP_SANDBOX/pool" \
                 "$LOOM_DAEMON_SELF_BIN" guide create-docs-pr --docs-worktree "$GDP_WT" 2>&1
     )" || GDP_RC=$?
 }

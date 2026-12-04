@@ -217,6 +217,7 @@ exit 0
 /// carrying the `.loom-managed` sentinel, and a recording stub `gh`.
 struct Fixture {
     /// Keeps the throwaway tree alive for as long as the fixture is used.
+    writable: crate::write_scope_test_support::WritableRoot,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     wt: PathBuf,
@@ -228,6 +229,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_write_access(true)
+    }
+
+    fn with_write_access(allowed: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
         let root = base.join("root");
@@ -282,7 +287,22 @@ impl Fixture {
         fs::create_dir_all(wt.join(".loom")).unwrap();
         fs::write(wt.join(SENTINEL), "# Loom-managed worktree marker\n").unwrap();
 
+        use crate::write_scope_test_support::WritableRoot;
+        let writable = if allowed {
+            WritableRoot::register_with_gh(&wt, &gh)
+        } else {
+            WritableRoot::read_only(&wt, Some(&gh))
+        };
+        git(
+            &wt,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                &format!("https://github.com/{}.git", writable.repo),
+            ],
+        );
         let fixture = Self {
+            writable,
             _tmp: tmp,
             root,
             wt,
@@ -325,7 +345,7 @@ impl Fixture {
         DocsPrEnv {
             root: self.root.clone(),
             docs_worktree: self.wt.clone(),
-            gh_program: Some(self.gh.clone()),
+            gh_program: self.writable.gh.clone(),
             knobs: self.knobs(),
             pressure: PoolPressure::At(0.0),
         }
@@ -724,17 +744,16 @@ fn pressure_reason_is_none_below_the_threshold_and_the_ceiling_bounds_the_rest()
 
 #[test]
 fn the_merge_clock_anchors_on_any_docs_pr_and_ignores_everything_else() {
-    let row = |number: u64, head: &str, title: &str, merged_at: &str| PrRow {
-        number,
+    let row = |head: &str, title: &str, merged_at: &str| PrRow {
         head_ref_name: head.to_string(),
         title: title.to_string(),
         merged_at: Some(merged_at.to_string()),
     };
     let at = |epoch: i64| Utc.timestamp_opt(epoch, 0).unwrap().to_rfc3339();
     let rows = vec![
-        row(1, "feature/x", "feat: real work", &at(NOW - 10)),
-        row(2, "docs/guide-update-20260101-000000", DOCS_PR_TITLE, &at(NOW - 5000)),
-        row(3, "chore/branch", DOCS_PR_TITLE, &at(NOW - 3000)),
+        row("feature/x", "feat: real work", &at(NOW - 10)),
+        row("docs/guide-update-20260101-000000", DOCS_PR_TITLE, &at(NOW - 5000)),
+        row("chore/branch", DOCS_PR_TITLE, &at(NOW - 3000)),
     ];
     assert_eq!(
         newest_docs_merge_epoch(&rows),
@@ -890,6 +909,7 @@ fn the_verb_is_reachable_as_guide_create_docs_pr() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendered_body() {
     let fx = Fixture::new();
     fx.edit("WORK_LOG.md", edited_work_log());
@@ -950,6 +970,7 @@ fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendere
 }
 
 #[test]
+#[serial_test::serial]
 fn nothing_staged_releases_the_lock_and_never_reads_pressure() {
     let fx = Fixture::new();
     let (result, out) = run(&fx.env());
@@ -962,6 +983,7 @@ fn nothing_staged_releases_the_lock_and_never_reads_pressure() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_pinned_path_is_never_staged_and_its_edits_are_announced() {
     let fx = Fixture::new();
     fx.config(r#"{"guide":{"docsMaintenance":{"pinnedPaths":["README.md"]}}}"#);
@@ -985,6 +1007,7 @@ fn a_pinned_path_is_never_staged_and_its_edits_are_announced() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_pinned_only_diff_stages_nothing_and_opens_no_pr() {
     let fx = Fixture::new();
     fx.config(
@@ -1003,6 +1026,7 @@ fn a_pinned_only_diff_stages_nothing_and_opens_no_pr() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_empty_pinned_set_stages_all_three_without_a_warning() {
     let fx = Fixture::new();
     for path in FIXED_DOC_PATHS {
@@ -1023,6 +1047,7 @@ fn a_pinned_path_with_a_space_excludes_nothing() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_readme_only_diff_on_a_pinned_readme_opens_no_pr() {
     // The #13897 live incident: a README-staleness edit on an
     // evidence-pinned README must not become a PR CI can never accept.
@@ -1039,6 +1064,7 @@ fn a_readme_only_diff_on_a_pinned_readme_opens_no_pr() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_repo_without_one_of_the_fixed_paths_still_gets_its_docs_pr() {
     let fx = Fixture::new();
     git(&fx.wt, &["rm", "-q", "README.md"]);
@@ -1050,6 +1076,7 @@ fn a_repo_without_one_of_the_fixed_paths_still_gets_its_docs_pr() {
 }
 
 #[test]
+#[serial_test::serial]
 fn only_pattern_matching_archives_are_staged_and_a_pinned_archive_is_skipped() {
     let fx = Fixture::new();
     let archives = fx.wt.join("work_log");
@@ -1077,6 +1104,7 @@ fn only_pattern_matching_archives_are_staged_and_a_pinned_archive_is_skipped() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn the_hook_runs_in_the_worktree_and_stages_exactly_what_it_prints() {
     let fx = Fixture::new();
     fx.hook(
@@ -1098,6 +1126,7 @@ printf '{"unprinted": true}' > silent.json"#,
 }
 
 #[test]
+#[serial_test::serial]
 fn a_hook_that_exits_non_zero_fails_closed() {
     let fx = Fixture::new();
     fx.hook("echo envelope.json\nexit 3");
@@ -1109,6 +1138,7 @@ fn a_hook_that_exits_non_zero_fails_closed() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_hook_that_is_not_an_executable_regular_file_fails_closed() {
     let fx = Fixture::new();
     fs::create_dir_all(fx.wt.join(".loom")).unwrap();
@@ -1133,6 +1163,7 @@ fn a_hook_that_is_not_an_executable_regular_file_fails_closed() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_hook_that_prints_an_unsafe_path_fails_closed() {
     for printed in ["/etc/passwd", "../outside.md", "a..b.md"] {
         let fx = Fixture::new();
@@ -1146,6 +1177,7 @@ fn a_hook_that_prints_an_unsafe_path_fails_closed() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_hook_path_that_cannot_be_staged_fails_closed() {
     let fx = Fixture::new();
     fx.hook("echo missing.json");
@@ -1161,6 +1193,7 @@ fn a_hook_path_that_cannot_be_staged_fails_closed() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers::merged(
@@ -1187,7 +1220,7 @@ fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
     let calls = fx.calls();
     assert!(
         calls[fx.position("pr list --state merged")]
-            .contains("--limit 30 --json number,title,mergedAt,headRefName"),
+            .contains("--limit 30 --json title,mergedAt,headRefName"),
         "the max-defer clock is read through the uncached listing, no --jq: {calls:?}"
     );
     assert!(
@@ -1199,6 +1232,7 @@ fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
 }
 
 #[test]
+#[serial_test::serial]
 fn pressure_past_the_ceiling_files_anyway() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers::merged(
@@ -1218,6 +1252,7 @@ fn pressure_past_the_ceiling_files_anyway() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_open_docs_pr_found_on_recheck_discards_the_tick_without_pushing() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1253,6 +1288,7 @@ fn full_page_without_a_docs_pr() -> String {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_docs_pr_at_rank_101_is_found_by_the_paged_recheck() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1276,6 +1312,7 @@ fn a_docs_pr_at_rank_101_is_found_by_the_paged_recheck() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_match_free_multi_page_listing_permits_exactly_one_create() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1296,6 +1333,7 @@ fn a_match_free_multi_page_listing_permits_exactly_one_create() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_unreadable_recheck_page_defers_without_pushing_or_creating() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1319,6 +1357,7 @@ fn an_unreadable_recheck_page_defers_without_pushing_or_creating() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_empty_first_page_read_is_unknown_not_no_docs_pr() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1334,6 +1373,7 @@ fn an_empty_first_page_read_is_unknown_not_no_docs_pr() {
 }
 
 #[test]
+#[serial_test::serial]
 fn closing_references_comment_on_and_close_the_pr() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1363,6 +1403,7 @@ fn closing_references_comment_on_and_close_the_pr() {
 }
 
 #[test]
+#[serial_test::serial]
 fn an_unreadable_closing_reference_check_is_reported_not_treated_as_clean() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1389,6 +1430,7 @@ fn an_unreadable_closing_reference_check_is_reported_not_treated_as_clean() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn a_worktree_without_the_sentinel_is_refused_before_anything_is_staged() {
     let fx = Fixture::new();
     fs::remove_file(fx.wt.join(SENTINEL)).unwrap();
@@ -1416,6 +1458,7 @@ fn a_worktree_without_the_sentinel_is_refused_before_anything_is_staged() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_detached_head_is_refused() {
     let fx = Fixture::new();
     git(&fx.wt, &["checkout", "-q", "--detach"]);
@@ -1428,6 +1471,20 @@ fn a_detached_head_is_refused() {
 }
 
 #[test]
+#[serial_test::serial]
+fn a_read_only_docs_worktree_is_refused_before_commit_or_push() {
+    let fx = Fixture::with_write_access(false);
+    fx.edit("WORK_LOG.md", edited_work_log());
+    let error = run(&fx.env()).0.unwrap_err();
+    assert!(error.to_string().contains("cannot write"), "{error}");
+    assert_eq!(fx.commit_count(), 1);
+    assert!(git(&fx.wt, &["ls-remote", "--heads", "origin", BRANCH]).is_empty());
+    fx.assert_no_pr();
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
 fn a_failed_push_is_an_error_and_releases_the_lock() {
     let fx = Fixture::new();
     git(
@@ -1435,6 +1492,7 @@ fn a_failed_push_is_an_error_and_releases_the_lock() {
         &[
             "remote",
             "set-url",
+            "--push",
             "origin",
             fx.root.join("nowhere.git").to_str().unwrap(),
         ],
@@ -1449,6 +1507,7 @@ fn a_failed_push_is_an_error_and_releases_the_lock() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_failed_pr_create_is_an_error_and_releases_the_lock() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
@@ -1466,6 +1525,7 @@ fn a_failed_pr_create_is_an_error_and_releases_the_lock() {
 }
 
 #[test]
+#[serial_test::serial]
 fn a_missing_lock_script_is_reported_and_never_fails_the_tick() {
     let fx = Fixture::new();
     fs::remove_file(fx.root.join(LOCK_SCRIPT)).unwrap();

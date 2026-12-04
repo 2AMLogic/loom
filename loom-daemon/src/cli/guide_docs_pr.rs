@@ -175,7 +175,7 @@ impl CreateDocsPrArgs {
         let env = DocsPrEnv {
             root,
             docs_worktree: self.wt.docs_worktree,
-            gh_program: None,
+            gh_program: crate::write_scope::default_gh(),
             knobs,
             pressure,
         };
@@ -193,8 +193,8 @@ pub(crate) struct DocsPrEnv {
     pub(crate) root: PathBuf,
     /// `--docs-worktree`: the Guide docs worktree.
     pub(crate) docs_worktree: PathBuf,
-    /// An explicit `gh` executable (tests). `None` is the daemon's resolver.
-    pub(crate) gh_program: Option<PathBuf>,
+    /// The same executable probes write permission and performs the forge calls.
+    pub(crate) gh_program: PathBuf,
     pub(crate) knobs: Knobs,
     /// The pool-pressure reading for this run.
     pub(crate) pressure: PoolPressure,
@@ -506,10 +506,20 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
         }
     }
 
+    // Vet the checkout git will push from. Pin the recheck, create and
+    // closing-reference backstop to that same repository.
+    let (decision, _) =
+        crate::write_scope::may_write_decision(&env.docs_worktree, None, &env.gh_program);
+    let target = match decision.verdict {
+        crate::write_scope::Verdict::Allow(repo) => {
+            GhTarget::repo(&repo).map_err(anyhow::Error::msg)?
+        }
+        crate::write_scope::Verdict::Deny(reason) => bail!("guide create-docs-pr: {reason}"),
+    };
     let body =
         render_pr_body(read_work_plan_receipt(&env.docs_worktree).as_ref(), &utc_stamp(Utc::now()));
     commit(env, log)?;
-    match open_docs_pr(env) {
+    match open_docs_pr(env, &target) {
         OpenDocsPr::None => {}
         OpenDocsPr::Found(number) => {
             writeln!(
@@ -530,11 +540,11 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
         }
     }
     push(env, log, &branch)?;
-    let Some(pr_number) = create_pr(env, log, &body)? else {
+    let Some(pr_number) = create_pr(env, &target, log, &body)? else {
         return Ok(());
     };
     record_telemetry(env, log, pr_number, &changed)?;
-    closing_reference_backstop(env, log, pr_number)
+    closing_reference_backstop(env, &target, log, pr_number)
 }
 
 /// `date -u '+%Y-%m-%dT%H:%M:%SZ'`: the receipt line's timestamp, in the
@@ -793,9 +803,9 @@ fn last_docs_merge_epoch(env: &DocsPrEnv) -> i64 {
             "--limit",
             "30",
             "--json",
-            "number,title,mergedAt,headRefName",
+            "title,mergedAt,headRefName",
         ],
-        &env.root,
+        &GhTarget::None,
     );
     match decode_json::<Vec<PrRow>, _>(forwarded(outcome), |rows| rows.is_empty()) {
         // No docs PR ever merged, or the listing could not be read: file
@@ -826,19 +836,14 @@ const PULLS_PAGE_SIZE: usize = 100;
 /// and never `--search` (#7354): the search index lags the Pulls List API
 /// that `gh pr create` writes to. A page that fails to load, prints nothing,
 /// or is not a JSON array is [`OpenDocsPr::Unread`], never "no docs PR".
-fn open_docs_pr(env: &DocsPrEnv) -> OpenDocsPr {
+fn open_docs_pr(env: &DocsPrEnv, target: &GhTarget) -> OpenDocsPr {
     let mut page = 1_usize;
     loop {
         let endpoint = format!(
             "repos/{{owner}}/{{repo}}/pulls?state=open&per_page={PULLS_PAGE_SIZE}&page={page}"
         );
-        let outcome = env.gh(
-            "pr.list",
-            ops::PR_LIST_OPEN,
-            AccessIntent::Read,
-            &["api", &endpoint],
-            &env.root,
-        );
+        let outcome =
+            env.gh("pr.list", ops::PR_LIST_OPEN, AccessIntent::Read, &["api", &endpoint], target);
         let rows = match decode_json::<Vec<PullRow>, _>(forwarded(outcome), |_| false) {
             Query::Populated(rows) => rows,
             unreadable => {
@@ -875,7 +880,12 @@ fn push(env: &DocsPrEnv, log: &mut dyn Write, branch: &str) -> Result<()> {
 /// branch from the working directory. Prints the PR URL, as the shell did.
 /// `None` when the URL does not end in a number: there is then nothing to
 /// record telemetry against or to check for closing references.
-fn create_pr(env: &DocsPrEnv, log: &mut dyn Write, body: &str) -> Result<Option<u64>> {
+fn create_pr(
+    env: &DocsPrEnv,
+    target: &GhTarget,
+    log: &mut dyn Write,
+    body: &str,
+) -> Result<Option<u64>> {
     let outcome = env.gh(
         "pr.create",
         ops::PR_CREATE,
@@ -890,7 +900,7 @@ fn create_pr(env: &DocsPrEnv, log: &mut dyn Write, body: &str) -> Result<Option<
             "--body",
             body,
         ],
-        &env.docs_worktree,
+        target,
     );
     let out = outcome
         .into_result()
@@ -950,14 +960,19 @@ fn record_telemetry(
 /// GitHub reports closing references, comment naming them and close the PR;
 /// the next tick regenerates it. A failed read is reported, never treated
 /// as clean.
-fn closing_reference_backstop(env: &DocsPrEnv, log: &mut dyn Write, pr_number: u64) -> Result<()> {
+fn closing_reference_backstop(
+    env: &DocsPrEnv,
+    target: &GhTarget,
+    log: &mut dyn Write,
+    pr_number: u64,
+) -> Result<()> {
     let number = pr_number.to_string();
     let outcome = env.gh(
         "pr.view",
         ops::PR_CLOSING_ISSUE_REFERENCES,
         AccessIntent::Read,
         &["pr", "view", &number, "--json", "closingIssuesReferences"],
-        &env.root,
+        target,
     );
     let refs = match decode_json::<ClosingReferences, _>(forwarded(outcome), |_| false) {
         Query::Populated(refs) => refs.numbers(),
@@ -996,11 +1011,11 @@ fn closing_reference_backstop(env: &DocsPrEnv, log: &mut dyn Write, pr_number: u
         "pr.comment",
         ops::COMMENT_CREATE,
         &["pr", "comment", &number, "--body", &comment],
-        &env.root,
+        target,
     ) {
         writeln!(log, "guide: comment on PR #{pr_number} failed — non-fatal")?;
     }
-    if !env.gh_succeeds("pr.close", PR_CLOSE, &["pr", "close", &number], &env.root) {
+    if !env.gh_succeeds("pr.close", PR_CLOSE, &["pr", "close", &number], target) {
         writeln!(log, "guide: closing PR #{pr_number} failed — non-fatal")?;
     }
     Ok(())
@@ -1044,22 +1059,19 @@ impl DocsPrEnv {
         forge_op: ForgeOp,
         intent: AccessIntent,
         args: &[&str],
-        dir: &Path,
+        target: &GhTarget,
     ) -> CmdOutcome {
         let timeout = if intent == AccessIntent::Write {
             GH_WRITE_TIMEOUT
         } else {
             GH_READ_TIMEOUT
         };
-        let mut invocation =
-            GhInvocation::new(Operation::new(operation), intent, GhTarget::None, timeout)
-                .forge_op(forge_op)
-                .current_dir(dir)
-                .args(args);
-        if let Some(program) = &self.gh_program {
-            invocation = invocation.program(program);
-        }
-        invocation.run()
+        GhInvocation::new(Operation::new(operation), intent, target.clone(), timeout)
+            .forge_op(forge_op)
+            .current_dir(&self.docs_worktree)
+            .program(&self.gh_program)
+            .args(args)
+            .run()
     }
 
     /// A `gh` write the shell silenced: only its success is wanted.
@@ -1068,10 +1080,10 @@ impl DocsPrEnv {
         operation: &'static str,
         forge_op: ForgeOp,
         args: &[&str],
-        dir: &Path,
+        target: &GhTarget,
     ) -> bool {
         matches!(
-            self.gh(operation, forge_op, AccessIntent::Write, args, dir),
+            self.gh(operation, forge_op, AccessIntent::Write, args, target),
             CmdOutcome::Ran(out) if out.status.success()
         )
     }
@@ -1102,7 +1114,6 @@ struct PullHead {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrRow {
-    number: u64,
     #[serde(default)]
     head_ref_name: String,
     #[serde(default)]
