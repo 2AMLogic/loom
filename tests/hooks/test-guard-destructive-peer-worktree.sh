@@ -296,12 +296,26 @@ assert_allow_env "#600: isolation opted out -- an unknown cwd adds no deny" \
     "LOOM_GUARD_WORKTREE_ISOLATION=0" 'c$()d /tmp && echo x > rel.txt' "$PEER_WT1"
 
 echo -e "${YELLOW}--- repo#600: force-op / stash-scope ask on an unknown cwd ---${NC}"
-assert_ask_env "#600: a stash drop after a runtime-expanded cd asks (stash-scope:unknown-cwd)" \
-    "$PEER_PIN" 'c$()d /tmp && git stash drop' "$PEER_WT1"
-assert_ask_env "#600: a stash drop after a DISGUISED cd into the main checkout still asks" \
-    "$PEER_PIN" "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
-assert_ask_env "#600: force push after a runtime-expanded cd asks (force-op:unknown-cwd)" \
-    "$PEER_PIN" 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
+# The user-facing reason is prose. The decision log carries the exact rule tag.
+assert_ask_tag() {
+    local tag="$1" cmd="$2" cwd="$3" log="$PEER_EXT_BASE/decision.jsonl" output
+    TOTAL=$((TOTAL + 1))
+    : > "$log"
+    output=$(LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$log" \
+        run_guard_env "$PEER_PIN" "$cmd" "$cwd") || true
+    if jq -es --arg tag "$tag" --slurpfile log "$log" \
+        'length == 1 and .[0].hookSpecificOutput.permissionDecision == "ask" and ($log | map(.pattern)) == [$tag]' \
+        <<< "$output" >/dev/null; then
+        PASS=$((PASS + 1))
+        echo "  PASS: $tag"
+    else
+        FAIL=$((FAIL + 1))
+        echo "  FAIL: expected ask with tag $tag for $cmd in $cwd, got $output and $(cat "$log")"
+    fi
+}
+assert_ask_tag stash-scope:unknown-cwd 'c$()d /tmp && git stash drop' "$PEER_WT1"
+assert_ask_tag stash-scope:main-checkout "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
 
 echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
 # A cd command own redirections open in the directory it STARTS in, so they are
@@ -332,12 +346,35 @@ world'; c\$()d /tmp; printf ok > notes.txt" 'repo#600' "$PEER_WT1"
 assert_deny_env "#600: a real disguised cd into the main checkout AFTER a quoted newline is still tracked" \
     "$PEER_PIN" "printf '%s' 'hello
 world'; c''d $PEER_REPO; printf ok > notes.txt" "$PEER_WT1"
-assert_ask_env "#600: a stash drop after a quoted newline still asks" \
-    "$PEER_PIN" "echo 'a
-b'; git stash drop" "$PEER_WT1"
-assert_ask_env "#600: force push after a quoted newline still asks" \
-    "$PEER_PIN" "echo 'a
-b'; git push --force origin HEAD" "$PEER_WT1"
+multiline_echo="echo 'a
+b'"
+assert_ask_tag stash-scope:worktree-collision "$multiline_echo; git stash drop" "$PEER_WT1"
+# With the peer retired, stash recovery in the sole managed worktree is allowed.
+git -C "$PEER_REPO" worktree remove --force "$PEER_WT2"
+assert_allow_env "#600: stash drop after quoted prose in the sole worktree allows" \
+    "$PEER_PIN" "$multiline_echo; git stash drop" "$PEER_WT1"
+assert_allow_env "#600: newline-separated stash drop after quoted prose allows" \
+    "$PEER_PIN" "$multiline_echo
+git stash drop" "$PEER_WT1"
+assert_allow_env "#600: stash pop after a multiline commit message allows" \
+    "$PEER_PIN" 'git commit -m "fix
+
+details" && git stash pop' "$PEER_WT1"
+assert_allow_env "#600: stash pop after a commit message supplied on stdin allows" \
+    "$PEER_PIN" "git commit -F - <<'MSG'
+fix: message
+
+* detail
+MSG
+git stash pop" "$PEER_WT1"
+assert_ask_tag stash-scope:main-checkout "$multiline_echo; git stash drop" "$PEER_REPO"
+assert_ask_tag stash-scope:main-checkout "$multiline_echo; c''d $PEER_REPO; git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "$multiline_echo; "'c$()d /tmp; git stash drop' "$PEER_WT1"
+
+for separator in '; ' $'\n'; do
+    LOOM_FORCE_SCOPE=protected assert_allow_env "#600: own-branch push after multiline prose allows" \
+        "$PEER_PIN" "${multiline_echo}${separator}git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
+done
 
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true
