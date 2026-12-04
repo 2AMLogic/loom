@@ -531,7 +531,15 @@ pub(crate) enum BindingReadiness {
     Unverified,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Account resolutions on this thread (test-only read-count assertions).
+    static ACCOUNT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn account(workspace: &Path, name: &str) -> Result<super::account_registry::AccountDescriptor> {
+    #[cfg(test)]
+    ACCOUNT_LOOKUPS.with(|n| n.set(n.get() + 1));
     use super::account_registry::{account_inventory, account_matches_reference, AccountProvider};
     account_inventory(workspace, AccountProvider::Codex)?
         .into_iter()

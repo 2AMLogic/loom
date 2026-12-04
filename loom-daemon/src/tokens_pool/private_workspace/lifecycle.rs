@@ -118,11 +118,23 @@ pub(super) fn resolve(workspace: &Path, name: &str) -> Result<(Config, PathBuf)>
 /// (lazily cloned by its first job). Runs under the idle account lease, so a
 /// pre-#10795 single-repository account is migrated only while no worker can
 /// be using it, and its volume, primary clone and unfinished work are untouched.
+#[cfg(test)]
 pub(super) fn register(
     workspace: &Path,
     config: &mut Config,
     repository: &str,
     base: &str,
+) -> Result<()> {
+    register_with(config, repository, base, &|id| check_firewall(workspace, id))
+}
+
+/// [`register`] over an injected firewall check, so a batch consults one roster
+/// snapshot for every repository it adds (#16550).
+fn register_with(
+    config: &mut Config,
+    repository: &str,
+    base: &str,
+    firewall: &dyn Fn(&RepoId) -> Result<()>,
 ) -> Result<()> {
     if let Ok(known) = config.target(Some(repository)) {
         if known.base != base {
@@ -131,7 +143,7 @@ pub(super) fn register(
         return Ok(());
     }
     let id = identify(repository)?;
-    check_firewall(workspace, &id)?;
+    firewall(&id)?;
     if config.repositories.iter().any(|r| r.slug == id.slug) {
         bail!("private repository directory name collides with another configured repository");
     }
@@ -152,12 +164,30 @@ pub(super) fn check_firewall(workspace: &Path, id: &RepoId) -> Result<()> {
 
 /// The roster's firewalled `(name, remote)` pairs; one read serves a whole
 /// batch of bindings (#16550).
-fn firewall_records(workspace: &Path) -> Result<Vec<(String, Option<String>)>> {
+type Roster = Result<Vec<(String, Option<String>)>>;
+
+fn firewall_records(workspace: &Path) -> Roster {
+    #[cfg(test)]
+    ROSTER_LOADS.with(|n| n.set(n.get() + 1));
     Ok(super::super::session_lifecycle::firewalled_records(workspace)
         .context("cannot read the firewall roster; refusing to clone")?
         .into_iter()
         .map(|(_, record)| (record.name, record.remote))
         .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Firewall roster reads on this thread (test-only read-count assertions).
+    pub(super) static ROSTER_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One check against a roster snapshot; an unreadable roster fails closed.
+fn check_roster(roster: &Roster, id: &RepoId) -> Result<()> {
+    match roster {
+        Ok(records) => check_firewall_with(records, id),
+        Err(error) => Err(anyhow!("{error:#}")),
+    }
 }
 
 fn check_firewall_with(records: &[(String, Option<String>)], id: &RepoId) -> Result<()> {
@@ -251,6 +281,16 @@ fn replicate(error: &anyhow::Error) -> anyhow::Error {
     anyhow!("{error:#}")
 }
 
+/// How a batch names its account: by reference (resolved here), or already
+/// resolved with the firewall roster snapshot of the caller's classification.
+enum Seat<'a> {
+    Named(&'a str),
+    Resolved {
+        account: super::super::account_registry::AccountDescriptor,
+        roster: &'a Roster,
+    },
+}
+
 /// [`converge`] for every due binding of one account at once (#16550): the
 /// account is resolved, the firewall roster and `workspace.json` are read
 /// once, and every missing valid binding is registered under ONE lease with
@@ -331,11 +371,7 @@ fn classify_and_start(
     let mut missing: Vec<&(usize, String, &str, RepoId)> = Vec::new();
     for entry in checked {
         let (i, url, base, id) = entry;
-        let firewall = match &records {
-            Ok(records) => check_firewall_with(records, id),
-            Err(error) => Err(anyhow!("{error:#}")),
-        };
-        if let Err(error) = firewall {
+        if let Err(error) = check_roster(&records, id) {
             out[*i] = Some(Err(error));
         } else if let Some(known) = existing
             .as_ref()
@@ -360,9 +396,14 @@ fn classify_and_start(
         .map(|(_, url, base, _)| (url.as_str(), *base))
         .collect();
     let mut refusals: Vec<Option<anyhow::Error>> = missing.iter().map(|_| None).collect();
+    // The account and firewall snapshot already resolved here serve the batch:
+    // the lease-protected state it writes is still read under the lease.
     let started = start_batch(
         workspace,
-        name,
+        Seat::Resolved {
+            account,
+            roster: &records,
+        },
         &requested,
         None,
         Some(check_hold),
@@ -403,8 +444,15 @@ fn start_with(
     unattended: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<Status> {
     let mut refusals = [None];
-    let started =
-        start_batch(workspace, name, &[(repository, base)], image, unattended, None, &mut refusals);
+    let started = start_batch(
+        workspace,
+        Seat::Named(name),
+        &[(repository, base)],
+        image,
+        unattended,
+        None,
+        &mut refusals,
+    );
     match refusals {
         [Some(error)] => Err(error),
         [None] => started,
@@ -421,7 +469,7 @@ fn start_with(
 /// repository: its first job clones it lazily.
 fn start_batch(
     workspace: &Path,
-    name: &str,
+    seat: Seat<'_>,
     bindings: &[(&str, &str)],
     image: Option<&str>,
     unattended: Option<&dyn Fn() -> Result<()>>,
@@ -438,7 +486,13 @@ fn start_batch(
     if valid.is_empty() {
         bail!("no valid repository to register");
     }
-    let account = account(workspace, name)?;
+    let (account, supplied) = match seat {
+        Seat::Named(name) => (account(workspace, name)?, None),
+        Seat::Resolved { account, roster } => (account, Some(roster)),
+    };
+    let own_roster = std::cell::OnceCell::new();
+    let roster =
+        || supplied.unwrap_or_else(|| own_roster.get_or_init(|| firewall_records(workspace)));
     let profile = account.credential_reference.canonicalize()?;
     let dir = state_dir(&profile)?;
     let lease = lease::Lease::acquire(&dir)?;
@@ -456,7 +510,7 @@ fn start_batch(
         }
         for (i, url, base) in &valid {
             let before = existing.repositories.len();
-            match register(workspace, &mut existing, url, base) {
+            match register_with(&mut existing, url, base, &|id| check_roster(roster(), id)) {
                 Ok(()) if existing.repositories.len() > before => added.push(url.clone()),
                 Ok(()) => {}
                 Err(error) => refusals[*i] = Some(error),
@@ -485,7 +539,7 @@ fn start_batch(
         added.push(primary.clone());
         for (i, url, base) in &valid[1..] {
             let before = fresh.repositories.len();
-            match register(workspace, &mut fresh, url, base) {
+            match register_with(&mut fresh, url, base, &|id| check_roster(roster(), id)) {
                 Ok(()) if fresh.repositories.len() > before => added.push(url.clone()),
                 Ok(()) => {}
                 Err(error) => refusals[*i] = Some(error),
@@ -571,7 +625,16 @@ fn start_batch(
     } else if image.is_none() {
         warn_if_config_drifted(workspace, &config);
     }
-    save(&dir.join("workspace.json"), &config)?;
+    // An existing container already serves the recorded repositories, so the
+    // added registrations are persisted only after preparation and the control
+    // check succeed: a transient Docker failure then leaves the batch
+    // unregistered, and the next pass retries it — and its mirror refresh —
+    // instead of reading the persisted entries as complete. A container that
+    // must be created is recorded first, as recovery reads the record.
+    let defer_save = existed && state.is_some();
+    if !defer_save {
+        save(&dir.join("workspace.json"), &config)?;
+    }
     if unattended.is_none() {
         // An operator start lifts the hold an operator `stop` left, before the
         // first mutation, so a failure past this point leaves the session down
@@ -614,6 +677,9 @@ fn start_batch(
     // session whose guard code lives in worker-writable paths (issue #8839).
     docker::setup(&config)?;
     docker::control(&config, id)?;
+    if defer_save {
+        save(&dir.join("workspace.json"), &config)?;
+    }
     let container_elapsed = container_started.elapsed();
     // #14500: an operator start is a state change the seat's sandbox hold
     // cannot outlive, as on the host-mounted path. Only an operator's: an
@@ -656,7 +722,7 @@ fn start_batch(
     };
     if !added.is_empty() {
         log::info!(
-            "private session {}: registered {} repositor{} in one batch: container/primary \
+            "private session {}: registered {} repositor{}: container/primary \
              prepare {} ms, host mirror refresh {} ms ({} refreshed, {} already refreshed this pass)",
             config.account,
             added.len(),

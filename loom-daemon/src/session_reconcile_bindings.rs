@@ -463,7 +463,13 @@ pub fn converge_pass(
                     retry_at: mem.retry_at,
                 })
             } else {
-                match due.iter_mut().find(|(name, _)| name == account) {
+                // One batch per seat: a name and its email alias resolve to the
+                // same account, so they share a lease and a primary prepare.
+                let seat = index.canonical(account);
+                match due
+                    .iter_mut()
+                    .find(|(name, _)| index.canonical(name) == seat)
+                {
                     Some((_, members)) => members.push((position, in_backoff)),
                     None => due.push((account.to_owned(), vec![(position, in_backoff)])),
                 }

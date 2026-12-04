@@ -974,3 +974,34 @@ fn an_absent_account_fails_every_due_binding_and_wakes_each_early() {
     assert_eq!(outcomes(&pass), [Outcome::Registered, Outcome::Registered]);
     assert_eq!(*fake.batches.borrow().last().unwrap(), ("alice".to_owned(), 2));
 }
+
+/// #16550: an account name and its email alias are one seat — their due
+/// bindings share one batch, and each keeps its own key for backoff/reporting.
+#[test]
+fn a_name_and_its_email_alias_converge_in_one_batch() {
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}],
+        "alice@example.com": [{"repository": OTHER}],
+    })));
+    let mut alice = descriptor("alice", Path::new("/profiles/alice"), true);
+    alice.email = Some("alice@example.com".into());
+    let index = index_of(&[alice]);
+    let fake = Fake::new(|binding| {
+        if binding.repository == OTHER {
+            Err(anyhow::anyhow!("slug collision"))
+        } else {
+            Ok(Converged::Registered)
+        }
+    });
+    let mut state = ReconcileState::default();
+    let pass = fake.run(&declared, &index, &mut state, 0);
+    let batches = fake.batches.borrow();
+    assert_eq!(batches.len(), 1, "one batch for one seat: {batches:?}");
+    assert_eq!(batches[0].1, 2);
+    assert!(matches!(pass.reports[0].outcome, Outcome::Registered));
+    assert!(matches!(pass.reports[1].outcome, Outcome::Failed { .. }));
+    // Backoff stays per declared key: only the alias binding is deferred.
+    drop(batches);
+    let again = fake.run(&declared, &index, &mut state, 1);
+    assert!(matches!(again.reports[1].outcome, Outcome::BackingOff { .. }));
+}

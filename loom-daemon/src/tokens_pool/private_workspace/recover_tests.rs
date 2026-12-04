@@ -72,6 +72,8 @@ struct Engine {
     pull_fails: bool,
     /// The control-provisioning helper run fails (#14112).
     provision_fails: bool,
+    /// The next primary `control` probe fails once (#16550).
+    control_fails_once: bool,
     /// Stage of an idle seat replacement at which Docker refuses the operation.
     replacement_failure: Option<ReplacementFailure>,
     /// A worker appears in the seat while an image is being pulled: the seat
@@ -273,6 +275,9 @@ impl Engine {
                 Ok(json!({"protocol": PROTOCOL, "status": "ready"}).to_string())
             }
             ["exec", target, "loom-daemon", "private-workspace", "control"] => {
+                if std::mem::take(&mut self.control_fails_once) {
+                    bail!("fake Docker: control probe failed");
+                }
                 // Addressed by immutable id, never by name.
                 if self.replacement_failure == Some(ReplacementFailure::Control)
                     && *target != CONTAINER_ID
@@ -5593,4 +5598,65 @@ fn a_refused_binding_in_a_batch_never_blocks_its_valid_siblings() {
     assert!(matches!(results[4], Ok(Converged::Registered)));
     assert_eq!(registered(&env), [BATCH_REPOS[0], BATCH_REPOS[2]]);
     assert_eq!(prepare_execs(&env).len(), 1);
+}
+
+/// A transient Docker failure after the registrations are computed must not
+/// persist them: the retry registers the batch and refreshes every mirror.
+#[test]
+#[serial]
+fn a_control_failure_leaves_the_batch_unregistered_and_the_retry_completes_it() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (refreshed, _fake) = record_mirrors();
+    env.with(|e| e.control_fails_once = true);
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(results.iter().all(Result::is_err), "{results:?}");
+    assert!(registered(&env).is_empty(), "a failed batch persists nothing");
+    assert!(refreshed.borrow().is_empty());
+
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(Converged::Registered))),
+        "{results:?}"
+    );
+    assert_eq!(registered(&env), BATCH_REPOS[..2]);
+    let slugs: Vec<String> = BATCH_REPOS[..2]
+        .iter()
+        .map(|r| identify(r).unwrap().slug)
+        .collect();
+    assert_eq!(*refreshed.borrow(), slugs);
+    // Once complete, the all-present fast path takes over.
+    let calls = env.engine().calls.len();
+    let results = batch(&env, &BATCH_REPOS[..2]);
+    assert!(results.iter().all(|r| matches!(r, Ok(Converged::Present))));
+    assert_eq!(env.engine().calls.len(), calls);
+}
+
+/// A busy seat classifies once: one roster snapshot serves every missing
+/// binding, and the account is resolved once, not per repository.
+#[test]
+#[serial]
+fn a_busy_batch_reads_the_roster_and_resolves_the_account_once() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    lifecycle::ROSTER_LOADS.with(|n| n.set(0));
+    let results = batch(&env, &BATCH_REPOS);
+    assert!(results
+        .iter()
+        .all(|r| r.as_ref().unwrap_err().is::<AccountBusy>()));
+    assert_eq!(lifecycle::ROSTER_LOADS.with(std::cell::Cell::get), 1);
+    assert_eq!(ACCOUNT_LOOKUPS.with(std::cell::Cell::get), 1);
+    assert_eq!(env.mutations(), Vec::<String>::new());
 }
