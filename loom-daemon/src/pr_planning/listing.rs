@@ -352,29 +352,52 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
     pending
 }
 
-/// The current head of PR `number` while CI is still running young at it,
-/// else `None`: the step draw's Judge spawn gate (#15972). A head that
-/// already has a completed failure a Judge can read mid-run is `None` too
-/// (#15946, the `ci_gate` rule). The gather's
-/// per-tick hold reads only the first few heads in item order and draws the
-/// rest unread, so a Judge step about to spawn asks for its own head first —
-/// one conditional `pulls/{number}` read for the head, then the per-head
-/// rule and cache ([`ci_pending_at_sha`]). Unreadable is not pending, like
-/// every read here, and neither is CI pending past the 6 h cap: stuck CI is
-/// reviewed (the `ci_gate` rule, [`ci_pending`]).
+/// The current head of PR `number` and whether CI is still running young at
+/// it, with what the gate read ([`CiGateReading`]): the step draw's Judge
+/// spawn gate (#15972) refuses on [`CiGateReading::pending_head`]. A head
+/// that already has a completed failure a Judge can read mid-run is not
+/// pending either (#15946, the `ci_gate` rule). The gather's per-tick hold
+/// reads only the first few heads in item order and draws the rest unread, so
+/// a Judge step about to spawn asks for its own head first — one conditional
+/// `pulls/{number}` read for the head, then the per-head rule and cache
+/// ([`ci_gate_on_base`]). Unreadable is not pending, like every read here,
+/// and neither is CI pending past the 6 h cap: stuck CI is reviewed (the
+/// `ci_gate` rule, [`ci_pending`]).
 ///
 /// The base branch's required contexts count too (#16721): one that has not
 /// registered on the head holds it like young pending CI, for the same 6 h
 /// from when CI began there, because the Judge's `wait-checks` snapshot
-/// waits on it ([`super::ci_gate::ci_pending_required`]).
-pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> Option<String> {
-    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok()?;
-    let head = pr.get("head")?.get("sha")?.as_str().map(str::to_string)?;
+/// waits on it ([`super::ci_gate::ci_gate_required`]).
+pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
+    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
+    let head = pr
+        .as_ref()
+        .and_then(|pr| pr.get("head")?.get("sha")?.as_str())
+        .map(str::to_string);
     let base = pr
-        .get("base")
-        .and_then(|b| b.get("ref"))
-        .and_then(Value::as_str);
-    ci_pending_on_base(root, gh, &head, base).then_some(head)
+        .as_ref()
+        .and_then(|pr| pr.get("base")?.get("ref")?.as_str());
+    let facts = match &head {
+        Some(sha) => ci_gate_on_base(root, gh, sha, base),
+        None => CiGateFacts::default(),
+    };
+    CiGateReading { head, facts }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiGateReading {
+    pub head: Option<String>,
+    pub facts: CiGateFacts,
+}
+
+impl CiGateReading {
+    #[must_use]
+    pub fn pending_head(&self) -> Option<&str> {
+        self.facts
+            .pending()
+            .then_some(self.head.as_deref())
+            .flatten()
+    }
 }
 
 /// [`ci_pending_at_sha`] for a PR into `base`, whose required contexts are
@@ -382,12 +405,16 @@ pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> Option<String> {
 /// `None` reads no required set: [`ci_pending_at_sha`] itself. Cached apart
 /// from it, so the draw's cheaper answer never stands in for this one.
 pub fn ci_pending_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> bool {
+    ci_gate_on_base(root, gh, sha, base).pending()
+}
+
+pub fn ci_gate_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> CiGateFacts {
     let Some(base) = base.filter(|b| !b.is_empty()) else {
-        return ci_pending_at_sha(root, gh, sha);
+        return ci_gate_at_sha(root, gh, sha);
     };
     super::ci_gate::cached(root, &format!("{sha}@{base}"), || {
         let required = required_contexts_on(root, gh, base);
-        super::ci_gate::ci_pending_required(sha, chrono::Utc::now(), &required, |kind, path| {
+        super::ci_gate::ci_gate_required(sha, chrono::Utc::now(), &required, |kind, path| {
             let op = match kind {
                 CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
                 CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
@@ -420,8 +447,12 @@ fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
 /// per-head cache. Unreadable is not pending. The one read behind both the
 /// role-runner gate above and the step draw's Judge hold (#12042).
 pub fn ci_pending_at_sha(root: &Path, gh: &Path, sha: &str) -> bool {
+    ci_gate_at_sha(root, gh, sha).pending()
+}
+
+pub fn ci_gate_at_sha(root: &Path, gh: &Path, sha: &str) -> CiGateFacts {
     super::ci_gate::cached(root, sha, || {
-        super::ci_gate::ci_pending(sha, chrono::Utc::now(), |kind, path| {
+        super::ci_gate::ci_gate(sha, chrono::Utc::now(), |kind, path| {
             let op = match kind {
                 CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
                 CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
