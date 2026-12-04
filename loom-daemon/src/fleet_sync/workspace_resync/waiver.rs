@@ -16,8 +16,10 @@
 //! (#16325). An upstream entry that
 //! is a symlink at the tag is compared to its target's blob, not the link's:
 //! the installer copies it dereferenced, and the forge reports the link as a
-//! file carrying the link's own blob (#16338). Every read that fails, and
-//! every surprise, is `NotEligible`: the proof fails closed.
+//! file carrying the link's own blob (#16338). A removal the strict proof
+//! admits is likewise no byte-copy: it must be exactly the retirement the
+//! installer itself makes ([`retired_removal`], #16535). Every read that
+//! fails, and every surprise, is `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
 //! `loom-daemon forge resync-waiver`, so the daemon and Champion hold one
@@ -30,6 +32,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+use crate::init::payload::surfaces::retired_targets;
 
 /// The kept set (#12528): paths no standing authorization may waive. Mirrors
 /// `KEPT_SET_PATTERNS` in `champion-pr-merge.md`; bash `[[ == ]]` globs where
@@ -127,6 +131,15 @@ const GITIGNORE: &str = ".gitignore";
 /// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
 /// entry it launches is vouched for.
 const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
+
+/// The retired payload list (#5981) at the tag: the report-relative paths
+/// `resync-installed.sh`'s `remove_retired_files` deletes from an installed
+/// repo. The one thing that vouches for a removal (#16535).
+const RETIRED_LIST: &str = "defaults/.loom-retired.list";
+
+/// The git tree modes of a regular file. The installer removes nothing else:
+/// a symlink (`120000`) it skips, keeping the consumer's link.
+const REGULAR: &[&str] = &["100644", "100755"];
 
 /// Bash-style glob where `*` matches any run of characters (`/` included)
 /// and everything else is literal.
@@ -332,11 +345,21 @@ pub trait Source {
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo
     /// (empty when the file does not exist). `Err` on any other failure.
-    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String>;
+    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
+        let text = self
+            .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
+            .unwrap_or_default();
+        Ok(crate::resync_pin::pin_entries(&text)
+            .map(str::to_owned)
+            .collect())
+    }
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there. A symlink's is its own, never its target's: see
     /// [`Source::upstream_symlink`].
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// Whether the release tree contains any entry at this path, including a
+    /// directory or symlink. An unreadable or incomplete listing is an error.
+    fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String>;
     /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
     /// a file there. `Err` on any other failure.
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
@@ -351,6 +374,10 @@ pub trait Source {
     /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
     /// not a file there. `Err` on any other failure.
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// The git tree mode of `path` at `sha` in the PR's repo (`100644`,
+    /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
+    /// that path. `Err` on any other failure.
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
 }
 
 /// What the proof concluded.
@@ -369,6 +396,11 @@ pub enum Verdict {
         /// compare: it has no upstream counterpart, so it is never in
         /// `record`. `None` when the PR left it alone.
         meta_admitted: Option<Kind>,
+        /// The removals the strict proof admitted as retirements the installer
+        /// makes ([`retired_removal`], #16535). Never in `record`: a removed
+        /// path is byte-identical to nothing. Empty under the non-strict
+        /// proof, which admits no removal.
+        retired_removed: Vec<String>,
     },
     NotEligible(String),
 }
@@ -384,11 +416,9 @@ impl Verdict {
     }
 }
 
-/// Whether `path` is pinned by a `.loom/resync-ignore` entry. Entries are
-/// `.loom/`-relative and matched exactly; a path is also tried relative to
-/// `.claude/` and `.agents/`, and a leading `./` or `.loom/` on an entry is
-/// tolerated, so the check errs toward refusing.
-fn pinned(ignore: &[String], path: &str) -> bool {
+/// A pin can use either the installed or report-relative path. Accept its
+/// aliases conservatively so the waiver preserves consumer-pinned files.
+fn pinned(entries: &[String], path: &str) -> bool {
     let forms = [
         Some(path),
         path.strip_prefix(".loom/"),
@@ -396,7 +426,7 @@ fn pinned(ignore: &[String], path: &str) -> bool {
         path.strip_prefix(".agents/"),
         path.strip_prefix('.'),
     ];
-    ignore.iter().any(|raw| {
+    entries.iter().any(|raw| {
         let e = raw.trim().trim_start_matches("./");
         let e = e.strip_prefix(".loom/").unwrap_or(e);
         !e.is_empty()
@@ -840,6 +870,10 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let mut gate_paths_included = false;
     let mut meta_admitted = None;
     let mut record = Vec::new();
+    let mut retired_removed = Vec::new();
+    // The tag's retired list, read once, and only when a removal has to
+    // be proved against it (#16535).
+    let mut retired = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -850,7 +884,8 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         // path. Both names must be under `tests/`, so a rename from a gate
         // path into `tests/` still hits the gate.
         let is_test = f.filename.starts_with(TESTS_DIR) && prev.starts_with(TESTS_DIR);
-        if !is_test && (matches_any(GATE, &f.filename) || matches_any(GATE, prev)) {
+        let gate_hit = !is_test && (matches_any(GATE, &f.filename) || matches_any(GATE, prev));
+        if gate_hit {
             if !relax_gate {
                 return no(format!("{} is a merge-gate path", f.filename));
             }
@@ -893,6 +928,33 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
             continue;
         }
+        // A removal is no byte-copy of anything: it is admitted on being
+        // exactly the retirement the installer makes (#16535).
+        if strict && kind == Kind::Loom && f.status == "removed" {
+            if f.previous_filename.is_some() {
+                return no(format!("{} is renamed", f.filename));
+            }
+            // A gate cannot vouch for its own deletion (#12945).
+            if gate_hit {
+                return no(format!("{} is a removed merge-gate path", f.filename));
+            }
+            let targets = match &retired {
+                Some(targets) => targets,
+                None => {
+                    let raw = match src.upstream_text(kind, RETIRED_LIST, &tag) {
+                        Ok(Some(raw)) => raw,
+                        Ok(None) => return no(format!("{RETIRED_LIST} is absent at {tag}")),
+                        Err(e) => return no(format!("{RETIRED_LIST} unreadable at {tag}: {e}")),
+                    };
+                    retired.insert(retired_targets(&raw).collect())
+                }
+            };
+            if let Err(why) = retired_removal(src, f, targets, &tag, &pr.base_sha) {
+                return no(why);
+            }
+            retired_removed.push(f.filename.clone());
+            continue;
+        }
         if f.status != "added" && f.status != "modified" {
             return no(format!("{} is {}", f.filename, f.status));
         }
@@ -917,7 +979,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             Err(why) => return no(why),
         }
     }
-    if record.is_empty()
+    if (record.is_empty() && retired_removed.is_empty())
         || !files.iter().any(|f| {
             let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
             matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)
@@ -942,8 +1004,55 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             record,
             gate_paths_included,
             meta_admitted,
+            retired_removed,
         },
         _ => no("head moved while reading"),
+    }
+}
+
+/// The strict Loom proof's admission of one removal (#16535): it must be
+/// exactly what `resync-installed.sh`'s `remove_retired_files` does, so it
+/// is the installer's work and not a hand deletion. `targets` are the exact
+/// destinations resolved from [`RETIRED_LIST`] at the tag. The proof requires:
+/// - the list names the path (`commands/loom/<f>` for
+///   `.claude/commands/loom/<f>`, the form the installer reports in);
+/// - the path is a mapped payload path whose `defaults/` counterpart is gone
+///   at the tag — the installer deletes no path it cannot have shipped;
+/// - the PR base held a regular file there ([`REGULAR`]): the installer
+///   skips a symlink (`-L`), keeping a consumer's link, and removes nothing
+///   that is absent or of any other mode.
+///
+/// A pin is checked before this and a merge-gate path never reaches it.
+fn retired_removal(
+    src: &dyn Source,
+    f: &File,
+    targets: &BTreeSet<String>,
+    tag: &str,
+    base: &str,
+) -> Result<(), String> {
+    let Some(up) = Kind::Loom.upstream_path(&f.filename) else {
+        return Err(format!("{} is removed but is not a mapped payload path", f.filename));
+    };
+    if !targets.contains(&f.filename) {
+        return Err(format!("{} is removed but not named in {RETIRED_LIST} at {tag}", f.filename));
+    }
+    if src
+        .upstream_exists(Kind::Loom, &up, tag)
+        .map_err(|e| format!("{up} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {up} still exists at {tag}", f.filename));
+    }
+    if base.is_empty() {
+        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+    }
+    match src.repo_mode(&f.filename, base) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => Ok(()),
+        Ok(Some(mode)) => Err(format!(
+            "{} is removed but the PR base has mode {mode}, not a regular file",
+            f.filename
+        )),
+        Ok(None) => Err(format!("{} is removed but absent at the PR base", f.filename)),
+        Err(e) => Err(format!("{} unreadable at the PR base: {e}", f.filename)),
     }
 }
 
@@ -1002,11 +1111,28 @@ pub trait Landing {
     fn merge(&self, number: u32, head: &str) -> Result<(), String>;
 }
 
+/// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
+/// the record comment's exception clause reads.
+fn backticked(paths: &[&str]) -> String {
+    match paths {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [a, b] => format!("`{a}` and `{b}`"),
+        [init @ .., last] => format!(
+            "{} and `{last}`",
+            init.iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// The waiver record posted as the merge comment. Each file the proof
-/// admitted without a blob compare — `.claude/settings.json` when it is in
-/// the record, the install metadata when `meta_admitted` names its kind — is
-/// excepted from the byte-identical claim, and one sentence says what vouched
-/// for it instead.
+/// admitted without a blob compare — the settings and co-owned files in
+/// the record, the install metadata when `meta_admitted` names its kind, and
+/// every removal in `retired_removed` — is excepted from the byte-identical
+/// claim, and one sentence says what vouched for it instead.
 #[must_use]
 pub fn record_comment(
     tag: &str,
@@ -1014,17 +1140,18 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
     meta_admitted: Option<Kind>,
+    retired_removed: &[String],
 ) -> String {
     // The paths proved on their diff, not by blob compare (#16202, #16325):
     // each present one is carved out of the byte-identical claim and named
     // with how it was proved.
-    let mut proofs: Vec<(&str, String)> = [
+    let (mut except, mut proved): (Vec<&str>, Vec<String>) = [
         (
             SETTINGS,
             format!(
                 "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
                  installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-                 and comparing the head with it as JSON, not by blob compare. "
+                 and comparing the head with it as JSON, not by blob compare."
             ),
         ),
         (
@@ -1033,46 +1160,71 @@ pub fn record_comment(
                 "`{LABELS}` is co-owned with the repo: it was proved by recomputing the \
                  resync's rewrite of the base (only the block between the managed markers \
                  replaced, with the tag's block) and comparing the head with it, not by blob \
-                 compare. "
+                 compare."
             ),
         ),
         (
             GITIGNORE,
             format!(
                 "`{GITIGNORE}` is co-owned with the repo: it was proved by checking the head is \
-                 the base with only Loom's own ignore patterns added, not by blob compare. "
+                 the base with only Loom's own ignore patterns added, not by blob compare."
             ),
         ),
     ]
     .into_iter()
     .filter(|(path, _)| record.iter().any(|(p, _)| p == path))
-    .collect();
+    .unzip();
     if let Some(kind) = meta_admitted {
         let (path, key) = (kind.meta_path(), kind.meta_key());
-        proofs.push((
-            path,
-            format!(
-                "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
-                 equalling the title's version, not by blob compare. "
-            ),
+        except.push(path);
+        proved.push(format!(
+            "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
+             equalling the title's version, not by blob compare."
         ));
     }
-    let names: Vec<String> = proofs.iter().map(|(path, _)| format!("`{path}`")).collect();
-    let scope = match names.as_slice() {
-        [] => String::new(),
-        [one] => format!("except {one} "),
-        [init @ .., last] => format!("except {} and {last} ", init.join(", ")),
-    };
-    let wiring: String = proofs.iter().map(|(_, how)| how.as_str()).collect();
-    format!(
+    if !retired_removed.is_empty() {
+        let names: Vec<&str> = retired_removed.iter().map(String::as_str).collect();
+        except.extend(names.iter().copied());
+        proved.push(if retired_removed.len() == 1 {
+            format!(
+                "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it has \
+                 no `defaults/` counterpart there, and the PR base held a regular file at that \
+                 path, so it is exactly what `resync-installed.sh` removes.",
+                backticked(&names)
+            )
+        } else {
+            format!(
+                "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, none \
+                 has a `defaults/` counterpart there, and the PR base held a regular file at \
+                 each path, so each is exactly what `resync-installed.sh` removes.",
+                backticked(&names)
+            )
+        });
+    }
+    let heading = format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
-         (gate_paths_included={gate_paths_included}, files={}).\n\n\
+         (gate_paths_included={gate_paths_included}, files={}).",
+        record.len()
+    );
+    if record.is_empty() {
+        return format!(
+            "{heading}\n\n{} Checks are green on this head. The daemon merges this resync PR \
+             through `merge-pr.sh`.\n",
+            proved.join(" ")
+        );
+    }
+    let (scope, wiring) = if except.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (format!("except {} ", backticked(&except)), format!("{} ", proved.join(" ")))
+    };
+    format!(
+        "{heading}\n\n\
          Every changed file {scope}is byte-identical to its `defaults/` counterpart at the tag \
          (blob SHA), and checks are green on this head. {wiring}The daemon merges this resync PR \
          itself through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of \
          a tag.\n\n\
          ```\n{}```\n",
-        record.len(),
         Verdict::record_lines(record)
     )
 }
@@ -1081,14 +1233,15 @@ pub fn record_comment(
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, record, gate, meta_admitted) = match prove(src, number, true) {
+    let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
         Verdict::Eligible {
             tag,
             head,
             record,
             gate_paths_included,
             meta_admitted,
-        } => (tag, head, record, gate_paths_included, meta_admitted),
+            retired_removed,
+        } => (tag, head, record, gate_paths_included, meta_admitted, retired_removed),
         Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
     };
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
@@ -1109,8 +1262,10 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
         Ok(()) => {
             // Record only a merge that happened: a refusal retried every pass
             // must not accumulate "the daemon merges this" comments.
-            let _ =
-                landing.comment(number, &record_comment(&tag, &head, &record, gate, meta_admitted));
+            let _ = landing.comment(
+                number,
+                &record_comment(&tag, &head, &record, gate, meta_admitted, &retired_removed),
+            );
             let files = record.len();
             // The status line (and the caller's log line) carry the telemetry.
             let landed = format!(
@@ -1119,7 +1274,8 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             );
             log::info!(
                 "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
-                 gate_paths_included={gate} daemon={}",
+                 gate_paths_included={gate} retired_removed={} daemon={}",
+                retired_removed.len(),
                 env!("CARGO_PKG_VERSION")
             );
             Waived::Landed(landed)

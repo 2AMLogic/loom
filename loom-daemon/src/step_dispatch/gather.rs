@@ -49,6 +49,11 @@
 //!   [`super::input_fingerprint::InputFingerprint`] its captain claim sends;
 //!   anything missing or stale sends none, and the captain decides by time.
 //!
+//! - **the Champion ladder's head scope** (#16798, [`ladder_due`]): no
+//!   read of its own. A PR's rung, parsed from the
+//!   body the listing carries, is compared with the head the open-PR listing
+//!   already gave; one written at another head does not hold the PR.
+//!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
 //! step the forge did not vouch for.
@@ -118,6 +123,8 @@ pub struct Gathered {
     pub inputs: Vec<DrawInput>,
     /// The Champion re-evaluation ladder's due times, from the bodies.
     pub ladder: Vec<(u32, StepRole, DateTime<Utc>)>,
+    /// Each PR's current head, as the open-PR listing gave it.
+    pub heads: HashMap<u32, String>,
     /// The same ladder records' rung and raw `next`, by item number (#12918).
     pub reevals: HashMap<u32, super::reeval_ladder::Reeval>,
     /// Creation times by number.
@@ -394,21 +401,47 @@ pub fn draw_inputs(
         .collect()
 }
 
+/// The one ladder record a row's body carries for its own step (#11900): a
+/// curated issue's for a promote step, a PR's for a merge step, the latest
+/// due among the applicable markers. When none applies, keep the latest
+/// off-head marker so the draw can explain the lift.
+#[must_use]
+fn row_ladder(
+    row: &RestIssue,
+    now: DateTime<Utc>,
+    head: Option<&str>,
+) -> Option<super::reeval_ladder::Reeval> {
+    let role = if row.is_pull_request {
+        StepRole::ChampionMerge
+    } else {
+        StepRole::ChampionPromote
+    };
+    super::reeval_ladder::parse(row.body.as_deref()?)
+        .into_iter()
+        .filter(|e| e.step == role)
+        .max_by_key(|e| (e.binds_at(head), e.due_at(now)))
+}
+
 /// The Champion re-evaluation ladder's due times in the rows' bodies: a
 /// curated issue's for a promote step, a PR's for a merge step (#11900).
 /// Read at `now`: a marker written under the pre-#12513 ladder is due `now`
-/// ([`super::reeval_ladder::Reeval::due_at`]).
+/// ([`super::reeval_ladder::Reeval::due_at`]). `heads` is each PR's current
+/// head: a PR's rung that was written against another head does not hold it
+/// and has no entry here (#16798).
 #[must_use]
-pub fn ladder_due(rows: &[RestIssue], now: DateTime<Utc>) -> Vec<(u32, StepRole, DateTime<Utc>)> {
+pub fn ladder_due(
+    rows: &[RestIssue],
+    now: DateTime<Utc>,
+    heads: &HashMap<u32, String>,
+) -> Vec<(u32, StepRole, DateTime<Utc>)> {
     rows.iter()
         .filter_map(|r| {
-            let role = if r.is_pull_request {
-                StepRole::ChampionMerge
-            } else {
-                StepRole::ChampionPromote
-            };
-            let due = super::reeval_ladder::due(r.body.as_deref()?, role, now)?;
-            Some((r.number, role, due))
+            let head = heads.get(&r.number).map(String::as_str);
+            let record = row_ladder(r, now, head)?;
+            if !record.binds_at(head) {
+                return None;
+            }
+            Some((r.number, record.step, record.due_at(now)))
         })
         .collect()
 }
@@ -421,19 +454,12 @@ pub fn ladder_due(rows: &[RestIssue], now: DateTime<Utc>) -> Vec<(u32, StepRole,
 pub fn ladder_state(
     rows: &[RestIssue],
     now: DateTime<Utc>,
+    heads: &HashMap<u32, String>,
 ) -> HashMap<u32, super::reeval_ladder::Reeval> {
     rows.iter()
         .filter_map(|r| {
-            let role = if r.is_pull_request {
-                StepRole::ChampionMerge
-            } else {
-                StepRole::ChampionPromote
-            };
-            let record = super::reeval_ladder::parse(r.body.as_deref()?)
-                .into_iter()
-                .filter(|e| e.step == role)
-                .max_by_key(|e| e.due_at(now))?;
-            Some((r.number, record))
+            row_ladder(r, now, heads.get(&r.number).map(String::as_str))
+                .map(|record| (r.number, record))
         })
         .collect()
 }
@@ -1120,6 +1146,8 @@ pub struct Listed {
     pulls_complete: bool,
     stale_listing: bool,
     parked: Option<super::review_lane_park::Cause>,
+    /// Each PR's current head, from the open-PR listing.
+    heads: HashMap<u32, String>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -1443,6 +1471,7 @@ pub fn list(
         pulls_complete,
         stale_listing,
         parked,
+        heads,
     }))
 }
 
@@ -1464,6 +1493,7 @@ pub fn finish(
         pulls_complete,
         stale_listing,
         parked,
+        heads,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1474,8 +1504,9 @@ pub fn finish(
     }
     Gathered {
         queue_mode,
-        ladder: ladder_due(&rows, now),
-        reevals: ladder_state(&rows, now),
+        ladder: ladder_due(&rows, now, &heads),
+        reevals: ladder_state(&rows, now, &heads),
+        heads,
         created_at: rows
             .iter()
             .filter_map(|r| r.created_at.clone().map(|c| (r.number, c)))

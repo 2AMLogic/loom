@@ -150,7 +150,7 @@ impl ForgeAction {
             Self::OperatorHolds(_) => false,
             // #16709: new, read-only; served by `loom-daemon` only until a
             // consumer (#16712) needs it on the tools path.
-            Self::VerdictProof { .. } => false,
+            Self::VerdictProof { .. } | Self::DcoGate(_) => false,
             Self::Issue { .. }
             | Self::Pr { .. }
             | Self::Auth { .. }
@@ -237,6 +237,7 @@ impl ForgeAction {
             Self::PrCongestion { .. } => "pr-congestion",
             Self::PrStack(_) => "pr-stack",
             Self::JournalCiRefusal { .. } => "journal-ci-refusal",
+            Self::DcoGate(_) => "dco-gate",
             Self::WaitChecks { .. } => "wait-checks",
             Self::Rerun { .. } => "rerun",
             Self::CheckClaim { .. } => "check-claim",

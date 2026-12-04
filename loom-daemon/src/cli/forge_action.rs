@@ -265,6 +265,9 @@ pub(crate) enum ForgeAction {
     #[command(name = "pr-stack")]
     PrStack(crate::forge_pr_stack::Args),
 
+    /// Decide the DCO handoff from required GitHub checks, or continue on Gitea.
+    DcoGate(super::dco_gate::Args),
+
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
     /// (#13274) — journal a Judge approval refused by the exact-head CI gate
     /// so the step's `pass.verdict` carries it. Best-effort: always exits 0,
@@ -1527,6 +1530,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             }
             return Ok(());
         }
+        ForgeAction::DcoGate(args) => return args.run(),
         ForgeAction::WaitChecks {
             selector,
             repo,

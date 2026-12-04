@@ -96,6 +96,7 @@ impl TwoOwners {
              printf '%s|%s\\n' \"$GH_CONFIG_DIR\" \"$*\" >> '{log}'\n\
              if [ \"$GH_CONFIG_DIR\" = '{b}' ]; then\n\
                case \"$*\" in\n\
+                 'api repos/{repo}-read-only --jq'*) echo '{{\"pull\":true}}'; exit 0;;\n\
                  *installation/repositories*) printf '%s\\n' {listing}; exit 0;;\n\
                  'api repos/{repo} --jq'*) echo '{{}}'; exit 0;;\n\
                  'api repos/{repo}/issues/7') echo '{{\"body\":\"held\",\"labels\":[]}}'; exit 0;;\n\
@@ -229,6 +230,9 @@ impl Drop for TwoOwners {
     }
 }
 
+/// The head Champion evaluated for PR 7.
+const LADDER_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
+
 /// The fleet case end to end: the Champion ladder marker written through the
 /// daemon's `GhForge` from B's checkout. The gate probes B's writer and
 /// admits the write, and the PATCH itself runs under B's writer. A's writer
@@ -252,10 +256,21 @@ fn the_ladder_write_on_a_cross_owner_repo_runs_and_is_vetted_under_the_item_owne
         let h = TwoOwners::new(register_root, true);
         let mut forge = GhForge::new(h.root_b.clone(), Some(h.repo_b.clone()))
             .with_call_site("step_ledger.reeval_ladder");
-        let rec = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now());
+        let rec = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
+        assert_eq!(rec.unwrap().head.as_deref(), Some(LADDER_HEAD));
 
         let calls = h.calls();
+        assert!(
+            !calls.iter().any(|(_, a)| a.contains("/pulls/7")),
+            "settlement must not read a newer head"
+        );
         let b = TwoOwners::dir(&h.b_cfg);
         let patches: Vec<_> = calls.iter().filter(|(_, a)| a.contains("PATCH")).collect();
         assert_eq!(patches.len(), 1, "{calls:?}");
@@ -297,7 +312,13 @@ fn the_refusal_ledger_write_targets_the_item_repo_and_runs_under_the_owners_writ
             crate::sweep_registry::SweepRegistryConfig::new(h.root_b.clone()),
         );
         let mut forge = crate::step_dispatch::step_end::refusal_forge(&reg, &h.root_b);
-        let rec = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now());
+        let rec = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
 
         let calls = h.calls();
@@ -329,6 +350,105 @@ fn may_write_from_probes_the_credential_the_write_carries_body() {
     let (d, dir) = may_write_decision(&h.root_b, None, &default_gh());
     assert_eq!(d.verdict, Verdict::Allow(h.repo_b.clone()));
     assert_eq!(dir.as_deref(), Some(h.b_cfg.as_path()));
+}
+
+/// Re-registering a checkout can change its repository without changing its writer.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo() {
+    first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body();
+}
+
+#[serial_test::serial]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body() {
+    use crate::workspace_registry::WorkspaceRegistry;
+
+    let h = TwoOwners::new(true, true);
+    // Exercise the registered-workspace path through is_managed as well.
+    std::fs::remove_dir(h.root_b.join(".loom")).unwrap();
+    let mut registry = WorkspaceRegistry::default();
+    let set_origin = |repo: &str| {
+        git(
+            &h.root_b,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("https://github.com/{repo}.git"),
+            ],
+        );
+    };
+    let other = h.checkout("other", "observer/other", false);
+    let read_only = format!("{}-read-only", h.repo_b);
+    set_origin(&read_only);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(is_managed(&other, Some("observer/other"), &read_only));
+    assert!(!gate_root(&h.root_b, "dispatch"));
+
+    assert!(registry.remove(&h.root_b));
+    registry.save_default().unwrap();
+    set_origin(&h.repo_b);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(gate_root(&h.root_b, "dispatch"));
+    assert!(!is_managed(&other, Some("observer/other"), &read_only));
+    assert!(is_managed(&other, Some("observer/other"), &h.repo_b));
+
+    let probes: Vec<_> = h
+        .calls()
+        .into_iter()
+        .filter(|(_, args)| args.starts_with("api repos/"))
+        .collect();
+    let b = TwoOwners::dir(&h.b_cfg);
+    assert_eq!(
+        probes,
+        vec![
+            (b.clone(), format!("api repos/{read_only} --jq .permissions // {{}}")),
+            (b, format!("api repos/{} --jq .permissions // {{}}", h.repo_b)),
+        ]
+    );
+}
+
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn dispatch_and_membership_share_remote_reads() {
+    dispatch_and_membership_share_remote_reads_body();
+}
+
+#[serial_test::serial]
+fn dispatch_and_membership_share_remote_reads_body() {
+    let h = TwoOwners::new(true, true);
+    let root = h.root_b.canonicalize().unwrap();
+    h.register_at_runtime(&root, true);
+    let other = h.checkout("other", "observer/other", false);
+
+    target::REMOTE_READS.set(0);
+    for _ in 0..4 {
+        assert!(gate_root(&root, "dispatch"));
+        assert!(is_managed(&other, Some("observer/other"), &h.repo_b));
+    }
+    assert_eq!(target::REMOTE_READS.get(), 1, "one read across both callers");
+
+    // Membership refreshes the changed config before dispatch observes it.
+    let read_only = format!("{}-read-only", h.repo_b);
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://github.com/{read_only}.git"),
+        ],
+    );
+    assert!(is_managed(&other, Some("observer/other"), &read_only));
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 2, "one read for the changed config");
+
+    // Switching to the process credential is a real dispatch writer change.
+    crate::credential_preflight::clear_owner_root_registry();
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 3, "one read for the changed writer");
 }
 
 /// Nothing registered (a CLI process, a single-owner host): the gate keeps
@@ -369,8 +489,14 @@ fn a_refused_ladder_write_exports_a_record_with_both_owners_body() {
     let ((), captured) = crate::observability::ops::capture::capture(|| {
         let mut forge = GhForge::new(h.root_b.clone(), Some(h.repo_b.clone()))
             .with_call_site("step_ledger.reeval_ladder");
-        let err = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now())
-            .unwrap_err();
+        let err = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        )
+        .unwrap_err();
         assert!(err.error.contains("refusing the write (#9548)"), "{}", err.error);
     });
     let records: Vec<_> = captured
