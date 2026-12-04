@@ -227,9 +227,16 @@ fn not_in_installation_hint(nwo: &str) -> String {
     )
 }
 
+enum RemoteLookup<'a> {
+    /// Membership can reuse remotes for any dispatch writer.
+    Membership,
+    /// None means dispatch is using the process credential.
+    Dispatch(Option<&'a Path>),
+}
+
 /// Reuse remotes across dispatch ticks while the checkout and its Git config
 /// are current. Re-registering the same path can keep the same owner and writer.
-fn remotes_cached(root: &Path, writer: Option<&Path>) -> Vec<target::Remote> {
+fn remotes_cached(root: &Path, lookup: RemoteLookup<'_>) -> Vec<target::Remote> {
     use crate::git_utils::checkout_facts::ConfigWatch;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -245,7 +252,9 @@ fn remotes_cached(root: &Path, writer: Option<&Path>) -> Vec<target::Remote> {
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = cache.lock().ok().and_then(|m| m.get(root).cloned());
     let config = if let Some(entry) = cached.filter(|e| e.config.still_valid(root)) {
-        if entry.writer.as_deref() == writer && entry.read_at.elapsed() < Duration::from_secs(60) {
+        let writer_changed =
+            matches!(lookup, RemoteLookup::Dispatch(writer) if writer != entry.writer.as_deref());
+        if !writer_changed && entry.read_at.elapsed() < Duration::from_secs(60) {
             return entry.remotes.clone();
         }
         // The writer or TTL changed, but the same config files still apply.
@@ -255,12 +264,16 @@ fn remotes_cached(root: &Path, writer: Option<&Path>) -> Vec<target::Remote> {
     };
     let remotes = target::read_remotes(root);
     if let (Some(config), Ok(mut map)) = (config, cache.lock()) {
+        let writer = match lookup {
+            RemoteLookup::Dispatch(writer) => writer.map(Path::to_path_buf),
+            RemoteLookup::Membership => map.get(root).and_then(|entry| entry.writer.clone()),
+        };
         map.insert(
             root.to_owned(),
             Arc::new(Entry {
                 remotes: remotes.clone(),
                 config,
-                writer: writer.map(Path::to_path_buf),
+                writer,
                 read_at: Instant::now(),
             }),
         );
@@ -282,7 +295,7 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
                 checkout_origin.is_some_and(|origin| eq(origin, repo))
             } else {
                 // Membership only needs the other checkout's remotes.
-                target::origin_nwo(&remotes_cached(root, None))
+                target::origin_nwo(&remotes_cached(root, RemoteLookup::Membership))
                     .is_some_and(|origin| eq(&origin, repo))
             }
         })
@@ -586,7 +599,10 @@ fn root_remotes_and_probe(
     gh: &Path,
 ) -> (Vec<target::Remote>, Box<dyn PermissionProbe>) {
     let writer = crate::credential_preflight::gh_config_dir_for_root(root);
-    (remotes_cached(root, writer.as_deref()), probe_for(root, writer, gh))
+    (
+        remotes_cached(root, RemoteLookup::Dispatch(writer.as_deref())),
+        probe_for(root, writer, gh),
+    )
 }
 
 /// May the daemon's per-workspace passes write from `root`? The target is

@@ -390,6 +390,47 @@ fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body() {
     );
 }
 
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn dispatch_and_membership_share_remote_reads() {
+    dispatch_and_membership_share_remote_reads_body();
+}
+
+#[serial_test::serial]
+fn dispatch_and_membership_share_remote_reads_body() {
+    let h = TwoOwners::new(true, true);
+    let root = h.root_b.canonicalize().unwrap();
+    h.register_at_runtime(&root, true);
+    let other = h.checkout("other", "observer/other", false);
+
+    target::REMOTE_READS.set(0);
+    for _ in 0..4 {
+        assert!(gate_root(&root, "dispatch"));
+        assert!(is_managed(&other, Some("observer/other"), &h.repo_b));
+    }
+    assert_eq!(target::REMOTE_READS.get(), 1, "one read across both callers");
+
+    // Membership refreshes the changed config before dispatch observes it.
+    let read_only = format!("{}-read-only", h.repo_b);
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://github.com/{read_only}.git"),
+        ],
+    );
+    assert!(is_managed(&other, Some("observer/other"), &read_only));
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 2, "one read for the changed config");
+
+    // Switching to the process credential is a real dispatch writer change.
+    crate::credential_preflight::clear_owner_root_registry();
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 3, "one read for the changed writer");
+}
+
 /// Nothing registered (a CLI process, a single-owner host): the gate keeps
 /// probing this process's own credential, as before.
 #[test]
