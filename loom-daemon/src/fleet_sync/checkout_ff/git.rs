@@ -136,6 +136,17 @@ pub(super) fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A read through the fleet runner, keeping the status and raw stdout for callers
+/// that distinguish a missing remote from a failed read.
+pub(crate) fn read_output_as(
+    site: &'static str,
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    run_as(site, root, &[], args, timeout, None)
+}
+
 /// [`run`], requiring exit 0. Returns trimmed stdout.
 pub(crate) fn ok(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     ok_as("checkout_ff", root, args, timeout)
@@ -150,7 +161,7 @@ pub(crate) fn ok_as(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
-    let out = run_as(site, root, &[], args, timeout, None)?;
+    let out = read_output_as(site, root, args, timeout)?;
     if out.status.success() {
         Ok(stdout(&out))
     } else {

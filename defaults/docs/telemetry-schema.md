@@ -991,6 +991,34 @@ same key and the same rules, so step duration and load can be read by size:
   an API-key pool account (see [Pool seat](#pool-seat-15291-15418)). Absent,
   never empty, for an environment credential, a gateway route, a subscription
   seat, or when the attempt's run spans disagree on the label.
+- **The Judge spawn gate's answer** (#16728). Every
+  `loom.dispatch.step` of a Judge step that reached the gate — spawned or
+  refused, by the gate or after it — carries `loom.step.ci_state` (the
+  no-verdict backstop's reading of the head: `young`, `stuck` or `settled`,
+  or `unread` when no CI page answered), `loom.step.ci_settled_red`
+  (**`true`** when a completed failure a Judge can read mid-run lifted the
+  hold, #15946, which is how a young head is admitted),
+  `loom.step.ci_check_runs` and `loom.step.ci_statuses` (the rows read, each
+  page counted once), `loom.step.ci_pending_rows` (rows among them not yet
+  concluded), `loom.step.ci_cache_hit` (**`true`** when the answer came from
+  the 60 s per-head cache, which then carries the state and counts of the
+  read that filled it), and `loom.step.ci_head_sha` — the head the gate read,
+  absent when the PR page did not resolve one. With no forge target the gate
+  reads nothing: `unread`, no head. A Judge step refused before the gate (the
+  captain, the launch admission, a credential pool) carries none of the keys,
+  and no other role carries them. The gate's own refusal stays
+  `loom.dispatch.reason=ci_pending`. A `young` reading with zero pending rows
+  can mean a required context has yet to register on the head. The same
+  6 h hold applies as for young pending CI (#16721).
+
+  To find Judge sessions that launched and later reported pending CI, select
+  `loom.sweep` closes with `loom.role=judge` and `loom.step.outcome.reason=ci_pending`.
+  Match each close to the `loom.dispatch.step` span with the same `loom.repo`
+  and `loom.sweep_id` and `loom.dispatch.admission_result=spawned`. Inspect
+  the recorded head SHA, CI state, cache-hit and settled-red flags, and the
+  check-run, status and pending row counts on that span. For example,
+  `loom.step.ci_state=settled` with `loom.step.ci_cache_hit=true` shows that
+  the gate reused a settled reading before the Judge reported pending CI.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
@@ -2813,7 +2841,7 @@ roll it reported; no record carries it any more.)
 |---|---|---|
 | `tick_id` | string | derived, never random: `derived_hex(["loom.auto_update.tick", host_id, tick start], 32)` |
 | `started_at` | RFC3339 | the tick's start |
-| `decision` | string | `skip` (nothing to roll onto; since #10885 this includes a fleet host at or above its floor, or whose floor is not known, whatever newer release exists), `defer` (a target is tracked, but a gate held it: settle window, backoff, terminal failure, in-flight sweeps, or the failed-roll guard holding a target whose last roll did not take, #10880), `stale_repo` (a WARN-level "nothing to roll onto": the artifact resolved from a repo other than the one this binary was built from, #8513, or a below-floor host with no release resolved, #11029/#14224 — tell the two apart with `floor_not_rolling` = `no_release`, set only for the below-floor cause, or the `reason` text), `fetch`, `rebuild`, `drain_wait` (a roll or drain is already armed), `config_restart` (restart-required config changed since boot; the tick armed a same-binary restart for it, #12425), `panic` (the tick panicked; the loop keeps running) |
+| `decision` | string | `skip` (nothing to roll onto; since #10885 this includes a fleet host at or above its floor, or whose floor is not known, whatever newer release exists), `defer` (a target is tracked, but a gate held it: settle window, backoff, terminal failure, in-flight sweeps, or the failed-roll guard holding a target whose last roll did not take, #10880), `stale_repo` (a WARN-level "nothing to roll onto": the artifact resolved from a repo other than the one this binary was built from, #8513, or a below-floor host with no release resolved, #11029/#14224 — tell the two apart with `floor_not_rolling` = `no_release`, set only for the below-floor cause, or the `reason` text), `fetch`, `rebuild`, `drain_wait` (a roll or drain is already armed), `config_restart` (restart-required config changed since boot; the tick armed a same-binary restart for it, #12425), `rss_restart` (daemon RSS exceeded its threshold and a supervised restart was requested), `panic` (the tick panicked; the loop keeps running) |
 | `reason` | string | the tick's note, the same text as `last tick:` in `loom-daemon status` |
 | `outcome` | string? | `success` / `retryable` / `terminal`, for `fetch` and `rebuild` |
 | `roll_armed` | bool | the fetch or rebuild succeeded and its pause-and-roll started (#10831) |
@@ -2826,7 +2854,7 @@ roll it reported; no record carries it any more.)
 | `floor_not_rolling` | string? | #11042: why a host below its fleet floor did not roll this tick; absent while the host is at or above the floor, has no fleet store, or is rolling to the floor. One of `unsatisfiable` (no published release meets the floor — the #10712 stall), `no_release` (no release resolved this tick, or its version cannot be compared), `unsupervised` (no launchd/systemd supervisor would relaunch the daemon, so the roll cannot start; the release is fetched once per target, then not again), `backoff` (the last fetch for this target failed; the loop is backing off), `terminal` (the last fetch for this target failed terminally) or `roll_refused` (the release is installed but the pause-and-roll refused to start for another reason — a live pause manifest, a roll-attempt backoff, no state directory; the daemon log names it) |
 | `roll_held` | object? | #10880: a release roll this tick left held, raised on every such tick: `{floor?, running, target, cause, attempts, last_failure?, next_retry?}`. `cause` is `failed_roll` (an armed roll did not take; the failed-roll guard holds it), `fetch_backoff` (three or more consecutive fetch failures) or `fetch_terminal`. `floor` is set when the host is below its fleet floor. `next_retry` is absent only for a terminal failure on a target that is not the floor's |
 | `host_state` | string? | #12420: the host's update state at the end of the tick — `H0` current, `H1` settling, `H2` fetching, `H3` staged, `H4` pausing, `H5` verifying, `H7` stalled or `unknown` (there is no `H6`; the states are the ones `status`'s `Host update:` line reports, defined in [`daemon-reference.md`](daemon-reference.md)). Absent from a record written before the projection. Body-only |
-| `target_source` | string? | #12420: who would choose the roll target — `floor`, `repo-ahead`, `autoUpdate` or `none`; `config_restart` (#12425) on a tick that armed a same-binary restart for restart-required config. Exported as `loom.auto_update.target_source` |
+| `target_source` | string? | #12420: who would choose the roll target — `floor`, `repo-ahead`, `autoUpdate` or `none`; `config_restart` (#12425) on a tick that armed a same-binary restart for restart-required config, or `rss_restart` for the configured RSS threshold. Exported as `loom.auto_update.target_source` |
 | `config_restart_paths` | integer? | #12425: how many restart-required paths asked for the restart. A count, never the paths. Exported as `loom.auto_update.config_restart_paths` |
 | `consecutive_failures` | integer | retryable failures for the tracked target |
 | `duration_ms` | integer | wall time of the tick |
@@ -4847,7 +4875,8 @@ telemetry journal shares.
 
 The write is best-effort like its siblings: a failure is logged and swallowed,
 and can never change whether a role keeps ticking. The emit runs inside the
-tick's existing blocking task, costs one local `git remote get-url origin`, the
+tick's existing blocking task, costs one local `git remote get-url origin`
+(cached per checkout since #16638: none once the root is warm), the
 1h-TTL-memoized visibility probe (a conditional read, #10512), and a single pass over the tick's own
 transcripts (folding token usage and forge actions together rather than reading
 each file twice).

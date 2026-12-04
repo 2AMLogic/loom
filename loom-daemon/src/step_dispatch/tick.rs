@@ -455,6 +455,17 @@ pub struct StepTick {
     pub draws_unspawned: usize,
 }
 
+/// The inputs a step on `item` sends the captain (#16722): its kind (the
+/// step's wire name) and the fingerprint its gather computed, or `None` when
+/// the kind is not compared by input or the gather set none. Pure.
+#[must_use]
+pub fn step_inputs(
+    step: crate::work_finder::step_item::Step,
+    item: &crate::work_finder::step_item::Item,
+) -> Option<crate::fleet_dispatch::table::Inputs> {
+    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), item.inputs.as_ref())
+}
+
 /// The queue disposition a pass reason reads as.
 #[must_use]
 pub fn disposition_of(reason: &str) -> Qd {
@@ -480,10 +491,15 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // #16709: an independent second review refused because this draw
+        // admitted a runtime the first approval already used
+        // (`runtime_excluded`) waits for another runtime or host, like
+        // `runtime_rejected`; it is not a dispatch error.
         "pool_exhausted"
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
+        | "runtime_excluded"
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
@@ -887,6 +903,13 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            inputs: step_inputs(c.step, &c.item),
+            exclude_runtimes: c
+                .item
+                .second_review
+                .as_ref()
+                .map(|r| r.exclude_runtimes.clone())
+                .unwrap_or_default(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1055,6 +1078,13 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        inputs: step_inputs(picked.step, &picked.item),
+                        exclude_runtimes: picked
+                            .item
+                            .second_review
+                            .as_ref()
+                            .map(|r| r.exclude_runtimes.clone())
+                            .unwrap_or_default(),
                     },
                     key,
                 });

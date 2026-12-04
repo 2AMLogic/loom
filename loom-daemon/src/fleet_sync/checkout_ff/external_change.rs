@@ -308,7 +308,8 @@ fn discarded(root: &Path, from: &str) -> Option<DiscardedCommits> {
 /// slashes and repeated `.git` suffixes, which the checkout pass must keep
 /// accepting — then the one shared parser (issue #15372).
 pub(super) fn repo_slug(root: &Path) -> Option<String> {
-    let url = git(root, &["remote", "get-url", "origin"])?;
+    let url =
+        crate::git_utils::checkout_facts::checkout_origin_url("external_change", root, TIMEOUT)?;
     let url = url.trim_end_matches('/').trim_end_matches(".git");
     crate::forge_cmd::parse_nwo_from_remote_url(url)
 }
