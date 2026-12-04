@@ -378,8 +378,13 @@ done
 
 # Compound test operands cannot change the shell cwd. Exercise each reader of
 # the command-word classifier using its normal hook entry point.
+compound_test='[[ -n "$mode" && "$mode" == build ]]'
 for condition in \
-    'mode=build; [[ -n "$mode" && "$mode" == build ]]' \
+    "printf '%s\n' ready; mode=build; $compound_test" \
+    'mode=$(printf build); '"$compound_test" \
+    'printf "%s\n" "$message"; mode="$(printf build)"; '"$compound_test" \
+    "$multiline_echo; mode=build; $compound_test" \
+    "mode=build; $compound_test" \
     'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
     'count=1; (( 1 && $count ))' \
     'count=1; (( ($count + 1) && ($count || 0) ))' \
@@ -391,6 +396,9 @@ for condition in \
     LOOM_FORCE_SCOPE=protected assert_allow_env "own-branch push after $condition" \
         "$PEER_PIN" "$condition && git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
 done
+assert_deny_reason_matches_env "logging and a compound test preserve an earlier unknown cwd" \
+    "$PEER_PIN" '$cmd /tmp; printf "%s\n" ready; mode=build; '"$compound_test && printf ok > notes.txt" \
+    'repo#600' "$PEER_WT1"
 assert_deny_env "a cd after the closing test delimiter changes the write directory" \
     "$PEER_PIN" "count=1; (( 1 && \$count )) && cd $PEER_REPO && printf ok > notes.txt" "$PEER_WT1"
 assert_allow_env "a cd after the closing test delimiter can restore the worktree" \

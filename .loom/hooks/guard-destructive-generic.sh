@@ -2767,15 +2767,44 @@ function skip_assign_words(s,   n, i, c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, 
         if (i > n) return n + 1
     }
 }
+# A complete preceding command can contain quoted arguments, escaped bytes,
+# and a simple $(command args). Match the whole segment so a partial escape,
+# quote or substitution at a qsplit boundary cannot establish the next one.
+# This only proves where to resume looking for conditions. The cwd and
+# operation scanners still process the original command and its arguments.
+function cwd_word_list_re(   literal, variable, expansion, quoted) {
+    literal = "[[:alnum:][:blank:]_./:,%@=+-]"
+    variable = "[A-Za-z_][A-Za-z0-9_]*"
+    expansion = "\\$(" variable "|\\{" variable "\\}|\\(" literal "*\\))"
+    quoted = "\047[^\047]*\047|\"([^\"$`\\\\]|\\\\.|" expansion ")*\""
+    return "^(" literal "|\\\\.|" quoted "|" expansion ")*$"
+}
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
-function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, first, kind, j, depth, endpos, chars, nch, op) {
+function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
     buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
+    words = cwd_word_list_re()
     n = split(buf, a, "\n")
     for (i = 1; i <= n; i++) {
         p = a[i]
+        if (!first) {
+            # Rejoin only newlines qsplit already proved were quoted data.
+            # Keep its segment indexes intact for all three operation scanners.
+            j = i
+            if (qsplit_op[j] == "quoted-newline") {
+                ob_reset()
+                while (qsplit_op[j] == "quoted-newline") {
+                    ob_lit(a[j++])
+                    ob_lit("\n")
+                }
+                ob_lit(a[j])
+                p = ob_done()
+            }
+            if (p ~ words) { i = j; continue }
+            p = a[i]
+        }
         # Require an unambiguous command boundary. qsplit deliberately also
         # splits escaped operators and live substitutions. Leave such input,
         # comments, heredocs and unfinished quotes to the conservative scan.
