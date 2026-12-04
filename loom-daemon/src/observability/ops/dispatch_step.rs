@@ -362,6 +362,7 @@ mod tests {
                 statuses: 2,
                 pending_rows: 1,
                 cache_hit,
+                ..CiGateFacts::default()
             },
         };
         for (result, reason, settled_red) in [
