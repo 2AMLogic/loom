@@ -56,6 +56,7 @@
 use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
+use crate::api_keys_pool::bad_marks;
 use crate::api_keys_pool::classify::{self, Classification};
 use crate::http1_frame::{self, FrameError, Head, MissingLength};
 use std::net::SocketAddr;
@@ -412,6 +413,9 @@ async fn forward(
         }
     }
 
+    if status.is_success() && record.provider == "zai" {
+        reset_zai_streak(record).await;
+    }
     if !status.is_success() {
         // Buffered, not streamed: an error body is small JSON, never a token
         // stream, and this is what lets #8699's classifier read it.
@@ -439,7 +443,16 @@ async fn forward(
                 observe::Tap::new(started, false).finish(status.as_u16(), Some(&error_body));
             (context, observation)
         });
-        // Reply first, mark second: the harness gets its 429 without waiting
+        // Serialize Z.ai bookkeeping before returning the refusal: a retry or
+        // success triggered by this reply must see its predecessor's update.
+        let mut mark =
+            classification.map(|class| bad_mark_at_proxy(record.clone(), class, reset_text));
+        if record.provider == "zai" {
+            if let Some(mark) = mark.take() {
+                mark.await;
+            }
+        }
+        // Reply first, mark second for the remaining providers: the harness gets its 429 without waiting
         // on the pool's `mkdir` lock, and a client that already hung up still
         // gets its account marked.
         let replied = async {
@@ -457,8 +470,8 @@ async fn forward(
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
-        if let Some(classification) = classification {
-            bad_mark_at_proxy(record.clone(), classification, reset_text).await;
+        if let Some(mark) = mark {
+            mark.await;
         }
         return replied;
     }
@@ -516,6 +529,25 @@ async fn forward(
         observe::publish(context, &record.provider, &record.launch_id, &observation);
     }
     streamed
+}
+
+async fn reset_zai_streak(record: &Record) {
+    let (Some(workspace), Some(account)) = (record.workspace_root(), record.pool_account()) else {
+        return;
+    };
+    let workspace = workspace.to_owned();
+    let account = account.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let root = crate::api_keys_pool::paths::resolve_provider_root(&workspace, "zai")
+            .map_err(|e| e.to_string())?;
+        bad_marks::observe_zai(&root, &account, None, bad_marks::ZaiObservation::Success)
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => log::warn!("egress-proxy: could not reset Z.ai backoff: {error}"),
+        Err(error) => log::warn!("egress-proxy: Z.ai backoff task failed: {error}"),
+    }
 }
 
 /// Buffer up to `cap` bytes of `response`'s body. Only ever called on an
@@ -661,14 +693,27 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
         // The window is read from the host's limits file merged with the
         // launch's workspace config (#14932). Resolved here on the blocking
         // thread, since reading every config tier can shell out to git.
-        let configured = crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&root);
-        let window = reset::configured_window(&provider_root, &provider, &account, &configured);
+        let window = if classification == Classification::Exhausted {
+            let configured = crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&root);
+            reset::configured_window(&provider_root, &provider, &account, &configured)
+        } else {
+            None
+        };
         let now = crate::api_keys_pool::bad_marks::epoch_now();
         let Some((cooldown, source)) =
             reset::resolve_cooldown(classification, &reset_text, now, window)
         else {
             return Ok(None);
         };
+        if source.uses_zai_backoff(&provider, classification) {
+            let write = bad_marks::observe_zai(
+                &provider_root,
+                &account,
+                model_class.as_deref(),
+                bad_marks::ZaiObservation::Refusal { evidence_at: now },
+            )?;
+            return Ok(write.map(|write| (provider, account, write)));
+        }
         if !record.begin_bad_mark(Some(cooldown)) {
             return Ok(None);
         }

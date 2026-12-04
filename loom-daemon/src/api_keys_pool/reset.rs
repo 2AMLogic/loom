@@ -118,6 +118,11 @@ pub enum CooldownSource {
 
 impl CooldownSource {
     #[must_use]
+    pub(crate) fn uses_zai_backoff(self, provider: &str, class: Classification) -> bool {
+        provider == "zai" && class == Classification::RateLimited && self == Self::Default
+    }
+
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::ProviderReset => "provider-reported reset",

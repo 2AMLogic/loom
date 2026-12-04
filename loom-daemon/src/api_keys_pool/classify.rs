@@ -627,6 +627,10 @@ pub(crate) enum EventKind {
     Metadata,
 }
 
+pub(super) fn is_model_output(line: &str) -> bool {
+    event_kind(line) == Some(EventKind::ModelOutput)
+}
+
 fn event_kind(line: &str) -> Option<EventKind> {
     let line = line.trim();
     if !line.starts_with('{') {

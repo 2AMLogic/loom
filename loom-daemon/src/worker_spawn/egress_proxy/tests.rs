@@ -1147,3 +1147,70 @@ fn the_usage_marker_is_keyed_by_launch_id_and_written_to_the_launch_log() {
     assert!(line.contains("account=none"), "{line}");
     assert!(!line.contains("sk-fake-real-credential"), "{line}");
 }
+
+#[tokio::test]
+async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
+    use crate::api_keys_pool::{
+        bad_marks, classify::CAPTURED_ZAI_RATE_LIMIT_EVENT, ingest, registry,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".loom/api-keys");
+    registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    let (limited, _) = fake_upstream_with(
+        429,
+        &[],
+        r#"{"error":{"code":"1302","message":"Rate limit reached for requests"}}"#,
+    )
+    .await;
+    let (success, _) = fake_upstream("{}").await;
+    let (addr, registry, _) = start_proxy(&format!("http://{limited}")).await;
+    let register = |upstream: &str, class: &str| {
+        let key = Placeholder::generate();
+        let record = Record::new(
+            uuid::Uuid::new_v4().to_string(),
+            "zai",
+            Upstream::parse(&format!("http://{upstream}")).unwrap(),
+            HeaderStyle::AuthorizationBearer,
+            "fake-key",
+        )
+        .with_pool_account(tmp.path().to_owned(), "alpha", Some(class.to_owned()));
+        registry.insert(&key, record);
+        key
+    };
+    let key = register(&limited, "glm-5");
+    let send = |key: &Placeholder| {
+        let request = post(Some(key.as_str()), &addr.to_string());
+        async move { raw_request(addr, &request).await }
+    };
+    let mark = |class| {
+        bad_marks::active_mark_for_class(&root, "zai", "alpha", Some(class), bad_marks::epoch_now())
+            .unwrap()
+            .unwrap()
+    };
+    for range in [24..=36, 48..=72] {
+        assert!(send(&key).await.starts_with("HTTP/1.1 429"));
+        let m = mark("glm-5");
+        assert!(range.contains(&(m.resets_at.unwrap() - m.marked_at)), "{m:?}");
+    }
+    let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"glm-5\",\"runtime\":\"opencode\"}}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}");
+    let replay = || {
+        let _clock = bad_marks::test_clock::pin(mark("glm-5").resets_at.unwrap() + 1);
+        assert!(ingest::ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .is_none());
+    };
+    replay();
+    assert!(send(&key).await.starts_with("HTTP/1.1 429"));
+    let third = mark("glm-5");
+    assert!((96..=144).contains(&(third.resets_at.unwrap() - third.marked_at)));
+    assert!(send(&register(&success, "glm-5"))
+        .await
+        .starts_with("HTTP/1.1 200"));
+    replay();
+    assert!(send(&register(&limited, "glm-5-flash"))
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let first = mark("glm-5-flash");
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - first.marked_at)));
+}

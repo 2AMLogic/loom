@@ -105,6 +105,10 @@ pub const LAUNCH_RECORD_PREFIX: &str = "# LOOM_LAUNCH ";
 pub struct LaunchRecord {
     /// Harness named by the selected launch record.
     pub runtime: Option<String>,
+    /// Stable identity for replay of an unproxied launch's provider events.
+    pub launch_id: Option<String>,
+    /// The proxy observes each upstream request for this launch.
+    pub credential_proxied: bool,
     /// `credentialSource`: `pool`, `env`, `gateway` (#9473) or `none`.
     pub credential_source: String,
     /// `credentialProvider` — the **pool namespace** (`zai`), not the
@@ -230,6 +234,8 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
     };
     Some(LaunchRecord {
         runtime: string("runtime"),
+        launch_id: string("launchId"),
+        credential_proxied: value["credentialProxied"].as_bool().unwrap_or(false),
         credential_source: string("credentialSource").unwrap_or_default(),
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
@@ -250,22 +256,17 @@ pub fn classify_launch_log(
     anchor: &str,
     exit_code: Option<i32>,
 ) -> Option<(LaunchRecord, Classification)> {
-    classify_launch_with_evidence(contents, anchor, exit_code)
-        .map(|(record, classification, ..)| (record, classification))
-}
-
-/// The launch's classification with the two texts behind it: its provider
-/// lines ([`provider_lines`], the reset-horizon evidence) and its raw output
-/// in order, which [`classify::rate_limit_is_terminal`] reads.
-fn classify_launch_with_evidence<'a>(
-    contents: &'a str,
-    anchor: &str,
-    exit_code: Option<i32>,
-) -> Option<(LaunchRecord, Classification, String, &'a str)> {
-    // Guard 3: a completed run is not evidence about an allowance.
     if exit_code == Some(0) {
         return None;
     }
+    let (record, _, output) = pool_launch(contents, anchor)?;
+    let class =
+        super::classify::classify_provider_lines(&provider_lines(output), exit_code.unwrap_or(1))?;
+    Some((record, class))
+}
+
+/// Select one pool launch and only the evidence following its record.
+fn pool_launch<'a>(contents: &'a str, anchor: &str) -> Option<(LaunchRecord, &'a str, &'a str)> {
     let region = region_after(contents, anchor)?;
     // Guard 2 + 1: Loom's own record, and only a pool-selected credential.
     let (body, output) = last_launch_record_and_output(region)?;
@@ -273,11 +274,7 @@ fn classify_launch_with_evidence<'a>(
     if !record.is_pool_selected() || record.provider.is_none() || record.account.is_none() {
         return None;
     }
-    // Guard 5: classification, reset and scope all use this launch's provider lines.
-    let provider_text = provider_lines(output);
-    let classification =
-        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
-    Some((record, classification, provider_text, output))
+    Some((record, body, output))
 }
 
 /// The hook: classify `contents` and, when it names a pool account that ran
@@ -315,23 +312,140 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    let (record, classification, provider_text, output) =
-        classify_launch_with_evidence(contents, anchor, exit_code)?;
+    let (record, body, output) = pool_launch(contents, anchor)?;
+    if exit_code == Some(0) && record.provider.as_deref() != Some("zai") {
+        return None;
+    }
     let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
+    let provider_text = provider_lines(output);
+    let classification = (exit_code != Some(0))
+        .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
+        .flatten();
+    let zai_mark = if record.provider.as_deref() == Some("zai") {
+        let result =
+            observe_zai_log(workspace, &record, body, anchor, output, evidence_at, classification);
+        if let Err(error) = &result {
+            log::warn!("api-keys pool: could not record Z.ai launch observations: {error}");
+        }
+        Some(result)
+    } else {
+        None
+    };
+    let classification = classification?;
     // Only OpenCode's stream has the event shapes the ordered scan understands.
     let terminal_rate_limit = classification == Classification::RateLimited
         && record.runtime.as_deref() == Some("opencode")
         && rate_limit_is_terminal(output);
-    let mut feedback = apply_mark_at(
+    let mut feedback = apply_resolved_mark(
         workspace,
         record,
         classification,
         &provider_text,
         "the launch log",
         evidence_at,
+        zai_mark,
     )?;
     feedback.terminal_rate_limit = terminal_rate_limit;
     Some(feedback)
+}
+
+/// Count each response in an unproxied launch, even when the provider used
+/// identical error text. A proxied launch has already observed the actual
+/// requests (and any account rotation) at the socket.
+fn observe_zai_log(
+    workspace: &Path,
+    record: &LaunchRecord,
+    body: &str,
+    anchor: &str,
+    output: &str,
+    evidence_at: u64,
+    classification: Option<Classification>,
+) -> Result<Option<BadMark>, String> {
+    use sha2::{Digest, Sha256};
+
+    let root = super::paths::resolve_provider_root(workspace, "zai").map_err(|e| e.to_string())?;
+    let name = record
+        .account
+        .as_deref()
+        .expect("pool_launch requires an account");
+    let class = record
+        .model
+        .as_deref()
+        .and_then(bad_marks::normalize_model_class);
+    if !record.credential_proxied {
+        // Older records lack a launch ID. Their dispatch anchor, record and
+        // first provider event (normally timestamped) identify a retained run.
+        let legacy_id;
+        let launch = match record.launch_id.as_deref() {
+            Some(id) => id,
+            None => {
+                let first_event = output
+                    .lines()
+                    .find(|line| {
+                        super::classify::is_model_output(line)
+                            || super::classify::classify_launch_region(line, 1).is_some()
+                    })
+                    .unwrap_or("");
+                legacy_id = hex::encode(Sha256::digest(format!("{anchor}\n{body}\n{first_event}")));
+                &legacy_id
+            }
+        };
+        let observations =
+            zai_log_events(output, record.runtime.as_deref(), classification, evidence_at);
+        bad_marks::observe_zai_launch(&root, name, class.as_deref(), launch, &observations)?;
+    }
+    bad_marks::active_mark_for_class(&root, "zai", name, class.as_deref(), bad_marks::epoch_now())
+}
+
+/// A harness may print the refusal and its Retry-After on separate lines.
+fn zai_log_events(
+    output: &str,
+    runtime: Option<&str>,
+    classification: Option<Classification>,
+    evidence_at: u64,
+) -> Vec<(usize, bad_marks::ZaiObservation)> {
+    use bad_marks::ZaiObservation;
+    let allow_refusal =
+        matches!(classification, Some(Classification::RateLimited | Classification::Exhausted));
+    let mut events = Vec::new();
+    let mut lines = output.lines().enumerate().peekable();
+    while let Some((index, line)) = lines.next() {
+        if runtime == Some("opencode") && super::classify::is_model_output(line) {
+            // Adjacent streamed events reset the streak once.
+            if let Some((last, ZaiObservation::Success)) = events.last_mut() {
+                *last = index + 1;
+            } else {
+                events.push((index + 1, ZaiObservation::Success));
+            }
+            continue;
+        }
+        if !allow_refusal
+            || super::classify::classify_launch_region(line, 1) != Some(Classification::RateLimited)
+        {
+            continue;
+        }
+        let mut evidence = line.to_owned();
+        while let Some((_, next)) = lines.peek() {
+            if super::classify::is_model_output(next)
+                || super::classify::classify_launch_region(next, 1).is_some()
+            {
+                break;
+            }
+            evidence.push('\n');
+            evidence.push_str(&provider_lines(next));
+            lines.next();
+        }
+        let observation =
+            if reset::resolve_cooldown(Classification::RateLimited, &evidence, evidence_at, None)
+                .is_some_and(|(_, source)| source == reset::CooldownSource::Default)
+            {
+                ZaiObservation::Refusal { evidence_at }
+            } else {
+                ZaiObservation::ProviderDeadline
+            };
+        events.push((index + 1, observation));
+    }
+    events
 }
 
 /// Record the bad mark `classification` implies for a pool-selected
@@ -368,6 +482,18 @@ pub fn apply_mark_at(
     provider_text: &str,
     origin: &str,
     evidence_at: u64,
+) -> Option<LaunchFeedback> {
+    apply_resolved_mark(workspace, record, classification, provider_text, origin, evidence_at, None)
+}
+
+fn apply_resolved_mark(
+    workspace: &Path,
+    record: LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+    origin: &str,
+    evidence_at: u64,
+    zai_mark: Option<Result<Option<BadMark>, String>>,
 ) -> Option<LaunchFeedback> {
     let provider = record.provider?;
     let account = record.account?;
@@ -429,6 +555,27 @@ pub fn apply_mark_at(
     );
     let (cooldown, source) =
         reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
+    if source.uses_zai_backoff(&provider, classification) {
+        if let Some(result) = zai_mark {
+            let (detail, mark) = match result {
+                Ok(Some(mark)) => (
+                    format!("api-keys pool: {provider}/{account} ({scope}) held after a transient refusal from {origin}: {}", mark.reason),
+                    Some(mark),
+                ),
+                Ok(None) => (format!("api-keys pool: {provider}/{account} ({scope}) has no active hold after {origin}"), None),
+                Err(error) => (format!("api-keys pool: could not bad-mark {provider}/{account}: {error}"), None),
+            };
+            return Some(LaunchFeedback {
+                provider,
+                account,
+                model_class,
+                classification,
+                terminal_rate_limit: false,
+                mark,
+                detail,
+            });
+        }
+    }
     let resets_at = evidence_at.saturating_add(cooldown);
     if resets_at <= bad_marks::epoch_now() {
         return Some(LaunchFeedback {

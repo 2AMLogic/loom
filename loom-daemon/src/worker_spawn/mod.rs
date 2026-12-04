@@ -1459,7 +1459,30 @@ fn run_preflight(
             Some(profile) => crate::runtime_preference::Tap::with_profile(&runtime, profile),
             None => crate::runtime_preference::Tap::runtime(&runtime),
         };
-        let launch = serde_json::json!({"schema":1,"runtime":runtime,"tap":tap.to_string(),"provider":selection.provider,"model":selection.model,"profile":selection.profile,"effort":selection.effort,"credentialSource":credential.source.as_str(),"credentialProvider":credential.provider,"credentialAccount":credential.account,"usage":"native-json-events","billing":"not-measured","llmBilling":llm_billing.billing,"llmCredentialKind":llm_billing.credential_kind,"prompt_bytes":expanded.as_deref().map(str::len)}).to_string();
+        let mut launch = serde_json::json!({
+            "schema": 1,
+            "runtime": runtime,
+            "tap": tap.to_string(),
+            "provider": selection.provider,
+            "model": selection.model,
+            "profile": selection.profile,
+            "effort": selection.effort,
+            "credentialSource": credential.source.as_str(),
+            "credentialProvider": credential.provider,
+            "credentialAccount": credential.account,
+            "usage": "native-json-events",
+            "billing": "not-measured",
+            "llmBilling": llm_billing.billing,
+            "llmCredentialKind": llm_billing.credential_kind,
+            "prompt_bytes": expanded.as_deref().map(str::len),
+        });
+        if credential.source == credential::Source::Pool
+            && credential.provider.as_deref() == Some("zai")
+        {
+            launch["launchId"] = uuid::Uuid::new_v4().to_string().into();
+            launch["credentialProxied"] =
+                (prepared.is_some() || contained_redirect.is_some()).into();
+        }
         writeln!(log, "# LOOM_LAUNCH {launch}")
             .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
         if let Some((prepared, _)) = &prepared {
@@ -1560,7 +1583,7 @@ fn run_preflight(
                     }
                 }
                 let tap = crate::runtime_preference::Tap::runtime(&runtime).to_string();
-                let launch = serde_json::json!({
+                let mut launch = serde_json::json!({
                     "schema": 1,
                     "runtime": runtime,
                     "tap": tap,
@@ -1570,8 +1593,10 @@ fn run_preflight(
                     "credentialAccount": selected.name,
                     "usage": "none",
                     "billing": "not-measured",
-                })
-                .to_string();
+                });
+                if selected.provider == "zai" {
+                    launch["launchId"] = uuid::Uuid::new_v4().to_string().into();
+                }
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
                 })?;
