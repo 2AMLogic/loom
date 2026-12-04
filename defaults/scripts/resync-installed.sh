@@ -3019,7 +3019,7 @@ migration_source_complete() {
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings root registration mode inventory installed=""
+    local dir legacy name target rel settings root registration mode inventory tracked ignore_rc installed=""
     local -a reference_roots=("$WRITE_ROOT")
     if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
         reference_roots+=("$REPO_ROOT")
@@ -3059,6 +3059,22 @@ migrate_repo_owned_to_project() {
             if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
+            # Git omits an ignored, untracked destination from the staging
+            # recipe. Keep the tracked copy, including when deduplicating.
+            tracked=0
+            if git -C "$WRITE_ROOT" --literal-pathspecs ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+                tracked=1
+                ignore_rc=0
+                git -C "$WRITE_ROOT" check-ignore -q -- ".loom-project/$dir/$name" || ignore_rc=$?
+                case "$ignore_rc" in
+                    0) note "  skipped   $rel (Git ignored destination .loom-project/$dir/$name; kept tracked source)"; continue ;;
+                    1) ;; # Destination can be staged or is already tracked.
+                    *) warn "Could not check Git ignore rules for .loom-project/$dir/$name; kept $rel."; continue ;;
+                esac
+            elif [[ $? != 1 ]]; then
+                warn "Could not read the Git index for $rel; left it in place."
+                continue
+            fi
             # --output starts from Git and cannot see ignored or uncommitted
             # registrations in the invoking or primary checkout.
             for root in "${reference_roots[@]}"; do
@@ -3069,12 +3085,12 @@ migrate_repo_owned_to_project() {
                     fi
                 done
                 if [[ "$dir" == roles && "$name" == *.md ]]; then
-                    for registration in "$root"/.claude/commands/loom/*.md; do
-                        if [[ -L "$registration" && "$registration" -ef "$root/$rel" ]]; then
+                    while IFS= read -r -d '' registration; do
+                        if [[ "$registration" -ef "$root/$rel" ]]; then
                             note "  skipped   $rel (registered by ${registration#"$root/"} — left in place)"
                             continue 3
                         fi
-                    done
+                    done < <(find -L "$root/.claude/commands" -type f -name '*.md' -print0 2>/dev/null)
                 fi
             done
             if [[ ! -e "$target" && ! -L "$target" ]]; then
@@ -3097,6 +3113,8 @@ migrate_repo_owned_to_project() {
                 elif rm -f "$legacy/$name" 2>/dev/null; then
                     printf '%b\n' "  ${GREEN}removed${NC}   $rel ${YELLOW}(identical copy already at .loom-project/$dir/$name)${NC}"
                     RESYNC_MIGRATED_PATHS+=("$rel")
+                    # A tracked deletion also needs its identical replacement in Git.
+                    if [[ "$tracked" == 1 ]]; then RESYNC_MIGRATED_PATHS+=(".loom-project/$dir/$name"); fi
                 else
                     warn "$rel: identical to .loom-project/$dir/$name but could not be removed."
                     continue
@@ -4577,7 +4595,7 @@ collect_resync_dirt() {
     local -a status_records=()
     while IFS= read -r -d '' line; do
         status_records+=("$line")
-    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z 2>/dev/null)
+    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -unormal 2>/dev/null)
     [[ "${#status_records[@]}" -eq 0 ]] && return 0
 
     local i=0

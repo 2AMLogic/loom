@@ -357,6 +357,11 @@ fn migrate_repo_owned_files(
         match migration.outcome {
             Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
             Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptIgnoredDestination => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the destination"));
+            }
             Migrated::KeptRegistered => {
                 report
                     .migration_kept

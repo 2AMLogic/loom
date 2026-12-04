@@ -360,6 +360,11 @@ REPO="$(make_fixture)"
 mkdir -p "$REPO/.claude/commands/loom"
 printf 'registered role\n' > "$REPO/.loom/roles/team.md"
 ln -s ../../../.loom/roles/team.md "$REPO/.claude/commands/loom/other.md"
+mkdir -p "$REPO/.claude/commands/team/tools"
+printf 'namespaced role\n' > "$REPO/.loom/roles/nested.md"
+ln -s ../../../../.loom/roles/nested.md "$REPO/.claude/commands/team/tools/alias.md"
+printf 'top-level role\n' > "$REPO/.loom/roles/top.md"
+ln -s ../../.loom/roles/top.md "$REPO/.claude/commands/top.md"
 printf 'local hook\n' > "$REPO/.loom/hooks/local.sh"
 printf 'ordinary hook\n' > "$REPO/.loom/hooks/ordinary.sh"
 printf '.claude/settings.local.json\n' >> "$REPO/.gitignore"
@@ -375,6 +380,12 @@ if [[ $? == 0 && -f "$stage/.loom/hooks/local.sh" && ! -e "$stage/.loom-project/
 else
     fail "staged migration lost a registration; out=$OUT"
 fi
+if [[ "$(cat "$stage/.claude/commands/team/tools/alias.md")" == "namespaced role" &&
+      "$(cat "$stage/.claude/commands/top.md")" == "top-level role" ]]; then
+    pass "commands in nested namespaces and at the top level retain their prompts"
+else
+    fail "staged migration broke a command link outside the loom namespace"
+fi
 recipe="$(sed -n '/git add --/p' <<<"$OUT")"
 if [[ "$recipe" == *"ordinary.sh"* && "$recipe" != *"local.sh"* ]]; then
     pass "the staging recipe includes the ordinary hook move and excludes the locally registered hook"
@@ -387,6 +398,41 @@ if [[ $? == 0 && "$(cat "$REPO/.claude/commands/loom/other.md")" == "registered 
     pass "in-place migration agrees with staged migration"
 else
     fail "in-place migration lost a registration; out=$OUT"
+fi
+
+echo "Test group 13: the printed staging recipe retains tracked hooks and roles"
+REPO="$(make_fixture)"
+printf '%s\n' '.loom-project/hooks/' '.loom-project/roles/private.md' >> "$REPO/.gitignore"
+printf 'hook\n' > "$REPO/.loom/hooks/post-worktree.sh"
+chmod +x "$REPO/.loom/hooks/post-worktree.sh"
+printf 'private role\n' > "$REPO/.loom/roles/private.md"
+printf 'ordinary role\n' > "$REPO/.loom/roles/ordinary.md"
+git -C "$REPO" add .gitignore .loom/hooks .loom/roles
+git -C "$REPO" commit -qm 'Track consumer files and ignore two destinations'
+git -C "$REPO" config status.showUntrackedFiles no
+stage="$WORKDIR/ignored-destinations"
+OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
+recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe"); then
+    pass "the printed git add command succeeds in the staging worktree"
+else
+    fail "could not apply the staging recipe: $recipe"
+fi
+index_tree="$(git -C "$stage" write-tree)"
+for path in hooks/post-worktree.sh roles/private.md; do
+    original="$(git -C "$REPO" ls-tree HEAD -- ".loom/$path")"
+    if [[ -n "$original" && "$original" == "$(git -C "$stage" ls-tree "$index_tree" -- ".loom/$path")" &&
+          -f "$stage/.loom/$path" && "$OUT" == *"Git ignored destination .loom-project/$path"* ]]; then
+        pass "$path keeps its tracked contents and mode, and resync reports the ignored destination"
+    else
+        fail "$path lost its tracked copy or resync did not report the ignored destination"
+    fi
+done
+if [[ "$(git -C "$stage" show :.loom-project/roles/ordinary.md)" == "ordinary role" ]] &&
+   ! git -C "$stage" ls-files --error-unmatch -- .loom/roles/ordinary.md >/dev/null 2>&1; then
+    pass "the index contains the replacement for the ordinary role"
+else
+    fail "the ordinary role move was only partially staged"
 fi
 
 # --- summary -----------------------------------------------------------------

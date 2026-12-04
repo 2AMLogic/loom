@@ -72,6 +72,8 @@ pub(crate) enum Migrated {
     KeptReferenced,
     /// A Claude slash command is a symlink to this legacy prompt.
     KeptRegistered,
+    /// Git would omit the replacement for a tracked source.
+    KeptIgnoredDestination,
 }
 
 /// One migrated file: the repo-relative `from` and `to` paths and the outcome.
@@ -108,6 +110,7 @@ pub(crate) fn migrate_repo_owned_to_project(
     let Ok(inventory) = fs::read_to_string(defaults.join(".loom-hook-role-files")) else {
         return Ok(out);
     };
+    let command_targets = std::cell::LazyCell::new(|| command_targets(workspace));
     for dir in PROJECT_OWNED_DIRS {
         // An incomplete defaults tree cannot establish that an absent file is repo-owned.
         let prefix = format!("{dir}/");
@@ -157,8 +160,17 @@ pub(crate) fn migrate_repo_owned_to_project(
                 Ownership::Unknown if named_in_claude_settings(workspace, &from_rel) => {
                     Some(Migrated::KeptReferenced)
                 }
-                Ownership::Unknown if *dir == "roles" && registered_role(workspace, &from) => {
+                Ownership::Unknown
+                    if *dir == "roles"
+                        && name.ends_with(".md")
+                        && from
+                            .canonicalize()
+                            .is_ok_and(|path| command_targets.contains(&path)) =>
+                {
                     Some(Migrated::KeptRegistered)
+                }
+                Ownership::Unknown if tracked_move_is_ignored(workspace, &from_rel, &to_rel)? => {
+                    Some(Migrated::KeptIgnoredDestination)
                 }
                 Ownership::Unknown => None,
             };
@@ -218,21 +230,65 @@ fn relocate(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::remove_file(from)
 }
 
-fn registered_role(workspace: &Path, role: &Path) -> bool {
-    if role.extension().is_none_or(|ext| ext != "md") {
-        return false;
+/// Collect command targets once, following linked namespaces without revisiting cycles.
+fn command_targets(workspace: &Path) -> HashSet<PathBuf> {
+    let mut targets = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut dirs = vec![workspace.join(".claude/commands")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(dir) = dir.canonicalize() else {
+            continue;
+        };
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                targets.extend(path.canonicalize().ok());
+            }
+        }
     }
-    let Ok(role) = role.canonicalize() else {
-        return false;
-    };
-    let Ok(commands) = fs::read_dir(workspace.join(".claude/commands/loom")) else {
-        return false;
-    };
-    commands.flatten().map(|entry| entry.path()).any(|p| {
-        p.extension().is_some_and(|ext| ext == "md")
-            && p.is_symlink()
-            && p.canonicalize().is_ok_and(|target| target == role)
-    })
+    targets
+}
+
+fn tracked_move_is_ignored(workspace: &Path, from: &str, to: &str) -> Result<bool, String> {
+    use crate::git_utils::git_run;
+    let lookup = [
+        "--literal-pathspecs",
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        from,
+    ];
+    let tracked = git_run(workspace, &lookup)
+        .map_err(|err| format!("Cannot read the Git index for {from}: {err}"))?;
+    match tracked.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(false),
+        _ if !crate::git_utils::is_git_repo(workspace) => return Ok(false),
+        _ => {
+            return Err(format!(
+                "Cannot read the Git index for {from}: {}",
+                String::from_utf8_lossy(&tracked.stderr)
+            ))
+        }
+    }
+    let ignored = git_run(workspace, &["check-ignore", "-q", "--", to])
+        .map_err(|err| format!("Cannot check Git ignore rules for {to}: {err}"))?;
+    match ignored.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Cannot check Git ignore rules for {to}: {}",
+            String::from_utf8_lossy(&ignored.stderr)
+        )),
+    }
 }
 
 fn same_file_contents_and_mode(a: &Path, b: &Path, dest: &fs::Metadata) -> bool {
@@ -665,15 +721,54 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_tracked_files_when_git_would_ignore_the_replacement() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".gitignore"), ".loom-project/\n");
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "hook");
+        put(&ws.join(".loom/roles/team.md"), "prompt");
+        put(&ws.join(".loom-project/roles/team.md"), "prompt");
+        for args in [
+            &["init", "-q"][..],
+            &["add", "--", ".loom/hooks", ".loom/roles"],
+        ] {
+            assert!(crate::git_utils::git_run(ws, args)
+                .unwrap()
+                .status
+                .success());
+        }
+        let done = migrate(ws, &defaults);
+        assert_eq!(done.len(), 2);
+        assert!(done
+            .iter()
+            .all(|m| m.outcome == Migrated::KeptIgnoredDestination));
+        assert_eq!(body(&ws.join(".loom/hooks/post-worktree.sh")), "hook");
+        assert_eq!(body(&ws.join(".loom/roles/team.md")), "prompt");
+        assert!(!ws.join(".loom-project/hooks/post-worktree.sh").exists());
+    }
+
+    #[test]
     fn migration_preserves_a_registered_slash_command_alias() {
         let (tmp, defaults) = workspace_with_shipped();
         let ws = tmp.path();
-        put(&ws.join(".loom/roles/team.md"), "registered role");
-        let cmd = ws.join(".claude/commands/loom/other.md");
-        fs::create_dir_all(cmd.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink("../../../.loom/roles/team.md", &cmd).unwrap();
-        assert_eq!(migrate(ws, &defaults)[0].outcome, Migrated::KeptRegistered);
-        assert_eq!(body(&cmd), "registered role");
+        for (name, command, target) in [
+            ("team", "loom/other.md", "../../../.loom/roles/team.md"),
+            ("nested", "team/tools/alias.md", "../../../../.loom/roles/nested.md"),
+            ("top", "top.md", "../../.loom/roles/top.md"),
+        ] {
+            put(&ws.join(format!(".loom/roles/{name}.md")), name);
+            let cmd = ws.join(".claude/commands").join(command);
+            fs::create_dir_all(cmd.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, &cmd).unwrap();
+        }
+        let migrated = migrate(ws, &defaults);
+        assert_eq!(migrated.len(), 3);
+        assert!(migrated
+            .iter()
+            .all(|m| m.outcome == Migrated::KeptRegistered));
+        assert_eq!(body(&ws.join(".claude/commands/loom/other.md")), "team");
+        assert_eq!(body(&ws.join(".claude/commands/team/tools/alias.md")), "nested");
+        assert_eq!(body(&ws.join(".claude/commands/top.md")), "top");
     }
 
     #[test]

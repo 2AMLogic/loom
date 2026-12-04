@@ -36,13 +36,14 @@ kept and reported. Migration skips symlinked source and destination
 directories. Each directory migrates only when the release inventory
 (`defaults/.loom-hook-role-files`) and every file it lists for that directory
 are readable. Paths recorded in the previous install's `installed_files`
-stay out of the migration.
+stay out of the migration. When Git would ignore the destination of a tracked
+hook or role, migration reports the destination and keeps the tracked source.
 
 The following files keep their existing locations to preserve registrations.
 
 - Files pinned in `.loom/resync-ignore`. Move the file, update its callers
   and drop the pin together.
-- Role prompts targeted by a slash-command link in `.claude/commands/loom/`.
+- Role prompts targeted by a slash-command link anywhere under `.claude/commands/`.
   Move the prompt and update the link together. A project role without a
   matching slash command launches through an agent-local Claude skill.
 - Files named by a command in `.claude/settings.json` or
