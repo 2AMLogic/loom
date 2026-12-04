@@ -24,6 +24,7 @@ fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> It
         hold_auth: None,
         pr_review: false,
         operator_hold_issue: None,
+        inputs: None,
         second_review: None,
     }
 }
