@@ -59,6 +59,7 @@ make_fixture() {
     mkdir -p "$repo/defaults/hooks" "$repo/defaults/roles" "$repo/defaults/scripts/lib" \
              "$repo/.loom/hooks" "$repo/.loom/roles" "$repo/.loom/scripts/lib"
     git -C "$repo" init -q
+    printf '%s\n' hooks/guard.sh roles/builder.md > "$repo/defaults/.loom-hook-role-files"
 
     printf 'A\n' > "$repo/defaults/hooks/guard.sh"
     printf 'shipped role\n' > "$repo/defaults/roles/builder.md"
@@ -282,6 +283,46 @@ if [[ -f "$REPO8/.loom-project/hooks/post-worktree.sh" && ! -e "$REPO8/.loom/hoo
     pass "the hook nothing names, beside it, still moves"
 else
     fail "the unreferenced hook did not move"
+fi
+
+echo "Test group 9: the release inventory covers the tracked top-level hooks and roles"
+SOURCE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+if [[ -f "$SOURCE_ROOT/loom-daemon/Cargo.toml" ]]; then
+    if git -C "$SOURCE_ROOT" ls-files ':(top,glob)defaults/hooks/*' ':(top,glob)defaults/roles/*' \
+            | sed 's#^defaults/##' | diff -u "$SOURCE_ROOT/defaults/.loom-hook-role-files" -; then
+        pass "release inventory matches the shipped names, including role symlinks"
+    else
+        fail "update defaults/.loom-hook-role-files to match the shipped hooks and roles"
+    fi
+fi
+
+echo "Test group 10: incomplete sources cannot establish migration ownership"
+REPO10="$(make_fixture)"
+printf 'installed guard\n' > "$REPO10/.loom/hooks/roll-pause.sh"
+printf 'hooks/roll-pause.sh\n' >> "$REPO10/defaults/.loom-hook-role-files"
+printf 'previously installed\n' > "$REPO10/.loom/roles/old-role.md"
+printf 'custom role\n' > "$REPO10/.loom/roles/custom.md"
+printf '{"installed_files":[".loom/roles/old-role.md"]}\n' > "$REPO10/.loom/install-metadata.json"
+OUT10="$(run_resync "$REPO10")"
+if [[ $? -eq 0 && -f "$REPO10/.loom/hooks/guard.sh" && -f "$REPO10/.loom/hooks/roll-pause.sh" \
+      && ! -e "$REPO10/.loom-project/hooks" ]]; then
+    pass "a partially populated hook source leaves installed guards in place"
+else
+    fail "a partial source moved an installed hook; out=$OUT10"
+fi
+if [[ -f "$REPO10/.loom/roles/old-role.md" && ! -e "$REPO10/.loom-project/roles/old-role.md" \
+      && -f "$REPO10/.loom-project/roles/custom.md" ]]; then
+    pass "a complete role source migrates only files the previous install did not own"
+else
+    fail "role ownership was misclassified; out=$OUT10"
+fi
+rm "$REPO10/defaults/.loom-hook-role-files"
+printf 'another custom role\n' > "$REPO10/.loom/roles/another.md"
+OUT10="$(run_resync "$REPO10" --dry-run)"
+if [[ -f "$REPO10/.loom/roles/another.md" && "$OUT10" != *"would move"* ]]; then
+    pass "a source without the inventory proposes no moves"
+else
+    fail "a source without an inventory proposed a move; out=$OUT10"
 fi
 
 # --- summary -----------------------------------------------------------------

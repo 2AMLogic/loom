@@ -2964,6 +2964,34 @@ refresh_labels_block
 # which the walks above already leave untouched by construction.
 remove_retired_files
 
+read_installed_files() {
+    local meta="$1"
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.installed_files // [] | if type == "array" then .[] | strings else error("invalid installed_files") end' "$meta"
+    else
+        python3 -c 'import json, sys
+with open(sys.argv[1]) as f:
+    entries = json.load(f).get("installed_files", [])
+if not isinstance(entries, list):
+    sys.exit(1)
+for entry in entries:
+    if isinstance(entry, str):
+        print(entry)' "$meta"
+    fi
+}
+
+# A partial source can omit shipped files. Only a directory with all the
+# top-level files named by this release can identify a consumer-owned file.
+migration_source_complete() {
+    local dir="$1" inventory="$2" entry found=0
+    while IFS= read -r entry; do
+        [[ "$entry" == "$dir/"* ]] || continue
+        [[ -f "$DEFAULTS_DIR/$entry" && -r "$DEFAULTS_DIR/$entry" ]] || return 1
+        found=1
+    done <<<"$inventory"
+    [[ "$found" == 1 ]]
+}
+
 # ---------- migrate repo-owned hooks and roles to .loom-project/ (#16396) ----------
 #
 # `.loom/hooks/` and `.loom/roles/` are Loom-managed, but a repo may keep its
@@ -2991,10 +3019,23 @@ remove_retired_files
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings
+    local dir legacy name target rel settings inventory installed=""
+    local meta="$WRITE_ROOT/.loom/install-metadata.json"
+    if ! inventory="$(cat "$DEFAULTS_DIR/.loom-hook-role-files" 2>/dev/null)"; then
+        note "  skipped   hook and role migration (source has no readable .loom-hook-role-files inventory)"
+        return 0
+    fi
+    if [[ -e "$meta" || -L "$meta" ]] && ! installed="$(read_installed_files "$meta" 2>/dev/null)"; then
+        warn "Skipping hook and role migration: could not read installed_files from $meta."
+        return 0
+    fi
     for dir in hooks roles; do
         legacy="$WRITE_ROOT/.loom/$dir"
         [[ -d "$legacy" && ! -L "$legacy" ]] || continue
+        if ! migration_source_complete "$dir" "$inventory"; then
+            note "  skipped   .loom/$dir migration (source inventory for defaults/$dir is incomplete)"
+            continue
+        fi
         while IFS= read -r -d '' name; do
             name="${name##*/}"
             [[ -f "$DEFAULTS_DIR/$dir/$name" ]] && continue
@@ -3002,6 +3043,9 @@ migrate_repo_owned_to_project() {
             target="$WRITE_ROOT/.loom-project/$dir/$name"
             if is_ignored "$dir/$name"; then
                 note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore — left in place; its home is .loom-project/$dir/$name, move it by hand and drop the pin)${NC}"
+                continue
+            fi
+            if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
             for settings in "$WRITE_ROOT/.claude/settings.json" "$WRITE_ROOT/.claude/settings.local.json"; do
@@ -3350,15 +3394,7 @@ prune_stale_manifest_entries() {
     # Classify every entry first, edit second -- one write, only when needed.
     local p src entries
     local -a prunable=()
-    if command -v jq >/dev/null 2>&1; then
-        entries="$(jq -r '.installed_files // [] | .[]' "$meta" 2>/dev/null)" || entries=""
-    else
-        entries="$(META="$meta" python3 -c 'import json, os
-data = json.load(open(os.environ["META"]))
-arr = data.get("installed_files")
-if isinstance(arr, list):
-    print("\n".join(e for e in arr if isinstance(e, str)))' 2>/dev/null)" || entries=""
-    fi
+    entries="$(read_installed_files "$meta" 2>/dev/null)" || entries=""
     while IFS= read -r p; do
         [[ -z "$p" ]] && continue
         src="$(_manifest_prune_source_path "$p" 2>/dev/null)" || continue

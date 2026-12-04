@@ -168,6 +168,7 @@ make_fixture() {
              "$repo/.loom/bin" "$repo/.claude/commands/loom" \
              "$repo/.github"
     git -C "$repo" init -q
+    printf '%s\n' hooks/guard.sh roles/builder.md roles/_symlink-target.md roles/symlinked-role.md > "$repo/defaults/.loom-hook-role-files"
 
     printf 'A\n' > "$repo/defaults/hooks/guard.sh"
     printf 'S\n' > "$repo/defaults/scripts/foo.sh"

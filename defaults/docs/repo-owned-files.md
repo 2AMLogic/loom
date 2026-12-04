@@ -39,7 +39,10 @@ file can never stand in for one), and the role resolvers (the definition, its
 is ever overwritten: an identical copy already at the new location means the
 legacy one is dropped; a *different* one means both stay and the standoff is
 reported for the repo to settle. A symlinked managed directory is skipped
-whole.
+whole. A partial source cannot establish ownership. Each directory migrates only
+when the release inventory (`defaults/.loom-hook-role-files`) is readable and
+every file it lists for that directory is present and readable. Paths recorded
+in the previous install's `installed_files` stay out of the migration.
 
 Two kinds are deliberately **left in place and reported**, because something
 is wired to that exact path and the install does not rewrite wiring:

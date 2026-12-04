@@ -762,6 +762,7 @@ fn test_reinstall_moves_unmanaged_hook_file_to_the_project_tier() {
 
     fs::create_dir(workspace.join(".git")).unwrap();
     fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join(".loom-hook-role-files"), "hooks/guard-destructive.sh\n").unwrap();
     fs::write(defaults.join("config.json"), "{}").unwrap();
     fs::write(defaults.join("hooks").join("guard-destructive.sh"), "#!/bin/bash\n# guard v2")
         .unwrap();
@@ -834,6 +835,8 @@ fn test_reinstall_reports_a_migrated_hook_that_already_differs_in_the_project_ti
 
     fs::create_dir(workspace.join(".git")).unwrap();
     fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join(".loom-hook-role-files"), "hooks/guard-destructive.sh\n").unwrap();
+    fs::write(defaults.join("hooks/guard-destructive.sh"), "shipped guard").unwrap();
     fs::write(defaults.join("config.json"), "{}").unwrap();
     write_prev_manifest(workspace, &[]);
 

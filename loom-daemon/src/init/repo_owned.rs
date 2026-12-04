@@ -103,7 +103,24 @@ pub(crate) fn migrate_repo_owned_to_project(
     ownership: &OwnershipBoundary,
 ) -> Result<Vec<Migration>, String> {
     let mut out = Vec::new();
+    let Ok(inventory) = fs::read_to_string(defaults.join(".loom-hook-role-files")) else {
+        return Ok(out);
+    };
     for dir in PROJECT_OWNED_DIRS {
+        // An incomplete defaults tree cannot establish that an absent file is repo-owned.
+        let prefix = format!("{dir}/");
+        let mut shipped = inventory
+            .lines()
+            .filter(|path| path.starts_with(&prefix))
+            .peekable();
+        if shipped.peek().is_none()
+            || !shipped.all(|path| {
+                let path = defaults.join(path);
+                path.is_file() && fs::File::open(path).is_ok()
+            })
+        {
+            continue;
+        }
         let legacy_dir = workspace.join(".loom").join(dir);
         let Ok(meta) = fs::symlink_metadata(&legacy_dir) else {
             continue;
@@ -409,6 +426,8 @@ mod tests {
         let defaults = ws.join("defaults");
         fs::create_dir_all(defaults.join("hooks")).unwrap();
         fs::create_dir_all(defaults.join("roles")).unwrap();
+        fs::write(defaults.join(".loom-hook-role-files"), "hooks/guard.sh\nroles/builder.md\n")
+            .unwrap();
         fs::write(defaults.join("hooks").join("guard.sh"), "shipped guard").unwrap();
         fs::write(defaults.join("roles").join("builder.md"), "shipped role").unwrap();
         fs::create_dir_all(ws.join(".loom").join("hooks")).unwrap();
@@ -427,6 +446,27 @@ mod tests {
 
     fn migrate(ws: &Path, defaults: &Path) -> Vec<Migration> {
         migrate_repo_owned_to_project(ws, defaults, &OwnershipBoundary::load(ws)).unwrap()
+    }
+
+    #[test]
+    fn incomplete_source_leaves_installed_files_in_place() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/guard.sh"), "installed guard");
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "repo hook");
+        put(&ws.join(".loom/roles/my-role.md"), "repo role");
+        fs::remove_file(defaults.join("hooks/guard.sh")).unwrap();
+
+        let done = migrate(ws, &defaults);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].from, ".loom/roles/my-role.md");
+        assert_eq!(body(&ws.join(".loom/hooks/guard.sh")), "installed guard");
+        assert_eq!(body(&ws.join(".loom/hooks/post-worktree.sh")), "repo hook");
+
+        fs::remove_file(defaults.join(".loom-hook-role-files")).unwrap();
+        put(&ws.join(".loom/roles/another.md"), "second role");
+        assert!(migrate(ws, &defaults).is_empty());
+        assert_eq!(body(&ws.join(".loom/roles/another.md")), "second role");
     }
 
     #[test]
