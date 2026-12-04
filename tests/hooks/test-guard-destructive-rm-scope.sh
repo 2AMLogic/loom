@@ -432,6 +432,10 @@ assert_allow "#16365: calling an installer inside a subshell preserves the paren
     'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; ( configure; : ); g' "$REPO_ROOT"
 assert_allow "#16365: restoring an installer restores its own pending definitions" \
     'g() { :; }; configure() { g() { :; }; }; ( configure() { cd /usr && g() { rm -f fixture-note; }; }; : ); configure; g' "$REPO_ROOT"
+assert_allow "#16365: a later cd in the installer body decides the call directory" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && cd /tmp; } && f && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: the directory the installer leaves active is the one judged" \
+    'f() { cd /tmp && g() { rm -f a; } && cd /usr; } && f && g' '/usr/a$' "$REPO_ROOT"
 # Row 2 (false deny): a second `name() { … }` header resets the record.
 assert_allow "#16365: a redefined function does not replay the operands of its first body" \
     'f() { rm -f local-note; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
