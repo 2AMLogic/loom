@@ -445,7 +445,9 @@ assert_deny_reason_matches "#16365: a redirected foreground installer still upda
 assert_deny_reason_matches "#16365: an installer in the final stage can update the parent with lastpipe" \
     'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 # Disabled or merely mentioned lastpipe keeps ordinary pipeline isolation.
-for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;'; do
+for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
+    'echo shopt -s lastpipe >/dev/null;' 'printf "%s\n" shopt -s lastpipe >/dev/null;' \
+    'shopt -s lastpipe; shopt -u lastpipe;'; do
     assert_allow "#16365: '$pre' does not make the final stage update the parent" \
         "$pre g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g" "$REPO_ROOT"
 done

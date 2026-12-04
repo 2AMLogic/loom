@@ -9080,11 +9080,19 @@ _extract_rm_targets_scan() {
     # A bare mention of the word, or `shopt -u lastpipe`, is an ordinary argument.
     if [[ "$1" == *'|'* ]]; then
         local _lp=0
-        local _lp_on='shopt[[:space:]]+-[a-tv-z]*s[a-tv-z]*[[:space:]]+([^;&|]*[[:space:]])?lastpipe([[:space:]]|;|&|\||$)'
-        local _lp_off='shopt[[:space:]]+-[a-rt-z]*u[a-rt-z]*[[:space:]]+([^;&|]*[[:space:]])?lastpipe([[:space:]]|;|&|\||$)'
-        if [[ "$1" =~ $_lp_on ]]; then _lp=1
-        elif [[ ":${BASHOPTS:-}:" == *:lastpipe:* && ! "$1" =~ $_lp_off ]]; then _lp=1
-        fi
+        # `shopt` must itself be a command (start of text or right after an
+        # unquoted separator), not another command's argument, and the LAST
+        # enable/disable wins, so `shopt -s lastpipe; shopt -u lastpipe` is off.
+        [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && _lp=1
+        local _lp_any=$'(^|[;&|\n])[[:space:]]*shopt[[:space:]]+-([a-z]+)[[:space:]]+([^;&|\n]*[[:space:]])?lastpipe([[:space:]]|;|&|\\||$)'
+        local _lp_rest="$1"
+        while [[ "$_lp_rest" =~ $_lp_any ]]; do
+            case "${BASH_REMATCH[2]}" in
+                *u*) _lp=0 ;;
+                *s*) _lp=1 ;;
+            esac
+            _lp_rest="${_lp_rest#*"${BASH_REMATCH[0]}"}"
+        done
         if [[ "$_lp" == 1 ]]; then
             _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 1 || return $?
         fi
