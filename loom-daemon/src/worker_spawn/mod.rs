@@ -1687,10 +1687,7 @@ fn run_preflight(
                 LaunchError::config(format!("Codex account selection failed: {error}"))
                     .with_stage(LaunchStage::Credential)
             })?;
-            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding
-            else {
-                unreachable!("Codex selection returned a non-Codex binding");
-            };
+            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
             // Match tokens select --export. A normal pool draw sets CODEX_HOME
             // without introducing the higher-priority LOOM_CODEX_HOME pin.
             command
