@@ -76,6 +76,44 @@ pub fn agreed_under<'a>(
     }
 }
 
+/// `loom.effort`: the reasoning effort the launch resolved, stamped on its
+/// `loom.runtime.run` span beside [`MODEL`] (#16734).
+pub const EFFORT: &str = "loom.effort";
+
+/// The model and effort a step's launch resolved (#16734), read off the
+/// `loom.runtime.run` spans of its own trace. The registry knows only the
+/// model its dispatch configured, so a runtime whose model profile resolves
+/// the model at launch (OpenCode) closed with neither: a failed step's span
+/// could not say which model ran. The launcher is the one that knows, for
+/// every runtime, and it already stamps both on the run span.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LaunchFacts {
+    /// `loom.model`: the one model the runs agree on.
+    pub model: Option<String>,
+    /// `loom.effort`: the one effort the runs agree on.
+    pub effort: Option<String>,
+}
+
+impl LaunchFacts {
+    /// Whether the runs agreed on nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none()
+    }
+}
+
+/// The [`LaunchFacts`] of `runs`, each key on its own terms: a run that names
+/// no effort does not contradict the one that does, and runs that disagree on
+/// a key name none for it.
+#[must_use]
+pub fn launch_facts<'a>(runs: impl IntoIterator<Item = &'a SpanRecord>) -> LaunchFacts {
+    let runs: Vec<&SpanRecord> = runs.into_iter().collect();
+    LaunchFacts {
+        model: agreed_under(runs.iter().copied(), MODEL),
+        effort: agreed_under(runs.iter().copied(), EFFORT),
+    }
+}
+
 /// What a closing `loom.role_attempt` copies off its own `loom.runtime.run`
 /// spans, each key on its own terms.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

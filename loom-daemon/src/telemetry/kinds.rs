@@ -241,6 +241,8 @@ pub mod session_output;
 /// `token_ranking.refresh` (#10744) — one token-ranking refresh round.
 pub mod token_ranking_refresh;
 
+/// `step.stderr` (#16734) — a failed step's bounded, scrubbed stderr tail.
+pub mod step_stderr;
 /// `stage.work_started` (#11641) — a role agent began working an item in a stage.
 pub mod work_started;
 
@@ -610,6 +612,12 @@ macro_rules! telemetry_kind_table {
             /// pass's own move is attributable from the store beside the
             /// external ones. OTLP-only. See [`checkout_fast_forward`].
             CheckoutFastForward = "checkout.fast_forward" => $crate::telemetry::kinds::checkout_fast_forward::CheckoutFastForwardRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// A failed step's bounded, producer-scrubbed diagnostic stderr
+            /// tail (Issue #16734), joined to its failing `loom.sweep` span.
+            /// OTLP-only. See [`step_stderr`].
+            StepStderr = "step.stderr" => $crate::telemetry::kinds::step_stderr::StepStderrRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

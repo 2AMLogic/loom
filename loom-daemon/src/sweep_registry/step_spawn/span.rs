@@ -257,14 +257,26 @@ impl SweepRegistry {
     /// the moment its end is seen. A step a roll stopped (`pid`, the leader
     /// H4 noted) closes as `interrupted_by_roll` instead. A no-op when
     /// tracing is off. Return the root context for the asynchronous usage capture.
+    #[cfg(test)]
     pub(crate) fn close_step_span(
         &self,
         sweep_id: &str,
         pid: Option<u32>,
         result: String,
+        close: TraceAttributes,
+    ) -> Option<TraceContext> {
+        self.close_step_span_with_roll(sweep_id, pid, None, result, close)
+    }
+
+    pub(crate) fn close_step_span_with_roll(
+        &self,
+        sweep_id: &str,
+        pid: Option<u32>,
+        roll: Option<roll_interruption::Interruption>,
+        result: String,
         mut close: TraceAttributes,
     ) -> Option<TraceContext> {
-        let result = match pid.and_then(roll_interruption::take_stopped) {
+        let result = match roll.or_else(|| pid.and_then(roll_interruption::take_stopped)) {
             Some(roll) => {
                 roll.apply(&mut close);
                 roll_interruption::RESULT.to_owned()

@@ -1559,6 +1559,12 @@ fn run_preflight(
                         command.env("LOOM_MODEL", model);
                     }
                 }
+                if let Some(model) = &model {
+                    trace_identity.insert("loom.model".into(), model.clone());
+                }
+                if let (_, Some(effort)) = adapter_launch_facts(&runtime, &args.args) {
+                    trace_identity.insert("loom.effort".into(), effort);
+                }
                 let tap = crate::runtime_preference::Tap::runtime(&runtime).to_string();
                 let launch = serde_json::json!({
                     "schema": 1,

@@ -335,6 +335,12 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.step.outcome.verdict"
                     | "loom.step.outcome.reason_set"
                     | "loom.step.outcome.head_sha"
+                    // #16734: why a failed step stopped, and the work a
+                    // failed Builder left behind.
+                    | "loom.step.failure_category"
+                    | "loom.step.artifact.commits_ahead"
+                    | "loom.step.artifact.branch_pushed"
+                    | "loom.step.artifact.pr_open"
                     | "loom.recovered"
                     | "loom.timing_source"
                     | "loom.tool.name"

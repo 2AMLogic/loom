@@ -375,9 +375,10 @@ fn filelog_retain_lists_and_privacy_allowlist_stay_within_the_reviewed_key_set()
     // guarded by. The guards are deliberately DIFFERENT marker keys: a unique
     // marker per kind is what stops either body exception from widening the
     // other, which a shared guard would do silently.
-    const BODY_EXCEPTIONS: [(&str, &str); 2] = [
+    const BODY_EXCEPTIONS: [(&str, &str); 3] = [
         ("ci.job.log", r#"attributes["loom.ci.chunk_index"] != nil"#),
         ("session.output", r#"attributes["loom.session.output.event_id"] != nil"#),
+        ("step.stderr", r#"attributes["loom.step.stderr.redaction"] != nil"#),
     ];
     let body_rewrites: Vec<&str> = CONFIG
         .lines()

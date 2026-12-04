@@ -253,14 +253,13 @@ pub fn emit_record(record: TelemetryRecord) {
     }
 }
 
-/// [`emit_record`] joined to the trace `context` (#11858); a test capture
-/// records the record alone.
+/// [`emit_record`] joined to the trace `context` (#11858).
 pub fn emit_record_in(
     record: TelemetryRecord,
     context: Option<crate::telemetry::trace::TraceContext>,
 ) {
     #[cfg(test)]
-    let Some(record) = capture::record(record) else {
+    let Some(record) = capture::record_in(record, context.clone()) else {
         return;
     };
     if let Some(sink) = global_ops_sink() {

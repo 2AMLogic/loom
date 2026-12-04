@@ -55,6 +55,12 @@ const ALLOWED_KEYS: &[&str] = &[
     "loom.step.outcome.reason",
     // #14234: whether the forge post-state agreed with the step's claim.
     "loom.step.outcome.agrees",
+    // #16734: why a failed step stopped, and the work a failed Builder
+    // left behind.
+    "loom.step.failure_category",
+    "loom.step.artifact.commits_ahead",
+    "loom.step.artifact.branch_pushed",
+    "loom.step.artifact.pr_open",
 ];
 
 fn traced_root() -> tempfile::TempDir {
