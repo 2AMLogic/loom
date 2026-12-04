@@ -388,7 +388,7 @@ async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
     let s = server(identity("node-a"), Arc::clone(&clock));
     clock.set(100);
     let fp = json!({"head": "h1", "base": "b1", "labels": "l1:x", "checks": "p0:y",
-                    "trusted": "t1:z"});
+                    "trusted": "t1:z", "reviews": "r0:x"});
     let with_inputs = |host: &str, fp: &Value| {
         let mut body = claim_body(host, 9, "champion_merge");
         body["kind"] = json!("champion_hold_reevaluate");
@@ -424,10 +424,36 @@ async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
         s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
 
+    // A fingerprint a field short of the stored one (an older worker, or an
+    // unread input) proves nothing: the time-only refusal stands.
+    let mut partial = fp.clone();
+    partial.as_object_mut().unwrap().remove("reviews");
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &partial).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+
     // A new trusted review at the same head: granted inside the hold.
     let mut changed = fp.clone();
     changed["trusted"] = json!("t2:w");
     let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &changed).as_bytes());
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(reply["granted"], json!(true));
+
+    // So is a formal review dismissed: the next run stores its inputs again,
+    // an equal claim on them is refused, and the dismissed review is a change.
+    let release = json!({"host_id": B, "assignment_id": reply["assignment_id"],
+                         "outcome": "noop", "kind": "champion_hold_reevaluate",
+                         "fingerprint": changed});
+    let (reply, _) = s.handle(B, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    clock.set(100 + 1800 + 1800);
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &changed).as_bytes());
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap()["reason"],
+        json!("unchanged")
+    );
+    let mut dismissed = changed.clone();
+    dismissed["reviews"] = json!("r1:y");
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &dismissed).as_bytes());
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
 }
 

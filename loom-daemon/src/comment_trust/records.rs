@@ -238,6 +238,32 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
+/// The raw REST review listing (`gh api …/pulls/{n}/reviews` stdout) for PR
+/// `number` of `repo`: the PR's formal reviews, oldest first. `None` when `gh`
+/// failed. The same retry as [`fetch_comment_listing`].
+#[must_use]
+pub fn fetch_review_listing(
+    repo: &str,
+    number: &str,
+    repo_root: &Path,
+    use_cache: bool,
+) -> Option<Vec<u8>> {
+    let path = format!("repos/{repo}/pulls/{number}/reviews");
+    fetch_comment_listing_with(
+        || {
+            crate::script_helpers::gh_read(
+                "trust.review_listing",
+                &["api", &path, "--paginate"],
+                repo_root,
+                use_cache,
+            )
+            .ok_output()
+            .map(|o| o.stdout.clone())
+        },
+        crate::forge_retry::thread_sleep,
+    )
+}
+
 /// The REST issue object for `number` of `repo` (a PR is an issue here), the
 /// one shape that carries the body's author (`user`, `author_association`).
 #[must_use]

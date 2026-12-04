@@ -923,6 +923,7 @@ fn judge_inputs() -> Inputs {
             labels: Some("l1:x".into()),
             checks: Some("s0:y".into()),
             trusted: Some("t0:z".into()),
+            reviews: None,
             base: None,
         },
     }
@@ -1050,14 +1051,71 @@ fn an_offered_item_with_inputs_still_asks_the_captain() {
 fn release_inputs_follow_the_allowlist() {
     let inputs = judge_inputs();
     assert_eq!(
-        release_inputs(Some(&inputs), "ci_wait", Some("ci_pending")),
+        release_inputs(Some(&inputs), "ci_wait", Some("ci_pending"), None),
         Some(inputs.clone())
     );
-    assert_eq!(release_inputs(Some(&inputs), "noop", Some("no_fix_needed")), None);
-    assert_eq!(release_inputs(None, "noop", Some("already_judged")), None);
-    let doctor = Inputs {
-        kind: "doctor".into(),
-        ..inputs
+    assert_eq!(release_inputs(Some(&inputs), "noop", Some("no_fix_needed"), None), None);
+    assert_eq!(release_inputs(None, "noop", Some("already_judged"), None), None);
+    let of = |kind: &str| Inputs {
+        kind: kind.into(),
+        ..inputs.clone()
     };
-    assert_eq!(release_inputs(Some(&doctor), "noop", Some("already_judged")), None);
+    // A Doctor's no-fix ending carries its inputs; other endings do not.
+    let doctor = of("doctor");
+    assert_eq!(
+        release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None),
+        Some(doctor.clone())
+    );
+    assert_eq!(release_inputs(Some(&doctor), "noop", Some("already_judged"), None), None);
+    assert_eq!(release_inputs(Some(&doctor), "failed", Some("no_fix_needed"), None), None);
+    // A Judge's reasons are its own: no other kind borrows them.
+    assert_eq!(
+        release_inputs(Some(&of("champion_merge")), "ci_wait", Some("ci_pending"), None),
+        None
+    );
+}
+
+/// A Champion `requeued` carries its inputs only at a gate whose wait ends on
+/// an input the fingerprint reads; a hold re-evaluation that kept the hold
+/// carries them, and a first hold, a `skipped` stop or a wait at any other
+/// gate does not (#16722).
+#[test]
+fn release_inputs_follow_the_champion_gate() {
+    let champion = |kind: &str| Inputs {
+        kind: kind.into(),
+        ..judge_inputs()
+    };
+    for kind in ["champion_merge", "champion_hold_reevaluate"] {
+        let inputs = champion(kind);
+        for gate in ["ci_pending", "merge_rc5", "merge_rc7"] {
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some(gate)),
+                Some(inputs.clone()),
+                "{kind} {gate}"
+            );
+        }
+        for gate in [
+            "facts_unread",
+            "mergeable_unknown",
+            "guard_refused",
+            "unspecified",
+        ] {
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some(gate)),
+                None,
+                "{kind} {gate}"
+            );
+        }
+        assert_eq!(release_inputs(Some(&inputs), "ci_wait", Some("requeued"), None), None);
+        assert_eq!(release_inputs(Some(&inputs), "noop", Some("skipped"), Some("merge_rc5")), None);
+    }
+    let held = champion("champion_hold_reevaluate");
+    assert_eq!(release_inputs(Some(&held), "noop", Some("held"), None), Some(held.clone()));
+    let first = champion("champion_merge");
+    assert_eq!(release_inputs(Some(&first), "noop", Some("held"), None), None);
+    // The environment outcome a broker miss releases as stores nothing.
+    assert_eq!(
+        release_inputs(Some(&held), "broker_unavailable", Some("broker_unavailable"), None),
+        None
+    );
 }

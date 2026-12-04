@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::fleet_dispatch::proto::RefusalReason;
-use crate::step_dispatch::input_fingerprint::{labels_field, trusted_field};
+use crate::step_dispatch::input_fingerprint::{labels_field, reviews_field, trusted_field};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ fn fp() -> InputFingerprint {
         labels: Some(labels_field(["loom:pr"])),
         checks: Some("p0:aaaa".into()),
         trusted: Some(trusted_field([("c1", "LGTM")])),
+        reviews: Some(reviews_field([("r9", "APPROVED")])),
     }
 }
 

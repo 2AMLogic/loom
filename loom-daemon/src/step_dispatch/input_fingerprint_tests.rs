@@ -9,6 +9,7 @@ fn full() -> InputFingerprint {
         labels: Some(labels_field(["loom:review-requested"])),
         checks: Some("p0:0123456789abcdef".into()),
         trusted: Some(trusted_field([("c1", "LGTM")])),
+        reviews: Some(reviews_field([("r9", "APPROVED")])),
     }
 }
 
@@ -93,13 +94,14 @@ fn equality_needs_every_used_field_on_both_sides() {
     for kind in SCOPED_KINDS {
         assert_eq!(a.compare(&a.clone(), kind), Comparison::Equal, "{kind}");
     }
-    for strip in 0..5 {
+    for strip in 0..6 {
         let mut b = full();
         match strip {
             0 => b.head = None,
             1 => b.labels = None,
             2 => b.checks = None,
             3 => b.trusted = None,
+            4 => b.reviews = None,
             _ => b.base = None,
         }
         assert_eq!(b.compare(&a, "champion_merge"), Comparison::Incomparable, "{strip}");
@@ -132,7 +134,17 @@ fn each_input_changes_the_comparison_on_its_own() {
         labels: Some(labels_field(["loom:pr"])),
         ..full()
     };
-    for b in [&new_review, &ci_done, &new_head, &relabelled] {
+    let review_dismissed = InputFingerprint {
+        reviews: Some(reviews_field([("r9", "DISMISSED")])),
+        ..full()
+    };
+    for b in [
+        &new_review,
+        &ci_done,
+        &new_head,
+        &relabelled,
+        &review_dismissed,
+    ] {
         for kind in SCOPED_KINDS {
             assert_eq!(a.compare(b, kind), Comparison::Changed, "{kind} {b:?}");
         }
@@ -227,9 +239,11 @@ fn the_checks_field_moves_with_state_staleness_and_reruns() {
 
 #[test]
 fn only_listed_no_progress_endings_carry_inputs() {
-    assert!(release_carries_inputs("judge", "ci_wait", Some("ci_pending")));
-    assert!(release_carries_inputs("judge", "noop", Some("already_judged")));
-    assert!(release_carries_inputs("judge", "noop", Some("fallback-skip")));
+    assert!(release_carries_inputs("judge", "ci_wait", Some("ci_pending"), None));
+    assert!(release_carries_inputs("judge", "noop", Some("already_judged"), None));
+    assert!(release_carries_inputs("judge", "noop", Some("fallback-skip"), None));
+    assert!(release_carries_inputs("doctor", "noop", Some("no_fix_needed"), None));
+    assert!(release_carries_inputs("champion_hold_reevaluate", "noop", Some("held"), None));
     for (kind, outcome, reason) in [
         ("judge", "noop", None),
         ("judge", "noop", Some("gate_refused")),
@@ -239,9 +253,19 @@ fn only_listed_no_progress_endings_carry_inputs() {
         ("judge", "verdict", Some("approved")),
         ("judge", "ci_wait", Some("already_judged")),
         ("doctor", "noop", Some("already_judged")),
+        ("doctor", "refused", Some("no_fix_needed")),
+        ("doctor", "failed", Some("handback_failed")),
         ("builder", "noop", Some("no_changes_needed")),
+        ("champion_merge", "noop", Some("held")),
+        ("champion_merge", "noop", Some("skipped")),
+        ("champion_hold_reevaluate", "noop", Some("skipped")),
+        ("champion_merge", "noop", Some("merged")),
+        ("champion_hold_reevaluate", "refused", Some("head_moved")),
     ] {
-        assert!(!release_carries_inputs(kind, outcome, reason), "{kind} {outcome} {reason:?}");
+        assert!(
+            !release_carries_inputs(kind, outcome, reason, None),
+            "{kind} {outcome} {reason:?}"
+        );
     }
     // Every listed ending is a captain hold that stores inputs.
     for (kind, outcome, _) in INPUT_RELEASES {
@@ -252,6 +276,77 @@ fn only_listed_no_progress_endings_carry_inputs() {
             "{outcome}"
         );
     }
+}
+
+/// A Champion `requeued` names its gate beside the outcome word, and only a
+/// wait that ends on an input the fingerprint reads sends inputs: a failed
+/// read, a placement miss, a guard refusal or a wait on time does not
+/// establish an unchanged PR (#16722).
+#[test]
+fn a_champion_wait_sends_inputs_only_at_a_gate_an_input_ends() {
+    for kind in ["champion_merge", "champion_hold_reevaluate"] {
+        for gate in INPUT_GATES {
+            assert!(
+                release_carries_inputs(kind, "ci_wait", Some("requeued"), Some(gate)),
+                "{gate}"
+            );
+        }
+        for gate in [
+            "facts_unread",
+            "janitor_rc3",
+            "verdict_rc11",
+            "mergeable_unknown",
+            "pin_missing",
+            "guard_refused",
+            "broker_unavailable",
+            "merge_rc3",
+            "merge_rc8",
+            "merge_rc1",
+            "unspecified",
+            "",
+        ] {
+            assert!(
+                !release_carries_inputs(kind, "ci_wait", Some("requeued"), Some(gate)),
+                "{gate}"
+            );
+            // The same gate never sends on a `skipped` stop.
+            assert!(!release_carries_inputs(kind, "noop", Some("skipped"), Some(gate)));
+        }
+        assert!(!release_carries_inputs(kind, "ci_wait", Some("requeued"), None));
+    }
+    // A kind with no gate ignores the one a line named.
+    assert!(!release_carries_inputs("judge", "noop", Some("held"), Some("merge_rc5")));
+    assert!(!release_carries_inputs("doctor", "noop", Some("requeued"), Some("ci_pending")));
+}
+
+#[test]
+fn formal_reviews_are_an_input_by_id_and_state() {
+    let review = |id: u64, state: &str| serde_json::json!({"id": id, "state": state});
+    let none = trusted_from_reviews(&[]).unwrap();
+    assert!(none.starts_with("r0:"));
+    let one = trusted_from_reviews(&[review(9, "APPROVED")]).unwrap();
+    assert_ne!(one, none);
+    // Order and the state's case do not matter.
+    assert_eq!(
+        trusted_from_reviews(&[review(9, "approved"), review(2, "CHANGES_REQUESTED")]).unwrap(),
+        trusted_from_reviews(&[review(2, "changes_requested"), review(9, "APPROVED")]).unwrap()
+    );
+    // A new review, a dismissed one and a changed one each move the value.
+    assert_ne!(
+        trusted_from_reviews(&[review(9, "APPROVED"), review(2, "CHANGES_REQUESTED")]).unwrap(),
+        one
+    );
+    assert_ne!(trusted_from_reviews(&[review(9, "DISMISSED")]).unwrap(), one);
+    assert_ne!(trusted_from_reviews(&[review(9, "CHANGES_REQUESTED")]).unwrap(), one);
+    // A record that cannot be read whole is unread, not empty.
+    assert_eq!(trusted_from_reviews(&[serde_json::json!({"id": 9})]), None);
+    assert_eq!(trusted_from_reviews(&[serde_json::json!({"state": "APPROVED"})]), None);
+    let unread = InputFingerprint {
+        reviews: None,
+        ..full()
+    };
+    assert!(!unread.is_complete_for("judge"));
+    assert_eq!(unread.compare(&full(), "judge"), Comparison::Incomparable);
 }
 
 #[test]
