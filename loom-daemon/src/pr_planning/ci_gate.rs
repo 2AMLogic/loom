@@ -73,31 +73,103 @@ pub fn ci_pending(
     now: DateTime<Utc>,
     get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
 ) -> bool {
-    ci_pending_required(sha, now, &[], get)
+    ci_gate(sha, now, get).pending()
 }
 
-/// [`ci_pending`], also holding a head while a context the base branch
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CiGateFacts {
+    pub state: Option<backstop::CiState>,
+    pub settled_red: bool,
+    pub check_runs: usize,
+    pub statuses: usize,
+    pub pending_rows: usize,
+    pub cache_hit: bool,
+}
+
+impl CiGateFacts {
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.state == Some(backstop::CiState::Young) && !self.settled_red
+    }
+
+    #[must_use]
+    pub fn state_token(&self) -> &'static str {
+        match self.state {
+            Some(backstop::CiState::Young) => "young",
+            Some(backstop::CiState::Stuck) => "stuck",
+            Some(backstop::CiState::Settled) => "settled",
+            None => "unread",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Rows {
+    observed: bool,
+    check_runs: usize,
+    statuses: usize,
+    pending_rows: usize,
+}
+
+impl Rows {
+    fn observe(&mut self, kind: backstop::CiRead, page: &Value) {
+        self.observed = true;
+        match kind {
+            backstop::CiRead::CheckRuns => {
+                self.check_runs += backstop::check_runs_listed(page);
+                self.pending_rows += backstop::pending_check_runs(page).len();
+            }
+            backstop::CiRead::CommitStatus => {
+                self.statuses += page["statuses"].as_array().map_or(0, Vec::len);
+                self.pending_rows += backstop::pending_statuses(page).len();
+            }
+        }
+    }
+}
+
+pub fn ci_gate(
+    sha: &str,
+    now: DateTime<Utc>,
+    get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
+) -> CiGateFacts {
+    ci_gate_required(sha, now, &[], get)
+}
+
+/// [`ci_gate`], also holding a head while a context the base branch
 /// `required`s has not registered on it, for [`backstop::PENDING_EXEMPT_HOURS`]
 /// after CI began there ([`backstop::ci_state_required`], #16721): the
 /// Judge's `wait-checks` snapshot waits on such a context, so a step drawn
 /// onto it only hands back `ci_pending`. Past the cap the head is served as
-/// any stuck CI is. An empty `required` is [`ci_pending`].
-pub fn ci_pending_required(
+/// any stuck CI is. An empty `required` is [`ci_gate`].
+pub fn ci_gate_required(
     sha: &str,
     now: DateTime<Utc>,
     required: &[String],
     mut get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
-) -> bool {
+) -> CiGateFacts {
     let mut read: HashMap<String, Option<Value>> = HashMap::new();
+    let mut rows = Rows::default();
     let mut once = |kind: backstop::CiRead, path: &str| {
-        read.entry(path.to_string())
-            .or_insert_with(|| get(kind, path))
-            .clone()
+        if let Some(v) = read.get(path) {
+            return v.clone();
+        }
+        let v = get(kind, path);
+        if let Some(page) = &v {
+            rows.observe(kind, page);
+        }
+        read.insert(path.to_string(), v.clone());
+        v
     };
-    if backstop::ci_state_required(sha, now, required, &mut once) != backstop::CiState::Young {
-        return false;
+    let state = backstop::ci_state_required(sha, now, required, &mut once);
+    let settled_red = state == backstop::CiState::Young && settles_red_mid_run(sha, &mut once);
+    CiGateFacts {
+        state: rows.observed.then_some(state),
+        settled_red,
+        check_runs: rows.check_runs,
+        statuses: rows.statuses,
+        pending_rows: rows.pending_rows,
+        cache_hit: false,
     }
-    !settles_red_mid_run(sha, &mut once)
 }
 
 /// Whether a `forge wait-checks --settle-red` snapshot of `sha` would settle
@@ -189,7 +261,7 @@ pub(super) fn required_cached(
     set
 }
 
-type Cache = Mutex<HashMap<(PathBuf, String), (bool, Instant)>>;
+type Cache = Mutex<HashMap<(PathBuf, String), (CiGateFacts, Instant)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -198,21 +270,27 @@ fn cache() -> &'static Cache {
 
 /// `read()`'s answer for head `sha` of the repository at `root`, reused for
 /// [`CACHE_TTL`]. Expired entries are dropped on every miss.
-pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> bool) -> bool {
+pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> CiGateFacts) -> CiGateFacts {
     let key = (root.to_path_buf(), sha.to_string());
     let now = Instant::now();
     let hit = cache().lock().ok().and_then(|c| c.get(&key).copied());
-    if let Some((pending, at)) = hit {
+    if let Some((facts, at)) = hit {
         if now.duration_since(at) < CACHE_TTL {
-            return pending;
+            return CiGateFacts {
+                cache_hit: true,
+                ..facts
+            };
         }
     }
-    let pending = read();
+    let facts = CiGateFacts {
+        cache_hit: false,
+        ..read()
+    };
     if let Ok(mut c) = cache().lock() {
         c.retain(|_, (_, at)| now.duration_since(*at) < CACHE_TTL);
-        c.insert(key, (pending, now));
+        c.insert(key, (facts, now));
     }
-    pending
+    facts
 }
 
 /// The cached answer for head `sha` of the repository at `root`, when one is
@@ -221,7 +299,7 @@ pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> bool) -> boo
 pub fn cached_answer(root: &Path, sha: &str) -> Option<bool> {
     let key = (root.to_path_buf(), sha.to_string());
     let hit = cache().lock().ok().and_then(|c| c.get(&key).copied())?;
-    (hit.1.elapsed() < CACHE_TTL).then_some(hit.0)
+    (hit.1.elapsed() < CACHE_TTL).then_some(hit.0.pending())
 }
 
 /// Forget every cached answer (tests that change CI under one head).

@@ -126,6 +126,7 @@ impl SweepRegistry {
                 refusal.claim.as_deref(),
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
+                refusal.ci_gate.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -184,12 +185,16 @@ impl SweepRegistry {
         // A Judge step whose head's CI still runs is refused here (#15972):
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.
-        if role == StepRole::Judge {
+        let ci_gate = (role == StepRole::Judge).then(|| {
             let target = locked(registry).open_pr_listing_target();
-            if let Some(head) = target.and_then(|t| blocking(|| ci_pending_at_spawn(&t, item))) {
-                return Err(refuse(ci_pending_refusal(item, &head)));
-            }
+            Box::new(blocking(|| {
+                target.map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item))
+            }))
+        });
+        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
+            return Err(refuse(ci_pending_refusal(item, head).with_ci_gate(ci_gate)));
         }
+        let refuse = |refusal: StepRefusal| refuse(refusal.with_ci_gate(ci_gate.clone()));
         let sweep_id = generate_sweep_id(&kind);
         // Every forge call below (lock, claim, pre-claim) is made for this
         // sweep: stamp its `invoke github` spans (#13171). `blocking` stays
@@ -255,6 +260,7 @@ impl SweepRegistry {
         };
         prepared.claim = claim;
         prepared.assignment = grant.get().cloned();
+        prepared.ci_gate = ci_gate;
         let (token_name, runtime, death) = blocking(|| {
             poll_and_classify_spawned_child(
                 &mut prepared.child,
