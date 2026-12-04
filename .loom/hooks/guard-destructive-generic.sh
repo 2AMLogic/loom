@@ -9072,14 +9072,12 @@ extract_rm_targets() {
 }
 
 _extract_rm_targets_scan() {
-    # `lastpipe` (the final foreground pipeline stage runs in the parent shell)
-    # is tracked by the awk pass itself, per command: it starts from BASHOPTS
-    # and follows each `shopt -s/-u ... lastpipe` COMMAND in order, so quoted
-    # prose, another command's argument, and an option change that happens
-    # AFTER a pipeline no longer change how that pipeline is judged.
-    local _lp=0
-    [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && _lp=1
-    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$_lp"
+    # Bash runs a final pipeline stage in this shell with lastpipe on and
+    # job control off. The scan follows changes to both inherited settings.
+    local pipeline_options=0
+    [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && pipeline_options=1
+    [[ ":${SHELLOPTS:-}:" == *:monitor:* ]] && pipeline_options=$((pipeline_options + 2))
+    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$pipeline_options"
 }
 
 _extract_rm_targets_awk() {
@@ -9113,10 +9111,10 @@ _extract_rm_targets_awk() {
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
     printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v initial_lastpipe="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        -v initial_options="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
-        option_id = 0  # the inherited setting, before any assignment
-        lastpipe_enabled[option_id] = initial_lastpipe
+        first_env = last_env = lexical_env = 0
+        options[0] = initial_options + 0
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
         sdepth = 0; fdepth = 0; off = 0
@@ -9134,10 +9132,12 @@ _extract_rm_targets_awk() {
             if (index(s, substr(BAD, q, 1)) > 0) return 1
         return 0
     }
-    function push_cwd() {
+    function push_cwd(   env) {
         sdepth++
-        st_bind[sdepth] = binding_count
-        st_lastpipe[sdepth] = option_id
+        for (env = first_env; env <= last_env; env++) {
+            st_bind[sdepth,env] = binding_count[env]
+            st_options[sdepth,env] = options[env]
+        }
         start_fn_list()
         st_group_link[sdepth] = group_link
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
@@ -9176,14 +9176,25 @@ _extract_rm_targets_awk() {
     # as the top-level scan gave it before. For a "g" frame, off also answers
     # "did a cd run in this group": pop_fn() compares it with the value the
     # `{` saw.
-    function push_fn(kind, binding) {
+    function push_fn(kind, binding,   env) {
         fdepth++
         fn_body[fdepth] = binding
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
         fn_kind[fdepth] = kind; fn_off[fdepth] = off
-        fn_bind[fdepth] = binding_count
-        fn_entry_lastpipe[fdepth] = option_id
+        if (kind != "g") {
+            # Summarize a definition once for each possible caller setting.
+            # The option bits are lastpipe (1) and monitor (2). Each environment
+            # inherits visible names and owns only changes made in this body.
+            fn_first[fdepth] = first_env; fn_last[fdepth] = last_env
+            fn_lexical[fdepth] = lexical_env
+            first_env = 4 * binding; last_env = first_env + 3
+            for (env = first_env; env <= last_env; env++) {
+                parent_env[env] = lexical_env
+                options[env] = env - first_env
+            }
+            lexical_env = first_env + options[lexical_env]
+        }
         start_fn_list()
         fn_group_link[fdepth] = group_link
         fn_sd[fdepth] = sdepth + (kind == "s")
@@ -9191,9 +9202,12 @@ _extract_rm_targets_awk() {
     }
     # Operands, directory and pending children belong to one definition.
     # Rebinding a name only changes which definition a call will use.
-    function define_fn(name,   frame, depth, body_off, id) {
+    function define_fn(name,   frame, depth, body_off, id, env) {
         id = ++next_fn
-        bind_fn(name, id)
+        known_name[name] = 1
+        for (env = first_env; env <= last_env; env++) {
+            if (!skip_op[env]) bind_fn(env, name, id)
+        }
 
         # Plain groups share the enclosing shell. Only a brace-bodied
         # function can leave its new definition and directory in the caller.
@@ -9217,36 +9231,39 @@ _extract_rm_targets_awk() {
     # Keep an undo log of rebindings. A scope boundary is its entry offset:
     # a pipe restores one command, & the entire AND-OR list, and a subshell
     # its whole body. Calls inside each scope still see changes as they occur.
-    function bind_fn(name, id) {
-        binding_count++
-        changed_name[binding_count] = name
-        old_binding[binding_count] = active_fn[name] + 0
-        active_fn[name] = id
+    function lookup_fn(env, name) {
+        while (!((env, name) in active_fn) && env) env = parent_env[env]
+        return ((env, name) in active_fn) ? active_fn[env,name] : 0
     }
-    function restore_bindings(offset, owner,   name) {
-        while (binding_count > offset) {
-            name = changed_name[binding_count]
-            # The last binding of each name is what a brace body installs.
-            if (owner && !((owner, name) in pending)) {
-                pending[owner, name] = active_fn[name]
-                pend_list[owner] = pend_list[owner] " " name
+    function bind_fn(env, name, id,   pos) {
+        pos = ++binding_count[env]
+        changed_name[env,pos] = name
+        old_binding[env,pos] = active_fn[env,name] + 0
+        active_fn[env,name] = id
+    }
+    function restore_bindings(env, offset, owner,   pos, name, entry) {
+        entry = env - first_env
+        while (binding_count[env] > offset) {
+            pos = binding_count[env]--
+            name = changed_name[env,pos]
+            if (owner && !((owner, entry, name) in pending)) {
+                pending[owner,entry,name] = active_fn[env,name]
+                pend_list[owner,entry] = pend_list[owner,entry] " " name
                 nested_name[name] = 1
             }
-            if (old_binding[binding_count]) active_fn[name] = old_binding[binding_count]
-            else delete active_fn[name]
-            delete old_binding[binding_count]
-            delete changed_name[binding_count]
-            binding_count--
+            if (old_binding[env,pos]) active_fn[env,name] = old_binding[env,pos]
+            else delete active_fn[env,name]
+            delete old_binding[env,pos]
+            delete changed_name[env,pos]
         }
     }
     # `shopt [-s|-u] [-q] [-p] name...` as a command of this shell: update the
     # lastpipe state. The whole option list is consumed, flags may be combined
     # or separate, and `-s` with `-u` together (a bash error) or `-o` changes
     # nothing. The enclosing shell scope determines where the change survives.
-    function track_shopt(text,   nw, w, k, word, set, unset, oflag, hit) {
-        nw = split(text, w, /[ \t]+/)
-        for (k = 2; k <= nw; k++) {
-            word = w[k]; gsub(/["\047]/, "", word)
+    function track_shopt(env,   k, word, set, unset, oflag, hit) {
+        for (k = 2; k <= m; k++) {
+            word = strip_cd_quoting(toks[k])
             if (word ~ /^-/) {
                 if (word ~ /s/) set = 1
                 if (word ~ /u/) unset = 1
@@ -9254,61 +9271,86 @@ _extract_rm_targets_awk() {
             } else if (word ~ /^[<>&0-9]*[<>]/) break
             else if (word == "lastpipe") hit = 1
         }
-        if (hit && !oflag && set != unset) set_lastpipe(set ? 1 : 0)
+        if (hit && !oflag && set != unset) options[env] = options[env] - options[env] % 2 + set
     }
-    function set_lastpipe(value) {
-        # Even a repeated assignment matters: a function defined while the
-        # option is on can enable it in a caller that starts with it off.
-        option_id = ++lastpipe_assignments
-        lastpipe_enabled[option_id] = value
+    # set -m / +m and set -o monitor / +o monitor change job control.
+    # Stop at positional arguments, including everything following --.
+    function track_set(env,   k, word, enable) {
+        for (k = 2; k <= m; k++) {
+            word = strip_cd_quoting(toks[k])
+            if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
+            enable = substr(word, 1, 1) == "-"
+            if (word ~ /m/) options[env] = options[env] % 2 + 2 * enable
+            if (word ~ /o/ && k < m && strip_cd_quoting(toks[k+1]) !~ /^[-+]/) {
+                if (strip_cd_quoting(toks[++k]) == "monitor") options[env] = options[env] % 2 + 2 * enable
+            }
+        }
     }
-    function start_fn_list() {
-        list_lastpipe[fdepth,sdepth] = cmd_lastpipe[fdepth,sdepth] = option_id
-        list_bind[fdepth,sdepth] = cmd_bind[fdepth,sdepth] = binding_count
+    function start_fn_list(   env) {
+        for (env = first_env; env <= last_env; env++) {
+            list_options[fdepth,sdepth,env] = cmd_options[fdepth,sdepth,env] = options[env]
+            list_bind[fdepth,sdepth,env] = cmd_bind[fdepth,sdepth,env] = binding_count[env]
+        }
         pipe_rhs[fdepth,sdepth] = 0
     }
-    function end_fn_command(op,   entry, rhs) {
-        entry = cmd_lastpipe[fdepth,sdepth]
-        rhs = pipe_rhs[fdepth,sdepth]
-        if (op == "|" || (rhs && !lastpipe_enabled[entry])) {
-            restore_bindings(cmd_bind[fdepth,sdepth], 0)
-            group_link = 0
-        }
-        # Only an already enabled final stage can affect the parent. It can
-        # therefore turn lastpipe off, but enabling it preserves the entry state.
-        if (op == "|" || (rhs && lastpipe_enabled[option_id])) option_id = entry
-        if (op == "&") {
-            option_id = list_lastpipe[fdepth,sdepth]
-            restore_bindings(list_bind[fdepth,sdepth], 0)
-            group_link = 0
-        }
-        pipe_rhs[fdepth,sdepth] = (op == "|")
-        cmd_bind[fdepth,sdepth] = binding_count
-        cmd_lastpipe[fdepth,sdepth] = option_id
-        if (op == ";" || op == "&") {
-            list_bind[fdepth,sdepth] = binding_count
-            list_lastpipe[fdepth,sdepth] = option_id
+    function track_short_circuit(env, op) {
+        # Separators within a skipped group belong to its body. The same
+        # outer operator also skips the next command in the AND-OR list.
+        if (skip_op[env] && (fdepth > skip_depth[env] || sdepth > skip_sdepth[env] || op == skip_op[env])) return
+        skip_op[env] = ""
+        if ((op == "&&" && seg ~ /^false[ \t]*$/ && !lookup_fn(env, "false")) ||
+            (op == "||" && seg ~ /^(true|:)[ \t]*$/ && !lookup_fn(env, wd))) {
+            skip_op[env] = op
+            skip_depth[env] = fdepth
+            skip_sdepth[env] = sdepth
         }
     }
-    # A call installs its pending definitions in the current shell and
-    # replays the operands of the binding that was active on entry.
-    function call_fn(name,   id, n, arr, i, installer) {
-        if (name in active_fn) {
-            id = active_fn[name]
-            if (id in pend_list) {
-                n = split(pend_list[id], arr, " ")
-                for (i = 1; i <= n; i++) bind_fn(arr[i], pending[id, arr[i]])
+    function end_fn_command(op,   env, entry, rhs) {
+        rhs = pipe_rhs[fdepth,sdepth]
+        for (env = first_env; env <= last_env; env++) {
+            track_short_circuit(env, op)
+            entry = cmd_options[fdepth,sdepth,env]
+            # The entry setting decides where this whole stage ran, including
+            # any change the stage itself made to either option.
+            if (op == "|" || (rhs && entry != 1)) {
+                restore_bindings(env, cmd_bind[fdepth,sdepth,env], 0)
+                options[env] = entry
+                if (env == lexical_env) group_link = 0
             }
-            if (!sudo && (id in fn_lastpipe)) set_lastpipe(fn_lastpipe[id])
-            if (id in fn_tok) replay_fn(id)
-        } else if (cdlink && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n")) {
-            # #15463/#16191 conservatively check an unknown command in a
-            # linked call directory against its possible nested operands.
-            # Only a visible installer supplies candidates. A builtin has a
-            # known binding, and only an actual call installs a definition.
-            for (installer in active_fn) {
-                id = active_fn[installer]
-                if ((id, name) in pending) replay_fn(pending[id, name])
+            if (op == "&") {
+                restore_bindings(env, list_bind[fdepth,sdepth,env], 0)
+                options[env] = list_options[fdepth,sdepth,env]
+                if (env == lexical_env) group_link = 0
+            }
+            cmd_bind[fdepth,sdepth,env] = binding_count[env]
+            cmd_options[fdepth,sdepth,env] = options[env]
+            if (op == ";" || op == "&") {
+                list_bind[fdepth,sdepth,env] = binding_count[env]
+                list_options[fdepth,sdepth,env] = options[env]
+            }
+        }
+        pipe_rhs[fdepth,sdepth] = (op == "|")
+    }
+    # Select the summary for the options at this call. Only the ordinary
+    # lexical scan emits operands; the other environments collect effects.
+    function call_fn(env, name,   id, entry, n, arr, i, installer) {
+        id = lookup_fn(env, name)
+        entry = options[env]
+        if (id) {
+            if ((id, entry) in pend_list) {
+                n = split(pend_list[id,entry], arr, " ")
+                for (i = 1; i <= n; i++) bind_fn(env, arr[i], pending[id,entry,arr[i]])
+            }
+            if (!sudo && (id, entry) in fn_options) options[env] = fn_options[id,entry]
+            if (env == lexical_env && id in fn_tok) replay_fn(id)
+        } else if (!sudo && name == "shopt") track_shopt(env)
+        else if (!sudo && name == "set") track_set(env)
+        else if (env == lexical_env && cdlink && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n")) {
+            # #15463/#16191: only a visible installer supplies candidates for
+            # an unknown command in a linked call directory.
+            for (installer in known_name) {
+                id = lookup_fn(env, installer)
+                if ((id, entry, name) in pending) replay_fn(pending[id,entry,name])
             }
         }
     }
@@ -9317,17 +9359,20 @@ _extract_rm_targets_awk() {
     # directory-neutral builtins. Redirections may touch the command word.
     function keeps_group_cwd(text,   word) {
         word = text; sub(/[ \t<>].*$/, "", word)
-        if (word in active_fn) return 0
+        if (lookup_fn(lexical_env, word)) return 0
         if (word ~ /^(pwd|echo|printf|:|true|false|test|\[)$/) return 1
         return word ~ /^[[:alnum:]_.\/-]+$/ && !index("\n" builtin_names "\n", "\n" word "\n")
     }
-    function pop_fn(   n, arr, i) {
-        if (fn_kind[fdepth] == "b") {
-            restore_bindings(fn_bind[fdepth], fn_body[fdepth])
-            if (option_id != fn_entry_lastpipe[fdepth])
-                fn_lastpipe[fn_body[fdepth]] = lastpipe_enabled[option_id]
+    function pop_fn(   n, arr, i, env, owner) {
+        if (fn_kind[fdepth] != "g") {
+            owner = fn_kind[fdepth] == "b" ? fn_body[fdepth] : 0
+            for (env = first_env; env <= last_env; env++) {
+                if (owner) fn_options[owner,env-first_env] = options[env]
+                restore_bindings(env, 0, owner)
+            }
+            first_env = fn_first[fdepth]; last_env = fn_last[fdepth]
+            lexical_env = fn_lexical[fdepth]
         }
-        if (fn_kind[fdepth] != "g") option_id = fn_entry_lastpipe[fdepth]
         # A call of a nested definition starts in the directory the
         # enclosing body leaves active, not the one at the definition (#16365).
         # prevlink is the link before the `;` that precedes the closing brace.
@@ -9406,12 +9451,13 @@ _extract_rm_targets_awk() {
         nlines = split(buf, lines, "\n")
         for (ln = 1; ln <= nlines; ln++) scan_rm_line(lines[ln])
     }
-    function scan_rm_line(line,   op) {
+    function scan_rm_line(line,   op, env, brace) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
         # Only frames opened on THIS line are closed on it (see pop_fn()): a
         # body spanning lines is attributed per line, never across the reset.
         fdepth = 0; group_link = 0
+        first_env = last_env = lexical_env = 0
         if (!continued_list) start_fn_list()
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
@@ -9447,10 +9493,12 @@ _extract_rm_targets_awk() {
             # fd number or `{varname}` still needs the space (`}2>/dev/null`
             # and `}{logfd}>x` are bash syntax errors), so that alternative
             # keeps it, exactly as the rm_command_text() trailer test does.
-            if (fdepth > 0 && fn_kind[fdepth] != "s" && (seg ~ /^\}[ \t]*$/ ||
-                seg ~ /^\}[ \t]*(&>>?|[<>])/ ||
-                seg ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})[<>]/))
-                pop_fn()
+            if (fdepth > 0 && fn_kind[fdepth] != "s" && seg ~ /^\}/) {
+                # A brace can close immediately before its enclosing subshell.
+                brace = rm_command_text(seg)
+                if (brace ~ /^\}[ \t]*$/ || brace ~ /^\}[ \t]*(&>>?|[<>])/ ||
+                    brace ~ /^\}[ \t]+([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})[<>]/) pop_fn()
+            }
             # FUNCTION-DEFINITION HEADERS AND GROUPING OPENERS BEFORE AN rm
             # (#15221). qsplit() breaks only on ;/&/|, so `probe() { rm -f
             # "$X/y"; }` keeps the rm mid-segment behind the definition
@@ -9566,24 +9614,27 @@ _extract_rm_targets_awk() {
                 wd = seg; sub(/[ \t].*$/, "", wd)
                 if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
                 # A call that `false &&` / `true ||` provably skips installs nothing.
-                if (wd != "" && !(skip_on && skip_depth == fdepth)) {
-                    if (!sudo && wd == "shopt" && !(wd in active_fn)) track_shopt(rm_command_text(seg))
-                    else call_fn(wd)
+                if (wd != "") {
+                    if (!sudo && (wd == "set" || wd == "shopt")) rm_words(rm_command_text(seg))
+                    for (env = first_env; env <= last_env; env++) {
+                        if (!skip_op[env]) call_fn(env, wd)
+                    }
                 }
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 off = st_off[sdepth]
-                option_id = st_lastpipe[sdepth]
                 group_link = st_group_link[sdepth]
-                restore_bindings(st_bind[sdepth], 0)
+                for (env = first_env; env <= last_env; env++) {
+                    options[env] = st_options[sdepth,env]
+                    restore_bindings(env, st_bind[sdepth,env], 0)
+                }
                 sdepth--
+                # Close each subshell-bodied definition before restoring the
+                # next enclosing shell, which owns a different set of bindings.
+                if (fdepth > 0 && fn_kind[fdepth] == "s" && sdepth < fn_sd[fdepth]) pop_fn()
             }
-            # A subshell-bodied definition closes with the `)` of the subshell
-            # its header opened: once the stack is back below that level, the
-            # body is over and its frame goes with it (#16191).
-            while (fdepth > 0 && fn_kind[fdepth] == "s" && sdepth < fn_sd[fdepth]) pop_fn()
             if (opsok) {
                 op = (i < n ? qsplit_op[i] : ";")
                 # A pipeline or AND-OR list can continue on the next line.
@@ -9593,14 +9644,6 @@ _extract_rm_targets_awk() {
                 if (i < n && match(segs[i], /\\+$/) && RLENGTH % 2) continue
                 if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) continue
                 if (op == "&" && segs[i] == "" && i > 1 && qsplit_op[i - 1] == "|") continue
-                # Short-circuit tracking: a literal `false &&` or `true ||`
-                # (or `:`) skips the rest of the chain joined by the same operator.
-                if ((op == "&&" || op == "||") && !(("false" in active_fn) || ("true" in active_fn) || (":" in active_fn)) &&
-                    ((skip_on && skip_op == op && skip_depth == fdepth) ||
-                     (op == "&&" && seg ~ /^false[ \t]*$/) ||
-                     (op == "||" && seg ~ /^(true|:)[ \t]*$/))) {
-                    skip_on = 1; skip_op = op; skip_depth = fdepth
-                } else skip_on = 0
                 end_fn_command(op)
                 continued_list = (op == "|" || op == "&&" || op == "||")
             }

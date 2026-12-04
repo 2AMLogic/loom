@@ -445,7 +445,8 @@ assert_deny_reason_matches "#16365: a redirected foreground installer still upda
 assert_deny_reason_matches "#16365: an installer in the final stage can update the parent with lastpipe" \
     'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 # The final stage installs a binding only when the parent has enabled lastpipe.
-lastpipe_fixture='g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g'
+pipeline_setup='g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; };'
+lastpipe_fixture="$pipeline_setup : | configure; g"
 for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
     'echo shopt -s lastpipe >/dev/null;' 'printf "%s\n" shopt -s lastpipe >/dev/null;' \
     'printf "%s\n" '"'"'example; shopt -s lastpipe ; end'"'"' >/dev/null;' \
@@ -465,6 +466,23 @@ for pre in 'enable() { shopt -s lastpipe; }; enable;' \
     assert_deny_reason_matches "#16365: '$pre' leaves lastpipe enabled in the parent" \
         "$pre $lastpipe_fixture" '/usr/fixture-note$' "$REPO_ROOT"
 done
+# A pipeline in a function uses the shell options at the call.
+for job in 'shopt -s lastpipe; run() { : | configure; }; shopt -u lastpipe; run' \
+    'set -m; shopt -s lastpipe; : | configure' \
+    'shopt -s lastpipe; run() { : | configure; }; set -o monitor; run' \
+    'enable_jobs() { set -m; }; shopt -s lastpipe; enable_jobs; : | configure'; do
+    assert_allow "#16365: the caller keeps its original binding after '$job'" \
+        "$pipeline_setup $job; g" "$REPO_ROOT"
+done
+# Reverse the fixture so an executed installation leaves a harmless function.
+clear_binding='g() { rm -f fixture-note; }; configure() { g() { :; }; };'
+for job in 'run() { : | configure; }; shopt -s lastpipe; run' \
+    'shopt -s lastpipe; set -m; run() { : | configure; }; set +m; run' \
+    'shopt -s lastpipe; set -o monitor; set +o monitor; : | configure' \
+    'true && { configure; }' 'false && { :; } || configure'; do
+    assert_allow "#16365: the foreground call installs its harmless replacement after '$job'" \
+        "$clear_binding $job; cd /usr && g" "$REPO_ROOT"
+done
 # The option state is the one in effect when the pipeline runs, and separate
 # flags still enable it.
 assert_allow "#16365: lastpipe enabled AFTER the pipeline does not affect it" \
@@ -472,7 +490,9 @@ assert_allow "#16365: lastpipe enabled AFTER the pipeline does not affect it" \
 assert_deny_reason_matches "#16365: separate shopt flags enable lastpipe" \
     'shopt -s -q lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 # A call that a short-circuit operator provably skips installs nothing.
-for job in 'false && configure' 'true || configure' ': || configure' 'false && : && configure'; do
+for job in 'false && configure' 'true || configure' ': || configure' 'false && : && configure' \
+    'false && { configure; }' 'true || { configure; }' \
+    'false && { :; { configure; }; }' 'true || { :; configure; } || configure'; do
     assert_allow "#16365: the parent keeps its binding after skipped '$job'" \
         "g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; $job; g" "$REPO_ROOT"
 done
