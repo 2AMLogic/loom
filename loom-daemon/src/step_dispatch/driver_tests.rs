@@ -403,19 +403,19 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
     worker::set_host_root(first.path());
 
     for (item, retry) in [(1, None), (2, Some(0))] {
-        let answer = worker::claim(first.path(), item, StepRole::ChampionMerge);
+        let answer = worker::claim(first.path(), item, StepRole::ChampionMerge, None);
         assert!(
             matches!(answer, Ask::Refused(RefusalReason::NotEligible, r) if r.retry_after_s == retry)
         );
         assert!(worker::local_role_holds(second.path(), Instant::now()).is_empty());
     }
     assert!(matches!(
-        worker::claim(first.path(), 4, StepRole::Judge),
+        worker::claim(first.path(), 4, StepRole::Judge, None),
         Ask::Refused(RefusalReason::Held, _)
     ));
     let arm_champion = || {
         assert!(matches!(
-            worker::claim(first.path(), 3, StepRole::ChampionMerge),
+            worker::claim(first.path(), 3, StepRole::ChampionMerge, None),
             Ask::Refused(RefusalReason::NotEligible, r) if r.retry_after_s == Some(60)
         ));
         worker::role_hold_deadline_for_test(StepRole::ChampionPromote).unwrap()
@@ -492,7 +492,7 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
 
     let expiry = arm_champion();
     for item in 100..100 + ENTER_AFTER_FAILURES {
-        assert_eq!(worker::claim(first.path(), item, StepRole::Judge), Ask::FailOpen);
+        assert_eq!(worker::claim(first.path(), item, StepRole::Judge, None), Ask::FailOpen);
     }
     assert_eq!(worker::mode(), Mode::Fallback);
     assert_eq!(
