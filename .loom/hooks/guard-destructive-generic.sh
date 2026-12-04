@@ -9185,8 +9185,12 @@ _extract_rm_targets_scan() {
         # before the subshell opened (#16365).
         depth = fn_sd[frame]
         body_off = (sdepth > depth ? st_off[depth + 1] : off)
-        if (body_off && cdlink && !cdunres && curcwd ~ /^\//)
+        if (body_off && cdlink && !cdunres && curcwd ~ /^\//) {
             fn_base[id] = curcwd
+            # A later cd in the body shell moves the directory the caller
+            # is left in; pop_fn() re-reads it at the closing brace.
+            if (sdepth <= depth) fn_defs[frame] = fn_defs[frame] " " id
+        }
         return id
     }
     # Scope a definition made here takes effect in, or "" for the top-level
@@ -9247,8 +9251,19 @@ _extract_rm_targets_scan() {
             }
         }
     }
-    function pop_fn() {
+    function pop_fn(   n, arr, i) {
         if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_body[fdepth])
+        # A call of a nested definition starts in the directory the
+        # enclosing body leaves active, not the one at the definition (#16365).
+        # prevlink is the link before the `;` that precedes the closing brace.
+        if (fn_kind[fdepth] == "b" && (fdepth in fn_defs)) {
+            n = split(fn_defs[fdepth], arr, " ")
+            for (i = 1; i <= n; i++) {
+                if (prevlink && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
+                else { delete fn_base[arr[i]]; fn_baseunres[arr[i]] = 1 }
+            }
+            delete fn_defs[fdepth]
+        }
         # A plain group runs its body: a cd inside it really moved the
         # directory, so its `}` keeps the #15169 rule instead of restoring.
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
@@ -9326,6 +9341,7 @@ _extract_rm_targets_scan() {
             # Only `&&` guarantees the previous segment (and so any cd in it)
             # succeeded and ran in this shell; any other separator drops the
             # cd link and the target falls back to the session-cwd verdict.
+            prevlink = cdlink
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
                 !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
             sub(/^[ \t]+/, "", seg)
@@ -9535,6 +9551,8 @@ _extract_rm_targets_scan() {
             # emit_tok().
             if (!cdlink && (id in fn_base) && index(parts[k], CDM) == 0 && index(parts[k], UNRM) == 0)
                 print mark CDM fn_base[id] CDM parts[k]
+            else if (!cdlink && (id in fn_baseunres) && index(parts[k], CDM) == 0 && index(parts[k], UNRM) == 0)
+                print mark UNRM "c" parts[k]
             else
                 emit_tok(parts[k])
         }
