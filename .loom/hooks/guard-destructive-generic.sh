@@ -1885,6 +1885,35 @@ resolve_default_branch() {
 # of s from inside qsplit's loop, and a shared global would be clobbered
 # under that (#16267).
 _HASLIVESUBST_AWK='
+# BOUNDED OUTPUT BUFFER (#16488, Doctor round on PR #16680). qsplit(),
+# mask_gt() and mask_ws() build their result through these helpers, never by
+# `out = out substr(s, run, n)` per run. The one-true-awk charges a full walk
+# of the WHOLE input string for every substr() (length plus two char-to-byte
+# offset conversions), so one substr per run is O(n) per run -- quadratic on
+# prose with a short run per word (10.3 s for 100 KiB, vs 2.7 s per-byte).
+# So: a SHORT run (<= 256 chars) is copied byte by byte out of the caller C[]
+# array, which never touches s; only a LONG run pays for one substr(), and
+# that cost is amortised over its >256 chars. Appends land in the small buffer
+# _ob (flushed at ~1 KiB), so a left-operand copy is bounded by the buffer,
+# not by everything built so far. Globals, not locals: the three callers never
+# nest, and each calls ob_reset() first.
+function ob_reset() { _oo = ""; _ob = ""; _obn = 0 }
+function ob_flush() { _oo = _oo _ob; _ob = ""; _obn = 0 }
+function ob_lit(t,   l) {
+    l = length(t)
+    if (l > 256) { ob_flush(); _oo = _oo t; return }
+    _ob = _ob t; _obn += l
+    if (_obn >= 1024) ob_flush()
+}
+function ob_run(s, C, a, b,   x, l) {
+    l = b - a
+    if (l <= 0) return
+    if (l > 256) { ob_flush(); _oo = _oo substr(s, a, l); return }
+    for (x = a; x < b; x++) _ob = _ob C[x]
+    _obn += l
+    if (_obn >= 1024) ob_flush()
+}
+function ob_done() { ob_flush(); return _oo }
 function has_live_subst(str,    i, c, bs, n, C) {
     bs = 0
     n = split(str, C, "")
@@ -2078,12 +2107,24 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C) {
+function qsplit(s, join_lines_only,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
-    out = ""
+    ob_reset()
     qsplit_nops = 0
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
+    # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
+    # the whole left operand at EVERY concatenation, so building `out` one
+    # byte at a time is O(n^2) there: 0.44 s in this helper and 5.5 s for the
+    # whole hook on a 100 KB command (awk 20200807; gawk and mawk append in
+    # place and never showed it). Since upstream d322b2b / 56dbbc2 every
+    # substr() also walks the string, so the fix has to cut BOTH counts.
+    # C[run..i-1] are verbatim bytes of s not appended yet. A byte is either
+    # verbatim (it just extends the run) or transformed -- a separator becomes
+    # "\n", a line continuation becomes nothing -- and the run is appended
+    # once, by ONE substr(), in front of the byte that replaces it, or at the
+    # end of input. Every byte decision below is the pre-#16488 one.
+    run = 1
     i = 1
     while (i <= n) {
         c = C[i]
@@ -2153,16 +2194,16 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
                 # EVERY remaining same-type quote is backslash-escaped -- which
                 # really is unterminated to the shell too (it would prompt for
                 # more input), so the same fail-closed fallback is the right
-                # answer and the separators after it stay live.
-                out = out c
+                # answer and the separators after it stay live. The quote byte
+                # itself is verbatim: it joins the pending run.
                 i++
                 continue
             }
             inner = substr(s, i + 1, ci - i - 1)
             if (join_lines_only || !has_live_subst(inner)) {
                 # Joining lines preserves the entire span. During segmentation,
-                # only an inert span keeps its separators literal.
-                out = out substr(s, i, ci - i + 1)
+                # only an inert span keeps its separators literal. Either way
+                # the span is one verbatim run.
                 i = ci + 1
                 continue
             }
@@ -2188,24 +2229,24 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # merging two pipeline segments into one -- which is how a later
             # segment'"'"'s `-i`-prefixed token ends up inside the earlier `sed`
             # segment'"'"'s own argument list, producing a phantom write-target `|`.
-            out = out c   # the opening quote, emitted literally
+            # The opening quote at i is verbatim and already inside the pending
+            # run; so is every byte of this walk that is not a separator. The
+            # closing quote at ci joins the run too (run <= ci holds here).
             k = i + 1
             while (k < ci) {
                 ch = C[k]
-                if (ch == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; k++; continue }
+                if (ch == ";") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; k++; run = k; continue }
                 if (ch == "&") {
-                    if (C[k + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; k += 2; continue }
-                    if (C[k + 1] == ">") { out = out ch; k++; continue }   # &> / &>> redirection (#16203, see header)
-                    out = out "\n"; qsplit_op[++qsplit_nops] = "&"; k++; continue
+                    if (C[k + 1] == "&") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; k += 2; run = k; continue }
+                    if (C[k + 1] == ">") { k++; continue }   # &> / &>> redirection (#16203, see header)
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; k++; run = k; continue
                 }
                 if (ch == "|") {
-                    if (C[k + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; k += 2; continue }
-                    out = out "\n"; qsplit_op[++qsplit_nops] = "|"; k++; continue
+                    if (C[k + 1] == "|") { ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; k += 2; run = k; continue }
+                    ob_run(s, C, run, k); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; k++; run = k; continue
                 }
-                out = out ch
                 k++
             }
-            out = out qc   # the real closing quote -- emitted literally, never re-opened
             i = ci + 1
             continue
         }
@@ -2227,7 +2268,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # even/odd backslash-parity scan has_live_subst() (line ~1539,
             # #7498) already performs for the same reason: only a backslash
             # preceded by an EVEN number of backslashes is itself live.
-            out = out c C[i + 1]
+            # Both bytes are verbatim.
             i += 2
             continue
         }
@@ -2262,8 +2303,7 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # The token TEXT is preserved byte-for-byte (both bytes are
             # emitted, nothing is elided), so qsplit()'"'"'s verbatim-value
             # contract -- depended on by extract_rm_targets()/
-            # parse_force_ops() -- is unchanged.
-            out = out c C[i + 1]
+            # parse_force_ops() -- is unchanged. Both bytes join the run.
             i += 2
             continue
         }
@@ -2278,26 +2318,27 @@ function qsplit(s, join_lines_only,   out, n, i, c, j, qc, ci, inner, SQ, DQ, k,
             # directly above consumed every `\\` pair), so this backslash is
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
+            ob_run(s, C, run, i)
             i += 2
+            run = i
             continue
         }
         # The rm scanner first joins continued physical lines, then uses the
         # operators from a separate qsplit call for each logical line.
-        if (join_lines_only) { out = out c; i++; continue }
-        if (c == ";") { out = out "\n"; qsplit_op[++qsplit_nops] = ";"; i++; continue }
+        if (join_lines_only) { i++; continue }
+        if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
         if (c == "&") {
-            if (i < n && C[i + 1] == "&") { out = out "\n"; qsplit_op[++qsplit_nops] = "&&"; i += 2; continue }
-            if (i < n && C[i + 1] == ">") { out = out c; i++; continue }   # &> / &>> redirection (#16203, see header)
-            out = out "\n"; qsplit_op[++qsplit_nops] = "&"; i++; continue
+            if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
+            if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
-            if (i < n && C[i + 1] == "|") { out = out "\n"; qsplit_op[++qsplit_nops] = "||"; i += 2; continue }
-            out = out "\n"; qsplit_op[++qsplit_nops] = "|"; i++; continue
+            if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
+            ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
         }
-        out = out c
         i++
     }
-    return out
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 '
 
@@ -2885,12 +2926,21 @@ BEGIN {
 # (a masked-away `>` can only DROP a write target, never invent a new deny).
 # =============================================================================
 _MASKGT_AWK='
-function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C) {
+function mask_gt(s,   n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, btick, bq, C, run) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     MASK = sprintf("%c", 1)   # SOH -- placeholder for a quoted/arith-context ">"/"<" (never a real char)
-    out = ""
+    ob_reset()
     n = split(s, C, "")    # C[i] is character i of s (#16267)
+    # OUTPUT IN RUNS, NOT BYTES (#16488 -- the reason is qsplit()'"'"'s, a few
+    # hundred lines up, and the shape is mask_ws()'"'"'s just below). C[run..i-1]
+    # are verbatim bytes not appended yet; the only replacement is MASK for a
+    # masked ">" or "<", and the pending run is appended once, by ONE substr(),
+    # in front of it or at the end of input. Measured on the one-true-awk
+    # (20200807, 100 KB command, worktree cwd): 228 ms for this walk per-byte,
+    # the largest single cost left in extract_write_targets() once qsplit()
+    # and mask_ws() build in runs.
+    run = 1
     i = 1
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     adepth = 0   # `((...))` arithmetic-context nesting depth (unquoted only)
@@ -2907,7 +2957,7 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # every ">" is already masked regardless of escaping, so that
             # half of the ternary is a no-op there, not a behavior change.
             esc = 0
-            out = out ((mode == 2 || bq == 2) && c == ">" ? MASK : c)
+            if ((mode == 2 || bq == 2) && c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
@@ -2918,7 +2968,6 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # quotes in real bash, so it must stay a plain literal byte
             # there and must never suppress the next quote-close check.
             esc = 1
-            out = out c
             i++
             continue
         }
@@ -2931,46 +2980,42 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # touches `mode`, so mask_ws() lockstep and the #8211 span-boundary
             # handling are unchanged, and a backtick always closes the span
             # (resetting bq) so a quote can never hide the real close.
-            if (c == "`") { btick = 1 - btick; bq = 0; out = out c; i++; continue }
-            if (btick && bq == 0 && (c == SQ || c == DQ)) { bq = (c == SQ ? 1 : 2); out = out c; i++; continue }
+            if (c == "`") { btick = 1 - btick; bq = 0; i++; continue }
+            if (btick && bq == 0 && (c == SQ || c == DQ)) { bq = (c == SQ ? 1 : 2); i++; continue }
             if (btick && bq != 0) {
                 if ((bq == 1 && c == SQ) || (bq == 2 && c == DQ)) bq = 0
-                out = out (c == ">" ? MASK : c)
+                if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
                 i++
                 continue
             }
-            if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
+            if (c == SQ && !btick) { mode = 1; i++; continue }
+            if (c == DQ && !btick) { mode = 2; i++; continue }
             if (c == "(" && i < n && C[i + 1] == "(") {
                 adepth++
-                out = out "(("
                 i += 2
                 continue
             }
             if (c == ")" && i < n && C[i + 1] == ")" && adepth > 0) {
                 adepth--
-                out = out "))"
                 i += 2
                 continue
             }
             if (c == "[" && i < n && C[i + 1] == "[") {
                 tdepth++
-                out = out "[["
                 i += 2
                 continue
             }
             if (c == "]" && i < n && C[i + 1] == "]" && tdepth > 0) {
                 tdepth--
-                out = out "]]"
                 i += 2
                 continue
             }
             if ((adepth > 0 || tdepth > 0) && (c == ">" || c == "<")) {
-                out = out MASK
+                ob_run(s, C, run, i); ob_lit(MASK)
                 i++
+                run = i
                 continue
             }
-            out = out c
             i++
             continue
         }
@@ -2988,22 +3033,21 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
             # on mask_ws() above).
             if (c == SQ) {
                 if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) {
-                    out = out (C[i] C[i + 1] C[i + 2] C[i + 3])
-                    i += 4
+                    i += 4   # the four bytes are verbatim
                     continue
                 }
-                mode = 0; out = out c; i++; continue
+                mode = 0; i++; continue
             }
-            out = out (c == ">" ? MASK : c)
+            if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
             i++
             continue
         }
         # mode == 2 (double-quoted): only the matching quote ends the span.
-        if (c == DQ) { mode = 0; out = out c; i++; continue }
-        out = out (c == ">" ? MASK : c)
+        if (c == DQ) { mode = 0; i++; continue }
+        if (c == ">") { ob_run(s, C, run, i); ob_lit(MASK); i++; run = i; continue }
         i++
     }
-    return out
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 '
 
@@ -3112,37 +3156,69 @@ function mask_gt(s,   out, n, i, c, mode, SQ, DQ, MASK, adepth, tdepth, esc, bti
 # calls the other.
 # =============================================================================
 _MASKWS_AWK='
-function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C) {
+# `byte` repeated `count` times, built by doubling: O(count) bytes copied over
+# O(log count) concatenations, the same idiom pcm_blank() uses. Never
+# `r = r byte` in a loop -- on the one-true-awk that is O(count^2).
+function ws_maskrun(byte, count,   r, c) {
+    r = ""; c = byte
+    while (count > 0) {
+        if (count % 2 == 1) r = r c
+        count = int(count / 2)
+        if (count > 0) c = c c
+    }
+    return r
+}
+function mask_ws(s,   n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C, run, j, mk) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     SPMASK = sprintf("%c", 2)    # STX -- placeholder for a quoted space
     TABMASK = sprintf("%c", 3)   # ETX -- placeholder for a quoted tab
-    out = ""
+    ob_reset()
     n = split(s, C, "")    # C[i] is character i of s (#16267)
+    # OUTPUT IN RUNS, NOT BYTES (#16488 -- the reason is qsplit()'"'"'s, a few
+    # hundred lines up). C[run..i-1] are verbatim bytes not appended yet. The
+    # only byte that is not verbatim is a quoted space or tab, and a WHOLE run
+    # of the same whitespace is ONE replacement: the pending verbatim run and
+    # the mask run are each appended once. So there is one append -- and one
+    # substr(), which the one-true-awk also charges a full string walk for
+    # (upstream d322b2b / 56dbbc2) -- per RUN of masked whitespace, never one
+    # per byte. That second half matters as much as the runs do: pcm_blank()
+    # hands this function a blanked substitution body, i.e. 100 KB of spaces
+    # INSIDE quotes, and a per-byte append there is quadratic on the one-true-
+    # awk (5.5 s for the whole hook on awk 20200807, pre-#16488).
+    run = 1
     i = 1
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     esc = 0    # previous byte was an unescaped backslash (mode 0/2 only, #8025)
     btick = 0  # inside an unquoted `...` command substitution (#8211)
     while (i <= n) {
         c = C[i]
+        if (mode != 0 && (c == " " || c == "\t")) {
+            # Whitespace INSIDE a quoted span is masked (the #4934 contract
+            # above). Nothing but the span'"'"'s closing quote changes the mode
+            # inside the span, and the `esc` flag is set only in mode 0/2 and
+            # consumed by exactly the byte after the backslash, so every byte
+            # up to the end of this run of the same whitespace is masked the
+            # same way and the flag is cleared here exactly as the old per-byte
+            # esc branch cleared it. An escaped space OUTSIDE any quote is
+            # left unmasked (the esc branch below), exactly as before --
+            # modelling `a\ b` as one word is a separate behavioural question
+            # this fix deliberately does not open.
+            esc = 0
+            mk = (c == " " ? SPMASK : TABMASK)
+            for (j = i; j < n && C[j + 1] == c; j++) ;
+            ob_run(s, C, run, i); ob_lit(ws_maskrun(mk, j - i + 1))
+            i = j + 1
+            run = i
+            continue
+        }
         if (esc) {
             # This byte is backslash-escaped literal data -- never a quote
             # toggle (#8025). Byte-for-byte the same esc branch mask_gt()
             # carries (#6472), so the two passes reach the same quote-state
             # conclusion at every position, which is what the #4934 header
             # above requires of them.
-            #
-            # Whitespace is STILL masked when this escaped byte sits INSIDE a
-            # quoted span, for the same reason every other byte there is: it
-            # is one shell word with its neighbours, so splitting on it would
-            # break the token. An escaped space OUTSIDE any quote is left
-            # unmasked, exactly as before this change -- modelling `a\ b` as
-            # one word is a separate behavioural question this fix
-            # deliberately does not open.
             esc = 0
-            if (mode != 0 && c == " ") { out = out SPMASK; i++; continue }
-            if (mode != 0 && c == "\t") { out = out TABMASK; i++; continue }
-            out = out c
             i++
             continue
         }
@@ -3154,7 +3230,6 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # embedded-apostrophe idiom detected in the mode==1 branch below.
             # mask_gt() states and implements this identically.
             esc = 1
-            out = out c
             i++
             continue
         }
@@ -3162,10 +3237,9 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # An unquoted backtick span makes the quote characters inside it
             # literal data (#8211 -- see the header above for the measured
             # fail-OPEN and for why the direction is not free).
-            if (c == "`") { btick = 1 - btick; out = out c; i++; continue }
-            if (c == SQ && !btick) { mode = 1; out = out c; i++; continue }
-            if (c == DQ && !btick) { mode = 2; out = out c; i++; continue }
-            out = out c
+            if (c == "`") { btick = 1 - btick; i++; continue }
+            if (c == SQ && !btick) { mode = 1; i++; continue }
+            if (c == DQ && !btick) { mode = 2; i++; continue }
             i++
             continue
         }
@@ -3188,26 +3262,19 @@ function mask_ws(s,   out, n, i, c, mode, SQ, DQ, SPMASK, TABMASK, esc, btick, C
             # closing quote later in the word recognized as such.
             if (c == SQ) {
                 if (i + 3 <= n && C[i + 1] == "\\" && C[i + 2] == SQ && C[i + 3] == SQ) {
-                    out = out (C[i] C[i + 1] C[i + 2] C[i + 3])
-                    i += 4
+                    i += 4   # the four bytes are verbatim
                     continue
                 }
-                mode = 0; out = out c; i++; continue
+                mode = 0; i++; continue
             }
-            if (c == " ") { out = out SPMASK; i++; continue }
-            if (c == "\t") { out = out TABMASK; i++; continue }
-            out = out c
             i++
             continue
         }
         # mode == 2 (double-quoted): only the matching quote ends the span.
-        if (c == DQ) { mode = 0; out = out c; i++; continue }
-        if (c == " ") { out = out SPMASK; i++; continue }
-        if (c == "\t") { out = out TABMASK; i++; continue }
-        out = out c
+        if (c == DQ) { mode = 0; i++; continue }
         i++
     }
-    return out
+    ob_run(s, C, run, n + 1); return ob_done()
 }
 function unmask_ws(s) {
     gsub(sprintf("%c", 2), " ", s)
