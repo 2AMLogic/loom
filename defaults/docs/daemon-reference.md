@@ -2351,7 +2351,8 @@ a release with these surfaces is the fleet floor.
 The daemon merges its own `chore(loom): resync installed Loom to vX` PR, with no
 Judge or Champion, when a **strict** proof holds and checks are green on the
 same head: every changed file is an added/modified byte-copy (blob SHA) of its
-`defaults/` counterpart at tag `vX` (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
+`defaults/` counterpart at tag `vX`, except the four paths with no counterpart
+listed below (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
 `.agents/skills/<f>` to `defaults/.agents/skills/<f>`), the single-file surfaces
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
 exact-match entry, and the two whose source is named differently map as
@@ -2361,7 +2362,19 @@ read through the link, to its target's blob (#16338): `resync-installed.sh`
 copies it dereferenced, while the forge reports the link as a file carrying
 the link's own blob, which never equals the copy's. A target outside
 `defaults/`, absent, itself a symlink, or an unreadable link or target holds,
-naming the path. Operator ruling r7-q33
+naming the path. The four paths with no counterpart to
+byte-compare are proved in `waiver.rs::prove` instead, each failing closed
+(a removal or rename of one holds): `.claude/settings.json` is proved to be
+exactly the installer's hook wiring recomputed from the base and compared as
+JSON (`settings_wiring`, #16142); `.github/labels.yml` to be the base with only
+its managed labels block replaced by the tag's own block
+(`labels_block`, #16325); `.gitignore` to be the base plus added lines only,
+each a member of the daemon's `EPHEMERAL_PATTERNS` (`gitignore_additions`,
+#16325); and `.loom/install-metadata.json`, which has no counterpart, is
+admitted when added or modified in place, with its version checked separately
+in `prove` (the head's `loom_version` must equal the PR title's version). The
+per-path rules are those in `champion-pr-merge.md` § "Resync waiver for the
+kept-set hold (#13096)". Operator ruling r7-q33
 makes the release tag the review point for gate content, so **byte-identical
 merge-gate files land without a Judge**, provided the tag is a published,
 non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
