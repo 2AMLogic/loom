@@ -152,8 +152,7 @@ pub fn run_git(dir: &Path, args: &[&str]) -> CmdOutcome {
 /// (`"dep.repo_view"`, `"premise.repo_view"`), so the shared resolver books
 /// the call under the module that made it.
 pub(crate) fn resolve_repo(dir: &Path, op_tag: &'static str) -> Option<String> {
-    if let Some(nwo) = run_git(dir, &["remote", "get-url", "origin"])
-        .ok_stdout_trimmed()
+    if let Some(nwo) = crate::git_utils::origin_url_bounded(dir, DEFAULT_TIMEOUT)
         .as_deref()
         .and_then(crate::forge_cmd::parse_nwo_from_remote_url)
     {

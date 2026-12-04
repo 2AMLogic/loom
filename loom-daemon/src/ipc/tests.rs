@@ -91,6 +91,22 @@ fn test_handle_request_ping() {
     assert!(matches!(response, Response::Pong));
 }
 
+#[test]
+fn test_handle_request_allocator_stats_returns_current_pid() {
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::AllocatorStats);
+    match response {
+        Response::AllocatorStats { pid, stats } => {
+            assert_eq!(pid, std::process::id());
+            // The library test binary keeps the system allocator and never
+            // installs the jemalloc stats reader, so `stats` must be `None`
+            // rather than reporting an idle jemalloc arena.
+            assert_eq!(stats, None);
+        }
+        other => panic!("Expected AllocatorStats, got: {other:?}"),
+    }
+}
+
 // ===== ListTerminals =====
 
 #[test]

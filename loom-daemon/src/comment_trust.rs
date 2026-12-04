@@ -68,6 +68,11 @@ pub fn is_app_login(login: &str) -> bool {
     l.ends_with("[bot]") || l.starts_with("app/")
 }
 
+/// Translate a GitHub permission into the collaborator evidence used by the trust policy.
+pub(crate) fn collaborator_association(permission: &str) -> Option<String> {
+    matches!(permission, "admin" | "maintain" | "write").then(|| "COLLABORATOR".to_string())
+}
+
 /// Who wrote a comment or review, as the forge reported it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Author {
