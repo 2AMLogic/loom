@@ -159,14 +159,14 @@ section for the full carve-out list).
 **In an in-session sweep, do not inherit the orchestrator's `LOOM_SWEEP_ID`.** Only a `step-judge-<pr>-<epoch>` id names a Judge dispatch time; a run id such as `sweep-<timestamp>-…` is not one, and the gate must take the start from your PR judge lease instead. If your environment holds the orchestrator's run id, `unset LOOM_SWEEP_ID` before calling `post-verdict.sh`.
 
 **`post-verdict.sh` is the SOLE merge-gating verdict writer — never approve with a bare `gh pr edit --add-label "loom:pr"` or a hand-typed marker (#12136).** That bypass drops the marker (#6319), and post-#9258 a markerless `loom:pr` is a HARD STALL: re-queued, never merged.
-After completing the Verdict-Time CAS Recheck, use the command for your decision. Pass the review-start time and one body hash per linked issue for an approval. Build `ISSUE_BODY_ARGS=()` from the issue bodies you actually read. For each closing or partial reference (`Part of #N` or `Contributes to #N`), append `ISSUE_BODY_ARGS+=(--issue-body-sha "$N=$HASH")`. With no linked issues, leave the array empty. The body file contains your findings and the evidence for this head.
+After completing the Verdict-Time CAS Recheck, use the command for your decision. Pass the review-start time and one body hash per linked issue for an approval. Build `ISSUE_BODY_ARGS=()` from the issue bodies you actually read. Include issues linked by closing keywords, `Part of`, or `Contributes to`. With no linked issues, leave the array empty. The body file contains your findings and the evidence for this head.
 
 ```bash
 ./.loom/scripts/post-verdict.sh <number> approved "$VERDICT_SHA" \
     --review-started "$REVIEW_STARTED" "${ISSUE_BODY_ARGS[@]}" \
     --body-file "$VERDICT_BODY"
 ```
-For each issue you reconcile, save the complete assignment while its repository, number and hash are in scope: `ISSUE_HASH_LOCAL="$ISSUE_NUMBER=$ISSUE_HASH_N"` for an issue in the PR's own repository, `ISSUE_HASH_FOREIGN="$ISSUE_REPO#$ISSUE_NUMBER=$ISSUE_HASH_N"` for another repository's issue (`Part of OWNER/REPO#N`; hash that body where it lives, `gh api repos/OWNER/REPO/issues/N --jq .body`). Append each in its own double-quoted variable, `ISSUE_BODY_ARGS+=(--issue-body-sha "$ISSUE_HASH_FOREIGN")`, and omit entries for absent issues; the verdict guard admits that form, not a literal qualified key typed into the command (#16539).
+For each issue you reconcile, save the complete assignment while its repository, number and hash are in scope: `ISSUE_HASH_LOCAL="$ISSUE_NUMBER=$ISSUE_HASH_N"` for an issue in the PR's own repository, `ISSUE_HASH_FOREIGN="$ISSUE_REPO#$ISSUE_NUMBER=$ISSUE_HASH_N"` for another repository's issue (`Part of OWNER/REPO#N`; hash that body where it lives, `gh api repos/OWNER/REPO/issues/N --jq .body`). Append `ISSUE_BODY_ARGS+=(--issue-body-sha "$ISSUE_HASH_LOCAL")` or `ISSUE_BODY_ARGS+=(--issue-body-sha "$ISSUE_HASH_FOREIGN")` for that issue. The verdict guard accepts a qualified key passed in a double-quoted variable (#16539).
 
 ```bash
 ./.loom/scripts/post-verdict.sh <number> changes-requested "$VERDICT_SHA" \
@@ -644,8 +644,8 @@ tolerate `approve` / `request-changes` in a hand-posted marker (#12104) — neve
 emit those spellings yourself.
 
 Use the [verdict writer in Label Workflow](#label-workflow) for every merge-gating decision (#6382). Every **approval** also passes
-`--review-started "$REVIEW_STARTED"` and one `--issue-body-sha "N=$HASH"` per linked issue
-(the Stale-Read Gate in Label Workflow, #12614). `$VERDICT_SHA` is the `headRefOid` read
+`--review-started "$REVIEW_STARTED"` and one `--issue-body-sha` per linked issue.
+Use `N=HASH` for a local issue and `OWNER/REPO#N=HASH` for an issue in another repository, as shown in Label Workflow (#12614). `$VERDICT_SHA` is the `headRefOid` read
 in the Verdict-Time CAS Recheck immediately above the write; `post-verdict.sh`
 appends the marker itself —
 
