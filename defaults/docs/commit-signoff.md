@@ -31,100 +31,30 @@ A required check **named** `dco` or `sign-?off` (case-insensitive) is only a
 and LVS checks and passed on commits without a trailer. Routing on its name
 sent the PR to `loom:operator` and left Judge's finding unresolved.
 
-A candidate is tied to DCO only by a **run of that required context** on a commit
-with no `Signed-off-by:` trailer:
+## Checking an open PR
 
-| The run | What it shows | Verdict |
-|---|---|---|
-| is served by the DCO App (`app.slug` `dco`) | the DCO App itself | **DCO gate** — route |
-| **failed**, and its failure names the sign-off: a failed step or annotation matching `signed-off-by` or the word `dco` (for example, a step named "Verify Signed-off-by on every commit") | the job enforces the trailer | **DCO gate** — route |
-| **passed** (for example, the chip-design `signoff` job) | the check passes without a trailer | not a DCO gate — proceed |
-| anything else: no run yet, runs only on commits that carry a trailer, or a failure that never names the sign-off | no tie established | not a DCO gate — proceed |
-
-A pass outranks a failure: a DCO check cannot pass a commit with no trailer, so a
-later failure of the same check is about something else (a DRC error, a flaky
-job). Merge commits are never sampled, because a DCO check exempts them. A
-similar name, a `dco.yml` / `CONTRIBUTING.md` / `DCO` file, or a failing
-chip-design `signoff` job cannot establish the tie.
-
-"No tie" is deliberately **not** a route. A wrong `loom:operator` holds the PR
-until a human clears it; a missed gate corrects itself, because the agent's own
-trailer-less commit fails the check and the next pass reads that failure. The
-one gap is a job whose failed step and annotations never name the sign-off: when
-CI assessment reads such a job's log and it demands a `Signed-off-by:` trailer,
-that log is the same tie — route.
-
-### Decision block
-
-Run it from the repository checkout. `BASE` is the PR's base branch, `HEAD_SHA`
-the PR head (optional; its runs are read first). It reads the base branch's
-required contexts (a ruleset, then classic branch protection), samples check runs
-on `HEAD_SHA` and on the base branch's 15 most recent commits (trailer-less,
-non-merge ones only), and prints exactly one `DCO_GATE=` line.
+Set `PR_NUMBER` to the open PR number. Run the command from its repository
+checkout, or pass `--repo OWNER/REPO` to select the base repository. The
+daemon reads the base branch and current head from GitHub. It matches each required context by
+name and by its configured publisher (ruleset integration or classic branch
+protection app). A requirement that accepts any publisher matches by name.
 
 ```bash
-BASE="${BASE:-main}"       # the PR's base branch
-HEAD_SHA="${HEAD_SHA:-}"   # the PR head; its runs are read first
-dco_gate() {
-  local base="$1" head_sha="$2" sha c name app conclusion id details text candidates
-  local cand=() sample=() cruns=() notes=() pass_hit i
-  local fsha=() fid=() fjob=()
-  # 1. Required contexts on the base branch whose NAME matches: candidates only.
-  candidates="$({ gh api "repos/{owner}/{repo}/rules/branches/$base" --jq \
-      '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' 2>/dev/null
-    gh api "repos/{owner}/{repo}/branches/$base/protection/required_status_checks" --jq \
-      '(.contexts[]?, .checks[]?.context)' 2>/dev/null
-  } | sort -u | grep -iE 'dco|sign-?off' || true)"
-  while IFS= read -r c; do [[ -n "$c" ]] && cand+=("$c"); done <<<"$candidates"
-  [[ ${#cand[@]} -gt 0 ]] || { echo "DCO_GATE=proceed — no required check on $base is named dco/sign-off"; return 0; }
-  # 2. Commits with no trailer to read runs from: the PR head, then the base
-  #    branch's recent non-merge commits (a DCO check exempts merge commits).
-  if [[ -n "$head_sha" ]]; then
-    sha="$(gh api "repos/{owner}/{repo}/commits/$head_sha" --jq \
-      'if (.parents | length) > 1 or (.commit.message | split("\n") | any(.[]; test("^signed-off-by:"; "i"))) then empty else .sha end' 2>/dev/null)"
-    [[ -n "$sha" ]] && sample+=("$sha")
-  fi
-  while IFS= read -r sha; do [[ -n "$sha" ]] && sample+=("$sha"); done < <(gh api \
-    "repos/{owner}/{repo}/commits?sha=$base&per_page=15" --jq \
-    '.[] | select((.parents | length) < 2) | select(.commit.message | split("\n") | any(.[]; test("^signed-off-by:"; "i")) | not) | .sha' 2>/dev/null)
-  [[ ${#sample[@]} -gt 0 ]] || { echo "DCO_GATE=proceed — no trailer-less commit to read a run of ${cand[*]} from"; return 0; }
-  # 3. One check-run read per sampled commit; each candidate is decided alone.
-  for sha in "${sample[@]}"; do
-    cruns+=("$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100" --jq \
-      '.check_runs[] | [.name, .app.slug, .conclusion, (.id | tostring), (.details_url // "")] | @tsv' 2>/dev/null)")
-  done
-  for c in "${cand[@]}"; do
-    pass_hit="" fsha=() fid=() fjob=()
-    for i in "${!sample[@]}"; do
-      while IFS=$'\t' read -r name app conclusion id details; do
-        [[ "$name" == "$c" ]] || continue
-        [[ "$app" == "dco" ]] && { echo "DCO_GATE=operator — required check '$c' on $base is served by the DCO App"; return 0; }
-        [[ "$conclusion" == "success" ]] && { pass_hit="${sample[$i]}"; break; }
-        [[ "$conclusion" == "failure" ]] && { fsha+=("${sample[$i]}"); fid+=("$id"); fjob+=("${details##*/}"); }
-      done <<<"${cruns[$i]}"
-      [[ -n "$pass_hit" ]] && break
-    done
-    if [[ -n "$pass_hit" ]]; then notes+=("'$c' passed on $pass_hit, a commit with no trailer"); continue; fi
-    # A failure ties the candidate to DCO only when it names the sign-off.
-    for i in "${!fsha[@]}"; do
-      text="$({ gh api "repos/{owner}/{repo}/actions/jobs/${fjob[$i]}" --jq '.steps[]? | select(.conclusion == "failure") | .name' 2>/dev/null
-                gh api "repos/{owner}/{repo}/check-runs/${fid[$i]}/annotations" --jq '.[].message' 2>/dev/null
-              } | tr '\n' ' ')"
-      if grep -qi 'signed-off-by' <<<"$text" || grep -qiwe dco <<<"$text"; then
-        echo "DCO_GATE=operator — required check '$c' failed on ${fsha[$i]}, a commit with no trailer, naming the sign-off (${text})"; return 0
-      fi
-      notes+=("'$c' failed on ${fsha[$i]} without naming the sign-off")
-    done
-    [[ ${#fsha[@]} -eq 0 ]] && notes+=("no run of '$c' on a commit with no trailer")
-  done
-  echo "DCO_GATE=proceed — no DCO tie: $(IFS=';'; echo "${notes[*]}")"
-}
-dco_gate "$BASE" "$HEAD_SHA"
+loom-daemon forge dco-gate "$PR_NUMBER"
 ```
 
-- `DCO_GATE=operator`: stop. Apply the routing recipe below; fix nothing else.
-- `DCO_GATE=proceed`: not a DCO gate. Carry on with the review findings; the PR
-  needs no sign-off.
+| Evidence for a required context | Action |
+|---|---|
+| The DCO App publishes the matching run. | `DCO_GATE=operator`. Request an operator-signed replacement. |
+| A matching run fails a sign-off verification step, or a failure annotation reports a missing or invalid sign-off. | `DCO_GATE=operator`. The check may cover earlier PR commits even when the current tip is signed or is a merge. |
+| A matching run passes on an unsigned non-merge head. | This context permits unsigned work. Continue checking any other required contexts. |
+| Current evidence for a candidate is inconclusive, including a pending run or an unrelated failure. | Consult the 15 most recent base commits, newest first. Use the first decisive evidence on an unsigned non-merge commit for each remaining candidate. |
+| Reads succeed and no candidate establishes a DCO requirement. | `DCO_GATE=proceed`. Continue the handoff or repair. |
+| A necessary forge read fails or returns unreadable data. | The command exits nonzero and reports the failed read. Retry or report it before handoff. |
+
+A warning or notice about DCO metadata supplies no failure evidence. If CI
+assessment independently finds a job log that explicitly requires a missing
+`Signed-off-by:` trailer, use the same operator handoff.
 
 ## Routing recipe
 
