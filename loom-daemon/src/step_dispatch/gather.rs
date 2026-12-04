@@ -35,6 +35,19 @@
 //!   `updated_at`, at most [`MAX_MARKER_READS`] reads per tick. The read
 //!   fails open: a held PR without its records is drawn, and the pre-claim
 //!   still stands it down.
+//! - **the per-head bound's release** (#15967, [`super::hold_release`]): the
+//!   trusted comments of the open PRs carrying `loom:operator` (the same
+//!   cache), and for one whose hold record names the PR's current head the
+//!   head's CI fingerprint, at most [`super::hold_release::MAX_HOLD_RELEASE_READS`]
+//!   fresh reads per repo per tick. A hold whose head moved, or whose CI
+//!   state changed, is lifted in place: the label comes off and the record
+//!   is marked, so the PR gets one more look.
+//!
+//! - **a Judge step's inputs** (#16722, [`fill_judge_inputs`]): no read of
+//!   its own. From the head, the row, the snapshot's check summary and the
+//!   backstop's cached comment listing above, a drawn Judge step gets the
+//!   [`super::input_fingerprint::InputFingerprint`] its captain claim sends;
+//!   anything missing or stale sends none, and the captain decides by time.
 //!
 //! A read that fails or runs out of budget leaves its fact at the value that
 //! passes the item (a held PR without its marker reads as `blocked`): never a
@@ -52,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use super::input_fingerprint::{JudgeInputSkip, JudgeInputStats};
 use super::item_draw::DrawInput;
 use super::stage_entry::{GhEventsReader, StageEntry, StageEntryProvider};
 use crate::discovery::{Target, TickSnapshot};
@@ -61,6 +75,7 @@ use crate::forge_merge_queue::{
     mode::{resolve_merge_mode, MergeMode, MergeModeError},
 };
 use crate::forge_pull_listing::RestPull;
+use crate::host_affinity::HostConstraint;
 use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
@@ -114,6 +129,9 @@ pub struct Gathered {
     /// The item listing failed and the rows are the last good one
     /// ([`LAST_GOOD_TTL`] old at most).
     pub stale_listing: bool,
+    /// The repo's review lane is parked on this cause (#15971): its Judge
+    /// and Doctor steps leave the pool.
+    pub parked: Option<super::review_lane_park::Cause>,
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -226,6 +244,39 @@ pub fn has_tracker_marker(body: Option<&str>) -> bool {
     })
 }
 
+/// Whether the daemon writer `site` must NOT re-add `loom:issue` to `issue`
+/// in `root` (Issue #16162): a tracker is never work, so a restore that
+/// re-arms one buys a Builder draw and a Guide strip per pass, and the write
+/// on gf180-ldo#79 (2026-11-28) could not be attributed after the fact. So
+/// the one line this logs names the writer — site, issue, repo — and
+/// skipping the write is the suppression. A body the site could not read
+/// fails open: the write goes ahead, and that is logged too.
+#[must_use]
+pub(crate) fn tracker_restore_veto(
+    site: &str,
+    root: &Path,
+    issue: u32,
+    body: Option<&str>,
+) -> bool {
+    let Some(body) = body else {
+        log::warn!(
+            "{site}: the body of #{issue} in {} could not be read — re-adding `loom:issue` \
+             unchecked (fail-open, #16162)",
+            root.display()
+        );
+        return false;
+    };
+    if !has_tracker_marker(Some(body)) {
+        return false;
+    }
+    log::info!(
+        "{site}: NOT re-adding `loom:issue` to #{issue} in {} — the issue body carries the \
+         tracker marker, and a living tracker is never work (#16162)",
+        root.display()
+    );
+    true
+}
+
 /// A PR as the classifier reads it, from an issue-listing row alone: its
 /// body links it, its branch cannot (head unknown).
 #[must_use]
@@ -332,6 +383,9 @@ pub fn draw_inputs(
                 .and_then(|(row, label)| entry(row, label));
             DrawInput {
                 labels: own.map(|r| r.labels.clone()).unwrap_or_default(),
+                host_constraint: own.map_or_else(HostConstraint::default, |r| {
+                    crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
+                }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
                 stage_entry,
                 item,
@@ -444,7 +498,7 @@ pub fn hold_judge_backstop(
     let mut reads = 0usize;
     let mut held = 0usize;
     for item in items.iter_mut() {
-        if item.step() != Some(Step::Judge) {
+        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
             continue;
         }
         let Some(pr) = item.target() else { continue };
@@ -499,6 +553,204 @@ pub fn summary_verdicts(
             Some((sha.clone(), summary_pending(checks, now)))
         })
         .collect()
+}
+
+/// The input fingerprint of a Judge step (#16722,
+/// [`super::input_fingerprint`]) from what the draw already read, or the
+/// reason it could not be built ([`JudgeInputSkip`]): the PR's `head` from
+/// the open-PR listing, its issue-listing `row` (labels, comment count), the
+/// `checks` field at the head ([`summary_checks`] on the worklist,
+/// [`direct_checks`] on the direct backend), and the no-verdict backstop's
+/// cached comment `listing` for the row's `updated_at` (the trusted
+/// comments, and the listing's total count). The listing counts only when
+/// its total equals the row's own comment count: a listing read before a
+/// comment the row already counts (a 30 s read cache, a lagging gateway) is
+/// stale, and a stale input must never compare equal. No forge read. Pure.
+///
+/// # Errors
+/// The first input that is missing, stale or undecided.
+pub fn judge_fingerprint(
+    head: Option<&str>,
+    row: &RestIssue,
+    checks: Result<String, JudgeInputSkip>,
+    listing: Option<(&[serde_json::Value], u32)>,
+) -> Result<super::input_fingerprint::InputFingerprint, JudgeInputSkip> {
+    use super::input_fingerprint::{labels_field, trusted_from_comments};
+    let head = head
+        .filter(|h| !h.is_empty())
+        .ok_or(JudgeInputSkip::NoHead)?;
+    let checks = checks?;
+    let (comments, total) = listing.ok_or(JudgeInputSkip::NoListing)?;
+    if total != row.comments {
+        return Err(JudgeInputSkip::CountMismatch);
+    }
+    let fingerprint = super::input_fingerprint::InputFingerprint {
+        head: Some(head.to_string()),
+        base: None,
+        labels: Some(labels_field(row.labels.iter().map(String::as_str))),
+        checks: Some(checks),
+        trusted: Some(trusted_from_comments(comments).ok_or(JudgeInputSkip::UntrustedListing)?),
+    };
+    if fingerprint.is_complete_for(Step::Judge.as_str()) {
+        Ok(fingerprint)
+    } else {
+        Err(JudgeInputSkip::Incomplete)
+    }
+}
+
+/// The `checks` field from a worklist snapshot's check `summary` at the head
+/// ([`super::input_fingerprint::checks_field`]). A summary whose state is
+/// `none` (no deciding check rows at the head, e.g. every run ended
+/// `startup_failure`) or empty is [`JudgeInputSkip::ChecksUndecided`]: the
+/// Judge's answer there turns on the head's age (`judge.md` §"Pending is
+/// not always running"), which no input records, so equal inputs would hold
+/// it past the point where it re-triggers or parks. Pure.
+///
+/// # Errors
+/// [`JudgeInputSkip::ChecksUndecided`], as above.
+pub fn summary_checks(
+    summary: &crate::discovery::Checks,
+    now: DateTime<Utc>,
+) -> Result<String, JudgeInputSkip> {
+    let state = summary.state.trim();
+    if state.is_empty() || state.eq_ignore_ascii_case("none") {
+        return Err(JudgeInputSkip::ChecksUndecided);
+    }
+    Ok(super::input_fingerprint::checks_field(
+        &summary.state,
+        summary_pending(summary, now),
+        summary.started_at.as_deref(),
+    ))
+}
+
+/// The `checks` field on the direct backend (#16781) from the CI facts the
+/// draw's own Judge CI hold left in the per-head cache
+/// ([`crate::pr_planning::ci_gate_cached_facts`]) with their read instant.
+/// Only a read made in this gather pass (at or after `since`) and read
+/// whole counts: an earlier pass's answer, or one cut short, is
+/// [`JudgeInputSkip::NoChecks`], never a guess that could compare equal.
+/// Settled-and-whole facts with no rows, or stuck CI, are
+/// [`JudgeInputSkip::ChecksUndecided`]
+/// ([`super::input_fingerprint::checks_field_direct`]). Pure.
+///
+/// # Errors
+/// As above.
+pub fn direct_checks(
+    facts: Option<(crate::pr_planning::CiGateFacts, Instant)>,
+    since: Instant,
+) -> Result<String, JudgeInputSkip> {
+    let (facts, at) = facts.ok_or(JudgeInputSkip::NoChecks)?;
+    if at < since || !facts.complete {
+        return Err(JudgeInputSkip::NoChecks);
+    }
+    super::input_fingerprint::checks_field_direct(&facts).ok_or(JudgeInputSkip::ChecksUndecided)
+}
+
+/// The per-head CI facts on the direct backend, with their read instant.
+pub type CiFacts<'a> = &'a dyn Fn(&str) -> Option<(crate::pr_planning::CiGateFacts, Instant)>;
+
+/// Where [`fill_judge_inputs`] finds the `checks` field at a Judge head.
+pub struct JudgeChecks<'a> {
+    /// The snapshot's per-PR check summaries (`None` off the worklist).
+    pub summaries: Option<&'a std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+    /// The draw's own CI facts at a head ([`direct_checks`]), for a PR the
+    /// snapshot has no summary for; `None` when there is no such source.
+    pub ci_facts: Option<CiFacts<'a>>,
+    /// When this gather pass began: a CI read before it is an earlier
+    /// pass's.
+    pub since: Instant,
+    pub now: DateTime<Utc>,
+}
+
+/// Set [`Item::inputs`] on every drawn Judge step whose inputs the draw
+/// read whole ([`judge_fingerprint`]), and return how many it set and why
+/// the rest got none ([`JudgeInputStats`], #16781). `rows` are the
+/// issue-listing rows, `checks` where the CI input comes from (the worklist
+/// summary when the snapshot has one for the PR, else the draw's own CI
+/// read at the head), `listing` the cached comment listing for a row. Every
+/// other step keeps `None` and its captain hold stays time-only. So does a
+/// Judge step drawn as an independent second review (#16709,
+/// [`Item::second_review`]): at the head the first Judge approved, with
+/// nothing else moved, its inputs would equal the first review's, and an
+/// input-equal captain hold would suppress the very review the
+/// second-runtime proof waits for. Pure.
+pub fn fill_judge_inputs(
+    items: &mut [Item],
+    heads: &HashMap<u32, String>,
+    rows: &[RestIssue],
+    checks: &JudgeChecks<'_>,
+    mut listing: impl FnMut(&RestIssue) -> Option<(Vec<serde_json::Value>, u32)>,
+) -> JudgeInputStats {
+    let by_number: HashMap<u32, &RestIssue> = rows
+        .iter()
+        .filter(|r| r.is_pull_request)
+        .map(|r| (r.number, r))
+        .collect();
+    let mut stats = JudgeInputStats::default();
+    for item in items.iter_mut() {
+        if item.step() != Some(Step::Judge) {
+            continue;
+        }
+        let built = (|| {
+            if item.second_review.is_some() {
+                return Err(JudgeInputSkip::SecondReview);
+            }
+            let pr = item.target().ok_or(JudgeInputSkip::NoRow)?;
+            let row = by_number.get(&pr).ok_or(JudgeInputSkip::NoRow)?;
+            let head = heads.get(&pr).map(String::as_str);
+            let summary = checks
+                .summaries
+                .and_then(|s| s.get(&pr))
+                .and_then(|e| e.checks.as_ref());
+            let field = match (summary, checks.ci_facts) {
+                (Some(summary), _) => summary_checks(summary, checks.now),
+                (None, Some(facts)) => match head.filter(|h| !h.is_empty()) {
+                    Some(h) => direct_checks(facts(h), checks.since),
+                    None => Err(JudgeInputSkip::NoHead),
+                },
+                (None, None) if checks.summaries.is_some() => Err(JudgeInputSkip::NoChecks),
+                (None, None) => Err(JudgeInputSkip::BackendDirect),
+            };
+            let cached = listing(row);
+            judge_fingerprint(head, row, field, cached.as_ref().map(|(c, n)| (c.as_slice(), *n)))
+        })();
+        match built {
+            Ok(fp) => {
+                item.inputs = Some(fp);
+                stats.set += 1;
+            }
+            Err(reason) => {
+                item.inputs = None;
+                stats.note_skip(reason);
+            }
+        }
+    }
+    stats
+}
+
+/// #16709: a Judge step drawn as an independent second review
+/// ([`Item::second_review`]) stands only while the PR's live head is the head
+/// the first approval approved. Otherwise (the head moved, or is unknown:
+/// fail closed) the item goes back to [`Step::ChampionHoldReevaluate`], which
+/// it would have been without the second-review row, and asks for nothing.
+/// Returns how many it turned back. Pure.
+pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -> usize {
+    let mut turned = 0usize;
+    for item in items.iter_mut() {
+        let Some(review) = item.second_review.as_ref() else {
+            continue;
+        };
+        let at_head = item
+            .pr
+            .and_then(|pr| heads.get(&pr))
+            .is_some_and(|live| crate::verdict_gate::same_sha(live, &review.head));
+        if !at_head {
+            item.second_review = None;
+            item.verdict = Verdict::Step(Step::ChampionHoldReevaluate);
+            turned += 1;
+        }
+    }
+    turned
 }
 
 /// Turn every [`Step::ChampionHoldReevaluate`] whose PR is still at the head
@@ -712,7 +964,9 @@ fn gate_stamps(
     out
 }
 
-type BackstopCache = HashMap<(String, u32), (Option<String>, Vec<serde_json::Value>)>;
+/// A PR's trusted comments cached for its row's `updated_at`, with the
+/// listing's total comment count (every author), when it parsed (#16722).
+type BackstopCache = HashMap<(String, u32), (Option<String>, Vec<serde_json::Value>, Option<u32>)>;
 
 fn backstop_cache() -> &'static Mutex<BackstopCache> {
     static CACHE: OnceLock<Mutex<BackstopCache>> = OnceLock::new();
@@ -722,7 +976,7 @@ fn backstop_cache() -> &'static Mutex<BackstopCache> {
 /// The trusted comments of PR `pr` of `slug` cached for its row's
 /// `updated_at` ([`pull_markers`]' cache rule), for the backstop check
 /// (#15097); `None` when not cached. The lock is held for the lookup only.
-fn backstop_comments_cached(
+pub(super) fn backstop_comments_cached(
     slug: &str,
     pr: u32,
     updated_at: &Option<String>,
@@ -731,15 +985,32 @@ fn backstop_comments_cached(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(slug.to_string(), pr))
-        .filter(|(at, _)| at == updated_at)
-        .map(|(_, comments)| comments.clone())
+        .filter(|(at, _, _)| at == updated_at)
+        .map(|(_, comments, _)| comments.clone())
+}
+
+/// [`backstop_comments_cached`] with the listing's total comment count, for
+/// the step's input fingerprint (#16722). `None` when nothing is cached for
+/// this `updated_at`, or the count is unknown. The lock is held for the
+/// lookup only.
+pub(super) fn backstop_listing_cached(
+    slug: &str,
+    pr: u32,
+    updated_at: &Option<String>,
+) -> Option<(Vec<serde_json::Value>, u32)> {
+    backstop_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(slug.to_string(), pr))
+        .filter(|(at, _, _)| at == updated_at)
+        .and_then(|(_, comments, total)| Some((comments.clone(), (*total)?)))
 }
 
 /// The trusted comments of PR `pr` of `slug`, read from the forge and cached
 /// for its row's `updated_at` (#15097); `None` when they cannot be read (the
 /// step is drawn). The lock is held for the insert only, never across the
 /// comment read.
-fn backstop_comments_read(
+pub(super) fn backstop_comments_read(
     slug: &str,
     root: &Path,
     pr: u32,
@@ -747,12 +1018,17 @@ fn backstop_comments_read(
 ) -> Option<Vec<serde_json::Value>> {
     // #12310: the backstop comment reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(slug, &pr.to_string(), root, true)?;
+    // The same read `fetch_trusted_comments` makes, kept whole long enough
+    // to count every comment (#16722: the fingerprint's completeness check).
+    let listing =
+        crate::comment_trust::records::fetch_comment_listing(slug, &pr.to_string(), root, true)?;
+    let comments = crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&listing)?;
+    let total =
+        crate::comment_trust::parse_listing(&listing).and_then(|all| u32::try_from(all.len()).ok());
     backstop_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((slug.to_string(), pr), (updated_at.clone(), comments.clone()));
+        .insert((slug.to_string(), pr), (updated_at.clone(), comments.clone(), total));
     Some(comments)
 }
 
@@ -834,6 +1110,7 @@ pub struct Listed {
     items: Vec<Item>,
     pulls_complete: bool,
     stale_listing: bool,
+    parked: Option<super::review_lane_park::Cause>,
 }
 
 /// [`gather`]'s forge half (module docs, [`Listed`]).
@@ -854,6 +1131,9 @@ pub fn list(
     let Some((gh_bin, root_dir, slug)) = target else {
         return Ok(None);
     };
+    // #16781: a CI read at a Judge head before this instant is an earlier
+    // pass's, never this draw's input.
+    let gather_start = Instant::now();
     // The tick's one snapshot is the only place the items come from (#12306).
     // #12310: the open-PR listing is discovery.
     let repo_snapshot = {
@@ -978,6 +1258,13 @@ pub fn list(
         .iter()
         .filter_map(|(n, p)| p.head_sha.clone().map(|sha| (*n, sha)))
         .collect();
+    let off_head = second_review_at_head(&mut items, &heads);
+    if off_head > 0 {
+        log::debug!(
+            "work_finder: {slug}: {off_head} second-review Judge step(s) back to Champion: the \
+             head moved off the approved one"
+        );
+    }
     // #12317: on a worklist repo the snapshot's check summary answers; a
     // head with none is read once (conditionally) and counted.
     let verdicts = summaries
@@ -1047,7 +1334,37 @@ pub fn list(
             );
         }
     }
-    snapshot.note_live_reads(landed_reads, marker_reads + backstop_reads.get(), ci_fallbacks.get());
+    // #15967: the per-head bound's own `loom:operator` hold lifts on a new
+    // head or a change in the head's CI state — exactly one more look.
+    let (holds_lifted, hold_reads) = super::hold_release::release_holds(
+        &slug,
+        root,
+        &rows,
+        &heads,
+        Path::new(&gh_bin),
+        Instant::now(),
+    );
+    if holds_lifted > 0 {
+        log::debug!(
+            "work_finder: {slug}: {holds_lifted} no-change hold(s) released for one more look"
+        );
+    }
+    // #15971: the repo-level breaker over those holds — once one cause holds
+    // enough of the repo's PRs, its Judge and Doctor steps are parked and one
+    // operator item names the cause.
+    let parked = super::review_lane_park::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        main_red,
+        stale_listing,
+    );
+    snapshot.note_live_reads(
+        landed_reads,
+        marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
+        ci_fallbacks.get(),
+    );
     let released: HashSet<u32> = rows
         .iter()
         .filter(|r| r.is_pull_request && has(&r.labels, "loom:auto-merge-ok"))
@@ -1063,6 +1380,27 @@ pub fn list(
     );
     if at_head > 0 {
         log::debug!("work_finder: {slug}: {at_head} held PR(s) unchanged since their hold");
+    }
+    // #16722: what each drawn Judge step's PR looks like, from the reads
+    // above (no read of its own), for the captain to compare. #16781: off
+    // the worklist the CI input is the Judge CI hold's own read at the head
+    // this pass (the per-head cache, never a new read).
+    let ci_facts = |sha: &str| crate::pr_planning::ci_gate_cached_facts(&root_dir, sha);
+    let judge_inputs = fill_judge_inputs(
+        &mut items,
+        &heads,
+        &rows,
+        &JudgeChecks {
+            summaries: summaries.as_ref(),
+            ci_facts: Some(&ci_facts),
+            since: gather_start,
+            now: Utc::now(),
+        },
+        |row| backstop_listing_cached(&slug, row.number, &row.updated_at),
+    );
+    snapshot.note_judge_inputs(&judge_inputs);
+    if judge_inputs.set > 0 {
+        log::debug!("work_finder: {slug}: {} Judge step(s) carry their inputs", judge_inputs.set);
     }
     let promote: Vec<u32> = items
         .iter()
@@ -1098,6 +1436,7 @@ pub fn list(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     }))
 }
 
@@ -1118,6 +1457,7 @@ pub fn finish(
         items,
         pulls_complete,
         stale_listing,
+        parked,
     } = listed;
     let mut events = GhEventsReader;
     let draw = draw_inputs(items, &rows, |row, label| {
@@ -1138,6 +1478,7 @@ pub fn finish(
         inputs: draw,
         pulls_complete,
         stale_listing,
+        parked,
     }
 }
 

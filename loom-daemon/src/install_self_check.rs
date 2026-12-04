@@ -981,37 +981,26 @@ pub fn read_config(repo_root: &Path) -> InstallSelfCheckConfig {
     }
 }
 
-fn env_truthy(name: &str) -> Option<bool> {
-    std::env::var(name)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-}
-
 /// Resolve whether the loop is enabled — **env > config > default(false)**.
 #[must_use]
 pub fn resolve_enabled(config: &InstallSelfCheckConfig) -> bool {
-    if let Some(v) = env_truthy(INSTALL_SELF_CHECK_ENABLE_ENV) {
-        return v;
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(INSTALL_SELF_CHECK_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve repair (act) mode — **env > config > default(false = report-only)**.
 #[must_use]
 pub fn resolve_repair(config: &InstallSelfCheckConfig) -> bool {
-    if let Some(v) = env_truthy(INSTALL_SELF_CHECK_REPAIR_ENV) {
-        return v;
-    }
-    config.repair.unwrap_or(false)
+    crate::env_flag::env_flag(INSTALL_SELF_CHECK_REPAIR_ENV)
+        .or(config.repair)
+        .unwrap_or(false)
 }
 
 /// Resolve the check cadence — **env > config > default**.
 #[must_use]
 pub fn resolve_interval(config: &InstallSelfCheckConfig) -> Duration {
-    std::env::var(INSTALL_SELF_CHECK_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(INSTALL_SELF_CHECK_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_INTERVAL_SECS), Duration::from_secs)
 }
@@ -1019,10 +1008,7 @@ pub fn resolve_interval(config: &InstallSelfCheckConfig) -> Duration {
 /// Resolve the token-ranking staleness threshold — **env > config > default**.
 #[must_use]
 pub fn resolve_ranking_max_age(config: &InstallSelfCheckConfig) -> Duration {
-    std::env::var(INSTALL_SELF_CHECK_RANKING_MAX_AGE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(INSTALL_SELF_CHECK_RANKING_MAX_AGE_ENV)
         .or(config.ranking_max_age_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_RANKING_MAX_AGE_SECS), Duration::from_secs)
 }
@@ -1157,14 +1143,11 @@ pub fn spawn_multi_install_self_check_task(
             ticker.tick().await;
             let (mut standing, mut unknown) = (Vec::new(), BTreeSet::new());
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "install_self_check: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "install_self_check",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots {
                 let config = read_config(&root);

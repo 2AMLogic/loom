@@ -221,7 +221,36 @@ fn each_class_maps_to_one_effect() {
             SLOW,
             Effect::Cooldown(cfg.refusal_cooldown),
         ),
+        // #15972: a Judge step refused at spawn for CI still running at its
+        // head takes the `ci_pending` no-op's cooldown.
+        (
+            StepRole::Judge,
+            out(OutcomeClass::Refused, "ci_pending"),
+            SLOW,
+            Effect::Cooldown(cfg.refusal_cooldown),
+        ),
         (StepRole::Judge, out(OutcomeClass::Refused, "claim_lost"), SLOW, Effect::Redraw),
+        // #13966 / #16599: a launch the provider refused — exhausted, or
+        // rate-limited past recovery — is uncharged however long it ran, and
+        // is never a state refusal (which would feed the refusal streak).
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            SLOW,
+            Effect::Uncharged,
+        ),
         (
             StepRole::Builder,
             out(OutcomeClass::Refused, "open_pr"),
@@ -379,6 +408,45 @@ fn a_ci_pending_noop_takes_the_short_window() {
     assert_eq!(rec.cooling_until, Some(now + chrono::Duration::hours(1)));
 }
 
+/// #16588: a Champion merge stop that names `reason=broker_unavailable` — on
+/// either stop word — parses to that typed token: a no-write stop (kept with
+/// no post-state to read), an external wait (the short window, never a
+/// repeat-cap run, never the no-op hour), and a spawn refused for it cools
+/// the pair the same way. Any other `reason=` on the same word is untouched.
+#[test]
+fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
+    let cfg = LedgerConfig::default();
+    let typed = out(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    for word in ["requeued", "skipped"] {
+        let line = format!("CHAMPION-STEP mode=pr item=7 outcome={word} reason=broker_unavailable");
+        let parsed = parse_outcome_line(&line, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed, typed, "{word}");
+        assert_eq!(classify(Some(&parsed), None), typed, "{word}");
+        assert_eq!(classify(Some(&parsed), Some(PostState::default())), typed, "{word}");
+    }
+    let other = parse_outcome_line(
+        "CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7",
+        StepRole::ChampionMerge,
+        7,
+    )
+    .unwrap();
+    assert_eq!(other, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &typed, SLOW, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert!(!counts_as_run(&typed));
+    let spawn_refused = out(OutcomeClass::Refused, BROKER_UNAVAILABLE);
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &spawn_refused, Duration::ZERO, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert_eq!(
+        crate::step_dispatch::step_end::ledger_reason(BROKER_UNAVAILABLE),
+        Some(BROKER_UNAVAILABLE)
+    );
+}
+
 #[test]
 fn noop_cools_the_item_step_for_the_noop_window() {
     let mut l = OutcomeLedger::default();
@@ -391,13 +459,14 @@ fn noop_cools_the_item_step_for_the_noop_window() {
 }
 
 /// A `pool_gate` or `claimed` refusal is in the draw's query the moment it
-/// is recorded, so the very next tick does not redraw the step; a state
-/// refusal arms nothing.
+/// is recorded, so the very next tick does not redraw the step; so is a
+/// Judge step's `ci_pending` spawn refusal (#15972); a state refusal arms
+/// nothing.
 #[test]
 fn a_pool_or_claim_refusal_cools_before_the_next_tick_and_a_state_refusal_does_not() {
     let mut l = OutcomeLedger::default();
     let now = t0();
-    for (item, reason) in [(1, "pool_gate"), (2, "claimed")] {
+    for (item, reason) in [(1, "pool_gate"), (2, "claimed"), (4, "ci_pending")] {
         let rec = l.record(item, StepRole::Curator, &out(OutcomeClass::Refused, reason), SLOW, now);
         assert_eq!(rec.effect, Effect::Cooldown(DEFAULT_REFUSAL_COOLDOWN));
         let next_tick = now + chrono::Duration::seconds(30);
@@ -704,6 +773,8 @@ fn refusals_and_ci_waits_are_not_runs() {
         (OutcomeClass::Refused, "claimed"),
         (OutcomeClass::Refused, "open_pr"),
         (OutcomeClass::Noop, "ci_pending"),
+        // #15972: the same wait, caught at the spawn.
+        (OutcomeClass::Refused, "ci_pending"),
     ]
     .into_iter()
     .enumerate()

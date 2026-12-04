@@ -89,10 +89,6 @@ fn test_is_loom_source_repo_directory_structure() {
     assert!(!is_loom_source_repo(workspace));
 
     // Create partial structure (not enough)
-    fs::create_dir(workspace.join("loom-api")).unwrap();
-    assert!(!is_loom_source_repo(workspace));
-
-    // Create more structure
     fs::create_dir(workspace.join("loom-daemon")).unwrap();
     assert!(!is_loom_source_repo(workspace));
 
@@ -113,7 +109,6 @@ fn test_self_install_returns_validation_report() {
     fs::create_dir(workspace.join(".git")).unwrap();
 
     // Create Loom source structure
-    fs::create_dir(workspace.join("loom-api")).unwrap();
     fs::create_dir(workspace.join("loom-daemon")).unwrap();
     fs::create_dir_all(workspace.join("defaults").join("roles")).unwrap();
     fs::write(workspace.join("defaults").join("config.json"), "{}").unwrap();
@@ -264,7 +259,6 @@ fn test_self_install_creates_dogfood_symlinks_on_fresh_clone() {
     let workspace = temp_dir.path();
 
     fs::create_dir(workspace.join(".git")).unwrap();
-    fs::create_dir(workspace.join("loom-api")).unwrap();
     fs::create_dir(workspace.join("loom-daemon")).unwrap();
     fs::create_dir_all(workspace.join("defaults").join("roles")).unwrap();
     fs::write(workspace.join("defaults").join("config.json"), "{}").unwrap();
@@ -363,7 +357,7 @@ fn test_dogfood_symlink_creation_never_fires_on_a_consumer_repo() {
     // `.claude/commands/loom/` and `.claude/agents/` content if that
     // logic ever ran outside `is_loom_source_repo()`. This workspace
     // deliberately has none of the loom-source markers (no
-    // `.loom-source`, no `loom-api`/`loom-daemon` directories) — the
+    // `.loom-source` or `loom-daemon` directory) — the
     // ordinary consumer-repo shape — with pre-existing REAL,
     // non-defaults-tracked command/agent files already on disk, exactly
     // as a real consumer project would have after installing Loom.
@@ -1383,12 +1377,15 @@ fn extract_markdown_link_targets(content: &str) -> Vec<String> {
 
 #[test]
 fn test_real_defaults_claude_md_links_resolve_after_install() {
-    // Issue #5975: every relative markdown link target in
-    // defaults/.loom/CLAUDE.md is authored resolving from repo root, but
-    // the FULL template is also installed verbatim to `.loom/CLAUDE.md`
-    // itself — one directory level deeper — where an un-rebased target
-    // 404s (e.g. `.loom/docs/daemon-reference.md` resolves to the
-    // nonexistent `.loom/.loom/docs/daemon-reference.md`).
+    // Issue #5975: every relative markdown link target in the installed
+    // `.loom/CLAUDE.md` must resolve from `.loom/` itself, one directory
+    // deeper than the repo root (an un-rebased target such as
+    // `.loom/docs/daemon-reference.md` would resolve to the nonexistent
+    // `.loom/.loom/docs/daemon-reference.md`).
+    //
+    // Since #16398 the template is authored in that installed form and
+    // installed byte for byte: nothing rewrites a link at install time, so
+    // this is now a check on the template itself, run over an installed tree.
     //
     // This runs the REAL installer against the actual shipped
     // `defaults/` tree (not a synthetic fixture, resolved via
@@ -1419,17 +1416,22 @@ fn test_real_defaults_claude_md_links_resolve_after_install() {
     assert!(claude_md_path.exists(), ".loom/CLAUDE.md should be installed");
     let content = fs::read_to_string(&claude_md_path).unwrap();
 
+    // The installed file is the template, byte for byte (#16398): no date,
+    // no placeholder, nothing filled in from this host.
+    let template = fs::read_to_string(defaults.join(".loom").join("CLAUDE.md")).unwrap();
+    assert_eq!(content, template, ".loom/CLAUDE.md must be installed as its template");
+
     // Sanity: the old, broken `.loom/docs/...`-from-`.loom/CLAUDE.md`
-    // link-target form must be fully gone.
+    // link-target form must be absent.
     assert!(
         !content.contains("](.loom/"),
-        ".loom/CLAUDE.md must not contain unrewritten `.loom/...` link targets, got: {content}"
+        ".loom/CLAUDE.md must not contain root-relative `.loom/...` link targets, got: {content}"
     );
 
     let targets = extract_markdown_link_targets(&content);
     assert!(
         targets.iter().any(|t| t.starts_with("docs/")),
-        "expected at least one localized docs/... link target, got: {targets:?}"
+        "expected at least one docs/... link target relative to .loom/, got: {targets:?}"
     );
 
     let claude_md_dir = claude_md_path.parent().unwrap();
@@ -1449,20 +1451,24 @@ fn test_real_defaults_claude_md_links_resolve_after_install() {
         assert!(
             resolved.exists(),
             ".loom/CLAUDE.md link target {target:?} does not resolve to an existing file at \
-                 {resolved:?} — a repo-root-relative link leaked into the .loom/CLAUDE.md copy \
-                 unrewritten (issue #5975)"
+                 {resolved:?} — a repo-root-relative link in the template would be installed \
+                 unrewritten (issues #5975, #16398)"
         );
     }
 
-    // .loom/AGENTS.md must pass the same check (issue #5975 AC #3) — a
-    // no-op today since it has zero markdown links, but this guards
-    // against a future edit silently reintroducing the same bug class.
+    // .loom/AGENTS.md must pass the same check (issue #5975 AC #3): the
+    // same installed-as-the-template rule, and every target resolving.
     let agents_md_path = workspace.join(".loom").join("AGENTS.md");
     assert!(agents_md_path.exists(), ".loom/AGENTS.md should be installed");
     let agents_content = fs::read_to_string(&agents_md_path).unwrap();
+    let agents_template = fs::read_to_string(defaults.join(".loom").join("AGENTS.md")).unwrap();
+    assert_eq!(
+        agents_content, agents_template,
+        ".loom/AGENTS.md must be installed as its template"
+    );
     assert!(
         !agents_content.contains("](.loom/"),
-        ".loom/AGENTS.md must not contain unrewritten `.loom/...` link targets"
+        ".loom/AGENTS.md must not contain root-relative `.loom/...` link targets"
     );
     let agents_md_dir = agents_md_path.parent().unwrap();
     for target in extract_markdown_link_targets(&agents_content) {
@@ -2473,4 +2479,307 @@ fn test_deep_merge_existing_wins_unit() {
     assert_eq!(base["shared"]["onlyConsumer"], serde_json::json!(9));
     // Arrays are replaced wholesale by the overlay (non-object value).
     assert_eq!(base["arr"], serde_json::json!([9]));
+}
+
+// ---- linked install mode (#16390) --------------------------------------------
+//
+// A consumer may commit a managed directory as a symlink into a shared,
+// immutable host install tree (#16387). `init` must then treat that directory
+// as read-only: nothing is cleaned, copied, chmod'ed, removed or verified
+// through the link, and the directory is reported in `report.linked`.
+
+/// Fingerprint every regular file under `root` — path, bytes and mode bits —
+/// without following symlinks, so a before/after pair proves a tree is
+/// byte-identical and had no executable bit flipped inside it.
+#[cfg(unix)]
+fn tree_fingerprint(root: &Path) -> Vec<(String, Vec<u8>, u32)> {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>, u32)>) {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir).unwrap().flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                walk(&path, root, out);
+            } else if file_type.is_file() {
+                let mode = fs::metadata(&path).unwrap().permissions().mode();
+                out.push((
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    fs::read(&path).unwrap(),
+                    mode,
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// The `defaults/` tree the linked-mode tests install from: one file in every
+/// managed directory, plus the role/skill trio `generate_all` needs.
+const LINKED_DEFAULTS: &[(&str, &str)] = &[
+    ("scripts/foo.sh", "#!/bin/sh\n# fresh\n"),
+    ("hooks/guard.sh", "#!/bin/sh\n# fresh\n"),
+    ("docs/x.md", "fresh\n"),
+    ("runtimes/claude.json", "{}\n"),
+    (".loom/bin/loom", "#!/bin/sh\n# fresh\n"),
+    (".claude/commands/loom/x.md", "fresh\n"),
+    ("roles/foo.md", "placeholder\n"),
+    ("roles/foo.json", r#"{"description":"Does foo things"}"#),
+    (".claude/commands/loom/foo.md", "# Foo Role\n\nDoes foo things.\n"),
+];
+
+/// Every managed directory a linked consumer commits as a symlink, mapped to
+/// the directory of the same name under the host tree.
+const LINKED_DIRS: &[&str] = &[
+    ".loom/roles",
+    ".loom/scripts",
+    ".loom/hooks",
+    ".loom/docs",
+    ".loom/runtimes",
+    ".loom/bin",
+    ".claude/commands/loom",
+    ".agents/skills",
+];
+
+/// A consumer-shaped workspace: its own `.git`, and NO `defaults/` of its own
+/// (unlike [`defaults_with`]'s temp root), so neither `is_loom_source_repo`
+/// nor `install_agent_skills_where`'s dogfood path-shape test fires.
+#[cfg(unix)]
+fn consumer_workspace(temp_dir: &TempDir) -> std::path::PathBuf {
+    let workspace = temp_dir.path().join("ws");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    workspace
+}
+
+/// Build a read-only host tree holding a STALE, non-executable counterpart of
+/// every file `defaults` ships under `LINKED_DIRS`, then point every
+/// `LINKED_DIRS` member in `workspace` at it. Any clean, copy, chmod or
+/// removal through a link would change the tree's fingerprint.
+#[cfg(unix)]
+fn link_workspace_dirs_to_read_only_host(workspace: &Path, defaults: &Path, host: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for rel in LINKED_DIRS {
+        let src_dir = defaults.join(rel);
+        if src_dir.is_dir() {
+            for entry in fs::read_dir(&src_dir).unwrap().flatten() {
+                if entry.file_type().unwrap().is_file() {
+                    let name = entry.file_name();
+                    let dst = host.join(rel).join(&name);
+                    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    let fresh = fs::read_to_string(entry.path()).unwrap();
+                    fs::write(&dst, format!("# stale\n{fresh}")).unwrap();
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+            }
+        } else {
+            fs::create_dir_all(host.join(rel)).unwrap();
+        }
+        let link = workspace.join(rel);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(host.join(rel), &link).unwrap();
+    }
+    // Read-only from here on: `a-w` on every directory and file.
+    let mut stack = vec![host.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+    }
+}
+
+/// Make a read-only host tree writable again so TempDir can remove it.
+#[cfg(unix)]
+fn make_writable_again(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_skips_symlinked_managed_dirs_and_leaves_read_only_host_identical() {
+    let (temp_dir, defaults) = defaults_with(LINKED_DEFAULTS);
+    let workspace = consumer_workspace(&temp_dir);
+    let host = temp_dir.path().join("host");
+    fs::create_dir(workspace.join(".loom")).unwrap();
+    link_workspace_dirs_to_read_only_host(&workspace, &defaults, &host);
+    let before = tree_fingerprint(&host);
+    assert!(!before.is_empty(), "the host tree must hold files to protect");
+
+    let mut expected_linked: Vec<String> = LINKED_DIRS.iter().map(|d| d.to_string()).collect();
+    expected_linked.sort();
+
+    // Reinstall without --force, then with it: neither may touch the host.
+    for force in [false, true] {
+        let report =
+            initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), force)
+                .unwrap_or_else(|e| {
+                    panic!("init (force={force}) over a linked install failed: {e}")
+                });
+
+        let mut linked = report.linked.clone();
+        linked.sort();
+        assert_eq!(
+            linked, expected_linked,
+            "every linked managed directory is reported (force={force})"
+        );
+        assert!(
+            report.verification_failures.is_empty(),
+            "a linked directory must not surface as a verification failure (force={force}): {:?}",
+            report.verification_failures
+        );
+        let touched: Vec<String> = report
+            .added
+            .iter()
+            .chain(&report.updated)
+            .chain(&report.removed)
+            .chain(&report.preserved)
+            .chain(&report.preserved_repo_owned)
+            .chain(&report.preserved_unmanaged)
+            .cloned()
+            .collect();
+        for path in &touched {
+            assert!(
+                !LINKED_DIRS
+                    .iter()
+                    .any(|d| path == d || path.starts_with(&format!("{d}/"))),
+                "a file inside a linked directory was reported as written (force={force}): {path}"
+            );
+        }
+        assert_eq!(
+            tree_fingerprint(&host),
+            before,
+            "the read-only host tree must be byte-identical after init (force={force})"
+        );
+        for rel in LINKED_DIRS {
+            let link = workspace.join(rel);
+            assert!(link.is_symlink(), "{rel} must still be a symlink (force={force})");
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                host.join(rel),
+                "{rel} must still point at the host (force={force})"
+            );
+        }
+    }
+    make_writable_again(&host);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_reports_dangling_symlinked_managed_dirs_without_failing() {
+    let (temp_dir, defaults) = defaults_with(LINKED_DEFAULTS);
+    let workspace = consumer_workspace(&temp_dir);
+    let missing = temp_dir.path().join("missing-host");
+    let dangling = [
+        ".loom/roles",
+        ".loom/scripts",
+        ".loom/bin",
+        ".claude/commands/loom",
+    ];
+    fs::create_dir_all(workspace.join(".loom")).unwrap();
+    fs::create_dir_all(workspace.join(".claude").join("commands")).unwrap();
+    for rel in dangling {
+        std::os::unix::fs::symlink(&missing, workspace.join(rel)).unwrap();
+    }
+
+    let report =
+        initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
+            .unwrap_or_else(|e| panic!("init over dangling managed symlinks failed: {e}"));
+
+    let mut linked = report.linked.clone();
+    linked.sort();
+    let mut expected: Vec<String> = dangling.iter().map(|d| d.to_string()).collect();
+    expected.sort();
+    assert_eq!(linked, expected, "every dangling link is reported as linked");
+    assert!(report.verification_failures.is_empty(), "{:?}", report.verification_failures);
+    for rel in dangling {
+        let link = workspace.join(rel);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{rel} must still be a symlink"
+        );
+        assert!(!link.exists(), "{rel} must still dangle (nothing was created through it)");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_managed_dir_skips_symlinked_destination() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    let loom = workspace.join(".loom");
+    let host = temp_dir.path().join("host");
+    write_files(&defaults, &[("roles/builder.md", "fresh\n")]);
+    fs::create_dir_all(&loom).unwrap();
+    write_files(
+        &host,
+        &[
+            ("roles/builder.md", "stale\n"),
+            ("roles/obsolete.md", "stray\n"),
+        ],
+    );
+    std::os::unix::fs::symlink(host.join("roles"), loom.join("roles")).unwrap();
+    // A reinstall whose previous record attributes the host's files to Loom:
+    // an unguarded clean sweep would remove them.
+    write_prev_manifest(&workspace, &[".loom/roles/builder.md", ".loom/roles/obsolete.md"]);
+    let before = tree_fingerprint(&host);
+    let ownership = OwnershipBoundary::load(&workspace);
+
+    let mut report = InitReport::default();
+    sync_managed_dir(&defaults, &loom, "roles", true, &ownership, &mut report).unwrap();
+
+    assert_eq!(report.linked, vec![".loom/roles".to_string()]);
+    assert!(report.added.is_empty() && report.updated.is_empty(), "{report:?}");
+    assert!(report.removed.is_empty(), "nothing behind the link may be cleaned: {report:?}");
+    assert_eq!(tree_fingerprint(&host), before, "the link target must be byte-identical");
+    assert!(loom.join("roles").is_symlink());
+}
+
+/// An in-repo symlinked managed dir (`.loom/roles -> ../.agents-real/roles`,
+/// the #11426 shape) is written through: it lands in the consumer's own tree,
+/// so it must not be reported as linked or left stale.
+#[cfg(unix)]
+#[test]
+fn test_sync_managed_dir_writes_through_in_repo_symlink() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    let loom = workspace.join(".loom");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    write_files(&defaults, &[("roles/builder.md", "fresh\n")]);
+    write_files(&workspace, &[("real/roles/builder.md", "stale\n")]);
+    fs::create_dir_all(&loom).unwrap();
+    std::os::unix::fs::symlink("../real/roles", loom.join("roles")).unwrap();
+    let ownership = OwnershipBoundary::load(&workspace);
+
+    let mut report = InitReport::default();
+    sync_managed_dir(&defaults, &loom, "roles", false, &ownership, &mut report).unwrap();
+
+    assert!(report.linked.is_empty(), "in-repo link is not linked out: {report:?}");
+    assert_eq!(fs::read_to_string(workspace.join("real/roles/builder.md")).unwrap(), "fresh\n");
+    assert!(loom.join("roles").is_symlink());
 }

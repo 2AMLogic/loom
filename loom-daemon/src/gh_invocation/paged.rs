@@ -36,7 +36,9 @@
 //! single `--paginate` execution it always was (booked `pu`). It changes how
 //! reads that gate decisions are fetched, so it is validated on one host
 //! before it is the default: turn it on there and compare, per site, the
-//! `gh` spawn count (the `invoke github` spans per operation) and the
+//! `gh` spawn count (from the ledger, `forge calls --by caller`; the
+//! `invoke github` spans sample clean successful reads ~1 in 10 since #16167)
+//! and the
 //! `x-ratelimit-used` delta of each bucket against what the ledger charged
 //! (`loom-daemon forge calls --by caller|bucket`). With the walk on, each
 //! page's free `x-ratelimit-*` reading also feeds

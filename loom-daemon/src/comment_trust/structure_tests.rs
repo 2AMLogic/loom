@@ -62,7 +62,7 @@ const MARKER_FILES: &[(&str, &str)] = &[
     ("dep_recheck/forge.rs", "a PR's own closing refs, not the linked-PR guard"),
     (
         "forge_check_claim.rs",
-        "lease + lease-yield reader in read_freshest_live_lease (FETCH_SITES, #9453)",
+        "lease + lease-yield reader in read_freshest_live_lease_for (FETCH_SITES, #9453)",
     ),
     ("premise_check/cli.rs", "reader in forge_inputs (FETCH_SITES)"),
     ("premise_check/record.rs", "parser over already-filtered chunks"),
@@ -89,6 +89,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "#9062 timeline flag rows, trusted via policy.trusts_json in parse_label_events",
     ),
     ("worktree_ops/gh.rs", "linked-PR probe (FETCH_SITES)"),
+    (
+        "gitea_builder.rs",
+        "Gitea claim-probe lease + yield reader in lease (FETCH_SITES, #14938); authors are \
+         filtered by TrustedAuthors (allowlist or repository write access), the Gitea stand-in \
+         for author_association",
+    ),
     (
         "work_finder/landed_prefilter.rs",
         "writer + reader of loom:landed-route in read_route_marked; closes-graph counts MERGED PRs \
@@ -158,7 +164,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "policy.trusts_json(",
     ),
     ("cli/lease_co_occupancy.rs", "read_rows", "policy.trusted_ndjson("),
-    ("forge_check_claim.rs", "read_freshest_live_lease", "policy.trusted_ndjson("),
+    ("forge_check_claim.rs", "read_freshest_live_lease_for", "policy.trusted_ndjson("),
     ("sweep_registry/guards.rs", "issue_body_via_rest", "records::trusted_body("),
     (
         "sweep_registry/guards.rs",
@@ -230,6 +236,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(&forge.root)",
     ),
     ("stale_blocked/batch.rs", "parse_closing_refs", ""),
+    // #14938: Gitea claim-probe lease reader; every marker row must pass the
+    // Gitea trusted-author check before it can block a claim.
+    ("gitea_builder.rs", "lease", "trust.contains("),
 ];
 
 /// Production code of a source file: inline test modules cut off, comment

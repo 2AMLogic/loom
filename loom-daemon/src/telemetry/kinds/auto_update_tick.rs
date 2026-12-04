@@ -74,6 +74,8 @@ pub enum TickDecisionKind {
     /// Restart-required config changed since boot and the tick armed a
     /// same-binary restart for it (#12425).
     ConfigRestart,
+    /// The local daemon RSS exceeded its configured threshold.
+    RssRestart,
     /// The tick panicked. The loop recorded it and keeps running.
     Panic,
 }
@@ -90,6 +92,7 @@ impl TickDecisionKind {
             Self::Rebuild => "rebuild",
             Self::DrainWait => "drain_wait",
             Self::ConfigRestart => "config_restart",
+            Self::RssRestart => "rss_restart",
             Self::Panic => "panic",
         }
     }

@@ -701,11 +701,6 @@ pub(crate) enum MergePrCommand {
     /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
 
-    /// Read-only report of which required checks and paths forced the #8508
-    /// re-dates (#9746), from the trailers on the re-date commits reachable
-    /// from `--ref` (default origin/main) within `--since` (default 24h).
-    RedateReport(super::merge_pr_redate_report::RedateReportArgs),
-
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge
     /// whose current head does not carry `loom:pr`, unless
     /// `--allow-unapproved` asserts responsibility. Exit 0 = present or
@@ -904,13 +899,6 @@ pub(crate) enum MergePrCommand {
     /// decision — see `cli::merge_pr_closed_building`.
     ClosedBuilding(super::merge_pr_closed_building::ClosedBuildingArgs),
 
-    /// Did THIS PR's merge close `--issue` (#8942)? The gate in front of
-    /// Champion Step 4's negated-reference reopen. Facts on stdin (the
-    /// `--print-query` GraphQL response and/or REST issue + pull objects);
-    /// exit 0 = yes, 1 = no, 3 = could not answer, each with one
-    /// `LOOM-CLOSED-BY-MERGE` line — see `cli::merge_pr_closed_by_merge`.
-    ClosedByMerge(super::merge_pr_closed_by_merge::ClosedByMergeArgs),
-
     /// The post-merge stacked-child reconcile PLAN (#3747 item 1): the
     /// parent-branch gate, the `[{number, headRefName}]` children-rollup parse
     /// (on stdin) and each child's derived issue number. Prints
@@ -977,6 +965,14 @@ pub(crate) enum MergePrCommand {
     /// see `cli::merge_pr_pr_state`.
     PrState(super::merge_pr_pr_state::PrStateArgs),
 
+    /// The synchronous merge-retry loop and post-merge verification (#8191
+    /// slice): executes `forge_merge_pr`, classifies failures in-process
+    /// (`merge_pr::response`), routes retries in-process (`merge_pr::merge_route`),
+    /// and verifies `.merged` twice. Emits `LEVEL<TAB>msg` records ending in a
+    /// `LOOM-MERGE-EXEC ` sentinel, exiting 0 (merged), 1 (failed), 3 (head
+    /// moved), 5 (required check hold), or the status of a failed text helper.
+    MergeExec(super::merge_pr_merge_exec::MergeExecArgs),
+
     /// The per-attempt route of the synchronous merge-retry loop (#8191
     /// slice): stdin is the failed merge's response; prints `LOOM-MERGE-ROUTE
     /// AWAIT|SYNC|FAIL` plus its narration, exit 0. The shell routes on the
@@ -998,12 +994,6 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
-
-    /// The whole post-merge stacked-child reconcile pass (#8191 slice 3): plan,
-    /// per-child route, deferral comment or `reconcile-stack.sh`. Snapshot on
-    /// stdin; `LEVEL<TAB>message` records ended by `LOOM-STACKED-RECONCILE DONE`
-    /// — see `cli::merge_pr_stacked_reconcile`.
-    StackedReconcile(super::merge_pr_stacked_reconcile::StackedReconcileArgs),
 }
 
 impl MergePrCommand {
@@ -1013,7 +1003,6 @@ impl MergePrCommand {
             MergePrCommand::ReleaseHold(args) => args.run(),
             MergePrCommand::TreeChecks(args) => args.run(),
             MergePrCommand::RequiredChecks(args) => args.run(),
-            MergePrCommand::RedateReport(args) => args.run(),
             MergePrCommand::LoomPrGuard(args) => args.run(),
             MergePrCommand::LoomPrOverrideComment(args) => args.run(),
             MergePrCommand::HoldState(args) => args.run(),
@@ -1039,7 +1028,6 @@ impl MergePrCommand {
             MergePrCommand::PartialComment(args) => args.run(),
             MergePrCommand::ClassifyResponse(args) => args.run(),
             MergePrCommand::ClosedBuilding(args) => args.run(),
-            MergePrCommand::ClosedByMerge(args) => args.run(),
             MergePrCommand::ReconcilePlan(args) => args.run(),
             MergePrCommand::ReconcileChild(args) => args.run(),
             MergePrCommand::RetargetChildren(args) => args.run(),
@@ -1047,11 +1035,11 @@ impl MergePrCommand {
             MergePrCommand::RemoveGate(args) => args.run(),
             MergePrCommand::DiscoveredWorktree(args) => args.run(),
             MergePrCommand::PrState(args) => args.run(),
+            MergePrCommand::MergeExec(args) => args.run(),
             MergePrCommand::MergeRoute(args) => args.run(),
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
-            MergePrCommand::StackedReconcile(args) => args.run(),
         }
     }
 }

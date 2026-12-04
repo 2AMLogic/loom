@@ -1,8 +1,11 @@
 //! The `gh`-backed [`Source`] and [`Landing`] for the daemon's own resync
 //! landing (#13487). Thin on purpose: the rules are in [`super::waiver`].
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -15,10 +18,65 @@ use crate::self_spawn_log::output_tracked;
 /// Per-call deadline for one `gh` request.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The `mode` the tree API gives a symlink.
+const SYMLINK_MODE: &str = "120000";
+
+/// One upstream tree at a tag: path -> (`mode`, blob SHA).
+type Tree = Result<HashMap<String, (String, String)>, String>;
+
 /// `gh` reads and writes for one repo's resync PR.
 pub struct Gh<'a> {
     pub root: &'a Path,
     pub nwo: &'a str,
+    /// Each upstream tree by `(repo, tag)`, read once per proof.
+    trees: RefCell<HashMap<(&'static str, String), Rc<Tree>>>,
+}
+
+impl<'a> Gh<'a> {
+    pub fn new(root: &'a Path, nwo: &'a str) -> Self {
+        Self {
+            root,
+            nwo,
+            trees: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// `kind.upstream()`'s whole tree at `tag`, read once. A tree the API
+    /// truncates is `Err`: an entry missing from it could be a symlink.
+    fn tree(&self, kind: Kind, tag: &str) -> Rc<Tree> {
+        let key = (kind.upstream(), tag.to_string());
+        if let Some(tree) = self.trees.borrow().get(&key) {
+            return Rc::clone(tree);
+        }
+        let tree = Rc::new(
+            self.json(
+                "resync_waiver.upstream_tree",
+                &format!("repos/{}/git/trees/{tag}?recursive=1", kind.upstream()),
+            )
+            .and_then(|v| {
+                let entries = match (v["truncated"].as_bool(), v["tree"].as_array()) {
+                    (Some(false), Some(entries)) => entries,
+                    (Some(true), _) => {
+                        return Err(format!("upstream tree at {tag} is truncated"));
+                    }
+                    _ => return Err(format!("upstream tree at {tag} is unreadable")),
+                };
+                entries
+                    .iter()
+                    .map(|e| {
+                        let field = |k: &str| {
+                            e[k].as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| format!("upstream tree at {tag}: entry without {k}"))
+                        };
+                        Ok((field("path")?, (field("mode")?, field("sha")?)))
+                    })
+                    .collect()
+            }),
+        );
+        self.trees.borrow_mut().insert(key, Rc::clone(&tree));
+        tree
+    }
 }
 
 impl Gh<'_> {
@@ -72,6 +130,7 @@ impl Source for Gh<'_> {
         Ok(Pr {
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
+            base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
@@ -165,6 +224,91 @@ impl Source for Gh<'_> {
         Ok((v["type"].as_str() == Some("file"))
             .then(|| v["sha"].as_str().map(str::to_string))
             .flatten())
+    }
+
+    /// The tree is the only forge read that tells a symlink: the contents API
+    /// presents one as a file carrying the link's own blob (#16338). The
+    /// link's blob, read raw, is its target as committed.
+    fn upstream_symlink(
+        &self,
+        kind: Kind,
+        path: &str,
+        tag: &str,
+    ) -> Result<Option<String>, String> {
+        let tree = self.tree(kind, tag);
+        let entries = match tree.as_ref() {
+            Ok(entries) => entries,
+            Err(e) => return Err(e.clone()),
+        };
+        let Some((mode, sha)) = entries.get(path) else {
+            return Ok(None);
+        };
+        if mode != SYMLINK_MODE {
+            return Ok(None);
+        }
+        let text = self.gh(
+            "resync_waiver.upstream_link",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &format!("repos/{}/git/blobs/{sha}", kind.upstream()),
+            ],
+        )?;
+        Ok(Some(text))
+    }
+
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.upstream_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a tag that ships no such file; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let got = self.gh(
+            "resync_waiver.repo_text",
+            AccessIntent::Read,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            ],
+        );
+        match got {
+            Ok(raw) => Ok(Some(raw)),
+            // Absent, as a file the PR adds is at its base; anything else is unreadable.
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        let got = self.json(
+            "resync_waiver.repo_blob",
+            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+        );
+        match got {
+            Ok(v) => Ok((v["type"].as_str() == Some("file"))
+                .then(|| v["sha"].as_str().map(str::to_string))
+                .flatten()),
+            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -287,7 +431,7 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
     ) {
         return Waived::Held("the write scope does not allow this repo".to_string());
     }
-    let gh = Gh { root, nwo };
+    let gh = Gh::new(root, nwo);
     waiver::land(&gh, &gh, number)
 }
 
@@ -304,10 +448,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
     let nwo = match repo {
         Some(r) => r.to_string(),
         None => {
-            let probe = Gh {
-                root: &root,
-                nwo: "",
-            };
+            let probe = Gh::new(&root, "");
             match probe.gh(
                 "resync_waiver.repo_view",
                 AccessIntent::Read,
@@ -329,10 +470,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             }
         }
     };
-    let gh = Gh {
-        root: &root,
-        nwo: &nwo,
-    };
+    let gh = Gh::new(&root, &nwo);
     let verdict = if strict {
         waiver::evaluate_strict(&gh, pr)
     } else {

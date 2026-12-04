@@ -179,23 +179,19 @@ fn malformed_ordinals_yield_nothing() {
 }
 
 /// Canned full transcript for #14564: the CLI's refusal line followed by the
-/// adapter's `LOOM_TERMINAL_RESULT` record, scoped by its dispatch anchor.
-/// `exhaustion_reset_horizon` must yield the provider's epoch, not `None`.
+/// adapter's `LOOM_TERMINAL_RESULT` record, as one dispatch's region.
+/// `exhaustion_reset_horizon_in` must yield the provider's epoch, not `None`.
 #[test]
 fn full_observed_transcript_yields_the_provider_horizon() {
     let transcript = format!(
-        "sweep_id=current\n{OBSERVED_ORDINAL_REFUSAL}\n# LOOM_TERMINAL_RESULT v=2 provider=codex \
+        "{OBSERVED_ORDINAL_REFUSAL}\n# LOOM_TERMINAL_RESULT v=2 provider=codex \
          account=agent-3 category=TOKEN_EXHAUSTED exit_code=1 model=gpt-6.2-astra\n"
     );
     let expected = Some(
         u64::try_from(local(2026, 11, 25, 7, 44).timestamp()).expect("a 2026 instant is positive"),
     );
     assert_eq!(
-        exhaustion_reset_horizon(
-            &transcript,
-            "sweep_id=current",
-            TerminalClassification::TokenExhausted,
-        ),
+        exhaustion_reset_horizon_in(&transcript, TerminalClassification::TokenExhausted),
         expected,
     );
 }
@@ -234,35 +230,6 @@ fn the_last_refusal_in_the_region_wins() {
     );
 }
 
-/// Region discipline: a horizon printed by an *earlier* run sharing the same
-/// log file is never attributed to this dispatch.
-#[test]
-fn only_this_dispatch_region_is_scanned() {
-    let contents = format!(
-        "sweep_id=old\n{}\nsweep_id=current\nnothing to see here\n",
-        refusal_with("January 1, 2030 1:00 AM.")
-    );
-    assert_eq!(usage_limit_reset_after(&contents, "sweep_id=current"), None);
-    assert_eq!(
-        usage_limit_reset_after(&contents, "sweep_id=old"),
-        Some(local(2030, 1, 1, 1, 0)),
-    );
-    // An anchor that does not appear at all reads nothing, rather than falling
-    // back to the whole file.
-    assert_eq!(usage_limit_reset_after(&contents, "sweep_id=absent"), None);
-}
-
-/// The epoch helper the health path consumes agrees with the parsed instant.
-#[test]
-fn epoch_helper_matches_the_parsed_instant() {
-    let contents = format!("anchor\n{}\n", CAPTURED_USAGE_LIMIT_REFUSAL);
-    let instant = usage_limit_reset_after(&contents, "anchor").expect("captured form parses");
-    assert_eq!(
-        usage_limit_reset_epoch_after(&contents, "anchor"),
-        Some(u64::try_from(instant.timestamp()).expect("a 2026 instant is positive")),
-    );
-}
-
 /// A horizon is read as **host-local**, not as UTC. Pinning the wall-clock
 /// fields rather than the epoch keeps this assertion true in every timezone CI
 /// might run in — while still failing if the parser ever silently switched to
@@ -281,7 +248,7 @@ fn horizon_is_interpreted_in_host_local_time() {
 /// the two exhaustion arms.
 #[test]
 fn the_exhaustion_arms_consult_the_horizon() {
-    let contents = format!("anchor\n{CAPTURED_USAGE_LIMIT_REFUSAL}\n");
+    let region = format!("{CAPTURED_USAGE_LIMIT_REFUSAL}\n");
     let expected = Some(
         u64::try_from(local(2026, 9, 25, 15, 0).timestamp()).expect("a 2026 instant is positive"),
     );
@@ -290,7 +257,7 @@ fn the_exhaustion_arms_consult_the_horizon() {
         TerminalClassification::ModelCreditsExhausted,
     ] {
         assert_eq!(
-            exhaustion_reset_horizon(&contents, "anchor", category),
+            exhaustion_reset_horizon_in(&region, category),
             expected,
             "{category:?} is an exhaustion and must honour the refusal's own horizon",
         );
@@ -304,7 +271,7 @@ fn the_exhaustion_arms_consult_the_horizon() {
 /// exhaustion at all (a `Fatal` crash whose transcript quotes a refusal, say).
 #[test]
 fn no_other_classification_consults_the_horizon() {
-    let contents = format!("anchor\n{CAPTURED_USAGE_LIMIT_REFUSAL}\n");
+    let region = format!("{CAPTURED_USAGE_LIMIT_REFUSAL}\n");
     for category in [
         TerminalClassification::Success,
         TerminalClassification::TokenExpired,
@@ -316,7 +283,7 @@ fn no_other_classification_consults_the_horizon() {
         TerminalClassification::SessionLimit,
     ] {
         assert_eq!(
-            exhaustion_reset_horizon(&contents, "anchor", category),
+            exhaustion_reset_horizon_in(&region, category),
             None,
             "{category:?} is not an exhaustion and must not read a horizon",
         );
@@ -324,17 +291,14 @@ fn no_other_classification_consults_the_horizon() {
 }
 
 /// The gate is not a substitute for the region scoping: an exhaustion whose
-/// own dispatch region carries no refusal still reads nothing, rather than
-/// falling back to an earlier run's horizon in the same log.
+/// own dispatch region carries no refusal still reads nothing — the caller
+/// bounds the region (#15491), and this module never looks past it.
 #[test]
 fn an_exhaustion_outside_its_own_region_reads_nothing() {
-    let contents = format!("sweep_id=old\n{CAPTURED_USAGE_LIMIT_REFUSAL}\nsweep_id=current\n");
+    let region = "spawn-codex: resolving account\n# LOOM_TERMINAL_RESULT v=2 provider=codex \
+                  account=agent-3 category=TOKEN_EXHAUSTED exit_code=1 model=none\n";
     assert_eq!(
-        exhaustion_reset_horizon(
-            &contents,
-            "sweep_id=current",
-            TerminalClassification::TokenExhausted,
-        ),
+        exhaustion_reset_horizon_in(region, TerminalClassification::TokenExhausted),
         None,
     );
 }

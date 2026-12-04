@@ -343,6 +343,16 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // silently looking like "never updated" (#5980). Removed on a completed,
     // non-partial success — machine-local runtime state, never committed.
     ".loom/.resync-in-progress",
+    // Stale role-run marker (#16140): `.loom/.<role>-<N>-started`, found as a
+    // two-day-old `.loom/.judge-43-started` that no script in this repo
+    // writes. Unignored, it was `?? .loom/.judge-43-started` on a host's
+    // primary checkout — `check-main-clean.sh` exit 3 for every role on that
+    // host, `--quarantine` eligible to stash it, and a `git add -A` able to
+    // commit it. Ignored as a class rather than one role's filename;
+    // gitignore's `*` never crosses `/`, so a nested
+    // `.loom/.dir/judge-43-started` stays visible, and the bash backstop's
+    // glob arm in `is_loom_owned` draws the same line.
+    ".loom/.*-*-started",
     // Daemon-owned GH_CONFIG_DIR for GitHub App installation-token delivery
     // (#4458) — host-local hosts.yml/config.yml holding a live short-TTL
     // installation token, rewritten atomically by the credential refresh
@@ -592,6 +602,10 @@ pub fn is_credential_path(path: &str) -> bool {
 ///   `37dbc3eb8` the stale-blocked release status file.
 /// - `.loom/diagnostics/`: no writer since `b811fca8d` removed the shepherd
 ///   diagnostic writer; only installer tests populate the directory.
+/// - `.loom/.*-*-started`: no writer in this repo either (the marker was found
+///   leftover on a host, #16140), and the class is a glob, which neither this
+///   list's exact-or-trailing-slash entries nor the owned-path tables can
+///   express; `check-main-clean.sh`'s `is_loom_owned` matches it by glob.
 pub const DAEMON_RUNTIME_PATTERNS: &[&str] = &[
     ".loom/account-health.json",
     ".loom/account-health.lock",
@@ -1459,6 +1473,10 @@ mod tests {
             // #4641/#5014: salvage/backup sidecars from torn atomic writes.
             ".loom/*.bak",
             ".loom/logs/",
+            // #16140: stale role-run marker class `.loom/.<role>-<N>-started`
+            // (a two-day-old `.loom/.judge-43-started` wedged check-main-clean
+            // on exit 3 for every role on the host). Ignored as a class.
+            ".loom/.*-*-started",
             // #7818: daemon-owned GH_CONFIG_DIR credential trees — must be
             // ignored so a resync's `git add .loom` can never sweep a live
             // GitHub App installation token into the tree.

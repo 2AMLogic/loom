@@ -99,7 +99,11 @@ impl Harness {
         // Explicit env > API-key pool > nothing; resolved upstream so the
         // secret has exactly one consumer (#8401).
         credential.apply(&mut command);
+        // #14370: inside an OpenCode seat the login is the seat's own
+        // (`auth.json` in its data home), so the host advice below is wrong there.
+        let seated = super::nonempty_env(crate::tokens_pool::opencode_seat::ACTIVE_ENV).is_some();
         if guarded
+            && !seated
             && credential.source == Source::None
             && std::env::var_os("LOOM_NATIVE_AUTH_FILE").is_none_or(|value| value.is_empty())
         {
@@ -124,6 +128,7 @@ impl Harness {
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        None,
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 }
@@ -152,7 +157,8 @@ impl Harness {
             Self::OpenCode => {
                 // Probed before anything is provisioned: the launch `exec`s, so an
                 // unsupported CLI (or an unverified guard) can only be refused here.
-                let major = super::opencode_version::detect(&bin, guarded)?;
+                let probed = super::opencode_version::detect(&bin, guarded)?;
+                let major = probed.major;
                 if prompt.is_some() {
                     command.args(["run", "--format", "json"]);
                     match major {
@@ -166,12 +172,15 @@ impl Harness {
                     };
                 }
                 if guarded {
+                    // The probed version pins the plugin to the CLI that loads
+                    // it (#16377).
                     crate::native_tools::provision::configure(
                         &mut command,
                         root,
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        probed.version.as_deref(),
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 } else {
@@ -246,6 +255,7 @@ impl Harness {
                         self.name(),
                         &format!("{}/{}", selection.provider, selection.model),
                         &provider,
+                        None,
                     )
                     .map_err(|e| LaunchError::config(e.to_string()))?;
                 }

@@ -29,8 +29,10 @@
 #       GDP_BRANCH for the helpers below.
 #
 #   guide_docs_pr_gh [open-json] [merged-json] [closing-json] [create-exit] [list-exit]
-#       (Re)writes the stub gh. It answers `pr list --state open`, `pr list
-#       --state merged` and `pr view --json closingIssuesReferences` from the
+#       (Re)writes the stub gh. It answers the paged open-pulls listing
+#       (`api repos/{owner}/{repo}/pulls?state=open...`, page 1 from the
+#       open-json argument -- `[{"number":N,"headRefName":"..."}]` -- later
+#       pages empty), `pr list --state merged` and `pr view --json closingIssuesReferences` from the
 #       three JSON arguments, prints a fixed PR URL from `pr create` (after
 #       saving the body), and logs every call with `--body` values elided. It
 #       stamps the open-list and create calls with what the clone and its
@@ -127,9 +129,17 @@ suffix=""
 case "$1 $2" in
   "pr list") case "$*" in *"--state merged"*) ;; *) suffix="$(state)" ;; esac ;;
   "pr create") suffix="$(state)" ;;
+  "api repos/{owner}/{repo}/pulls?state=open"*) suffix="$(state)" ;;
 esac
 log_call "$suffix" "$@"
 case "$1 $2" in
+  "api repos/{owner}/{repo}/pulls?state=open"*)
+    [ @LIST_EXIT@ -eq 0 ] || { echo "stub gh: list failed" >&2; exit @LIST_EXIT@; }
+    case "${2##*page=}" in
+      1) printf '%s\n' '@OPEN@' | jq -c '[.[] | {number, head: {ref: .headRefName}}]' ;;
+      *) printf '[]\n' ;;
+    esac
+    ;;
   "pr list")
     [ @LIST_EXIT@ -eq 0 ] || { echo "stub gh: list failed" >&2; exit @LIST_EXIT@; }
     case "$*" in

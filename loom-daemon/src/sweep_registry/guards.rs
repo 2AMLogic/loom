@@ -108,10 +108,7 @@ pub(crate) struct OpenPrMemoEntry {
 /// Whether the verified-open-PR memo (Issue #6788) is enabled, per
 /// [`OPEN_PR_MEMO_ENABLE_ENV`]. Defaults **on**.
 fn open_pr_memo_enabled() -> bool {
-    match std::env::var(OPEN_PR_MEMO_ENABLE_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(OPEN_PR_MEMO_ENABLE_ENV)
 }
 
 /// Marker prefix a lease record's forge comment body starts with (Issue
@@ -319,8 +316,8 @@ pub(crate) enum LeaseOrderDecision {
 /// justifies it).
 #[must_use]
 pub fn resolve_collision_detection(repo_root: &Path) -> bool {
-    if let Ok(v) = std::env::var(COLLISION_DETECT_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(COLLISION_DETECT_ENV) {
+        return enabled;
     }
     let effective = crate::config_resolver::resolve_effective_config(repo_root);
     crate::config_resolver::get_path(&effective, "autonomous")
@@ -1187,6 +1184,8 @@ impl SweepRegistry {
             crate::forge_repo_facts::Lookup::Unavailable
             | crate::forge_repo_facts::Lookup::Legacy => {}
         }
+        // audited (#16431): the arm only returns; the gh call runs after the guard drops
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(cached) = self
             .owner_repo_cache
             .lock()
@@ -1281,9 +1280,7 @@ impl SweepRegistry {
     /// can agree on without risking silent divergence between the writer and
     /// the sweep-side fencing reader.
     fn lease_publish_raw_hostname(&self) -> bool {
-        std::env::var(LEASE_PUBLISH_HOSTNAME_ENV)
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false)
+        crate::env_flag::env_flag(LEASE_PUBLISH_HOSTNAME_ENV).unwrap_or(false)
     }
 
     /// The host identity to PUBLISH in a `loom:lease`/`loom:lease-yield`

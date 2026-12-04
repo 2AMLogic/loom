@@ -38,7 +38,11 @@
 //! cannot exceed `memory.max`, so its peak is the cap, not the build's real
 //! need. The flag is a signal only: a clipped peak is still folded into the
 //! history (a lower bound that lets the derived cap grow), and how history
-//! should treat it is #11094's to decide.
+//! should treat it is #11094's to decide. The one exception is the fixed
+//! backstop (#16271): a scope that ran into it was killed at the ceiling, so
+//! its peak is not folded in ([`observe_samples`] takes the host's backstop).
+//! The backstop never reads history, and a peak clipped by it would only
+//! mis-size `auto`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -190,7 +194,8 @@ impl From<(u64, u64)> for ScopeSample {
 /// Where a scope's applied `MemoryMax` came from (#12241), as
 /// `ram-scope-limit` decides it: an explicit value (`env`, `config`), derived
 /// from the repo's peak history (`history`), the derived value's floor
-/// (`floor`), or no limit (`none`).
+/// (`floor`), the fixed host backstop (`backstop`, #16271), or no limit
+/// (`none`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LimitSource {
@@ -199,6 +204,8 @@ pub enum LimitSource {
     Config,
     History,
     Floor,
+    /// The fixed backstop, a share of host RAM (#16271).
+    Backstop,
     None,
 }
 
@@ -210,6 +217,7 @@ impl LimitSource {
             Self::Config => "config",
             Self::History => "history",
             Self::Floor => "floor",
+            Self::Backstop => "backstop",
             Self::None => "none",
         }
     }
@@ -223,30 +231,42 @@ const MIB: u64 = 1024 * 1024;
 /// Classify an applied scope limit: no limit is `none`; a limit equal to the
 /// explicit MiB value (`explicit`, with the [`LimitSource`] it came from:
 /// `env` for `LOOM_SWEEP_MEMORY_MAX`, `config` for `autonomous.agentMemoryMax`)
-/// is that source; one equal to the floor is `floor`; any other is `history`
-/// (derived from the repo's peak).
+/// is that source; one equal to the host's fixed backstop (`backstop_mb`,
+/// #16271) is `backstop`; one equal to the floor is `floor`; any other is
+/// `history` (derived from the repo's peak).
 #[must_use]
 pub fn classify_limit(
     limit_bytes: Option<u64>,
     explicit: Option<(u64, LimitSource)>,
+    backstop_mb: Option<u64>,
     floor_mb: u64,
 ) -> LimitSource {
     let Some(limit) = limit_bytes else {
         return LimitSource::None;
     };
     let mb = limit / MIB;
-    match explicit {
-        Some((explicit_mb, source)) if limit % MIB == 0 && explicit_mb == mb => source,
-        _ if limit % MIB == 0 && mb == floor_mb => LimitSource::Floor,
-        _ => LimitSource::History,
+    if limit % MIB == 0 {
+        if let Some((explicit_mb, source)) = explicit {
+            if explicit_mb == mb {
+                return source;
+            }
+        }
+        if backstop_mb.is_some_and(|b| b == mb) {
+            return LimitSource::Backstop;
+        }
+        if mb == floor_mb {
+            return LimitSource::Floor;
+        }
     }
+    LimitSource::History
 }
 
 /// [`classify_limit`] against the settings `ram-scope-limit` resolved for
 /// `workspace` (env, then the config tiers; see
-/// [`crate::ram_scope_limit::resolve`]) -- the daemon's env is the env
-/// `spawn-claude.sh` and `ram-scope-limit` inherit. Without a workspace the
-/// daemon's own ([`crate::ram_scope_limit::DAEMON_WORKSPACE_ENV`]) is used.
+/// [`crate::ram_scope_limit::resolve`]) and this host's backstop -- the
+/// daemon's env is the env `spawn-claude.sh` and `ram-scope-limit` inherit.
+/// Without a workspace the daemon's own
+/// ([`crate::ram_scope_limit::DAEMON_WORKSPACE_ENV`]) is used.
 #[must_use]
 pub fn classify_limit_resolved(limit_bytes: Option<u64>, workspace: Option<&Path>) -> LimitSource {
     let resolved = match workspace {
@@ -257,12 +277,13 @@ pub fn classify_limit_resolved(limit_bytes: Option<u64>, workspace: Option<&Path
             crate::ram_scope_limit::resolve_process(&daemon)
         }
     };
-    classify_resolved(limit_bytes, &resolved)
+    classify_resolved(limit_bytes, &resolved, host_backstop_mb())
 }
 
 fn classify_resolved(
     limit_bytes: Option<u64>,
     resolved: &crate::ram_scope_limit::Resolved,
+    backstop_mb: Option<u64>,
 ) -> LimitSource {
     use crate::ram_scope_limit::{MaxMode, Source};
     let explicit = match (&resolved.max.value, &resolved.max.source) {
@@ -270,7 +291,15 @@ fn classify_resolved(
         (MaxMode::Mib(mb), Source::Config(..)) => Some((*mb, LimitSource::Config)),
         _ => None,
     };
-    classify_limit(limit_bytes, explicit, resolved.floor_mb.value)
+    classify_limit(limit_bytes, explicit, backstop_mb, resolved.floor_mb.value)
+}
+
+/// This host's fixed backstop in MiB (#16271):
+/// [`crate::ram_scope_limit::backstop_mb`] of host RAM, `None` when host RAM
+/// is unknown.
+#[must_use]
+pub fn host_backstop_mb() -> Option<u64> {
+    crate::ram_scope_limit::backstop_mb(crate::ram_scope_limit::host_total_mb())
 }
 
 /// The role an ended scope ran: the live role run's role
@@ -335,6 +364,157 @@ impl EndedScope {
     }
 }
 
+/// A scope's memory facts at its end, for the failure classifiers (#16273):
+/// the peak, the applied limit and the `memory.events` counters, from
+/// whichever source last saw them. All three are monotonic within one scope,
+/// so two readings combine field by field by maximum ([`ScopeMemory::max`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeMemory {
+    pub peak_bytes: u64,
+    /// The scope's `memory.max`; `None` = no limit.
+    pub limit_bytes: Option<u64>,
+    pub events: MemoryEvents,
+}
+
+impl ScopeMemory {
+    /// Whether the scope ran into its memory ceiling: the kernel OOM-killed a
+    /// process in it, or — no kill counted at the last read — it had a limit
+    /// and its usage touched it (`memory.events` `max`). A SIGKILL-shaped
+    /// death (a signal 9, the reaper's or the wrapper's 137) with this behind
+    /// it is a `memory-ceiling` death
+    /// (`observability::lifecycle::MEMORY_CEILING_CLASS`), never a bare
+    /// `killed-by-signal` or `exit-137`. Without either — a plain SIGKILL —
+    /// it is not.
+    #[must_use]
+    pub fn hit_ceiling(&self) -> bool {
+        self.events.oom_kill > 0 || (self.limit_bytes.is_some() && self.events.max > 0)
+    }
+
+    /// The larger of `self` and `other`, field by field.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            peak_bytes: self.peak_bytes.max(other.peak_bytes),
+            limit_bytes: self.limit_bytes.or(other.limit_bytes),
+            events: MemoryEvents {
+                max: self.events.max.max(other.events.max),
+                oom_kill: self.events.oom_kill.max(other.events.oom_kill),
+            },
+        }
+    }
+
+    /// The ceiling and the peak as the park comment names them:
+    /// `MemoryMax=<limit>, peak=<peak>` (`MemoryMax=none` without a limit).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let limit = self
+            .limit_bytes
+            .map_or_else(|| "none".to_string(), |l| l.to_string());
+        format!("MemoryMax={limit}, peak={}", self.peak_bytes)
+    }
+}
+
+impl From<ScopeSample> for ScopeMemory {
+    fn from(sample: ScopeSample) -> Self {
+        Self {
+            peak_bytes: sample.peak,
+            limit_bytes: sample.limit,
+            events: sample.events,
+        }
+    }
+}
+
+impl From<&InFlight> for ScopeMemory {
+    fn from(f: &InFlight) -> Self {
+        Self {
+            peak_bytes: f.peak_bytes,
+            limit_bytes: f.limit_bytes,
+            events: MemoryEvents {
+                max: f.events_max,
+                oom_kill: f.oom_kills,
+            },
+        }
+    }
+}
+
+impl From<&EndedScope> for ScopeMemory {
+    fn from(e: &EndedScope) -> Self {
+        Self {
+            peak_bytes: e.peak_bytes,
+            limit_bytes: e.limit_bytes,
+            events: e.events,
+        }
+    }
+}
+
+/// At most this many ended scopes' memory facts are remembered for
+/// [`scope_memory_at_end`] before the table is reset.
+const MAX_REMEMBERED_ENDED: usize = 4 * 256;
+
+/// The scopes the tick has already folded, by unit name: a step's end often
+/// runs after that fold ([`record_tick`]), when the scope's cgroup and its
+/// `inflight` entry are both gone, and this is the last place its facts live.
+fn ended_memory() -> &'static std::sync::Mutex<BTreeMap<String, ScopeMemory>> {
+    static ENDED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, ScopeMemory>>> =
+        std::sync::OnceLock::new();
+    ENDED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Remember `e`'s memory facts for the failure classifiers ([`emit_ended`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remember_ended(e: &EndedScope) {
+    let mut ended = ended_memory()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ended.len() >= MAX_REMEMBERED_ENDED {
+        ended.clear();
+    }
+    ended.insert(e.scope.clone(), ScopeMemory::from(e));
+}
+
+/// A scope's memory facts at its end (#16273), for the failure classifiers.
+/// The cgroup itself while it still exists (a step's end often runs before
+/// systemd collects the empty scope) — else the last sample a tick took:
+/// the ended record the tick folded ([`record_tick`]), else the persisted
+/// `inflight` entry ([`store_path`]); every source found is combined by
+/// maximum. `None` when nothing saw the scope: a run outside a scope, or a
+/// non-Linux host. Local reads only.
+#[must_use]
+pub fn scope_memory_at_end(unit: &str) -> Option<ScopeMemory> {
+    if unit.is_empty() || unit.contains('/') || unit.contains("..") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let direct = agents_slice_dir()
+        .and_then(|slice| read_scope_sample(&slice, unit))
+        .map(ScopeMemory::from);
+    #[cfg(not(target_os = "linux"))]
+    let direct: Option<ScopeMemory> = None;
+    let remembered = ended_memory()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(unit)
+        .copied();
+    let persisted = store_path()
+        .and_then(|path| load(&path).inflight.remove(unit))
+        .map(|f| ScopeMemory::from(&f));
+    combine_memory(direct, remembered, persisted)
+}
+
+/// [`scope_memory_at_end`]'s pure core: the readings every source found, by
+/// maximum; `None` when no source saw the scope.
+fn combine_memory(
+    direct: Option<ScopeMemory>,
+    remembered: Option<ScopeMemory>,
+    persisted: Option<ScopeMemory>,
+) -> Option<ScopeMemory> {
+    direct
+        .into_iter()
+        .chain(remembered)
+        .chain(persisted)
+        .reduce(ScopeMemory::max)
+}
+
 /// A live agent scope handed to [`observe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveScope {
@@ -369,8 +549,14 @@ fn push_sample(hist: &mut Vec<u64>, peak: u64) {
 
 /// Fold a scope's peak into history: role agents with a known role go to
 /// `roles[repo][role]`, sweeps and role-unknown scopes to `repos[repo]`.
-fn fold_history(store: &mut Store, f: &InFlight) {
+/// Not folded: a scope that ran into the fixed backstop (#16271), when
+/// `backstop_bytes` is this host's — it was killed at the ceiling, so its
+/// peak is the cap, not the build's need.
+fn fold_history(store: &mut Store, f: &InFlight, backstop_bytes: Option<u64>) {
     if f.peak_bytes == 0 {
+        return;
+    }
+    if f.clipped() && f.limit_bytes == backstop_bytes {
         return;
     }
     match (&f.role, f.issue) {
@@ -399,15 +585,17 @@ pub fn observe(
     live: &[LiveScope],
     read: impl Fn(&str) -> Option<(u64, u64)>,
 ) -> Vec<EndedScope> {
-    observe_samples(store, live, |s| read(s).map(ScopeSample::from))
+    observe_samples(store, live, |s| read(s).map(ScopeSample::from), None)
 }
 
 /// [`observe`] with full [`ScopeSample`]s: the limit and `memory.events`
-/// counters ride along to the ended scope (#12241).
+/// counters ride along to the ended scope (#12241). `backstop_bytes` is this
+/// host's fixed backstop (#16271), which a clipped scope is not folded under.
 pub fn observe_samples(
     store: &mut Store,
     live: &[LiveScope],
     read: impl Fn(&str) -> Option<ScopeSample>,
+    backstop_bytes: Option<u64>,
 ) -> Vec<EndedScope> {
     for l in live {
         let Some(sample) = read(&l.scope) else {
@@ -417,7 +605,7 @@ pub fn observe_samples(
             });
             if expired {
                 if let Some(f) = store.inflight.remove(&l.scope) {
-                    fold_history(store, &f);
+                    fold_history(store, &f, backstop_bytes);
                 }
             }
             continue;
@@ -453,7 +641,7 @@ pub fn observe_samples(
         let Some(f) = store.inflight.remove(&scope) else {
             continue;
         };
-        fold_history(store, &f);
+        fold_history(store, &f, backstop_bytes);
         ended.push(EndedScope {
             scope,
             limit_bytes: f.limit_bytes,
@@ -700,6 +888,8 @@ pub fn discover_scopes(
 /// [`record_tick`]'s Linux branch calls it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn emit_ended(e: &EndedScope, roots: &[PathBuf]) {
+    // #16273: the step's end reads these back when it classifies the death.
+    remember_ended(e);
     let who = e.issue.map_or_else(
         || format!("role agent {}", e.role.as_deref().unwrap_or("unknown")),
         |n| format!("issue #{n}"),
@@ -803,7 +993,7 @@ fn persist_tick(
         }
     };
     let before = store.clone();
-    let ended = observe_samples(&mut store, live, read);
+    let ended = observe_samples(&mut store, live, read, host_backstop_mb().map(|mb| mb * MIB));
     if store != before {
         save(path, &store);
     }
@@ -1211,14 +1401,60 @@ mod tests {
         let mib = 1024 * 1024;
         let env = |mb| Some((mb, LimitSource::Env));
         let cfg = |mb| Some((mb, LimitSource::Config));
-        assert_eq!(classify_limit(None, env(4096), 4096), LimitSource::None);
-        assert_eq!(classify_limit(Some(6000 * mib), env(6000), 4096), LimitSource::Env);
-        assert_eq!(classify_limit(Some(6000 * mib), cfg(6000), 4096), LimitSource::Config);
-        assert_eq!(classify_limit(Some(4096 * mib), None, 4096), LimitSource::Floor);
-        assert_eq!(classify_limit(Some(8452 * mib), None, 4096), LimitSource::History);
+        assert_eq!(classify_limit(None, env(4096), Some(24_985), 4096), LimitSource::None);
+        assert_eq!(
+            classify_limit(Some(6000 * mib), env(6000), Some(24_985), 4096),
+            LimitSource::Env
+        );
+        assert_eq!(
+            classify_limit(Some(6000 * mib), cfg(6000), Some(24_985), 4096),
+            LimitSource::Config
+        );
+        assert_eq!(classify_limit(Some(4096 * mib), None, Some(24_985), 4096), LimitSource::Floor);
+        assert_eq!(
+            classify_limit(Some(8452 * mib), None, Some(24_985), 4096),
+            LimitSource::History
+        );
         // An explicit value that is not the applied one is not the source.
-        assert_eq!(classify_limit(Some(8452 * mib), env(6000), 4096), LimitSource::History);
-        assert_eq!(classify_limit(Some(8452 * mib), cfg(6000), 4096), LimitSource::History);
+        assert_eq!(
+            classify_limit(Some(8452 * mib), env(6000), Some(24_985), 4096),
+            LimitSource::History
+        );
+        assert_eq!(
+            classify_limit(Some(8452 * mib), cfg(6000), Some(24_985), 4096),
+            LimitSource::History
+        );
+    }
+
+    #[test]
+    fn classify_limit_names_the_backstop() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            classify_limit(Some(24_985 * mib), None, Some(24_985), 4096),
+            LimitSource::Backstop
+        );
+        // Only the host's own backstop, and only a whole-MiB limit.
+        assert_eq!(
+            classify_limit(Some(24_984 * mib), None, Some(24_985), 4096),
+            LimitSource::History
+        );
+        assert_eq!(
+            classify_limit(Some(24_985 * mib + 1), None, Some(24_985), 4096),
+            LimitSource::History
+        );
+        assert_eq!(classify_limit(Some(24_985 * mib), None, None, 4096), LimitSource::History);
+        // An explicit value wins over an equal backstop.
+        assert_eq!(
+            classify_limit(
+                Some(24_985 * mib),
+                Some((24_985, LimitSource::Env)),
+                Some(24_985),
+                4096
+            ),
+            LimitSource::Env
+        );
+        // A backstop that equals the floor is the backstop.
+        assert_eq!(classify_limit(Some(4096 * mib), None, Some(4096), 4096), LimitSource::Backstop);
     }
 
     #[test]
@@ -1234,14 +1470,22 @@ mod tests {
         .unwrap();
         let none = |_: &str| None;
         let r = resolve(d.path(), &none);
-        assert_eq!(classify_resolved(Some(6000 * mib), &r), LimitSource::Config);
+        assert_eq!(classify_resolved(Some(6000 * mib), &r, Some(24_985)), LimitSource::Config);
         // Env wins over config and is labelled `env`.
         let env = |k: &str| (k == MAX_ENV).then(|| "7000".to_string());
         let r = resolve(d.path(), &env);
-        assert_eq!(classify_resolved(Some(7000 * mib), &r), LimitSource::Env);
+        assert_eq!(classify_resolved(Some(7000 * mib), &r, Some(24_985)), LimitSource::Env);
         // `auto` (no explicit value) stays history-derived.
         let r = resolve(tempfile::tempdir().unwrap().path(), &none);
-        assert_eq!(classify_resolved(Some(8452 * mib), &r), LimitSource::History);
+        assert_eq!(classify_resolved(Some(8452 * mib), &r, Some(24_985)), LimitSource::History);
+        // `backstop` mode applies the host's backstop to every scope.
+        std::fs::write(
+            d.path().join(".loom/config.json"),
+            r#"{"autonomous":{"agentMemoryMax":"backstop"}}"#,
+        )
+        .unwrap();
+        let r = resolve(d.path(), &none);
+        assert_eq!(classify_resolved(Some(24_985 * mib), &r, Some(24_985)), LimitSource::Backstop);
     }
 
     #[test]
@@ -1297,15 +1541,20 @@ mod tests {
             limit: Some(4 * GIB),
             events,
         };
-        observe_samples(&mut store, &l, |_| {
-            Some(sample(MemoryEvents {
-                max: 2,
-                oom_kill: 1,
-            }))
-        });
+        observe_samples(
+            &mut store,
+            &l,
+            |_| {
+                Some(sample(MemoryEvents {
+                    max: 2,
+                    oom_kill: 1,
+                }))
+            },
+            None,
+        );
         // A later read with lower counters (never happens in the kernel) loses nothing.
-        observe_samples(&mut store, &l, |_| Some(sample(MemoryEvents::default())));
-        let ended = observe_samples(&mut store, &[], |_| None);
+        observe_samples(&mut store, &l, |_| Some(sample(MemoryEvents::default())), None);
+        let ended = observe_samples(&mut store, &[], |_| None, None);
         assert_eq!(ended.len(), 1);
         let e = &ended[0];
         assert_eq!(e.limit_bytes, Some(4 * GIB));
@@ -1325,18 +1574,103 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_killed_at_the_backstop_is_not_history() {
+        // #16271: the backstop is a ceiling, not a measurement. A scope that
+        // ran into it was killed at the cap, so its peak is the cap.
+        let backstop = 24 * GIB;
+        let l = [live("a.scope", "r")];
+        let under = |events| ScopeSample {
+            peak: backstop,
+            current: backstop,
+            limit: Some(backstop),
+            events,
+        };
+        let mut store = Store::default();
+        store.repos.insert("r".into(), vec![3 * GIB]);
+        observe_samples(
+            &mut store,
+            &l,
+            |_| {
+                Some(under(MemoryEvents {
+                    max: 40,
+                    oom_kill: 1,
+                }))
+            },
+            Some(backstop),
+        );
+        let ended = observe_samples(&mut store, &[], |_| None, Some(backstop));
+        assert!(ended[0].clipped());
+        assert_eq!(store.repos["r"], vec![3 * GIB], "a kill at the backstop is not folded in");
+        assert!(store.inflight.is_empty());
+
+        // Only this host's backstop: the same scope under any other limit is
+        // still history.
+        let mut store = Store::default();
+        let other = Some(backstop + GIB);
+        observe_samples(
+            &mut store,
+            &l,
+            |_| {
+                Some(under(MemoryEvents {
+                    max: 40,
+                    oom_kill: 1,
+                }))
+            },
+            other,
+        );
+        observe_samples(&mut store, &[], |_| None, other);
+        assert_eq!(store.repos["r"], vec![backstop]);
+
+        // A peak that reached the backstop without a kill is the cap too.
+        let mut store = Store::default();
+        observe_samples(&mut store, &l, |_| Some(under(MemoryEvents::default())), Some(backstop));
+        observe_samples(&mut store, &[], |_| None, Some(backstop));
+        assert!(!store.repos.contains_key("r"), "clipped at the backstop: not folded");
+    }
+
+    #[test]
+    fn a_scope_under_the_backstop_that_stayed_below_it_is_history() {
+        // A 13 GiB compile under a 24 GiB backstop is a genuine peak; it is
+        // what lets `auto` learn the real need.
+        let backstop = 24 * GIB;
+        let mut store = Store::default();
+        let l = [live("a.scope", "r")];
+        observe_samples(
+            &mut store,
+            &l,
+            |_| {
+                Some(ScopeSample {
+                    peak: 13 * GIB,
+                    current: GIB,
+                    limit: Some(backstop),
+                    events: MemoryEvents::default(),
+                })
+            },
+            Some(backstop),
+        );
+        let ended = observe_samples(&mut store, &[], |_| None, Some(backstop));
+        assert!(!ended[0].clipped());
+        assert_eq!(store.repos["r"], vec![13 * GIB]);
+    }
+
+    #[test]
     fn an_unclipped_capped_peak_is_still_history() {
         let mut store = Store::default();
         let l = [live("a.scope", "r")];
-        observe_samples(&mut store, &l, |_| {
-            Some(ScopeSample {
-                peak: 3 * GIB,
-                current: GIB,
-                limit: Some(8 * GIB),
-                events: MemoryEvents::default(),
-            })
-        });
-        let ended = observe_samples(&mut store, &[], |_| None);
+        observe_samples(
+            &mut store,
+            &l,
+            |_| {
+                Some(ScopeSample {
+                    peak: 3 * GIB,
+                    current: GIB,
+                    limit: Some(8 * GIB),
+                    events: MemoryEvents::default(),
+                })
+            },
+            None,
+        );
+        let ended = observe_samples(&mut store, &[], |_| None, None);
         assert!(!ended[0].clipped());
         assert_eq!(store.repos["r"], vec![3 * GIB]);
     }
@@ -1374,5 +1708,71 @@ mod tests {
         assert!(ended.is_empty(), "not an ended scope");
         assert!(!store.inflight.contains_key("a.scope"));
         assert_eq!(*store.repos["r"].last().unwrap(), 5 * GIB, "peak folded");
+    }
+
+    fn memory(peak: u64, limit: Option<u64>, max: u64, oom: u64) -> ScopeMemory {
+        ScopeMemory {
+            peak_bytes: peak,
+            limit_bytes: limit,
+            events: MemoryEvents { max, oom_kill: oom },
+        }
+    }
+
+    /// #16273: an OOM-killed process in the scope is the ceiling; so is a
+    /// SIGKILL behind a limit the scope touched; a plain SIGKILL with no
+    /// limit event is not, and a kill by the global OOM killer in an
+    /// uncapped scope still is (it killed the agent all the same).
+    #[test]
+    fn hit_ceiling_reads_the_oom_kill_or_a_touched_limit() {
+        assert!(memory(8 * GIB, Some(8 * GIB), 12, 1).hit_ceiling());
+        assert!(memory(8 * GIB, Some(8 * GIB), 1, 0).hit_ceiling());
+        assert!(memory(13 * GIB, None, 0, 1).hit_ceiling());
+        assert!(!memory(3 * GIB, Some(8 * GIB), 0, 0).hit_ceiling());
+        assert!(!memory(13 * GIB, None, 0, 0).hit_ceiling());
+        assert!(!ScopeMemory::default().hit_ceiling());
+    }
+
+    #[test]
+    fn scope_memory_combines_by_maximum_and_names_ceiling_and_peak() {
+        let a = memory(4 * GIB, None, 2, 0);
+        let b = memory(3 * GIB, Some(8 * GIB), 0, 1);
+        let both = a.max(b);
+        assert_eq!(
+            both,
+            memory(4 * GIB, Some(8 * GIB), 2, 1),
+            "peak and counters by maximum, a limit from whichever read one"
+        );
+        assert_eq!(both.describe(), "MemoryMax=8589934592, peak=4294967296");
+        assert_eq!(a.describe(), "MemoryMax=none, peak=4294967296");
+        assert_eq!(combine_memory(None, None, None), None);
+        assert_eq!(combine_memory(Some(a), None, None), Some(a));
+        assert_eq!(combine_memory(None, Some(a), Some(b)), Some(both));
+        assert_eq!(combine_memory(Some(both), Some(a), Some(b)), Some(both));
+    }
+
+    /// A step's end that runs after the tick folded its scope still reads the
+    /// fold's facts; nothing is read for a unit that is not a unit name.
+    #[test]
+    fn an_ended_scope_is_remembered_for_the_classifiers() {
+        let unit = "loom-agent-step-builder-16273-remembered.scope";
+        remember_ended(&EndedScope {
+            scope: unit.into(),
+            repo: "loom".into(),
+            issue: Some(16273),
+            role: None,
+            peak_bytes: 8 * GIB,
+            limit_bytes: Some(8 * GIB),
+            events: MemoryEvents {
+                max: 3,
+                oom_kill: 1,
+            },
+        });
+        let got = scope_memory_at_end(unit).expect("the fold's facts");
+        assert_eq!(got.peak_bytes, 8 * GIB);
+        assert_eq!(got.limit_bytes, Some(8 * GIB));
+        assert!(got.hit_ceiling());
+        assert_eq!(scope_memory_at_end(""), None);
+        assert_eq!(scope_memory_at_end("../x"), None);
+        assert_eq!(scope_memory_at_end("a/b.scope"), None);
     }
 }

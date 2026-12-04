@@ -14,7 +14,8 @@
 //!
 //! A session that ran and left no usable review — [`WithheldClass::OutputMissing`],
 //! [`WithheldClass::VerdictInvalid`], [`WithheldClass::VerdictPlaceholder`],
-//! or a launched [`WithheldClass::InvocationFailed`] whose class the PR may
+//! a [`WithheldClass::VerdictTooLong`] review (too long to post whole), or a
+//! launched [`WithheldClass::InvocationFailed`] whose class the PR may
 //! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]) —
 //! is one **counted attempt** for its `(repo, pr, head, key)`. At most
 //! [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched per
@@ -100,7 +101,9 @@ pub fn ledger_path(root: &Path) -> PathBuf {
 /// Whether a withheld key is a counted attempt: the session ran and left no
 /// usable review. That is every [`WithheldClass::OutputMissing`],
 /// [`WithheldClass::VerdictInvalid`] and [`WithheldClass::VerdictPlaceholder`],
-/// and an [`WithheldClass::InvocationFailed`] session that launched and failed
+/// every [`WithheldClass::VerdictTooLong`] (a review too long to post whole
+/// is one the PR will likely get again, #16143), and an
+/// [`WithheldClass::InvocationFailed`] session that launched and failed
 /// with a class the PR may have caused — `timeout-ceiling`, an `exit-<n>`,
 /// `runtime-fatal`, `model-refusal`, `killed-by-signal`, an unclassified
 /// failure — so a head whose session always fails that way is still bounded
@@ -113,7 +116,8 @@ pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>)
     match class {
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => true,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong => true,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
@@ -181,7 +185,8 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
         WithheldClass::PostFailed => Backoff::Pr,
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => Backoff::None,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong => Backoff::None,
     }
 }
 
@@ -338,9 +343,11 @@ fn pin_id(pin: &Pin) -> PinId {
 }
 
 /// What the lane remembers between passes, in process memory: the
-/// pinned-instruction cache, the backoffs and ledger records whose save
-/// failed. One per process ([`process_memory`]), shared by every root and
-/// locked only briefly, never across a session (critique A9).
+/// pinned-instruction cache, the backoffs, ledger records whose save
+/// failed and what selection settled about each PR at its head
+/// ([`super::ratification_settled`], #15864). One per process
+/// ([`process_memory`]), shared by every root and locked only briefly, never
+/// across a session or a forge read (critique A9).
 #[derive(Debug, Default)]
 pub struct LaneMemory {
     /// Pinned instruction bodies: content at a full 40-hex commit never
@@ -356,6 +363,9 @@ pub struct LaneMemory {
     /// Ledger records whose save failed, by ledger path: merged into the
     /// next load so a host still stops at the cap when the disk refuses.
     unsaved: HashMap<PathBuf, Vec<AttemptRecord>>,
+    /// What selection settled about each `(repo, pr, head)`, so an unchanged
+    /// PR is not read again on every tick (#15864).
+    pub(super) settled: super::ratification_settled::SettledMemo,
 }
 
 /// One key of one candidate PR, as the backoffs key it.
@@ -404,19 +414,23 @@ impl LaneMemory {
         }
     }
 
-    /// Drop expired backoffs and, when `current` is given, `repo`'s per-PR
-    /// backoffs whose `(pr, head)` is not in it (critique A10).
+    /// Drop expired backoffs and settled verdicts and, when the sets are
+    /// given, `repo`'s per-PR backoffs whose `(pr, head)` is not in
+    /// `current` and verdicts whose `(pr, head, base)` is not in
+    /// `at_bases` (critique A10).
     pub fn prune(
         &mut self,
         repo: &str,
         now: DateTime<Utc>,
         current: Option<&HashSet<(u64, String)>>,
+        at_bases: Option<&HashSet<(u64, String, Option<String>)>>,
     ) {
         self.pin_backoff.retain(|_, until| *until > now);
         self.key_backoff.retain(|_, until| *until > now);
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        self.settled.prune(repo, now, at_bases);
     }
 
     /// Records kept for `path` because their save failed.

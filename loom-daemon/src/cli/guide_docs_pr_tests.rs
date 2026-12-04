@@ -27,7 +27,7 @@ use chrono::{TimeZone, Utc};
 use super::*;
 use crate::cli::guide_work_plan::{record_receipt, GuideCommand, RECEIPT_FILE};
 
-const GUIDE_MD: &str = include_str!("../../../defaults/.claude/commands/loom/guide.md");
+const GUIDE_MD: &str = include_str!("../../../defaults/.claude/commands/loom/guide-documents.md");
 const BRANCH: &str = "docs/guide-update-20261128-000000";
 /// A fixed "now" for the pool-pressure gate.
 const NOW: i64 = 1_800_000_000;
@@ -147,6 +147,7 @@ impl GhAnswers {
 const GH_STUB: &str = r#"#!/usr/bin/env bash
 CALLS=@@CALLS@@
 BODIES=@@BODIES@@
+PAGES=@@PAGES@@
 WT=@@WT@@
 log_call() {
   local suffix="$1" line="gh:" prev="" a flat
@@ -172,14 +173,23 @@ suffix=""
 case "$1 $2" in
   "pr list") case "$*" in *"--state merged"*) ;; *) suffix="$(state)" ;; esac ;;
   "pr create") suffix="$(state)" ;;
+  "api repos/{owner}/{repo}/pulls?state=open"*) suffix="$(state)" ;;
 esac
 log_call "$suffix" "$@"
 case "$1 $2" in
+  "api repos/{owner}/{repo}/pulls?state=open"*)
+    # The paged open-pulls listing: page 1 is @@OPEN@@, later pages are files.
+    page="${2##*page=}"
+    [ ! -f "$PAGES/fail-$page" ] || { echo "stub gh: page $page failed" >&2; exit 1; }
+    if [ "$page" = 1 ]; then printf '%s\n' '@@OPEN@@'
+    elif [ -f "$PAGES/$page" ]; then cat "$PAGES/$page"
+    else printf '[]\n'; fi
+    ;;
   "pr list")
     [ @@LIST_EXIT@@ -eq 0 ] || { echo "stub gh: list failed" >&2; exit @@LIST_EXIT@@; }
     case "$*" in
       *"--state merged"*) printf '%s\n' '@@MERGED@@' ;;
-      *) printf '%s\n' '@@OPEN@@' ;;
+      *) echo "stub gh: pr list --state open is retired (the recheck pages the REST listing)" >&2; exit 3 ;;
     esac
     ;;
   "pr create")
@@ -213,6 +223,7 @@ struct Fixture {
     gh: PathBuf,
     calls: PathBuf,
     bodies: PathBuf,
+    pages: PathBuf,
 }
 
 impl Fixture {
@@ -223,9 +234,11 @@ impl Fixture {
         let wt = base.join("wt");
         let calls = base.join("calls.log");
         let bodies = base.join("bodies");
+        let pages = base.join("pages");
         let gh = base.join("bin/gh");
         fs::create_dir_all(root.join(".loom/scripts")).unwrap();
         fs::create_dir_all(&bodies).unwrap();
+        fs::create_dir_all(&pages).unwrap();
         fs::create_dir_all(gh.parent().unwrap()).unwrap();
 
         write_exec(
@@ -276,9 +289,20 @@ impl Fixture {
             gh,
             calls,
             bodies,
+            pages,
         };
         fixture.gh_answers(&GhAnswers::answers());
         fixture
+    }
+
+    /// Serve `body` as page `page` (2 or later) of the open-pulls listing.
+    fn page(&self, page: usize, body: &str) {
+        fs::write(self.pages.join(page.to_string()), body).unwrap();
+    }
+
+    /// Make page `page` of the open-pulls listing fail.
+    fn fail_page(&self, page: usize) {
+        fs::write(self.pages.join(format!("fail-{page}")), "").unwrap();
     }
 
     fn gh_answers(&self, answers: &GhAnswers) {
@@ -286,6 +310,7 @@ impl Fixture {
             .replace("@@CALLS@@", &quote(&self.calls))
             .replace("@@WT@@", &quote(&self.wt))
             .replace("@@BODIES@@", &quote(&self.bodies))
+            .replace("@@PAGES@@", &quote(&self.pages))
             .replace("@@LIST_EXIT@@", &answers.list_exit.to_string())
             .replace("@@CREATE_EXIT@@", &answers.create_exit.to_string())
             .replace("@@VIEW_EXIT@@", &answers.view_exit.to_string())
@@ -727,7 +752,7 @@ fn the_predicate_matches_the_role_prompt() {
     let line = GUIDE_MD
         .lines()
         .find(|line| line.starts_with("GUIDE_DOCS_PR_EXCLUDE="))
-        .expect("guide.md defines GUIDE_DOCS_PR_EXCLUDE");
+        .expect("guide-documents.md defines GUIDE_DOCS_PR_EXCLUDE");
     assert!(line.contains(&format!("startswith(\"{DOCS_BRANCH_PREFIX}\")")), "{line}");
     assert!(line.contains(&format!("(.title == \"{DOCS_PR_TITLE}\")")), "{line}");
     assert_eq!(DOCS_PR_TITLE, "docs: Guide document maintenance update");
@@ -876,7 +901,7 @@ fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendere
     assert_eq!(fx.committed_files(), "WORK_LOG.md\n");
 
     let calls = fx.calls();
-    let recheck = fx.position("pr list --state open --limit 100 --json number,headRefName");
+    let recheck = fx.position("api repos/{owner}/{repo}/pulls?state=open&per_page=100&page=1");
     let create = fx.position("pr create");
     assert!(
         calls[recheck].ends_with("heads=1 commits=2"),
@@ -1166,7 +1191,7 @@ fn pressure_inside_the_ceiling_discards_the_diff_and_defers() {
         "the max-defer clock is read through the uncached listing, no --jq: {calls:?}"
     );
     assert!(
-        !calls.iter().any(|call| call.contains("--state open")),
+        !calls.iter().any(|call| call.contains("pulls?state=open")),
         "no recheck, no push: a deferred tick stops here: {calls:?}"
     );
     fx.assert_no_pr();
@@ -1196,7 +1221,7 @@ fn pressure_past_the_ceiling_files_anyway() {
 fn an_open_docs_pr_found_on_recheck_discards_the_tick_without_pushing() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
-        open_prs: r#"[{"number":432,"headRefName":"feature/other"},{"number":77,"headRefName":"docs/guide-update-20261128-000001"}]"#
+        open_prs: r#"[{"number":432,"head":{"ref":"feature/other"}},{"number":77,"head":{"ref":"docs/guide-update-20261128-000001"}}]"#
             .to_string(),
         ..GhAnswers::answers()
     });
@@ -1212,7 +1237,81 @@ fn an_open_docs_pr_found_on_recheck_discards_the_tick_without_pushing() {
     );
     assert_eq!(fx.commit_count(), 2, "the local commit was made before the recheck");
     assert!(
-        fx.calls()[fx.position("pr list --state open")].ends_with("heads=1 commits=2"),
+        fx.calls()[fx.position("pulls?state=open")].ends_with("heads=1 commits=2"),
+        "nothing was pushed"
+    );
+    fx.assert_no_pr();
+    fx.assert_lock_released_once();
+}
+
+/// A full 100-row page of PRs that are not docs PRs.
+fn full_page_without_a_docs_pr() -> String {
+    let rows: Vec<String> = (1..=100)
+        .map(|n| format!(r#"{{"number":{n},"head":{{"ref":"feature/issue-{n}"}}}}"#))
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+#[test]
+fn a_docs_pr_at_rank_101_is_found_by_the_paged_recheck() {
+    let fx = Fixture::new();
+    fx.gh_answers(&GhAnswers {
+        open_prs: full_page_without_a_docs_pr(),
+        ..GhAnswers::answers()
+    });
+    fx.page(2, r#"[{"number":777,"head":{"ref":"docs/guide-update-20261128-000001"}}]"#);
+    fx.edit("WORK_LOG.md", edited_work_log());
+    let (result, out) = run(&fx.env());
+    result.unwrap();
+    assert!(out.contains("Docs PR #777 appeared"), "{out}");
+    assert!(
+        fx.calls()
+            .iter()
+            .any(|call| call.contains("per_page=100&page=2")),
+        "the second page was read: {:?}",
+        fx.calls()
+    );
+    fx.assert_no_pr();
+    fx.assert_lock_released_once();
+}
+
+#[test]
+fn a_match_free_multi_page_listing_permits_exactly_one_create() {
+    let fx = Fixture::new();
+    fx.gh_answers(&GhAnswers {
+        open_prs: full_page_without_a_docs_pr(),
+        ..GhAnswers::answers()
+    });
+    fx.page(2, r#"[{"number":900,"head":{"ref":"feature/last"}}]"#);
+    fx.edit("WORK_LOG.md", edited_work_log());
+    let (result, _out) = run(&fx.env());
+    result.unwrap();
+    let creates = fx
+        .calls()
+        .iter()
+        .filter(|call| call.contains("pr create"))
+        .count();
+    assert_eq!(creates, 1, "{:?}", fx.calls());
+    fx.assert_lock_released_once();
+}
+
+#[test]
+fn an_unreadable_recheck_page_defers_without_pushing_or_creating() {
+    let fx = Fixture::new();
+    fx.gh_answers(&GhAnswers {
+        open_prs: full_page_without_a_docs_pr(),
+        ..GhAnswers::answers()
+    });
+    fx.fail_page(2);
+    fx.edit("WORK_LOG.md", edited_work_log());
+    let (result, out) = run(&fx.env());
+    result.unwrap();
+    assert!(
+        out.contains("Could not re-read the whole open-PR listing before pushing (page 2:"),
+        "{out}"
+    );
+    assert!(
+        fx.calls()[fx.position("page=2")].ends_with("heads=1 commits=2"),
         "nothing was pushed"
     );
     fx.assert_no_pr();
@@ -1220,20 +1319,17 @@ fn an_open_docs_pr_found_on_recheck_discards_the_tick_without_pushing() {
 }
 
 #[test]
-fn an_unreadable_recheck_proceeds_with_a_warning_as_step_1_does() {
+fn an_empty_first_page_read_is_unknown_not_no_docs_pr() {
     let fx = Fixture::new();
     fx.gh_answers(&GhAnswers {
-        list_exit: 1,
+        open_prs: String::new(),
         ..GhAnswers::answers()
     });
     fx.edit("WORK_LOG.md", edited_work_log());
     let (result, out) = run(&fx.env());
     result.unwrap();
-    assert!(
-        out.contains("WARNING (#5615) — the open-docs-PR recheck could not be read"),
-        "{out}"
-    );
-    assert!(fx.calls().iter().any(|call| call.contains("pr create")));
+    assert!(out.contains("Could not re-read the whole open-PR listing"), "{out}");
+    fx.assert_no_pr();
     fx.assert_lock_released_once();
 }
 

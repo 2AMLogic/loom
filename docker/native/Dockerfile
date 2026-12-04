@@ -82,11 +82,14 @@ ARG KIMI_CODE_VERSION=2.0.2
 ARG KIMI_NODE_FLOOR=22.19.0
 
 # Node.js LTS, pinned + checksum-verified. Deliberately NOT `apt-get install
-# nodejs npm`: Ubuntu 24.04's `npm` package drags in ~150 `node-*` build
-# dependencies (600+ MB) this image never uses. Same ARGs, same mapping and the
-# same published SHASUMS256.txt entries docker/session/Dockerfile pins — the
-# two layers install identical Node builds on purpose, so a future bump is one
-# decision applied twice rather than two independent drifting pins.
+# nodejs npm`: Ubuntu 26.04's `npm` package drags in ~370 `node-*` build
+# dependencies (~750 MB installed) this image never uses — re-measured on 26.04
+# (2026-11-30); the ~150 / 600+ MB quoted before was a stale 24.04-era count
+# (24.04 shows the same ~370 today), not a 26.04 regression. Same ARGs, same
+# mapping and the same published SHASUMS256.txt entries pinned by
+# docker/session/Dockerfile — the two layers install identical Node builds on
+# purpose, so a future bump is one decision applied twice rather than two
+# independent drifting pins.
 ARG TARGETARCH
 ARG NODE_VERSION=24.22.1
 ARG NODE_SHA256_AMD64=6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6

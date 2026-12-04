@@ -192,14 +192,7 @@ pub(crate) fn key_of(parts: &[&str]) -> Option<String> {
 
 #[cfg(not(test))]
 fn enabled() -> bool {
-    !matches!(
-        std::env::var(READ_CACHE_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "off" | "no"
-    )
+    crate::env_flag::env_default_on(READ_CACHE_ENV)
 }
 
 /// Test builds: off unless the current test thread opts in, so the many

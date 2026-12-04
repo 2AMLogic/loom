@@ -209,10 +209,9 @@ pub fn read_native_state_reclaim_config(repo_root: &Path) -> NativeStateReclaimC
 /// Resolve whether the pass runs — precedence **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &NativeStateReclaimConfig) -> bool {
-    if let Ok(v) = std::env::var(NATIVE_STATE_RECLAIM_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(NATIVE_STATE_RECLAIM_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
@@ -220,10 +219,7 @@ pub fn resolve_enabled(config: &NativeStateReclaimConfig) -> bool {
 /// anti-thrash gate.
 #[must_use]
 pub fn resolve_min_interval_secs(config: &NativeStateReclaimConfig) -> u64 {
-    std::env::var(NATIVE_STATE_RECLAIM_MIN_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(NATIVE_STATE_RECLAIM_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_NATIVE_STATE_MIN_INTERVAL_SECS)
 }

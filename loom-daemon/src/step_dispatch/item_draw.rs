@@ -25,6 +25,16 @@
 //!   refusal, a fast failure, the repeat cap, a landed item's Builder step,
 //!   or a Champion re-evaluation ladder rung that is not due. A weight-0 item
 //!   never enters the pool; it is counted by its [`Exclusion`] instead.
+//!   Also 0 for a step whose role the repo's review lane is parked for
+//!   ([`WeighContext::parked_roles`], #15971): once enough of a red repo's
+//!   PRs are held for one cause, its Judge and Doctor steps stop — except a
+//!   red-main fix's own, which rides [`Lane::RedMain`] and is what turns
+//!   `main` green again. Also 0 for an item whose host-affinity constraint
+//!   (#7456) does not name the host the draw runs on
+//!   ([`WeighContext::host_id`]): checked before every other gate, since the
+//!   item is not actionable on this host at all — it costs no draw, so no
+//!   claim flip, no lease record and no cooldown, as the retired finder's
+//!   step 0b kept it out (#16248).
 //! - **`priority`**: [`ItemWeights::red_main`] for a red-main fix, else
 //!   [`ItemWeights::very_important`] / [`ItemWeights::important`] by the
 //!   item's level, else 1. One factor, not a product: a red-main fix that is
@@ -110,6 +120,7 @@ use serde_json::Value;
 
 use super::outcome_ledger::StepCooldowns;
 use super::stage_entry::{Source, StageEntry};
+use crate::host_affinity::HostConstraint;
 use crate::priority_pick::{Level, PickRng};
 use crate::step_role::StepRole;
 use crate::work_finder::step_item::{Item, Lane, PassReason, Step, Verdict};
@@ -349,6 +360,12 @@ pub struct DrawInput {
     /// or its PR's for a PR-only item. The cap may demote a copy of them; the
     /// caller's are never touched.
     pub labels: Vec<String>,
+    /// The item's host-affinity constraint (#7456): the union of its own
+    /// row's `loom:host:<id>` labels and `<!-- loom:requires-host=<id> -->`
+    /// body markers (the same issue, or PR for a PR-only item, the labels
+    /// came from; read by [`crate::host_affinity::host_constraint`]). Empty
+    /// — the default — runs anywhere.
+    pub host_constraint: HostConstraint,
     /// The item's creation time (issue, or PR for a PR-only item).
     pub created_at: Option<DateTime<Utc>>,
     /// The stage-entry provider's answer, when it had one.
@@ -370,10 +387,22 @@ pub enum Exclusion {
     /// a peer's (#12494; design §6): deferred before the draw, so it costs
     /// no draw and no pass.
     MergeInFlight,
+    /// A Judge or Doctor step in a repo whose review lane is parked
+    /// (`step_dispatch::review_lane_park`, #15971): too many of its PRs are
+    /// held for one repo-level cause. A red-main fix's own step is exempt.
+    ReviewLaneParked,
+    /// The item's host-affinity constraint (#7456,
+    /// [`DrawInput::host_constraint`]) does not name the host the draw runs
+    /// on ([`WeighContext::host_id`]): not actionable here at all, so it
+    /// leaves before every other gate and before the draw — no claim flip,
+    /// no lease record, no cooldown — as the retired finder's step 0b kept
+    /// it out (#16248).
+    HostConstraint,
 }
 
 impl Exclusion {
-    /// The wire name: the pass reason's, or `build_backoff`.
+    /// The wire name: the pass reason's, `build_backoff`, the park's, or the
+    /// host constraint's.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -382,6 +411,8 @@ impl Exclusion {
             Self::BuildBackoff => "build_backoff",
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
+            Self::ReviewLaneParked => "review_lane_parked",
+            Self::HostConstraint => "host_constraint",
         }
     }
 }
@@ -399,6 +430,14 @@ pub struct WeighContext {
     /// live `TokenSelectionFailureSource::RoleTick` entries
     /// (`SweepRegistry::record_role_tick_pool_exhausted`).
     pub pool_exhausted_roles: BTreeSet<String>,
+    /// The roles (`judge`, `doctor`) whose steps the repo's review lane is
+    /// parked for (`step_dispatch::review_lane_park`, #15971): empty unless
+    /// the repo is parked this tick.
+    pub parked_roles: BTreeSet<String>,
+    /// The host the draw runs on ([`crate::sweep_registry::host_identity`]).
+    /// An item whose [`DrawInput::host_constraint`] is non-empty and does not
+    /// name it is [`Exclusion::HostConstraint`] (#7456, #16248).
+    pub host_id: String,
     /// The workspace's index in the tick (recorded on the cap's demotions).
     pub workspace_idx: usize,
     /// The outcome ledger's query (#11900): every `(item, step)` cooling down,
@@ -544,8 +583,16 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
             }
             Verdict::Step(step) => step,
         };
+        if !input.host_constraint.matches(&ctx.host_id) {
+            exclude(input, Exclusion::HostConstraint, None);
+            continue;
+        }
         if ctx.pool_exhausted_roles.contains(step.role()) {
             exclude(input, Exclusion::PoolExhausted, None);
+            continue;
+        }
+        if ctx.parked_roles.contains(step.role()) && input.item.lane != Lane::RedMain {
+            exclude(input, Exclusion::ReviewLaneParked, None);
             continue;
         }
         if step == Step::Builder && ctx.build_backoff_engaged && input.item.lane != Lane::RedMain {

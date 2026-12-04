@@ -18,12 +18,42 @@
 //!
 //! Forge access goes through [`ResolveForge`] so every ordering rule is tested
 //! against a recording fake.
+//!
+//! # The attested path (#15384)
+//!
+//! [`require_attended`] stays the default. An attended chat session has no
+//! terminal for its agent's shell, so the operator's ruling lets a
+//! **confirmation issued by a trusted client** stand in for the typed one, and
+//! only when config names that client's public key
+//! ([`super::attest::KEY_CONFIG_PATH`]). `--prepare` runs the same review,
+//! binds it into a slate with a one-time nonce and records nothing;
+//! `--confirmation` verifies the client's attestation over exactly that slate,
+//! takes the nonce, and only then runs the same re-read, record, read-back and
+//! release steps. A dispatched run is refused before the attestation is read
+//! ([`require_not_dispatched`]), and every invalid attestation records nothing
+//! and releases nothing. [`super::attest`] owns the slate, the nonce ledger
+//! and the signature; this file owns the order.
+//!
+//! # The attended-session path (#16032)
+//!
+//! No signing client exists, and the operator does not want one: the answer
+//! they give in an attended `/fleet:decide` session is the approval.
+//! `--attended-session --round R --question Q` reviews every item (either
+//! form, through the same `run_slate` the batch and attested paths use),
+//! asks nothing, and records through the same
+//! re-read, record, read-back and release steps; each receipt carries
+//! `via=attended-session` with the round and question. The session gate is
+//! [`require_not_dispatched`]: a dispatched run is refused, whatever it
+//! claims. What it cannot check — that the caller is really attended, that
+//! the operator really answered — is the documented residual limit
+//! (`defaults/docs/operator-decision.md`).
 
+use super::attest::{self, Attestation, Checker, NonceStore, Slate, SlateItem};
 use super::cli::exit;
 use super::render::extract_block;
 use super::resolution::{
-    candidates, current, current_with_history, digest_option, render_comment, verify, BodyEdit,
-    Current, Effect, Evidence, Resolution, Status,
+    candidates, current, current_with_history, digest_option, id_is_markable, render_comment,
+    verify, BodyEdit, Current, Effect, Evidence, Resolution, Status, Via,
 };
 use super::DECISION_LABEL;
 use crate::comment_trust::TrustPolicy;
@@ -56,6 +86,8 @@ pub trait ResolveForge {
     /// the forge's report of its editor, newest first. Only read when the
     /// body carries no decision block.
     fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String>;
+    /// Live permission on the target repository, when the forge can verify it.
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String>;
     fn post_comment(&mut self, issue: u64, body: &str) -> Result<(), String>;
     fn remove_label(&mut self, issue: u64, label: &str) -> Result<(), String>;
 }
@@ -77,6 +109,61 @@ const UNATTENDED_ENV: &[&str] = &[
     "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
 ];
 
+/// Why a session is not attended: [`require_attended`]'s refusal as a kind,
+/// not prose, so a caller can tell a shell with no terminal (the operator is
+/// there; tell them what to paste) from a dispatched run (never coach it)
+/// without matching on the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattended {
+    /// A dispatched-run marker is set; the variable's name.
+    Dispatched(&'static str),
+    /// stdin or stderr is not a terminal.
+    NoTerminal,
+}
+
+impl std::fmt::Display for Unattended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dispatched(v) => {
+                write!(f, "{v} is set: this is a dispatched run, not an attended session")
+            }
+            Self::NoTerminal => f.write_str(
+                "stdin/stderr is not a terminal: an operator must run this interactively",
+            ),
+        }
+    }
+}
+
+/// [`require_attended`] over explicit inputs, so its precedence needs no
+/// process environment to test: a dispatched marker is reported even when the
+/// run also lacks a terminal.
+fn check_attended(
+    dispatched: Option<&'static str>,
+    stdin_terminal: bool,
+    stderr_terminal: bool,
+) -> Result<(), Unattended> {
+    check_dispatched(dispatched)?;
+    if !(stdin_terminal && stderr_terminal) {
+        return Err(Unattended::NoTerminal);
+    }
+    Ok(())
+}
+
+/// The dispatched leg of [`check_attended`] alone.
+fn check_dispatched(dispatched: Option<&'static str>) -> Result<(), Unattended> {
+    match dispatched {
+        Some(v) => Err(Unattended::Dispatched(v)),
+        None => Ok(()),
+    }
+}
+
+fn dispatched_marker() -> Option<&'static str> {
+    UNATTENDED_ENV
+        .iter()
+        .copied()
+        .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+}
+
 /// `Ok` only for an attended terminal session: stdin and stderr are TTYs and
 /// no dispatched-run marker is set. A recommending agent, a sweep and a pipe
 /// all fail it.
@@ -84,20 +171,24 @@ const UNATTENDED_ENV: &[&str] = &[
 /// # Errors
 ///
 /// Why the session is not attended.
-pub fn require_attended() -> Result<(), String> {
+pub fn require_attended() -> Result<(), Unattended> {
     use std::io::IsTerminal;
-    if let Some(v) = UNATTENDED_ENV
-        .iter()
-        .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
-    {
-        return Err(format!("{v} is set: this is a dispatched run, not an attended session"));
-    }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(
-            "stdin/stderr is not a terminal: an operator must run this interactively".to_string()
-        );
-    }
-    Ok(())
+    check_attended(
+        dispatched_marker(),
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+/// The attested path's gate (#15384): a trusted client's signature stands in
+/// for the typed confirmation, so no terminal is required — but a dispatched
+/// run is still refused, whatever it presents.
+///
+/// # Errors
+///
+/// The dispatched-run marker that is set.
+pub fn require_not_dispatched() -> Result<(), Unattended> {
+    check_dispatched(dispatched_marker())
 }
 
 fn one_line(s: &str) -> String {
@@ -140,16 +231,17 @@ fn read_current(
                     reason,
                 }
             })?;
-            current_with_history(repo, issue, &view.title, &view.body, &history, policy).map_err(
-                |why| {
-                    let reason = format!("cannot resolve #{issue}: {why}");
-                    let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
-                    StepError {
-                        code: exit::REFUSED,
-                        reason,
-                    }
-                },
-            )?
+            current_with_history(repo, issue, &view.title, &view.body, &history, policy, |login| {
+                forge.collaborator_permission(repo, login)
+            })
+            .map_err(|why| {
+                let reason = format!("cannot resolve #{issue}: {why}");
+                let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
+                StepError {
+                    code: exit::REFUSED,
+                    reason,
+                }
+            })?
         }
         Err(why) => {
             let reason = format!("cannot resolve #{issue}: {why}");
@@ -242,6 +334,7 @@ fn review_detailed(
         option: option_id.to_string(),
         option_digest: digest_option(opt),
         effect,
+        via: None,
     };
 
     // The review: exactly what is being approved, before anything is asked.
@@ -656,6 +749,8 @@ fn write_retry_block(
     outcomes: &[BatchOutcome],
     effect: Effect,
     release: bool,
+    attested: bool,
+    session: Option<&Session>,
     out: &mut dyn Write,
 ) {
     // Walk backwards through the operations as they finished. All review
@@ -674,13 +769,23 @@ fn write_retry_block(
         return;
     }
     let release_flag = if release { " --release" } else { "" };
+    let prepare = if attested { "--prepare " } else { "" };
+    // A session retry must stay a session run: the terminal command it would
+    // otherwise print exits 5 where the session is.
+    let session_flags = session.map_or_else(String::new, |s| s.flags());
     let _ = writeln!(out, "{RETRY_BEGIN}");
     let _ = writeln!(out, "# Save this block as retry.txt and rerun:");
     let _ = writeln!(
         out,
-        "#   loom-daemon operator-decision resolve --from retry.txt --effect {}{release_flag}",
+        "#   loom-daemon operator-decision resolve {prepare}--from retry.txt --effect {}{release_flag}{session_flags}",
         effect.as_str()
     );
+    if attested {
+        let _ = writeln!(
+            out,
+            "# A confirmed run then needs a fresh attestation over that --prepare output."
+        );
+    }
     retry.sort_unstable_by_key(|o| o.input_index);
     for outcome in retry {
         let _ = writeln!(out, "{}", outcome.target);
@@ -688,40 +793,187 @@ fn write_retry_block(
     let _ = writeln!(out, "{RETRY_END}");
 }
 
-/// Batch `resolve` (#15108, #15385): review EVERY item first — each prints its
-/// own `REPO=`/`ISSUE=`/…/`SCOPE_DIGEST=` block under an `ITEM=i/N` header —
-/// then take ONE typed confirmation naming how many items were reviewed
-/// (`resolve <N>`), then run the same record/re-read/verify/release steps per
-/// item. After a confirmed batch, prints a per-item summary table in input
-/// order (including items refused at review and separating verified receipts
-/// from failed hold releases) and, if any requests still need a retry, a
-/// ready-to-save `--from` block containing those items. A refused or failed item
-/// does not stop the others; the exit code is `0` only when every item
-/// completed, otherwise the first non-zero item code wins — review-phase codes
-/// before record-phase ones. `forge_for` builds the forge for one item's
-/// repository.
-pub fn resolve_batch(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
-    policy: &TrustPolicy,
-    req: &BatchRequest,
-    confirm: &mut dyn FnMut(&str) -> bool,
+/// The attended-session record (#16032): the `/fleet:decide` round and the
+/// question in it whose quoted ruling is being recorded. Both are marker
+/// values, so they carry the option-id charset (`20261126-r21`, `r21-od1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub round: String,
+    pub question: String,
+}
+
+impl Session {
+    /// Trim and validate both ids.
+    ///
+    /// # Errors
+    ///
+    /// A blank id, or one with characters the marker cannot carry.
+    pub fn new(round: &str, question: &str) -> Result<Self, String> {
+        let id = |kind: &str, v: &str| -> Result<String, String> {
+            let v = v.trim();
+            if !id_is_markable(v) {
+                return Err(format!(
+                    "{kind} `{v}` is not a valid {kind} id (use letters, digits, . _ : -)"
+                ));
+            }
+            Ok(v.to_string())
+        };
+        Ok(Self {
+            round: id("round", round)?,
+            question: id("question", question)?,
+        })
+    }
+
+    /// What every receipt of the run carries.
+    fn via(&self) -> Via {
+        Via::AttendedSession {
+            round: self.round.clone(),
+            question: self.question.clone(),
+        }
+    }
+
+    /// The flags a retry of the same session run needs.
+    fn flags(&self) -> String {
+        format!(" --attended-session --round {} --question {}", self.round, self.question)
+    }
+}
+
+/// What happens once every item is reviewed: the ways a slate is confirmed
+/// (or not recorded at all) share one recording sequence.
+enum Mode<'a> {
+    /// Show the review and record nothing.
+    DryRun,
+    /// Print the reviewed slate under a fresh nonce and record nothing
+    /// (#15384); the ledger to issue it from, and the time to issue it at.
+    Prepare(&'a NonceStore, u64),
+    /// The operator types `resolve <reviewed count>` at a terminal.
+    Typed(&'a mut dyn FnMut(&str) -> bool),
+    /// A verified attestation already covers exactly these items (#15384).
+    Attested(&'a Slate),
+    /// An attended session records the ruling its operator gave in the named
+    /// round and question (#16032): nothing is asked, and every receipt
+    /// says how it was recorded.
+    Session(&'a Session),
+}
+
+/// The slate line for one reviewed item: exactly what its record will carry.
+fn slate_item(r: &Reviewed) -> SlateItem {
+    SlateItem {
+        repo: r.resolution.repo.clone(),
+        issue: r.issue,
+        option: r.resolution.option.clone(),
+        decision: r.resolution.decision.clone(),
+        option_digest: r.resolution.option_digest.clone(),
+        scope: r.resolution.scope.clone(),
+    }
+}
+
+/// `--prepare`'s output (#15384): the reviewed slate, verbatim, so a client
+/// can hand the operator exactly what it will sign.
+fn write_prepared(
+    store: &NonceStore,
+    now: u64,
+    bind: (Effect, bool),
+    reviewed: &[(usize, Reviewed)],
+    first_bad: Option<i32>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if req.release && req.effect != Effect::Proceed {
+    let (effect, release) = bind;
+    let items: Vec<SlateItem> = reviewed.iter().map(|(_, r)| slate_item(r)).collect();
+    if items.is_empty() {
+        return first_bad.unwrap_or(exit::REFUSED);
+    }
+    let issued = store.issue(
+        |nonce| {
+            let slate = Slate {
+                nonce: nonce.to_string(),
+                effect,
+                release,
+                items: items.clone(),
+            };
+            slate.digest()
+        },
+        now,
+    );
+    let nonce = match issued {
+        Ok(n) => n,
+        Err(why) => {
+            let reason = format!("could not issue a slate nonce: {why}");
+            let _ = writeln!(err, "operator-decision: REFUSED - {reason}; nothing was recorded");
+            return exit::REFUSED;
+        }
+    };
+    let slate = Slate {
+        nonce,
+        effect,
+        release,
+        items,
+    };
+    let _ = writeln!(out, "{}", attest::PREPARED);
+    let _ = writeln!(out, "SLATE_DIGEST={}", slate.digest());
+    let _ = writeln!(out, "{}", attest::SLATE_BEGIN);
+    let _ = writeln!(out, "{}", slate.document());
+    let _ = writeln!(out, "{}", attest::SLATE_END);
+    first_bad.unwrap_or(exit::OK)
+}
+
+/// One run over a slate of items, in any of the resolve forms.
+struct SlateRun<'a> {
+    items: &'a [ResolveItem],
+    effect: Effect,
+    release: bool,
+    mode: Mode<'a>,
+}
+
+/// Every multi-item resolve runs through here — the terminal batch (#15108),
+/// `--prepare` and `--confirmation` (#15384), `--attended-session` (#16032) —
+/// so the recording sequence is one code path in all of them:
+///
+/// review EVERY item first — each prints its own
+/// `REPO=`/`ISSUE=`/…/`SCOPE_DIGEST=` block under an `ITEM=i/N` header —
+/// then confirm the reviewed set as a whole (one typed `resolve <N>`, or an
+/// attestation that already covers exactly these items; an attended session
+/// asks nothing and stamps its round and question on every receipt instead),
+/// then run the same
+/// record/re-read/verify/release steps per item. Under an attestation the
+/// re-review must match the slate item for item: a decision or proposal that
+/// changed after the operator approved it is refused for that item alone.
+///
+/// After a confirmed batch, prints a per-item summary table in input order
+/// (including items refused at review and separating verified receipts from
+/// failed hold releases) and, if any requests still need a retry, a
+/// ready-to-save `--from` block containing those items. A refused or failed
+/// item does not stop the others; the exit code is `0` only when every item
+/// completed, otherwise the first non-zero item code wins — review-phase codes
+/// before record-phase ones. `forge_for` builds the forge for one item's
+/// repository.
+fn run_slate(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    run: SlateRun<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (items, effect, release, mode) = (run.items, run.effect, run.release, run.mode);
+    if release && effect != Effect::Proceed {
         let _ = writeln!(err, "operator-decision: --release applies only to --effect proceed");
         return exit::USAGE;
     }
-    let n = req.items.len();
+    let n = items.len();
+    let attested = match &mode {
+        Mode::Attested(slate) => Some(*slate),
+        _ => None,
+    };
     let mut reviewed: Vec<(usize, Reviewed)> = Vec::new();
     let mut outcomes = Vec::with_capacity(n);
     let mut first_bad: Option<i32> = None;
-    let skipped_release = if req.release {
+    let skipped_release = if release {
         ReleaseStatus::Skipped
     } else {
         ReleaseStatus::NotRequested
     };
-    for (i, item) in req.items.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
         let mut forge = forge_for(&item.repo);
         match review_detailed(
@@ -730,11 +982,34 @@ pub fn resolve_batch(
             &item.repo,
             item.issue,
             item.option.trim(),
-            req.effect,
+            effect,
             out,
             err,
         ) {
-            Ok(r) => reviewed.push((i, r)),
+            Ok(r) => {
+                let approved =
+                    attested.is_none_or(|slate| slate.items.get(i) == Some(&slate_item(&r)));
+                if !approved {
+                    let reason = format!(
+                        "{}#{}: the decision, the proposal or the option changed after the \
+                         operator approved it; nothing was recorded for this item. Run --prepare \
+                         again",
+                        item.repo, item.issue
+                    );
+                    let _ = writeln!(err, "operator-decision: REFUSED - {reason}");
+                    first_bad.get_or_insert(exit::REFUSED);
+                    outcomes.push(BatchOutcome {
+                        input_index: i,
+                        target: item.canonical_line(),
+                        code: exit::REFUSED,
+                        receipt: ReceiptStatus::Unverified,
+                        release: skipped_release,
+                        failure: Some(("review", reason)),
+                    });
+                    continue;
+                }
+                reviewed.push((i, r));
+            }
             Err(e) => {
                 first_bad.get_or_insert(e.code);
                 outcomes.push(BatchOutcome {
@@ -751,10 +1026,16 @@ pub fn resolve_batch(
     let k = reviewed.len();
     let _ = writeln!(out, "BATCH_ITEMS={n}");
     let _ = writeln!(out, "BATCH_REVIEWED={k}");
-    let _ = writeln!(out, "RELEASE={}", req.release);
-    if req.dry_run {
-        let _ = writeln!(out, "DRY_RUN=true");
-        return first_bad.unwrap_or(exit::OK);
+    let _ = writeln!(out, "RELEASE={release}");
+    match mode {
+        Mode::DryRun => {
+            let _ = writeln!(out, "DRY_RUN=true");
+            return first_bad.unwrap_or(exit::OK);
+        }
+        Mode::Prepare(store, now) => {
+            return write_prepared(store, now, (effect, release), &reviewed, first_bad, out, err);
+        }
+        Mode::Typed(_) | Mode::Attested(_) | Mode::Session(_) => {}
     }
     if k == 0 {
         let _ = writeln!(
@@ -763,16 +1044,41 @@ pub fn resolve_batch(
         );
         return first_bad.unwrap_or(exit::REFUSED);
     }
-    let expected = format!("{BATCH_CONFIRM_WORD} {k}");
-    if !confirm(&expected) {
-        let _ = writeln!(err, "operator-decision: REFUSED - not confirmed; nothing was recorded");
-        return exit::REFUSED;
+    let attested_run = matches!(mode, Mode::Attested(_));
+    let session_run = match &mode {
+        Mode::Session(s) => Some(*s),
+        _ => None,
+    };
+    match mode {
+        Mode::Typed(confirm) => {
+            let expected = format!("{BATCH_CONFIRM_WORD} {k}");
+            if !confirm(&expected) {
+                let _ = writeln!(
+                    err,
+                    "operator-decision: REFUSED - not confirmed; nothing was recorded"
+                );
+                return exit::REFUSED;
+            }
+        }
+        Mode::Attested(_) => {}
+        Mode::Session(session) => {
+            // The operator's ruling in the session is the confirmation; the
+            // receipt says where it came from. The ids are namespaced under
+            // `VIA_`: the review blocks already print a per-item `QUESTION=`.
+            let _ = writeln!(out, "VIA={}", Via::ATTENDED_SESSION);
+            let _ = writeln!(out, "VIA_ROUND={}", session.round);
+            let _ = writeln!(out, "VIA_QUESTION={}", session.question);
+            for (_, r) in &mut reviewed {
+                r.resolution.via = Some(session.via());
+            }
+        }
+        Mode::DryRun | Mode::Prepare(..) => return first_bad.unwrap_or(exit::OK),
     }
     for (i, r) in &reviewed {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
-        let item = &req.items[*i];
+        let item = &items[*i];
         let mut forge = forge_for(&item.repo);
-        let rec = record_detailed(&mut *forge, policy, r, req.release, out, err);
+        let rec = record_detailed(&mut *forge, policy, r, release, out, err);
         if rec.code != exit::OK {
             first_bad.get_or_insert(rec.code);
         }
@@ -792,8 +1098,157 @@ pub fn resolve_batch(
     let mut input_order: Vec<_> = outcomes.iter().collect();
     input_order.sort_unstable_by_key(|o| o.input_index);
     write_batch_summary(&input_order, out);
-    write_retry_block(&outcomes, req.effect, req.release, out);
+    write_retry_block(&outcomes, effect, release, attested_run, session_run, out);
     first_bad.unwrap_or(exit::OK)
+}
+
+/// Batch `resolve` (#15108): review every item, take ONE typed confirmation
+/// naming how many were reviewed (`resolve <N>`), then record. Returns the
+/// exit code; [`run_slate`] documents the sequence.
+pub fn resolve_batch(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &BatchRequest,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mode = if req.dry_run {
+        Mode::DryRun
+    } else {
+        Mode::Typed(confirm)
+    };
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode,
+        },
+        out,
+        err,
+    )
+}
+
+/// A `--prepare` run (#15384): what to review, and what a confirmation of it
+/// would record.
+#[derive(Debug, Clone)]
+pub struct PrepareRequest {
+    pub items: Vec<ResolveItem>,
+    pub effect: Effect,
+    pub release: bool,
+}
+
+/// `--prepare` (#15384), either resolve form: review every item and print the
+/// slate a trusted client shows the operator before it attests. Records
+/// nothing and needs no terminal; the only write is the nonce. A `--release`
+/// without `--effect proceed` is a usage error, as everywhere. Returns the
+/// exit code: non-zero when an item was refused at review, as a dry run.
+pub fn prepare(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &PrepareRequest,
+    store: &NonceStore,
+    now: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode: Mode::Prepare(store, now),
+        },
+        out,
+        err,
+    )
+}
+
+/// `--confirmation` (#15384), either resolve form: the attestation is checked
+/// against the trusted key and its nonce taken **before any forge write**;
+/// a refused attestation records nothing and takes nothing. The attested
+/// items then run the same review, record, read-back and release steps as a
+/// confirmed batch. Returns the exit code.
+pub fn resolve_attested(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    checker: &Checker,
+    att: &Attestation,
+    now: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let slate = match checker.accept(att, now) {
+        Ok(s) => s,
+        Err(why) => {
+            let _ = writeln!(err, "operator-decision: REFUSED - {why}; nothing was recorded");
+            return exit::REFUSED;
+        }
+    };
+    let items: Vec<ResolveItem> = slate
+        .items
+        .iter()
+        .map(|it| ResolveItem {
+            repo: it.repo.clone(),
+            issue: it.issue,
+            option: it.option.clone(),
+        })
+        .collect();
+    let (effect, release) = (slate.effect, slate.release);
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &items,
+            effect,
+            release,
+            mode: Mode::Attested(&slate),
+        },
+        out,
+        err,
+    )
+}
+
+/// An `--attended-session` run (#16032): the reviewed items and what to
+/// record for them.
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    pub items: Vec<ResolveItem>,
+    pub effect: Effect,
+    pub release: bool,
+}
+
+/// `--attended-session`, either resolve form (#16032): review every item, ask
+/// nothing, and record through the same re-read, record, read-back and
+/// release steps as the terminal path, each receipt carrying
+/// `via=attended-session` with the round and question of the session's
+/// ruling. The caller gates the session with [`require_not_dispatched`]
+/// before the first read; this only records. Returns the exit code.
+pub fn resolve_session(
+    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    policy: &TrustPolicy,
+    req: &SessionRequest,
+    session: &Session,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_slate(
+        forge_for,
+        policy,
+        SlateRun {
+            items: &req.items,
+            effect: req.effect,
+            release: req.release,
+            mode: Mode::Session(session),
+        },
+        out,
+        err,
+    )
 }
 
 #[cfg(test)]

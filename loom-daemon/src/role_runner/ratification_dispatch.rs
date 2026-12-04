@@ -16,8 +16,11 @@
 //! # Independence
 //!
 //! Each session's prompt is built only from (a) that key's pinned instructions,
-//! (b) the PR reference, (c) for a public target repo's market session, the
-//! public-sources line, and (d) last, Loom's own output contract for that key
+//! (b) the PR reference, (c) Loom's own note on where the session runs and how
+//! to read the PR's tree without moving the workspace's primary checkout
+//! ([`tree_access_guidance`], #16371), (d) for a public target repo's market
+//! session, the public-sources line, and (e) last, Loom's own output contract
+//! for that key
 //! ([`lane_contract`], #15315), generated from the parser's vocabulary. Nothing
 //! else crosses: no shared file, env var or prior-output argument, and a
 //! session never sees the other's outcome. All selected sessions run before
@@ -41,9 +44,23 @@
 //! launched with partial or default instructions. An unreadable repo
 //! visibility is treated as public, and is only read at all when a market
 //! session runs (it decides nothing else).
+//!
+//! # Read class (#15928)
+//!
+//! Every forge read here — `ratification.raw`, `ratification.pin_commit` and
+//! `ratification.repo_private`, all through [`read_gh`] — is a
+//! [`ReadClass::Hygiene`] read. The lane is a background reviewer, so the
+//! router sheds its reads at the headroom reserve
+//! (`forge.readPool.routing.shedPct`) before the last of a reader's budget is
+//! spent, and that budget stays for the `Gate` reads a verdict or a merge
+//! rests on. A shed is a failure like any other unread read: a shed pin or
+//! instruction fetch is [`AttemptFailure::Pin`] (no session launched, not
+//! counted against the attempt cap), a shed head content leaves its file
+//! unread, and a shed visibility is `None`, treated as public.
 
 use super::ratification_lane::{Key, Pin};
 use super::{RoleInvocationRunner, RoleTickOutcome};
+use crate::forge_identity::ReadClass;
 use std::path::Path;
 
 /// Appended to the market prompt when the target repo is public.
@@ -167,12 +184,15 @@ fn fetch_pinned(src: &dyn InstructionSource, pin: &Pin) -> Result<String, String
     Ok(body)
 }
 
-/// One key session's prompt: the pinned instructions, the PR reference, the
+/// One key session's prompt: the pinned instructions, the PR reference, Loom's
+/// note on where the session runs ([`tree_access_guidance`]), the
 /// public-sources line when `public_only`, and **last** Loom's own output
 /// contract for `key` ([`lane_contract`]), so it is the final thing read.
 #[must_use]
 pub fn build_prompt(key: Key, instructions: &str, pr_ref: &str, public_only: bool) -> String {
     let mut p = format!("{}\n\nPR: {pr_ref}\n", instructions.trim_end());
+    p.push('\n');
+    p.push_str(&tree_access_guidance());
     if public_only {
         p.push('\n');
         p.push_str(PUBLIC_SOURCES_ONLY);
@@ -182,6 +202,39 @@ pub fn build_prompt(key: Key, instructions: &str, pr_ref: &str, public_only: boo
     p.push_str(&lane_contract(key));
     p.push('\n');
     p
+}
+
+/// Loom's note on the checkout a lane session runs in (#16371). The role
+/// runner starts the session in the workspace's PRIMARY checkout with
+/// `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME` exported — and nothing
+/// that tells the primary-checkout mutation guard (`guard-destructive-generic.sh`,
+/// `guards.primaryCheckoutMutation`) the session is an agent step, until that
+/// guard learned to read `LOOM_WORKSPACE`. A reviewer that reached for the PR
+/// the obvious way (`git fetch origin pull/N/head:prN && git checkout prN`)
+/// was allowed to, and the checkout stayed parked on the PR branch: three
+/// checkouts on two fleet hosts for 17–22 h, each holding that repo's sync.
+///
+/// So the prompt says where the session runs, how to read the tree without
+/// moving it, and which commands never run there. The instruction file is
+/// pinned and may predate this; where it describes a checkout of its own, this
+/// note wins like the output contract does.
+///
+/// Deliberately carries no review heading, no verdict label and no verdict
+/// token of either key — the same critique-A4 rule [`lane_contract`] keeps —
+/// and says nothing about the verdict at all.
+#[must_use]
+pub fn tree_access_guidance() -> String {
+    "Where you run (from Loom; where the instruction file differs, this wins). \
+     This session starts in the workspace's primary checkout. Never move it: no \
+     `git checkout <branch>`, `git switch` or the `gh` CLI's `pr checkout` there, and no \
+     `git commit` there; Loom's guard denies those in an agent session, and a \
+     primary checkout left on a PR branch holds the whole workspace's sync. To \
+     read the PR's tree, run `./.loom/scripts/pr-worktree.sh <PR number>` for an \
+     isolated review worktree, or read in place: `git fetch origin pull/<N>/head`, \
+     then `git show <sha>:<path>` and `git diff origin/main...<sha>` at the head \
+     the PR line names. Read-only git (`git log`, `git show`, `git diff`) is fine \
+     where you are. Leave the primary checkout on its default branch."
+        .to_string()
 }
 
 /// Loom's output contract for `key`'s lane session (#15315). The pinned
@@ -301,6 +354,7 @@ pub const LAUNCH_REFUSAL_CLASSES: &[&str] = &[
     "preflight-mcp-failed",
     "session-down",
     "session-mount-stale",
+    "hooks-untrusted",
 ];
 
 /// Whether a session's captured output is the launcher's own refusal: it
@@ -442,9 +496,13 @@ pub fn gh_failure_detail(out: &crate::cmd_out::CmdOutcome) -> String {
 
 /// A forge read through the reader credential path (#12555), as the PR list
 /// and file reads in the lane already are: `Ok(stdout)` or the failure detail.
+/// Routed as [`ReadClass::Hygiene`] (#15928): every caller is the background
+/// lane, so a read whose readers are at their headroom reserve is shed — no
+/// request — and comes back `Err`, which each caller already fails closed on.
 fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let out = crate::claim_reconciliation::gh_call::read(op, &gh, root)
+        .read_class(ReadClass::Hygiene)
         .args(args.iter().copied())
         .run();
     match &out {

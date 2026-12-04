@@ -150,6 +150,9 @@ fn counts_toward_cap_table() {
         (OutputMissing, None, true, Backoff::None),
         (VerdictInvalid, None, true, Backoff::None),
         (VerdictPlaceholder, None, true, Backoff::None),
+        // A review too long to post whole will likely come back the same way
+        // at the same head (#16143): counted, so the re-review loop is bounded.
+        (VerdictTooLong, None, true, Backoff::None),
         (PreLaunchFailed, Some(AttemptFailure::Pin), false, Backoff::Pin),
         (PreLaunchFailed, Some(AttemptFailure::PreLaunch), false, Backoff::Key),
         (InvocationFailed, Some(AttemptFailure::Rolled), false, Backoff::None),
@@ -242,10 +245,10 @@ fn backoffs_are_scoped_to_the_pin_the_repo_key_or_the_pr() {
 
     // Prune: expired entries always go; per-PR entries for PRs no longer
     // current go only when the caller passes the current set.
-    m.prune("o/r", soon, None);
+    m.prune("o/r", soon, None, None);
     assert!(m.deferred(&slot("o/r", 7, Key::Ee, ee_pin), soon));
     let current: HashSet<(u64, String)> = [(8, HEAD.to_string())].into_iter().collect();
-    m.prune("o/r", soon, Some(&current));
+    m.prune("o/r", soon, Some(&current), None);
     assert!(!m.deferred(&slot("o/r", 7, Key::Ee, ee_pin), soon));
 }
 

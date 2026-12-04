@@ -106,53 +106,18 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-# guide.md is shipped (installed at .claude/commands/loom/guide.md), so
-# resolve it the way each layout actually lays it out: the installed path
-# first (consumer repos, and Loom's own dogfooded checkout), falling back
-# to the defaults/ source-tree path (a bare source checkout with no
-# .claude/commands/loom/ copy yet). See issue #6194 / #6241.
-if [[ -f "$REPO_ROOT/.claude/commands/loom/guide.md" ]]; then
-    GUIDE_MD="$REPO_ROOT/.claude/commands/loom/guide.md"
-else
-    GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide.md"
-fi
-
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
-
-# Local assert_eq kept: takes (actual, expected, msg); shared assert_eq is (expected, actual, msg).
-assert_eq() {
-    local actual="$1" expected="$2" msg="$3"
-    if [[ "$actual" == "$expected" ]]; then pass "$msg"; else fail "$msg (got '$actual', expected '$expected')"; fi
-}
-
-if [[ ! -f "$GUIDE_MD" ]]; then
-    echo -e "${RED}FATAL${NC}: guide.md not found at $GUIDE_MD"
-    exit 1
-fi
-
-if ! command -v jq >/dev/null 2>&1; then
-    echo -e "${RED}FATAL${NC}: jq is required for this suite"
-    exit 2
-fi
-
-# Usage:
-#   ./.loom/scripts/tests/test-guide-docs-pr-race.sh
-
-set -uo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-# guide.md is shipped (installed at .claude/commands/loom/guide.md), so
-# resolve it the way each layout actually lays it out: the installed path
-# first (consumer repos, and Loom's own dogfooded checkout), falling back
-# to the defaults/ source-tree path (a bare source checkout with no
+# guide-documents.md (the Guide's document-maintenance phase, split out of
+# guide.md) is shipped (installed at .claude/commands/loom/), so resolve it
+# the way each layout actually lays it out: the installed path first
+# (consumer repos, and Loom's own dogfooded checkout), falling back to the
+# defaults/ source-tree path (a bare source checkout with no
 # .claude/commands/loom/ copy yet). See issue #6194 / #6241.
-if [[ -f "$REPO_ROOT/.claude/commands/loom/guide.md" ]]; then
-    GUIDE_MD="$REPO_ROOT/.claude/commands/loom/guide.md"
+if [[ -f "$REPO_ROOT/.claude/commands/loom/guide-documents.md" ]]; then
+    GUIDE_MD="$REPO_ROOT/.claude/commands/loom/guide-documents.md"
 else
-    GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide.md"
+    GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide-documents.md"
 fi
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
@@ -164,7 +129,7 @@ assert_eq() {
 }
 
 if [[ ! -f "$GUIDE_MD" ]]; then
-    echo -e "${RED}FATAL${NC}: guide.md not found at $GUIDE_MD"
+    echo -e "${RED}FATAL${NC}: guide-documents.md not found at $GUIDE_MD"
     exit 1
 fi
 
@@ -187,8 +152,13 @@ loom_test_guide_docs_pr_daemon "$SCRIPTS_DIR"
 # ---------------------------------------------------------------------------
 echo "Test 1: guide.md defines the Step 1 check, and Step 5 is the verb that rechecks"
 
-assert_grep 'OPEN_DOCS_PR=\$\("\$GH_READ" pr list --state open --limit 100 --json number,headRefName' "$GUIDE_MD" \
-    "Step 1's open-docs-PR check uses \$GH_READ (may be cached) against the plain Pulls List API"
+# Step 1 reads through the one paging helper (#15841); Step 5's recheck is the
+# verb's own paged read, so the prompt carries exactly one definition.
+FIND_DEF_COUNT="$(grep -c '^find_open_docs_pr() {' "$GUIDE_MD")"
+assert_eq "$FIND_DEF_COUNT" "1" \
+    "find_open_docs_pr() is defined exactly once -- Step 1's fence; Step 5's recheck lives in the verb (#15841, #15851)"
+assert_grep '^if ! OPEN_DOCS_PR="\$\(find_open_docs_pr "\$GH_READ"\)"; then' "$GUIDE_MD" \
+    "Step 1 reads through find_open_docs_pr with \$GH_READ (may be cached) and checks its exit status"
 assert_doc_contains "$GUIDE_MD" 'loom-daemon guide create-docs-pr --docs-worktree "$DOCS_WT"' \
     "Step 5 is loom-daemon guide create-docs-pr, which re-checks with an uncached read (#5615, #15851)"
 assert_grep '#6327 CORRECTED UNDERSTANDING' "$GUIDE_MD" \
@@ -202,15 +172,15 @@ else
     pass "(1) neither Step 1 nor Step 5 guard uses --search (#7354 -- search index lag, not staleness)"
 fi
 
-# Extract the Step 1 guard line VERBATIM so this suite can never silently
-# drift from the actual prompt text (mirrors test-guide-work-log-debounce.sh's
-# JQ_EXPR extraction style). Step 5 has no line to extract since #15851: the
-# scenarios below run the real verb.
-STEP1_LINE="$(grep -m1 '^OPEN_DOCS_PR=\$("\$GH_READ" pr list' "$GUIDE_MD")"
-if [[ -z "$STEP1_LINE" ]]; then
-    echo -e "${RED}FATAL${NC}: could not extract Step 1's guard line from guide.md"
+# Extract Step 1's paging helper VERBATIM so this suite can never silently
+# drift from the actual prompt text. Step 5 has nothing to extract since
+# #15851: the scenarios below run the real verb.
+FIND_SRC="$(awk '/^find_open_docs_pr\(\) \{/{flag=1} flag{print} flag && /^\}/{exit}' "$GUIDE_MD")"
+if [[ -z "$FIND_SRC" ]] || ! bash -n <<<"$FIND_SRC"; then
+    echo -e "${RED}FATAL${NC}: could not extract a parsable find_open_docs_pr() from guide-documents.md"
     exit 2
 fi
+eval "$FIND_SRC"
 
 # The PRE-#7354 Step 5 line, hardcoded (guide.md no longer contains it) so
 # Scenario 5 can demonstrate the bug it caused and confirm the fix actually
@@ -219,8 +189,8 @@ OLD_STEP5_LINE='OPEN_DOCS_PR_RECHECK=$(gh pr list --state open --search "head:do
 
 # ---------------------------------------------------------------------------
 # Harness: a shared fake-forge store of open docs-maintenance PRs, and a stub
-# `gh` that answers both query shapes the scenarios issue. The Step 1 line
-# asks for `--jq`; the verb asks for the raw JSON and filters in-process.
+# `gh` that answers the query shapes the scenarios issue: the paged REST
+# open-pulls listing both guards read, and `pr list` for the OLD-line demos.
 # `pr create` is the forge write: it appends the PR to the shared store the
 # instant it is asked, exactly when a real create lands.
 # ---------------------------------------------------------------------------
@@ -241,6 +211,12 @@ STORE='$STORE'
 SEARCH_STORE='$SEARCH_STORE'
 CREATED_LOG='$CREATED_LOG'
 printf '%s\n' "\$*" >> '$GH_CALLS'
+if [[ "\$1" == "api" && "\$2" == repos/*/pulls\?state=open* ]]; then
+  page="\${2##*page=}"
+  [[ ! -e '$STUB_DIR/fail-page-'"\$page" ]] || { echo "stub gh: page \$page failed" >&2; exit 1; }
+  jq -c --argjson p "\$page" '[.[] | {number, head: {ref: .headRefName}}] | .[((\$p - 1) * 100):(\$p * 100)]' "\$STORE"
+  exit 0
+fi
 if [[ "\$1 \$2" == "pr list" ]]; then
   shift 2
   filter=""
@@ -302,12 +278,10 @@ add_host() {
     HOST_WT[$2]="$GDP_WT"
 }
 
-# step1: the REAL Step 1 line, eval'd verbatim against the shared store.
+# step1: the REAL Step 1 helper, extracted verbatim, against the shared store.
 # Prints the open docs PR number it found, if any.
 step1() {
-    local OPEN_DOCS_PR=""
-    eval "$STEP1_LINE"
-    printf '%s' "$OPEN_DOCS_PR"
+    find_open_docs_pr "$GH_READ"
 }
 
 # step5 <host>: the REAL Step 5, the verb, from that host's workspace root
@@ -524,6 +498,37 @@ assert_eq "$OPEN_DOCS_PR_RECHECK" "1000" \
     "(5) OLD --search-based recheck DOES find the PR once the search index catches up (confirms lag, not a logic bug)"
 
 unset LOOM_TEST_SEARCH_STORE
+
+# ============================================================================
+# Scenario 6 (#15841): a docs PR at rank 101 -- invisible to a --limit 100
+# read, found by Step 1's paged helper AND by the verb's paged recheck.
+# ============================================================================
+echo ""
+echo "--- Scenario 6 (#15841): a docs PR at rank 101 is found by both guards ---"
+reset_state
+add_host s6 host-A
+jq -n '[range(1; 101) | {number: ., headRefName: "feature/issue-\(.)"}] + [{number: 777, headRefName: "docs/guide-update-20261128-000001"}]' > "$STORE"
+assert_eq "$(step1)" "777" "(6) Step 1's paged helper finds the docs PR at rank 101"
+step5 host-A
+assert_contains "$GDP_OUT" "Docs PR #777 appeared (likely another fleet host's tick) since Step 1's check." \
+    "(6) the verb's paged recheck finds the docs PR at rank 101"
+assert_eq "$(created_count)" "0" "(6) nothing was created"
+
+# ============================================================================
+# Scenario 7 (#15841): an unreadable page is "unknown" -- the verb pushes and
+# creates nothing, and the lock is released.
+# ============================================================================
+echo ""
+echo "--- Scenario 7 (#15841): an unreadable later page defers the verb ---"
+reset_state
+add_host s7 host-A
+jq -n '[range(1; 101) | {number: ., headRefName: "feature/issue-\(.)"}]' > "$STORE"
+touch "$STUB_DIR/fail-page-2"
+step5 host-A
+assert_contains "$GDP_OUT" "Could not re-read the whole open-PR listing before pushing" \
+    "(7) a failed page 2 is reported as an unverified check"
+assert_eq "$(created_count)" "0" "(7) nothing was created on an unverified check"
+rm -f "$STUB_DIR/fail-page-2"
 
 # ============================================================================
 echo ""

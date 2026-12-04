@@ -94,6 +94,9 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #12957: `loom.dispatch.running_by_points`' `points` class
     // (`1|2|3|5|8|13|unsized`, a closed set of seven).
     "points",
+    // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
+    // (`1|5|20|60|+inf`, a closed set of five).
+    "le",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -153,6 +156,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.discovery.live_reads.landed",
     "loom.discovery.live_reads.markers",
     "loom.discovery.live_reads.ci",
+    // #16781: drawn Judge steps that carried inputs, and why the rest did
+    // not (`ops::dispatch_facts::judge_input_attributes`).
+    "loom.dispatch.judge_inputs.set",
+    "loom.dispatch.judge_inputs.skip.backend_direct",
+    "loom.dispatch.judge_inputs.skip.no_checks",
+    "loom.dispatch.judge_inputs.skip.checks_undecided",
+    "loom.dispatch.judge_inputs.skip.no_row",
+    "loom.dispatch.judge_inputs.skip.no_head",
+    "loom.dispatch.judge_inputs.skip.no_listing",
+    "loom.dispatch.judge_inputs.skip.count_mismatch",
+    "loom.dispatch.judge_inputs.skip.untrusted_listing",
+    "loom.dispatch.judge_inputs.skip.incomplete",
+    "loom.dispatch.judge_inputs.skip.second_review",
     "loom.discovery.stale_repos",
     "loom.discovery.oldest_watermark_age_secs",
     // #14738: one actual workspace-resync release tag lookup.
@@ -207,6 +223,12 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "gen_ai.cost.usd_estimate",
     "loom.pricing.verified_on",
     "loom.pricing.source",
+    // #16149: the Z.ai Coding Plan credits a usage span burns, beside the
+    // USD figure (never inside it) and with the date its weights were read
+    // off the vendor page. `loom.pricing.source=unpriced` on a span with
+    // tokens reuses the key above, so it needs no new entry.
+    "loom.cost.plan_credits_estimate",
+    "loom.pricing.plan_credits_verified_on",
     "loom.usage.scope",
     // `loom.runtime.usage_missing` (#14566): why a run's usage was unreadable.
     "loom.usage.missing_reason",
@@ -235,6 +257,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.step.model_configured",
     "loom.step.model_fallback_from",
     "loom.step.model_fallback_reason",
+    "loom.step.ci_head_sha",
+    "loom.step.ci_state",
+    "loom.step.ci_settled_red",
+    "loom.step.ci_check_runs",
+    "loom.step.ci_statuses",
+    "loom.step.ci_pending_rows",
+    "loom.step.ci_cache_hit",
     // #12957: the item's story points, on `loom.dispatch.step` and on the
     // step's `loom.sweep` close (the key `sweep.started` already exports).
     "loom.story_points",
@@ -324,6 +353,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.egress.request` spans (#11300): one proxied provider request.
     // Counts, classified codes and ids only, never a body or credential.
     "loom.egress.seat",
+    // #15291/#15418: the pool seat a run used, on `loom.runtime.run` /
+    // `.preflight` / `.usage` and a seat-refused tick. A validated account
+    // name only (`observability::llm_account`), never a path or credential.
+    // `llm.account` is provider-neutral; `loom.codex.account` is its Codex
+    // transition alias, with the identical value.
+    "llm.account",
+    "loom.codex.account",
     "loom.egress.tap",
     "loom.egress.profile",
     "loom.egress.launch_id",
@@ -349,6 +385,11 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.main_red.sha",
     "loom.main_red.action",
     "loom.main_red.source",
+    // `review_lane.park` spans (#15971): one change to a repo's parked review
+    // lane — the cause's `ci=` token, how many PRs it holds, and the action.
+    "loom.review_lane_park.ci",
+    "loom.review_lane_park.holds",
+    "loom.review_lane_park.action",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id
@@ -377,6 +418,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.fleet_dispatch.holder_assignment_id",
     "loom.fleet_dispatch.merge_slot_holder",
     "loom.fleet_dispatch.hold_ms",
+    "loom.fleet_dispatch.hold_kind",
     "loom.dispatch.held_by",
     "loom.dispatch.retry_after_s",
     "loom.dispatch.hold_until",
@@ -680,20 +722,6 @@ macro_rules! metric_name_table {
             /// `repo_facts.resolver_disagree`): signals that are not forge calls.
             ForgeFacadeEvents = "loom.forge.facade.events",
 
-            // ---- Merge-chain re-date pressure (Issue #10163) ----------------------
-            /// PRs with at least one #8508 re-date commit in the trailing window,
-            /// labelled `state` = `landed` / `pending` / `stuck` (pending with at
-            /// least the default re-date budget spent). Never labelled by PR.
-            MergeRedatePrs = "loom.merge.redate_prs",
-
-            /// Most re-dates any one PR took in the trailing window, labelled `state`
-            /// = `landed` / `pending`.
-            MergeRedatesMax = "loom.merge.redates_max",
-
-            /// Longest first-re-date-to-landing time among PRs that landed in the
-            /// trailing window.
-            MergeTimeToLandMax = "loom.merge.time_to_land_max",
-
             // ---- Egress proxy observe mode (Issue #11300) -------------------------
             /// Provider requests the egress proxy observed since the previous point,
             /// labelled `provider`, `account` (the seat), `model`, `role`, `outcome`
@@ -754,6 +782,21 @@ macro_rules! metric_name_table {
             /// ratio.
             DaemonIpcStatusBuilds = "loom.daemon.ipc.status_builds",
 
+            // ---- OpenCode start path (Issue #16377) -------------------------------
+            /// OpenCode bootstraps that reached `init` since the previous point with
+            /// `bootstrapping`→`init` at most `le` seconds (`1`, `5`, `20`, `60`,
+            /// `+inf` — a closed set), read from `opencode.log`. Cumulative: a
+            /// bootstrap counts in every bucket it fits, so `+inf` is the total
+            /// and each lower bucket the part of it that was that fast.
+            NativeOpencodeBootstrapBucket = "loom.native.opencode_bootstrap_bucket",
+
+            /// Summed `bootstrapping`→`init` seconds since the previous point; with
+            /// the `+inf` bucket count that gives the mean.
+            NativeOpencodeBootstrapSeconds = "loom.native.opencode_bootstrap_seconds",
+
+            /// Slowest `bootstrapping`→`init` of the interval, seconds.
+            NativeOpencodeBootstrapSecondsMax = "loom.native.opencode_bootstrap_seconds_max",
+
             // ---- Codex session containers (Issue #10455) ---------------------------
             /// Per session-managed Codex account, one point per `state` ∈ `running`,
             /// `stopped`, `restarting`, `missing`, `stale_mounts`: 1 for the container's current
@@ -805,6 +848,17 @@ macro_rules! metric_name_table {
             /// Unused limit resets the account holds (`availableCount`). Absent when
             /// the Codex CLI does not report it (#15292).
             CodexSessionResetCredits = "loom.codex_session.reset_credits",
+
+            /// When the account's earliest `available` limit reset expires (Unix
+            /// seconds). Absent when no credit is available, the Codex CLI reports
+            /// no expiry for one, or no live reading was possible (#16308).
+            CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
+
+            /// `accounts reset-credit consume` attempts per account, by `outcome`
+            /// (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`,
+            /// `unknown`, `unsupported`, `refused`, or the probe detail for an attempt
+            /// that sent nothing): one point per invocation (#16348).
+            CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
 
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
@@ -982,6 +1036,8 @@ impl MetricName {
             | Self::DaemonIpcLatency
             | Self::DaemonIpcRequests
             | Self::DaemonIpcStatusBuilds
+            | Self::NativeOpencodeBootstrapBucket
+            | Self::NativeOpencodeBootstrapSeconds
             | Self::ForgeMirrorReads
             | Self::ForgeMirrorChanges
             | Self::DiscoveryRecheck
@@ -995,7 +1051,8 @@ impl MetricName {
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
             | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems => MetricKind::DeltaCounter,
+            | Self::CiTelemetryCycleItems
+            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1048,9 +1105,6 @@ impl MetricName {
             Self::GithubRateLimitBreakerSkips => "{pass}",
             Self::ForgeCalls => "{request}",
             Self::ForgeFacadeEvents => "{event}",
-            Self::MergeRedatePrs => "{pull_request}",
-            Self::MergeRedatesMax => "{redate}",
-            Self::MergeTimeToLandMax => "s",
             Self::EgressRequests => "{request}",
             Self::EgressTokens => "{token}",
             Self::EgressLatency | Self::EgressTtft => "s",
@@ -1062,6 +1116,8 @@ impl MetricName {
             Self::DaemonIpcLatencyMax | Self::DaemonIpcLatency => "s",
             Self::DaemonIpcRequests => "{request}",
             Self::DaemonIpcStatusBuilds => "{build}",
+            Self::NativeOpencodeBootstrapBucket => "{bootstrap}",
+            Self::NativeOpencodeBootstrapSeconds | Self::NativeOpencodeBootstrapSecondsMax => "s",
             Self::CodexSessionState => "1",
             Self::CodexSessionRecord => "1",
             Self::CodexSessionMountDrift => "{path}",
@@ -1070,8 +1126,10 @@ impl MetricName {
             }
             Self::CodexSessionHoldAge
             | Self::CodexSessionQuotaResetsAt
-            | Self::CodexSessionQuotaObservedAt => "s",
+            | Self::CodexSessionQuotaObservedAt
+            | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
+            Self::CodexSessionResetCreditConsumes => "{attempt}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1189,11 +1247,6 @@ impl MetricName {
             Self::ForgeFacadeEvents => {
                 "Named gh-facade events that are not forge calls, by reason (counter name)."
             }
-            Self::MergeRedatePrs => "PRs re-dated in the trailing window, by landing state.",
-            Self::MergeRedatesMax => "Most re-dates on one PR in the trailing window, by state.",
-            Self::MergeTimeToLandMax => {
-                "Longest first-re-date-to-landing time of a PR landed in the window."
-            }
             Self::DaemonTaskAlive => "1 while a long-running daemon loop is beating, by task.",
             Self::EgressRequests => "Provider requests observed by the egress proxy, by seat.",
             Self::EgressTokens => "Tokens read off provider responses by the egress proxy.",
@@ -1213,6 +1266,13 @@ impl MetricName {
             Self::DaemonIpcLatency => "Summed IPC request latency, by request kind.",
             Self::DaemonIpcRequests => "IPC requests answered, by request kind.",
             Self::DaemonIpcStatusBuilds => "DaemonStatus builds finished, by outcome.",
+            Self::NativeOpencodeBootstrapBucket => {
+                "OpenCode bootstraps that reached init, by upper bound in seconds (cumulative)."
+            }
+            Self::NativeOpencodeBootstrapSeconds => "Summed OpenCode bootstrapping-to-init seconds.",
+            Self::NativeOpencodeBootstrapSecondsMax => {
+                "Slowest OpenCode bootstrapping-to-init of the interval."
+            }
             Self::CodexSessionState => {
                 "Codex session container state per account: 1 for the current state \
                  (running, stopped, restarting, missing, stale_mounts), 0 for the others."
@@ -1250,6 +1310,14 @@ impl MetricName {
             }
             Self::CodexSessionResetCredits => {
                 "Unused rate-limit resets a Codex session account holds."
+            }
+            Self::CodexSessionResetCreditExpiresAt => {
+                "When a Codex session account's earliest available rate-limit reset expires \
+                 (Unix seconds)."
+            }
+            Self::CodexSessionResetCreditConsumes => {
+                "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
+                 one per invocation, by account and outcome."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."

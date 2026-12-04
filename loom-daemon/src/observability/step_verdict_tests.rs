@@ -50,6 +50,18 @@ fn applied(minute: u32, number: u32, action: &str, by: &str) -> JournalEntry {
     }
 }
 
+/// A PR write a daemon subcommand journaled with the head it named.
+fn applied_at_head(minute: u32, number: u32, action: &str, by: &str, head: &str) -> JournalEntry {
+    JournalEntry::Applied {
+        at: t(minute),
+        number,
+        is_pr: true,
+        action: action.to_string(),
+        by: by.to_string(),
+        head_sha: Some(head.to_string()),
+    }
+}
+
 fn journal(entries: Vec<JournalEntry>) -> Journal {
     Journal {
         entries,
@@ -1278,6 +1290,49 @@ fn a_stop_projects_the_gate_it_names_and_is_never_ledger_failed() {
     }
 }
 
+/// #16588: a Champion merge step whose session could not reach the status
+/// broker its target requires names the typed token, and every projection
+/// keeps it: `pass.verdict` (reason set v3) reads `noop broker_unavailable`
+/// instead of coercing the stop to `unspecified`, the ledger's record-only
+/// view carries the token rather than the bare outcome word, and a released
+/// lease naming it backs a missing step line.
+#[test]
+fn a_broker_unavailable_stop_keeps_its_typed_reason() {
+    assert_eq!(champion::MERGE_REASON_SET, "champion_merge_v3");
+    assert!(champion::STOP_REASONS.contains(&"broker_unavailable"));
+    assert_eq!(champion::stop_reason(Some("broker_unavailable")), "broker_unavailable");
+    for outcome in ["requeued", "skipped"] {
+        let Source::Step(mut s) = step(StepRole::ChampionMerge, 9, Some(outcome)) else {
+            unreachable!()
+        };
+        let text = s.log_text.take().unwrap().replace(
+            &format!("outcome={outcome}"),
+            &format!("outcome={outcome} reason=broker_unavailable"),
+        );
+        s.log_text = Some(text);
+        let r = one(&Source::Step(s), Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
+        assert_eq!(class_reason(&r), ("noop", "broker_unavailable"), "{outcome}");
+        assert_eq!(r.detail.as_deref(), Some("broker_unavailable"), "{outcome}");
+        assert_eq!(r.step.reason_set.as_deref(), Some("champion_merge_v3"));
+        assert_eq!(r.step.ledger_reason.as_deref(), Some("broker_unavailable"), "{outcome}");
+        assert_ne!(r.step.ledger_class.as_deref(), Some("failed"), "{outcome}");
+    }
+    // The released lease is the fallback when the step log has no line.
+    let released = JournalEntry::Released {
+        at: t(3),
+        number: 9,
+        outcome: "skipped".to_string(),
+        reason: Some("broker_unavailable".to_string()),
+    };
+    let r = one(
+        &step(StepRole::ChampionMerge, 9, None),
+        Some(&journal(vec![released])),
+        &mut RefusalStore::default(),
+        t(5),
+    );
+    assert_eq!(class_reason(&r), ("noop", "broker_unavailable"));
+}
+
 /// A Doctor or Curator step's source: its log ends with the step's
 /// `LOOM_STEP_OUTCOME` line (none when `line` is `None`).
 fn role_step(role: StepRole, item: u32, line: Option<(&str, &str)>) -> Source {
@@ -1341,6 +1396,77 @@ fn a_doctor_record_takes_its_head_from_the_journal_only() {
         one_for("doctor", &role_step(StepRole::Doctor, 77, Some(("verdict", "fixed"))), Some(&j));
     assert_eq!(r.step.head_sha.as_deref(), Some("def5678"));
     assert_eq!(r.detail.as_deref(), Some("fixed"));
+}
+
+/// #16102: the head `forge doctor-handback` confirmed names the repaired
+/// head. It wins over a marker's whatever the journal order, since the
+/// hand-back is the write that verified the PR is at the pushed SHA.
+#[test]
+fn a_doctor_record_prefers_the_head_its_hand_back_confirmed() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let hand_back = applied_at_head(2, 77, "handed_back", "doctor-handback", "abc1234");
+    let note = marker(1, 77, true, "<!-- loom:doctor-note -->", Some("def5678"));
+    for entries in [
+        vec![note.clone(), hand_back.clone()],
+        vec![hand_back.clone(), note],
+        vec![hand_back],
+    ] {
+        let r = one_for("doctor", &source, Some(&journal(entries)));
+        assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
+        assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+    }
+}
+
+/// Only the hand-back's own write supplies a head: another writer's
+/// `Applied`, or a hand-back entry that named none, leaves the record to its
+/// marker fallback, so with no marker it carries none.
+#[test]
+fn only_the_hand_back_write_supplies_a_doctor_head() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let bare = JournalEntry::Applied {
+        at: t(1),
+        number: 77,
+        is_pr: true,
+        action: "handed_back".to_string(),
+        by: "doctor-handback".to_string(),
+        head_sha: None,
+    };
+    for entry in [
+        applied_at_head(1, 77, "approved", "verdict-labels", "abc1234"),
+        applied_at_head(1, 77, "handed_back", "another-command", "abc1234"),
+        bare,
+    ] {
+        let r = one_for("doctor", &source, Some(&journal(vec![entry])));
+        assert_eq!(r.step.head_sha, None, "no journaled head, none guessed");
+    }
+    // With a marker head and no hand-back head, the marker's stays.
+    let j = journal(vec![
+        marker(1, 77, true, "<!-- loom:doctor-note -->", Some("def5678")),
+        applied_at_head(2, 78, "handed_back", "doctor-handback", "abc1234"),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some("def5678"), "another item's entry");
+}
+
+/// #16102: the hand-back entry is a write, so the ledger's record-only view
+/// reads the item as moved — `verdict`, the same effect `record_verdict` has
+/// for a Judge step. Without it the same step's item reads unchanged.
+#[test]
+fn a_journaled_hand_back_reads_as_a_moved_item_to_the_ledger() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![applied_at_head(
+        2,
+        77,
+        "handed_back",
+        "doctor-handback",
+        "abc1234",
+    )]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+    assert_eq!(r.step.ledger_class.as_deref(), Some("verdict"));
+    assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"));
+    let r = one_for("doctor", &source, Some(&journal(vec![])));
+    assert_eq!(r.step.ledger_class.as_deref(), Some("failed"));
 }
 
 #[test]

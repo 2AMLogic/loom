@@ -91,6 +91,22 @@ fn test_handle_request_ping() {
     assert!(matches!(response, Response::Pong));
 }
 
+#[test]
+fn test_handle_request_allocator_stats_returns_current_pid() {
+    let ctx = setup_test_context();
+    let response = ctx.request(Request::AllocatorStats);
+    match response {
+        Response::AllocatorStats { pid, stats } => {
+            assert_eq!(pid, std::process::id());
+            // The library test binary keeps the system allocator and never
+            // installs the jemalloc stats reader, so `stats` must be `None`
+            // rather than reporting an idle jemalloc arena.
+            assert_eq!(stats, None);
+        }
+        other => panic!("Expected AllocatorStats, got: {other:?}"),
+    }
+}
+
 // ===== ListTerminals =====
 
 #[test]
@@ -108,143 +124,71 @@ fn test_handle_request_list_terminals_empty() {
     }
 }
 
-// ===== GetCurrentCommit =====
+// ===== Retired terminal requests (Issue #15568) =====
 
+/// `GetTerminalOutput`, `GetTerminalActivity` and `GetCurrentCommit` have no
+/// in-repo sender (#15568). Each retired tag, sent with its former payload,
+/// must fall through serde's ordinary unknown-variant path — the per-request
+/// protocol error `handle_connection` answers any unrecognized `type` tag
+/// with — rather than deserialize into a live `Request`.
 #[test]
-fn test_handle_request_get_current_commit_nonexistent_dir() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetCurrentCommit {
-        working_dir: "/nonexistent/path".to_string(),
-    });
-    match response {
-        Response::CurrentCommit { commit } => {
-            assert!(commit.is_none());
-        }
-        other => panic!("Expected CurrentCommit, got: {other:?}"),
+fn retired_terminal_requests_are_unknown_variants() {
+    let retired = [
+        (
+            "GetTerminalOutput",
+            r#"{"type":"GetTerminalOutput","payload":{"id":"t1","start_byte":null}}"#,
+        ),
+        (
+            "GetTerminalActivity",
+            r#"{"type":"GetTerminalActivity","payload":{"id":"t1","limit":10}}"#,
+        ),
+        (
+            "GetCurrentCommit",
+            r#"{"type":"GetCurrentCommit","payload":{"working_dir":"/tmp"}}"#,
+        ),
+    ];
+    for (tag, wire) in retired {
+        let err = serde_json::from_str::<Request>(wire)
+            .expect_err(format!("{tag} is retired and must not deserialize").as_str());
+        assert!(
+            err.to_string()
+                .contains(&format!("unknown variant `{tag}`")),
+            "{tag}: expected an unknown-variant error, got: {err}"
+        );
     }
 }
 
-// ===== GetTerminalActivity =====
+// ===== SendInput input recording =====
 
+/// `SendInput` records the `agent_inputs` row before delivery is attempted
+/// (#15568 kept that write while retiring the `GetTerminalOutput` poll that
+/// used to correlate against it). `id` is not a registered terminal, so
+/// delivery fails — but the row is already written, mirroring production
+/// where the two are decoupled.
 #[test]
-fn test_handle_request_get_terminal_activity_empty() {
+fn test_send_input_records_the_input_before_delivery() {
+    use crate::activity::StatsQueries;
+
     let ctx = setup_test_context();
-    let response = ctx.request(Request::GetTerminalActivity {
-        id: "nonexistent".to_string(),
-        limit: 10,
-    });
-    match response {
-        Response::TerminalActivity { entries } => {
-            assert!(entries.is_empty());
-        }
-        other => panic!("Expected TerminalActivity, got: {other:?}"),
-    }
-}
-
-// ===== GetAllClaims =====
-
-#[test]
-fn test_handle_request_get_all_claims_empty() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetAllClaims);
-    match response {
-        Response::Claims(claims) => {
-            assert!(claims.is_empty());
-        }
-        other => panic!("Expected Claims, got: {other:?}"),
-    }
-}
-
-// ===== GetClaimsSummary =====
-
-#[test]
-fn test_handle_request_get_claims_summary() {
-    let ctx = setup_test_context();
-    let response = ctx.request(Request::GetClaimsSummary {
-        stale_threshold_secs: Some(3600),
-    });
-    match response {
-        Response::ClaimsSummary(summary) => {
-            assert_eq!(summary.total_claims, 0);
-        }
-        other => panic!("Expected ClaimsSummary, got: {other:?}"),
-    }
-}
-
-// ===== SendInput / GetTerminalOutput input correlation (Issue #4554) =====
-
-/// End-to-end proof that a `SendInput` turn's `agent_inputs.id` is threaded
-/// through to the `resource_usage` and `prompt_github` rows written by the
-/// following `GetTerminalOutput` call, so `get_cost_by_issue` — which joins
-/// `resource_usage -> agent_inputs -> prompt_github` on `input_id` — returns
-/// a non-empty result for the turn's issue. Before the #4554 fix, both
-/// writes hardcoded `input_id: None` and this join could never match in
-/// production.
-#[test]
-fn test_send_input_then_get_terminal_output_correlates_cost_by_issue() {
-    let ctx = setup_test_context();
-    let terminal_id = format!("ipc-test-4554-{}", std::process::id());
-
-    // Seed the terminal's output file directly: `get_terminal_output` reads
-    // from `/tmp/loom-<id>.out` unconditionally, regardless of whether `id`
-    // is a live, registered terminal (see `TerminalManager::get_terminal_output`),
-    // so this test doesn't need a real tmux-backed terminal.
-    let output_path = format!("/tmp/loom-{terminal_id}.out");
-    let output_body = "Creating pull request...\n\
-             https://github.com/rjwalters/loom/issues/4554\n\
-             Tokens: 1,234 in / 567 out\n\
-             Model: claude-3-5-sonnet\n";
-    std::fs::write(&output_path, output_body).unwrap();
-
-    // Cleanup guard so a failing assertion below still removes the fixture
-    // file rather than leaking it into later test runs.
-    struct CleanupGuard(String);
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = CleanupGuard(output_path.clone());
-
-    // `SendInput` records the `agent_inputs` row and, via the #4554 fix,
-    // tracks its id for this terminal. `id` isn't a real, registered
-    // terminal, so delivery itself fails — that's fine: the DB write and
-    // the correlation tracking both happen unconditionally before delivery
-    // is attempted (mirrors production, where the two are also decoupled).
-    let send_response = ctx.request(Request::SendInput {
-        id: terminal_id.clone(),
+    let response = ctx.request(Request::SendInput {
+        id: format!("ipc-test-15568-{}", std::process::id()),
         data: "some command".to_string(),
     });
     assert!(
-        matches!(send_response, Response::StructuredError(_)),
-        "expected delivery to fail for an unregistered terminal id, got: {send_response:?}"
+        matches!(response, Response::StructuredError(_)),
+        "expected delivery to fail for an unregistered terminal id, got: {response:?}"
     );
 
-    // `GetTerminalOutput` reads the seeded file and, with the fix,
-    // correlates its forge-event/resource-usage writes to the input
-    // recorded above instead of writing `input_id: None`.
-    let output_response = ctx.request(Request::GetTerminalOutput {
-        id: terminal_id.clone(),
-        start_byte: None,
-    });
-    assert!(
-        matches!(output_response, Response::TerminalOutput { .. }),
-        "expected TerminalOutput, got: {output_response:?}"
-    );
-
-    let cost = ctx
+    let summary = ctx
         .db
         .lock()
         .unwrap()
-        .get_cost_by_issue(Some(4554))
+        .get_summary_metrics(None, "all")
         .unwrap();
-    assert!(
-        !cost.is_empty(),
-        "expected a non-empty cost-by-issue rollup for issue #4554 after a recorded turn \
-             (the resource_usage -> agent_inputs -> prompt_github join must match)"
+    assert_eq!(
+        summary.total_prompts, 1,
+        "SendInput must record its agent_inputs row even when delivery fails"
     );
-    assert_eq!(cost[0].issue_number, 4554);
-    assert!(cost[0].total_cost > 0.0);
 }
 
 // ===== get_git_branch tests =====
@@ -1311,6 +1255,68 @@ fn test_handle_request_dispatch_sweep_exports_claim_ownership_marker() {
         "expected --claim-owned 3964 in the spawned child's argv via the IPC \
              DispatchSweep handler (#4111); got: {recorded:?}"
     );
+}
+
+/// #15850: `handle_request`'s synchronous `Request::DispatchSweep` arm maps
+/// its failures through `dispatch_result_to_response` — the mapper
+/// `dispatch_sweep_nonblocking` already uses — so a dispatch refused into a
+/// held workspace is logged at the hold's own level (#11928): a
+/// `maintain-only` hold is policy, logged at `Info`; a fault-class hold stays
+/// at `Warn`. Until #15850 the arm inlined its own mapping and logged every
+/// failure at `Warn`.
+#[test]
+#[serial_test::serial]
+fn test_handle_request_dispatch_sweep_logs_a_held_workspace_at_the_hold_level() {
+    use crate::workspace_hold::{set_for_test, HeldCopy, HoldKind, WorkspaceHold};
+
+    let ctx = setup_test_context();
+    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let _registry_guard = seed_temp_registry(&[]);
+    let root = sr.lock().unwrap().config().workspace_root.clone();
+
+    for (hold_kind, level) in [
+        (HoldKind::MaintainOnly, log::Level::Info),
+        (HoldKind::InstallIncompatible, log::Level::Warn),
+    ] {
+        set_for_test(
+            &root,
+            Some(WorkspaceHold {
+                kind: hold_kind,
+                copy: HeldCopy::Registry,
+                since: Utc::now(),
+                detail: "test fixture hold (#15850)".to_string(),
+                verdict_at: Utc::now(),
+            }),
+        );
+
+        let mut response = None;
+        let logs = crate::test_log_capture::capture_logs(|| {
+            response = Some(handle_request(
+                issue_dispatch(15_850, None),
+                &ctx.terminal_manager,
+                &ctx.db,
+                &sr,
+                &ctx.bus,
+                &test_pool(),
+            ));
+        });
+        set_for_test(&root, None);
+
+        match response.expect("a response") {
+            Response::Error { message } => assert!(
+                message.starts_with("dispatch_sweep failed: refusing to dispatch"),
+                "{message}"
+            ),
+            other => panic!("expected the held workspace to refuse the dispatch, got {other:?}"),
+        }
+        let failure_line = format!("dispatch_sweep: {:?} failed: ", SweepKind::Issue(15_850));
+        let failures: Vec<_> = logs
+            .iter()
+            .filter(|(_, message)| message.starts_with(&failure_line))
+            .collect();
+        assert_eq!(failures.len(), 1, "exactly one failure line: {logs:?}");
+        assert_eq!(failures[0].0, level, "{hold_kind:?} hold: {logs:?}");
+    }
 }
 
 /// Issue #5340: `Request::DispatchSweep` — routed through `handle_client`,

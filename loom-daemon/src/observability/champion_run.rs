@@ -135,6 +135,8 @@ mod tests {
             confirmed,
             entered_at: None,
             confidence_pct: None,
+            role: None,
+            count: None,
         }
     }
 
@@ -183,6 +185,8 @@ mod tests {
             confirmed: true,
             entered_at: None,
             confidence_pct: Some(90),
+            role: None,
+            count: None,
         };
         for code in ["merge-risk-pass", "merge-risk-self-release"] {
             let r = run(&verdict("noop", "ci_pending", "pr"), Some(&journal(vec![decision(code)])));

@@ -378,6 +378,97 @@ async fn a_no_progress_release_refuses_every_hosts_next_claim_until_the_cooldown
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
 }
 
+/// #16722: a no-progress release that carries its kind and inputs stores
+/// them on the hold; a claim with equal inputs is refused `unchanged`
+/// (span reason `unchanged_inputs`, the hold's rung and kind on the span)
+/// and climbs the ladder once the hold has ended; changed inputs are granted.
+#[tokio::test]
+async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    let fp = json!({"head": "h1", "base": "b1", "labels": "l1:x", "checks": "p0:y",
+                    "trusted": "t1:z"});
+    let with_inputs = |host: &str, fp: &Value| {
+        let mut body = claim_body(host, 9, "champion_merge");
+        body["kind"] = json!("champion_hold_reevaluate");
+        body["fingerprint"] = fp.clone();
+        body.to_string()
+    };
+    let (reply, _) = s.handle(A, "/v1/claim", with_inputs(A, &fp).as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = json!({"host_id": A, "assignment_id": id, "outcome": "noop",
+                         "kind": "champion_hold_reevaluate", "fingerprint": fp});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+    // The hold has ended: equal inputs climb it to the second rung.
+    clock.set(100 + 1800);
+    let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B, &fp).as_bytes());
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["granted"], json!(false));
+    assert_eq!(refusal["reason"], json!("unchanged"));
+    assert_eq!(refusal["retry_after_s"], json!(7200));
+    assert_eq!(call.reason.as_deref(), Some(UNCHANGED_REASON));
+    let hold = call.hold.expect("an unchanged refusal names its hold");
+    assert_eq!(hold.rung, 2);
+    assert_eq!(hold.kind.as_deref(), Some("champion_hold_reevaluate"));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", UNCHANGED_REASON.to_string())), Some(&1));
+
+    // An older worker's claim (no inputs) gets today's time-only refusal.
+    let (reply, _) =
+        s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+
+    // A new trusted review at the same head: granted inside the hold.
+    let mut changed = fp.clone();
+    changed["trusted"] = json!("t2:w");
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B, &changed).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
+}
+
+/// #16722: `kind` is a worker-supplied token. One outside the scoped set is
+/// dropped at the wire, so the hold stores no inputs and no refusal span
+/// carries it as `hold_kind`; the hold stays time-only.
+#[tokio::test]
+async fn an_unscoped_kind_is_never_stored_or_emitted_as_hold_kind() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    let fp = json!({"head": "h1", "base": "b1", "labels": "l1:x", "checks": "p0:y",
+                    "trusted": "t1:z"});
+    let with_inputs = |host: &str| {
+        let mut body = claim_body(host, 9, "champion_merge");
+        body["kind"] = json!("not-a-kind\u{1b}[31m");
+        body["fingerprint"] = fp.clone();
+        body.to_string()
+    };
+    let (reply, _) = s.handle(A, "/v1/claim", with_inputs(A).as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = json!({"host_id": A, "assignment_id": id, "outcome": "noop",
+                         "kind": "not-a-kind\u{1b}[31m", "fingerprint": fp});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+    // Inside the hold: the time-only refusal, naming no kind.
+    clock.set(200);
+    let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let hold = call.hold.expect("a cooldown refusal names its hold");
+    assert_eq!(hold.kind, None);
+    // After it: granted, not re-armed as unchanged.
+    clock.set(100 + 1800);
+    let (reply, _) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
+}
+
 // Queue candidates are discovery fixtures only; every refusal still goes through
 // the server's authenticated-host/body check and the real assignment table.
 fn refusal_queue_snapshot(updated_at: &str) -> RepoSnapshot {
@@ -1208,13 +1299,14 @@ async fn an_operator_clear_lifts_the_no_progress_hold_but_a_ttl_expiry_does_not(
 // #13942: the heartbeat answer publishes the captain's token probe.
 // -----------------------------------------------------------------
 
-/// A server with a token-probe pool dir holding one ranking row.
+/// A server with a token-probe pool dir holding one ranking row, written at
+/// a pinned mtime — the probe instant a cycle is identified by.
 fn probing_server(
     node_name: &str,
     ranking: &str,
 ) -> (Arc<Server<StaticIdentity>>, tempfile::TempDir) {
     let pool = tempfile::tempdir().unwrap();
-    std::fs::write(pool.path().join(".ranking"), ranking).unwrap();
+    write_ranking_at(pool.path(), ranking, UNIX_EPOCH);
     let clock = Arc::new(ManualClock::default());
     let s = Arc::new(
         Server::new(
@@ -1261,7 +1353,9 @@ fn a_server_without_a_pool_dir_omits_the_field() {
 
 /// The captain-side per-account record is one per distinct probe cycle, not
 /// one per heartbeat: a second heartbeat over the same `.ranking` emits
-/// nothing, a rewritten `.ranking` emits the new cycle.
+/// nothing, a rewritten `.ranking` emits the new cycle. Both writes pin their
+/// `.ranking` mtime — the cycle's identity — since a rewrite landing inside
+/// the filesystem clock's granularity is the same cycle (#16023).
 #[test]
 fn the_per_account_cycle_record_fires_once_per_cycle() {
     let (s, pool) = probing_server("node-a", "agent-1|available|0.42\n");
@@ -1283,12 +1377,217 @@ fn the_per_account_cycle_record_fires_once_per_cycle() {
     });
     assert_eq!(cycle(&again), 0, "the same cycle is not re-emitted");
 
-    std::fs::write(pool.path().join(".ranking"), "agent-1|available|0.10\nagent-2|error\n")
-        .unwrap();
+    write_ranking_at(
+        pool.path(),
+        "agent-1|available|0.10\nagent-2|error\n",
+        UNIX_EPOCH + Duration::from_secs(2),
+    );
     let (_, next) = crate::observability::ops::capture::capture(|| {
         let _ = s.handle(A, "/v1/heartbeat", beat.as_bytes());
     });
     assert_eq!(cycle(&next), 2, "a new probe cycle records every account");
+}
+
+// -----------------------------------------------------------------
+// #15091: the heartbeat relays the fleet's Codex account holds.
+// -----------------------------------------------------------------
+
+/// A deadline `secs` past the wall now — hold deadlines live in wall-clock
+/// epoch seconds, not the server's uptime clock.
+fn ahead(secs: i64) -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp() + secs).unwrap()
+}
+
+/// A deadline `secs` past `base`, a wall instant a test samples **once**: a
+/// test that re-reads the clock for its expected value races the second
+/// boundary (flaked at invocation 239 of a loop).
+fn at(base: u64, secs: i64) -> u64 {
+    u64::try_from(i64::try_from(base).unwrap() + secs).unwrap()
+}
+
+fn hb_with_holds(host: &str, holds: Value) -> Value {
+    let mut body = hb_body(host, json!([]), 1);
+    body["codex_holds"] = holds;
+    body
+}
+
+fn beat(s: &Arc<Server<StaticIdentity>>, host: &str, body: &Value) -> Value {
+    let (reply, _) = s.handle(host, "/v1/heartbeat", body.to_string().as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// A worker's reported holds reach the next worker's answer within one
+/// heartbeat (#15091 AC1) — the captain relays without any wiring of its own.
+#[test]
+fn worker_reported_codex_holds_ride_the_next_answer() {
+    let base = ahead(0); // sampled once: every deadline derives from it
+    let s = open_server("node-a");
+    let answer = beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([{"name": "agent-7", "reason": "plan_exhausted", "cooldown_until": at(base, 3600)}]),
+        ),
+    );
+    let holds = answer["codex_holds"]
+        .as_array()
+        .expect("the report rides at once");
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0]["name"], "agent-7");
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    let holds = answer["codex_holds"].as_array().expect("the holds ride");
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0]["name"], "agent-7");
+    assert_eq!(holds[0]["reason"], "plan_exhausted");
+    assert_eq!(holds[0]["cooldown_until"], json!(at(base, 3600)));
+}
+
+/// The aggregate keeps the later deadline: an earlier report never shortens
+/// what a later one established (#15091 AC2, upward side).
+#[test]
+fn an_earlier_report_never_shortens_the_aggregate() {
+    let base = ahead(0); // sampled once: every deadline derives from it
+    let s = open_server("node-a");
+    beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([{"name": "agent-7", "reason": "plan_exhausted", "cooldown_until": at(base, 7200)}]),
+        ),
+    );
+    beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([{"name": "agent-7", "reason": "transient_failure", "cooldown_until": at(base, 60)}]),
+        ),
+    );
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    let holds = answer["codex_holds"].as_array().unwrap();
+    assert_eq!(holds[0]["cooldown_until"], json!(at(base, 7200)));
+    assert_eq!(holds[0]["reason"], "plan_exhausted", "the later record wins wholesale");
+
+    // A later report still extends.
+    beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([{"name": "agent-7", "reason": "plan_exhausted", "cooldown_until": at(base, 9000)}]),
+        ),
+    );
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert_eq!(answer["codex_holds"][0]["cooldown_until"], json!(at(base, 9000)));
+}
+
+/// Expired and invalid holds do not ride, and a quiet fleet's answer omits
+/// the field — the exact body an old captain sent (#15091 AC2/AC3).
+#[test]
+fn expired_and_invalid_holds_do_not_ride() {
+    let base = ahead(0); // sampled once: every deadline derives from it
+    let s = open_server("node-a");
+    let answer = beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([
+                {"name": "gone", "reason": "plan_exhausted", "cooldown_until": at(base, -10)},
+                {"name": "far", "reason": "plan_exhausted",
+                 "cooldown_until": at(base, 35 * 24 * 3600 + 60)},
+                {"name": "odd", "reason": "quota_nuked", "cooldown_until": at(base, 60)},
+                {"name": "", "reason": "plan_exhausted", "cooldown_until": at(base, 60)}
+            ]),
+        ),
+    );
+    assert!(answer.get("codex_holds").is_none(), "nothing carriable was known: {answer}");
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert!(answer.get("codex_holds").is_none(), "and nothing is republished");
+}
+
+/// Reports sharing a deadline keep the freshest `learned_at` in the aggregate
+/// whichever arrives first, so a downstream reading between the two learn
+/// times cannot release the hold (#15091 review).
+#[test]
+fn equal_deadline_reports_keep_the_freshest_learned_at() {
+    let base = ahead(0);
+    let until = at(base, 3600);
+    for order in [[100_u64, 300], [300, 100]] {
+        let s = open_server("node-a");
+        for learned in order {
+            beat(
+                &s,
+                A,
+                &hb_with_holds(
+                    A,
+                    json!([{"name": "agent-7", "reason": "plan_exhausted",
+                            "cooldown_until": until, "learned_at": learned}]),
+                ),
+            );
+        }
+        let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+        assert_eq!(answer["codex_holds"][0]["cooldown_until"], json!(until));
+        assert_eq!(answer["codex_holds"][0]["learned_at"], json!(300));
+    }
+}
+
+/// The captain's own locally learned holds publish beside the aggregate
+/// (#15091): `with_codex_health` names the workspace whose health file the
+/// captain reads fresh on every heartbeat, like `with_token_probe`.
+#[test]
+#[serial_test::serial]
+fn the_captains_own_holds_publish_beside_the_aggregate() {
+    let base = ahead(0); // sampled once: every deadline derives from it
+    let workspace = tempfile::tempdir().unwrap();
+    let _registry = super::super::test_server::RegistryEnv::empty(workspace.path());
+    crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+        workspace.path(),
+        &crate::tokens_pool::account_registry::AccountId {
+            provider: crate::tokens_pool::AccountProvider::Codex,
+            name: "captain-seat".to_string(),
+        },
+        crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+        None,
+        Some(at(base, 5400)),
+        "adapter_v1",
+        at(base, -60),
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            clock.clone(),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_codex_health(workspace.path().to_path_buf()),
+    );
+    clock.set(91);
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    let holds = answer["codex_holds"]
+        .as_array()
+        .expect("the captain's own hold rides");
+    assert_eq!(holds[0]["name"], "captain-seat");
+    assert_eq!(holds[0]["cooldown_until"], json!(at(base, 5400)));
+
+    // A worker's later report for the same account wins over the captain's
+    // own earlier one — one never-narrows rule, both sources.
+    beat(
+        &s,
+        A,
+        &hb_with_holds(
+            A,
+            json!([{"name": "captain-seat", "reason": "plan_exhausted", "cooldown_until": at(base, 9000)}]),
+        ),
+    );
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert_eq!(answer["codex_holds"][0]["cooldown_until"], json!(at(base, 9000)));
 }
 
 // -----------------------------------------------------------------

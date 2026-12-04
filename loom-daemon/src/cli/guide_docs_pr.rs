@@ -27,7 +27,8 @@
 //! 4. Nothing staged: release the lock and stop.
 //! 5. Pool pressure (#6135, #14162): at or above the threshold inside the
 //!    max-defer ceiling, discard the diff, release the lock and defer.
-//! 6. Commit, re-run Step 1's open-docs-PR check (#5615, #7354), push.
+//! 6. Commit, re-run Step 1's paged, fail-closed open-docs-PR check (#5615, #7354,
+//!    #15841), push.
 //! 7. `gh pr create` with the title, the label, the template body, the
 //!    #14204 receipt line read from the receipt file, and the footer.
 //! 8. Record telemetry before the lock goes (#6136), run the #14176
@@ -508,13 +509,25 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
     let body =
         render_pr_body(read_work_plan_receipt(&env.docs_worktree).as_ref(), &utc_stamp(Utc::now()));
     commit(env, log)?;
-    if let Some(number) = open_docs_pr(env, log)? {
-        writeln!(
-            log,
-            "Docs PR #{number} appeared (likely another fleet host's tick) since Step 1's \
-             check. Discarding this tick's local commit instead of opening a duplicate PR."
-        )?;
-        return Ok(());
+    match open_docs_pr(env) {
+        OpenDocsPr::None => {}
+        OpenDocsPr::Found(number) => {
+            writeln!(
+                log,
+                "Docs PR #{number} appeared (likely another fleet host's tick) since Step 1's \
+                 check. Discarding this tick's local commit instead of opening a duplicate PR."
+            )?;
+            return Ok(());
+        }
+        OpenDocsPr::Unread(why) => {
+            writeln!(
+                log,
+                "Could not re-read the whole open-PR listing before pushing ({why}). \
+                 Discarding this tick's local commit instead of pushing or opening a PR on an \
+                 unverified check (#15841)."
+            )?;
+            return Ok(());
+        }
     }
     push(env, log, &branch)?;
     let Some(pr_number) = create_pr(env, log, &body)? else {
@@ -792,43 +805,56 @@ fn last_docs_merge_epoch(env: &DocsPrEnv) -> i64 {
     }
 }
 
-/// The #5615 cross-host recheck: Step 1's exact open-docs-PR listing, as
-/// the last check before push and create. The same-host lock cannot see
-/// another host's tick; this narrows the window to the gap before `gh pr
-/// create`. Plain `gh`, never a cached read, and never `--search` (#7354):
-/// the search index lags the Pulls List API that `gh pr create` writes to.
-fn open_docs_pr(env: &DocsPrEnv, log: &mut dyn Write) -> Result<Option<u64>> {
-    let outcome = env.gh(
-        "pr.list",
-        ops::PR_LIST_OPEN,
-        AccessIntent::Read,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "number,headRefName",
-        ],
-        &env.root,
-    );
-    match decode_json::<Vec<PrRow>, _>(forwarded(outcome), |rows| rows.is_empty()) {
-        Query::Populated(rows) => Ok(rows
+/// What the #5615 recheck concluded.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenDocsPr {
+    /// No open docs PR, every page read.
+    None,
+    Found(u64),
+    /// A page could not be read: "unknown", never "absent" (#15841).
+    Unread(String),
+}
+
+/// Rows per page of the open-pulls listing; a shorter page is the last one.
+const PULLS_PAGE_SIZE: usize = 100;
+
+/// The #5615 cross-host recheck, paged and fail-closed like Step 1's
+/// `find_open_docs_pr()` (#15841): walk `repos/{owner}/{repo}/pulls?state=open`
+/// 100 rows at a time until a `docs/guide-update` head or a last short page.
+/// The same-host lock cannot see another host's tick; this narrows the
+/// window to the gap before `gh pr create`. Plain `gh`, never a cached read,
+/// and never `--search` (#7354): the search index lags the Pulls List API
+/// that `gh pr create` writes to. A page that fails to load, prints nothing,
+/// or is not a JSON array is [`OpenDocsPr::Unread`], never "no docs PR".
+fn open_docs_pr(env: &DocsPrEnv) -> OpenDocsPr {
+    let mut page = 1_usize;
+    loop {
+        let endpoint = format!(
+            "repos/{{owner}}/{{repo}}/pulls?state=open&per_page={PULLS_PAGE_SIZE}&page={page}"
+        );
+        let outcome = env.gh(
+            "pr.list",
+            ops::PR_LIST_OPEN,
+            AccessIntent::Read,
+            &["api", &endpoint],
+            &env.root,
+        );
+        let rows = match decode_json::<Vec<PullRow>, _>(forwarded(outcome), |_| false) {
+            Query::Populated(rows) => rows,
+            unreadable => {
+                return OpenDocsPr::Unread(format!("page {page}: {}", unanswered(&unreadable)))
+            }
+        };
+        if let Some(row) = rows
             .iter()
-            .find(|row| row.head_ref_name.starts_with(DOCS_BRANCH_PREFIX))
-            .map(|row| row.number)),
-        Query::Empty => Ok(None),
-        unreadable => {
-            writeln!(
-                log,
-                "guide: WARNING (#5615) — the open-docs-PR recheck could not be read ({}); \
-                 proceeding, as Step 1 does on an unreadable listing.",
-                unanswered(&unreadable)
-            )?;
-            Ok(None)
+            .find(|row| row.head.ref_name.starts_with(DOCS_BRANCH_PREFIX))
+        {
+            return OpenDocsPr::Found(row.number);
         }
+        if rows.len() < PULLS_PAGE_SIZE {
+            return OpenDocsPr::None;
+        }
+        page += 1;
     }
 }
 
@@ -1057,6 +1083,20 @@ impl DocsPrEnv {
         cmd.current_dir(&self.root).args(args);
         run_bounded(cmd, SCRIPT_TIMEOUT)
     }
+}
+
+/// One row of `GET repos/{owner}/{repo}/pulls`: the REST shape, not `gh pr
+/// list`'s `headRefName`.
+#[derive(Debug, Deserialize)]
+struct PullRow {
+    number: u64,
+    head: PullHead,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullHead {
+    #[serde(rename = "ref")]
+    ref_name: String,
 }
 
 #[derive(Debug, Deserialize)]

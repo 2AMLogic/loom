@@ -5,6 +5,7 @@ Measured on one Linux host only; no macOS comparison was possible.
 
 - First pass (Parts 1-3): idle telemetry off/on and the streamed export, measured at `b426c9ecd` / `4f03f19bb`. Its figures are reproduced as originally recorded.
 - Second pass (Parts 4-7): the poll cycle, the dedupe ledger and live daemon runs with realistic polling, all at **`dd15ae12a`** (v0.19.967). The sources this report measures (`loom-daemon/src/ci_telemetry`, `observability`, `telemetry`, `loom-daemon/Cargo.toml`) are byte-identical between `dd15ae12a` and `main` at `b24c5b092` (`git diff` is empty), so the second-pass evidence applies to current `main`. **In the second pass "MB" means MiB (2^20 bytes) throughout**, for RSS, heap and file sizes alike.
+- The dispatch-time baseline this report leaves unresolved (item 1 under "Unresolved") is taken up by [`linux-daemon-memory-attribution-16591.md`](linux-daemon-memory-attribution-16591.md) (2026-12-03): a passive window on a v0.20.70 glibc daemon, a matched 20,000-child replay under glibc and the daemon's linked jemalloc, `loom-daemon allocator-probe` paired with in-process jemalloc `stats.*` counters, and an 80-minute passive check on v0.20.78. Post-roll paired production counters and the six-hour same-PID verification remain open on #16591.
 
 ## Verdict
 

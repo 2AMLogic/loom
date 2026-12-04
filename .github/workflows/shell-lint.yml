@@ -13,6 +13,14 @@ on:
       - '.shellcheckrc'
       - '.github/workflows/shell-lint.yml'
 
+# One group per PR, superseded in progress, so a PR push that is quickly
+# followed by another does not run to completion (#16317). A push to main is
+# keyed on its own ref and never cancelled: every main commit is distinct work
+# (ci-principles.md rule 2). Same shape as ci.yml.
+concurrency:
+  group: shell-lint-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   shellcheck:
     name: Shellcheck
@@ -81,14 +89,31 @@ jobs:
           # array under `set -u` is an unbound-variable error, not an empty
           # word list, which would surface as a confusing crash instead of the
           # intended message.
+          # Same file list and severity as the single invocation this replaced,
+          # split across `xargs` so the files lint concurrently (#16317). NUL-
+          # delimited so a path with a space or newline survives; `-n 50` keeps
+          # per-process startup negligible; `-P` is a fixed number rather than
+          # `nproc` so the block behaves the same wherever it is pasted. xargs
+          # runs every shard and exits 123 if any found something, which
+          # `set -euo pipefail` turns into a failed step exactly as before.
+          #
+          # --external-sources is what keeps the findings identical, so do not
+          # drop it to "match the old options". shellcheck follows a `source`d
+          # file only when that file is also on the same command line, so the
+          # one big invocation gave every script the context of the libraries
+          # it sources. A shard of 50 does not: a test and the harness it
+          # sources land in different shards, and the test then reports a
+          # variable the harness reads as unused. With this flag shellcheck
+          # reads sourced files from disk instead, so a file's findings no
+          # longer depend on which other files share its shard.
           if (( ${#GENERAL[@]} > 0 )); then
             echo "Linting ${#GENERAL[@]} tracked shell scripts (all checks)..."
-            shellcheck --severity=warning --format=gcc "${GENERAL[@]}"
+            printf '%s\0' "${GENERAL[@]}" | xargs -0 -n 50 -P 2 shellcheck --external-sources --severity=warning --format=gcc
           fi
 
           if (( ${#VENDORED[@]} > 0 )); then
             echo "Linting ${#VENDORED[@]} vendored guard copies (SC1078 excluded)..."
-            shellcheck --severity=warning --format=gcc --exclude=SC1078 "${VENDORED[@]}"
+            printf '%s\0' "${VENDORED[@]}" | xargs -0 -n 50 -P 2 shellcheck --external-sources --severity=warning --format=gcc --exclude=SC1078
           fi
 
           echo "All ${#ALL[@]} tracked shell scripts passed shellcheck."

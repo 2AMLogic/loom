@@ -277,6 +277,11 @@ source "$LOOM_ROOT/scripts/install/dogfood-commands.sh"
 # shellcheck source=scripts/install/retired-files.sh
 source "$LOOM_ROOT/scripts/install/retired-files.sh"
 
+# Stale-entry sweep helper (#3450, #3492, #16391) -- own file for the same
+# reason: tests/install/test-uninstall-linked-mode.sh drives the exact sweep.
+# shellcheck source=scripts/install/stale-files.sh
+source "$LOOM_ROOT/scripts/install/stale-files.sh"
+
 # install-metadata.json merge=ours wiring (#4528) — extracted so the test
 # suite can exercise it without running the full installer.
 # shellcheck source=scripts/install/gitattributes.sh
@@ -1205,6 +1210,224 @@ if [[ ! -d "$LOOM_ROOT/scripts/install" ]]; then
   error "Installation scripts directory not found: $LOOM_ROOT/scripts/install"
 fi
 
+# Mark an install metadata `held_back` field as unreadable; $1 says what is
+# wrong with it. See held_back_load.
+held_back_refuse() {
+  HELD_BACK_STATE="invalid"
+  HELD_BACK_WHY="$1"
+  HELD_BACK_PATHS=()
+}
+
+# No-jq reader for one `held_back` value; $1 is the metadata text from that
+# key's line on. Fills HELD_BACK_PATHS and returns 0 only when the value is an
+# array of strings written without escapes -- on one line, or one per line as
+# the resync writes them. Returns 1 for anything else, so a value this cannot
+# read exactly is never reported as a list of paths.
+held_back_read_plain_array() {
+  local rest="${1#*:}" rel
+  HELD_BACK_PATHS=()
+
+  # Drop leading whitespace, line breaks included.
+  rest="${rest#"${rest%%[![:space:]]*}"}"
+  [[ "$rest" == '['* ]] || return 1
+  rest="${rest#"["}"
+  while :; do
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    if [[ "$rest" == ']'* ]]; then
+      # Only the rest of the object may follow the array.
+      rest="${rest#\]}"
+      rest="${rest#"${rest%%[![:space:]]*}"}"
+      [[ -z "$rest" || "$rest" == ','* || "$rest" == '}'* ]] || return 1
+      return 0
+    fi
+    [[ "$rest" == '"'* ]] || return 1
+    rel="${rest#\"}"
+    rel="${rel%%\"*}"
+    # A raw line break is not valid JSON inside a string.
+    [[ "$rel" != *$'\n'* && "$rel" != *$'\r'* ]] || return 1
+    # A backslash is an escape, an escaped quote included; decoding those is a
+    # JSON parser's job.
+    [[ "$rel" != *\\* ]] || return 1
+    HELD_BACK_PATHS+=("$rel")
+    rest="${rest#\""$rel"\"}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    case "$rest" in
+      ']'*) ;;
+      ','*)
+        # An entry must follow a comma.
+        rest="${rest#,}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+        [[ "$rest" == '"'* ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# Read an install-metadata.json's `held_back` field into globals (#14460).
+#
+# `resync-installed.sh` records under `held_back` the installed paths its
+# local-divergence protection withheld (#14434) and still advances
+# `loom_version`, so the stamp alone cannot say an install is current.
+# Results:
+#   HELD_BACK_STATE  absent  -- no such field, or no file to read
+#                    empty   -- `[]`
+#                    held    -- a non-empty array of strings
+#                    invalid -- the field is there but is not that array, or
+#                               is not written in a form this can read
+#   HELD_BACK_PATHS  the paths as recorded (`held` only)
+#   HELD_BACK_WHY    what is wrong with the field (`invalid` only)
+# This only feeds a message, so it never fails: what cannot be read is
+# reported as `invalid`, never guessed.
+held_back_load() {
+  local meta="${1:-}" state count rel found key_re
+  HELD_BACK_STATE="absent"
+  HELD_BACK_WHY=""
+  HELD_BACK_PATHS=()
+
+  [[ -n "$meta" && -f "$meta" ]] || return 0
+
+  if command -v jq >/dev/null 2>&1; then
+    state="$(jq -r '
+      if has("held_back") | not then "absent"
+      elif (.held_back | type) != "array" then "invalid"
+      elif (.held_back | length) == 0 then "empty"
+      elif (.held_back | map(type) | unique) == ["string"] then
+        # Bash cannot hold a NUL, so such a path would print as another name.
+        if any(.held_back[]; contains("\u0000")) then "nul" else "held" end
+      else "invalid"
+      end' "$meta" 2>/dev/null || true)"
+    HELD_BACK_STATE="$state"
+    if [[ "$state" == "held" ]]; then
+      # One path per line is the list only while no path holds a line break.
+      count="$(jq -r '.held_back | length' "$meta" 2>/dev/null || true)"
+      while IFS= read -r rel; do
+        HELD_BACK_PATHS+=("$rel")
+      done < <(jq -r '.held_back[]' "$meta" 2>/dev/null || true)
+      [[ "$count" == "${#HELD_BACK_PATHS[@]}" ]] || held_back_refuse "a held path holds a line break"
+    elif [[ -z "$state" ]]; then
+      held_back_refuse "install-metadata.json is not a JSON object"
+    elif [[ "$state" == "invalid" ]]; then
+      held_back_refuse "held_back is not an array of paths"
+    elif [[ "$state" == "nul" ]]; then
+      held_back_refuse "a held path holds a NUL character"
+    fi
+    return 0
+  fi
+
+  # No jq: Node, which the installer already needs, is the other JSON parser.
+  # It prints the state, then one path per line, and refuses a path it cannot
+  # print on one line.
+  if command -v node >/dev/null 2>&1; then
+    state=""
+    if ! state="$(node -e '
+      const fs = require("fs");
+      let d;
+      try { d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
+      catch (e) { console.log("noobject"); process.exit(0); }
+      if (d === null || typeof d !== "object" || Array.isArray(d)) { console.log("noobject"); process.exit(0); }
+      if (!Object.prototype.hasOwnProperty.call(d, "held_back")) { console.log("absent"); process.exit(0); }
+      const h = d.held_back;
+      if (!Array.isArray(h) || !h.every((x) => typeof x === "string")) { console.log("invalid"); process.exit(0); }
+      if (h.length === 0) { console.log("empty"); process.exit(0); }
+      if (h.some((x) => /[\n\r\0]/.test(x))) { console.log("linebreak"); process.exit(0); }
+      console.log("held\n" + h.join("\n"));
+    ' "$meta" 2>/dev/null)"; then
+      state="noobject"
+    fi
+    HELD_BACK_STATE="${state%%$'\n'*}"
+    case "$HELD_BACK_STATE" in
+      held)
+        while IFS= read -r rel; do
+          HELD_BACK_PATHS+=("$rel")
+        done <<< "${state#*$'\n'}"
+        ;;
+      absent | empty) ;;
+      noobject) held_back_refuse "install-metadata.json is not a JSON object" ;;
+      linebreak) held_back_refuse "a held path holds a line break or NUL character" ;;
+      *) held_back_refuse "held_back is not an array of paths" ;;
+    esac
+    return 0
+  fi
+
+  # Neither jq nor node. The resync writes JSON with a two-space indent, so its
+  # top-level `held_back` key sits at exactly that indent and nothing else in
+  # the file mentions "held". Any other mention -- a key split over two lines,
+  # an escaped spelling, a nested copy -- is a form this cannot read.
+  key_re='^  "held_back"[[:space:]]*:'
+  found="$(grep -c "$key_re" "$meta" 2>/dev/null || true)"
+  mentions="$(grep -c 'held' "$meta" 2>/dev/null || true)"
+  if [[ "$mentions" == "0" ]]; then
+    return 0
+  elif [[ "$found" != "1" || "$mentions" != "1" ]]; then
+    held_back_refuse "held_back is not written the way the resync writes it"
+    return 0
+  fi
+  if ! held_back_read_plain_array "$(sed -n "/$key_re/,\$p" "$meta" 2>/dev/null)"; then
+    held_back_refuse "held_back is not an array of plain paths"
+  elif [[ "${#HELD_BACK_PATHS[@]}" -eq 0 ]]; then
+    HELD_BACK_STATE="empty"
+  else
+    HELD_BACK_STATE="held"
+  fi
+  return 0
+}
+
+# The same-version gate's one exit: nothing is written and the script exits 0.
+# What it says depends on the install metadata's `held_back` (held_back_load):
+#   absent, empty -- "already installed", with the reinstall options.
+#   held          -- the last resync withheld the listed files as local fixes,
+#                    so the install is not current whatever the stamp says.
+#                    No reinstall options here: they would overwrite the very
+#                    fix the resync protected. The resync is where that
+#                    decision is made, so the resync is what gets named.
+#   invalid       -- the status could not be verified. Said as such, again
+#                    without the reinstall options: they are no remedy for an
+#                    unreadable field.
+same_version_noop() {
+  local rel
+  held_back_load "${1:-}"
+  case "$HELD_BACK_STATE" in
+    held)
+      warning "Loom v${LOOM_VERSION} is already installed in this repository, but a resync is pending: ${#HELD_BACK_PATHS[@]} file(s) were held back."
+      info "The last resync left these installed files alone because they look like a local fix:"
+      for rel in "${HELD_BACK_PATHS[@]}"; do
+        # `info` is `echo -e`, which would read a backslash as an escape.
+        info "  ${rel//\\/\\\\}"
+      done
+      info "Preview what a resync would change: ./.loom/scripts/resync-installed.sh --dry-run"
+      info "Nothing was changed."
+      ;;
+    invalid)
+      info "Loom v${LOOM_VERSION} is already installed in this repository."
+      warning "Could not verify that the installed files are current: ${HELD_BACK_WHY}."
+      info "Preview what a resync would change: ./.loom/scripts/resync-installed.sh --dry-run"
+      info "Nothing was changed."
+      ;;
+    *)
+      info "Loom v${LOOM_VERSION} is already installed in this repository."
+      # #5559: --force/--clean are flags THIS script (scripts/install-loom.sh)
+      # accepts directly -- but most users reach this idempotency check through
+      # the top-level install.sh wrapper, whose own arg parser does NOT accept
+      # --force and hard-errors "Unknown flag: --force" if they follow a bare
+      # "Use --force" hint. Name both paths explicitly, and do not conflate
+      # --force with install.sh's --confirm-reinstall: --force overwrites this
+      # installation in place (and enables PR auto-merge on the Full Install
+      # path), while --confirm-reinstall uninstalls and then reinstalls --
+      # a heavier, destructive operation, not an equivalent shortcut.
+      info "Running this script directly? Use --force to reinstall in place, or --clean for a fresh install."
+      info "Running via the top-level install.sh instead (it does not accept --force)? Use"
+      info "'install.sh --confirm-reinstall', which uninstalls and reinstalls (not equivalent"
+      info "to --force's in-place overwrite)."
+      ;;
+  esac
+  echo ""
+
+  # Disable error trap and exit successfully
+  trap - EXIT SIGINT SIGTERM
+  exit 0
+}
+
 # ============================================================================
 # PRE-FLIGHT: Idempotency Checks
 # ============================================================================
@@ -1228,10 +1451,14 @@ if [[ "$FORCE_OVERWRITE" != "true" ]] && [[ "$CLEAN_FIRST" != "true" ]]; then
 
   # Source 1: .loom/install-metadata.json (preferred — deterministic JSON)
   if [[ -f "$TARGET_PATH/.loom/install-metadata.json" ]]; then
-    if command -v jq >/dev/null 2>&1; then
-      INSTALLED_VERSION=$(jq -r '.loom_version // empty' "$TARGET_PATH/.loom/install-metadata.json" 2>/dev/null || true)
+    # A stamp jq cannot parse is read as text, so one that still names this
+    # version reaches the same-version gate (which reports it as unverified)
+    # instead of passing for a missing stamp.
+    if command -v jq >/dev/null 2>&1 \
+      && INSTALLED_VERSION=$(jq -r '.loom_version // empty' "$TARGET_PATH/.loom/install-metadata.json" 2>/dev/null); then
+      :
     else
-      # Robust grep fallback when jq is unavailable
+      # Robust grep fallback when jq is unavailable or cannot parse the stamp
       INSTALLED_VERSION=$(grep -o '"loom_version"[[:space:]]*:[[:space:]]*"[^"]*"' "$TARGET_PATH/.loom/install-metadata.json" 2>/dev/null | head -1 | sed 's/.*"loom_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || true)
     fi
   fi
@@ -1254,25 +1481,7 @@ if [[ "$FORCE_OVERWRITE" != "true" ]] && [[ "$CLEAN_FIRST" != "true" ]]; then
 
   if [[ -n "$INSTALLED_VERSION" ]]; then
     if [[ "$INSTALLED_VERSION" == "$LOOM_VERSION" ]]; then
-      info "Loom v${LOOM_VERSION} is already installed in this repository."
-      # #5559: --force/--clean are flags THIS script (scripts/install-loom.sh)
-      # accepts directly -- but most users reach this idempotency check through
-      # the top-level install.sh wrapper, whose own arg parser does NOT accept
-      # --force and hard-errors "Unknown flag: --force" if they follow a bare
-      # "Use --force" hint. Name both paths explicitly, and do not conflate
-      # --force with install.sh's --confirm-reinstall: --force overwrites this
-      # installation in place (and enables PR auto-merge on the Full Install
-      # path), while --confirm-reinstall uninstalls and then reinstalls --
-      # a heavier, destructive operation, not an equivalent shortcut.
-      info "Running this script directly? Use --force to reinstall in place, or --clean for a fresh install."
-      info "Running via the top-level install.sh instead (it does not accept --force)? Use"
-      info "'install.sh --confirm-reinstall', which uninstalls and reinstalls (not equivalent"
-      info "to --force's in-place overwrite)."
-      echo ""
-
-      # Disable error trap and exit successfully
-      trap - EXIT SIGINT SIGTERM
-      exit 0
+      same_version_noop "$TARGET_PATH/.loom/install-metadata.json"
     else
       info "Existing Loom installation detected: v${INSTALLED_VERSION}"
       info "Upgrading to: v${LOOM_VERSION}"
@@ -1654,123 +1863,34 @@ info "Recording installation metadata..."
 # _emit_installed_files_manifest helper above.
 INSTALLED_FILES_JSON="$(_emit_installed_files_manifest)"
 
+# Linked install mode (#16391): the managed directory symlinks this install
+# delivers, recorded separately from the regular-file list so the uninstaller
+# and the stale sweep can unlink them without ever touching what they point
+# at. Copy mode (the default) records nothing here -- the field is omitted
+# from install-metadata.json below, so copy-mode metadata is byte-for-byte
+# unchanged.
+INSTALLED_LINKS_JSON=
+if [[ "${LINKED_MODE:-}" == "true" ]]; then
+  INSTALLED_LINKS_JSON="$(_emit_installed_links_manifest "$PWD" "${LOOM_MANAGED_LINK_DIRS[@]}")"
+fi
+
 # --- Stale-file sweep (upgrade path) ---
 # Compare the previous install's file list (from install-metadata.json) against
 # the new set. Files present in the old set but not the new set are orphans from
 # upstream renames/deletions and must be removed so they don't accumulate.
-# Only files the installer originally wrote are candidates — operator-added files
+# Only files the installer originally wrote are candidates -- operator-added files
 # are never in PREV_INSTALLED_FILES, so they are safe by construction.
 #
-# Issue #3450 defense-in-depth: v0.7.2 (and earlier) wrote an over-broad
-# manifest that included consumer-authored .github/workflows/*.yml, custom
-# .gitignore entries, and pre-existing CLAUDE.md. The narrowed manifest no
-# longer lists those paths — but the sweep below would happily git-rm them
-# as "stale". The carve-out here mirrors the uninstall-side skip list so an
-# upgrade from a v0.7.2 install does NOT delete consumer-owned files. See
-# scripts/uninstall-loom.sh near the "v0.7.2's over-broad manifest" comment.
-#
-# Issue #3492 ownership-boundary intersection: in addition to the
-# `.github/*`-style allowlist below, every candidate is intersected
-# against the CURRENT Loom ownership set (_emit_loom_ownership_set —
-# the same path set _emit_installed_files_manifest produces). If a
-# stale-manifest entry is NOT in the current ownership set, the current
-# defaults/ does not ship it; it is preserved with a warning rather
-# than git-rm'd. This defends against pre-#3450 manifests that listed
-# consumer-authored .claude/skills/**, .claude/commands/<non-loom>/**,
-# etc.
+# The sweep itself lives in scripts/install/stale-files.sh (the #3450 carve-out,
+# the #3492 ownership intersection and the #16391 linked-install guards) so the
+# test suite can drive the exact code the installer runs. We have cd'd into the
+# install worktree, so "$PWD" is the git root `git rm` must run in.
 LOOM_OWNERSHIP_SET="$(_emit_loom_ownership_set)"
-STALE_FILES=()
-PRESERVED_NOT_OWNED=()
-if [[ -f "$TARGET_PATH/.loom/install-metadata.json" ]] && command -v jq >/dev/null 2>&1; then
-  while IFS= read -r prev_file; do
-    [[ -n "$prev_file" ]] || continue
-
-    # Defense-in-depth (#3450, #3480): never sweep files in Loom's
-    # "consumer-owned" carve-out, even if they appear in the previous
-    # manifest. Mirrors the uninstall-side skip list.
-    #
-    # .github/ is an ALLOWLIST: only the files Loom actually ships into
-    # targets (source of truth: defaults/.github/ as walked by
-    # scripts/install/manifest.sh) fall through to the sweep. Everything
-    # else under .github/ — consumer workflows, composite actions,
-    # dependabot.yml, etc. — is consumer-owned by default and never swept,
-    # even when a legacy over-broad manifest (v0.7.x, #3450) lists it.
-    # If Loom ever ships new .github/ files (e.g. workflows), add those
-    # exact paths here AND in scripts/uninstall-loom.sh.
-    case "$prev_file" in
-      CLAUDE.md|AGENTS.md|.gitignore|.claude/settings.json)
-        continue
-        ;;
-      .github/labels.yml|.github/CONFIGURATION.md|.github/ISSUE_TEMPLATE/config.yml|.github/ISSUE_TEMPLATE/task.yml)
-        # Loom-shipped — fall through to the sweep. Note (#4187): labels.yml is
-        # co-owned — Loom manages only its BEGIN/END LOOM LABELS block. This
-        # sweep only fires if Loom STOPS shipping the file entirely; while it is
-        # shipped the block-merge in loom-daemon init owns updates. If labels.yml
-        # is ever retired, a whole-file git rm here would still take consumer
-        # labels with it — prefer a marker-block strip (see uninstall-loom.sh).
-        ;;
-      .github/*)
-        # Consumer-owned by default.
-        continue
-        ;;
-    esac
-
-    # Issue #3492: intersect against the current ownership boundary. A
-    # path the previous manifest claimed Loom owned but that the current
-    # defaults/ no longer ships is consumer-authored (captured by an
-    # over-broad pre-#3450 manifest) and must NOT be git-rm'd.
-    # Issue #7285: here-string, never `printf ... | grep -q` — the
-    # ownership set is multi-KB, so an early-exiting `grep -q` can
-    # SIGPIPE printf mid-write and, under `pipefail`, that broken-pipe
-    # status masks a real match (inverting this ownership decision).
-    if [[ -n "$LOOM_OWNERSHIP_SET" ]] \
-        && ! grep -Fxq -- "$prev_file" <<<"$LOOM_OWNERSHIP_SET"; then
-      PRESERVED_NOT_OWNED+=("$prev_file")
-      continue
-    fi
-
-    # Is this file still in the new installed set?
-    if ! echo "$INSTALLED_FILES_JSON" | grep -qF "\"${prev_file}\""; then
-      STALE_FILES+=("$prev_file")
-    fi
-  done < <(jq -r '.installed_files[]' "$TARGET_PATH/.loom/install-metadata.json")
+STALE_CONFIRM=yes
+if [[ "$NON_INTERACTIVE" != "true" ]] && [[ "$FORCE_OVERWRITE" != "true" ]]; then
+  STALE_CONFIRM=prompt
 fi
-
-# Issue #3492: surface preserved paths so operators can audit their tree
-# for other pre-#3450 contamination. Single warning per file, no silent
-# skip.
-if (( ${#PRESERVED_NOT_OWNED[@]} > 0 )); then
-  for f in "${PRESERVED_NOT_OWNED[@]}"; do
-    warning "preserving ${f} (not owned by current Loom defaults/; likely consumer-authored, captured by pre-#3450 manifest)"
-  done
-fi
-
-if (( ${#STALE_FILES[@]} > 0 )); then
-  echo ""
-  info "Stale files from previous Loom install (removed or renamed upstream):"
-  for f in "${STALE_FILES[@]}"; do
-    echo "    - $f"
-  done
-  echo ""
-  PROCEED_DELETE=true
-  if [[ "$NON_INTERACTIVE" != "true" ]] && [[ "$FORCE_OVERWRITE" != "true" ]]; then
-    read -r -p "Remove these ${#STALE_FILES[@]} stale file(s)? [y/N] " CONFIRM_DELETE
-    [[ "$CONFIRM_DELETE" =~ ^[Yy]$ ]] || PROCEED_DELETE=false
-  fi
-  if [[ "$PROCEED_DELETE" == "true" ]]; then
-    DELETED_COUNT=0
-    for f in "${STALE_FILES[@]}"; do
-      if git rm --quiet --force "$f" 2>/dev/null; then
-        (( DELETED_COUNT++ )) || true
-      else
-        warning "Could not remove stale file: $f (may have been removed already)"
-      fi
-    done
-    success "Removed $DELETED_COUNT stale file(s) from previous Loom version"
-  else
-    info "Skipping stale file removal (user declined)"
-  fi
-fi
+loom_sweep_stale_files "$TARGET_PATH" "$PWD" "$INSTALLED_FILES_JSON" "${INSTALLED_LINKS_JSON:-[]}" "$LOOM_OWNERSHIP_SET" "$STALE_CONFIRM"
 # --- End stale-file sweep ---
 
 # --- Retired-file cleanup (content-gated) ---
@@ -1808,13 +1928,24 @@ fi
 LOOM_SOURCE_REMOTE="${LOOM_SOURCE_REMOTE//\\/\\\\}"
 LOOM_SOURCE_REMOTE="${LOOM_SOURCE_REMOTE//\"/\\\"}"
 
+# Linked mode only (#16391): a trailing "installed_links" member. Empty in copy
+# mode, so the heredoc below is byte-for-byte what it was and copy-mode
+# install-metadata.json is unchanged. Each target is the symlink's own literal
+# readlink string -- in a linked install that is the shared host layout path
+# the opt-in flag names (#16399), never a per-machine source checkout path.
+INSTALLED_LINKS_MEMBER=""
+if [[ -n "$INSTALLED_LINKS_JSON" && "$INSTALLED_LINKS_JSON" != "[]" ]]; then
+  INSTALLED_LINKS_MEMBER=",
+  \"installed_links\": ${INSTALLED_LINKS_JSON}"
+fi
+
 cat > .loom/install-metadata.json <<METADATA
 {
   "loom_version": "${LOOM_VERSION}",
   "loom_commit": "${LOOM_COMMIT}",$(loom_source_requires_daemon_field "$LOOM_ROOT" 2>/dev/null)
   "install_date": "$(date +%Y-%m-%d)",
   "loom_source_remote": "${LOOM_SOURCE_REMOTE}",
-  "installed_files": ${INSTALLED_FILES_JSON}
+  "installed_files": ${INSTALLED_FILES_JSON}${INSTALLED_LINKS_MEMBER}
 }
 METADATA
 success "Installation metadata recorded ($(echo "$INSTALLED_FILES_JSON" | grep -o '"' | wc -l | awk '{print $1/2}') files tracked)"
@@ -1842,6 +1973,16 @@ if command -v jq >/dev/null 2>&1; then
       MISSING_FROM_METADATA+=("$path")
     fi
   done < <(jq -r '.installed_files[]' .loom/install-metadata.json)
+  # Linked mode (#16391): a recorded managed directory must be a symlink right
+  # now. `-e` would pass through the link for a live one, but a dangling link
+  # (or a link that was replaced by a real directory) is a broken install and
+  # is caught here by testing the link itself.
+  while IFS=$'\t' read -r path _; do
+    [[ -n "$path" ]] || continue
+    if [[ ! -L "$path" ]]; then
+      MISSING_FROM_METADATA+=("$path")
+    fi
+  done < <(_parse_installed_links .loom/install-metadata.json)
 else
   warning "jq not available — skipping metadata reconciliation check"
 fi

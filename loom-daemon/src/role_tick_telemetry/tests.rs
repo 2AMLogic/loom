@@ -648,12 +648,61 @@ fn launch_line(runtime: &str, provider: &str, profile: &str) -> String {
     )
 }
 
-/// Write `<root>/.loom/logs/role-<role>.log` with `body` — the file
-/// `resolve_runtime_attribution` reads back.
+/// One invocation's own lines, as the runner reads them back off the per-role
+/// log: the header, the marker every runtime writes, and — `launch` — the
+/// record only a native harness writes (`None` for a legacy adapter such as
+/// Claude). `output` is what the child printed after them.
+fn invocation(runtime: &str, launch: Option<&str>, output: &str) -> String {
+    format!(
+        "\n==== loom-daemon role_runner: 2026-12-01T04:14:46Z ====\n\
+         spawn-worker: runtime={runtime} (from config)\n\
+         {}{runtime}\n{}{output}",
+        crate::launch_record::RUNTIME_RESOLVED_MARKER,
+        launch.unwrap_or_default(),
+    )
+}
+
+/// Write `<root>/.loom/logs/role-<role>.log` with `body` — the append-only
+/// per-role log every invocation of the role lands in.
 fn write_role_log(root: &Path, role: &str, body: &str) {
     let logs_dir = root.join(".loom").join("logs");
     fs::create_dir_all(&logs_dir).unwrap();
     fs::write(crate::role_runner::role_log_path(&logs_dir, role), body).unwrap();
+}
+
+/// A `ResolvedLaunch` whose output is `output` — the shape the runner hands
+/// the emit after reading the invocation's own lines back (#13502).
+fn launched(output: &str) -> ResolvedLaunch {
+    let mut launch = ResolvedLaunch::new("", "");
+    launch.output = LaunchOutput::read(Some(output));
+    launch
+}
+
+/// Stage an OpenCode session store holding one session at `directory`,
+/// created now, with `model` and non-zero tokens — the shape of a concurrent
+/// OpenCode session in the same workspace (Issue #16307).
+fn stage_opencode_session(dir: &Path, id: &str, model: &str, directory: &Path) -> PathBuf {
+    let db = dir.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (
+             id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+             tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+             tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES (?1, ?2, 116868, 40, 0, 10, 2, ?3, ?4)",
+        rusqlite::params![
+            id,
+            serde_json::json!({"id": model, "providerID": "zai"}).to_string(),
+            directory.to_string_lossy().into_owned(),
+            Utc::now().timestamp_millis(),
+        ],
+    )
+    .unwrap();
+    db
 }
 
 #[test]
@@ -663,7 +712,10 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(&root).unwrap();
-    write_role_log(&root, "judge", &launch_line("pi", "zai-coding-plan", "zai-flash"));
+    // A Pi launch's own lines: the record is read off the invocation's region,
+    // which is all the tick has of its own in the append-only per-role log.
+    let record = launch_line("pi", "zai-coding-plan", "zai-flash");
+    write_role_log(&root, "judge", &invocation("pi", Some(&record), ""));
 
     let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", &role_head("judge"));
     emit_for_tick(
@@ -671,7 +723,7 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
         "judge",
         Utc::now(),
         &RoleTickOutcome::Success,
-        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(launched(&invocation("pi", Some(&record), ""))),
     );
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
 
@@ -679,6 +731,414 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
     assert_eq!(records[0].runtime.as_deref(), Some("pi"));
     assert_eq!(records[0].provider.as_deref(), Some("zai-coding-plan"));
     assert_eq!(records[0].profile.as_deref(), Some("zai-flash"));
+}
+
+/// Issue #16307 AC2: a Claude invocation that follows native ones in the
+/// per-role log has no launch record of its own, and must not be attributed
+/// the last native tick's — neither on the record's `runtime`/`provider`/
+/// `profile`, nor on the usage span's runtime and profile. Before this the
+/// whole-log "last record" read made every such Champion tick an
+/// `opencode / gemini-carbon` one.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_after_native_ones_carries_no_launch_record_but_its_own() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let stale = launch_line("opencode", "zai", "gemini-carbon");
+    // Several earlier invocations of the role, the last of them native.
+    let mut log = invocation("opencode", Some(&launch_line("pi", "zai", "zai-full")), "");
+    log.push_str(&invocation("opencode", Some(&stale), ""));
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-after-native")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-after-native".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime, None, "a Claude launch writes no record; none is borrowed");
+    assert_eq!(records[0].provider, None);
+    assert_eq!(records[0].profile, None, "the earlier native tick's profile is not this tick's");
+
+    let spans = Journal::for_context(&store.path(&root, "role-champion-after-native"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage);
+    assert_eq!(span.attributes["loom.model"], "claude-sonnet-5");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(
+        span.attributes.get("llm.provider.profile"),
+        None,
+        "the earlier native tick's profile is not this tick's"
+    );
+}
+
+/// Issue #16307 AC1, the stale-record half: a Claude Champion tick with a
+/// concurrent OpenCode session at the same workspace root and window. Before
+/// this the tick inherited the last native tick's `opencode` launch record,
+/// read the host-wide store by directory + window, and published the
+/// neighbour's `glm-5.4` under a `gemini-carbon` profile as its own usage —
+/// the worked case of the issue.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_never_carries_a_concurrent_opencode_sessions_model() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let mut log =
+        invocation("opencode", Some(&launch_line("opencode", "zai", "gemini-carbon")), "");
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+    // The Hermit tick next door: an OpenCode session opened at the same root,
+    // still live inside this tick's window.
+    let db = stage_opencode_session(dir.path(), "ses_hermit", "glm-5.4", &root);
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-neighbour")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-neighbour".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    // The usage span first — it is the artifact the issue reports: a
+    // claude/sonnet run whose usage said `opencode / glm-5.4 / gemini-carbon`.
+    let spans = Journal::for_context(&store.path(&root, "role-champion-neighbour"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["loom.model"], "claude-sonnet-5", "never the neighbour's model");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(span.attributes.get("llm.provider.profile"), None);
+    assert_ne!(span.attributes["loom.tokens.input"], "116868", "the neighbour's tokens");
+
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime, None);
+    assert_eq!(records[0].profile, None);
+    let rows = records[0]
+        .tokens_by_model
+        .as_ref()
+        .expect("the tick's own Claude usage");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].model, "claude-sonnet-5", "never the neighbour's model");
+}
+
+/// Issue #16307 AC1, the no-id half: an OpenCode tick whose own output names
+/// no session id is not read through the directory + window key — the store
+/// is host-wide and the key is not the tick's. The concurrent session at the
+/// same root stays off the tick's usage span, which reports the miss instead.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn an_opencode_tick_without_its_own_session_id_reports_the_miss_not_a_neighbours() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // The tick ran opencode on `zai-full`, but its stream named no session:
+    // plain text, legible as neither ids nor events.
+    let own = invocation(
+        "opencode",
+        Some(&launch_line("opencode", "zai", "zai-full")),
+        "resuming…\nno turns\n",
+    );
+    write_role_log(&root, "guide", &own);
+    let db = stage_opencode_session(dir.path(), "ses_champion", "gemini-4-neon", &root);
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "guide", "");
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store.load_or_create(&root, "role-guide-no-id").unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "guide",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-guide-no-id".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].runtime.as_deref(), Some("opencode"));
+    assert_eq!(records[0].profile.as_deref(), Some("zai-full"));
+    assert_eq!(records[0].tokens_by_model, None, "unknown, never the neighbour's row");
+
+    let spans = Journal::for_context(&store.path(&root, "role-guide-no-id"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsageMissing, "{span:?}");
+    assert_eq!(span.attributes["loom.usage.missing_reason"], "no_session_id");
+    assert_eq!(span.attributes["loom.runtime"], "opencode");
+}
+
+/// The `# LOOM_RUNTIME_PREFERENCE` marker a preference walk that fell through
+/// to a governed metered tap leaves in its launch's own lines (#8555), in the
+/// shape `runtime_preference::Decision::marker_line` renders.
+const BACKSTOP_MARKER: &str =
+    "# LOOM_RUNTIME_PREFERENCE order=claude,codex tier=2 tap=claude:cerebras source=preference backstop=1/4\n";
+
+/// Issue #16403: a Claude tick on the static path writes no preference marker
+/// of its own, so its billing must not be read off the last one in the whole
+/// per-role log — that one is an earlier tick's. Before this the whole-log
+/// read stamped every such tick after a metered-backstop one `api`/`api-key`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_claude_tick_after_a_metered_backstop_one_is_subscription_billed() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // Earlier ticks of the role, mixed, in the append-only per-role log: the
+    // last marker in it is a metered backstop's, which the whole-log read
+    // took as every later tick's.
+    let mut log = invocation("claude", None, BACKSTOP_MARKER);
+    log.push_str(&invocation("claude", None, "done\n"));
+    log.push_str(&invocation("claude", None, BACKSTOP_MARKER));
+    // This tick: the static path, no marker of its own.
+    let own = invocation("claude", None, "done\n");
+    log.push_str(&own);
+    write_role_log(&root, "champion", &log);
+
+    let mut transcript = role_head("champion");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "champion", &transcript);
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-champion-after-backstop")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "champion",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-champion-after-backstop".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+    assert_eq!(records.len(), 1);
+
+    let spans = Journal::for_context(&store.path(&root, "role-champion-after-backstop"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["loom.runtime"], "claude");
+    assert_eq!(
+        span.attributes["llm.billing"], "subscription",
+        "the earlier tick's backstop marker is not this tick's"
+    );
+    assert_eq!(span.attributes["llm.credential.kind"], "oauth-pool");
+    assert_eq!(span.attributes.get("llm.provider.profile"), None);
+}
+
+/// Issue #16403, the other half: a tick whose OWN invocation wrote the
+/// `backstop=` marker really did fall through to a metered tap, and is still
+/// `api`/`api-key` once the read is bounded to its own lines.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_tick_whose_own_invocation_recorded_a_backstop_marker_is_api_billed() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let own = invocation("claude", None, BACKSTOP_MARKER);
+    write_role_log(&root, "judge", &own);
+
+    let mut transcript = role_head("judge");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 900, 120)));
+    let _env = stage_tick_env(dir.path(), &root, "judge", &transcript).1;
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let saved = store
+        .load_or_create(&root, "role-judge-own-backstop")
+        .unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(launched(&own)),
+        Some(RoleTrace {
+            context: saved.context.clone(),
+            execution: "role-judge-own-backstop".to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+
+    let spans = Journal::for_context(&store.path(&root, "role-judge-own-backstop"))
+        .completed()
+        .unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("one usage span: {spans:?}")
+    };
+    assert_eq!(span.name, SpanName::RuntimeUsage, "{span:?}");
+    assert_eq!(span.attributes["llm.billing"], "api");
+    assert_eq!(span.attributes["llm.credential.kind"], "api-key");
+}
+
+/// Issue #16403, the step half (#14048): a step is billed off ITS OWN dispatch
+/// region, never the per-role log — where the decoy here is a role tick of the
+/// same role that fell through to a metered backstop. Before this the step
+/// inherited that tick's `backstop=` marker and was stamped `api`/`api-key`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn a_step_is_billed_off_its_own_dispatch_region_not_the_per_role_log() {
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // The decoy: a builder ROLE TICK that hit the backstop, in role-builder.log.
+    write_role_log(&root, "builder", &invocation("claude", None, BACKSTOP_MARKER));
+
+    let mut transcript = role_head("builder")
+        .replace("<command-args></command-args>", "<command-args>42</command-args>");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 120, 34)));
+    let _env = stage_tick_env(dir.path(), &root, "builder", &transcript).1;
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let store = TraceStore::new(&root);
+    let usage_span = |sweep_id: &str, body: &str| {
+        let saved = store.load_or_create(&root, sweep_id).unwrap();
+        let log = write_step_log(dir.path(), sweep_id, body);
+        emit_for_step(
+            &root,
+            "builder",
+            started,
+            &RoleTickOutcome::Success,
+            Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+            StepTelemetry {
+                runtime: None,
+                trace_context: Some(&saved.context),
+                failure: None,
+                sweep_id,
+                step_outcome: None,
+                item: (42, false),
+                stage: "builder",
+                log_path: &log,
+            },
+        );
+        Journal::for_context(&store.path(&root, sweep_id))
+            .completed()
+            .unwrap()
+            .into_iter()
+            .find(|span| span.name == SpanName::RuntimeUsage)
+            .expect("the step's Claude usage span")
+    };
+
+    // A step whose own dispatch wrote no marker: subscription, whatever the
+    // per-role log's last marker says.
+    let plain = usage_span("step-builder-42-6", "");
+    assert_eq!(
+        plain.attributes["llm.billing"], "subscription",
+        "the role tick's backstop marker is not this step's"
+    );
+    assert_eq!(plain.attributes["llm.credential.kind"], "oauth-pool");
+
+    // A step whose own dispatch region holds the marker: api.
+    let metered = usage_span("step-builder-42-7", BACKSTOP_MARKER);
+    assert_eq!(metered.attributes["llm.billing"], "api");
+    assert_eq!(metered.attributes["llm.credential.kind"], "api-key");
 }
 
 #[test]
@@ -721,9 +1181,9 @@ fn a_pre_spawn_skip_never_borrows_a_previous_ticks_runtime_attribution() {
 }
 
 /// AC: an `opencode`-runtime tick's `tokens_by_model` comes from the
-/// OpenCode session-store database, filtered by this workspace's directory
-/// and the tick's own window — not from (in this test, absent) Claude
-/// transcripts.
+/// OpenCode session-store database — not from (in this test, absent) Claude
+/// transcripts. The key is the session id the tick's own output names
+/// (#16148); a tick that named none is not read at all (Issue #16307).
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(opencode_db_env, codex_home_env)]
@@ -731,8 +1191,6 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(&root).unwrap();
-    write_role_log(&root, "judge", &launch_line("opencode", "friendli", "glm-flash"));
-
     let db_dir = tempdir().unwrap();
     let db_path = db_dir.path().join("opencode.db");
     {
@@ -748,7 +1206,7 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
         conn.execute(
             "INSERT INTO session VALUES (?1, ?2, 500, 40, 0, 10, 2, ?3, ?4)",
             rusqlite::params![
-                "ses_none",
+                "ses_tick",
                 serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "friendli"}).to_string(),
                 root.to_string_lossy().into_owned(),
                 Utc::now().timestamp_millis(),
@@ -760,13 +1218,18 @@ fn an_opencode_tick_sources_tokens_by_model_from_the_session_db() {
     // `step_completion` writers coordinate via this mutex, not the named key.
     let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db_path);
 
+    let own = invocation(
+        "opencode",
+        Some(&launch_line("opencode", "friendli", "glm-flash")),
+        &format!("{}\n", r#"{"type":"message","sessionID":"ses_tick"}"#),
+    );
     let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", &role_head("judge"));
     emit_for_tick(
         &root,
         "judge",
         Utc::now() - chrono::Duration::seconds(30),
         &RoleTickOutcome::Success,
-        Some(ResolvedLaunch::new("zai-org/GLM-5.3", "")),
+        Some(launched(&own)),
     );
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
 
@@ -1488,4 +1951,362 @@ fn opencode_step_close_preserves_launch_runtime_and_writes_newly_available_token
     assert_eq!(spans[0].name, SpanName::RuntimeUsage);
     assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
     assert_eq!(spans[0].attributes["loom.tokens.input"], "10");
+}
+
+/// #15911 AC4(a, b): a spawned Claude tick whose transcript has no token rows
+/// (`no_usage_tokens`, while keeping observed `actions`) or has no attributable
+/// transcripts at all (`no_attributable_usage`) journals a `usage_missing` span
+/// under its root instead of silently leaving neither usage span.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn spawned_claude_tick_with_empty_scan_or_no_transcripts_journals_usage_missing() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+
+    // (a) Transcript exists and is readable, with an observed forge action, but
+    // recorded zero token rows in the window.
+    let mut empty_usage = role_head("judge");
+    empty_usage.push_str(&restamp_now(&bash_line("gh pr comment 42 --body lgtm")));
+    let (journal_path, _env) = stage_tick_env(dir.path(), &root, "judge", &empty_usage);
+    let store = TraceStore::new(&root);
+    let exec_a = "role-judge-empty-scan";
+    let saved_a = store.load_or_create(&root, exec_a).unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(RoleTrace {
+            context: saved_a.context.clone(),
+            execution: exec_a.to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal_path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].tokens_by_model, None);
+    assert_eq!(
+        records[0].actions.as_ref().map(|a| a.comments_posted),
+        Some(1),
+        "observed transcript actions stay populated even when token rows are empty"
+    );
+    let spans_a = Journal::for_context(&store.path(&root, exec_a))
+        .completed()
+        .unwrap();
+    assert_eq!(spans_a.len(), 1, "expected one usage_missing span, got {spans_a:?}");
+    assert_eq!(spans_a[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans_a[0].attributes["loom.usage.missing_reason"], "no_usage_tokens");
+    assert_eq!(spans_a[0].attributes["loom.runtime"], "claude");
+
+    // (b) No attributable transcripts at all (only another role's session).
+    let (_journal_b, _env_b) = stage_tick_env(dir.path(), &root, "judge", &role_head("curator"));
+    let exec_b = "role-judge-no-transcripts";
+    let saved_b = store.load_or_create(&root, exec_b).unwrap();
+    emit_for_tick_correlated(
+        &root,
+        "judge",
+        started,
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        Some(RoleTrace {
+            context: saved_b.context.clone(),
+            execution: exec_b.to_string(),
+            started_at: started,
+            failure: None,
+            judge: None,
+        }),
+        None,
+    );
+    let spans_b = Journal::for_context(&store.path(&root, exec_b))
+        .completed()
+        .unwrap();
+    assert_eq!(spans_b.len(), 1, "expected one usage_missing span, got {spans_b:?}");
+    assert_eq!(spans_b[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans_b[0].attributes["loom.usage.missing_reason"], "no_attributable_usage");
+    assert_eq!(spans_b[0].attributes["loom.runtime"], "claude");
+}
+
+/// #16148: an OpenCode tick's close keys on the tick's own output. The ids it
+/// names are the by-id key, so a session the directory + window read can never
+/// see (another directory — the shape of the reported 7% gap) is still read;
+/// and the same output says whether a model session started at all: a legible
+/// stream that named none is `no_model_session`, while output that names no
+/// id and cannot be read as a stream keeps the unknown `no_session_id`.
+///
+/// Issue #16307: the launch facts come from that same output. The role log
+/// below holds an `opencode` launch record throughout — a tick that read no
+/// output of its own must not borrow it.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn an_opencode_tick_keys_its_close_on_its_own_output() {
+    use crate::observability::lifecycle::RoleTrace;
+    use crate::telemetry::trace::journal::Journal;
+    use crate::telemetry::trace::store::TraceStore;
+    use crate::telemetry::trace::SpanName;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    write_role_log(&root, "curator", &launch_line("opencode", "friendli", "glm-flash"));
+    let started = Utc::now() - chrono::Duration::seconds(30);
+    let db = dir.path().join("opencode.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (
+                 id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER,
+                 tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                 tokens_cache_write INTEGER, directory TEXT, time_created INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_tick', ?1, 500, 40, 0, 10, 2, '/elsewhere', ?2)",
+            rusqlite::params![
+                serde_json::json!({"id": "zai-org/GLM-5.3", "providerID": "friendli"}).to_string(),
+                Utc::now().timestamp_millis(),
+            ],
+        )
+        .unwrap();
+    }
+    let _staged = crate::tokens_pool::opencode_db_env::OpencodeDbEnv::set(&db);
+    // No Claude transcript of the role's own: the transcript-sourced read an
+    // unread output degrades to finds nothing attributable.
+    let (_tick_journal, _env) = stage_tick_env(dir.path(), &root, "curator", "");
+    let store = TraceStore::new(&root);
+    let emit = |exec: &str, output: Option<&str>| {
+        let saved = store.load_or_create(&root, exec).unwrap();
+        emit_for_tick_correlated(
+            &root,
+            "curator",
+            started,
+            &RoleTickOutcome::Success,
+            Some(launched(output.unwrap_or_default())),
+            Some(RoleTrace {
+                context: saved.context.clone(),
+                execution: exec.to_string(),
+                started_at: started,
+                failure: None,
+                judge: None,
+            }),
+            None,
+        );
+        Journal::for_context(&store.path(&root, exec))
+            .completed()
+            .unwrap()
+    };
+    let header = "==== loom-daemon role_runner: curator ====\n";
+    let stream = concat!(
+        "# LOOM_RUNTIME_RESOLVED runtime=opencode\n",
+        "{\"type\":\"server_connected\",\"version\":\"2.0.10\"}\n",
+    );
+
+    // The output names a session: read by id, wherever the session ran.
+    let named = format!("{stream}{}", r#"{"type":"message","sessionID":"ses_tick"}"#);
+    let spans = emit("role-curator-named", Some(&format!("{header}{named}")));
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsage);
+    assert_eq!(spans[0].attributes["loom.model"], "zai-org/GLM-5.3");
+    assert_eq!(spans[0].attributes["loom.tokens.input"], "500");
+    assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
+
+    // A legible stream that named no session: none started.
+    let sessionless =
+        format!("{stream}{}", r#"{"type":"error","error":{"message":"model not found"}}"#);
+    let spans = emit("role-curator-no-session", Some(&format!("{header}{sessionless}")));
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_model_session");
+    assert_eq!(spans[0].attributes["loom.runtime"], "opencode");
+
+    // No output read: the launch is unknown, and the per-role log's own
+    // `opencode` record — an earlier invocation's — is not borrowed. The
+    // transcript-sourced default finds nothing attributable, and says so.
+    let spans = emit("role-curator-unread", None);
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].name, SpanName::RuntimeUsageMissing);
+    assert_eq!(spans[0].attributes["loom.usage.missing_reason"], "no_attributable_usage");
+    assert_ne!(spans[0].attributes["loom.runtime"], "opencode");
+}
+
+/// #15911: a reader's own reason is never replaced; the unnamed cases are
+/// `no_usage_tokens` (read, no token row) and `no_attributable_usage`
+/// (nothing read), with `no_step_log` naming an unreadable step log first.
+#[test]
+fn unnamed_missing_names_only_what_the_reader_left_unnamed() {
+    use crate::observability::runtime_usage::missing::UsageMissing;
+
+    let rows = TranscriptScan {
+        tokens_by_model: vec![totals("m", 1, 1)],
+        actions: Some(RoleTickActions::default()),
+    };
+    let empty = TranscriptScan {
+        tokens_by_model: Vec::new(),
+        actions: Some(RoleTickActions::default()),
+    };
+    assert_eq!(unnamed_missing(Some(&rows), false), None);
+    assert_eq!(unnamed_missing(Some(&rows), true), None);
+    assert_eq!(unnamed_missing(Some(&empty), false), Some(UsageMissing::NoUsageTokens));
+    assert_eq!(unnamed_missing(Some(&empty), true), Some(UsageMissing::NoUsageTokens));
+    assert_eq!(unnamed_missing(None, true), Some(UsageMissing::NoStepLog));
+    assert_eq!(unnamed_missing(None, false), Some(UsageMissing::NoAttributableUsage));
+}
+
+/// #15911 AC1, AC4(c): when a spawned tick/step has no resolvable trace context
+/// — whether usage was measured or missing — the daemon logs a warning naming
+/// the role, the sweep id, and the cause instead of dropping the span silently.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn spawned_tick_without_resolvable_trace_logs_role_sweep_id_and_reason() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let started = Utc::now() - chrono::Duration::seconds(30);
+
+    // Case 1: measured usage exists, but no trace context or sidecar exists.
+    let mut transcript = role_head("builder")
+        .replace("<command-args></command-args>", "<command-args>42</command-args>");
+    transcript.push_str(&restamp_now(&usage_line("claude-sonnet-5", 100, 25)));
+    let (_journal, _env) = stage_tick_env(dir.path(), &root, "builder", &transcript);
+    let log = write_step_log(dir.path(), "step-builder-42-untraced", "");
+    let logs_measured = crate::test_log_capture::capture_logs(|| {
+        emit_for_step(
+            &root,
+            "builder",
+            started,
+            &RoleTickOutcome::Success,
+            Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+            StepTelemetry {
+                failure: None,
+                sweep_id: "step-builder-42-untraced",
+                trace_context: None,
+                step_outcome: None,
+                item: (42, false),
+                stage: "builder",
+                log_path: &log,
+                runtime: None,
+            },
+        );
+    });
+    assert!(
+        logs_measured.iter().any(|(lvl, msg)| {
+            *lvl == log::Level::Warn
+                && msg.contains("builder")
+                && msg.contains("step-builder-42-untraced")
+                && msg.contains("no resolvable trace")
+        }),
+        "expected warn naming role, sweep_id and missing trace for measured usage; got: {logs_measured:?}"
+    );
+
+    // Case 2: usage is missing (`no_step_log`) and no trace context exists.
+    let absent_log = dir.path().join("absent-step.log");
+    let logs_missing = crate::test_log_capture::capture_logs(|| {
+        emit_for_step(
+            &root,
+            "judge",
+            started,
+            &RoleTickOutcome::Failure("fixture".to_string()),
+            None,
+            StepTelemetry {
+                failure: None,
+                sweep_id: "step-judge-99-untraced",
+                trace_context: None,
+                step_outcome: None,
+                item: (99, true),
+                stage: "judge",
+                log_path: &absent_log,
+                runtime: Some("opencode"),
+            },
+        );
+    });
+    assert!(
+        logs_missing.iter().any(|(lvl, msg)| {
+            *lvl == log::Level::Warn
+                && msg.contains("judge")
+                && msg.contains("step-judge-99-untraced")
+                && msg.contains("no_step_log")
+        }),
+        "expected warn naming role, sweep_id and no_step_log; got: {logs_missing:?}"
+    );
+}
+
+/// #15911: a step's `role_tick.outcome` envelope carries the step's resolved
+/// trace context (`step_context` or surviving `TraceStore` sidecar), so the
+/// exported log record joins the step's trace as well as its `loom.sweep_id`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn step_outcome_envelope_carries_resolved_step_trace_context() {
+    use crate::telemetry::trace::store::TraceStore;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", "");
+    let store = TraceStore::new(&root);
+    let sweep_id = "step-judge-77-trace";
+    let saved = store.load_or_create(&root, sweep_id).unwrap();
+    // Simulate backfill having already retired the sidecar before capture ran,
+    // leaving only `closed_context` handed to `emit_for_step`.
+    store.complete(&root, sweep_id).unwrap();
+    let log = write_step_log(dir.path(), sweep_id, "");
+    emit_for_step(
+        &root,
+        "judge",
+        Utc::now() - chrono::Duration::seconds(10),
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        StepTelemetry {
+            failure: None,
+            sweep_id,
+            trace_context: Some(&saved.context),
+            step_outcome: Some(("verdict".to_string(), "approved".to_string())),
+            item: (77, true),
+            stage: "judge",
+            log_path: &log,
+            runtime: None,
+        },
+    );
+    let envelopes = crate::sweep_outcomes::read_all_outcome_telemetry(&journal);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(envelopes[0].trace_context.as_ref(), Some(&saved.context));
+
+    // A close that kept no context still joins through the surviving sidecar.
+    let sweep_id = "step-judge-78-sidecar";
+    let saved = store.load_or_create(&root, sweep_id).unwrap();
+    let log = write_step_log(dir.path(), sweep_id, "");
+    emit_for_step(
+        &root,
+        "judge",
+        Utc::now() - chrono::Duration::seconds(10),
+        &RoleTickOutcome::Success,
+        Some(ResolvedLaunch::new("claude-sonnet-5", "high")),
+        StepTelemetry {
+            failure: None,
+            sweep_id,
+            trace_context: None,
+            step_outcome: Some(("verdict".to_string(), "approved".to_string())),
+            item: (78, true),
+            stage: "judge",
+            log_path: &log,
+            runtime: None,
+        },
+    );
+    let envelopes = crate::sweep_outcomes::read_all_outcome_telemetry(&journal);
+    assert_eq!(envelopes.len(), 2);
+    assert_eq!(envelopes[1].trace_context.as_ref(), Some(&saved.context));
 }

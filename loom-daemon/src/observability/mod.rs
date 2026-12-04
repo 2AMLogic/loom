@@ -96,6 +96,7 @@ pub mod hold_transition;
 mod ingest_key;
 pub mod lane_wait;
 pub mod lifecycle;
+pub mod llm_account;
 pub mod llm_billing;
 pub mod loss_ledger;
 pub mod ops;
@@ -663,10 +664,7 @@ pub fn resolve_exporters(config: &ObservabilityConfig) -> Vec<ExporterEntry> {
             })
             .collect()
     };
-    let env_max_batch_bytes = std::env::var(MAX_BATCH_BYTES_ENV)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0);
+    let env_max_batch_bytes = crate::env_flag::env_positive(MAX_BATCH_BYTES_ENV);
     let mut resolved: Vec<ExporterEntry> = Vec::with_capacity(raw.len());
     for entry in raw {
         match ExporterKind::parse_lenient(&entry.kind) {
@@ -1061,6 +1059,9 @@ pub fn spawn_task(
         ops_handles.push(ops::liveness::spawn_task());
         // IPC request latency by kind (#10765), on its own ticker too.
         ops_handles.push(ops::ipc_latency::spawn_task());
+        // OpenCode `bootstrapping`→`init` from every `opencode.log` on the
+        // host (#16377), on its own ticker for the same reason.
+        ops_handles.push(ops::bootstrap::spawn_task());
     }
     // `daemon.start` (#11197): exactly one lifecycle record per process,
     // offered once the exporters are up — every disabled/under-configured

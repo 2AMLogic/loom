@@ -50,7 +50,9 @@
 //! the item draw's `dispatch.{itemWeight*,itemAge*,backlogExponent,busyExponent}`,
 //! #11896, #12185),
 //! `lifecycle.{leaseTtlMinutes,idleExitMinutes}`, and
-//! `rework.{buildBackoffHigh,buildBackoffLow}`. The `champion` group (#10753)
+//! `rework.{buildBackoffHigh,buildBackoffLow}` (plus
+//! `rework.noChangePassesPerHead`, the per-head bound on review re-dispatch,
+//! #15967). The `champion` group (#10753)
 //! carries Champion's promotion-throughput knobs
 //! (`prSlice,promotionSlice,tier2Cap,tier3Cap,tier3BacklogCap`; since #11512
 //! `tier2Cap` caps no-level promotions and the two `tier3*` caps are unused). Later tranches migrate the
@@ -174,7 +176,8 @@ pub struct LifecycleParams {
 }
 
 /// Rework & review bound tunables — the build back-off's hysteresis band on
-/// PR debt (issue #9410).
+/// PR debt (issue #9410), and the per-head bound on review re-dispatch
+/// (#15967).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ReworkParams {
     /// Engage a repo's back-off when its own PR debt (review + changes +
@@ -188,6 +191,22 @@ pub struct ReworkParams {
     /// always `< build_backoff_high` — a crossed pair is a startup error from
     /// this surface (the legacy tier keeps its soft fallback to 40/25).
     pub build_backoff_low: usize,
+    /// The most no-change review passes (Judge without a verdict, Doctor
+    /// without a change) one PR head gets before the PR is held for the
+    /// operator (`judge_backstop`, #15967). Source:
+    /// `judge_backstop::DEFAULT_NO_CHANGE_PASSES` (3). Range `[1, 100]`.
+    /// No legacy home, no single-knob env. Hot-applies: read at every
+    /// release.
+    pub no_change_passes_per_head: usize,
+    /// The repo-level breaker over those holds (#15971): the most open PRs
+    /// held for one repo-level cause (an equal `ci=` token on their hold
+    /// records) a red `main`'s review lane tolerates before the repo's Judge
+    /// and Doctor steps are parked and one operator item names the cause
+    /// (`step_dispatch::review_lane_park`). Source:
+    /// `step_dispatch::review_lane_park::DEFAULT_K` (5). Range `[2, 100]`.
+    /// No legacy home, no single-knob env. Hot-applies: read at every
+    /// gather.
+    pub review_lane_park_holds: usize,
 }
 
 /// Champion promotion-throughput tunables (issue #10753). Each has a
@@ -252,6 +271,8 @@ impl Default for Hyperparameters {
             rework: ReworkParams {
                 build_backoff_high: DEFAULT_HIGH,
                 build_backoff_low: DEFAULT_LOW,
+                no_change_passes_per_head: crate::judge_backstop::DEFAULT_NO_CHANGE_PASSES,
+                review_lane_park_holds: crate::step_dispatch::review_lane_park::DEFAULT_K,
             },
             champion: ChampionParams {
                 pr_slice: 10,
@@ -323,6 +344,14 @@ const LEASE_TTL_MINUTES_MAX: f64 = 1440.0;
 const IDLE_EXIT_MINUTES_RANGE: (u64, u64) = (1, 10080);
 const BUILD_BACKOFF_HIGH_RANGE: (u64, u64) = (1, 100_000);
 const BUILD_BACKOFF_LOW_RANGE: (u64, u64) = (0, 100_000);
+/// `rework.noChangePassesPerHead` (#15967): at least one pass before a hold.
+const NO_CHANGE_PASSES_RANGE: (u64, u64) = (1, 100);
+/// The config key of [`ReworkParams::no_change_passes_per_head`].
+pub const NO_CHANGE_PASSES_KEY: &str = "noChangePassesPerHead";
+/// `rework.reviewLaneParkHolds` (#15971): two held PRs already make a pattern.
+const REVIEW_LANE_PARK_HOLDS_RANGE: (u64, u64) = (2, 100);
+/// The config key of [`ReworkParams::review_lane_park_holds`].
+pub const REVIEW_LANE_PARK_HOLDS_KEY: &str = "reviewLaneParkHolds";
 /// Champion knobs: `(key, single-knob env var, range)`. The three caps admit
 /// `0` because Champion's shell `_cap` honours it (`0` disables that level /
 /// gates no-level promotion shut — promotion-throughput.md); the slices do not.
@@ -533,12 +562,26 @@ fn validate_rework(group: &Value, violations: &mut Vec<Violation>) {
         return;
     }
     for (key, _) in group.as_object().into_iter().flatten() {
-        if !matches!(key.as_str(), "buildBackoffHigh" | "buildBackoffLow") {
+        if !matches!(
+            key.as_str(),
+            "buildBackoffHigh"
+                | "buildBackoffLow"
+                | NO_CHANGE_PASSES_KEY
+                | REVIEW_LANE_PARK_HOLDS_KEY
+        ) {
             violations.push(Violation::new(format!("rework.{key}"), "unknown key"));
         }
     }
     check_u64(group, "rework", "buildBackoffHigh", BUILD_BACKOFF_HIGH_RANGE, violations);
     check_u64(group, "rework", "buildBackoffLow", BUILD_BACKOFF_LOW_RANGE, violations);
+    check_u64(group, "rework", NO_CHANGE_PASSES_KEY, NO_CHANGE_PASSES_RANGE, violations);
+    check_u64(
+        group,
+        "rework",
+        REVIEW_LANE_PARK_HOLDS_KEY,
+        REVIEW_LANE_PARK_HOLDS_RANGE,
+        violations,
+    );
     if let (Some(high), Some(low)) = (
         group.get("buildBackoffHigh").and_then(Value::as_u64),
         group.get("buildBackoffLow").and_then(Value::as_u64),
@@ -829,6 +872,22 @@ pub fn resolve_effective(root: &Path) -> Resolved {
                 DEFAULT_LOW as u64,
                 &mut sources,
             ) as usize,
+            no_change_passes_per_head: pick_u64(
+                &block,
+                "rework",
+                NO_CHANGE_PASSES_KEY,
+                None,
+                crate::judge_backstop::DEFAULT_NO_CHANGE_PASSES as u64,
+                &mut sources,
+            ) as usize,
+            review_lane_park_holds: pick_u64(
+                &block,
+                "rework",
+                REVIEW_LANE_PARK_HOLDS_KEY,
+                None,
+                crate::step_dispatch::review_lane_park::DEFAULT_K as u64,
+                &mut sources,
+            ) as usize,
         },
         champion: {
             // The `LOOM_CHAMPION_*` single-knob env tier is what Champion's
@@ -903,6 +962,38 @@ pub fn lease_ttl_minutes_from_layer() -> Option<f64> {
         .filter(|v| !v.is_null())
         .and_then(Value::as_f64)
         .filter(|mins| *mins > 0.0)
+}
+
+/// The per-head bound's limit for a checkout (`rework.noChangePassesPerHead`,
+/// #15967): the layer's value when it supplies one in range, else the
+/// default. Hot-applied — read on every call, since the writer is a
+/// short-lived `lease pr` child with no startup capture — and soft: an
+/// out-of-range or mistyped value reads as the default here, while
+/// [`validate_layer`] is the strict startup gate.
+#[must_use]
+pub fn no_change_passes_per_head(root: &Path) -> usize {
+    let layer = layer(root);
+    let (lo, hi) = NO_CHANGE_PASSES_RANGE;
+    tier_value(&layer, "rework", NO_CHANGE_PASSES_KEY)
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_u64)
+        .filter(|n| (lo..=hi).contains(n))
+        .map_or(crate::judge_backstop::DEFAULT_NO_CHANGE_PASSES, |n| n as usize)
+}
+
+/// The repo-level breaker's K (`rework.reviewLaneParkHolds`, #15971): the
+/// layer's value when it supplies one in range, else the default. Hot-applied
+/// — read on every gather, so a committed edit lands on the next tick — and
+/// soft where [`validate_layer`] is the strict startup gate.
+#[must_use]
+pub fn review_lane_park_holds(root: &Path) -> usize {
+    let layer = layer(root);
+    let (lo, hi) = REVIEW_LANE_PARK_HOLDS_RANGE;
+    tier_value(&layer, "rework", REVIEW_LANE_PARK_HOLDS_KEY)
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_u64)
+        .filter(|n| (lo..=hi).contains(n))
+        .map_or(crate::step_dispatch::review_lane_park::DEFAULT_K, |n| n as usize)
 }
 
 /// Daemon-startup gate (Issue #9683): resolve the hyperparameters layer,
@@ -1096,6 +1187,16 @@ impl HyperparamsArgs {
             "rework.buildBackoffLow         = {:>6}  [{}]",
             resolved.params.rework.build_backoff_low,
             resolved.sources["rework.buildBackoffLow"].as_str()
+        );
+        println!(
+            "rework.noChangePassesPerHead   = {:>6}  [{}]",
+            resolved.params.rework.no_change_passes_per_head,
+            resolved.sources[&format!("rework.{NO_CHANGE_PASSES_KEY}")].as_str()
+        );
+        println!(
+            "rework.reviewLaneParkHolds    = {:>6}  [{}]",
+            resolved.params.rework.review_lane_park_holds,
+            resolved.sources[&format!("rework.{REVIEW_LANE_PARK_HOLDS_KEY}")].as_str()
         );
         let c = &resolved.params.champion;
         for (key, value) in [

@@ -18,6 +18,22 @@
 //! (`LOOM_MACHINE_CHECKOUT`) so a dispatched child on a pristine fleet host
 //! can still find the refreshed owner dir.
 //!
+//! What this seam deliberately does **not** pin is a worktree. No dispatched
+//! child — a sweep, a step, a role tick, a `worker run` — is handed a
+//! `LOOM_WORKTREE_PATH`: the only place the daemon sets it is the tmux
+//! terminal path (`agent_session::spawn`), and `session_exec::host`'s
+//! `seat_context_env` merely forwards a value already present. The `agy`
+//! adapter (`defaults/scripts/spawn-agy.sh`) refuses a worker-role launch at
+//! exit 78 unless that variable names an existing absolute directory, and
+//! #16159 records keeping that refusal as the **only** gate a worker-role
+//! `agy` entry in a preference or draw list has — rather than wiring a pin
+//! here, which for a Builder step would have the daemon create the issue
+//! worktree before the session that owns it runs, and for a Judge step, which
+//! has none, confine the guarded write surface to the primary checkout. A pin
+//! added here would end that decision without a sign, so
+//! `tests::a_dispatched_child_is_pinned_to_no_worktree_path` asserts the
+//! absence instead of leaving it to a grep.
+//!
 //! # Why the marker travels in the environment
 //!
 //! The ordered-preference walk (#8436/#8554) runs in the **daemon's** process,
@@ -379,6 +395,41 @@ mod tests {
         let mut opted_out = Command::new("/bin/true");
         apply_launch_env(&mut opted_out, None, "test");
         assert!(env_of(&opted_out).is_empty(), "{:?}", env_of(&opted_out));
+    }
+
+    /// #16159: a dispatched child is pinned to **no** worktree. The `agy`
+    /// adapter refuses a worker-role launch at exit 78 unless
+    /// `LOOM_WORKTREE_PATH` names an existing absolute directory, and that
+    /// refusal — not a pin on this seam — is the recorded gate that keeps a
+    /// worker-role `agy` entry in a preference or draw list from launching
+    /// anything. Handing a step a path here would void the decision without
+    /// a sign: the launch would proceed with the guarded tools confined to
+    /// whatever was pinned. So the absence is asserted, in every admission
+    /// shape, as set **or** removed (`get_envs` reports an explicit removal
+    /// as a `None` value, which `env_of` filters away): neither may appear.
+    #[test]
+    fn a_dispatched_child_is_pinned_to_no_worktree_path() {
+        for admission in [
+            admitted(None),
+            admitted(Some(stamp())),
+            admitted(Some(bare_stamp())),
+        ] {
+            let mut cmd = Command::new("/bin/true");
+            apply_launch_env(&mut cmd, Some(&admission), "test");
+            assert!(
+                !cmd.get_envs()
+                    .any(|(name, _)| name.to_str() == Some("LOOM_WORKTREE_PATH")),
+                "INVARIANT (#16159): apply_launch_env must neither set nor remove \
+                 LOOM_WORKTREE_PATH — the agy adapter's exit 78 is the recorded gate \
+                 for a worker-role launch: {:?}",
+                env_of(&cmd)
+            );
+        }
+
+        // The opt-out stays a no-op on the whole environment, this var included.
+        let mut opted_out = Command::new("/bin/true");
+        apply_launch_env(&mut opted_out, None, "test");
+        assert!(opted_out.get_envs().next().is_none());
     }
 
     /// #12207: an admitted launch carries the front's read routing, set or

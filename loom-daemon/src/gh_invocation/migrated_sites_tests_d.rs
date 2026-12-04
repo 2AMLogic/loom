@@ -40,11 +40,16 @@ fn op_calls(rows: &[ForgeOperationCounts], operation: &str) -> u64 {
 /// by `every_named_operation_is_inventoried`, to an active inventory row).
 /// The merged-stack pass's names each resolve to the exact operation their
 /// REST call serves, so a swapped pair cannot hide behind another inventoried
-/// row (#15647).
+/// row (#15647); so do the ratification lane's five (#15912).
 #[test]
 fn every_mapped_claim_name_is_an_inventoried_op() {
     let mapped = [
         "claim.pr_timeline",
+        "ratification.raw",
+        "ratification.pr_reviews",
+        "ratification.pr_head",
+        "ratification.pin_commit",
+        "ratification.repo_private",
         "quarantine.issue_timeline",
         "claim.lease_comments",
         "claim.pr_activity_comments",
@@ -127,6 +132,11 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         ("merged_stack.issue_labels", ops::ISSUE_VIEW_STATE),
         ("merged_stack.retarget", ops::PR_EDIT_BASE),
         ("merged_stack.comment", ops::COMMENT_CREATE),
+        ("ratification.raw", ops::GIT_READ_OBJECTS),
+        ("ratification.pr_reviews", ops::REVIEW_LIST_FORMAL),
+        ("ratification.pr_head", ops::PR_VIEW_STATE),
+        ("ratification.pin_commit", ops::GIT_READ_OBJECTS),
+        ("ratification.repo_private", ops::REPO_VIEW),
     ];
     for (name, expected) in exact {
         assert_eq!(gh_call::forge_op_for(name), Some(expected), "{name}");

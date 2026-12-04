@@ -220,20 +220,16 @@ pub fn read_worktree_reaper_config(repo_root: &Path) -> WorktreeReaperConfig {
 /// Resolve whether the loop runs — precedence **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &WorktreeReaperConfig) -> bool {
-    if let Ok(v) = std::env::var(WORKTREE_REAPER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WORKTREE_REAPER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the reap cadence — precedence **env > config > default**. A zero or
 /// unparseable env value falls through rather than producing a busy loop.
 #[must_use]
 pub fn resolve_interval(config: &WorktreeReaperConfig) -> Duration {
-    std::env::var(WORKTREE_REAPER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WORKTREE_REAPER_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_WORKTREE_REAPER_INTERVAL_SECS),
@@ -704,12 +700,11 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     // from some remote ref. Local refs are shared across worktrees of the
     // same repo, so this is resolved against `repo_root` (the primary
     // checkout), not the worktree path itself.
-    let branch_reachable_fn = |n: u32| {
-        clean::branch_reachable_from_remotes(
-            repo_root,
-            &crate::worktree_ops::naming::branch_name(n),
-        )
+    let local_branch_reachable = |branch: &str| {
+        clean::branch_reachable_from_remotes(repo_root, &format!("refs/heads/{branch}"))
     };
+    let branch_reachable_fn =
+        |n: u32| local_branch_reachable(&crate::worktree_ops::naming::branch_name(n));
 
     let probes = clean::production_probes(
         &active_issues,
@@ -784,8 +779,7 @@ pub fn reap_worktrees_only(repo_root: &Path, config: &WorktreeReaperConfig) -> R
     // number, then checked for remote reachability against `repo_root` (same
     // shared-refs rationale as the issue-keyed probe).
     let pr_branch_reachable_fn = |worktree_path: &Path| {
-        clean::current_branch(worktree_path)
-            .is_some_and(|branch| clean::branch_reachable_from_remotes(repo_root, &branch))
+        clean::current_branch(worktree_path).is_some_and(|branch| local_branch_reachable(&branch))
     };
     let pr_probes =
         clean::production_pr_probes(&pr_status_by_number_fn, &pr_branch_reachable_fn, Utc::now());
@@ -864,6 +858,24 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // pressure-gated deep pass, which then sees the bytes it freed.
     let _ = crate::git_tmp_reclaim::run_for(repo_root);
 
+    // #14952: agent-created per-ticket scratch roots
+    // (`loom-<ticket>-<role>.<random>`) at the top of the worktree volume,
+    // `$HOME`, `~/.cache` and `$TMPDIR`. Fail-closed gates (closed ticket,
+    // dead watch-pid, no open fds, 24h idle, clean+published worktrees),
+    // own 30-minute cooldown shared with the eager tier's call.
+    let _ = crate::scratch_root_reaper::schedule(repo_root);
+
+    // #15968: the private-workspace seat walk on the reaper's own cadence.
+    // The eager tier-1 trigger fires only below the free-space floor, so
+    // with space free the seat volumes were never looked at, and by the
+    // first walk the disk was already in trouble. The same enable gate,
+    // host-wide cooldown and single-flight guard govern both paths, so still
+    // at most one walk per host per cooldown; scheduled, never awaited
+    // (#14777). A walk that reached no seat leaves its cause for the eager
+    // pass's alert (`seat_reclaim::last_walk_cause`) and moves nothing in
+    // any eager-reclaim ledger.
+    let _ = crate::tokens_pool::private_workspace::seat_reclaim::schedule_from_reaper(repo_root);
+
     // #5919: the primary checkout's OWN build artifacts — the one thing
     // neither pass above can reach, and the leak that took hosts to 1.9 GiB
     // free. Fires only under disk pressure, holds the machine build slot, and
@@ -904,6 +916,13 @@ pub fn reap_repo(repo_root: &Path, config: &WorktreeReaperConfig) -> ReapReport 
     // #8370: orphaned cargo target dirs under `.loom/targets/` and the known
     // improvised prefixes. Own per-repo cooldown, shared with the eager tier.
     let _ = crate::target_orphan_reclaim::run_for(repo_root);
+
+    // #16376: the per-host OpenCode session store grows without bound (10–21 GB
+    // on the crew hosts). Host-level like the passes above, own host-wide
+    // evaluation cooldown; the expensive step runs only in a moment no process
+    // holds the store, so a busy host pays a `/proc` walk per tick. See
+    // `crate::opencode_db_rotation`'s module docs.
+    crate::opencode_db_rotation::run_for(repo_root);
 
     report
 }
@@ -1121,14 +1140,11 @@ pub fn spawn_multi_worktree_reaper_task(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "worktree_reaper: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "worktree_reaper",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots.clone() {
                 // Orphaned *process* trees first (#5110): a runaway driver

@@ -123,16 +123,14 @@ simulate_loom_install() {
   # has no such path, so the uninstaller's marker branch was never exercised by
   # the simulator.
   if [[ -f "$DEFAULTS_DIR/.loom/CLAUDE.md" ]]; then
-    # Step 1: full guide -> .loom/CLAUDE.md. The real installer localizes
-    # link *targets* at write time (loom-daemon/src/init/templates.rs
-    # `localize_dotloom_doc_links`, issue #5975 / PR #6001) since the
-    # template is authored resolving from repo root but is installed one
-    # directory level deeper. Mirror that transform here too, or this
-    # simulator diverges from the real installer's output and produces a
-    # false "the installed .loom/CLAUDE.md has broken links" signal (#6321)
-    # for links that the real installer already rebases correctly.
-    sed -e 's/\](\.loom\//](/g' -e 's/\](\.github\//](..\/.github\//g' \
-      "$DEFAULTS_DIR/.loom/CLAUDE.md" > "$target/.loom/CLAUDE.md"
+    # Step 1: full guide -> .loom/CLAUDE.md, byte for byte. The template is
+    # authored in its installed form (link targets relative to `.loom/`, no
+    # placeholder, #16398) and the real installer writes it unchanged
+    # (loom-daemon/src/init/templates.rs `render_dotloom_guide`), so the
+    # simulator must too: a rewrite here would hide a root-relative link the
+    # real installer would ship as is (#6321's "broken links" signal is
+    # meant to fire on exactly that).
+    cp "$DEFAULTS_DIR/.loom/CLAUDE.md" "$target/.loom/CLAUDE.md"
 
     # Step 2: marker-wrapped pointer -> root CLAUDE.md (mirrors LOOM_ROOT_POINTER
     # wrapped by wrap_loom_content() in scaffolding.rs).
@@ -434,40 +432,54 @@ else
   fail ".claude/settings.json missing"
 fi
 
-# Test 12b: Hook commands use ${CLAUDE_PROJECT_DIR} prefix (issue #3265)
-# Hooks must use ${CLAUDE_PROJECT_DIR}/.loom/hooks/... so they resolve regardless
-# of the agent's current working directory. Bare-relative paths fail when the
-# session cwd has moved into a subdirectory.
-echo "Test 12b: Hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+# Test 12b: Hook commands are anchored to the project root (issue #3265)
+# Every command that names a Loom hook script must resolve regardless of the
+# agent's current working directory -- a bare-relative path fails when the
+# session cwd has moved into a subdirectory. Two Loom-authored shapes do that:
+#   (a) a bare `${CLAUDE_PROJECT_DIR}/.loom/hooks/<hook>` path (unquoted, or
+#       the double-quoted spelling #6544 emitted), which Claude Code expands to
+#       an absolute path at hook-invocation time;
+#   (b) the launcher form (#15741, `_phook_project_cmd` in
+#       scripts/install/provision-hooks.sh): a single-quoted `bash -c '...'`
+#       body that resolves the project root itself and ends in `exit 0`.
+# Collect by substring, not `endswith(<hook>)`: the launcher ends in `exit 0'`
+# and the quoted bare form in `"`, so that selector reported both as "not
+# found" (#15775).
+echo "Test 12b: Hook commands are anchored to the project root"
 SETTINGS_FILE="$INSTALL_REPO/.claude/settings.json"
 if [[ -f "$SETTINGS_FILE" ]] && command -v jq &> /dev/null; then
   HOOK_PREFIX_FAIL=0
   for hook_name in guard-destructive.sh guard-loom-workflow.sh skill-router.sh methodology-inject.sh; do
-    # Collect every command in the settings.json that ends with this hook script.
+    # Collect every command in the settings.json that names this hook script.
     matches=$(jq -r --arg name "$hook_name" \
-      '[.. | objects | select(.command? != null) | .command | select(endswith($name))][]' \
+      '[.. | objects | select(.command? != null) | .command | select(contains(".loom/hooks/" + $name))][]' \
       "$SETTINGS_FILE" 2>/dev/null)
     if [[ -z "$matches" ]]; then
-      fail "Hook command for $hook_name not found in settings.json"
+      fail "Hook command for $hook_name not found in settings.json (no command names .loom/hooks/$hook_name)"
       HOOK_PREFIX_FAIL=1
       continue
     fi
     while IFS= read -r cmd; do
       [[ -z "$cmd" ]] && continue
-      # The literal string '${CLAUDE_PROJECT_DIR}' must appear at the start
-      # (not the expanded value -- the JSON stores the placeholder verbatim
-      # and Claude Code expands it at hook-invocation time).
-      if [[ "$cmd" != '${CLAUDE_PROJECT_DIR}/.loom/hooks/'* ]]; then
-        fail "Hook command does not use \${CLAUDE_PROJECT_DIR} prefix: $cmd"
-        HOOK_PREFIX_FAIL=1
-      fi
+      # Shape (a) matches the literal string '${CLAUDE_PROJECT_DIR}' (not the
+      # expanded value -- the JSON stores the placeholder verbatim and Claude
+      # Code expands it at hook-invocation time).
+      # shellcheck disable=SC2016  # ${CLAUDE_PROJECT_DIR} is expanded by Claude Code, not bash
+      case "$cmd" in
+        '${CLAUDE_PROJECT_DIR}/.loom/hooks/'*|'"${CLAUDE_PROJECT_DIR}/.loom/hooks/'*) ;; # (a)
+        "bash -c '"*"exit 0'") ;;                                              # (b)
+        *)
+          fail "Hook command is not anchored to the project root (needs the \${CLAUDE_PROJECT_DIR}/.loom/hooks/ prefix or the #15741 launcher form): $cmd"
+          HOOK_PREFIX_FAIL=1
+          ;;
+      esac
     done <<< "$matches"
   done
   if [[ $HOOK_PREFIX_FAIL -eq 0 ]]; then
-    pass "All Loom hook commands use \${CLAUDE_PROJECT_DIR} prefix"
+    pass "All Loom hook commands are anchored to the project root (\${CLAUDE_PROJECT_DIR} prefix or #15741 launcher form)"
   fi
 else
-  fail "Cannot verify hook command prefixes (settings.json or jq missing)"
+  fail "Cannot verify hook command anchoring (settings.json or jq missing)"
 fi
 
 # Test 12c: No invalid Write(...) path rule in permissions.allow (issue #4072)
@@ -1194,7 +1206,7 @@ find_stale_files() {
   fi
   while IFS= read -r prev_file; do
     [[ -n "$prev_file" ]] || continue
-    # Mirror of the consumer-owned carve-out in install-loom.sh: .github/
+    # Mirror of the consumer-owned carve-out in install/stale-files.sh: .github/
     # is an allowlist of Loom-shipped files; anything else under .github/
     # is consumer-owned by default and never swept.
     case "$prev_file" in
@@ -1216,14 +1228,14 @@ find_stale_files() {
 }
 
 # Guard: the carve-out case statement above is a hand-maintained mirror of the
-# one in install-loom.sh. Fail loudly if the allowlist drifts.
+# one in install/stale-files.sh. Fail loudly if the allowlist drifts.
 assert_carveout_in_sync() {
   local expected=".github/labels.yml|.github/CONFIGURATION.md|.github/ISSUE_TEMPLATE/config.yml|.github/ISSUE_TEMPLATE/task.yml"
-  if grep -qF "$expected" "$SCRIPT_DIR/install-loom.sh" \
+  if grep -qF "$expected" "$SCRIPT_DIR/install/stale-files.sh" \
     && grep -qF "$expected" "$SCRIPT_DIR/uninstall-loom.sh"; then
-    pass "Carve-out allowlist present in install-loom.sh and uninstall-loom.sh"
+    pass "Carve-out allowlist present in install/stale-files.sh and uninstall-loom.sh"
   else
-    fail "Carve-out allowlist drifted between test mirror, install-loom.sh, and uninstall-loom.sh"
+    fail "Carve-out allowlist drifted between test mirror, install/stale-files.sh, and uninstall-loom.sh"
   fi
 }
 
@@ -2518,7 +2530,7 @@ echo ""
 version_scratch_build() {
   local dir="$1"
   local version="$2"
-  mkdir -p "$dir/scripts" "$dir/mcp-loom" "$dir/loom-daemon" "$dir/loom-api"
+  mkdir -p "$dir/scripts" "$dir/mcp-loom" "$dir/loom-daemon"
   cp "$LOOM_ROOT/scripts/version.sh" "$dir/scripts/version.sh"
   chmod +x "$dir/scripts/version.sh"
 
@@ -2539,9 +2551,8 @@ EOF
   # Root manifest: since #7780 members inherit [workspace.package] version, so
   # version.sh edits THIS file and the fixture must provide it (#7794-adjacent:
   # without it, version.sh's awk pass fails "can't open file .../Cargo.toml").
-  printf '[workspace]\nmembers = ["loom-daemon", "loom-api"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n' "$version" > "$dir/Cargo.toml"
+  printf '[workspace]\nmembers = ["loom-daemon"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n' "$version" > "$dir/Cargo.toml"
   printf '[package]\nname = "loom-daemon"\nversion.workspace = true\nedition.workspace = true\n' > "$dir/loom-daemon/Cargo.toml"
-  printf '[package]\nname = "loom-api"\nversion.workspace = true\nedition.workspace = true\n' > "$dir/loom-api/Cargo.toml"
 
   # No CLAUDE.md: since #8147 it is not a version-bearing file, so version.sh
   # neither reads nor rewrites it.
@@ -2551,12 +2562,6 @@ EOF
   cat > "$dir/Cargo.lock" <<EOF
 # This file is automatically @generated by Cargo.
 version = 3
-
-[[package]]
-name = "loom-api"
-version = "$version"
-dependencies = [
-]
 
 [[package]]
 name = "loom-daemon"
@@ -2650,7 +2655,7 @@ EOF
   FAIL_OUT=$(PATH="$FAIL_STUB_BIN:$PATH" "$FAIL_REPO/scripts/version.sh" bump patch 2>&1)
   FAIL_RC=$?
   set -e
-  if [[ $FAIL_RC -ne 0 ]] && echo "$FAIL_OUT" | grep -qi "cargo update loom-daemon loom-api' failed"; then
+  if [[ $FAIL_RC -ne 0 ]] && echo "$FAIL_OUT" | grep -qi "cargo update loom-daemon' failed"; then
     pass "'version.sh bump' surfaces the cargo update failure with a clear error and non-zero exit (#6536)"
   else
     fail "'version.sh bump' did not surface the cargo failure clearly: rc=$FAIL_RC out='$FAIL_OUT' (#6536)"
@@ -2670,8 +2675,8 @@ EOF
   mkdir -p "$OK_STUB_BIN"
   cat > "$OK_STUB_BIN/cargo" <<'EOF'
 #!/usr/bin/env bash
-# Stub cargo: simulates a real `cargo update loom-daemon loom-api` by
-# bumping the version field for those two packages in ./Cargo.lock.
+# Stub cargo: simulates a real `cargo update loom-daemon` by
+# bumping the version field for that package in ./Cargo.lock.
 set -euo pipefail
 if [[ "${1:-}" != "update" ]]; then
   echo "stub cargo: unrecognized invocation: $*" >&2
@@ -2679,7 +2684,7 @@ if [[ "${1:-}" != "update" ]]; then
 fi
 NEW_VERSION="${STUB_VERSION_SH_TARGET:?STUB_VERSION_SH_TARGET not set}"
 awk -v ver="$NEW_VERSION" '
-  /^name = "loom-api"$/ || /^name = "loom-daemon"$/ { print; getline; print "version = \"" ver "\""; next }
+  /^name = "loom-daemon"$/ { print; getline; print "version = \"" ver "\""; next }
   { print }
 ' Cargo.lock > Cargo.lock.tmp && mv Cargo.lock.tmp Cargo.lock
 EOF
@@ -3633,25 +3638,26 @@ if command -v jq >/dev/null 2>&1; then
     fail "fresh --quick: user-scope settings.json missing the /defaults/hooks/ marker"
   fi
   # Every wired project-level entry must resolve to a real executable script —
-  # a dangling command is not coverage.
+  # a dangling command is not coverage. Since #15741 an entry is a launcher
+  # command that NAMES its scripts (`.loom/hooks/hook-wiring.sh` plus the hook
+  # itself) rather than being a bare path, so every entry must name at least
+  # one, and every script named must be an executable copy (the extraction
+  # defaults/scripts/check-guards-installed.sh performs).
+  Q_FRESH_SETTINGS="$Q_FRESH/.claude/settings.json"
+  Q_PROJECT_CMDS='[(.hooks // {}) | to_entries[] | .value[]? | .hooks[]? | .command // ""
+                    | select(contains(".loom/hooks/")) | select(contains("defaults/hooks/") | not) ]'
+  Q_ENTRIES=$(jq "$Q_PROJECT_CMDS | length" "$Q_FRESH_SETTINGS" 2>/dev/null)
+  Q_NAMED=$(jq -r "$Q_PROJECT_CMDS | .[]" "$Q_FRESH_SETTINGS" 2>/dev/null | grep -c '\.loom/hooks/[A-Za-z0-9._-]*\.sh' || true)
   Q_DANGLING=0
-  while IFS= read -r _cmd; do
-    [[ -n "$_cmd" ]] || continue
-    # #6544: project-level entries are now quoted
-    # ("${CLAUDE_PROJECT_DIR}/...") to avoid word-splitting on a project path
-    # containing a space, so strip a matching pair of surrounding double
-    # quotes before the prefix strip below. `#`/`%` no-op when unmatched, so
-    # this handles both the quoted and legacy unquoted form.
-    _unquoted="${_cmd#\"}"; _unquoted="${_unquoted%\"}"
-    _rel="${_unquoted#\$\{CLAUDE_PROJECT_DIR\}/}"
+  while IFS= read -r _rel; do
+    [[ -n "$_rel" ]] || continue
     [[ -x "$Q_FRESH/$_rel" ]] || Q_DANGLING=$((Q_DANGLING + 1))
-  done < <(jq -r '[ (.hooks // {}) | to_entries[] | .value[]? | .hooks[]? | .command // ""
-                    | select(contains(".loom/hooks/")) | select(contains("defaults/hooks/") | not) ] | .[]' \
-                 "$Q_FRESH/.claude/settings.json" 2>/dev/null)
-  if [[ "$Q_DANGLING" -eq 0 ]]; then
-    pass "fresh --quick: every wired project-level entry points at an executable hook script"
+  done < <(jq -r "$Q_PROJECT_CMDS | .[]" "$Q_FRESH_SETTINGS" 2>/dev/null \
+             | grep -o '\.loom/hooks/[A-Za-z0-9._-]*\.sh' | sort -u || true)
+  if [[ "$Q_DANGLING" -eq 0 && "$Q_ENTRIES" -eq "$Q_NAMED" ]]; then
+    pass "fresh --quick: every wired project-level entry names only executable hook scripts"
   else
-    fail "fresh --quick: $Q_DANGLING wired entr(ies) point at a missing/non-executable script"
+    fail "fresh --quick: $Q_DANGLING named script(s) are missing/non-executable, $((Q_ENTRIES - Q_NAMED)) wired entr(ies) name none"
   fi
   echo ""
 
@@ -4037,6 +4043,151 @@ else
 fi
 echo ""
 
+# --- #16118: the install-time stamp shares the resync's remote normalizers ---
+# `loom_source_remote` is a TRACKED field that every host's install and resync
+# writes. resync-installed.sh normalizes the source clone's origin (#11680) and
+# canonicalizes a transferred one (#14222), but the install-time stamp wrote the
+# raw `git remote get-url origin`. A host installing from an SSH-cloned or
+# pre-transfer source therefore stamped `git@github.com:o/r.git` or a stale
+# owner into every consumer it installed, and the next host's resync flipped
+# it back -- a metadata-only commit per host per tick. The installer must go
+# through the SAME implementation as the resync, not a second copy, so feed
+# the real helper scratch clones carrying the offending origins and assert
+# the stamped value. Each case runs under the installers' own `set -euo
+# pipefail` (install.sh and install-loom.sh both set it): the helper must
+# return 0 there, never abort the install.
+echo "Test: the install-time loom_source_remote stamp is the canonical https form (#16118)"
+SOURCE_REMOTE_LIB="$LOOM_ROOT/defaults/scripts/lib/source-remote.sh"
+SOURCE_REMOTE_RESYNC_SRC='source "$(dirname "${BASH_SOURCE[0]}")/lib/source-remote.sh"'
+if [[ -f "$SOURCE_REMOTE_LIB" ]] && grep -qF 'source-remote.sh' "$LOOM_SOURCE_PATH_HELPER" \
+  && grep -qF "$SOURCE_REMOTE_RESYNC_SRC" "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$LOOM_SOURCE_PATH_HELPER"; then
+  pass "the installer and the resync both source defaults/scripts/lib/source-remote.sh, and neither keeps its own copy (#16118)"
+else
+  fail "normalize_source_remote is not shared through defaults/scripts/lib/source-remote.sh by both writers (#16118)"
+fi
+
+# make_remote_gh_stub <dir> <stdout> <exit>: a `gh` that records its argv and
+# answers, so the install-time canonical lookup is exercised without network.
+make_remote_gh_stub() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/gh.calls"\n[ -n "%s" ] && echo "%s"\nexit %s\n' \
+    "$1" "$2" "$2" "$3" > "$1/gh"
+  chmod +x "$1/gh"
+}
+
+# remote_stamp_case <name> <origin|""> [gh-bin-dir]: what the install-time
+# stamp records for a fresh clone whose origin is <origin> (none when empty).
+# The subshell mirrors the installers' output helpers -- `warning`, no `warn`
+# -- including that they write to STDOUT (install.sh:65), so only the shared
+# helper's own stderr redirect keeps the stale-origin notice out of the
+# captured stamp (run_stamp_case reads it separately).
+# Runs in a FRESH `bash -O inherit_errexit` under the writers' own
+# `set -euo pipefail`: that is the strictest environment a caller can be in, and
+# the one where a bare status-3 return from canonicalize_source_remote (#16127)
+# kills a `$(...)` assignment before metadata is written. A function in this
+# (non-strict) shell would mask exactly that.
+REMOTE_STAMP_RUNNER_16118="$TEST_DIR/remote-stamp-runner-16118.sh"
+cat > "$REMOTE_STAMP_RUNNER_16118" <<'RUNNER'
+set -euo pipefail
+clone="$1" origin="$2" ghdir="${3:-}" helper="$4"
+mkdir -p "$clone"
+git -C "$clone" init -q
+if [[ -n "$origin" ]]; then
+  git -C "$clone" remote add origin "$origin"
+fi
+if [[ -n "$ghdir" ]]; then
+  export PATH="$ghdir:$PATH"
+fi
+warning() { echo -e "WARN: $*"; }
+# shellcheck source=/dev/null
+source "$helper"
+stamp="$(loom_source_remote_url "$clone")"
+printf '%s' "$stamp"
+RUNNER
+remote_stamp_case() {
+  bash -O inherit_errexit "$REMOTE_STAMP_RUNNER_16118" \
+    "$TEST_DIR/remote-origin-$1" "$2" "${3:-}" "$LOOM_SOURCE_PATH_HELPER"
+}
+
+# run_stamp_case <name> <origin|""> [gh-bin-dir]: sets GOT16118 (the stamp),
+# RC16118 and ERR16118 (stderr, where the stale-origin notice goes).
+run_stamp_case() {
+  GOT16118="" RC16118=0 ERR16118=""
+  GOT16118="$(remote_stamp_case "$@" 2>"$TEST_DIR/remote-stamp.err")" || RC16118=$?
+  ERR16118="$(cat "$TEST_DIR/remote-stamp.err" 2>/dev/null || true)"
+}
+
+# A `gh` that always fails: exercises the fail-open path and keeps every
+# non-transfer case off the network.
+GH_FAIL_16118="$TEST_DIR/gh-fail-16118"
+make_remote_gh_stub "$GH_FAIL_16118" "" 1
+
+i=0
+while IFS='|' read -r IN WANT; do
+  i=$((i + 1))
+  run_stamp_case "form-$i" "$IN" "$GH_FAIL_16118"
+  if [[ "$RC16118" -ne 0 ]]; then
+    fail "(#16118) origin '$IN': loom_source_remote_url exited $RC16118 under set -euo pipefail"
+  elif [[ "$GOT16118" == "$WANT" && -z "$ERR16118" ]]; then
+    pass "(#16118) origin '$IN' stamps '$WANT' at install time"
+  else
+    fail "(#16118) origin '$IN' stamps '$GOT16118' at install time (want '$WANT'; stderr: $ERR16118)"
+  fi
+done <<'EOF'
+git@github.com:2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+git@github.com:2AMLogic/loom|https://github.com/2AMLogic/loom.git
+ssh://git@github.com/2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+ssh://git@gitea.example:2222/o/r|https://gitea.example/o/r.git
+ssh://git@[2001:db8::1]/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+ssh://git@[2001:db8::1]:2222/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+git@[2001:db8::1]:owner/repo.git|https://[2001:db8::1]/owner/repo.git
+https://x-access-token:SECRET@github.com/o/r.git|https://github.com/o/r.git
+/srv/local/loom|/srv/local/loom
+file:///srv/loom.git|file:///srv/loom.git
+|
+EOF
+
+# The stale-owner correction (#14222): a clone whose origin still names the
+# pre-transfer owner is stamped with the canonical one at install time, through
+# the same single lookup the resync makes.
+GH_MOVED_16118="$TEST_DIR/gh-moved-16118"
+make_remote_gh_stub "$GH_MOVED_16118" "NewOrg/loom" 0
+run_stamp_case moved "git@github.com:OldOrg/loom.git" "$GH_MOVED_16118"
+if [[ "$RC16118" -eq 0 && "$GOT16118" == "https://github.com/NewOrg/loom.git" ]]; then
+  pass "(#16118) a transferred origin is stamped with the canonical owner at install time (#14222 reused)"
+else
+  fail "(#16118) transferred origin stamps '$GOT16118' (rc=$RC16118; want https://github.com/NewOrg/loom.git)"
+fi
+if [[ "$(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)" == "api repos/OldOrg/loom --jq .full_name" ]]; then
+  pass "(#16118) the install-time stamp makes exactly one canonical remote lookup"
+else
+  fail "(#16118) unexpected gh calls at install time: $(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)"
+fi
+MOVED_CLONE_16118="$TEST_DIR/remote-origin-moved"
+if [[ "$(grep -c 'origin remote is stale' <<<"$ERR16118")" == 1 ]] \
+  && grep -qF "git -C \"$MOVED_CLONE_16118\" remote set-url origin https://github.com/NewOrg/loom.git" <<<"$ERR16118"; then
+  pass "(#16118) the install-time stale-origin warning names the clone to repoint, once"
+else
+  fail "(#16118) expected one stale-origin warning naming $MOVED_CLONE_16118; got: $ERR16118"
+fi
+# Normalization unavailable (shared lib missing): never stamp the raw origin,
+# which can carry HTTPS userinfo into the tracked metadata (#16118 review).
+NOLIB_HELPER_16118="$TEST_DIR/nolib-helper-16118/scripts/install/loom-source-path.sh"
+mkdir -p "${NOLIB_HELPER_16118%/*}"
+cp "$LOOM_SOURCE_PATH_HELPER" "$NOLIB_HELPER_16118"
+NOLIB_CLONE_16118="$TEST_DIR/remote-origin-nolib"
+create_temp_repo "$NOLIB_CLONE_16118"
+git -C "$NOLIB_CLONE_16118" remote add origin "https://fixture-user:fixture-secret@github.com/o/r.git"
+NOLIB_GOT_16118="$(bash -c 'source "$1"; loom_source_remote_url "$2"' _ "$NOLIB_HELPER_16118" "$NOLIB_CLONE_16118" 2>/dev/null || true)"
+if [[ -z "$NOLIB_GOT_16118" ]]; then
+  pass "(#16118) without the shared lib the install-time stamp is empty, not the raw origin"
+else
+  fail "(#16118) without the shared lib the install-time stamp is '$NOLIB_GOT_16118'"
+fi
+echo ""
+
 # Run the installers' actual metadata writers on fresh targets without running
 # dependency builds, host provisioning, or Full Install's forge workflow.
 echo "Test: Quick Install, Full Install and resync record the source compatibility floor (#14740)"
@@ -4096,6 +4247,68 @@ if command -v jq >/dev/null 2>&1; then
   git -C "$resync_target" commit -qm "Install before resync"
   (cd "$resync_target" && bash "$DEFAULTS_DIR/scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync.log" 2>&1)
 
+  # (#16118 review) A resync whose shared lib is missing must keep the recorded
+  # remote on a real update, not blank it.
+  nolib_scripts="$TEST_DIR/resync-nolib-scripts"
+  mkdir -p "$nolib_scripts"
+  cp -R "$DEFAULTS_DIR/scripts/lib" "$nolib_scripts/lib"
+  rm -f "$nolib_scripts/lib/source-remote.sh"
+  cp "$DEFAULTS_DIR/scripts/resync-installed.sh" "$nolib_scripts/"
+  nolib_target="$TEST_DIR/stamp-resync-nolib"
+  create_temp_repo "$nolib_target"
+  mkdir -p "$nolib_target/.loom"
+  jq '.loom_version = "0.0.1" | .loom_source_remote = "https://github.com/Kept/loom.git"' \
+    "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json"
+  printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+  git -C "$nolib_target" add -f .loom/install-metadata.json
+  git -C "$nolib_target" commit -qm "Install before resync"
+  (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib.log" 2>&1) || true
+  if jq -e --arg v "$stamp_version" '.loom_version == $v and .loom_source_remote == "https://github.com/Kept/loom.git"' \
+    "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+    pass "(#16118) resync without lib/source-remote.sh updates the stamp and keeps the recorded remote"
+  else
+    fail "(#16118) resync without lib/source-remote.sh changed the recorded remote: $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+  fi
+
+  # (#16118 review 3) The field must survive when its value sits on the line
+  # after its key, and when it holds a double quote (no sed line-scraping).
+  for nolib_case in multiline quoted; do
+    nolib_target="$TEST_DIR/stamp-resync-nolib-$nolib_case"
+    create_temp_repo "$nolib_target"
+    mkdir -p "$nolib_target/.loom"
+    if [[ "$nolib_case" == multiline ]]; then nolib_val='https://github.com/Kept/loom.git'; else nolib_val='/tmp/we"ird/loom'; fi
+    jq --arg r "$nolib_val" '.loom_version = "0.0.1" | .loom_source_remote = $r' \
+      "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json.tmp"
+    if [[ "$nolib_case" == multiline ]]; then
+      jq -r '.loom_source_remote' "$nolib_target/.loom/install-metadata.json.tmp" >/dev/null
+      # jq's pretty output already puts the value on the same line; force the next-line shape.
+      sed 's/"loom_source_remote": /"loom_source_remote":\n    /' "$nolib_target/.loom/install-metadata.json.tmp" > "$nolib_target/.loom/install-metadata.json"
+    else
+      cp "$nolib_target/.loom/install-metadata.json.tmp" "$nolib_target/.loom/install-metadata.json"
+    fi
+    rm -f "$nolib_target/.loom/install-metadata.json.tmp"
+    printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+    git -C "$nolib_target" add -f .loom/install-metadata.json
+    git -C "$nolib_target" commit -qm "Install before resync"
+    (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib-$nolib_case.log" 2>&1) || true
+    if jq -e --arg v "$stamp_version" --arg r "$nolib_val" '.loom_version == $v and .loom_source_remote == $r' \
+      "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+      pass "(#16118) resync without lib keeps loom_source_remote ($nolib_case)"
+    else
+      fail "(#16118) resync without lib changed loom_source_remote ($nolib_case): $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+    fi
+  done
+
+  # (#16118 review 3) Host-root HTTPS URLs with userinfo never reach the stamp.
+  for userinfo_url in 'https://user:s3cret@example.com' 'https://user:s3cret@example.com/'; do
+    got="$(bash -c 'source "$1"; normalize_source_remote "$2"' _ "$DEFAULTS_DIR/scripts/lib/source-remote.sh" "$userinfo_url")"
+    if [[ -z "$got" ]]; then
+      pass "(#16118) normalize_source_remote drops host-root userinfo URL ($userinfo_url)"
+    else
+      fail "(#16118) normalize_source_remote leaked userinfo for $userinfo_url: $got"
+    fi
+  done
+
   for target in "$quick_target" "$full_target" "$resync_target"; do
     if jq -e --arg floor "$stamp_floor" '$floor != "" and .requires_daemon == $floor' \
       "$target/.loom/install-metadata.json" >/dev/null; then
@@ -4124,6 +4337,222 @@ if command -v jq >/dev/null 2>&1; then
     fail "Quick Install stamped a floor for a pre-contract source (#14740)"
   fi
 fi
+echo ""
+
+# ==========================================================================
+# Same-version gate vs. held-back paths (#14460)
+# ==========================================================================
+# The resync lists under `held_back` the installed paths its local-divergence
+# protection withheld (#14434) and still advances `loom_version`. Run the
+# installer's own Check 1 -- the same-version gate -- against stamps that
+# differ only in that field. A held path means the stamp overstates the
+# install, so the gate must say so instead of offering a reinstall, which
+# would overwrite the local fix the resync just protected. It must still exit
+# 0 without writing anything, for both metadata readers: jq, and the grep/sed
+# fallback the installer uses when jq is absent.
+echo "Test: the same-version install gate reports held-back paths instead of reinstall options (#14460)"
+
+# The fallback run can see only the tools the gate's grep/sed reader uses.
+held_tools="$TEST_DIR/held-back-tools"
+mkdir "$held_tools"
+for tool in grep head sed; do
+  ln -s "$(command -v "$tool")" "$held_tools/$tool"
+done
+# The Node reader sees the same tools plus node, and no jq.
+held_node_tools="$TEST_DIR/held-back-node-tools"
+mkdir "$held_node_tools"
+for tool in grep head sed node; do
+  command -v "$tool" >/dev/null 2>&1 && ln -s "$(command -v "$tool")" "$held_node_tools/$tool"
+done
+
+# Stock Bash 3.2 cannot reliably source process-substituted slices.
+held_funcs="$TEST_DIR/held-back-funcs.sh"
+held_gate="$TEST_DIR/held-back-gate.sh"
+sed -n '/^held_back_[a-z_]*() {/,/^}/p;/^same_version_noop() {/,/^}/p' "$INSTALL_SCRIPT" > "$held_funcs"
+sed -n '/^  # Check 1: Is Loom already installed with the same version?$/,/^  # Check 2: /p' "$INSTALL_SCRIPT" > "$held_gate"
+if grep -q '^same_version_noop() {' "$held_funcs" && grep -q 'same_version_noop ' "$held_gate"; then
+  pass "the same-version gate and its helpers are cut from the production installer (#14460)"
+else
+  fail "could not cut the same-version gate and its helpers out of install-loom.sh (#14460)"
+fi
+
+# $1 = target repo, $2 = PATH the gate runs with. The gate's `exit 0` ends
+# this subshell; the last line is printed only if control fell through to
+# Check 2. The output helpers are `echo -e`, as the installer's own are.
+held_gate_run() (
+  set -euo pipefail
+  # The sourced gate reads these two.
+  export TARGET_PATH="$1" LOOM_VERSION="0.19.1315"
+  PATH="$2"
+  header() { :; }
+  info() { echo -e "info:$*"; }
+  warning() { echo -e "warn:$*"; }
+  # shellcheck source=/dev/null
+  source "$held_funcs"
+  # shellcheck source=/dev/null
+  source "$held_gate"
+  echo "gate fell through"
+)
+
+held_repo="$TEST_DIR/held-back-repo"
+create_temp_repo "$held_repo"
+held_hook="$held_repo/.loom/hooks/guard.sh"
+mkdir -p "$held_repo/.loom/hooks"
+printf '%s\n' '#!/usr/bin/env bash' '# the local fix the resync withheld' 'exit 0' > "$held_hook"
+held_stamp="$held_repo/.loom/install-metadata.json"
+held_stamp_before="$TEST_DIR/held-back-stamp.before"
+held_hook_before="$TEST_DIR/held-back-hook.before"
+
+held_readers="fallback"
+command -v node >/dev/null 2>&1 && held_readers="node $held_readers"
+command -v jq >/dev/null 2>&1 && held_readers="jq $held_readers"
+
+# Stamp $held_stamp with the given shape of the held_back field and set
+# held_paths to the paths a gate may list for it, one per line.
+held_stamp_write() {
+  local version="0.19.1315" field
+  held_paths=""
+  case "$1" in
+    absent)     field="" ;;
+    empty)      field=',\n  "held_back": []' ;;
+    held)       field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "scripts/path with spaces.sh"\n  ]'
+                held_paths=$'hooks/guard.sh\nscripts/path with spaces.sh' ;;
+    string)     field=',\n  "held_back": "oops"' ;;
+    null)       field=',\n  "held_back": null' ;;
+    object)     field=',\n  "held_back": {}' ;;
+    non-string) field=',\n  "held_back": [\n    "hooks/guard.sh",\n    5\n  ]' ;;
+    unclosed)   field=',\n  "held_back": [\n    "hooks/guard.sh"' ;;
+    unicode)    field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "docs/caf\\u00e9.md"\n  ]'
+                held_paths=$'hooks/guard.sh\ndocs/café.md' ;;
+    quote)      field=',\n  "held_back": [\n    "scripts/a\\"b.sh"\n  ]'
+                held_paths=$'scripts/a"b.sh' ;;
+    backslash)  field=',\n  "held_back": [\n    "docs/a\\\\b.sh"\n  ]'
+                held_paths=$'docs/a\\b.sh' ;;
+    linebreak)  field=',\n  "held_back": [\n    "hooks/guard.sh",\n    "a\\nb"\n  ]' ;;
+    trailing)   field=',\n  "held_back": [\n    "hooks/guard.sh",\n  ]' ;;
+    split-key)  # valid JSON, key and colon on separate lines
+                field=',\n  "held_back"\n  : [\n    "hooks/guard.sh"\n  ]'
+                held_paths=$'hooks/guard.sh' ;;
+    esc-key)    field=',\n  "held\\u005fback": [\n    "hooks/guard.sh"\n  ]'
+                held_paths=$'hooks/guard.sh' ;;
+    nested)     # a held list only inside a history object: top level holds nothing
+                field=',\n  "history": {\n    "held_back": [\n      "hooks/old.sh"\n    ]\n  }' ;;
+    junk)       field=',\n  "held_back": []oops' ;;
+    rawnl)      field=',\n  "held_back": [\n    "a\nb"\n  ]' ;;
+    nul)        field=',\n  "held_back": [\n    "hooks/a\\u0000b.sh"\n  ]' ;;
+    upgrade)    version="0.19.1300"
+                field=',\n  "held_back": [\n    "hooks/guard.sh"\n  ]' ;;
+  esac
+  printf '{\n  "loom_version": "%s"%b\n}\n' "$version" "$field" > "$held_stamp"
+}
+
+# shape:expected-from-jq:expected-from-node:expected-from-the-grep-fallback.
+#   plain      the no-op with its reinstall options, and no resync
+#   held       the paths plus the dry run, never a reinstall
+#   unverified "Could not verify" plus the dry run, no path, no reinstall
+#   upgrade    a different version: on to Check 2
+# A stamp jq cannot parse that still names this version is unverified, not a
+# missing stamp. jq and Node decode an escape and list the path it names
+# (python's json.dump writes non-ASCII as \uXXXX). What the grep fallback
+# cannot read exactly is unverified there, never a guess; so is a path holding
+# a line break or NUL, which Bash cannot print as it is.
+held_cases="absent:plain:plain:plain empty:plain:plain:plain held:held:held:held"
+held_cases="$held_cases string:unverified:unverified:unverified null:unverified:unverified:unverified"
+held_cases="$held_cases object:unverified:unverified:unverified non-string:unverified:unverified:unverified"
+held_cases="$held_cases unclosed:unverified:unverified:unverified"
+held_cases="$held_cases unicode:held:held:unverified quote:held:held:unverified"
+held_cases="$held_cases backslash:held:held:unverified linebreak:unverified:unverified:unverified"
+held_cases="$held_cases trailing:unverified:unverified:unverified upgrade:upgrade:upgrade:upgrade"
+held_cases="$held_cases split-key:held:held:unverified esc-key:held:held:unverified"
+held_cases="$held_cases nested:plain:plain:unverified junk:unverified:unverified:unverified"
+held_cases="$held_cases rawnl:unverified:unverified:unverified nul:unverified:unverified:unverified"
+
+for held_case in $held_cases; do
+  held_shape="${held_case%%:*}"
+  held_rest="${held_case#*:}"
+  held_want_jq="${held_rest%%:*}"
+  held_rest="${held_rest#*:}"
+  held_want_node="${held_rest%%:*}"
+  held_want_fallback="${held_rest##*:}"
+  held_stamp_write "$held_shape"
+  cp "$held_stamp" "$held_stamp_before"
+  cp "$held_hook" "$held_hook_before"
+
+  for held_reader in $held_readers; do
+    held_path="$held_tools"
+    held_want="$held_want_fallback"
+    if [[ "$held_reader" == "jq" ]]; then
+      held_path="$PATH"
+      held_want="$held_want_jq"
+    elif [[ "$held_reader" == "node" ]]; then
+      held_path="$held_node_tools"
+      held_want="$held_want_node"
+    fi
+    held_rc=0
+    held_out="$(held_gate_run "$held_repo" "$held_path" 2>&1)" || held_rc=$?
+
+    held_problems=""
+    [[ "$held_rc" -eq 0 ]] || held_problems+=" exit=$held_rc"
+    cmp -s "$held_stamp" "$held_stamp_before" || held_problems+=" rewrote-the-stamp"
+    cmp -s "$held_hook" "$held_hook_before" || held_problems+=" rewrote-the-local-hook"
+    if [[ "$held_want" == "upgrade" ]]; then
+      if ! grep -q '^gate fell through$' <<< "$held_out"; then
+        held_problems+=" stopped-the-fall-through-to-Check-2"
+      fi
+    else
+      if ! grep -q 'is already installed in this repository' <<< "$held_out"; then
+        held_problems+=" lost-the-no-op"
+      fi
+      if grep -q '^gate fell through$' <<< "$held_out"; then
+        held_problems+=" fell-through-to-Check-2"
+      fi
+    fi
+    case "$held_want" in
+      plain)
+        if ! grep -qF -- 'Use --force to reinstall in place' <<< "$held_out"; then
+          held_problems+=" dropped-the-reinstall-options"
+        fi
+        if grep -q 'resync' <<< "$held_out"; then
+          held_problems+=" mentions-a-resync"
+        fi
+        ;;
+      held|unverified)
+        if grep -Eq -- '--force|--confirm-reinstall|reinstall' <<< "$held_out"; then
+          held_problems+=" suggests-a-reinstall"
+        fi
+        if ! grep -qF -- './.loom/scripts/resync-installed.sh --dry-run' <<< "$held_out"; then
+          held_problems+=" missing-the-dry-run-command"
+        fi
+        if [[ "$held_want" == "held" ]]; then
+          while IFS= read -r held_p; do
+            if ! grep -qFx -- "info:  $held_p" <<< "$held_out"; then
+              held_problems+=" missing-path[$held_p]"
+            fi
+          done <<< "$held_paths"
+        else
+          if ! grep -q 'Could not verify' <<< "$held_out"; then
+            held_problems+=" missing-the-unverified-status"
+          fi
+          # Only a listed path is indented after the `info:` prefix.
+          if grep -q '^info:  ' <<< "$held_out"; then
+            held_problems+=" invented-a-held-path"
+          fi
+        fi
+        ;;
+    esac
+    case "$held_want" in
+      plain)     held_says="keeps the plain no-op and its reinstall options" ;;
+      held)      held_says="lists the held paths and the resync dry run, never a reinstall" ;;
+      unverified) held_says="reports the status as unverified, naming no path and no reinstall" ;;
+      upgrade)   held_says="lets the upgrade through to Check 2" ;;
+    esac
+    if [[ -z "$held_problems" ]]; then
+      pass "$held_reader reader, held_back=$held_shape: $held_says; exit 0, stamp and local hook byte-identical (#14460)"
+    else
+      fail "$held_reader reader, held_back=$held_shape wanted [$held_says]:$held_problems -- gate said: $(tr '\n' '|' <<< "$held_out") (#14460)"
+    fi
+  done
+done
 echo ""
 
 # ==========================================================================

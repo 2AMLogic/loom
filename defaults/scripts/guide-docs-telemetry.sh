@@ -17,7 +17,7 @@
 # one category. It does NOT plug into the Rust `loom-daemon` observability
 # pipeline (loom-daemon/src/observability/, the Cloudflare-backed
 # `sweep.*`/`tokens.snapshot` schema in .loom/docs/telemetry-schema.md) --
-# Guide runs as a role PROMPT (defaults/.claude/commands/loom/guide.md)
+# Guide runs as a role PROMPT (defaults/.claude/commands/loom/guide-documents.md)
 # executed as a sequence of Bash tool calls, not as a tracked `SweepRegistry`
 # sweep, so it has no natural attachment point to that pipeline without a much
 # larger daemon change. Instead this writes a local, append-only JSONL log

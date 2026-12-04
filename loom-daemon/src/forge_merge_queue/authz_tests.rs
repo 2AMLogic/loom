@@ -686,7 +686,7 @@ mod status_command_route {
     fn failing_command_refuses_the_gate_before_any_grant() {
         let (f, s, r) = (FakeForge::new(), MemoryGrantStore::default(), Route::new(1));
         let e = handoff_via(&f, &s, &r.forge).unwrap_err();
-        assert!(matches!(e, HandoffError::WriterCannotPostStatuses(_)), "{e:?}");
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
         assert_eq!(s.get(PR).unwrap(), None, "no grant written");
         assert!(f.queued.borrow().is_none(), "nothing enqueued");
     }
@@ -936,8 +936,8 @@ mod status_command_route {
         )
         .unwrap();
         let e = handoff_via(&f, &s, &forge).unwrap_err();
-        let HandoffError::WriterCannotPostStatuses(why) = &e else {
-            panic!("expected a writer-status refusal, got {e:?}")
+        let HandoffError::BrokerUnavailable(why) = &e else {
+            panic!("expected a typed broker-unavailable refusal, got {e:?}")
         };
         assert!(why.contains("cannot authorize"), "{why}");
         assert_eq!(s.get(PR).unwrap(), None, "no grant written");
@@ -957,7 +957,7 @@ mod status_command_route {
     fn a_refused_registered_broker_stops_before_any_grant_from_an_isolated_root() {
         let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(1));
         let e = handoff_via(&f, &s, &t.forge()).unwrap_err();
-        assert!(matches!(e, HandoffError::WriterCannotPostStatuses(_)), "{e:?}");
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
         assert_eq!(s.get(PR).unwrap(), None, "no grant written");
         assert!(f.queued.borrow().is_none(), "nothing enqueued");
         assert!(f.head_status.borrow().is_empty(), "no status posted");
@@ -984,7 +984,7 @@ mod status_command_route {
         .unwrap();
         assert!(forge.can_post_statuses().is_err());
         let e = handoff_via(&f, &s, &forge).unwrap_err();
-        assert!(matches!(e, HandoffError::WriterCannotPostStatuses(_)), "{e:?}");
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
         assert_eq!(s.get(PR).unwrap(), None, "no grant written");
         assert!(f.queued.borrow().is_none(), "nothing enqueued");
     }
