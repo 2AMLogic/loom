@@ -181,9 +181,15 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
         .position(|c| c.item.pr == Some(60))
         .unwrap();
     let champion = excluded.pool.remove(pos).item;
-    let mut tick = |w: &super::super::item_draw::Weighing| {
+    use crate::types::QueueDisposition;
+    let mut tick = |w: &super::super::item_draw::Weighing,
+                    draw: Option<(QueueDisposition, Option<&str>)>| {
         let mut messages = Vec::new();
-        driver.note_champion_gate(repo, now, &gathered, &windows, w, |pr, line| {
+        let mut gates = ChampionGates::from_weighing(now, &gathered, &windows, w);
+        if let Some((disposition, detail)) = draw {
+            gates.finish_draw(60, disposition, detail);
+        }
+        driver.note_champion_gate(repo, gates, |pr, line| {
             if pr == 60 {
                 messages.push(line.to_owned());
             }
@@ -203,7 +209,7 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
             exclusion: reason,
             gate_until: (reason == Exclusion::CoolingDown).then_some(until),
         });
-        let lines = tick(&excluded);
+        let lines = tick(&excluded, None);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("not drawn at head bbbbbbb"));
         assert!(lines[0].contains(if reason == Exclusion::CoolingDown {
@@ -211,11 +217,15 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
         } else {
             "queue_membership_unknown"
         }));
-        assert!(tick(&excluded).is_empty());
+        assert!(tick(&excluded, None).is_empty());
         excluded.excluded_items.pop();
     }
-    assert!(tick(&pool)[0].contains("eligible at head bbbbbbb"));
-    assert!(tick(&pool).is_empty());
+    let deferred = Some((QueueDisposition::DeferredCapacity, Some("writer_rate_limited")));
+    assert!(tick(&pool, deferred)[0].contains("deferred at head bbbbbbb: writer_rate_limited"));
+    assert!(tick(&pool, deferred).is_empty());
+    let ran = Some((QueueDisposition::Dispatched, None));
+    assert!(tick(&pool, ran)[0].contains("dispatched at head bbbbbbb"));
+    assert!(tick(&pool, ran).is_empty());
     let mut red = pool;
     shape_pool(
         &mut red,
@@ -225,8 +235,8 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
             ..fresh()
         },
     );
-    assert!(tick(&red)[0].contains("red_main_only"));
-    assert!(tick(&red).is_empty());
+    assert!(tick(&red, None)[0].contains("red_main_only"));
+    assert!(tick(&red, None).is_empty());
 }
 
 /// #13367: a direct-mode repo keeps its configured merge limit, whatever its
