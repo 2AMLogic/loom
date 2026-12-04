@@ -303,6 +303,42 @@ assert_ask_env "#600: a stash drop after a DISGUISED cd into the main checkout s
 assert_ask_env "#600: force push after a runtime-expanded cd asks (force-op:unknown-cwd)" \
     "$PEER_PIN" 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
 
+echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
+# A cd command own redirections open in the directory it STARTS in, so they are
+# judged against the incoming cwd and the NEXT command against the new one.
+for _sp in "c''d" 'c\d' 'cd'; do
+    assert_deny_env "#600: '$_sp <dir> > rel' from the main checkout writes rel in the MAIN checkout, denies" \
+        "$PEER_PIN" "$_sp $PEER_WT1 > rel.txt" "$PEER_REPO"
+    assert_allow_env "#600: '$_sp /tmp > rel' from the own worktree writes rel in the own worktree, allows" \
+        "$PEER_PIN" "$_sp /tmp > rel.txt" "$PEER_WT1"
+    assert_allow_env "#600: '$_sp <own wt> > rel && echo x > rel2' -- redirection judged in the incoming cwd, next command in the new cwd" \
+        "$PEER_PIN" "$_sp $PEER_WT1 > rel.txt && echo x > rel2.txt" "$PEER_WT1"
+    assert_deny_env "#600: '$_sp /tmp > rel' then a relative write from the main checkout: the cd redirection denies" \
+        "$PEER_PIN" "$_sp /tmp > rel.txt && echo x > rel2.txt" "$PEER_REPO"
+    assert_deny_env "#600: '$_sp <main> > /tmp/f && echo x > rel' -- the redirection is fine, the NEXT command lands in the main checkout" \
+        "$PEER_PIN" "$_sp $PEER_REPO > /tmp/loom-16442-f.txt && echo x > rel.txt" "$PEER_WT1"
+done
+# A newline INSIDE a quoted argument is data, not a command boundary: the
+# continuation line is not a command word and must not turn the cwd unknown.
+assert_allow_env "#600: single-quoted multi-line printf argument, then a relative write, allows" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; printf ok > notes.txt" "$PEER_WT1"
+assert_allow_env "#600: double-quoted multi-line printf argument, then a relative write, allows" \
+    "$PEER_PIN" "printf '%s' \"hello
+world\"; printf ok > notes.txt" "$PEER_WT1"
+assert_deny_reason_matches_env "#600: a real runtime-expanded cd AFTER a quoted newline is still unknown" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; c\$()d /tmp; printf ok > notes.txt" 'repo#600' "$PEER_WT1"
+assert_deny_env "#600: a real disguised cd into the main checkout AFTER a quoted newline is still tracked" \
+    "$PEER_PIN" "printf '%s' 'hello
+world'; c''d $PEER_REPO; printf ok > notes.txt" "$PEER_WT1"
+assert_ask_env "#600: a stash drop after a quoted newline still asks" \
+    "$PEER_PIN" "echo 'a
+b'; git stash drop" "$PEER_WT1"
+assert_ask_env "#600: force push after a quoted newline still asks" \
+    "$PEER_PIN" "echo 'a
+b'; git push --force origin HEAD" "$PEER_WT1"
+
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true
 rm -rf "$PEER_EXT_BASE" "$PEER_REPO"

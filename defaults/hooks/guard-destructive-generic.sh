@@ -3584,6 +3584,30 @@ function unmask_ws(s) {
     gsub(sprintf("%c", 3), "\t", s)
     return s
 }
+# nl_cont_flags(buf, flags) -- for a buffer about to be split on "\n", set
+# flags[k] = 1 when segment k BEGINS inside a quoted span, i.e. the newline
+# before it is data of a multi-line quoted argument, not a command boundary
+# (repo#600 review). Such a segment is the tail of an argument; its first word
+# is not a command word and must never be classified as one. Probe: every
+# newline becomes a space and the buffer is run through mask_ws(), which masks
+# a space ONLY inside a quoted span (1:1 in bytes), so the masked byte at a
+# newline position says whether that newline is quoted -- one quote model, the
+# one the callers already mask with, never a second parser.
+function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
+    split("", flags)
+    if (index(buf, "\n") == 0) return
+    if (index(buf, sprintf("%c", 39)) == 0 && index(buf, sprintf("%c", 34)) == 0) return
+    STX = sprintf("%c", 2)
+    probe = buf
+    gsub(/\n/, " ", probe)
+    wnl = mask_ws(probe)
+    n = split(buf, B, "")
+    split(wnl, W, "")
+    k = 1
+    for (i = 1; i <= n; i++) {
+        if (B[i] == "\n") { k++; flags[k] = (W[i] == STX) }
+    }
+}
 '
 
 # =============================================================================
@@ -5191,7 +5215,7 @@ function mask_comment(s,   out, n, i, c, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -5469,6 +5493,7 @@ parse_force_ops() {
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
+        nl_cont_flags($0, contseg)   # segment begins inside a quoted span (repo#600)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
@@ -5614,7 +5639,7 @@ parse_force_ops() {
             # a word this scan cannot resolve (c$()d, ${C:-c}d, a cd behind a
             # group or conditional) makes the cwd UNKNOWN, which the caller
             # turns into an ask instead of judging a stale cwd.
-            cdk = cd_seg_class(seg)
+            cdk = contseg[i] ? "" : cd_seg_class(seg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -5771,6 +5796,7 @@ resolve_stash_cwd() {
     {
         $0 = qsplit($0)   # quote-aware segmentation (#3755)
         n = split($0, segs, "\n")
+        nl_cont_flags($0, contseg)   # segment begins inside a quoted span (repo#600)
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
@@ -5807,7 +5833,7 @@ resolve_stash_cwd() {
             # --git-dir is prefixed with the sentinel, which the caller
             # detects. wseg (whitespace in quotes masked) is passed so a
             # quoted cd argument with a space stays ONE word (#6552).
-            cdk = cd_seg_class(wseg)
+            cdk = contseg[i] ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
@@ -10950,6 +10976,46 @@ _extract_write_targets_scan() {
     # when it lands in the main checkout). Fail-closed by construction: this
     # function can only ever REPLACE a token with a value it actually proved,
     # never make one disappear.
+# emit_redirs(cwd) -- print one write target per REAL output redirection of
+# the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
+# `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
+# command own redirections in the directory it STARTS in, so `cd d > f` writes
+# `f` in the incoming cwd, before the cd takes effect (repo#600 review).
+function emit_redirs(cwd,   j, k, mt, op, closed) {
+    for (j = 1; j <= m; j++) {
+        mt = mtoks[j]
+        if (mt == "") continue
+        if (mt ~ /^[0-9]*>>?$/) {
+            # Bare operator token. Dup-to-fd (`> &1`) is recognized by
+            # the NEXT token starting with `&` and excluded.
+            if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
+                print cwd SEP resolve_var_q(toks[j+1])
+            }
+            continue
+        }
+        if (mt ~ /^[0-9]*>>?\(tee$/) {
+            # Output process substitution into tee (`>(tee F ...)`,
+            # #13814): not a file named `(tee`, but its operands ARE
+            # write targets, so emit them to keep nested writes judged.
+            for (k = j + 1; k <= m; k++) {
+                if (toks[k] == "") continue
+                op = toks[k]
+                closed = (op ~ /\)$/)
+                sub(/\)+$/, "", op)
+                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+                if (closed) break
+            }
+            continue
+        }
+        if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
+            # Attached form (`>file`, `2>file`, `>>file`). `>(` is
+            # process substitution, not an attached target (#13814).
+            op = toks[j]
+            sub(/^[0-9]*>>?/, "", op)
+            if (op != "") print cwd SEP resolve_var_q(op)
+        }
+    }
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -11031,6 +11097,7 @@ _extract_write_targets_scan() {
         wbuf = mask_ws($0)
         gbuf = mask_gt(wbuf)
         n = split($0, segs, "\n")
+        nl_cont_flags($0, contseg)   # segment begins inside a quoted span (repo#600)
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
@@ -11091,7 +11158,7 @@ _extract_write_targets_scan() {
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
-            cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cdk = contseg[i] ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
@@ -11173,6 +11240,7 @@ _extract_write_targets_scan() {
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+                emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
@@ -11606,39 +11674,7 @@ _extract_write_targets_scan() {
             # can never match as an operator; the actual target text is still
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed.
-            for (j = 1; j <= m; j++) {
-                mt = mtoks[j]
-                if (mt == "") continue
-                if (mt ~ /^[0-9]*>>?$/) {
-                    # Bare operator token. Dup-to-fd (`> &1`) is recognized by
-                    # the NEXT token starting with `&` and excluded.
-                    if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                        print curcwd SEP resolve_var_q(toks[j+1])
-                    }
-                    continue
-                }
-                if (mt ~ /^[0-9]*>>?\(tee$/) {
-                    # Output process substitution into tee (`>(tee F ...)`,
-                    # #13814): not a file named `(tee`, but its operands ARE
-                    # write targets, so emit them to keep nested writes judged.
-                    for (k = j + 1; k <= m; k++) {
-                        if (toks[k] == "") continue
-                        op = toks[k]
-                        closed = (op ~ /\)$/)
-                        sub(/\)+$/, "", op)
-                        if (op != "" && op !~ /^-/) print curcwd SEP resolve_var_q(op)
-                        if (closed) break
-                    }
-                    continue
-                }
-                if (mt ~ /^[0-9]*>>?[^ \t&(>]/) {
-                    # Attached form (`>file`, `2>file`, `>>file`). `>(` is
-                    # process substitution, not an attached target (#13814).
-                    op = toks[j]
-                    sub(/^[0-9]*>>?/, "", op)
-                    if (op != "") print curcwd SEP resolve_var_q(op)
-                }
-            }
+            emit_redirs(curcwd)
         }
     }'
 }
