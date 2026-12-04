@@ -3019,7 +3019,7 @@ migration_source_complete() {
 # it is and still resolves (the legacy path is the second lookup), so this
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
-    local dir legacy name target rel settings root registration mode inventory tracked ignore_rc installed=""
+    local dir legacy name target rel settings root registration mode inventory tracked ignore_rc installed="" split_reason alias_link link sub
     local -a reference_roots=("$WRITE_ROOT")
     if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
         reference_roots+=("$REPO_ROOT")
@@ -3047,6 +3047,13 @@ migrate_repo_owned_to_project() {
             note "  skipped   .loom/$dir migration (source inventory for defaults/$dir is incomplete)"
             continue
         fi
+        split_reason=""
+        while IFS= read -r -d '' sub; do
+            sub="${sub##*/}"
+            [[ -d "$DEFAULTS_DIR/$dir/$sub" ]] && continue
+            split_reason="repo-owned subdirectory .loom/$dir/$sub may hold relative helpers"
+            break
+        done < <(find "$legacy" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
         while IFS= read -r -d '' name; do
             name="${name##*/}"
             [[ -f "$DEFAULTS_DIR/$dir/$name" ]] && continue
@@ -3093,6 +3100,21 @@ migrate_repo_owned_to_project() {
                     done < <(find -L "$root/.claude/commands" -type f -name '*.md' -print0 2>/dev/null)
                 fi
             done
+            # A repo-owned subdirectory (a hook's lib/) or a symlink alias in
+            # the legacy directory resolves relative to it; moving the file
+            # would split that layout, so keep it where it works.
+            if [[ -n "$split_reason" ]]; then
+                note "  skipped   $rel ($split_reason — left in place)"
+                continue
+            fi
+            alias_link=""
+            while IFS= read -r -d '' link; do
+                if [[ "$link" -ef "$legacy/$name" ]]; then alias_link="${link##*/}"; break; fi
+            done < <(find "$legacy" -maxdepth 1 -type l -print0 2>/dev/null)
+            if [[ -n "$alias_link" ]]; then
+                note "  skipped   $rel (symlink .loom/$dir/$alias_link points at it — left in place)"
+                continue
+            fi
             if [[ ! -e "$target" && ! -L "$target" ]]; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
                     printf '%b\n' "  ${BOLD}would move${NC}    $rel ${YELLOW}-> .loom-project/$dir/$name${NC}"

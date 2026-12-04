@@ -435,6 +435,35 @@ else
     fail "the ordinary role move was only partially staged"
 fi
 
+echo "Test group 14: a hook with repo-owned helpers and a role alias are not split"
+REPO="$(make_fixture)"
+mkdir -p "$REPO/.loom/hooks/lib"
+printf '#!/bin/bash\nsource "$(dirname "$0")/lib/setup.sh"\n' > "$REPO/.loom/hooks/post-worktree.sh"
+printf 'echo workspace-ready\n' > "$REPO/.loom/hooks/lib/setup.sh"
+chmod +x "$REPO/.loom/hooks/post-worktree.sh"
+printf 'team prompt\n' > "$REPO/.loom/roles/team.md"
+ln -s team.md "$REPO/.loom/roles/qa.md"
+before="$(bash "$REPO/.loom/hooks/post-worktree.sh" 2>&1)"
+for pass in 1 2; do
+    OUT="$(run_resync "$REPO")"
+    after="$(bash "$REPO/.loom/hooks/post-worktree.sh" 2>&1)"
+    if [[ "$before" == workspace-ready && "$after" == "$before" && ! -e "$REPO/.loom-project/hooks/post-worktree.sh" ]]; then
+        pass "run $pass: the hook still runs with its helper"
+    else
+        fail "run $pass: the hook broke (before=$before after=$after)"
+    fi
+    if [[ "$(cat "$REPO/.loom/roles/qa.md" 2>/dev/null)" == "team prompt" && ! -e "$REPO/.loom-project/roles/team.md" ]]; then
+        pass "run $pass: the role alias still opens its prompt"
+    else
+        fail "run $pass: the role alias dangles"
+    fi
+done
+if [[ "$OUT" == *"subdirectory .loom/hooks/lib"* && "$OUT" == *"symlink .loom/roles/qa.md points at it"* ]]; then
+    pass "resync names both kept files and why"
+else
+    fail "resync did not report the layout holds: $OUT"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

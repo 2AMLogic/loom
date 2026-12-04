@@ -362,6 +362,11 @@ fn migrate_repo_owned_files(
                     .migration_kept
                     .push(format!("{entry}: Git ignores the destination"));
             }
+            Migrated::KeptLayout => {
+                report.migration_kept.push(format!(
+                    "{entry}: a repo-owned subdirectory or symlink alias resolves relative to it"
+                ));
+            }
             Migrated::KeptRegistered => {
                 report
                     .migration_kept

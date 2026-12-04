@@ -74,6 +74,9 @@ pub(crate) enum Migrated {
     KeptRegistered,
     /// Git would omit the replacement for a tracked source.
     KeptIgnoredDestination,
+    /// Moving it would split a layout that resolves relative to the legacy
+    /// directory: a repo-owned subdirectory of helpers, or a symlink alias.
+    KeptLayout,
 }
 
 /// One migrated file: the repo-relative `from` and `to` paths and the outcome.
@@ -145,6 +148,19 @@ pub(crate) fn migrate_repo_owned_to_project(
             .filter(|name| !super::is_transient_artifact(name))
             .collect();
         files.sort();
+        let has_repo_subdir = fs::read_dir(&legacy_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?
+            .flatten()
+            .any(|entry| {
+                entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && !defaults.join(dir).join(entry.file_name()).is_dir()
+            });
+        let alias_targets: HashSet<PathBuf> = fs::read_dir(&legacy_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", legacy_dir.display()))?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_symlink()))
+            .filter_map(|entry| entry.path().canonicalize().ok())
+            .collect();
 
         for name in files {
             if defaults.join(dir).join(&name).is_file() {
@@ -168,6 +184,14 @@ pub(crate) fn migrate_repo_owned_to_project(
                             .is_ok_and(|path| command_targets.contains(&path)) =>
                 {
                     Some(Migrated::KeptRegistered)
+                }
+                Ownership::Unknown
+                    if has_repo_subdir
+                        || from
+                            .canonicalize()
+                            .is_ok_and(|path| alias_targets.contains(&path)) =>
+                {
+                    Some(Migrated::KeptLayout)
                 }
                 Ownership::Unknown if tracked_move_is_ignored(workspace, &from_rel, &to_rel)? => {
                     Some(Migrated::KeptIgnoredDestination)
@@ -571,6 +595,7 @@ mod tests {
         put(&ws.join(".loom/roles/builder.md"), "old shipped role");
         put(&ws.join(".loom/roles/my-role.md"), "custom role");
         put(&ws.join(".loom/roles/my-role.json"), r#"{"suggestedModel":"opus"}"#);
+        fs::create_dir_all(defaults.join("hooks/tests")).unwrap();
         fs::create_dir_all(ws.join(".loom/hooks/tests")).unwrap();
         put(&ws.join(".loom/hooks/tests/keep.sh"), "shipped test tree is a directory");
 
@@ -745,6 +770,26 @@ mod tests {
         assert_eq!(body(&ws.join(".loom/hooks/post-worktree.sh")), "hook");
         assert_eq!(body(&ws.join(".loom/roles/team.md")), "prompt");
         assert!(!ws.join(".loom-project/hooks/post-worktree.sh").exists());
+    }
+
+    #[test]
+    fn migration_keeps_hooks_with_repo_helpers_and_roles_with_aliases() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "hook");
+        put(&ws.join(".loom/hooks/lib/setup.sh"), "helper");
+        put(&ws.join(".loom/roles/team.md"), "team prompt");
+        std::os::unix::fs::symlink("team.md", ws.join(".loom/roles/qa.md")).unwrap();
+        let first = migrate(ws, &defaults);
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|m| m.outcome == Migrated::KeptLayout));
+        assert_eq!(body(&ws.join(".loom/hooks/lib/setup.sh")), "helper");
+        assert_eq!(body(&ws.join(".loom/roles/qa.md")), "team prompt");
+        // A second run changes nothing and the alias still opens the prompt.
+        assert!(migrate(ws, &defaults)
+            .iter()
+            .all(|m| m.outcome == Migrated::KeptLayout));
+        assert_eq!(body(&ws.join(".loom/roles/qa.md")), "team prompt");
     }
 
     #[test]
