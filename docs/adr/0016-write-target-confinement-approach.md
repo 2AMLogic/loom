@@ -562,17 +562,17 @@ as in `COMMAND_WT_MKTEMP_SCAN`):
    `[A-Za-z0-9_][A-Za-z0-9._-]*` — no `.` or `..` components, no `$`,
    backticks, or quotes) outside every checkout and managed worktree
    (`_wt_in_protected_area`), established either by a literal
-   `/tmp/<dir>/...` target prefix or by an earlier literal `cd /tmp/<dir>`
-   segment in the same command (`cdat < useat`) with no ambiguous intervening
-   `cd`.
+   `/tmp/<dir>/...` target prefix or by a literal `cd /tmp/<dir>`
+   segment before the first target use in the same command, with no ambiguous
+   intervening `cd`.
 2. **Whole-command all-bindings basename rule plus separate suffix rule.**
-   **Every** binding of `var` anywhere in the command — checked across all
+   The first binding must precede the first target use. **Every** binding of
+   `var` anywhere in the command — checked across all
    `qsplit` segments against `for var in <words>`, declaration-stripped
    `var=<word>`, and the full bash rebinding set via
    `_mktemp_is_other_rebind()` (`+=`, `var[i]=`, empty `var=`, `read`,
    `mapfile`, `readarray`, `getopts`, `select`, `printf -v`, `unset`, plus
-   name-agnostic `eval`/`source`/`.`), with `total >= 1`, `total == valid`,
-   and the first binding preceding the first target use (`firstbind < useat`) —
+   name-agnostic `eval`/`source`/`.`), with `total >= 1` and `total == valid` —
    yields one literal basename matching `^[A-Za-z0-9_][A-Za-z0-9._-]*$`. This
    excludes `/`, the component `..` (and `.`), and any leading dot; embedded
    consecutive dots are valid in a bound basename such as `foo..bar` (which
@@ -616,8 +616,9 @@ literal path outright") **does not hold** for this exception. A multi-word
 operand (`"$var.gds"`) would fail closed under Option B alone; this exception
 grants an `allow` that the raw unexpanded operand would not receive.
 
-Soundness here instead rests on the **whole-command lexical confinement
-proof**: (1) the target directory is already a non-protected literal
+The **whole-command lexical confinement proof** requires the directory and
+first binding to be established before the first target use. Under that
+requirement, (1) the target directory is already a non-protected literal
 `/tmp/<dir>` established without variable inference, (2) *every* whole-command
 binding of the variable yields a basename satisfying
 `^[A-Za-z0-9_][A-Za-z0-9._-]*$` (no `/` and no `.`/`..` component), (3) any
@@ -629,9 +630,14 @@ traversal out of `/tmp/<dir>`, and (4) the command contains no `ln` word
 ### Helper disposition and upstream ownership
 
 - **`wt_write_tmp_cwd_loop_var_safe()` (#12285, shipped in `19e57607f`)**:
-  **ratified** under this invariant. Its implementation in
-  `defaults/hooks/guard-destructive-generic.sh` already enforces all four
-  whole-command conditions above with zero `do...done` boundary scanning.
+  **ratified** under this invariant. In `defaults/hooks/guard-destructive-generic.sh`,
+  the helper counts bindings across all input lines without scanning for
+  `do...done` boundaries. Its ordering checks (`cdat < useat` and
+  `firstbind < useat`) use segment numbers that restart
+  at 1 on each input line. They establish the required order when the literal
+  `cd`, first binding and first target use share a line. Across lines, those
+  numbers cannot establish command order. A valid scratch loop can therefore
+  be denied when the same command is written on several lines.
 - **PR #15446 (`resolve_loop_label_redirect()`, implementing #15417)**: **not
   ratified** in its single-template / `do...done`-scanning form; it lands only
   if reworked to satisfy the whole-command all-bindings `/`-free
