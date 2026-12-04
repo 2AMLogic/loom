@@ -96,6 +96,7 @@ impl TwoOwners {
              printf '%s|%s\\n' \"$GH_CONFIG_DIR\" \"$*\" >> '{log}'\n\
              if [ \"$GH_CONFIG_DIR\" = '{b}' ]; then\n\
                case \"$*\" in\n\
+                 'api repos/{repo}-read-only --jq'*) echo '{{\"pull\":true}}'; exit 0;;\n\
                  *installation/repositories*) printf '%s\\n' {listing}; exit 0;;\n\
                  'api repos/{repo} --jq'*) echo '{{}}'; exit 0;;\n\
                  'api repos/{repo}/issues/7') echo '{{\"body\":\"held\",\"labels\":[]}}'; exit 0;;\n\
@@ -329,6 +330,105 @@ fn may_write_from_probes_the_credential_the_write_carries_body() {
     let (d, dir) = may_write_decision(&h.root_b, None, &default_gh());
     assert_eq!(d.verdict, Verdict::Allow(h.repo_b.clone()));
     assert_eq!(dir.as_deref(), Some(h.b_cfg.as_path()));
+}
+
+/// Re-registering a checkout can change its repository without changing its writer.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo() {
+    first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body();
+}
+
+#[serial_test::serial]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body() {
+    use crate::workspace_registry::WorkspaceRegistry;
+
+    let h = TwoOwners::new(true, true);
+    // Exercise the registered-workspace path through is_managed as well.
+    std::fs::remove_dir(h.root_b.join(".loom")).unwrap();
+    let mut registry = WorkspaceRegistry::default();
+    let set_origin = |repo: &str| {
+        git(
+            &h.root_b,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("https://github.com/{repo}.git"),
+            ],
+        );
+    };
+    let other = h.checkout("other", "observer/other", false);
+    let read_only = format!("{}-read-only", h.repo_b);
+    set_origin(&read_only);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(is_managed(&other, Some("observer/other"), &read_only));
+    assert!(!gate_root(&h.root_b, "dispatch"));
+
+    assert!(registry.remove(&h.root_b));
+    registry.save_default().unwrap();
+    set_origin(&h.repo_b);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(gate_root(&h.root_b, "dispatch"));
+    assert!(!is_managed(&other, Some("observer/other"), &read_only));
+    assert!(is_managed(&other, Some("observer/other"), &h.repo_b));
+
+    let probes: Vec<_> = h
+        .calls()
+        .into_iter()
+        .filter(|(_, args)| args.starts_with("api repos/"))
+        .collect();
+    let b = TwoOwners::dir(&h.b_cfg);
+    assert_eq!(
+        probes,
+        vec![
+            (b.clone(), format!("api repos/{read_only} --jq .permissions // {{}}")),
+            (b, format!("api repos/{} --jq .permissions // {{}}", h.repo_b)),
+        ]
+    );
+}
+
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn dispatch_and_membership_share_remote_reads() {
+    dispatch_and_membership_share_remote_reads_body();
+}
+
+#[serial_test::serial]
+fn dispatch_and_membership_share_remote_reads_body() {
+    let h = TwoOwners::new(true, true);
+    let root = h.root_b.canonicalize().unwrap();
+    h.register_at_runtime(&root, true);
+    let other = h.checkout("other", "observer/other", false);
+
+    target::REMOTE_READS.set(0);
+    for _ in 0..4 {
+        assert!(gate_root(&root, "dispatch"));
+        assert!(is_managed(&other, Some("observer/other"), &h.repo_b));
+    }
+    assert_eq!(target::REMOTE_READS.get(), 1, "one read across both callers");
+
+    // Membership refreshes the changed config before dispatch observes it.
+    let read_only = format!("{}-read-only", h.repo_b);
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://github.com/{read_only}.git"),
+        ],
+    );
+    assert!(is_managed(&other, Some("observer/other"), &read_only));
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 2, "one read for the changed config");
+
+    // Switching to the process credential is a real dispatch writer change.
+    crate::credential_preflight::clear_owner_root_registry();
+    assert!(!gate_root(&root, "dispatch"));
+    assert_eq!(target::REMOTE_READS.get(), 3, "one read for the changed writer");
 }
 
 /// Nothing registered (a CLI process, a single-owner host): the gate keeps
