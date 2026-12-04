@@ -252,6 +252,35 @@ else
 fi
 rm -f -- "$lock"
 
+echo "Test 10: owned reuse keeps a live git commit's index.lock through a symlinked root"
+# Same pre-commit trick as Test 7: Git holds index.lock (fd closed) while the
+# hook runs reuse via a symlink to the repository. Only the git writer's
+# physical cwd identifies it, so a logical-path comparison would miss it.
+lease_line host-x sweep-a > "$TMP/leases.ndjson"
+./.loom/scripts/worktree.sh 405 >/dev/null 2>&1
+wt=.loom/worktrees/issue-405
+ln -sfn "$PWD" "$TMP/link-repo"
+mkdir -p "$TMP/hooks10"
+cat > "$TMP/hooks10/pre-commit" <<'EOF2'
+#!/usr/bin/env bash
+set -eu
+while read -r var; do unset "$var"; done < <(git rev-parse --local-env-vars)
+cd "$LINK_REPO"
+rc=0
+./.loom/scripts/worktree.sh --json 405 --require-ownership >"$TMP/out10" 2>/dev/null || rc=$?
+[[ "$rc" == 1 ]]
+EOF2
+chmod +x "$TMP/hooks10/pre-commit"
+echo live > "$wt/live.txt"
+git -C "$wt" add live.txt
+export LINK_REPO="$TMP/link-repo" TMP
+if git -C "$wt" -c core.hooksPath="$TMP/hooks10" commit -qam live \
+    && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out10" >/dev/null; then
+    pass "symlinked-root reuse refused with WORKTREE_LOCK_HELD; git commit finished"
+else
+    fail "symlinked-root reuse removed a live writer's lock: $(cat "$TMP/out10" 2>/dev/null)"
+fi
+
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
 [[ "$TESTS_FAILED" -eq 0 ]] || exit 1

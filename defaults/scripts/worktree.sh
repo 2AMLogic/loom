@@ -1922,8 +1922,13 @@ _wt_reuse_registration_check() {
 # Unknown counts as live: with no /proc to read, no lock is ever taken from a
 # possible writer.
 _wt_lock_has_live_writer() {
-    local _admin="$1" _lock _p _t _c
+    local _admin="$1" _lock _p _t _c _wt_phys
     [[ -d /proc/self/fd ]] || return 0
+    # /proc links resolve physically; compare against physical paths so a
+    # symlinked repo or worktree root cannot hide a live writer. Unresolvable
+    # counts as live.
+    _admin="$(cd "$_admin" 2>/dev/null && pwd -P)" || return 0
+    _wt_phys="$(cd "$WORKTREE_PATH" 2>/dev/null && pwd -P)" || return 0
     for _p in /proc/[0-9]*; do
         [[ -d "$_p" ]] || continue
         for _t in "$_p"/fd/*; do
@@ -1935,7 +1940,7 @@ _wt_lock_has_live_writer() {
         done
         [[ "$(cat "$_p/comm" 2>/dev/null || true)" == git* ]] || continue
         _c="$(readlink "$_p/cwd" 2>/dev/null || true)"
-        case "$_c" in "$WORKTREE_PATH"|"$WORKTREE_PATH"/*) return 0 ;; esac
+        case "$_c" in "$_wt_phys"|"$_wt_phys"/*) return 0 ;; esac
     done
     return 1
 }
