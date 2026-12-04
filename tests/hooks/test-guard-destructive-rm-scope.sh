@@ -422,6 +422,16 @@ assert_allow "#16365: a subshell redefinition does not reach the parent" \
     'g() { :; }; (g() { rm -f a; }); cd /usr && g' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: a call inside the subshell sees its own redefinition" \
     '( g() { rm -f a; }; cd /usr && g )' '/usr/a$' "$REPO_ROOT"
+assert_allow "#16365: a builtin stays active until its enclosing definition runs" \
+    'configure() { cd /usr && true() { rm -f fixture-note; }; }; true' "$REPO_ROOT"
+assert_allow "#16365: a linked call directory still invokes the original builtin" \
+    'configure() { cd /usr && true() { rm -f fixture-note; }; }; cd /opt && true' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: calling the installer replaces the builtin" \
+    'configure() { cd /usr && true() { rm -f fixture-note; }; }; configure; true' '/usr/fixture-note$' "$REPO_ROOT"
+assert_allow "#16365: calling an installer inside a subshell preserves the parent binding" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; ( configure; : ); g' "$REPO_ROOT"
+assert_allow "#16365: restoring an installer restores its own pending definitions" \
+    'g() { :; }; configure() { g() { :; }; }; ( configure() { cd /usr && g() { rm -f fixture-note; }; }; : ); configure; g' "$REPO_ROOT"
 # Row 2 (false deny): a second `name() { … }` header resets the record.
 assert_allow "#16365: a redefined function does not replay the operands of its first body" \
     'f() { rm -f local-note; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
@@ -749,7 +759,7 @@ assert_deny_reason_matches "rmScope default (#15246): caret in bash function nam
     'pro^be() { rm -f "$NOPE/.p"; }; pro^be' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
 assert_deny_reason_matches "rmScope default (#15246): hash inside bash function name probe#x() denies unresolved-var" \
     'probe#x() { rm -f "$NOPE/.p"; }; probe#x' 'is an unexpanded shell variable from the path root down' "$REPO_ROOT"
-# The stripped name is also the fn_tok[] key for the call-site replay
+# The stripped name selects the function binding for the call-site replay
 # (#15221): a relative operand in these definitions resolves at the directory
 # of the CALL only when the header strip extracted the name itself.
 assert_deny_reason_matches "#15246: spaced-paren function called under /usr resolves its relative operand there" \

@@ -9101,7 +9101,8 @@ _extract_rm_targets_scan() {
     # bare `cd`, a path containing whitespace, or a relative path with no known
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
-    printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
+        -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
@@ -9135,7 +9136,7 @@ _extract_rm_targets_scan() {
     # was scanned as top-level text — its rm neither attributed to the
     # function nor recorded in fn_tok for the call site — while the top-level
     # twin `cd /usr && rm -f local-note` denied. A frame is pushed for each
-    # opener the header strip consumes and popped by its close, so `fname`
+    # opener the header strip consumes and popped by its close, so the binding
     # spans the whole body the way the directory state already does:
     #   "b"  `name() {` / `function name {`   closed by its `}` segment
     #   "s"  `name() (`                        closed with its `)` (the
@@ -9158,34 +9159,26 @@ _extract_rm_targets_scan() {
     # as the top-level scan gave it before. For a "g" frame, off also answers
     # "did a cd run in this group": pop_fn() compares it with the value the
     # `{` saw.
-    function push_fn(kind) {
+    function push_fn(kind, binding) {
         fdepth++
+        fn_body[fdepth] = binding
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
         fn_kind[fdepth] = kind; fn_off[fdepth] = off
         fn_sd[fdepth] = sdepth + lead
         if (kind != "g") off = 0
     }
-    # A definition replaces the operands and directory recorded for its name.
-    # Calls seen before this header have already emitted their operands.
-    function define_fn(name,   frame, depth, body_off, sc) {
-        # The caller shell keeps its binding until a replacement runs there:
-        # a definition inside a function body or a subshell shadows it only
-        # for that scope. A body is installed in the caller when the
-        # enclosing function is called (install_fn); a subshell definition
-        # is dropped when the subshell closes.
-        sc = def_scope()
-        if (sc != "") shadow_save(sc, name)
-        delete fn_tok[name]
-        delete fn_base[name]
-        delete pend_list[name]
-        fn_def[name] = 1
+    # Operands, directory and pending children belong to one definition.
+    # Rebinding a name only changes which definition a call will use.
+    function define_fn(name,   frame, depth, body_off, id) {
+        id = ++next_fn
+        bind_fn(def_scope(sdepth + lead), name, id)
 
         # Plain groups share the enclosing shell. Only a brace-bodied
         # function can leave its new definition and directory in the caller.
         frame = fdepth
         while (frame > 0 && fn_kind[frame] == "g") frame--
-        if (fn_kind[frame] != "b") return
+        if (fn_kind[frame] != "b") return id
 
         # off counts cds since this function header. If scanning a nested
         # subshell, its saved entry count tells whether the body shell moved
@@ -9193,72 +9186,69 @@ _extract_rm_targets_scan() {
         depth = fn_sd[frame]
         body_off = (sdepth > depth ? st_off[depth + 1] : off)
         if (body_off && cdlink && !cdunres && curcwd ~ /^\//)
-            fn_base[name] = curcwd
+            fn_base[id] = curcwd
+        return id
     }
     # Scope a definition made here takes effect in, or "" for the top-level
     # shell. "F:<n>": the body of brace frame n. "S:<n>": subshell level n
     # (a subshell-bodied function, or a ( ) group, even inside a body).
-    function def_scope(   frame, esd) {
-        esd = sdepth + lead
+    function def_scope(esd,   frame) {
         frame = fdepth
         while (frame > 0 && fn_kind[frame] == "g") frame--
         if (frame > 0 && fn_kind[frame] == "b" && esd == fn_sd[frame]) return "F:" frame
         if (esd > 0) return "S:" esd
         return ""
     }
-    # A binding is the recorded operands, call directory and pending nested
-    # definitions of one function name, saved to / loaded from a named slot.
-    function bind_save(slot, name) {
-        if (name in fn_tok) { B_ht[slot, name] = 1; B_t[slot, name] = fn_tok[name] } else B_ht[slot, name] = 0
-        if (name in fn_base) { B_hb[slot, name] = 1; B_b[slot, name] = fn_base[name] } else B_hb[slot, name] = 0
-        B_hd[slot, name] = (name in fn_def)
-        if (name in pend_list) { B_hp[slot, name] = 1; B_p[slot, name] = pend_list[name] } else B_hp[slot, name] = 0
-    }
-    function bind_load(slot, name) {
-        if (B_ht[slot, name]) fn_tok[name] = B_t[slot, name]; else delete fn_tok[name]
-        if (B_hb[slot, name]) fn_base[name] = B_b[slot, name]; else delete fn_base[name]
-        if (B_hd[slot, name]) fn_def[name] = 1; else delete fn_def[name]
-        if (B_hp[slot, name]) pend_list[name] = B_p[slot, name]; else delete pend_list[name]
-    }
-    # Remember the binding a scope found, the first time it redefines name.
-    function shadow_save(sc, name) {
-        if ((sc, name) in sh_has) return
-        sh_has[sc, name] = 1
-        sh_list[sc] = sh_list[sc] " " name
-        bind_save(sc, name)
+    # Save the binding on entry to each scope, including an unbound name (0).
+    function bind_fn(sc, name, id) {
+        if (sc != "" && !((sc, name) in saved_fn)) {
+            saved_fn[sc, name] = active_fn[name] + 0
+            sh_list[sc] = sh_list[sc] " " name
+        }
+        active_fn[name] = id
     }
     # Close a scope: put back every binding it shadowed. A brace body keeps
-    # what it defined as pending on its own name (owner), for install_fn.
+    # what it defined as pending on its particular definition (owner).
     function shadow_restore(sc, owner,   n, arr, i, nm) {
         n = split(sh_list[sc], arr, " ")
+        if (owner && n) pend_list[owner] = sh_list[sc]
         for (i = 1; i <= n; i++) {
             nm = arr[i]
-            delete sh_has[sc, nm]
-            # A name with no earlier binding has nothing to preserve: its
-            # definition stays in force (the conservative reading).
-            if (!B_hd[sc, nm]) continue
-            if (owner != "") {
-                bind_save("P:" owner, nm)
-                if (index(" " pend_list[owner] " ", " " nm " ") == 0) pend_list[owner] = pend_list[owner] " " nm
+            if (owner) {
+                pending[owner, nm] = active_fn[nm]
+                nested_name[nm] = 1
             }
-            bind_load(sc, nm)
+            if (saved_fn[sc, nm]) active_fn[nm] = saved_fn[sc, nm]
+            else delete active_fn[nm]
+            delete saved_fn[sc, nm]
         }
         delete sh_list[sc]
     }
-    # A call of owner runs its body in the calling shell: the definitions
-    # the body makes now take effect there.
-    function install_fn(owner,   n, arr, i, nm, sc) {
-        if (!(owner in pend_list)) return
-        n = split(pend_list[owner], arr, " ")
-        for (i = 1; i <= n; i++) {
-            nm = arr[i]
-            sc = def_scope()
-            if (sc != "") shadow_save(sc, nm)
-            bind_load("P:" owner, nm)
+    # A call installs its pending definitions in the current shell and
+    # replays the operands of the binding that was active on entry.
+    function call_fn(name,   id, n, arr, i, sc, installer) {
+        if (name in active_fn) {
+            id = active_fn[name]
+            if (id in pend_list) {
+                # The leading parentheses have already pushed the call scope.
+                sc = def_scope(sdepth)
+                n = split(pend_list[id], arr, " ")
+                for (i = 1; i <= n; i++) bind_fn(sc, arr[i], pending[id, arr[i]])
+            }
+            if (id in fn_tok) replay_fn(id)
+        } else if (cdlink && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n")) {
+            # #15463/#16191 conservatively check an unknown command in a
+            # linked call directory against its possible nested operands.
+            # Only a visible installer supplies candidates. A builtin has a
+            # known binding, and only an actual call installs a definition.
+            for (installer in active_fn) {
+                id = active_fn[installer]
+                if ((id, name) in pending) replay_fn(pending[id, name])
+            }
         }
     }
     function pop_fn() {
-        if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_name[fdepth])
+        if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_body[fdepth])
         # A plain group runs its body: a cd inside it really moved the
         # directory, so its `}` keeps the #15169 rule instead of restoring.
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
@@ -9392,33 +9382,33 @@ _extract_rm_targets_scan() {
             lead = 0   # number of subshells enclosing the command word
             # Function whose body this segment sits in: the innermost frame
             # still open, or none. Its rm runs at CALL time.
-            fname = (fdepth > 0 ? fn_name[fdepth] : "")
-            fhdr = 0   # this segment opens the definition named fname
+            body_id = fn_body[fdepth]
+            fhdr = 0   # this segment opens the definition being scanned
             while (1) {
                 if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
-                    define_fn(fname)
-                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) { lead++; push_fn("s") }
-                    else push_fn("b")
-                    fn_name[fdepth] = fname; fhdr = 1
+                    body_id = define_fn(fname)
+                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) { lead++; push_fn("s", body_id) }
+                    else push_fn("b", body_id)
+                    fhdr = 1
                     sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(]/) {
                     fname = seg; sub(/^function[ \t]+/, "", fname); sub(/[ \t]*([ \t]*\([ \t]*\))?[ \t]*[\{(].*$/, "", fname)
-                    define_fn(fname)
+                    body_id = define_fn(fname)
                     # Test the brace opener directly: a `... \(` test cannot tell
                     # `function f() {` from `function f (` — ERE skips the
                     # optional `()` and matches the `(` of `()` itself, reading
                     # the brace body as a subshell (#15463).
-                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn("b")
-                    else { lead++; push_fn("s") }
-                    fn_name[fdepth] = fname; fhdr = 1
+                    if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn("b", body_id)
+                    else { lead++; push_fn("s", body_id) }
+                    fhdr = 1
                     sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
                 else if (seg ~ /^\{[ \t]/) {
                     # A plain group opens a frame too (#16191): it keeps the
                     # surrounding attribution and has no name of its own.
-                    push_fn("g"); fn_name[fdepth] = fname
+                    push_fn("g", body_id)
                     sub(/^\{[ \t]+/, "", seg)
                 }
                 else if (seg ~ /^\(/ && seg !~ /^\(\(/) {
@@ -9476,8 +9466,7 @@ _extract_rm_targets_scan() {
                 # relative rm operands resolve in THIS directory, not the one
                 # in effect where the body was written.
                 wd = seg; sub(/[ \t].*$/, "", wd)
-                if (wd != "") install_fn(wd)
-                if (wd != "" && (wd in fn_tok)) replay_fn(wd)
+                if (wd != "") call_fn(wd)
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
@@ -9536,16 +9525,16 @@ _extract_rm_targets_scan() {
             print mark t
     }
     # Replay the operands of a function-body rm at a call site.
-    function replay_fn(name,   k, cnt, parts) {
-        cnt = split(fn_tok[name], parts, " ")
+    function replay_fn(id,   k, cnt, parts) {
+        cnt = split(fn_tok[id], parts, " ")
         for (k = 1; k <= cnt; k++) {
             # The directory put in effect by the enclosing body of a nested
             # definition (#16365, define_fn) stands in only when the call has
             # no linked directory of its own: `f; cd /tmp && g` decided where
             # the shell is, exactly as for any other function, and keeps
             # emit_tok().
-            if ((name in fn_base) && !cdlink && index(parts[k], CDM) == 0 && index(parts[k], UNRM) == 0)
-                print mark CDM fn_base[name] CDM parts[k]
+            if (!cdlink && (id in fn_base) && index(parts[k], CDM) == 0 && index(parts[k], UNRM) == 0)
+                print mark CDM fn_base[id] CDM parts[k]
             else
                 emit_tok(parts[k])
         }
@@ -9599,7 +9588,7 @@ _extract_rm_targets_scan() {
         for (k = 1; k <= nt; k++) {
             t = tg[k]
             if (collide) { print mark UNRM "c" t; continue }
-            if (fname != "" && !off) {
+            if (body_id && !off) {
                 # Body of a function definition, with no cd above it since
                 # the header: judge the operand now (no directory guess for
                 # the statement that opens the body; the directory in effect,
@@ -9612,12 +9601,11 @@ _extract_rm_targets_scan() {
                 if (index(t, CDM) > 0 || index(t, UNRM) > 0) print mark UNRM "c" t
                 else if (fhdr) print mark t
                 else emit_tok(t)
-                fn_tok[fname] = fn_tok[fname] " " t
+                fn_tok[body_id] = fn_tok[body_id] " " t
                 continue
             }
             emit_tok(t)
         }
-        if (fname != "" && !off && !(fname in fn_tok)) fn_tok[fname] = ""
     }'
 }
 
