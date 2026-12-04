@@ -390,6 +390,7 @@ for condition in \
     'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
     'mode=build; [[ -n "$mode" && "$mode" =~ ^(build|test)$ ]]' \
     'warnings=(one); [[ ${#warnings[@]} -gt 0 && "${warnings[0]}" != "" ]]' \
+    'set -- keep; [[ $# -gt 0 && "$1" == keep ]]' \
     'v=1.0; [[ -z "$v" || "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]' \
     'v=1; [[ $v =~ ^[[:digit:]]$ && "$v" == 1 ]]' \
     'path=bin/loom; [[ "${path##*/}" == loom && "$path" == bin/* ]]' \
@@ -433,6 +434,8 @@ LOOM_FORCE_SCOPE=protected assert_allow_env "a quoted executable path with a spa
     "$PEER_PIN" '"./Tool Suite/check" && git push --force-with-lease origin feature/issue-1' "$PEER_WT1"
 assert_allow_env "a quoted external executable path preserves the working directory" \
     "$PEER_PIN" 'tool=true; "/usr/bin/$tool" && printf ok > notes.txt' "$PEER_WT1"
+assert_allow_env "a quoted variable directory in an executable path preserves the working directory" \
+    "$PEER_PIN" 'bindir=/usr/bin; "$bindir/true" && printf ok > notes.txt' "$PEER_WT1"
 
 # Cleanup the relocated worktree registration before the fixture goes away.
 git -C "$PEER_REPO" worktree remove --force "$PEER_EXT" >/dev/null 2>&1 || true

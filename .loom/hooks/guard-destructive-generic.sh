@@ -2690,9 +2690,9 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         break
     }
     if (j > m) return ""
-    # A quoted absolute path with literal bytes and simple variable expansions
-    # is one external executable name even when its basename is dynamic.
-    if (w ~ /^"\/([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
+    # In a quoted word of literals and simple variables, a slash survives
+    # expansion wherever it occurs. The command word must then be a path.
+    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
     if (cls != "cd") return ""
@@ -2801,6 +2801,9 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
         start = i
         if (c == "\\") {
             if (++i > n) return "\n"
+        } else if (c == "$" && nextc == "#") {
+            # The argument count is one parameter expansion, including its #.
+            i++
         } else if (c == "$" && nextc == "{") {
             # Braced operands may contain array subscripts, lengths, defaults
             # and patterns. Leave nested shell syntax to the conservative scan.
