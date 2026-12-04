@@ -52,14 +52,15 @@ Decide once, before your first verdict-bearing build:
 
    ```bash
    loom-daemon scratch dir cargo-target     # prints <scratch-root>/<session-id>/cargo-target
-   CARGO_TARGET_DIR=<printed path> cargo test -p loom-daemon --test the_test_you_need
-   rm -rf <printed path>                    # once the build has exited
+   CARGO_TARGET_DIR='<printed path>' cargo test -p loom-daemon --test the_test_you_need
+   rm -rf '<printed path>'                 # once the build has exited
    ```
 
-   Use the **printed** path literally in the two commands after it: the
-   rm-scope check fails closed on a target that is an unexpanded variable from
-   the path root down. The helper is idempotent, so agents sharing one session
-   (a Judge and a Doctor in the same sweep) each take their own name
+   Shell-quote the **printed** path in both commands so a path containing
+   spaces stays one argument. The rm-scope check requires a literal path
+   and fails closed on an unexpanded variable from the path root down. The
+   helper is idempotent, so agents sharing one session (a Judge and a Doctor
+   in the same sweep) each take their own name
    (`cargo-target-judge`, `cargo-target-doctor`) and never share a dir. It
    exits 1 and creates nothing without a `CLAUDE_CODE_SESSION_ID` (then fall
    back to case 2), for a name that is not one path segment, or for an

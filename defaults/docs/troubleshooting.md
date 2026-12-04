@@ -779,10 +779,10 @@ becomes removable by *your* session and by no other:
 loom-daemon scratch dir cargo-target
 # → /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
 
-# Use the PRINTED path literally (the rm-scope check fails closed on an
-# unexpanded variable from the path root down).
-CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id>/cargo-target cargo test --workspace
-rm -rf /home/you/.cache/loom/session-scratch/<session-id>/cargo-target   # admitted — this session owns it
+# Shell-quote the printed path so spaces stay in one argument. The rm-scope
+# check requires a literal path here.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' cargo test --workspace
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'   # admitted — this session owns it
 ```
 
 It exits 1 and creates nothing when it has no `CLAUDE_CODE_SESSION_ID`, the

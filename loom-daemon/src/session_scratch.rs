@@ -113,10 +113,11 @@ pub fn default_root(home: &Path) -> PathBuf {
     home.join(".cache").join("loom").join("session-scratch")
 }
 
-/// Why a scratch root is refused. Each shape is one where `<root>/<id>` could
-/// name something that is not a private scratch directory.
+/// Why a scratch root cannot be used for a session-owned directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootRejection {
+    /// The helper cannot return a usable path in its single-line UTF-8 output.
+    Unprintable,
     /// Not an absolute path. Dropped, never joined to the current directory.
     Relative,
     /// `/`.
@@ -135,6 +136,7 @@ pub enum RootRejection {
 impl fmt::Display for RootRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let why = match self {
+            Self::Unprintable => "the path must be a single line of UTF-8 without a NUL byte",
             Self::Relative => "it is not an absolute path (a relative value is dropped, never joined to the current directory)",
             Self::FilesystemRoot => "it is '/'",
             Self::Home => "it is $HOME, so <root>/<session-id> would be a home subdirectory",
@@ -146,10 +148,8 @@ impl fmt::Display for RootRejection {
     }
 }
 
-/// The hook's ROOT SANITY SCREEN, applied to a lexically normalized root. A
-/// misconfigured root makes the carve-out inert, never broad; mirrors
-/// `resolve_scratch_root` in `guard-destructive-generic.sh` condition for
-/// condition.
+/// Check the CLI's single-line output contract before normalizing the supplied
+/// path, then apply the hook's root sanity screen to the normalized path.
 ///
 /// `repo_root` is the repo the hook reads `guards.scratchRoot` from (`git
 /// rev-parse --show-toplevel` of its cwd); `None` when there is none.
@@ -161,6 +161,13 @@ pub fn screen_root(
     if !root.is_absolute() {
         return Err(RootRejection::Relative);
     }
+    if root
+        .to_str()
+        .is_none_or(|s| s.contains(['\0', '\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']))
+    {
+        return Err(RootRejection::Unprintable);
+    }
+    let root = lexical_normalize(root);
     if root == Path::new("/") {
         return Err(RootRejection::FilesystemRoot);
     }
@@ -173,11 +180,11 @@ pub fn screen_root(
         return Err(RootRejection::SingleSegment);
     }
     if let Some(repo) = repo_root {
-        if root == repo || repo.starts_with(root) {
+        if root == repo || repo.starts_with(&root) {
             return Err(RootRejection::ContainsRepo);
         }
     }
-    Ok(root.to_path_buf())
+    Ok(root)
 }
 
 fn usable_home(home: Option<&Path>) -> Option<&Path> {
@@ -262,11 +269,7 @@ fn screened(
     home: Option<&Path>,
     repo_root: Option<&Path>,
 ) -> ResolvedRoot {
-    let root = if value.is_absolute() {
-        screen_root(&lexical_normalize(&value), home, repo_root)
-    } else {
-        Err(RootRejection::Relative)
-    };
+    let root = screen_root(&value, home, repo_root);
     ResolvedRoot {
         source,
         origin,
@@ -346,9 +349,8 @@ impl fmt::Display for CreateError {
             ),
             Self::Root(rejection) => write!(
                 f,
-                "the session-scratch root is unusable ({rejection}), so nothing could be removed from \
-                 it afterwards. Set {ROOT_CONFIG_KEY} or ${ROOT_ENV} to an absolute directory at \
-                 least two levels deep that is not $HOME and does not contain the repo"
+                "the session-scratch root is unusable ({rejection}). Set {ROOT_CONFIG_KEY} or ${ROOT_ENV} to an \
+                 absolute directory at least two levels deep that is not $HOME and does not contain the repo"
             ),
             Self::MarkerConflict { dir, recorded } => match recorded {
                 Some(other) => write!(
@@ -607,6 +609,9 @@ mod tests {
             (PathBuf::new(), RootRejection::Relative),
             (PathBuf::from("relative/path"), RootRejection::Relative),
             (PathBuf::from("~/.cache/loom/session-scratch"), RootRejection::Relative),
+            (PathBuf::from("/mnt/bad\0root"), RootRejection::Unprintable),
+            (PathBuf::from("/mnt/bad\rroot"), RootRejection::Unprintable),
+            (PathBuf::from("/mnt/bad\u{2028}root"), RootRejection::Unprintable),
             (PathBuf::from("/"), RootRejection::FilesystemRoot),
             (PathBuf::from("/home/agent"), RootRejection::Home),
             (PathBuf::from("/tmp"), RootRejection::SingleSegment),

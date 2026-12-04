@@ -308,7 +308,7 @@ pub struct ScratchStatus {
     pub source: Source,
     /// The config tier or settings file that supplied the root, if any.
     pub origin: Option<String>,
-    /// The value the tier supplied, as supplied.
+    /// The supplied value, when it can be represented as a JSON string.
     pub value: Option<String>,
     /// The root after the sanity screen; `None` when the screen refused it.
     pub root: Option<String>,
@@ -591,7 +591,7 @@ fn describe_root(repo_root: &Path, resolved: &session_scratch::ResolvedRoot) -> 
         RootSource::Default => return None,
     };
     Some(match &resolved.value {
-        Some(v) => format!(" \"{}\" (set by {set_by}{origin})", v.display()),
+        Some(v) => format!(" {v:?} (set by {set_by}{origin})"),
         None => format!(" set by {set_by}{origin}"),
     })
 }
@@ -636,9 +636,8 @@ fn scratch_section(
             warnings.push(Warning {
                 headline: "SCRATCH-ROOT-REJECTED".into(),
                 detail: format!(
-                    "The session-scratch root{} is refused: {why}. The rm-scope carve-out (#8460) \
-                     and `loom-daemon scratch dir` are inert until it is fixed: nothing under it is \
-                     removable as session-owned, and the helper refuses to create there. Set {} or \
+                    "The session-scratch root{} is refused: {why}. `loom-daemon scratch dir` cannot \
+                     allocate a directory there. Set {} or \
                      ${} to an absolute directory at least two levels deep that is not $HOME and \
                      does not contain the repo.",
                     describe_root(repo_root, resolved).unwrap_or_default(),
@@ -653,7 +652,11 @@ fn scratch_section(
         ScratchStatus {
             source,
             origin: resolved.origin.as_ref().map(|p| display_path(repo_root, p)),
-            value: resolved.value.as_ref().map(|p| p.display().to_string()),
+            value: resolved
+                .value
+                .as_deref()
+                .and_then(Path::to_str)
+                .map(str::to_owned),
             root,
             rejected,
             free_gb,
@@ -849,9 +852,9 @@ pub fn render(r: &Report) -> String {
         .unwrap_or_default();
     let shown = sc
         .root
-        .as_deref()
-        .or(sc.value.as_deref())
-        .unwrap_or("(none)");
+        .clone()
+        .or_else(|| sc.value.as_ref().map(|v| v.escape_debug().to_string()))
+        .unwrap_or_else(|| "(none)".into());
     let rejected = sc
         .rejected
         .as_deref()

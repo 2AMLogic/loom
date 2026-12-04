@@ -2164,13 +2164,13 @@ loom-daemon scratch dir cargo-target
 # 2. Build hermetically into it — the PRINTED path, spelled out literally. The
 #    rm-scope check fails closed on a target that is an unexpanded variable
 #    from the path root down, so copy the printed path into the commands
-#    below rather than passing a shell variable across tool calls.
-CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id>/cargo-target \
+#    below as a shell-quoted literal so spaces stay in the path.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' \
   cargo test --workspace
 
 # 3. Clean up once the build has exited — admitted by the carve-out, and by
 #    nothing else.
-rm -rf /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
 ```
 
 The helper is idempotent (the same name again returns the same directory, with
@@ -2182,7 +2182,8 @@ id, say) still uses a child under it. The helper refuses, changing nothing
 (exit 1, the reason on stderr, nothing on
 stdout): no `CLAUDE_CODE_SESSION_ID` or an implausible one, a name that is not
 one path segment (`a/b`, `..`, a leading `-`, the marker's own name), a root
-the screen above rejects, a session dir whose marker names another session, or
+the screen above rejects or whose path cannot be printed as one line of UTF-8,
+a session dir whose marker names another session, or
 a session dir or child that already exists as a symlink or a file.
 
 Creating is harmless, so the helper may read the session id from its caller's
@@ -2219,20 +2220,20 @@ is unavailable and you know that id, use a child name unique to this build.
 If `guards.scratchRoot` supplies the root, substitute that path in step 1.
 
 ```bash
-# 1. Print the child path and use its literal value in the commands below.
+# 1. Print the child path and shell-quote its literal value in the commands below.
 echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID/cargo-target"
 
 # 2. Create the child and place the ownership marker in its parent.
-mkdir -p /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
+mkdir -p '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
 printf 'session=%s\n' '<session-id>' \
-  > /home/you/.cache/loom/session-scratch/<session-id>/.loom-session-scratch
+  > '/home/you/.cache/loom/session-scratch/<session-id>/.loom-session-scratch'
 
 # 3. Build into the named child.
-CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id>/cargo-target \
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' \
   cargo test --workspace
 
 # 4. Remove the finished build. Sibling builds keep their directories.
-rm -rf /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'
 ```
 
 If the cleanup is denied anyway, the denial says which of the conditions above

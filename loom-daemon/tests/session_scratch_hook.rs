@@ -285,7 +285,7 @@ fn exercise_chain(f: &Fixture, root: Option<&Path>, scratch_root: &Path) {
     //    session-scratch one, so nobody else gets it; under an external root
     //    the Cargo guard never denied a build, for anyone — the deletion hook
     //    below is the gate there.
-    let build = format!("CARGO_TARGET_DIR={literal} cargo build");
+    let build = format!("CARGO_TARGET_DIR='{literal}' cargo build");
     assert_eq!(f.cargo_hook(&build, Some(SID), root).0, "allow");
     for other in [None, Some(PEER)] {
         let (decision, reason) = f.cargo_hook(&build, other, root);
@@ -302,7 +302,7 @@ fn exercise_chain(f: &Fixture, root: Option<&Path>, scratch_root: &Path) {
     //    build dir by its printed literal path, and only it.
     let sibling = f.scratch_dir_ok(SID, root, "sibling");
     std::fs::write(sibling.join("kept"), "x").unwrap();
-    let rm = format!("rm -rf {literal}");
+    let rm = format!("rm -rf '{literal}'");
     for other in [None, Some(PEER)] {
         let (decision, reason) = f.rm_hook(&rm, other, root);
         assert_eq!(decision, "deny", "session {other:?}: {reason}");
@@ -315,12 +315,12 @@ fn exercise_chain(f: &Fixture, root: Option<&Path>, scratch_root: &Path) {
 
     // 5. The whole session dir is removable too — by its owner only. The
     //    root itself never is.
-    let rm_all = format!("rm -rf {}", session_dir.display());
+    let rm_all = format!("rm -rf '{}'", session_dir.display());
     assert_eq!(f.rm_hook(&rm_all, Some(PEER), root).0, "deny");
     let (decision, reason) = f.rm_hook(&rm_all, Some(SID), root);
     assert_eq!(decision, "allow", "{reason}");
     assert_eq!(
-        f.rm_hook(&format!("rm -rf {}", scratch_root.display()), Some(SID), root)
+        f.rm_hook(&format!("rm -rf '{}'", scratch_root.display()), Some(SID), root)
             .0,
         "deny",
         "never the root"
@@ -336,7 +336,7 @@ fn chain_under_the_default_root() {
 #[test]
 fn chain_under_an_env_root() {
     let f = Fixture::new();
-    let root = f.external_root();
+    let root = f.external_root().join("Build Volume");
     exercise_chain(&f, Some(&root), &root);
 
     // One root, everywhere: with the root moved to the env value, the default
@@ -585,6 +585,51 @@ fn helper_refusals_print_nothing_and_change_nothing() {
         format!("session={PEER}\n")
     );
     assert!(!session_dir.join("cargo-target").exists());
+}
+
+#[test]
+fn scratch_commands_reject_roots_that_cannot_be_printed_as_one_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new();
+    let configured = f.external_root().join("build\n");
+    std::fs::create_dir(f.repo.join(".loom")).unwrap();
+    let config = json!({"guards": {"scratchRoot": configured}});
+    std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
+
+    let non_utf8 = f.external_root().join(OsStr::from_bytes(b"build\xff"));
+    for (env_root, source) in [(None, "config"), (Some(non_utf8.as_path()), "env")] {
+        let out = f.scratch_dir(Some(SID), env_root, "cargo-target");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("single line of UTF-8"));
+
+        let mut status = f.command(DAEMON);
+        status.args(["guards", "status", "--json"]);
+        if let Some(path) = env_root {
+            status.env("LOOM_GUARD_SCRATCH_ROOT", path);
+        }
+        let out = Fixture::output(&mut status);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let scratch = &report["scratch"];
+        assert_eq!(scratch["source"], source);
+        assert_eq!(scratch["value"], json!(env_root.unwrap_or(&configured).to_str()));
+        assert!(scratch["root"].is_null());
+        assert!(scratch["rejected"]
+            .as_str()
+            .unwrap()
+            .contains("single line of UTF-8"));
+        assert!(report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["headline"] == "SCRATCH-ROOT-REJECTED"));
+        assert!(!f.external_root().exists(), "allocation created part of the root");
+    }
 }
 
 #[test]
