@@ -15,7 +15,9 @@
 # After every completed `CI` run on this repository's main it lists the
 # repository's caches, keeps the newest entry (by created_at, then id) of each
 # `v0-rust-<job>-` prefix saved by refs/heads/main and deletes the rest, then writes the cache size
-# against the cap to the job summary. A newer generation makes the older ones
+# against the cap to the job summary: from `actions/cache/usage`, or, for a run
+# that deleted something, from its own listing minus those deletions, which the
+# usage endpoint lags behind (#16743). A newer generation makes the older ones
 # unreachable: rust-cache restores by exact key, then by the most recently
 # created restore-key match. Caches without a `v0-rust-` key, and `v0-rust-`
 # keys that do not match rust-cache's key shape, are never touched. Neither are
@@ -90,6 +92,17 @@ jobs:
         | map(sort_by(.created_at, .id) | reverse | .[0] as $newest
                 | .[] | [if .id == $newest.id then "keep" else "delete" end, .id, .size_in_bytes, .key])
         | sort_by(.[3]) | .[] | @tsv
+      # Input: the `actions/caches` listing, slurped, and `$deleted`: the ids
+      # this run deleted, one per line. Output: `<size_in_bytes>\t<entries>` of
+      # the listing without them. A run that deleted something reports this
+      # rather than `actions/cache/usage`, which lags behind the deletes
+      # (#16743).
+      # Regression-tested by loom-daemon/src/rust_cache_prune_tests.rs.
+      REPORT_JQ: |
+        ($deleted | split("\n") | map(select(length > 0))) as $gone
+        | map(select(.id | tostring | IN($gone[]) | not))
+        | [(map(.size_in_bytes) | add // 0), length]
+        | @tsv
       DRY_RUN: ${{ github.event.inputs.dry_run || false }}
     steps:
       - name: Prune superseded cache generations
@@ -128,6 +141,7 @@ jobs:
             if gh api --method DELETE "repos/$REPO/actions/caches/$id" >/dev/null; then
               deleted=$((deleted + 1))
               freed=$((freed + size))
+              echo "$id" >> "$dir/deleted.ids"
               echo "deleted $id ($key, $size bytes)"
             else
               failed=$((failed + 1))
@@ -155,12 +169,27 @@ jobs:
           # The per-repository Actions cache cap, in bytes.
           cap=10000000000
           warn_pct=90
-          if ! usage="$(gh api "repos/$REPO/actions/cache/usage")"; then
-            echo "::warning::rust-cache-prune: could not read actions/cache/usage (see the error above)"
-            exit 1
+          dir="$RUNNER_TEMP/rust-cache-prune"
+          snapshot=false
+          if [ "${DELETED:-0}" -gt 0 ] && [ -s "$dir/deleted.ids" ] && [ -s "$dir/caches.ndjson" ]; then
+            # `actions/cache/usage` answered the deletes of this very run with
+            # the figures from before them (#16743), so a deleting run reports
+            # its own listing minus the deletions that succeeded: a failed one
+            # is still listed, so it still counts.
+            if ! totals="$(jq -rs --rawfile deleted "$dir/deleted.ids" "$REPORT_JQ" "$dir/caches.ndjson")"; then
+              echo "::warning::rust-cache-prune: could not compute the cache usage left by this run (see the error above)"
+              exit 1
+            fi
+            IFS=$'\t' read -r bytes count <<<"$totals"
+            snapshot=true
+          else
+            if ! usage="$(gh api "repos/$REPO/actions/cache/usage")"; then
+              echo "::warning::rust-cache-prune: could not read actions/cache/usage (see the error above)"
+              exit 1
+            fi
+            bytes="$(jq -r '.active_caches_size_in_bytes' <<<"$usage")"
+            count="$(jq -r '.active_caches_count' <<<"$usage")"
           fi
-          bytes="$(jq -r '.active_caches_size_in_bytes' <<<"$usage")"
-          count="$(jq -r '.active_caches_count' <<<"$usage")"
           pct=$((bytes * 100 / cap))
           gb="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1000000000 }')"
           freed_gb="$(awk -v b="${FREED_BYTES:-0}" 'BEGIN { printf "%.2f", b / 1000000000 }')"
@@ -174,6 +203,12 @@ jobs:
             echo "| Active caches | ${count} |"
             echo "| Deleted this run | ${DELETED:-0} entries, ${freed_gb} GB |"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$snapshot" = true ]; then
+            {
+              echo ""
+              echo "Size and count are this run's snapshot: the cache listing its plan was built from, minus the ${DELETED} caches it deleted. Caches that other runs saved since, or that GitHub evicted since, are not reflected."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [ "$PRUNE_FAILED" = "true" ]; then
             echo "::warning::rust-cache-prune: the prune step failed before deleting anything; see its log"
