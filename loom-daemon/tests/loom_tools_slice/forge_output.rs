@@ -11,6 +11,7 @@ use super::{base, managed_checkout, recording_gh_allowed, run, TOOLS};
 fn forge(home: &Path, repo: &Path, bin: &Path) -> Command {
     let mut cmd = base(TOOLS, home, repo);
     cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LOOM_GH_BIN", bin.join("gh"))
         .env("TMPDIR", home)
         .arg("forge");
     cmd

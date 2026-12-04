@@ -12,7 +12,7 @@ pub fn run_in_attempt(command: &mut Command) -> (Output, TraceAttributes) {
     let journal = Journal::for_context(&context);
     let attempt = journal
         .start(
-            TraceContext::root(true),
+            TraceContext::derived("forge-output-test", &["attempt"]),
             None,
             SpanName::RoleAttempt,
             Utc::now(),
