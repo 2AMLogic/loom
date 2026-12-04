@@ -1678,6 +1678,7 @@ Operator direction (2026-10-20): Champion makes the call itself when the answer 
 1. **Kept-set check, deterministic, no judgment.** If any changed file, or any `previous_filename` on a rename, matches `KEPT_SET_PATTERNS` (hardcoded above, so no config can narrow it), or the file list cannot be read, **stop: hold as today.** No confidence is formed, so a high-confidence misjudgment cannot reach a kept-set path. Unmatched but uncertain also holds (the confidence step below).
 2. **State the confidence** (0-1) that a human would release this PR, from the evidence only: revertability (does `git revert -m 1` undo it), blast radius, Judge review depth (named files, what was run), and cited operator rulings on the same kind of PR (PR or comment links, e.g. a `clear the hold —` comment). A ruling that cannot be linked is not evidence. Name the single axis that was red.
 3. **Compare with the threshold.** `champion.mergeRisk.selfReleaseConfidence`, a number in (0, 1], absent = 0.9, read below. At or above it: self-release. Below it, or when the key is `1.0`: hold exactly as today.
+4. **Validate the record before passing (#16697).** A complete record is a prerequisite: the block (and Step 2's final comment body) must carry `<!-- champion:merge-risk-self-release -->` on its own line plus `- **Confidence**: <0-1> (threshold <0-1>)` matching `calibration.rs::parse_confidence`, with the score clearing the recorded threshold (`self_release_record_valid`). Otherwise treat it as a hold (post nothing, merge nothing). Do not post a standalone self-release marker from any other path.
 
 ```bash
 PR_NUMBER=<number>
@@ -1699,6 +1700,11 @@ self_release_clears() {
   local t
   t=$(self_release_threshold)
   awk -v t="$t" -v c="$1" 'BEGIN { exit !(t < 1 && c ~ /^[0-9]*\.?[0-9]+$/ && c + 0 >= t + 0 && c + 0 <= 1) }'
+}
+
+# Check the decision block with the same writer rule Step 2 applies to the full comment.
+self_release_record_valid() {
+  jq -Rse -L ./.loom/scripts/lib 'include "champion-self-release-record"; release_record | complete' <<<"$1" >/dev/null
 }
 
 # Exit 0 (= HOLD) on any kept-set hit, an unreadable list or an empty one.
@@ -1726,30 +1732,38 @@ elif [ "$OPEN_CONDITION" = true ]; then
 else
   SELF_CONF=<0-1, stated from the evidence above>
   if self_release_clears "$SELF_CONF"; then
-    SELF_RELEASE=true
     SELF_AXIS="<the axis that was red>"
     SELF_EVIDENCE="<revertability; blast radius; Judge review depth; cited rulings as links>"
-    # Held PR: un-stick it for this pass; the reversal block names the release.
-    if [ "$PRIOR_HOLD" = true ] && [ -z "$RELEASE_REASON" ]; then
-      RELEASE_REASON="Champion self-release (confidence $SELF_CONF >= $(self_release_threshold))"
-      MERGE_BLOCKED_BY_HOLD=false
-      HOLD_REVERSAL_BLOCK="<!-- champion:merge-risk-hold-cleared -->
+    SELF_THR=$(self_release_threshold)
+    SELF_RELEASE_BLOCK="<!-- champion:merge-risk-self-release -->
+**Champion self-release** (head $(jq -r '.headRefOid' <<<"$PR_JSON")):
+
+- **Axis**: $SELF_AXIS
+- **Confidence**: $SELF_CONF (threshold $SELF_THR)
+- **Evidence**: $SELF_EVIDENCE
+"
+    if self_release_record_valid "$SELF_RELEASE_BLOCK"; then
+      SELF_RELEASE=true
+      # Held PR: un-stick it for this pass; the reversal block names the release.
+      if [ "$PRIOR_HOLD" = true ] && [ -z "$RELEASE_REASON" ]; then
+        RELEASE_REASON="Champion self-release (confidence $SELF_CONF >= $SELF_THR)"
+        MERGE_BLOCKED_BY_HOLD=false
+        HOLD_REVERSAL_BLOCK="<!-- champion:merge-risk-hold-cleared -->
 **Reversing a prior merge-risk hold** (held $HOLD_AT):
 
 - **What released it**: $RELEASE_REASON
 - **Axis that flipped**: $SELF_AXIS: <the concrete, falsifiable reason it is now clear>
 - **Original hold concern**: <QUOTE_THE_AXIS_AND_CONCERN_FROM_THE_HOLD_COMMENT>
 "
+      fi
+      loom-daemon park-record decision --pr "$PR_NUMBER" --outcome self-release --confidence "$SELF_CONF" >/dev/null 2>&1 || true
+      # PASS the `merge-risk` criterion and continue to `critical-files`. Step 2 posts the block(s) below.
+    else
+      SELF_RELEASE=false
+      SELF_RELEASE_BLOCK=""
+      loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold >/dev/null 2>&1 || true
+      : # incomplete self-release record (#16697): hold as today, never post marker
     fi
-    SELF_RELEASE_BLOCK="<!-- champion:merge-risk-self-release -->
-**Champion self-release** (head $(jq -r '.headRefOid' <<<"$PR_JSON")):
-
-- **Axis**: $SELF_AXIS
-- **Confidence**: $SELF_CONF (threshold $(self_release_threshold))
-- **Evidence**: $SELF_EVIDENCE
-"
-    loom-daemon park-record decision --pr "$PR_NUMBER" --outcome self-release --confidence "$SELF_CONF" >/dev/null 2>&1 || true
-    # PASS the `merge-risk` criterion and continue to `critical-files`. Step 2 posts the block(s) below.
   else
     loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold --confidence "$SELF_CONF" >/dev/null 2>&1 || true
     : # below threshold or disabled: hold as today
@@ -1761,6 +1775,7 @@ fi
 
 - **A high confidence never overrides the kept set**, because step 1 runs first and ends the attempt. A kept-set PR is never self-released at any confidence, including `1.0`.
 - **`champion.mergeRisk.selfReleaseConfidence=1.0` never self-releases.** `self_release_clears` returns false for any threshold of 1.0.
+- **A complete record is a prerequisite (#16697).** `<!-- champion:merge-risk-self-release -->` is posted only through Step 2's pre-merge comment when `SELF_RELEASE=true` and the shared record check accepts the final comment body (standalone marker plus `- **Confidence**: <0-1> (threshold <0-1>)` clearing its threshold). Without that record, hold instead of posting or merging; never post a standalone marker from any other path.
 - **Nothing is carried over.** The confidence is formed on this pass against this head SHA; a self-release comment on an earlier head is never read as a release (the sticky precheck does not look for it), so a push after a self-release gets a fresh decision. The comment is an audit record of a decision made in the same pass as the merge, in the same comment as the reversal block, so it creates no new trusted-marker input (`comment-trust.md`).
 - **Not the shadow score.** The confidence is not the #8545 pre-score, which never changes a verdict ([`champion-merge-risk-shadow.md`](champion-merge-risk-shadow.md)).
 - **Telemetry on every decision.** The `park-record decision` calls above (and the `pass` call in the all-green row of the decision rule: `--outcome pass --confidence 1`) export the outcome and confidence as `hold.transition` records (`loom.hold.confidence_pct`), so calibration can be checked against later reverts and operator overrides. Best-effort: a failed call changes nothing. The 7-day revert comparison is `loom-daemon champion-hold self-release-calibration` (#12952).
@@ -3529,6 +3544,13 @@ posts nothing naming an actor. The one durable signal is this comment. Therefore
   `merge-risk`'s sticky-hold precheck), this comment must additionally carry the
   `HOLD_REVERSAL_BLOCK` built there. That block is never suppressed by the
   hold-notice idempotency guard — see "Sticky holds" (#4742).
+- **If the PR cleared `merge-risk` via self-release** (`SELF_RELEASE=true`,
+  #12950/#16697), `SELF_RELEASE_BLOCK` must contain the standalone marker and
+  this decision’s score and threshold. Calibration reads the first confidence
+  line in `PRE_MERGE_BODY`, so put the current block before the reversal and
+  verify that the assembled comment reports the same line before posting.
+  A failed check holds the PR before posting or merging. Only a self-release
+  may post a standalone self-release marker.
 
 **Every bullet below is a claim about a specific criterion's result, not
 boilerplate praise — only write it if that criterion's check-loop actually ran
@@ -3595,7 +3617,7 @@ fi
 # held, mandatory when this merge reverses a prior hold (#4742).
 # $SELF_RELEASE_BLOCK (the `merge-risk` criterion's "Self-release", #12950): empty unless
 # Champion cleared the merge-risk judgment on its own confidence.
-./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$(cat <<EOF
+PRE_MERGE_BODY=$(cat <<EOF
 **Champion Auto-Merge**
 
 This PR meets all safety criteria for automatic merging:
@@ -3609,15 +3631,25 @@ ${RESYNC_BULLET:+$RESYNC_BULLET
 - Updated recently ($HOURS_AGO hours ago)
 - $CI_STATUS
 
-$HOLD_REVERSAL_BLOCK
 ${SELF_RELEASE_BLOCK:-}
+$HOLD_REVERSAL_BLOCK
 **Proceeding with merge...** If this was merged in error, you can revert with:
 \`git revert -m 1 <merge-sha>\`
 
 ---
 *Automated by Champion role*
 EOF
-)" || {
+)
+
+# A quoted prior assessment must never supply the current release record (#16697).
+if ! jq -Rse -L ./.loom/scripts/lib --arg self_release "${SELF_RELEASE:-false}" --arg block "${SELF_RELEASE_BLOCK:-}" \
+    'include "champion-self-release-record"; can_post($self_release; $block)' \
+    <<<"$PRE_MERGE_BODY" >/dev/null; then
+  echo "Self-release record incomplete or unauthorized for #$PR_NUMBER — holding, NOT posting or merging" >&2
+  exit 1
+fi
+
+./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$PRE_MERGE_BODY" || {
   # Provenance is a precondition, not a courtesy: no comment, no merge.
   # In a batch loop: `continue`. In a single-PR invocation: exit without merging.
   echo "Pre-merge comment failed for #$PR_NUMBER — NOT merging this pass"
