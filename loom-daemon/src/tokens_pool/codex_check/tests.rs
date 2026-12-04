@@ -1123,7 +1123,7 @@ fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trunc
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 1);
-        assert_eq!(guard.bytes_read, initial_len);
+        assert_eq!(guard.payload_bytes, initial_len);
     }
 
     // 2. Unchanged file: never opened (chmod 000 + open count check).
@@ -1141,7 +1141,7 @@ fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trunc
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
-    // 3a. Appended non-rate-limit line: reads only new bytes, preserves prior snapshot.
+    // An appended noise line preserves the snapshot. Only its payload is parsed.
     let noise = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n";
     {
         let mut f = std::fs::OpenOptions::new()
@@ -1155,10 +1155,10 @@ fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trunc
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 2);
-        assert_eq!(guard.bytes_read, initial_len + noise.len() as u64);
+        assert_eq!(guard.payload_bytes, initial_len + noise.len() as u64);
     }
 
-    // 3b. Appended newer rate_limits line: reads only new bytes, matches full parse.
+    // An appended rate_limits line updates the snapshot and matches a full parse.
     let second_line = rollout_line("2026-09-21T11:00:00Z", 62.5, 9.0);
     let second_bytes = format!("{second_line}\n");
     {
@@ -1175,7 +1175,10 @@ fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trunc
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 3);
-        assert_eq!(guard.bytes_read, initial_len + noise.len() as u64 + second_bytes.len() as u64);
+        assert_eq!(
+            guard.payload_bytes,
+            initial_len + noise.len() as u64 + second_bytes.len() as u64
+        );
     }
 
     // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
@@ -1186,4 +1189,27 @@ fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trunc
     assert_eq!(s_after_trunc, extract_usage_snapshot(&shorter, mtime).unwrap());
     assert!((s_after_trunc.primary.unwrap().used_fraction - 0.05).abs() < 1e-9);
     assert_eq!(cache.lock().unwrap().opens, 4);
+}
+
+#[test]
+fn longer_rewrites_replace_or_clear_the_cached_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(tmp.path(), "rollout-rewrite.jsonl", std::slice::from_ref(&line));
+    let cache = Mutex::new(SnapshotCursorCache::default());
+    let mtime = at(1_789_984_800);
+    assert!(snapshot_for_rollout_in(&cache, &path, mtime).is_some());
+
+    // Changing 4% to 49% grows the same file by one byte.
+    let updated = rollout_line("2026-09-21T10:00:00Z", 15.0, 49.0);
+    fs::write(&path, format!("{updated}\n")).unwrap();
+    let expected = extract_usage_snapshot(&updated, mtime).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), Some(expected));
+
+    // The next, still longer rewrite contains no reading at all.
+    let replacement = format!(r#"{{"message":"{}"}}"#, "x".repeat(updated.len()));
+    fs::write(&path, format!("{replacement}\n")).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(cache.lock().unwrap().opens, 3);
 }

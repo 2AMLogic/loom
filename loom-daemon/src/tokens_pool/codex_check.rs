@@ -78,7 +78,7 @@ use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
 use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor};
+use crate::observability::ops::quota::tail::{BoundaryFingerprint, CursorAction, FileCursor};
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -467,9 +467,10 @@ fn system_time_to_utc(at: std::time::SystemTime) -> DateTime<Utc> {
 /// Upper bound on cached rollout snapshot cursors kept in memory.
 const MAX_CACHED_SNAPSHOTS: usize = 4_096;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct CachedSnapshot {
     cursor: FileCursor,
+    boundary: BoundaryFingerprint,
     snapshot: Option<UsageSnapshot>,
 }
 
@@ -479,7 +480,7 @@ struct SnapshotCursorCache {
     #[cfg(test)]
     opens: u64,
     #[cfg(test)]
-    bytes_read: u64,
+    payload_bytes: u64,
 }
 
 impl SnapshotCursorCache {
@@ -507,64 +508,59 @@ fn snapshot_cache() -> &'static Mutex<SnapshotCursorCache> {
     SNAPSHOT_CACHE.get_or_init(|| Mutex::new(SnapshotCursorCache::default()))
 }
 
-struct SnapshotRead {
-    text: String,
-    next_offset: u64,
-    post_meta: std::fs::Metadata,
-    bytes_read: u64,
-    was_reset: bool,
-}
-
-/// Read newly appended bytes from `from_offset` (or the tail of `path`, at
-/// most [`MAX_TAIL_BYTES`], when `from_offset` is `None` or the file shrank),
-/// dropping a leading partial line whenever the read did not start on a known
-/// line boundary.
-fn read_snapshot_range(path: &Path, from_offset: Option<u64>) -> Option<SnapshotRead> {
+/// Read at most one tail window. Only carry the cached reading forward if the
+/// opened file still matches both the cursor metadata and its saved boundary.
+fn read_snapshot_range(
+    path: &Path,
+    previous: Option<&CachedSnapshot>,
+    mtime: DateTime<Utc>,
+) -> Option<(CachedSnapshot, usize)> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).ok()?;
-    let post_meta = file.metadata().ok()?;
-    let len = post_meta.len();
-    let tail_floor = len.saturating_sub(MAX_TAIL_BYTES);
-    let (start, drop_leading_partial, was_reset) = match from_offset {
-        Some(offset) if offset <= len => {
-            if offset >= tail_floor {
-                (offset, false, false)
-            } else {
-                (tail_floor, true, false)
-            }
-        }
-        Some(_) => (tail_floor, tail_floor > 0, true),
-        None => (tail_floor, tail_floor > 0, true),
-    };
+    let meta = file.metadata().ok()?;
+    let mut next = previous.cloned().unwrap_or_default();
+    if !matches!(next.cursor.classify(&meta), CursorAction::Append(_))
+        || !next
+            .boundary
+            .verify_before_offset(&mut file, next.cursor.offset)
+            .ok()?
+    {
+        next = CachedSnapshot::default();
+    }
+
+    let start = next
+        .cursor
+        .offset
+        .max(meta.len().saturating_sub(MAX_TAIL_BYTES));
+    let skipped_prefix = start > next.cursor.offset;
     file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(len.saturating_sub(start)).unwrap_or(0));
-    file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    let bytes_read = buf.len() as u64;
-    let next_offset = buf
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(start, |idx| start + idx as u64 + 1);
-    let raw = String::from_utf8_lossy(&buf).into_owned();
-    let text = if drop_leading_partial {
-        raw.split_once('\n')
-            .map_or(String::new(), |(_, rest)| rest.to_string())
+    let mut buf = vec![0; usize::try_from(meta.len() - start).ok()?];
+    file.read_exact(&mut buf).ok()?;
+    if let Some(last_newline) = buf.iter().rposition(|&b| b == b'\n') {
+        if skipped_prefix {
+            next.boundary = BoundaryFingerprint::default();
+        }
+        let consumed = &buf[..=last_newline];
+        next.boundary.push(consumed);
+        next.cursor.offset = start + consumed.len() as u64;
+    }
+    next.cursor.update_meta(&meta);
+
+    let raw = String::from_utf8_lossy(&buf);
+    let text = if skipped_prefix {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
-        raw
+        &raw
     };
-    Some(SnapshotRead {
-        text,
-        next_offset,
-        post_meta,
-        bytes_read,
-        was_reset,
-    })
+    if let Some(snapshot) = extract_usage_snapshot(text, mtime) {
+        next.snapshot = Some(snapshot);
+    }
+    Some((next, buf.len()))
 }
 
-/// Read the latest `rate_limits` snapshot from one rollout file using a
-/// per-file [`FileCursor`] cache: unchanged files are never opened, appends
-/// read only newly appended bytes, and truncations/replacements reset to a
-/// fresh tail read.
+/// Unchanged files need only a stat. Appends are parsed from the saved line
+/// boundary. A truncation, replacement or boundary mismatch gets a fresh tail.
 fn snapshot_for_rollout_in(
     cache_mutex: &Mutex<SnapshotCursorCache>,
     path: &Path,
@@ -572,87 +568,42 @@ fn snapshot_for_rollout_in(
 ) -> Option<UsageSnapshot> {
     let meta = std::fs::metadata(path).ok()?;
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let from_offset = {
+    let previous = {
         let cache = cache_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.entries.get(&key) {
-            Some(entry) => match entry.cursor.classify(&meta) {
-                CursorAction::Unchanged => return entry.snapshot.clone(),
-                CursorAction::Append(offset) => Some(offset),
-                CursorAction::Reset => None,
-            },
-            None => None,
+        let entry = cache.entries.get(&key);
+        if let Some(prior) = entry {
+            if prior.cursor.classify(&meta) == CursorAction::Unchanged {
+                return prior.snapshot.clone();
+            }
         }
+        entry.cloned()
     };
 
-    let Some(read) = read_snapshot_range(path, from_offset) else {
-        if from_offset.is_none() {
-            let mut cache = cache_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let read = read_snapshot_range(path, previous.as_ref(), mtime);
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Publish or invalidate only the entry we read. Another probe can refresh
+    // the same path while this one has the file open.
+    let current = cache.entries.get(&key) == previous.as_ref();
+    let Some((next, _payload_bytes)) = read else {
+        if current && previous.is_some_and(|p| p.cursor.classify(&meta) == CursorAction::Reset) {
             cache.entries.remove(&key);
         }
         return None;
     };
-    let newly_found = extract_usage_snapshot(&read.text, mtime);
-
-    let mut cache = cache_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(test)]
     {
         cache.opens += 1;
-        cache.bytes_read += read.bytes_read;
+        cache.payload_bytes += _payload_bytes as u64;
     }
-    #[cfg(not(test))]
-    let _ = read.bytes_read;
-
-    if from_offset.is_none() || read.was_reset {
-        let entry = CachedSnapshot {
-            cursor: FileCursor::from_meta(read.next_offset, &read.post_meta),
-            snapshot: newly_found.clone(),
-        };
-        cache.entries.insert(key, entry);
+    let snapshot = next.snapshot.clone();
+    if current {
+        cache.entries.insert(key, next);
         cache.evict_if_full();
-        return newly_found;
     }
-
-    let expected_offset = from_offset.unwrap_or(0);
-    let new_id = FileCursor::from_meta(0, &read.post_meta).identity;
-    if let Some(entry) = cache.entries.get_mut(&key) {
-        if entry.cursor.offset == expected_offset
-            && (entry.cursor.identity.is_none() || entry.cursor.identity == new_id)
-        {
-            if newly_found.is_some() {
-                entry.snapshot = newly_found;
-            }
-            entry.cursor.offset = read.next_offset;
-            entry.cursor.update_meta(&read.post_meta);
-        }
-        return entry.snapshot.clone();
-    }
-
-    // Entry was evicted while we read: fall back to a fresh tail read.
-    drop(cache);
-    let full = read_snapshot_range(path, None)?;
-    let snapshot = extract_usage_snapshot(&full.text, mtime);
-    let mut cache = cache_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(test)]
-    {
-        cache.opens += 1;
-        cache.bytes_read += full.bytes_read;
-    }
-    cache.entries.insert(
-        key,
-        CachedSnapshot {
-            cursor: FileCursor::from_meta(full.next_offset, &full.post_meta),
-            snapshot: snapshot.clone(),
-        },
-    );
-    cache.evict_if_full();
     snapshot
 }
 
