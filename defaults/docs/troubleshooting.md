@@ -792,8 +792,9 @@ left on it. The root defaults to `$HOME/.cache/loom/session-scratch` and is
 overridable per repo (`guards.scratchRoot`) or per host
 (`LOOM_GUARD_SCRATCH_ROOT`). Only your own directory is removable: not the root
 itself, not another session's directory under the same root, and not anything a
-symlink inside yours points at. On a runtime that exports no session identity,
-or with a daemon without the verb, the four-step hand recipe is the fallback.
+symlink inside yours points at. If your hook supplies no session identity,
+use your worktree's `target/` for Cargo builds. If the helper is unavailable
+and you know your hook's session id, use the four-step hand recipe.
 Full admission rule, the rejected-root shapes, and why removal is a guard
 carve-out rather than a `loom-daemon` subcommand:
 [`guard-hooks.md` → Session-owned scratch directories](guard-hooks.md#session-owned-scratch-directories-8460).

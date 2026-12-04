@@ -2211,9 +2211,10 @@ all), so until someone verifies it live, assume neither can remove the other's
 directory: each session removes what it created, by the id its own hooks
 receive.
 
-**The fallback, by hand** — a runtime that exports no session identity, or a
-daemon without the verb — is the same four steps, with the id *your hook
-receives* (under Claude Code, `$CLAUDE_CODE_SESSION_ID`):
+If your hook supplies no session identity, build into your worktree's
+`target/` directory. **The fallback, by hand** requires knowing the id your
+hook receives (under Claude Code, `$CLAUDE_CODE_SESSION_ID`). If the helper
+is unavailable and you know that id, follow these four steps.
 
 ```bash
 # 1. Read-only: print this session's scratch dir. (Steps 2-4 need the value

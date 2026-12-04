@@ -23,7 +23,7 @@
 //!
 //! # Creating is harmless; removal stays the hook's decision
 //!
-//! Nothing here deletes. [`create`] reads the session id from
+//! Removing an allocated directory goes through the hook. [`create`] reads the session id from
 //! `CLAUDE_CODE_SESSION_ID`, which the *caller's* environment supplies and a
 //! caller can therefore forge — and that costs the forger only a directory it
 //! cannot remove, because the hook still requires the id on ITS stdin to match
@@ -337,8 +337,8 @@ impl fmt::Display for CreateError {
                 f,
                 "no session identity: ${SESSION_ENV} is unset or not a plausible session id, so the \
                  directory cannot be named for the session that must later remove it. Claude Code \
-                 exports it to every Bash tool command; elsewhere follow the hand recipe in \
-                 defaults/docs/guard-hooks.md -> 'Session-owned scratch directories'"
+                 exports it to Bash tool commands. For a Cargo build, use the worktree's target/ \
+                 directory. Manual scratch setup requires knowing the session id your hook receives"
             ),
             Self::BadName(name) => write!(
                 f,
@@ -404,9 +404,29 @@ pub fn create(
         .root
         .map_err(CreateError::Root)?;
     let dir = root.join(sid);
-    ensure_session_dir(&dir, sid)?;
+    std::fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
+    ensure_dir(&dir)?;
     let child = dir.join(name);
-    ensure_dir(&child)?;
+    if has_marker(&dir, sid)? {
+        ensure_dir(&child)?;
+        return Ok(child);
+    }
+
+    // Coordinate first-time adoption without adding a lock file to the directory.
+    // If marker publication fails, no sibling allocator can have reused our new
+    // child while waiting for the marker.
+    let session_dir = std::fs::File::open(&dir).map_err(|e| io_err(&dir, e))?;
+    session_dir.lock().map_err(|e| io_err(&dir, e))?;
+    let marked = has_marker(&dir, sid)?;
+    let created = ensure_dir(&child)?;
+    if !marked {
+        if let Err(err) = write_marker(&dir, sid) {
+            if created {
+                std::fs::remove_dir(&child).map_err(|e| io_err(&child, e))?;
+            }
+            return Err(err);
+        }
+    }
     Ok(child)
 }
 
@@ -418,59 +438,56 @@ fn io_err(path: &Path, source: std::io::Error) -> CreateError {
 }
 
 /// A plain directory at `path`: an existing one is reused, a missing one is
-/// created, and anything else (a file, a symlink) is refused.
-fn ensure_dir(path: &Path) -> Result<(), CreateError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_dir() => Err(CreateError::NotADirectory(path.to_path_buf())),
-        Ok(_) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(path).map_err(|e| io_err(path, e))
+/// created, and anything else (a file, a symlink) is refused. Returns true
+/// only to the caller that actually created the directory.
+fn ensure_dir(path: &Path) -> Result<bool, CreateError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path)
+                .map_err(|e| io_err(path, e))?
+                .is_dir()
+            {
+                Ok(false)
+            } else {
+                Err(CreateError::NotADirectory(path.to_path_buf()))
+            }
         }
         Err(source) => Err(io_err(path, source)),
     }
 }
 
-fn ensure_session_dir(dir: &Path, sid: &str) -> Result<(), CreateError> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if !meta.is_dir() => return Err(CreateError::NotADirectory(dir.to_path_buf())),
-        Ok(_) => {}
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
-        }
-        Err(source) => return Err(io_err(dir, source)),
-    }
-    match marker_session(dir) {
-        Some(recorded) if recorded == sid => Ok(()),
-        Some(recorded) => Err(CreateError::MarkerConflict {
-            dir: dir.to_path_buf(),
-            recorded: Some(recorded),
-        }),
-        None => match std::fs::symlink_metadata(dir.join(MARKER)) {
-            // Present, but naming no one legibly: a symlink, a directory, or a
-            // malformed file. Not this call's to replace.
-            Ok(_) => Err(CreateError::MarkerConflict {
-                dir: dir.to_path_buf(),
-                recorded: None,
-            }),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => write_marker(dir, sid),
-            Err(source) => Err(io_err(dir, source)),
-        },
+fn has_marker(dir: &Path, sid: &str) -> Result<bool, CreateError> {
+    let marker = dir.join(MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => verify_marker(dir, sid).map(|()| true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(&marker, e)),
     }
 }
 
-/// Write the marker through a temp file and a rename, so a concurrent reader
-/// (the hook, a sibling `scratch dir` call) sees either no marker or a
-/// complete one, never a half-written file that names no one.
+fn verify_marker(dir: &Path, sid: &str) -> Result<(), CreateError> {
+    let recorded = marker_session(dir);
+    if recorded.as_deref() == Some(sid) {
+        Ok(())
+    } else {
+        Err(CreateError::MarkerConflict {
+            dir: dir.to_path_buf(),
+            recorded,
+        })
+    }
+}
+
+/// Publish the complete marker without replacing an entry from a manual setup.
 fn write_marker(dir: &Path, sid: &str) -> Result<(), CreateError> {
-    let tmp = dir.join(format!("{MARKER}.{pid}.tmp", pid = std::process::id()));
-    let mut file = std::fs::File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
-    file.write_all(format!("session={sid}\n").as_bytes())
-        .map_err(|e| io_err(&tmp, e))?;
-    drop(file);
-    std::fs::rename(&tmp, dir.join(MARKER)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_err(dir, e)
-    })
+    let marker = dir.join(MARKER);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_err(dir, e))?;
+    writeln!(tmp, "session={sid}").map_err(|e| io_err(tmp.path(), e))?;
+    match tmp.persist_noclobber(&marker) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => verify_marker(dir, sid),
+        Err(e) => Err(io_err(&marker, e.error)),
+    }
 }
 
 /// The repo the hook reads `guards.scratchRoot` from and screens the root
@@ -899,6 +916,57 @@ mod tests {
         let child = create_under(home.path(), Some(OsStr::new(SID)), "t").unwrap();
         assert_eq!(child, dir.join("t"));
         assert_eq!(marker_session(&dir).as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn concurrent_allocations_reuse_the_winning_marker_and_child() {
+        const CALLERS: usize = 8;
+        let repo = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let allocate = |name: &str| {
+            create(repo.path(), None, Some(root.path().as_os_str()), Some(OsStr::new(SID)), name)
+        };
+        // Distinct children in an unmarked session, then contenders for one new
+        // child in the now-marked session.
+        for shared in [false, true] {
+            let start = std::sync::Barrier::new(CALLERS);
+            std::thread::scope(|scope| {
+                for i in 0..CALLERS {
+                    let name = if shared {
+                        "shared".into()
+                    } else {
+                        format!("child-{i}")
+                    };
+                    let start = &start;
+                    let allocate = &allocate;
+                    scope.spawn(move || {
+                        start.wait();
+                        assert!(allocate(&name).unwrap().is_dir());
+                    });
+                }
+            });
+        }
+        let dir = root.path().join(SID);
+        assert_eq!(marker_session(&dir).as_deref(), Some(SID));
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), CALLERS + 2);
+    }
+
+    #[test]
+    fn marker_publication_preserves_and_checks_an_existing_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER);
+        for winner in [SID, PEER] {
+            let contents = format!("session={winner}\nkeep this line\n");
+            std::fs::write(&marker, &contents).unwrap();
+            let result = write_marker(dir.path(), SID);
+            if winner == SID {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(CreateError::MarkerConflict { .. })));
+            }
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), contents);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

@@ -37,7 +37,8 @@ pub struct RemoteExecArgs {
 
 #[derive(clap::Args)]
 pub struct StatusArgs {
-    /// Repository root. Defaults to the current directory.
+    /// Repository root. Defaults to the Git root of the current directory,
+    /// or the current directory outside a worktree.
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
 
@@ -75,14 +76,15 @@ impl GuardsCommand {
 impl StatusArgs {
     fn run(self) -> Result<()> {
         let inputs = Inputs {
-            repo_root: self
-                .repo
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from(".")),
+            repo_root: self.repo.unwrap_or_else(|| {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                crate::session_scratch::repo_root_for(&cwd)
+            }),
             home: std::env::var_os("HOME").map(PathBuf::from),
             now: chrono::Utc::now(),
             ask_threshold: self.ask_threshold,
             log_path: std::env::var_os("LOOM_GUARD_DECISION_LOG_FILE").map(PathBuf::from),
+            inherited_scratch_root: std::env::var_os(crate::session_scratch::ROOT_ENV),
             scratch_free_gb: None,
         };
         let report = guards_status::collect(&inputs);

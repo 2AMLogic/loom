@@ -30,6 +30,8 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+mod exec_support;
+
 const DAEMON: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const WORKFLOW_HOOK: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-loom-workflow.sh");
@@ -398,7 +400,8 @@ fn helper_refusals_print_nothing_and_change_nothing() {
     let out = f.scratch_dir(None, None, "cargo-target");
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("CLAUDE_CODE_SESSION_ID"));
+    let reason = String::from_utf8_lossy(&out.stderr);
+    assert!(reason.contains("CLAUDE_CODE_SESSION_ID") && reason.contains("worktree's target/"));
     assert!(!f.home.join(".cache").exists(), "nothing was created");
 
     // An escaping name.
@@ -422,6 +425,116 @@ fn helper_refusals_print_nothing_and_change_nothing() {
         format!("session={PEER}\n")
     );
     assert!(!session_dir.join("cargo-target").exists());
+}
+
+#[test]
+fn refused_child_leaves_the_unmarked_session_directory_intact() {
+    let f = Fixture::new();
+    let dir = f.home.join(".cache/loom/session-scratch").join(SID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("file");
+    let link = dir.join("link");
+    std::fs::write(&file, "keep").unwrap();
+    std::os::unix::fs::symlink(&f.home, &link).unwrap();
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    for name in ["file", "link"] {
+        let out = f.scratch_dir(Some(SID), None, name);
+        assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(1), true));
+        assert_eq!(listing(), before);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        assert_eq!(std::fs::read_link(&link).unwrap(), f.home);
+    }
+}
+
+#[test]
+fn guards_status_probes_the_effective_scratch_volume_from_a_subdirectory() {
+    let f = Fixture::new();
+    let src = f.repo.join("src");
+    let config_root = f.root.path().join("configured-volume");
+    let inherited = f.root.path().join("launcher-volume");
+    let settings = f.root.path().join("settings-volume");
+    for dir in [
+        &src,
+        &config_root,
+        &inherited,
+        &settings,
+        &f.repo.join(".loom"),
+        &f.repo.join(".claude"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let config = json!({"guards":{"scratchRoot":config_root}, "autonomous":{"worktreeReaper":{"diskWarnFreeGb":5}}});
+    std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
+
+    let bin = f.root.path().join("bin");
+    exec_support::write_executable(
+        &bin.join("df"),
+        r#"#!/bin/sh
+case "$2" in
+    */configured-volume) free=0 ;;
+    */launcher-volume|*/settings-volume) free=10485760 ;;
+    *) exit 1 ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\nvolume 20000000 0 %s 0%% /\n' "$free"
+"#,
+    );
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let check =
+        |cwd: &Path, launcher: Option<&Path>, root: &Path, source, origin: Option<&str>, free| {
+            let mut cmd = f.command(DAEMON);
+            cmd.current_dir(cwd)
+                .args(["guards", "status", "--json"])
+                .env("PATH", &path)
+                .env_remove("LOOM_WORKTREE_REAPER_DISK_WARN_GB");
+            if let Some(launcher) = launcher {
+                cmd.env("LOOM_GUARD_SCRATCH_ROOT", launcher);
+            }
+            let out = Fixture::output(&mut cmd);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let scratch = &report["scratch"];
+            assert_eq!(scratch["root"], json!(root));
+            assert_eq!(scratch["source"], json!(source));
+            assert_eq!(scratch["origin"], json!(origin));
+            assert_eq!(scratch["free_gb"], json!(free));
+            assert_eq!(scratch["warn_free_gb"], 5);
+            let low = report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning["headline"] == "SCRATCH-ROOT-LOW-DISK");
+            assert_eq!(low, free < 5);
+        };
+    for cwd in [&f.repo, &src] {
+        check(cwd, None, &config_root, "config", Some(".loom/config.json"), 0);
+    }
+    check(&src, Some(&inherited), &inherited, "env", None, 10);
+    let settings_path = f.repo.join(".claude/settings.local.json");
+    let set = |value: &Path| {
+        let env = json!({"env":{"LOOM_GUARD_SCRATCH_ROOT":value}});
+        std::fs::write(&settings_path, env.to_string()).unwrap();
+    };
+    set(&settings);
+    check(
+        &src,
+        Some(&inherited),
+        &settings,
+        "env",
+        Some("repo .claude/settings.local.json"),
+        10,
+    );
+    set(Path::new(""));
+    check(&src, Some(&inherited), &config_root, "config", Some(".loom/config.json"), 0);
 }
 
 #[test]

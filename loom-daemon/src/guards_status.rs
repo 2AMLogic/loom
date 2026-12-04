@@ -306,7 +306,7 @@ pub struct Warning {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScratchStatus {
     pub source: Source,
-    /// The tier file that supplied a `Config` value.
+    /// The config tier or settings file that supplied the root, if any.
     pub origin: Option<String>,
     /// The value the tier supplied, as supplied.
     pub value: Option<String>,
@@ -341,6 +341,8 @@ pub struct Inputs {
     pub ask_threshold: usize,
     /// Overrides the decision log path (`LOOM_GUARD_DECISION_LOG_FILE`).
     pub log_path: Option<PathBuf>,
+    /// The launcher's scratch root when no Claude settings layer sets it.
+    pub inherited_scratch_root: Option<std::ffi::OsString>,
     /// Pins the scratch volume's free GB (tests must not read the live host
     /// disk); `None` probes it with `disk_headroom::path_free_gb`.
     pub scratch_free_gb: Option<u64>,
@@ -709,18 +711,14 @@ pub fn collect(inputs: &Inputs) -> Report {
     // Session-scratch root (#16718), resolved exactly as `loom-daemon scratch
     // dir` and the rm-scope carve-out resolve it. The hook reads
     // `LOOM_GUARD_SCRATCH_ROOT` from Claude Code's environment, so the settings
-    // `env` layers decide it here, like every other category: the highest
-    // layer that sets the variable wins, and an empty value is unset (the
-    // hook's `-n` test), so the config tier applies beneath it.
-    let env_root = layers
+    // entry, even an empty one, overrides the launcher's environment.
+    let setting = layers
         .iter()
-        .find_map(|(_, m)| m.get(session_scratch::ROOT_ENV).cloned())
-        .filter(|v| !v.is_empty());
-    let resolved = session_scratch::resolve_root(
-        repo,
-        inputs.home.as_deref(),
-        env_root.as_deref().map(std::ffi::OsStr::new),
-    );
+        .find_map(|(origin, m)| m.get(session_scratch::ROOT_ENV).map(|v| (origin, v)));
+    let env_root = setting
+        .map(|(_, v)| std::ffi::OsStr::new(v))
+        .or(inputs.inherited_scratch_root.as_deref());
+    let resolved = session_scratch::resolve_root(repo, inputs.home.as_deref(), env_root);
     let warn_free_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(
         &crate::worktree_reaper::read_worktree_reaper_config(repo),
     );
@@ -731,7 +729,10 @@ pub fn collect(inputs: &Inputs) -> Report {
             .ok()
             .and_then(|r| crate::disk_headroom::path_free_gb(r))
     });
-    let (scratch, scratch_warnings) = scratch_section(repo, &resolved, free_gb, warn_free_gb);
+    let (mut scratch, scratch_warnings) = scratch_section(repo, &resolved, free_gb, warn_free_gb);
+    if scratch.source == Source::Env {
+        scratch.origin = setting.map(|(origin, _)| origin.clone());
+    }
 
     let mut warnings = Vec::new();
 
@@ -852,7 +853,12 @@ pub fn render(r: &Report) -> String {
         .as_deref()
         .map(|w| format!("  REJECTED: {w}"))
         .unwrap_or_default();
-    let _ = writeln!(s, "  root: {shown}  source: {}{origin}{rejected}", sc.source.label());
+    let source = match sc.source {
+        Source::Env if sc.origin.is_none() => "env (inherited)",
+        Source::Env => "env",
+        source => source.label(),
+    };
+    let _ = writeln!(s, "  root: {shown}  source: {source}{origin}{rejected}");
     let free = match sc.free_gb {
         Some(g) => format!("{g} GB free on that volume"),
         None => "unknown (the volume could not be measured; not treated as 0)".to_string(),
@@ -925,6 +931,7 @@ mod tests {
             now: now(),
             ask_threshold: DEFAULT_ASK_THRESHOLD,
             log_path: None,
+            inherited_scratch_root: None,
             // The live host disk must not decide a warning assertion.
             scratch_free_gb: Some(1000),
         }
