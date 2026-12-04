@@ -627,6 +627,8 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
     use super::item_draw::Exclusion as E;
     for (reason, &n) in &w.excluded {
         let slot = match reason {
+            // The tick already reports this workspace's main-red halt.
+            E::RedMainOnly => continue,
             E::Pass(PassReason::Claimed | PassReason::Queued) | E::MergeInFlight => {
                 &mut report.skipped_in_flight
             }

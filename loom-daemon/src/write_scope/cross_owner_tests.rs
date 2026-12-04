@@ -230,6 +230,9 @@ impl Drop for TwoOwners {
     }
 }
 
+/// The head Champion evaluated for PR 7.
+const LADDER_HEAD: &str = "79219f91aa6cc9b41d3bb79a619789a655248539";
+
 /// The fleet case end to end: the Champion ladder marker written through the
 /// daemon's `GhForge` from B's checkout. The gate probes B's writer and
 /// admits the write, and the PATCH itself runs under B's writer. A's writer
@@ -253,10 +256,21 @@ fn the_ladder_write_on_a_cross_owner_repo_runs_and_is_vetted_under_the_item_owne
         let h = TwoOwners::new(register_root, true);
         let mut forge = GhForge::new(h.root_b.clone(), Some(h.repo_b.clone()))
             .with_call_site("step_ledger.reeval_ladder");
-        let rec = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now());
+        let rec = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
+        assert_eq!(rec.unwrap().head.as_deref(), Some(LADDER_HEAD));
 
         let calls = h.calls();
+        assert!(
+            !calls.iter().any(|(_, a)| a.contains("/pulls/7")),
+            "settlement must not read a newer head"
+        );
         let b = TwoOwners::dir(&h.b_cfg);
         let patches: Vec<_> = calls.iter().filter(|(_, a)| a.contains("PATCH")).collect();
         assert_eq!(patches.len(), 1, "{calls:?}");
@@ -298,7 +312,13 @@ fn the_refusal_ledger_write_targets_the_item_repo_and_runs_under_the_owners_writ
             crate::sweep_registry::SweepRegistryConfig::new(h.root_b.clone()),
         );
         let mut forge = crate::step_dispatch::step_end::refusal_forge(&reg, &h.root_b);
-        let rec = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now());
+        let rec = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
 
         let calls = h.calls();
@@ -469,8 +489,14 @@ fn a_refused_ladder_write_exports_a_record_with_both_owners_body() {
     let ((), captured) = crate::observability::ops::capture::capture(|| {
         let mut forge = GhForge::new(h.root_b.clone(), Some(h.repo_b.clone()))
             .with_call_site("step_ledger.reeval_ladder");
-        let err = reeval_ladder::record(&mut forge, 7, StepRole::ChampionMerge, chrono::Utc::now())
-            .unwrap_err();
+        let err = reeval_ladder::record(
+            &mut forge,
+            7,
+            StepRole::ChampionMerge,
+            chrono::Utc::now(),
+            Some(LADDER_HEAD),
+        )
+        .unwrap_err();
         assert!(err.error.contains("refusing the write (#9548)"), "{}", err.error);
     });
     let records: Vec<_> = captured

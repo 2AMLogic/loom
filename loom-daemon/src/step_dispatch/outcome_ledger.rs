@@ -29,7 +29,7 @@
 //! | `failed` inside the fast-fail window, Builder step | [`Effect::FastFailLadder`]: the #11854/#11872 ladder |
 //! | `failed` inside the fast-fail window, any other step | [`Effect::FastFailWindow`]: a ledger-local doubling window, never the issue quarantine |
 //! | `failed` later | [`Effect::Failed`]: counted toward the repeat cap only |
-//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]) |
+//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]); a PR's rung holds only at the head it was written at, and the local mirror of it goes with it (#16798) |
 //!
 //! Champion's other outcomes fold as: `merged`, `rejected`, `promoted`,
 //! `revise`, `operator`, `closed`, and a `--pr` triage's `triaged`,
@@ -145,7 +145,7 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -304,6 +304,8 @@ pub struct StepOutcome {
     /// `LOOM_STEP_OUTCOME` reason (`ci-pending` → `ci_pending`, #13500), so
     /// the [`EXTERNAL_WAIT_NOOPS`] match holds however the role spells it.
     pub reason: String,
+    /// The pinned head on a Champion PR hold decision, when the session reported it.
+    pub evaluated_head: Option<String>,
 }
 
 impl StepOutcome {
@@ -312,6 +314,7 @@ impl StepOutcome {
         Self {
             class,
             reason: reason.to_string(),
+            evaluated_head: None,
         }
     }
 }
@@ -477,7 +480,14 @@ pub fn parse_champion_line(
             return None;
         }
         let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|outcome| {
+        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
+            if step.acts_on_pr() && outcome.reason == "held" {
+                outcome.evaluated_head = f
+                    .get("head")
+                    .copied()
+                    .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
+                    .map(str::to_owned);
+            }
             // #16588: a stop that names the placement miss carries that
             // typed token as its reason, so the ledger and the captain
             // release read `broker_unavailable`, never a bare `skipped`
@@ -555,12 +565,12 @@ pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutc
         }
     }
     if post.moved || post.closed {
-        let reason = match line {
-            Some(l) if !(post.closed && l.reason == UNCLASSIFIED) => l.reason.as_str(),
-            _ if post.closed => "closed",
-            _ => UNCLASSIFIED,
-        };
-        return StepOutcome::new(OutcomeClass::Verdict, reason);
+        let mut verdict = line.cloned().unwrap_or(failed_unclassified);
+        verdict.class = OutcomeClass::Verdict;
+        if post.closed && verdict.reason == UNCLASSIFIED {
+            verdict.reason = "closed".into();
+        }
+        return verdict;
     }
     // #15818: a Builder that concluded with the marker alone wrote no line
     // (`builder.md` → "Signaling 'No Changes Needed'"). The marker stands in
@@ -731,6 +741,24 @@ pub enum CooldownCause {
     CaptainHold,
 }
 
+impl CooldownCause {
+    /// The snake_case wire name (identical to the serde form), for the log
+    /// line that names why a step was not drawn (#16798).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Noop => "noop",
+            Self::Refused => "refused",
+            Self::FastFail => "fast_fail",
+            Self::Landed => "landed",
+            Self::RepeatCap => "repeat_cap",
+            Self::ForgeLadder => "forge_ladder",
+            Self::ForgeLadderFallback => "forge_ladder_fallback",
+            Self::CaptainHold => "captain_hold",
+        }
+    }
+}
+
 /// Counters the ledger keeps (for `pick.decision` and the gates).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerCounters {
@@ -746,7 +774,9 @@ pub struct LedgerCounters {
 struct Entry {
     /// Non-verdict runs inside the repeat window, oldest first.
     runs: Vec<DateTime<Utc>>,
-    /// The cooldown in force, if any.
+    /// The last successfully written ladder marker, capped locally at 24 hours.
+    mirror: Option<(DateTime<Utc>, Option<String>)>,
+    /// Independent cooldowns remain in force when the PR leaves the mirrored head.
     until: Option<(DateTime<Utc>, CooldownCause)>,
     /// Consecutive fast failures of a non-Builder step ([`Effect::FastFailWindow`]):
     /// any other outcome on the pair resets it.
@@ -756,6 +786,20 @@ struct Entry {
     /// doc, "Repeated state refusals"). Any other outcome on the pair resets
     /// it.
     refusals: Option<(String, u32, DateTime<Utc>)>,
+}
+
+impl Entry {
+    fn window(&self, head: Option<&str>) -> Option<(DateTime<Utc>, CooldownCause)> {
+        let mirror = self
+            .mirror
+            .as_ref()
+            .filter(|(_, written)| super::reeval_ladder::head_matches(written.as_deref(), head))
+            .map(|(until, _)| (*until, CooldownCause::ForgeLadder));
+        self.until
+            .into_iter()
+            .chain(mirror)
+            .max_by_key(|(until, _)| *until)
+    }
 }
 
 /// Whether `outcome` is a run for the repeat cap (module doc).
@@ -932,7 +976,7 @@ impl OutcomeLedger {
                     .collect();
                 for key in keys {
                     if let Some(e) = self.entries.remove(&key) {
-                        if e.until.is_some_and(|(u, _)| u > now) {
+                        if e.window(None).is_some_and(|(u, _)| u > now) {
                             lifted.push(key.1);
                         }
                     }
@@ -1064,6 +1108,18 @@ impl OutcomeLedger {
         true
     }
 
+    /// Mirror the marker that just replaced the previous forge rung. Its
+    /// head and deadline travel together, independently of the other gates.
+    pub fn mirror_ladder(
+        &mut self,
+        item: u32,
+        rung: &super::reeval_ladder::Reeval,
+        now: DateTime<Utc>,
+    ) {
+        self.entries.entry((item, rung.step)).or_default().mirror =
+            Some((rung.next.min(add(now, MAX_SHORT_COOLDOWN)), rung.head.clone()));
+    }
+
     /// Arm `(item, step)` until `until`, capped at `now + MAX_SHORT_COOLDOWN`.
     /// Extend-only: a later, shorter window never shortens one in force.
     /// Returns the window in force.
@@ -1077,13 +1133,14 @@ impl OutcomeLedger {
     ) -> DateTime<Utc> {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
         let entry = self.entries.entry((item, step)).or_default();
-        match entry.until {
-            Some((prev, _)) if prev >= until => prev,
-            _ => {
-                entry.until = Some((until, cause));
-                until
+        if cause == CooldownCause::ForgeLadder {
+            if entry.mirror.as_ref().is_none_or(|(prev, _)| until > *prev) {
+                entry.mirror = Some((until, None));
             }
+        } else if entry.until.is_none_or(|(prev, _)| until > prev) {
+            entry.until = Some((until, cause));
         }
+        entry.window(None).map_or(until, |(end, _)| end)
     }
 
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
@@ -1096,7 +1153,7 @@ impl OutcomeLedger {
     ) -> Option<DateTime<Utc>> {
         self.entries
             .get(&(item, step))
-            .and_then(|e| e.until)
+            .and_then(|e| e.window(None))
             .map(|(u, _)| u)
             .filter(|u| *u > at)
     }
@@ -1111,7 +1168,7 @@ impl OutcomeLedger {
     ) -> Option<CooldownCause> {
         self.entries
             .get(&(item, step))
-            .and_then(|e| e.until)
+            .and_then(|e| e.window(None))
             .filter(|(u, _)| *u > at)
             .map(|(_, c)| c)
     }
@@ -1126,11 +1183,11 @@ impl OutcomeLedger {
             // window, so dropping it at `at + window` would restart the
             // doubling at 10 min just before the next draw.
             let streak_until = e.refusals.as_ref().map(|(_, _, at)| {
-                let after = e.until.map_or(*at, |(u, _)| u.max(*at));
+                let after = e.window(None).map_or(*at, |(u, _)| u.max(*at));
                 add(after, window)
             });
             !e.runs.is_empty()
-                || e.until.is_some_and(|(u, _)| u > now)
+                || e.window(None).is_some_and(|(u, _)| u > now)
                 || streak_until.is_some_and(|keep| keep > now)
         });
     }
@@ -1151,7 +1208,12 @@ impl OutcomeLedger {
                     .copied()
                     .filter(|at| add(*at, window) > now)
                     .collect();
-                let live = e.until.filter(|(u, _)| *u > now);
+                // Only independent windows are restored. Persist one even when
+                // a longer, transient forge mirror currently masks it.
+                let live = e
+                    .until
+                    .filter(|(u, _)| *u > now)
+                    .or_else(|| e.window(None).filter(|(u, _)| *u > now));
                 (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
                     item,
                     step,
@@ -1233,10 +1295,24 @@ impl OutcomeLedger {
     /// Every local cooldown in force at `at`, as the draw's query.
     #[must_use]
     pub fn snapshot(&self, at: DateTime<Utc>) -> StepCooldowns {
+        self.snapshot_at_heads(at, &HashMap::new())
+    }
+
+    /// The draw's local windows, with each mirror compared to the listed PR head.
+    /// A cached body can describe an older write than the local mirror.
+    #[must_use]
+    pub fn snapshot_at_heads(
+        &self,
+        at: DateTime<Utc>,
+        heads: &HashMap<u32, String>,
+    ) -> StepCooldowns {
         let mut out = StepCooldowns::default();
         for (&(item, step), e) in &self.entries {
-            if let Some((until, _)) = e.until.filter(|(u, _)| *u > at) {
-                out.insert(item, step, until);
+            if let Some((until, cause)) = e
+                .window(heads.get(&item).map(String::as_str))
+                .filter(|(u, _)| *u > at)
+            {
+                out.insert_caused(item, step, until, Some(cause));
             }
         }
         out
@@ -1249,12 +1325,38 @@ impl OutcomeLedger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepCooldowns {
     until: BTreeMap<(u32, StepRole), DateTime<Utc>>,
+    /// Why the window in force was armed, when this host's ledger armed it
+    /// (#16798). The forge ladder's entries carry none: a later window of
+    /// unknown cause replaces the cause of the one it extends.
+    cause: BTreeMap<(u32, StepRole), CooldownCause>,
 }
 
 impl StepCooldowns {
     /// Add a window; a longer one already present is kept.
     pub fn insert(&mut self, item: u32, step: StepRole, until: DateTime<Utc>) {
+        self.insert_caused(item, step, until, None);
+    }
+
+    /// [`Self::insert`] with the cause the ledger recorded for the window,
+    /// `None` for a window it did not arm.
+    fn insert_caused(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        cause: Option<CooldownCause>,
+    ) {
         let e = self.until.entry((item, step)).or_insert(until);
+        if until >= *e {
+            match cause {
+                Some(c) => {
+                    self.cause.insert((item, step), c);
+                }
+                None => {
+                    self.cause.remove(&(item, step));
+                }
+            }
+        }
         *e = (*e).max(until);
     }
 
@@ -1268,6 +1370,14 @@ impl StepCooldowns {
     #[must_use]
     pub fn until(&self, item: u32, step: StepRole) -> Option<DateTime<Utc>> {
         self.until.get(&(item, step)).copied()
+    }
+
+    /// Why `(item, step)` is cooling down, when this host's ledger armed the
+    /// window in force (#16798); `None` for a window with no recorded cause
+    /// (the forge ladder's) or none in force.
+    #[must_use]
+    pub fn cause(&self, item: u32, step: StepRole) -> Option<CooldownCause> {
+        self.cause.get(&(item, step)).copied()
     }
 
     #[must_use]

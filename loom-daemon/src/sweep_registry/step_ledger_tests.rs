@@ -163,6 +163,49 @@ fn a_champion_verdict_clears_the_ladder() {
         .is_cooling(30, StepRole::ChampionMerge, now));
 }
 
+/// A push between the hold decision and settlement must not delay the new head.
+#[test]
+fn settlement_binds_each_mirror_to_its_own_decision() {
+    let dir = tempdir().unwrap();
+    let mut reg = registry(dir.path());
+    let mut forge = FakeForge::default();
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let step = StepRole::ChampionMerge;
+    let heads = HashMap::from([(7, b.to_owned())]);
+    let mut hold = |reg: &mut SweepRegistry, head: &str, moved: bool| {
+        let line = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+        let decision =
+            crate::step_dispatch::outcome_ledger::parse_outcome_line(&line, step, 7).unwrap();
+        let mut held = run(7, step, OutcomeClass::Noop, "held", 60);
+        held.outcome = crate::step_dispatch::outcome_ledger::classify(
+            Some(&decision),
+            Some(crate::step_dispatch::outcome_ledger::PostState {
+                moved,
+                ..Default::default()
+            }),
+        );
+        reg.record_step_outcome(&held, &mut forge);
+        forge.body.clone()
+    };
+    let cached_a = hold(&mut reg, a, false);
+    let old = reeval_ladder::parse(&cached_a).pop().unwrap();
+    assert_eq!(old.head.as_deref(), Some(a));
+    assert!(!old.binds_at(Some(b)));
+    let now = Utc::now();
+    assert!(!reg
+        .step_cooldowns_at_heads(now, &heads)
+        .is_cooling(7, step, now));
+
+    let current_b = hold(&mut reg, b, true);
+    assert_eq!(reeval_ladder::parse(&current_b)[0].head.as_deref(), Some(b));
+    // The listing can still carry cached_a. Its lift at B cannot lift B's
+    // newer local mirror, even before the listing includes current_b.
+    let local = reg.step_cooldowns_at_heads(now, &heads);
+    assert_eq!(local.cause(7, step), Some(CooldownCause::ForgeLadder));
+    assert!(local.is_cooling(7, step, now));
+}
+
 /// The ladder goes on the forge; locally only up to 24 h,
 /// even when the rung is two days.
 #[test]
