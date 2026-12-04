@@ -74,6 +74,10 @@ exit 1
         );
     }
 
+    fn failure_annotation(&self, message: &str) {
+        self.put(ANNOTATIONS, json!([{"annotation_level":"failure","message":message}]));
+    }
+
     fn check(&self, verdict: &str) {
         self.check_on("github", verdict);
     }
@@ -177,8 +181,45 @@ fn failure_evidence_must_explain_a_missing_signoff() {
         {"annotation_level":"warning","message":"Missing Signed-off-by: in metadata example"}]),
     );
     f.check("DCO_GATE=proceed");
-    f.put(ANNOTATIONS, json!([{"annotation_level":"failure","message":"Commit is missing a Signed-off-by trailer"}]));
+    f.put(
+        &format!("commits/{SHA}"),
+        commit(SHA, 1, "Change design\n\nSigned-off-by: A <a@example.org>"),
+    );
+    f.put(JOB, job("Verify GPG signature"));
+    for message in [
+        "Missing GPG signature (Signed-off-by trailer is present).",
+        "Signed-off-by trailer is valid, but a GPG signature is required.",
+        "GPG signature is missing\nSigned-off-by trailer is valid.",
+        "Missing GPG signature. No missing Signed-off-by trailers.",
+        "GPG verification does not require a Signed-off-by trailer.",
+    ] {
+        f.failure_annotation(message);
+        f.check("DCO_GATE=proceed");
+    }
+    for message in [
+        "Commit is missing a Signed-off-by trailer",
+        "Signed-off-by trailer is invalid on an earlier commit.",
+        "Commit abc1234 is not signed off.",
+        "No Signed-off-by trailer found on commit abc1234.",
+        "The tip has no missing Signed-off-by trailers, but commit abc1234 lacks a Signed-off-by trailer.",
+    ] {
+        f.failure_annotation(message);
+        f.check("DCO_GATE=operator");
+    }
+}
+
+#[test]
+fn ambiguous_step_names_require_trailer_failure_evidence() {
+    let f = Forge::new();
+    f.runs(SHA, &[actions("failure")]);
+    f.put(JOB, job("DCO check"));
+    f.failure_annotation("Digitally controlled oscillator frequency out of range");
+    f.check("DCO_GATE=proceed");
+    f.failure_annotation("Commit is missing a Signed-off-by trailer");
     f.check("DCO_GATE=operator");
+    f.put(JOB, job("Verify GPG signature and display Signed-off-by trailer"));
+    f.failure_annotation("GPG signature verification failed.");
+    f.check("DCO_GATE=proceed");
 }
 
 #[test]
@@ -211,7 +252,7 @@ fn only_an_unsigned_nonmerge_pass_can_clear_a_candidate() {
     f.runs(&"3".repeat(40), &[actions("success")]);
     f.runs(&"4".repeat(40), &[actions("success")]);
     f.runs(BASE, &[actions("failure")]);
-    f.put(JOB, job("DCO check"));
+    f.put(JOB, job("Check that all commits have a Signed-off-by trailer"));
     f.check("DCO_GATE=operator");
     f.runs(BASE, &[actions("success")]);
     f.check("DCO_GATE=proceed");

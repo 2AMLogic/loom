@@ -225,25 +225,43 @@ struct Annotation {
     message: String,
 }
 
-// A failed verification step identifies the operation that failed. An
-// annotation must describe a trailer defect; a mention of DCO is insufficient.
+const SIGNOFF: &str = r"(?:signed-off-by|(?:dco|commit)\s+sign[-\s]?off|sign[-\s]?off\s+trailers?)";
+
+// The object of the check distinguishes a trailer verifier from a hardware
+// "DCO check" or a GPG verifier that also prints the sign-off.
 static VERIFY_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?ix) ^\s*(?:dco(?:\s+(?:check|verification|validation))?|(?:check|verify)\s+dco)\s*$",
-        r"|\b(?:verify|check|validate|enforce|require)\b.*\b",
-        r"(?:signed-off-by|dco\s+sign[-\s]?off|commit\s+sign[-\s]?off|sign[-\s]?off\s+trailers?)\b"
+    Regex::new(&format!(
+        r#"(?ix)
+        \b(?:verify|check|validate|enforce|require) \s+
+        (?: for\s+ | (?:that\s+)? (?:all\s+|each\s+|every\s+)? commits?\s+(?:has|have)\s+ )?
+        (?:(?:a|the)\s+)? (?:valid\s+)? [`'"]? {SIGNOFF}\b"#
     ))
     .expect("valid DCO verification step pattern")
 });
+
+// Bind the defect to its object ("missing a trailer") or subject ("trailer
+// is missing"). Another failure can mention a valid trailer in the same sentence.
 static MISSING_TRAILER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?ix) \b(?:missing|lacks?|invalid|without|requires?|no)\b[^\n.!?]*\b",
-        r"(?:signed-off-by|dco\s+sign[-\s]?off|commit\s+sign[-\s]?off|sign[-\s]?off\s+trailers?)\b",
-        r"|\b(?:signed-off-by|dco\s+sign[-\s]?off|commit\s+sign[-\s]?off|sign[-\s]?off\s+trailers?)\b",
-        r"[^\n.!?]*\b(?:missing|invalid|required|absent|not\s+found)\b",
-        r"|\bcommit\b[^\n.!?]*\bnot\s+signed\s+off\b",
-    )).expect("valid missing sign-off pattern")
+    Regex::new(&format!(
+        r#"(?ix)
+        (?P<negated>\b(?:no(?:\s+longer)?|not|never)\s+)? (?:
+          \b(?:missing|lacks?|invalid|without|requires?|no) (?:\s+|:\s*)
+            (?:(?:a|the)\s+)? (?:valid\s+)? [`'"]? {SIGNOFF}\b
+        | \b{SIGNOFF}\b :? [`'"]? (?:\s+(?:trailers?|lines?|tags?))? :? \s+
+            (?:(?:is|are|was|were)\s+)? (?:missing|invalid|required|absent|not\s+found)\b
+        | \bcommits? (?:\s+[a-f0-9]{{7,64}})? \s+
+            (?:(?:is|are|was|were)\s+)? not\s+signed\s+off\b
+        )"#
+    ))
+    .expect("valid missing sign-off pattern")
 });
+
+fn reports_trailer_defect(line: &str) -> bool {
+    // "No missing Signed-off-by trailers" can accompany an unrelated failure.
+    MISSING_TRAILER
+        .captures_iter(line)
+        .any(|diagnostic| diagnostic.name("negated").is_none())
+}
 
 fn failure_reason(reads: &mut GhReads, run: &Run) -> Result<Option<String>> {
     if run
@@ -269,10 +287,9 @@ fn failure_reason(reads: &mut GhReads, run: &Run) -> Result<Option<String>> {
     for index in 1.. {
         let annotations: Vec<Annotation> = page(reads, &path, index, ops::CI_CHECK_RUNS_FOR_SHA)?;
         let more = annotations.len() == 100;
-        if let Some(failure) = annotations
-            .into_iter()
-            .find(|a| a.annotation_level == "failure" && MISSING_TRAILER.is_match(&a.message))
-        {
+        if let Some(failure) = annotations.into_iter().find(|a| {
+            a.annotation_level == "failure" && a.message.lines().any(reports_trailer_defect)
+        }) {
             return Ok(Some(failure.message));
         }
         if !more {

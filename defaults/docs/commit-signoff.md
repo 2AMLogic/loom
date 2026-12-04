@@ -56,6 +56,9 @@ loom-daemon forge dco-gate "$PR_NUMBER"
 The daemon uses Git’s trailer parser to determine whether a commit carries a
 `Signed-off-by:` trailer. Only a trailer in that block counts.
 
+A failed step named `DCO check` is ambiguous. The daemon looks for a failure
+annotation identifying a trailer defect. A GPG signature error that mentions
+a valid `Signed-off-by` trailer leaves the DCO requirement undecided.
 A warning or notice about DCO metadata supplies no failure evidence. If CI
 assessment independently finds a job log that explicitly requires a missing
 `Signed-off-by:` trailer, use the same operator handoff.
