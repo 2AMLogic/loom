@@ -1270,20 +1270,24 @@ echo hi > README.md" "$WT_REPO"
 rm -rf "$LOOM_ISSUE7294_OUTSIDE"
 
 # -------------------------------------------------------------------------
-# ADR-0016 / #6253 (Epic #6172 Phase 2): formalized, citable ambiguity
-# contract for the same-command literal-assignment resolver
-# (record_assign()/resolve_var(), #4881, ~lines 1608-1686). This resolver is
-# the ONE sanctioned mechanism (ADR-0016 "Decision") for converting an
-# otherwise-unresolvable `$VAR`-rooted write target into a known one — no
-# shell AST/general parser, and (per the "Explicitly does NOT do" section)
-# NO control-flow-scoped inference (loops, conditionals, case statements,
-# function bodies) of any kind. The behavior pinned below already existed
-# before this section was added (verified directly against `record_assign`/
-# `resolve_var`'s own code) — this section makes it an EXPLICIT, named
-# contract per the ADR's "Ambiguity behavior" table, rather than leaving it
-# implicit. A future change that makes any of these DENY assertions start
-# failing is reintroducing exactly the ambiguity-resolution risk this ADR
-# argues against; it is not simply "more coverage."
+# ADR-0016 / #6253 (Epic #6172 Phase 2; amended 2026-12-02 by #15453):
+# formalized, citable ambiguity contract for the same-command
+# literal-assignment resolver (record_assign()/resolve_var(), #4881, ~lines
+# 1608-1686). This resolver is the ONE sanctioned mechanism (ADR-0016
+# "Decision") for converting an otherwise-unresolvable `$VAR`-rooted or
+# directory-bearing write target into a known one — no shell AST/general
+# parser, and NO control-flow-scoped inference for root/directory paths or
+# `do...done` body-boundary scanning (ADR-0016's 2026-12-02 amendment, #15453,
+# carves out only a whole-command all-bindings `/`-free leaf under an
+# already-literal non-protected `/tmp/<dir>` with no `ln` —
+# `wt_write_tmp_cwd_loop_var_safe()`, #12285, tested below). The behavior
+# pinned below already existed before this section was added (verified
+# directly against `record_assign`/`resolve_var`'s own code) — this section
+# makes it an EXPLICIT, named contract per the ADR's "Ambiguity behavior"
+# table, rather than leaving it implicit. A future change that makes any of
+# these DENY assertions start failing is reintroducing exactly the
+# ambiguity-resolution risk this ADR argues against; it is not simply "more
+# coverage."
 AMBIG_OUTSIDE=$(mktemp -d)
 
 # (a) CONFLICTING same-name assignment -> record_assign() poisons the name to
@@ -1324,22 +1328,24 @@ rm -rf "$AMBIG_OUTSIDE"
 
 # -------------------------------------------------------------------------
 # Permanent regression coverage for PR #5397's three Judge-confirmed
-# bypasses (#6253, ADR-0016 Phase 2 follow-on item 6). #5397 attempted a
-# narrow carve-out (`_wt_scan_forloop_binding()`) that inferred a `$VAR`'s
-# bound value set from an enclosing `for VAR in tok1 tok2; do` construct --
-# categorically different from the same-command LITERAL-ASSIGNMENT
-# resolution pinned above, because it tried to infer a value from
-# control-flow MEMBERSHIP rather than from an unconditional assignment.
-# Judge found three independently-confirmed bypasses in three review
-# rounds, each a distinct defect class in the same ad-hoc text-scanning
-# helper; the PR was closed "not viable" and never merged. `main` today
-# (and per this issue's own AC #2, re-verified at Phase 2 start) has NO
-# `_wt_scan_forloop_binding()` or lookalike -- these are standing DENY
-# assertions for all three repro shapes, so that if any future change
-# (in this guard, or in a lookalike added elsewhere) reintroduces ANY form
-# of control-flow-scoped binding inference, these tests catch the exact
-# bypass class Judge already found rather than requiring it to be
-# rediscovered from scratch.
+# bypasses (#6253, ADR-0016 Phase 2 follow-on item 6; amended 2026-12-02 by
+# #15453). #5397 attempted a narrow carve-out (`_wt_scan_forloop_binding()`)
+# that inferred a `$VAR`'s bound value set from an enclosing `for VAR in
+# tok1 tok2; do` construct -- categorically different from the same-command
+# LITERAL-ASSIGNMENT resolution pinned above, because it tried to infer a
+# value from control-flow MEMBERSHIP (`do...done` body scanning) rather than
+# from an unconditional assignment. Judge found three independently-confirmed
+# bypasses in three review rounds, each a distinct defect class in the same
+# ad-hoc text-scanning helper; the PR was closed "not viable" and never
+# merged. ADR-0016's 2026-12-02 amendment (#15453) keeps root/directory path
+# inference (`$p/exploit.txt` below), `do...done` body-boundary scanning, and
+# single-template loop regexes permanently barred while ratifying only the
+# whole-command all-bindings `/`-free leaf-under-literal-`/tmp` invariant
+# (`wt_write_tmp_cwd_loop_var_safe()`, #12285; its matching `#5397`-shape leaf
+# DENY controls sit right after the `#12285` block below). These remain
+# standing DENY assertions for all three repro shapes, so any future change
+# that reintroduces root/directory loop inference or body-boundary scanning
+# trips the exact bypass class Judge already found.
 #
 # (1) Position/reassignment-unawareness (PR #5397, first Judge review): the
 # original carve-out only checked that a `for VARNAME in ...; do` construct
@@ -2496,6 +2502,15 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
+# Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
+# 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
+# target ONLY when the directory is already a non-protected literal `/tmp/<dir>`,
+# EVERY whole-command binding of `var` (checked via `_mktemp_is_other_rebind()`,
+# with zero `do...done` body-boundary scanning) yields a `/`-free, non-leading-dot
+# basename matching `^[A-Za-z0-9_][A-Za-z0-9._-]*$` (embedded consecutive dots
+# such as `foo..bar` are valid in a bound basename, whereas the separate suffix
+# check rejects `/` and consecutive dots `..` anywhere), and the command contains
+# no `ln` word.
 assert_allow "write-confinement (#12285): for-loop var write under cd /tmp/probe -> allow" \
     'cd /tmp/probe && for name in a b; do echo x > "$name.gds"; done' "$WT_REPO"
 assert_allow "write-confinement (#12285): \${name} form -> allow" \
@@ -2535,6 +2550,17 @@ assert_deny "write-confinement (#12285 control): second non-literal binding stay
     'cd /tmp/probe && for n in a b; do n=$(pwd); echo x > "$n.gds"; done' "$WT_REPO"
 assert_deny "write-confinement (#12285 control): loop value from \$(...) stays denied" \
     'cd /tmp/probe && for n in $(ls); do echo x > "$n.gds"; done' "$WT_REPO"
+# #15453 (ADR-0016 2026-12-02 amendment): PR #5397's three Judge-confirmed
+# bypass shapes transposed onto `cd /tmp/probe` leaf targets (`"$n.gds"`),
+# proving the whole-command all-bindings invariant rejects throwaway loops,
+# decoy body references, and `is_done=1` substring-`done` truncation without
+# relying on `do...done` boundary scanning.
+assert_deny "write-confinement (#15453 / PR #5397 repro 1 under cd /tmp/probe): throwaway literal loop + later non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do :; done; n=$(cat /tmp/loom-test-15453-nonexistent); echo x > "$n.gds"' "$WT_REPO"
+assert_deny "write-confinement (#15453 / PR #5397 repro 2 under cd /tmp/probe): decoy loop reference + later non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do echo "seen $n"; done; n=$(cat /tmp/loom-test-15453-nonexistent); echo x > "$n.gds"' "$WT_REPO"
+assert_deny "write-confinement (#15453 / PR #5397 repro 3 under cd /tmp/probe): is_done=1 decoy identifier + same-body traversal/non-literal reassignment denies" \
+    'cd /tmp/probe; for n in a b; do echo x > "$n.gds"; is_done=1; n=../$(cat /tmp/loom-test-15453-nonexistent); done' "$WT_REPO"
 
 # --- #12596: containment is a resolved path-component test, never a substring
 # of the path string. (An unexpanded `$HOME/...` target is a different,
