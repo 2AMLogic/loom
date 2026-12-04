@@ -62,6 +62,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput, GhWrite};
 use classify::Route;
 
 /// Front recursion depth, exported to every `gh` the front execs.
@@ -275,7 +276,7 @@ pub fn run(raw: &[OsString]) -> i32 {
                 booked_repo.as_deref(),
             ) {
                 if code == 0 {
-                    record_bypass_write_if_unbooked(raw);
+                    record_bypass_write_with(raw, env_on(crate::gh_invocation::BOOKED_ENV));
                 }
                 return code;
             }
@@ -283,20 +284,8 @@ pub fn run(raw: &[OsString]) -> i32 {
             // (`LOOM_GH_BOOKED != 1`) inside a traced attempt runs as a child
             // so the exit status decides whether it counts as an unattributed
             // write; an exec has no "after". Untraced runs still exec.
-            if bypass_write_candidate(raw) {
-                let env = [(SENTINEL_ENV, OsString::from((depth + 1).to_string()))];
-                match crate::gh_invocation::transparent::run_inherited(&next, raw, &env) {
-                    Ok(status) => {
-                        if status.success() {
-                            record_bypass_write_if_unbooked(raw);
-                        }
-                        return status.code().unwrap_or(1);
-                    }
-                    Err(e) => {
-                        eprintln!("gh (loom front): failed to run {}: {e}", next.display());
-                        return 127;
-                    }
-                }
+            if let Some(code) = run_bypass_write(&next, raw, depth) {
+                return code;
             }
         }
         // #11858: a role tick's passed-through `--json` listing runs
@@ -314,31 +303,52 @@ pub fn run(raw: &[OsString]) -> i32 {
     127
 }
 
+fn run_bypass_write(next: &Path, raw: &[OsString], depth: u32) -> Option<i32> {
+    use crate::gh_invocation::transparent;
+    if env_on(crate::gh_invocation::BOOKED_ENV) || !forge_output::has_ambient_context() {
+        return None;
+    }
+    let words = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let env = [(SENTINEL_ENV, OsString::from((depth + 1).to_string()))];
+    let result = match forge_output::classify_gh_write(&words) {
+        GhWrite::Other => return None,
+        GhWrite::Write => transparent::run_inherited(next, raw, &env).map(|status| (status, true)),
+        GhWrite::GraphqlInput(path)
+            if matches!(path.as_str(), "-" | "/dev/stdin" | "/dev/fd/0") =>
+        {
+            transparent::run_observing_stdin(next, raw, &env, |input| {
+                forge_output::graphql_body_is_mutation(input)
+            })
+        }
+        GhWrite::GraphqlInput(path) => {
+            // A separate read of a pipe or device would consume the child's bytes.
+            let mutation = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+                && std::fs::File::open(path).is_ok_and(|file| {
+                    forge_output::graphql_body_is_mutation(std::io::BufReader::new(file))
+                });
+            transparent::run_inherited(next, raw, &env).map(|status| (status, mutation))
+        }
+    };
+    Some(match result {
+        Ok((status, write)) => {
+            if write && status.success() {
+                forge_output::record_ambient(&ForgeOutput::UnattributedWrite);
+            }
+            status.code().unwrap_or(1)
+        }
+        Err(e) => {
+            eprintln!("gh (loom front): failed to run {}: {e}", next.display());
+            127
+        }
+    })
+}
+
 /// #16653: count a direct `gh` forge write that bypassed the shared dispatcher
 /// (`LOOM_GH_BOOKED != "1"`) as an unattributed write on the active
 /// `loom.role_attempt` span in the ambient trace journal.
-pub(crate) fn record_bypass_write_if_unbooked(raw: &[OsString]) -> bool {
-    let booked = std::env::var_os(crate::gh_invocation::BOOKED_ENV).is_some_and(|v| v == "1");
-    record_bypass_write_with(raw, booked)
-}
-
-/// A direct write that would be counted, and a traced attempt to count it on.
-fn bypass_write_candidate(raw: &[OsString]) -> bool {
-    let booked = std::env::var_os(crate::gh_invocation::BOOKED_ENV).is_some_and(|v| v == "1");
-    if booked
-        || crate::gh_invocation::telemetry::ambient_journal()
-            .1
-            .is_none()
-    {
-        return false;
-    }
-    let words: Vec<String> = raw
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    crate::telemetry::trace::journal::forge_output::is_gh_write(&words)
-}
-
 pub(crate) fn record_bypass_write_with(raw: &[OsString], booked: bool) -> bool {
     if booked {
         return false;

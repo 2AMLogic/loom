@@ -1382,8 +1382,8 @@ contract-tested). Every key is absent when empty/zero.
 
 | Attribute | Format | Sources |
 | --- | --- | --- |
-| `loom.output.issues_created` | Comma-separated issue numbers (deduplicated) | `forge create-issue`, `forge issue create`, `forge comment --patch-created` (issues) |
-| `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `forge comment --patch-created` (PRs, called by `create-pr.sh`) |
+| `loom.output.issues_created` | Comma-separated issue numbers (deduplicated) | `forge create-issue`, `forge issue create` |
+| `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `create-pr.sh` after a successful GraphQL or REST create |
 | `loom.output.comments` | Comma-separated item numbers (no body text) | `forge comment`, `forge issue\|pr comment`, `notify-cleared-blockers` |
 | `loom.output.labels` | `<item>:+<add>,-<remove>;…` (merged per item) | `forge verdict-labels`, `forge doctor-handback`, `forge issue\|pr edit`, `curation-complete`, `park-record apply`, `operator-decision apply`, `notify-cleared-blockers` |
 | `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge` (direct merge), `merge-pr merge-exec` (verified merge) |

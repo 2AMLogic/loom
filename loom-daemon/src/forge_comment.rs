@@ -707,8 +707,6 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
 /// When the reference does not parse as a created GitHub object, or the fetch
 /// or PATCH fails.
 fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
-    use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
-
     let trimmed = created_ref.trim();
     // A GitHub URL is the shape `gh`/`forge dashboard-link` emit; a bare
     // `owner/repo#N` is accepted for tests.
@@ -740,13 +738,6 @@ fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
         &serde_json::json!({ "body": updated }).to_string(),
     )
     .map_err(anyhow::Error::msg)?;
-    // The create scripts patch the new object's footer. Credit creation once
-    // that write succeeds, so a failed PATCH can be retried by another attempt.
-    record_ambient(&if is_pr {
-        ForgeOutput::PrOpened(number)
-    } else {
-        ForgeOutput::IssueCreated(number)
-    });
     Ok(())
 }
 

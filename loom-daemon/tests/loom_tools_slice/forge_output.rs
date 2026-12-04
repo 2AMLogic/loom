@@ -28,9 +28,9 @@ fn with_gh_stub(home: &Path, handler: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn create_preserves_stdin_and_removes_the_staged_body_on_both_exits() {
+fn create_inherits_stdin_on_success_and_failure() {
     for entity in ["issue", "pr"] {
-        for status in [0, 1] {
+        for (status, path) in [(0, "-"), (0, "/dev/stdin"), (1, "-"), (1, "/dev/stdin")] {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path();
             let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
@@ -39,20 +39,19 @@ fn create_preserves_stdin_and_removes_the_staged_body_on_both_exits() {
                 r#"
 if [ "$2" = create ]; then
     test "$3" = --body-file
-    printf '%s' "$4" > "$HOME/staged-path"
+    test "$4" = "$BODY_PATH"
     cat "$4" > "$HOME/body"
     exit "$CREATE_STATUS"
 fi"#,
             );
             let mut cmd = forge(home, &repo, &bin);
-            cmd.args([entity, "create", "--body-file", "-"])
+            cmd.args([entity, "create", "--body-file", path])
+                .env("BODY_PATH", path)
                 .env("CREATE_STATUS", status.to_string());
             let body = " first line\r\n\0second λ line\n\n";
             let out = run(cmd, Some(body));
             assert_eq!(out.status.code(), Some(status), "{entity} create: {out:?}");
             assert_eq!(fs::read(home.join("body")).unwrap(), body.as_bytes());
-            let staged = fs::read_to_string(home.join("staged-path")).unwrap();
-            assert!(!Path::new(&staged).exists(), "{entity} create left {staged} on exit {status}");
         }
     }
 }
@@ -66,8 +65,19 @@ fn selector_lookup_uses_the_write_repository_and_requires_an_ambient_attempt() {
         home,
         r#"
 if [ "$1 $2" = 'pr view' ]; then
-    printf '%s\n' "$@" > "$HOME/lookup"
-    echo 42
+    printf '%s\n' "$@" >> "$HOME/lookup"
+    for last do :; done
+    if [ "${last}" = number ]; then
+        echo '{"number":42}'
+    else
+        labels='[]'
+        if test -f "$HOME/edited"; then labels='[{"name":"ready"}]'; fi
+        printf '{"number":42,"url":"https://github.com/acme/widgets/pull/42","state":"OPEN","labels":%s}\n' "$labels"
+    fi
+    exit 0
+fi
+if [ "$1 $2" = 'pr edit' ]; then
+    touch "$HOME/edited"
     exit 0
 fi"#,
     );
@@ -99,6 +109,7 @@ fi"#,
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(!lookup.exists(), "untraced write ran a selector lookup");
+        let _ = fs::remove_file(home.join("edited"));
         let (out, attrs) = run_in_attempt(&mut cmd);
         assert!(out.status.success(), "{out:?}");
         let words = fs::read_to_string(&lookup).unwrap();
@@ -106,7 +117,19 @@ fi"#,
         if !selector.is_empty() {
             expected.push(selector);
         }
-        expected.extend(["--json", "number", "--jq", ".number"]);
+        if selector.is_empty() {
+            expected.extend(["--json", "number"]);
+        } else {
+            expected.extend([
+                "--json",
+                "number,url,state,labels",
+                "pr",
+                "view",
+                "https://github.com/acme/widgets/pull/42",
+                "--json",
+                "number,url,state,labels",
+            ]);
+        }
         assert_eq!(words.lines().collect::<Vec<_>>(), expected);
         assert_eq!(attrs.get(key).map(String::as_str), Some(value));
         fs::remove_file(&lookup).unwrap();
@@ -114,7 +137,7 @@ fi"#,
 }
 
 #[test]
-fn patch_created_credits_only_the_attempt_whose_footer_patch_succeeds() {
+fn patching_a_footer_never_credits_creation() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
@@ -135,6 +158,182 @@ fn patch_created_credits_only_the_attempt_whose_footer_patch_succeeds() {
         fs::remove_file(&fail).unwrap();
         let (out, attrs) = run_in_attempt(&mut cmd);
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(attrs.get(key).map(String::as_str), Some("7"));
+        assert!(!attrs.contains_key(key));
+    }
+}
+
+#[test]
+fn help_and_queued_or_already_merged_prs_do_not_count_as_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'pr view')
+        printf '{"number":7,"url":"https://github.com/acme/widgets/pull/7","labels":[],"state":"%s"}' "$(cat "$HOME/state")"
+        exit 0 ;;
+    'pr merge')
+        test "$MERGE" != yes || echo MERGED > "$HOME/state"
+        exit 0 ;;
+esac"#,
+    );
+    for (before, merge, expected) in [
+        ("OPEN", "no", None),
+        ("OPEN", "yes", Some("7")),
+        ("MERGED", "yes", None),
+    ] {
+        fs::write(home.join("state"), before).unwrap();
+        let mut cmd = forge(home, &repo, &bin);
+        cmd.args(["pr", "merge", "7"]).env("MERGE", merge);
+        let (out, attrs) = run_in_attempt(&mut cmd);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(attrs.get("loom.output.merges").map(String::as_str), expected);
+    }
+    for (entity, args) in [
+        ("pr", vec!["merge", "7", "--help"]),
+        ("pr", vec!["edit", "7", "--add-label", "ready", "-h"]),
+        ("issue", vec!["comment", "7", "--help"]),
+    ] {
+        let mut cmd = forge(home, &repo, &bin);
+        cmd.arg(entity).args(args).env("MERGE", "no");
+        let (out, attrs) = run_in_attempt(&mut cmd);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!attrs.keys().any(|k| k.starts_with("loom.output.")));
+    }
+}
+
+#[test]
+fn graphql_input_is_forwarded_verbatim_and_only_successful_mutations_count() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+if [ "$1 $2" = 'api graphql' ]; then
+    cat "$4" > "$HOME/received"
+    exit "$GH_EXIT"
+fi"#,
+    );
+    for path in ["-", "request.json"] {
+        for (operation, exit) in [("Change", 0), ("Read", 0), ("Change", 1)] {
+            let body = format!(
+                r#"  {{"query":"query Read {{ viewer {{ id }} }} mutation Change {{ touch }}","operationName":"{operation}","variables":{{"private":"sample"}}}}
+"#
+            );
+            fs::write(repo.join("request.json"), &body).unwrap();
+            let mut cmd = base("sh", home, &repo);
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("LOOM_GH_BIN", bin.join("gh"))
+                .env("GH_EXIT", exit.to_string())
+                .args([
+                    "-c",
+                    "cat request.json | \"$@\"",
+                    "test",
+                    super::DAEMON,
+                    "gh",
+                    "api",
+                    "graphql",
+                    "--input",
+                    path,
+                ]);
+            let (out, attrs) = run_in_attempt(&mut cmd);
+            assert_eq!(out.status.code(), Some(exit), "{out:?}");
+            assert_eq!(fs::read(home.join("received")).unwrap(), body.as_bytes());
+            assert_eq!(
+                attrs
+                    .get("loom.output.unattributed_writes")
+                    .map(String::as_str),
+                (operation == "Change" && exit == 0).then_some("1")
+            );
+            assert!(!attrs.values().any(|value| value.contains("sample")));
+        }
+    }
+}
+
+#[test]
+fn reconciled_issue_does_not_count_as_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+  'issue create') echo 'HTTP 502: Bad Gateway' >&2; exit 1 ;;
+  'api repos/acme/widgets/issues?state='*) echo '[{"title":"candidate","html_url":"https://github.com/acme/widgets/issues/9"}]'; exit 0 ;;
+esac"#,
+    );
+    let mut cmd = forge(home, &repo, &bin);
+    cmd.args(["create-issue", "--title", "candidate", "--body", "fixture"]);
+    let (out, attrs) = run_in_attempt(&mut cmd);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "https://github.com/acme/widgets/issues/9"
+    );
+    assert!(!attrs.contains_key("loom.output.issues_created"));
+}
+
+#[test]
+fn idempotent_and_partial_label_operations_record_only_successful_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$*" in *"-X DELETE"*) echo 'HTTP 403: delete refused' >&2; exit 1;; esac"#,
+    );
+    fs::write(home.join("decision"), super::DECISION).unwrap();
+
+    for (args, hold) in [
+        (
+            vec![
+                "park-record",
+                "apply",
+                "--issue",
+                "7",
+                "--reason",
+                "fixture",
+            ],
+            "loom:blocked",
+        ),
+        (
+            vec!["operator-decision", "apply", "7", "--input", "../decision"],
+            "loom:operator",
+        ),
+    ] {
+        for retry in [false, true] {
+            let labels = if retry {
+                vec![hold]
+            } else {
+                vec!["loom:building"]
+            };
+            let labels: Vec<_> = labels
+                .into_iter()
+                .map(|name| serde_json::json!({"name":name}))
+                .collect();
+            fs::write(
+                home.join("issue.json"),
+                serde_json::json!({"body":"fixture","state":"open","labels":labels}).to_string(),
+            )
+            .unwrap();
+            let mut cmd = base(TOOLS, home, &repo);
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("LOOM_GH_BIN", bin.join("gh"))
+                .args(&args)
+                .args(["--repo", "acme/widgets", "--remove-label", "loom:building"]);
+            let (out, attrs) = run_in_attempt(&mut cmd);
+            assert_eq!(out.status.success(), retry, "{out:?}");
+            let delta = format!("7:+{hold}");
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                (!retry).then_some(delta.as_str()),
+                "{out:?}"
+            );
+        }
     }
 }

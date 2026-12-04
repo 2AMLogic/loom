@@ -400,91 +400,7 @@ fn is_issue_create(entity: &str, args: &[String]) -> bool {
     entity == "issue" && args.first().is_some_and(|a| a == "create")
 }
 
-/// Whether `gh issue|pr create` reads its body from stdin (`-F -` / `--body-file -`).
-fn passthrough_reads_stdin(args: &[String]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if (a == "-F" || a == "--body-file") && args.get(i + 1).is_some_and(|v| v == "-") {
-            return true;
-        }
-        if a == "--body-file=-" || a == "-F-" {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Stage stdin into a private temp file and swap `-` in `-F -` / `--body-file -`
-/// so a captured `gh issue|pr create` preserves stdin verbatim.
-fn stage_passthrough_stdin(
-    args: &[String],
-) -> std::io::Result<(Option<tempfile::NamedTempFile>, Vec<String>)> {
-    use std::io::{Read, Write};
-    if !passthrough_reads_stdin(args) {
-        return Ok((None, args.to_vec()));
-    }
-    let mut buf = Vec::new();
-    std::io::stdin().read_to_end(&mut buf)?;
-    let mut tmp = tempfile::NamedTempFile::new()?;
-    tmp.write_all(&buf)?;
-    tmp.flush()?;
-    let tmp_path = tmp.path().to_string_lossy().into_owned();
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if (a == "-F" || a == "--body-file") && args.get(i + 1).is_some_and(|v| v == "-") {
-            out.push(args[i].clone());
-            out.push(tmp_path.clone());
-            i += 2;
-            continue;
-        }
-        if a == "--body-file=-" {
-            out.push(format!("--body-file={tmp_path}"));
-            i += 1;
-            continue;
-        }
-        if a == "-F-" {
-            out.push(format!("-F{tmp_path}"));
-            i += 1;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    Ok((Some(tmp), out))
-}
-
-/// Record every target a successful passthrough write confirmed (#16653).
-/// A PR selector that is a branch (or absent = current branch) is resolved
-/// through the forge; an unresolvable one records nothing.
-fn record_passthrough_outputs(entity: &str, args: &[String], stdout: Option<&str>) {
-    use crate::telemetry::trace::journal::forge_output;
-    let (Some(_), Some(_)) = crate::gh_invocation::telemetry::ambient_journal() else {
-        return;
-    };
-    let resolve = |selector: &str, repo: Option<&str>| -> Option<u64> {
-        let mut inv = forge_inv("forge.passthrough_resolve", AccessIntent::Read, &gh_bin())
-            .args(["pr", "view"]);
-        if let Some(repo) = repo {
-            inv = inv.args(["--repo", repo]);
-        }
-        if !selector.is_empty() {
-            inv = inv.arg(selector);
-        }
-        match inv.args(["--json", "number", "--jq", ".number"]).run() {
-            CmdOutcome::Ran(o) if o.status.success() => {
-                String::from_utf8_lossy(&o.stdout).trim().parse().ok()
-            }
-            _ => None,
-        }
-    };
-    for output in forge_output::parse_passthrough_outputs(entity, args, stdout, &resolve) {
-        forge_output::record_ambient(&output);
-    }
-}
+mod passthrough_output;
 
 fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     use std::io::{IsTerminal, Write};
@@ -514,15 +430,14 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
         && args.first().is_some_and(|a| a == "create")
         && !std::io::stdout().is_terminal();
     if capture_create {
-        let (_staged, effective_args) =
-            stage_passthrough_stdin(args).map_err(|e| anyhow!("failed to stage stdin: {e}"))?;
         let outcome = crate::gh_invocation::GhInvocation::new(
             crate::gh_invocation::Operation::new("forge.passthrough"),
             crate::gh_invocation::AccessIntent::Write,
             crate::gh_invocation::GhTarget::None,
             FORGE_CMD_TIMEOUT,
         )
-        .args(std::iter::once(entity).chain(effective_args.iter().map(String::as_str)))
+        .args(std::iter::once(entity).chain(args.iter().map(String::as_str)))
+        .inherit_stdin()
         .run();
         match outcome {
             CmdOutcome::Ran(out) => {
@@ -531,11 +446,8 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
                 let _ = std::io::stderr().write_all(&out.stderr);
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    record_passthrough_outputs(entity, args, Some(&stdout));
+                    passthrough_output::record_simple(entity, args, Some(&stdout));
                 }
-                // `process::exit` runs no destructors: remove the staged body
-                // on both the success and failure paths first.
-                drop(_staged);
                 std::process::exit(out.status.code().unwrap_or(1));
             }
             CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
@@ -553,6 +465,7 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     //
     // #10089: it is still a facade invocation (`.passthrough()` = inherited
     // stdio, no deadline) so the call is counted under `forge.passthrough`.
+    let before = passthrough_output::before_write(entity, args);
     let completion = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("forge.passthrough"),
         crate::gh_invocation::AccessIntent::Write,
@@ -567,8 +480,9 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
     if status.success() {
-        record_passthrough_outputs(entity, args, None);
+        passthrough_output::record_simple(entity, args, None);
     }
+    passthrough_output::record_changes(entity, args, before, status.success());
     std::process::exit(status.code().unwrap_or(1));
 }
 

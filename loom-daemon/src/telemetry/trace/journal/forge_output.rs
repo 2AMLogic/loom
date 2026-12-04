@@ -349,6 +349,22 @@ pub fn record_ambient(output: &ForgeOutput) {
     }
 }
 
+/// Extra forge reads and stdin observation require both a parent and a journal.
+pub(crate) fn has_ambient_context() -> bool {
+    matches!(crate::gh_invocation::telemetry::ambient_journal(), (Some(_), Some(_)))
+}
+
+/// Record confirmed label changes, omitting an idempotent write.
+pub fn record_labels(item: u64, added: Vec<String>, removed: Vec<String>) {
+    if !added.is_empty() || !removed.is_empty() {
+        record_ambient(&ForgeOutput::Labels {
+            item,
+            added,
+            removed,
+        });
+    }
+}
+
 /// Parse the item number from the URL printed by `gh issue create` or
 /// `gh pr create` (last non-empty line ending in `/issues/<N>` or `/pull/<N>`).
 #[must_use]
@@ -380,8 +396,8 @@ pub fn parse_passthrough_output(
         .next()
 }
 
-/// Parse a successful `gh issue|pr <op> …` passthrough write into one
-/// [`ForgeOutput`] per confirmed target. `resolve_pr` maps a non-numeric PR
+/// Parse candidate outputs from a passthrough command. Edits and merges need
+/// their before/after state checked before they can be journaled. `resolve_pr` maps a non-numeric PR
 /// selector (a branch name, or `""` for the current branch) to its number
 /// in the repository named by `-R` / `--repo`, if supplied.
 #[must_use]
@@ -395,6 +411,14 @@ pub fn parse_passthrough_outputs(
         return Vec::new();
     };
     let rest = &args[1..];
+    if informational(rest)
+        || (op == "create"
+            && rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--dry-run" | "--web" | "-w")))
+    {
+        return Vec::new();
+    }
     let targets = |rest: &[String]| -> Vec<u64> {
         let (positionals, repo) = passthrough_selectors(rest);
         if entity == "pr" {
@@ -491,7 +515,7 @@ const VALUED_FLAGS: &[&str] = &[
 
 /// Selectors and repository override for the same write. Skip flag values
 /// (including comment text) and treat everything after `--` as positional.
-fn passthrough_selectors(args: &[String]) -> (Vec<&str>, Option<&str>) {
+pub(crate) fn passthrough_selectors(args: &[String]) -> (Vec<&str>, Option<&str>) {
     let mut positionals = Vec::new();
     let mut repo = None;
     let mut words = args.iter().map(String::as_str);
@@ -524,7 +548,7 @@ fn parse_item_selector(raw: &str) -> Option<u64> {
     parse_created_number("issue", trimmed).or_else(|| parse_created_number("pr", trimmed))
 }
 
-fn collect_label_flags(args: &[String], flag: &str) -> Vec<String> {
+pub(crate) fn collect_label_flags(args: &[String], flag: &str) -> Vec<String> {
     let prefix = format!("{flag}=");
     let mut labels = Vec::new();
     let mut i = 0;
@@ -549,17 +573,44 @@ fn collect_label_flags(args: &[String], flag: &str) -> Vec<String> {
     labels
 }
 
+pub(crate) fn informational(args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str);
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--help" | "-h" | "--help=true" | "--version") {
+            return true;
+        }
+        if VALUED_FLAGS.contains(&arg) || matches!(arg, "-R" | "--repo") {
+            words.next();
+        }
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GhWrite {
+    Other,
+    Write,
+    GraphqlInput(String),
+}
+
 /// Whether a raw `gh` argv (without the `gh` binary name) is a forge write
 /// that should be counted as an unattributed write when invoked outside the
 /// shared dispatcher (`LOOM_GH_BOOKED != "1"`).
 #[must_use]
 pub fn is_gh_write(args: &[String]) -> bool {
+    classify_gh_write(args) == GhWrite::Write
+}
+
+pub(crate) fn classify_gh_write(args: &[String]) -> GhWrite {
     if args.is_empty()
         || args
             .iter()
             .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "--web" | "-w"))
     {
-        return false;
+        return GhWrite::Other;
     }
     // Normalize gh's global flags (`-R owner/repo`, `--repo …`, `--hostname …`)
     // sitting before the verb, so `gh -R x issue edit …` and
@@ -567,11 +618,11 @@ pub fn is_gh_write(args: &[String]) -> bool {
     let normalized = strip_leading_globals(args);
     let args: &[String] = &normalized;
     if args.is_empty() {
-        return false;
+        return GhWrite::Other;
     }
     let cmd = args[0].as_str();
     let verb = args.get(1).map(String::as_str).unwrap_or("");
-    match (cmd, verb) {
+    let write = match (cmd, verb) {
         ("issue", v) => matches!(
             v,
             "create"
@@ -610,8 +661,13 @@ pub fn is_gh_write(args: &[String]) -> bool {
         ("run", v) => matches!(v, "rerun" | "cancel" | "delete"),
         ("workflow", v) => matches!(v, "run" | "enable" | "disable"),
         ("secret" | "variable", v) => matches!(v, "set" | "delete" | "remove"),
-        ("api", _) => is_gh_api_write(&args[1..]),
+        ("api", _) => return classify_gh_api(&args[1..]),
         _ => false,
+    };
+    if write {
+        GhWrite::Write
+    } else {
+        GhWrite::Other
     }
 }
 
@@ -641,11 +697,21 @@ fn strip_leading_globals(args: &[String]) -> Vec<String> {
     out
 }
 
-fn is_gh_api_write(args: &[String]) -> bool {
+fn classify_gh_api(args: &[String]) -> GhWrite {
+    let mut input = None;
     let mut method: Option<String> = None;
     let mut has_body_flag = false;
     let mut is_graphql = false;
-    let mut has_graphql_mutation = false;
+    let mut query = None;
+    let mut operation = None;
+    let mut field = |val: &str| {
+        if let Some(doc) = val.strip_prefix("query=") {
+            query = Some(doc.to_owned());
+        }
+        if let Some(name) = val.strip_prefix("operationName=") {
+            operation = Some(name.to_owned());
+        }
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -665,26 +731,33 @@ fn is_gh_api_write(args: &[String]) -> bool {
             i += 1;
             continue;
         }
-        if matches!(a, "-f" | "-F" | "--field" | "--raw-field" | "--input") {
+        if a == "--input" || a.starts_with("--input=") {
+            has_body_flag = true;
+            input = if a == "--input" {
+                i += 1;
+                args.get(i).map(String::as_str)
+            } else {
+                a.strip_prefix("--input=")
+            };
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-f" | "-F" | "--field" | "--raw-field") {
             has_body_flag = true;
             if let Some(val) = args.get(i + 1) {
-                if looks_like_graphql_mutation(val) {
-                    has_graphql_mutation = true;
-                }
+                field(val);
             }
             i += 2;
             continue;
         }
-        if a.starts_with("--field=")
-            || a.starts_with("--raw-field=")
-            || a.starts_with("--input=")
-            || a.starts_with("-f") && a.len() > 2
-            || a.starts_with("-F") && a.len() > 2
+        if let Some(val) = a
+            .strip_prefix("--field=")
+            .or_else(|| a.strip_prefix("--raw-field="))
+            .or_else(|| a.strip_prefix("-f"))
+            .or_else(|| a.strip_prefix("-F"))
         {
             has_body_flag = true;
-            if looks_like_graphql_mutation(a) {
-                has_graphql_mutation = true;
-            }
+            field(val);
             i += 1;
             continue;
         }
@@ -705,23 +778,63 @@ fn is_gh_api_write(args: &[String]) -> bool {
     }
 
     if is_graphql {
-        return has_graphql_mutation;
+        if let Some(input) = input {
+            return GhWrite::GraphqlInput(input.to_owned());
+        }
+        return if query
+            .as_deref()
+            .is_some_and(|doc| graphql_mutation(doc, operation.as_deref()))
+        {
+            GhWrite::Write
+        } else {
+            GhWrite::Other
+        };
     }
-    match method.as_deref() {
+    let write = match method.as_deref() {
         Some("POST" | "PUT" | "PATCH" | "DELETE") => true,
         Some("GET" | "HEAD" | "OPTIONS") => false,
         Some(_) => false,
         None => has_body_flag,
+    };
+    if write {
+        GhWrite::Write
+    } else {
+        GhWrite::Other
     }
 }
 
-fn looks_like_graphql_mutation(field: &str) -> bool {
-    let lower = field.to_ascii_lowercase();
-    let body = lower
-        .split_once("query=")
-        .map_or(lower.as_str(), |(_, rhs)| rhs)
-        .trim_start();
-    body.starts_with("mutation")
+pub(crate) fn graphql_body_is_mutation(reader: impl std::io::Read) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        query: String,
+        #[serde(rename = "operationName")]
+        operation: Option<String>,
+    }
+
+    let Ok(request) = serde_json::from_reader::<_, Request>(reader) else {
+        return false;
+    };
+    graphql_mutation(&request.query, request.operation.as_deref())
+}
+
+fn graphql_mutation(query: &str, operation: Option<&str>) -> bool {
+    use graphql_parser::query::{parse_query, Definition, OperationDefinition};
+    let Ok(doc) = parse_query::<&str>(query) else {
+        return false;
+    };
+    let mut operations = doc
+        .definitions
+        .into_iter()
+        .filter_map(|definition| match definition {
+            Definition::Operation(op) => Some(op),
+            Definition::Fragment(_) => None,
+        });
+    if let Some(selected) = operation {
+        return operations
+            .any(|op| matches!(op, OperationDefinition::Mutation(m) if m.name == Some(selected)));
+    }
+    matches!(operations.next(), Some(OperationDefinition::Mutation(_)))
+        && operations.next().is_none()
 }
 
 #[cfg(test)]
