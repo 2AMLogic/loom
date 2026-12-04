@@ -15191,9 +15191,11 @@ wiring in `main.rs`:
 Between them sits `observability::queue::DurableQueue` — a bounded,
 disk-backed FIFO (`<workspace>/.loom/logs/observability-queue.jsonl`,
 override `LOOM_OBSERVABILITY_QUEUE_PATH`) that survives a clean daemon
-restart across host sleep/idle-shutdown (#4467/#4697): every push/ack
-atomically rewrites the file (temp-file + rename, mirroring
-`idle_exit::write_marker`). Once `queueCapacity` is reached, the **oldest
+restart across host sleep/idle-shutdown (#4467/#4697): every push appends
+one line and every ack appends one ack record (#11137, #16738), and a
+compaction once the file holds `2 x capacity` lines atomically rewrites it to
+the live queue (temp-file + rename, mirroring `idle_exit::write_marker`). Once
+`queueCapacity` is reached, the **oldest
 queued record that is not a role outcome/usage span** is dropped
 (`loom.role_attempt`, `loom.runtime.run`, `loom.runtime.usage` and
 `loom.dispatch.step` go last, and only when nothing else is queued; #13538)
