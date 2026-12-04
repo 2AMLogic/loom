@@ -19,6 +19,43 @@
 # DO NOT hand-edit generic pattern behavior here — send fixes upstream to
 # Repo Skills so the canonical copy (and every consumer of it) benefits. Loom
 # re-vendors this file from the upstream canonical guard at release time.
+#
+# ------------------------------------------------------------------------
+# FORWARD-PORT PROVENANCE (Loom #16442, operator ruling 2026-12-02, option a)
+# ------------------------------------------------------------------------
+# A straight re-vendor was measured and rejected: the upstream guard below,
+# run against this repo's hooks corpus, turns 15 of 26 suites red (~418
+# assertions) because this copy carries Loom-side safety fixes upstream never
+# received. Instead, three upstream fixes were forward-ported verbatim, under
+# their own markers so a future reconciliation can find them:
+#
+#   Source : rjwalters/repo, tag v0.27.3
+#            = commit 96c5b0cc24c63a05ef07b97842ce469069957717
+#            hooks/repo/guard-destructive.sh @ that commit, 12,696 lines,
+#            sha256 b277d63d0b48aba40e67ce8f7670a432537fc0e734a167cc3e3d7ec954b7271a
+#
+#   Ported (each names its source commit at the code site):
+#     repo#694  9209eab857b45ee863c52d3f1100e2410d830428
+#               peer-worktree separation (_wt_pin_valid / _wt_in_peer_worktree,
+#               tag worktree-write-confinement-peer)
+#     repo#722  5965b38241ec0cac7d204fca3498788bcb5ba09c
+#               + its repo#331 mechanism 37ef67ad4719831685f0f9bc47c16571e19df6cb
+#               opaque interpreter-heredoc writes (interpreter_opener_kind,
+#               structured_body_has_write_marker, tag
+#               worktree-write-confinement-opaque-heredoc)
+#     helpers those two call, verbatim: _wt_physical_form (repo#315
+#               727bacad0b671fb816afccaeb0eea595bad82376), _wt_no_dotdot
+#               (repo#582 c860544654d9d282b6a87aa435297546c651de7e)
+#
+#   NOT yet ported: repo#600 (disguised-cd cwd tracking, commit
+#               7969331c85d80581c36a3beb960ed7ef73fe4459) -- the remaining
+#               item on #16442.
+#
+#   Integration adaptations are listed at each port site; the load-bearing
+#   one is that the structured-heredoc branch applies only to the
+#   write-confinement scan (shell_only), so the catastrophic tier keeps
+#   interpreter bodies visible for #5198/#5205.
+# ------------------------------------------------------------------------
 # ============================================================================
 #
 # Claude Code PreToolUse hook that intercepts Bash commands before execution.
@@ -3546,25 +3583,16 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
     #
-    # shell_only (#6353): an OPTIONAL second argument. When truthy, only the
-    # genuine SHELL interpreters (bash/sh/zsh/dash/ksh/eval/source/.) count as
-    # "interpreter-fed" -- python[0-9.]*/perl/ruby/node/nodejs do NOT, even
-    # though they are still real interpreters. Left unset ("", falsy) by
-    # every pre-existing caller, so the default behavior (all of the above
-    # count) is UNCHANGED for them. Only the write-confinement scan inside
-    # extract_write_targets() (below) passes shell_only=1 -- see the comment
-    # at that call site for why: `>`/`>=`/`<`/`<=` is a live redirect ONLY in
-    # real shell syntax; in Python/Perl/Ruby/JS source it is an ordinary
-    # comparison/generic operator, so leaving heredoc bodies fed to those
-    # languages visible to a shell-write-idiom scan buys no real protection
-    # (their actual writes go through language-level APIs this scanner does
-    # not parse regardless) while manufacturing false DENYs on ordinary code
-    # like `if len(affected) > 20:` (#6353).
+    # Returns the KIND of interpreter feeding the heredoc (repo#331, forward-
+    # ported with repo#722 for Loom #16442): "shell" (bash/sh/zsh/dash/ksh/
+    # eval/source/.), "structured" (python[0-9.]*/perl/ruby/node/nodejs),
+    # "unresolvable" (fail-closed tail: a command word that resolves to no
+    # name at all), or "" (not interpreter-fed).
     n = split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
         seg = segs[i]
@@ -3595,20 +3623,180 @@ function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, 
         }
         if (j > m) continue
         base = _interp_basename(toks[j])
-        if (shell_only) {
-            if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-                return 1
-        } else {
-            if (base ~ /^(bash|sh|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|nodejs|eval|source|\.)$/)
-                return 1
+        # SHELL-family interpreters treat a heredoc body as genuine SHELL
+        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
+        # idioms extract_write_targets() looks for -- so this kind keeps the
+        # body scanned exactly as before (the original #5351 behavior, no
+        # change here).
+        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
+            return "shell"
+        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
+        # the body to a language with its OWN grammar, in which a bare `>` is
+        # routinely a comparison/generic operator, not a redirection (#331:
+        # `while depth > 0 and i < len(src):` inside a Python heredoc was
+        # misread by the extract_write_targets() shell-syntax `>` scan as a
+        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
+        # below applies a dedicated write-marker scan for this kind instead of
+        # handing the raw body to the shell-syntax scanner.
+        #
+        # A structured token does NOT end the scan: a LATER segment may be the
+        # shell that actually owns the heredoc (`python3 -c pass; bash <<EOF`,
+        # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the
+        # line wins over structured, so remember it and keep walking; it is
+        # returned only if no segment resolves to a shell/unresolvable word.
+        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) {
+            seen_structured = 1
+            continue
         }
         # (3) Fail CLOSED on a command word that resolves to no name at all --
         # a variable / command substitution, or an empty word. See the
         # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181.
+        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
+        # same as "shell" (body stays fully visible, unmasked) since this
+        # guard cannot prove what the resolved interpreter actually is.
         if (base == "" || base ~ /[$`]/)
-            return 1
+            return "unresolvable"
     }
+    if (seen_structured) return "structured"
+    return ""
+}
+# Boolean wrapper over interpreter_opener_kind(), carrying the shell_only
+# narrowing of this copy (#6353): an OPTIONAL second argument. When truthy, only
+# the genuine SHELL interpreters (bash/sh/zsh/dash/ksh/eval/source/.) count as
+# "interpreter-fed" -- python[0-9.]*/perl/ruby/node/nodejs do NOT, even though
+# they are still real interpreters. Left unset ("", falsy) by every
+# pre-existing caller, so the default behavior (all of the above count) is
+# UNCHANGED for them. Only the write-confinement scan inside
+# extract_write_targets() (below) passes shell_only=1 -- see the comment at
+# that call site for why: `>`/`>=`/`<`/`<=` is a live redirect ONLY in real
+# shell syntax; in Python/Perl/Ruby/JS source it is an ordinary
+# comparison/generic operator, so leaving heredoc bodies fed to those
+# languages visible to a shell-write-idiom scan buys no real protection
+# (their actual writes go through language-level APIs this scanner does not
+# parse regardless) while manufacturing false DENYs on ordinary code like
+# `if len(affected) > 20:` (#6353). Defined ON TOP of interpreter_opener_kind()
+# -- never a separate hand-copied regex -- so the two can never drift apart.
+# The unresolvable fail-closed tail counts as interpreter-fed in BOTH modes.
+function is_interpreter_opener(line, shell_only,   kind) {
+    kind = interpreter_opener_kind(line)
+    if (shell_only) return (kind == "shell" || kind == "unresolvable")
+    return (kind != "")
+}
+# structured_body_has_write_marker() (repo#331) -- true when a heredoc body fed to
+# a STRUCTURED (non-shell) interpreter -- python/perl/ruby/node, per
+# interpreter_opener_kind() above -- contains a write-mode marker: an
+# explicit write/append/create/exclusive-mode `open(...)`/`File.open(...)`
+# call, a qualified stdlib/runtime call that writes, renames, or deletes a
+# file (`os.remove(`, `shutil.rmtree(`, `Path(...).unlink(`, the Ruby
+# `FileUtils.rm*` family, the Node `fs.writeFile*` family, ...), or a sign the
+# payload spawns a NESTED shell at all (`subprocess.*`, `os.system(`,
+# backticks, the Node `child_process`/`execSync(` family) -- since this guard cannot see into whatever
+# command string reaches that nested shell, "it shells out" is itself treated
+# as unresolvable and therefore a marker (same "unresolvable => fail closed"
+# contract as the rest of this file, e.g. #4921).
+#
+# Deliberately NOT a marker: a bare `>`/`>>` character anywhere in the body.
+# That is precisely the false-positive vector #331 reported -- Python/Perl/
+# Ruby/JS all use `>` as an ordinary comparison/generic operator, and treating
+# its mere presence as "this heredoc writes a file" is the exact bug this
+# function exists to stop reproducing one level up. A REAL redirection reaching
+# an actual shell from inside one of these languages is instead caught via the
+# "spawns a nested shell" markers above.
+#
+# Deliberately broad ACROSS all four structured languages rather than keyed to
+# which one actually opened THIS heredoc (interpreter_opener_kind() already
+# collapsed that distinction to "structured") -- a marker false-HIT only ever
+# costs one extra deny on a payload that turns out to be read-only, never a
+# missed real write, matching the "narrow, never widen a deny into an allow"
+# contract this file states throughout (e.g. the dequote_expandable() header).
+#
+# Deliberately excludes generic, unqualified method names that collide with
+# extremely common non-filesystem operations (`.write(` -- stdout/socket/
+# buffer writes are routine in read-only analysis/reporting scripts, exactly
+# the #331 false-positive class this fix targets; `.replace(`/`rename(` without
+# a qualifying prefix -- string methods, not filesystem calls, and the #331
+# repro script itself calls `.replace(` on a string). The bare `unlink(`/
+# `rename(`/`system(` markers ARE kept (word-boundary guarded below) because
+# Perl has no dotted stdlib namespace -- `unlink $f;` / `system("cmd")` are
+# its ordinary idiom for exactly these operations, and dropping them would
+# silently stop catching real Perl writes/shell-outs.
+function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
+    SQ = sprintf("%c", 39)    # single quote
+    DQ = sprintf("%c", 34)    # double quote
+    BQ = sprintf("%c", 96)    # backtick
+
+    if (body == "") return 0
+    qc = "[" SQ DQ "]"
+
+    # Explicit write/append/create/exclusive `open(...)` mode -- Python
+    # `open(f, "w")` / `open(path, mode="wb")`, Ruby `File.open(p, "a")` --
+    # a quote character immediately followed by w/a/x (case-insensitive)
+    # ANYWHERE after a comma inside the SAME `open(...)` call. The comma is
+    # load-bearing: it is what tells the mode argument apart from the first
+    # (filename) argument, whose OWN value may innocently begin with any of
+    # those letters (`open("write_report.txt")` is an ordinary DEFAULT-mode
+    # -- i.e. read-only -- open whose filename happens to start with "w"; a
+    # bare quote-then-letter test with no comma requirement misread that as
+    # a write-mode marker). The default / explicit read mode with no comma at
+    # all (`open(f)`, `open(f, "r")` -- the exact safehouse#112 shape) never
+    # matches.
+    re = "open\\([^)]*,[^)]*" qc "[wWaAxX]"
+    if (match(body, re)) return 1
+
+    # Perl classic two-arg `open(FH, ">file")` / `open FH, ">file"` --
+    # `>`/`>>` as the FIRST character of the mode/target string argument.
+    re = "open[ \t]*\\(?[^" DQ SQ "\n]*,[ \t]*" qc ">"
+    if (match(body, re)) return 1
+
+    # Qualified stdlib/runtime calls that write, rename, or delete a file --
+    # module- or class-qualified, so a plain substring match is not expected
+    # to collide with an unrelated identifier.
+    if (index(body, "os.remove(")     > 0) return 1
+    if (index(body, "os.unlink(")     > 0) return 1
+    if (index(body, "os.rename(")     > 0) return 1
+    if (index(body, "os.replace(")    > 0) return 1
+    if (index(body, "os.write(")      > 0) return 1
+    if (index(body, "shutil.rmtree(") > 0) return 1
+    if (index(body, "shutil.move(")   > 0) return 1
+    if (index(body, "shutil.copy")    > 0) return 1   # copy/copy2/copyfile/copytree
+    if (index(body, ".write_text(")   > 0) return 1
+    if (index(body, ".write_bytes(")  > 0) return 1
+    if (index(body, ".writelines(")   > 0) return 1
+    if (index(body, ".unlink(")       > 0) return 1
+    if (index(body, ".rmdir(")        > 0) return 1
+    if (index(body, "File.write(")    > 0) return 1
+    if (index(body, "File.delete(")   > 0) return 1
+    if (index(body, "FileUtils.rm")   > 0) return 1
+    if (index(body, "FileUtils.mv")   > 0) return 1
+    if (index(body, "FileUtils.cp")   > 0) return 1
+    if (index(body, "IO.write(")      > 0) return 1
+    if (index(body, "fs.writeFile")   > 0) return 1
+    if (index(body, "fs.appendFile")  > 0) return 1
+    if (index(body, "fs.unlink")      > 0) return 1
+    if (index(body, "fs.rmSync")      > 0) return 1
+    if (index(body, "fs.rmdirSync")   > 0) return 1
+    if (index(body, "fs.rename")      > 0) return 1
+
+    # Nested-shell spawn -- the marker list above cannot enumerate every write
+    # a shelled-out command string might perform, so ANY sign the payload
+    # spawns a shell at all is itself a marker (fail closed on the unresolved
+    # command string), including a genuine `>`/`>>` reaching a REAL shell via
+    # `os.system("cmd > file")` / `subprocess.run("cmd > file", shell=True)`.
+    if (index(body, "os.system(")     > 0) return 1
+    if (index(body, "os.popen(")      > 0) return 1
+    if (index(body, "subprocess.")    > 0) return 1
+    if (index(body, "child_process")  > 0) return 1
+    if (index(body, "execSync(")      > 0) return 1
+    if (index(body, BQ)               > 0) return 1
+
+    # Bare, unqualified Perl idiom (no dotted stdlib namespace exists to
+    # qualify these) -- word-boundary guarded so a substring collision inside
+    # an unrelated identifier (`ecosystem(`, `resystem(`) is not mistaken for
+    # the call itself.
+    if (match(body, "(^|[^A-Za-z0-9_])unlink[ \t]*\\(")) return 1
+    if (match(body, "(^|[^A-Za-z0-9_])rename[ \t]*\\(")) return 1
+    if (match(body, "(^|[^A-Za-z0-9_])system[ \t]*\\(")) return 1
+
     return 0
 }
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
@@ -3691,7 +3879,7 @@ function is_interpreter_opener(line, shell_only,   n, segs, i, seg, m, toks, j, 
 # this fix is scoped to the ask tier, where the reported fail-open lives.
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
-function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, delim, delim_quoted, closeat, p, off, MASKC) {
+function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
@@ -3713,7 +3901,43 @@ function mask_heredoc_bodies_selective(s, shell_only, orig,   out, lines, nl, i,
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
+            # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
+            # sentinel; forward-ported for Loom #16442). Scoped to the
+            # write-confinement scan (shell_only=1, the ONLY caller that
+            # passes it): there, this copy already masks a python/perl/ruby/
+            # node body instead of handing its `>`-comparison grammar to the
+            # shell-idiom scanner (#6353) -- which also hid its real,
+            # language-level writes (`open(p, "w")`). structured_body_has_
+            # write_marker() is the sound replacement for that masking: a
+            # body carrying a write-mode marker is normalized to ONE
+            # unambiguous write idiom at the first line of the body (so the
+            # existing scanner yields exactly one target, resolved against
+            # the tracked cwd) and the remaining lines are masked; a body
+            # with no marker falls through to the masking branches below,
+            # byte-for-byte as before. Deliberately NOT applied to the
+            # non-shell_only callers: the catastrophic tier keeps these
+            # bodies VISIBLE so its own scans (#5198/#5205) still see a live
+            # forge call inside them.
+            hasmarker = 0
+            if (shell_only && interpreter_opener_kind(line) == "structured") {
+                bodytext = ""
+                for (j = i + 1; j < closeat; j++)
+                    bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
+                hasmarker = structured_body_has_write_marker(bodytext)
+            }
+            if (hasmarker) {
+                first = 1
+                for (j = i + 1; j < closeat; j++) {
+                    if (first) {
+                        lines[j] = "> __loom_opaque_heredoc_write__"
+                        first = 0
+                    } else {
+                        body = lines[j]
+                        gsub(/./, MASKC, body)
+                        lines[j] = body
+                    }
+                }
+            } else if (delim_quoted && !is_interpreter_opener(line, shell_only) &&
                 !_heredoc_quoted_capture_reparsed(line, p, orig)) {
                 # A quoted delimiter means the WHOLE body is inert to the
                 # outer shell (no expansion of any kind) -- mask every line,
@@ -11656,7 +11880,19 @@ _wt_dist_scratch_path() {
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; }; then
+    # `<<` is ALSO in this pre-check (repo#331, forward-ported with repo#722
+    # for Loom #16442): a structured-interpreter (python/perl/ruby/node)
+    # heredoc body containing a write-mode marker but none of the literal
+    # shell bytes above -- `open(f, "w")`, `os.remove(...)`,
+    # `shutil.rmtree(...)` -- must still reach extract_write_targets() for its
+    # structured_body_has_write_marker() carve-out (see
+    # mask_heredoc_bodies_selective()) to have a chance to convert that marker
+    # into the synthetic `> __loom_opaque_heredoc_write__` write idiom. Without
+    # `<<` here, such a command never even reaches the segmenter and the
+    # write-mode marker is never seen -- a silent hole in the safety floor,
+    # not merely a missed optimization.
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -11767,19 +12003,32 @@ if worktree_isolation_guard_enabled && \
     # LOOM_GUARD_WORKTREE_ISOLATION).
     _WT_ENV_WT=""
     _WT_ENV_WT_DONE=""
+    # Resolve the inherited pin ONCE per hook run into _WT_ENV_WT (physical
+    # spelling, trailing slash trimmed; empty when the var is unset, does not
+    # resolve to a directory, or sits at the main checkout root). Split out of
+    # _wt_under_env_worktree() so the peer-worktree check below (repo#694) can
+    # ask "is this pin valid?" without routing a path through the allow test.
+    # Same lazy-init body the allow test used to carry inline -- no behavior
+    # change. The empty-var guard is load-bearing here: `cd ""` is a silent
+    # no-op in bash, so without it an unset pin would resolve to the hook's
+    # own cwd.
+    _wt_env_pin_resolve() {
+        [[ -z "$_WT_ENV_WT_DONE" ]] || return 0
+        _WT_ENV_WT_DONE=1
+        [[ -n "${LOOM_WORKTREE_PATH:-}" ]] || return 0
+        _WT_ENV_WT=$(cd "$LOOM_WORKTREE_PATH" 2>/dev/null && pwd -P 2>/dev/null) || _WT_ENV_WT=""
+        _WT_ENV_WT="${_WT_ENV_WT%/}"
+        # A pin at the main checkout root is not a worktree pin — drop it.
+        if [[ -n "$_WT_ENV_WT" && ( "$_WT_ENV_WT" == "$_WT_MAIN_ROOT" || "$_WT_ENV_WT" == "$_WT_MAIN_ROOT_LOGICAL" ) ]]; then
+            _WT_ENV_WT=""
+        fi
+        return 0
+    }
     _wt_under_env_worktree() {
         local _p="$1" _lex
         [[ -n "$_p" ]] || return 1
         [[ -n "${LOOM_WORKTREE_PATH:-}" ]] || return 1
-        if [[ -z "$_WT_ENV_WT_DONE" ]]; then
-            _WT_ENV_WT_DONE=1
-            _WT_ENV_WT=$(cd "$LOOM_WORKTREE_PATH" 2>/dev/null && pwd -P 2>/dev/null) || _WT_ENV_WT=""
-            _WT_ENV_WT="${_WT_ENV_WT%/}"
-            # A pin at the main checkout root is not a worktree pin — drop it.
-            if [[ -n "$_WT_ENV_WT" && ( "$_WT_ENV_WT" == "$_WT_MAIN_ROOT" || "$_WT_ENV_WT" == "$_WT_MAIN_ROOT_LOGICAL" ) ]]; then
-                _WT_ENV_WT=""
-            fi
-        fi
+        _wt_env_pin_resolve
         [[ -n "$_WT_ENV_WT" ]] || return 1
         case "$_p" in
             "$_WT_ENV_WT"|"$_WT_ENV_WT"/*) return 0 ;;
@@ -11903,11 +12152,186 @@ if worktree_isolation_guard_enabled && \
         fi
     }
 
+    # ---------------------------------------------------------------------
+    # FORWARD-PORT from Repo Skills (rjwalters/repo) -- peer-worktree
+    # separation, repo#694 (commit 9209eab857b45ee863c52d3f1100e2410d830428,
+    # in tag v0.27.3 = 96c5b0cc24c63a05ef07b97842ce469069957717). Loom issue
+    # #16442. The functions below are that commit's code verbatim, plus the
+    # two small helpers it calls that the Loom copy did not yet carry
+    # (_wt_physical_form from repo#315 and _wt_no_dotdot from repo#582), also
+    # verbatim. Integration adaptations, and only these:
+    #   * `_wt_registered_worktree_roots >/dev/null` -- the Loom copy of that
+    #     helper PRINTS its cache; upstream's populates it silently. The
+    #     redirect keeps stdout (the hook's JSON channel) clean.
+    #   * ${_WT_OPTOUT_HINT} carries the Loom copy's opt-out wording (no
+    #     Repo-Skills config path).
+    #   * No 3rd `deny` argument: Loom's deny() has no context/telemetry
+    #     parameter (repo#315's persistence is not in this copy).
+    # ---------------------------------------------------------------------
+
+    # Physical (symlink-resolved) spelling of an absolute path that may not
+    # exist yet — the write TARGET usually doesn't. normalize_abs_path() is
+    # lexical-only, so it keeps a symlinked ancestor intact; walk up to the
+    # longest ancestor that does exist, resolve THAT with `pwd -P`, and
+    # re-append the remainder. Prints nothing when the path is relative or no
+    # ancestor resolves, so callers can treat empty as "no second spelling".
+    _wt_physical_form() {
+        local _p="$1" _dir _tail="" _resolved
+        [[ "$_p" == /* ]] || return 0
+        _dir="$_p"
+        while [[ -n "$_dir" && "$_dir" != "/" && ! -d "$_dir" ]]; do
+            _tail="/${_dir##*/}$_tail"
+            _dir="${_dir%/*}"
+            [[ -z "$_dir" ]] && _dir="/"
+        done
+        [[ -d "$_dir" ]] || return 0
+        _resolved=$(cd "$_dir" 2>/dev/null && pwd -P) || return 0
+        [[ -n "$_resolved" ]] || return 0
+        printf '%s%s' "$_resolved" "$_tail"
+    }
+
+    # Shared tail of the denies in this block: the reliable opt-out is the
+    # config toggle; an inline env prefix never reaches this hook, which runs
+    # as a separate process with its own environment.
+    _WT_OPTOUT_HINT="Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process)."
+
+    # True if $1 is a single raw path spelling with no `..` component. The
+    # kernel resolves `..` PHYSICALLY (through any symlink before it) while
+    # normalize_abs_path() pops it LEXICALLY, so a target spelled with `..`
+    # can land somewhere other than its normalized form claims. The narrow
+    # allowances below never trust such a spelling.
+    _wt_no_dotdot() {
+        [[ "/$1/" != */../* ]]
+    }
+
+    # ---------------------------------------------------------------------
+    # Peer-worktree separation (#694). Owner ruling 2026-10-19: when a VALID
+    # inherited LOOM_WORKTREE_PATH identifies the acting session's assigned
+    # worktree, a recognized Bash write into ANOTHER linked worktree denies.
+    # This is an accidental-interference guard, not authentication: an env
+    # var proves nothing about who set it, and this is hook-only substring
+    # parsing, not a sandbox against a malicious agent.
+    #
+    # Identity states (nothing else is ever consulted -- not cwd, not the
+    # sentinel's contents, not the command text):
+    #   valid   -- the hook's own inherited pin passes _wt_env_pin_resolve()
+    #              AND its physical path equals a root of a real linked
+    #              worktree in `git worktree list` (own `.git` file; never the
+    #              main root or an ancestor of it).
+    #   unset / invalid (relative, nonexistent, plain directory, a path INSIDE
+    #              a worktree, main root, `/`) -- no enforcement, no new deny.
+    # ---------------------------------------------------------------------
+    _WT_PIN_VALID=""
+    _WT_PIN_DONE=""
+    _wt_pin_valid() {
+        local _root _rp
+        if [[ -z "$_WT_PIN_DONE" ]]; then
+            _WT_PIN_DONE=1
+            _wt_env_pin_resolve
+            if [[ -n "$_WT_ENV_WT" ]]; then
+                _wt_registered_worktree_roots >/dev/null
+                while IFS= read -r _root; do
+                    [[ -n "$_root" ]] || continue
+                    if [[ "$_root" == "$_WT_ENV_WT" ]]; then
+                        _WT_PIN_VALID=1
+                        break
+                    fi
+                    _rp=$(_wt_physical_form "$_root")
+                    if [[ -n "$_rp" && "$_rp" == "$_WT_ENV_WT" ]]; then
+                        _WT_PIN_VALID=1
+                        break
+                    fi
+                done <<< "$_WT_REG_ROOTS"
+            fi
+        fi
+        [[ -n "$_WT_PIN_VALID" ]]
+    }
+
+    # Directory of the NEAREST `.loom-managed` sentinel at or above $1 (same
+    # walk and 64-hop cap as _in_any_managed_worktree). Prints nothing when
+    # there is none. Always returns 0.
+    _wt_nearest_sentinel_dir() {
+        local _d="$1" _i=0
+        [[ -n "$_d" ]] || return 0
+        [[ -d "$_d" ]] || { _d="${_d%/*}"; [[ -z "$_d" ]] && _d="/"; }
+        while [[ $_i -lt 64 ]]; do
+            if [[ -f "$_d/.loom-managed" ]]; then
+                printf '%s' "$_d"
+                return 0
+            fi
+            [[ "$_d" == "/" ]] && break
+            _d="${_d%/*}"
+            [[ -z "$_d" ]] && _d="/"
+            _i=$((_i + 1))
+        done
+        return 0
+    }
+
+    # True if registered root $1 is the supported nested UNMANAGED case (#582
+    # (d)): under the main checkout, outside the configured worktree base,
+    # outside every sentinel-managed tree. Such a root is not a "peer".
+    _wt_root_is_nested_unmanaged() {
+        local _r="$1" _under=""
+        case "$_r" in
+            "$_WT_MAIN_ROOT"/*|"$_WT_MAIN_ROOT_LOGICAL"/*) _under=1 ;;
+        esac
+        [[ -n "$_under" ]] || return 1
+        if [[ -z "$_WT_WRITE_BASE_DONE" ]]; then
+            _WT_WRITE_BASE=$(resolve_worktree_root "$_WT_MAIN_ROOT")
+            _WT_WRITE_BASE_DONE=1
+        fi
+        if [[ -n "$_WT_WRITE_BASE" ]]; then
+            case "$_r" in
+                "$_WT_WRITE_BASE"|"$_WT_WRITE_BASE"/*) return 1 ;;
+            esac
+        fi
+        _in_any_managed_worktree "$_r" && return 1
+        return 0
+    }
+
+    # True if $1 (absolute, normalized, ONE spelling) lands in a PEER of the
+    # pinned worktree: not under the pin, and either inside another registered
+    # linked worktree (minus the nested-unmanaged case) or under another
+    # sentinel-managed tree. Under-the-pin wins first, so a nested worktree
+    # inside the pin is own; a nested worktree inside a peer is the peer's.
+    _wt_in_peer_worktree() {
+        local _p="$1" _root _sd _sp
+        [[ -n "$_p" ]] || return 1
+        _wt_under_env_worktree "$_p" && return 1
+        _wt_registered_worktree_roots >/dev/null
+        while IFS= read -r _root; do
+            [[ -n "$_root" ]] || continue
+            [[ "$_p" == "$_root" || "$_p" == "$_root"/* ]] || continue
+            _wt_under_env_worktree "$_root" && continue
+            _wt_root_is_nested_unmanaged "$_root" && continue
+            return 0
+        done <<< "$_WT_REG_ROOTS"
+        _sd=$(_wt_nearest_sentinel_dir "$_p")
+        if [[ -n "$_sd" ]]; then
+            _wt_under_env_worktree "$_sd" && return 1
+            _sp=$(cd "$_sd" 2>/dev/null && pwd -P) || _sp=""
+            [[ -n "$_sp" ]] && _wt_under_env_worktree "$_sp" && return 1
+            return 0
+        fi
+        return 1
+    }
+
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
     WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
+
+        # mask_heredoc_bodies_selective() (repo#331 mechanism) stands in for
+        # the target of a write-marker interpreter heredoc with a sentinel
+        # word. Judge it as the cwd (`.`), so the confinement test below
+        # treats it exactly like a relative write, but remember it so the
+        # final deny can say what actually happened (repo#722).
+        _wopaque=0
+        if [[ "$_wtarget" == "__loom_opaque_heredoc_write__" ]]; then
+            _wopaque=1
+            _wtarget="."
+        fi
 
         # Same-command $VAR/${VAR} resolution (#4881) happens inside
         # extract_write_targets(): a target whose leading `$NAME`/`${NAME}`
@@ -12169,11 +12593,47 @@ if worktree_isolation_guard_enabled && \
         else
             continue
         fi
+        # Raw (pre-normalization) spelling, for the `..` refusal in the
+        # peer-worktree check below (_wt_no_dotdot, repo#694).
+        _wraw="$_wabs"
         _wabs=$(normalize_abs_path "$_wabs")
 
         # (a0) The Champion pin / PR-facts file, a direct child of the git
         # common dir (#13180) -> allow. Exactly those two name patterns.
         _champion_state_path_ok "$_wabs" && continue
+
+        # (#694) Peer-worktree separation, ONLY under a valid inherited pin.
+        # Runs before the sentinel allow and the main-root gate so a peer
+        # relocated outside the main checkout is still denied. A `..` raw
+        # spelling is judged on every spelling (lexical, physical, and the
+        # kernel's own physical `..` resolution): denied if ANY lands in a
+        # peer. Otherwise only the physical form (where the kernel writes).
+        # The second spelling is resolved here rather than up front: in this
+        # copy nothing past this check reads it, so an unpinned session never
+        # pays for the subshell.
+        if _wt_pin_valid; then
+            _wabsp=$(_wt_physical_form "$_wabs")
+            [[ "$_wabsp" == "$_wabs" ]] && _wabsp=""
+            _wpeer=""
+            if _wt_no_dotdot "$_wraw"; then
+                _wj="$_wabs"
+                [[ -n "$_wabsp" ]] && _wj="$_wabsp"
+                _wt_in_peer_worktree "$_wj" && _wpeer="$_wj"
+            else
+                _wrp=""
+                _wrd="${_wraw%/*}"
+                [[ -n "$_wrd" ]] || _wrd="/"
+                _wrp=$(cd -P "$_wrd" 2>/dev/null && pwd -P) || _wrp=""
+                [[ -n "$_wrp" ]] && _wrp="${_wrp%/}/${_wraw##*/}"
+                for _wj in "$_wabs" "$_wabsp" "$_wrp"; do
+                    [[ -n "$_wj" ]] || continue
+                    if _wt_in_peer_worktree "$_wj"; then _wpeer="$_wj"; break; fi
+                done
+            fi
+            if [[ -n "$_wpeer" ]]; then
+                deny "BLOCKED: Bash-tool write to '${_wabs}' lands in '${_wpeer}', a worktree that is NOT this session's assigned worktree ('${_WT_ENV_WT}', from the inherited LOOM_WORKTREE_PATH). Writing into a sibling worktree can silently clobber another session's work (#694). Hand work off through git (commit/push, the other session fetches), a forge comment, or a /tmp scratch file instead. This is an accidental-interference guard, not authentication of who you are. ${_WT_OPTOUT_HINT} (opting out also drops main-checkout protection.)" "worktree-write-confinement-peer"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            fi
+        fi
 
         # (a) Already inside some managed worktree -> allow. This is exactly
         # where a builder is supposed to write.
@@ -12250,6 +12710,9 @@ if worktree_isolation_guard_enabled && \
         # base is resolved off the same main-checkout root so the "a managed
         # worktree exists" gate stays consistent with the containment test.
         if _wt_isolation_in_play; then
+            if [[ "$_wopaque" -eq 1 ]]; then
+                deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            fi
             deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
         fi
     done <<< "$WRITE_TARGETS"
