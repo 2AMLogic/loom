@@ -7,26 +7,30 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-04T09:11:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-04T15:26:10Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#16418**: fix(champion): word-bound the workflow_run capability regex *(held: blocked by #16773)*
+- **#16418**: fix(champion): word-bound the workflow_run capability regex *(held: Operator specified that #16487 merges first)*
 - **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip *(held: CI fails deterministically on main regression #16766; needs main fix before updating branch)*
 - **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate *(held: champion merge-risk hold)*
+- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof *(held: Operator approved the merge-gate change and specified that PR #16487 must merge first (issuecomment-7397114937).)*
 - **#16617**: fix(merge-queue): bind merge authorization to the daemon's writer App *(held: champion merge-risk hold)*
+- **#16683**: feat: record forge outputs on closing loom.role_attempt spans *(held: CI shell shards fail deterministically on main regression #16766; needs main fix before updating branch)*
 - **#16691**: fix: harden linked-install verification and hook JSON escaping *(held: Merge the guard fix from main and rerun CI on the updated PR head)*
+- **#16699**: fix: gate Champion self-release on complete confidence record *(held: champion merge-risk hold)*
 - **#16701**: fix(champion): paginate released-hold census via REST and trusted-comments *(held: Merge main into this PR after the Linux guard fix lands, then run CI on the new head.)*
-- **#16735**: feat: add loom-daemon scratch dir for session-owned build dirs *(held: champion merge-risk hold)*
+- **#16760**: fix(worktree): require positive Builder ownership before reusing a managed checkout *(held: champion merge-risk hold)*
+- **#16788**: ci: drop the 10-minute cap on the worker base image build step *(held: champion critical-file hold)*
+- **#16789**: fix(guard): track disguised cd spellings in the generic guard's cwd trackers *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) *(held)*
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it)
 - **#16587**: loom-daemon main process leaks anonymous memory, about 2.5–3.5 GB/h on 0.20.69/0.20.70 *(held)*
-- **#16744**: Dispatched Builder refused DAEMON_INCOMPATIBLE: worktree.sh strict ownership gate (#14384) is live on hosts but no released daemon has `lease ensure --require-ownership`
 
 ## Important
 
@@ -45,7 +49,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#14465**: Serve hold diagnostics, curation labels and blocker notifications from loom-tools *(held)*
 - **#14530**: Live-verify the admitted loom-tools forge writes against a controlled repository *(held)*
 - **#14553**: Live-verify the migrated merge-queue actions in tools-only session mode (#14520 AC3 remainder) *(held)*
-- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them
+- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(held)*
 - **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(held)*
 - **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(held)*
 - **#16156**: agy runtime: a write-capable worker (worktree isolation, Loom control, role completion) so Antigravity can run Builder and Judge *(held)*
@@ -66,8 +70,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#16744**: Dispatched Builder refused DAEMON_INCOMPATIBLE: worktree.sh strict ownership gate (#14384) is live on hosts but no released daemon has `lease ensure --require-ownership`
-- **#16783**: ci flake (recurrence of #16640): Build loom-worker base image times out after 10 min mid-apt-download, failing the CI Result rollup on unrelated PRs
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -86,10 +89,10 @@ Issues currently being built (`loom:building`).
 - **#15583**: Consolidate duplicate gh argv and gh api parsers in gh_invocation onto route::split_with and api_request
 - **#15652**: Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR
-- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them
 - **#16144**: merge-pr.sh --release-hold merges a long-held PR on checks that predate main's movement: two consumer mains went red on 2026-11-30
 - **#16165**: pricing card: agy effort-variant model ids (gemini-4-neon-medium) are unpriced, so a usage row carrying the variant gets no USD estimate
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude
+- **#16358**: ci: observe a path-only PR to a new backend paths-filter entry running Rust Unit Tests (#16340 live check)
 - **#16365**: rm-scope: fn_tok replay misjudges a nested definition after a body cd (false allow) and a redefined function (false deny)
 - **#16368**: Resync waiver holds on .loom/AGENTS.md: the strict proof has no upstream counterpart for it
 - **#16396**: Linked install mode: move consumer files out of .loom/hooks and managed dirs
@@ -117,15 +120,13 @@ Issues currently being built (`loom:building`).
 - **#16715**: Ratification hold: show both key verdicts in Champion's hold comment, and give the ee request-changes to Doctor routing an automatic trigger
 - **#16718**: Guard: make session-owned scratch the default for out-of-repo build dirs (helper + role prompts) so agents can remove what they create
 - **#16722**: Back off fleet PR steps when the last no-progress run saw the same inputs
-- **#16732**: Doctor routes PRs to the operator for any required check named 'signoff', including chip-design evidence checks
 - **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity
 - **#16758**: Strict Builder lease publication must confirm its own claim in the trusted listing
 - **#16759**: Require positive Builder ownership before reusing or reconfiguring a managed worktree
 - **#16762**: Flaky test: fleet_dispatch::filing::tests::the_one_shot_cli_path_emits_the_acquire_span_to_the_queue races with non-#[serial] span emitters via global_ops_sink
-- **#16764**: Dispatch can check the previous repository after a checkout changes origin within the same owner
 - **#16768**: Test flake in terminating_native_tool_terminates_its_shell_descendants waiting for a child PID
-- **#16780**: Worktree recovery test fails two assertions in installed repositories
+- **#16783**: ci flake (recurrence of #16640): Build loom-worker base image times out after 10 min mid-apt-download, failing the CI Result rollup on unrelated PRs
 
 ## PRs Awaiting Review
 
@@ -134,37 +135,37 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#12969**: feat: age-bound Codex rollout history in live profiles *(held)*
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#15679**: fix: run role-command check on live step spawn; retire locked spawn *(held)*
-- **#16694**: feat(checkout_ff): park clean unpushed branches, repair origin URL *(held)*
-- **#16699**: fix: gate Champion self-release on complete confidence record *(held)*
-- **#16717**: Champion: protected-merge safeguards; operator only for a grant widening
-- **#16733**: feat: route an ee request-changes to Doctor and show key verdicts in the ratification hold notice
-- **#16740**: fix: route DCO sign-off handoffs on run evidence, not check name
-- **#16760**: fix(worktree): require positive Builder ownership before reusing a managed checkout
+- **#16378**: fix(guard): rebind fn_tok on redefinition and record the enclosing body cd for a nested definition
+- **#16430**: feat: give repo-owned hooks and roles a consumer-owned home in .loom-project/
 - **#16770**: fix(scripts): resolve BASH_SOURCE-spelled repo roots through _find_repo_root *(held)*
-- **#16777**: test(native_tools): bound the shell PID wait by the policy budget
-- **#16785**: test: run worktree recovery suite cleanly in installed repositories
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#13997**: docs(judge): split judge.md into always-read core + on-demand judge-* sub-skills — closes #13957
-- **#16418**: fix(champion): word-bound the workflow_run capability regex — closes #16412 *(held: blocked by #16773)*
+- **#15591**: fix: share gh argument parsing across routing and accounting — closes #15583
+- **#15858**: feat(guide): make Step 5 one verb, loom-daemon guide create-docs-pr — closes #15851
+- **#16418**: fix(champion): word-bound the workflow_run capability regex — closes #16412 *(held: Operator specified that #16487 merges first)*
 - **#16487**: fix(merge-pr): refuse --release-hold when required checks predate the base tip — closes #16144 *(held: CI fails deterministically on main regression #16766; needs main fix before updating branch)*
 - **#16543**: fix: follow OWNER/REPO#N issue links in the verdict stale-read gate — closes #16539 *(held: champion merge-risk hold)*
-- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof — closes #16535
+- **#16544**: fix: admit retired-list removals in the strict resync-waiver proof — closes #16535 *(held: Operator approved the merge-gate change and specified that PR #16487 must merge first (issuecomment-7397114937).)*
 - **#16617**: fix(merge-queue): bind merge authorization to the daemon's writer App — closes #16590 *(held: champion merge-risk hold)*
+- **#16683**: feat: record forge outputs on closing loom.role_attempt spans — closes #16653 *(held: CI shell shards fail deterministically on main regression #16766; needs main fix before updating branch)*
 - **#16691**: fix: harden linked-install verification and hook JSON escaping — closes #16677 *(held: Merge the guard fix from main and rerun CI on the updated PR head)*
+- **#16699**: fix: gate Champion self-release on complete confidence record — closes #16697 *(held: champion merge-risk hold)*
 - **#16701**: fix(champion): paginate released-hold census via REST and trusted-comments — closes #16698 *(held: Merge main into this PR after the Linux guard fix lands, then run CI on the new head.)*
-- **#16735**: feat: add loom-daemon scratch dir for session-owned build dirs *(held: champion merge-risk hold)*
+- **#16760**: fix(worktree): require positive Builder ownership before reusing a managed checkout — closes #16759 *(held: champion merge-risk hold)*
 - **#16761**: fix: confirm own lease row before strict publish reports ownership — closes #16758
-- **#16772**: fix: refresh dispatch remotes when checkout configuration changes — closes #16764
+- **#16777**: test(native_tools): bound the shell PID wait by the policy budget — closes #16768
+- **#16788**: ci: drop the 10-minute cap on the worker base image build step — closes #16783 *(held: champion critical-file hold)*
+- **#16789**: fix(guard): track disguised cd spellings in the generic guard's cwd trackers — closes #16442 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) *(curated)* *(held)*
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) *(curated)*
 - **#8525**: tracing: instrument sweep phases and role attempts, including Pi/OpenCode and repair cycles *(curated)* *(held)*
 - **#10332**: Epic: cut GitHub API usage ~10x — per-consumer quotas, fix chatty loops, then push-not-poll via a loom-ui read mirror (baseline 105k gh calls/day) *(curated)* *(held)*
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(curated)* *(held)*
@@ -233,7 +234,7 @@ Issues carrying `loom:curated`.
 - **#15729**: checkout_ff: emit a record per fast-forward it performs, so a managed checkout's mover is attributable from the store *(curated)* *(held)*
 - **#15851**: Guide docs tick on the Codex runtime never runs Step 5's create_docs_pr(): the commit and PR body are hand-written, so the WORK_PLAN check receipt and template footer never reach the PR *(curated)*
 - **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span) *(curated)* *(held)*
-- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(curated)*
+- **#16000**: checkout_ff: stranded primary checkouts still need hand repair (wrong branch, dirty main, stale index.lock): repair and surface them *(curated)* *(held)*
 - **#16144**: merge-pr.sh --release-hold merges a long-held PR on checks that predate main's movement: two consumer mains went red on 2026-11-30 *(curated)*
 - **#16148**: Telemetry: role_attempt and dispatch.step carry no model for OpenCode (and most Claude) runs, so outcomes cannot be split by model without a join *(curated)* *(held)*
 - **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(curated)* *(held)*
@@ -246,14 +247,13 @@ Issues carrying `loom:curated`.
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude *(curated)*
 - **#16276**: OpenCode Builder processes grew to 17 and 26 GiB within minutes on loom-crew-1 (2026-12-01): find the cause; shared opencode.db is 10 to 21 GB *(curated)* *(held)*
 - **#16295**: Live-verify the memory-ceiling failure class on a real OOM-killed step (#16273 follow-up) *(curated)* *(held)*
-- **#16358**: ci: observe a path-only PR to a new backend paths-filter entry running Rust Unit Tests (#16340 live check) *(curated)* *(held)*
+- **#16358**: ci: observe a path-only PR to a new backend paths-filter entry running Rust Unit Tests (#16340 live check) *(curated)*
 - **#16365**: rm-scope: fn_tok replay misjudges a nested definition after a body cd (false allow) and a redefined function (false deny) *(curated)*
 - **#16368**: Resync waiver holds on .loom/AGENTS.md: the strict proof has no upstream counterpart for it *(curated)*
 - **#16396**: Linked install mode: move consumer files out of .loom/hooks and managed dirs *(curated)*
 - **#16410**: Confirm #16307's fix on the fleet: Champion loom.runtime.usage rows with runtime=opencode + glm-* should be 0 over 7 days *(curated)* *(held)*
 - **#16412**: Champion treats the read-only `.workflow_runs[]` API field as a privileged workflow trigger *(curated)*
 - **#16420**: Linked install mode: script-location repo roots spelled from BASH_SOURCE (sibling of the SCRIPT_DIR set) *(curated)*
-- **#16428**: daemon-reference.md § "Landing the resync PR on the waiver proof" omits all three diff-proved carve-outs *(curated)* *(held)*
 - **#16442**: guard-destructive-generic.sh lacks the peer-worktree and opaque-heredoc denies consumers now fall back to *(curated)*
 - **#16457**: Add a drift check between the vendored guard-destructive copy and its pinned source *(curated)*
 - **#16466**: Port Loom's rm/force-op/stash scope fixes upstream to Repo Skills *(curated)* *(held)*
@@ -287,17 +287,13 @@ Issues carrying `loom:curated`.
 - **#16715**: Ratification hold: show both key verdicts in Champion's hold comment, and give the ee request-changes to Doctor routing an automatic trigger *(curated)*
 - **#16718**: Guard: make session-owned scratch the default for out-of-repo build dirs (helper + role prompts) so agents can remove what they create *(curated)*
 - **#16722**: Back off fleet PR steps when the last no-progress run saw the same inputs *(curated)*
-- **#16732**: Doctor routes PRs to the operator for any required check named 'signoff', including chip-design evidence checks *(curated)*
 - **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost *(curated)*
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity *(curated)*
-- **#16744**: Dispatched Builder refused DAEMON_INCOMPATIBLE: worktree.sh strict ownership gate (#14384) is live on hosts but no released daemon has `lease ensure --require-ownership` *(curated)*
 - **#16755**: daemon reads 16-29 GB per 2-3 min in bursts, mostly codex rollout files reopened tens of thousands of times *(curated)* *(held)*
 - **#16758**: Strict Builder lease publication must confirm its own claim in the trusted listing *(curated)*
 - **#16759**: Require positive Builder ownership before reusing or reconfiguring a managed worktree *(curated)*
 - **#16762**: Flaky test: fleet_dispatch::filing::tests::the_one_shot_cli_path_emits_the_acquire_span_to_the_queue races with non-#[serial] span emitters via global_ops_sink *(curated)*
-- **#16764**: Dispatch can check the previous repository after a checkout changes origin within the same owner *(curated)*
 - **#16768**: Test flake in terminating_native_tool_terminates_its_shell_descendants waiting for a child PID *(curated)*
-- **#16780**: Worktree recovery test fails two assertions in installed repositories *(curated)*
 - **#16781**: Judge input fingerprints never reach the captain on 0.20.86: every claim stays time-only *(curated)* *(held)*
 - **#16783**: ci flake (recurrence of #16640): Build loom-worker base image times out after 10 min mid-apt-download, failing the CI Result rollup on unrelated PRs *(curated)*
 
@@ -308,6 +304,7 @@ Issues carrying `loom:curated`.
 - **#16643**: Remove senderless workspace-registry IPC requests (RegisterWorkspace, DeregisterWorkspace, ListWorkspaces) *(hermit)* *(held)*
 - **#16670**: Retire the dead Terminal Probe Protocol and /loom:driver from role prompts *(hermit)* *(held)*
 - **#16671**: Move the 42 reference docs out of the /loom:* slash-command tree *(hermit)* *(held)*
+- **#16790**: Skip two local worker base rebuilds after the release image is published *(hermit)* *(held)*
 
 ## Epics
 
@@ -323,15 +320,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 7 |
-| Very important | 3 |
+| Operator merge-risk holds | 12 |
+| Very important | 2 |
 | Important | 29 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 46 |
-| Held, no other bucket | 51 |
-| PRs awaiting review | 12 |
-| Approved PRs awaiting merge | 11 |
-| Curated | 136 |
-| Architect / Hermit proposals | 5 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 44 |
+| Held, no other bucket | 52 |
+| PRs awaiting review | 6 |
+| Approved PRs awaiting merge | 17 |
+| Curated | 131 |
+| Architect / Hermit proposals | 6 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

@@ -19,6 +19,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-04
 
+- **PR #16740**: fix: route DCO sign-off handoffs on run evidence, not check name
+- **PR #16791**: docs(daemon-reference): name the non-blob carve-outs in the resync waiver proof
+- **PR #16694**: feat(checkout_ff): park clean unpushed branches, repair origin URL
+- **PR #16785**: test: run worktree recovery suite cleanly in installed repositories
+- **PR #16772**: fix: refresh dispatch remotes when checkout configuration changes
+- **Issue #16732** (closed): Doctor routes PRs to the operator for any required check named 'signoff', including chip-design evidence checks
+- **Issue #16428** (closed): daemon-reference.md § "Landing the resync PR on the waiver proof" omits all three diff-proved carve-outs
+- **Issue #16780** (closed): Worktree recovery test fails two assertions in installed repositories
+- **Issue #16764** (closed): Dispatch can check the previous repository after a checkout changes origin within the same owner
+- **Issue #16744** (closed): Dispatched Builder refused DAEMON_INCOMPATIBLE: worktree.sh strict ownership gate (#14384) is live on hosts but no released daemon has `lease ensure --require-ownership`
 - **PR #16784**: chore(harness): track latest CLIs — codex 0.173.0→0.174.0
 - **PR #16782**: Build Judge input fingerprints on the direct backend, and count why not (#16781)
 - **PR #16754**: fix: hold a resync waiver for a repeated .gitignore base line
