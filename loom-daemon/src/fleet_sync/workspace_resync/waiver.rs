@@ -9,7 +9,11 @@
 //! existing, a complete file list, and every kept-set file byte-identical
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142). An upstream entry that
+//! be exactly the installer's hook wiring (#16142), and the two co-owned files
+//! the resync rewrites through a managed block, `.github/labels.yml` and
+//! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
+//! block between the markers, the daemon's own runtime patterns added
+//! (#16325). An upstream entry that
 //! is a symlink at the tag is compared to its target's blob, not the link's:
 //! the installer copies it dereferenced, and the forge reports the link as a
 //! file carrying the link's own blob (#16338). Every read that fails, and
@@ -106,6 +110,16 @@ const TESTS_DIR: &str = ".loom/scripts/tests/";
 /// a blob compare cannot vouch for it. The Loom proof shows its diff is the
 /// installer's own instead ([`settings_wiring`]).
 const SETTINGS: &str = ".claude/settings.json";
+
+/// The co-owned files a Loom resync rewrites through a managed block instead
+/// of copying (#16325): a consumer keeps its own labels and ignore rules in
+/// both, so neither has a `defaults/` counterpart to byte-compare. The Loom
+/// proof shows each head is exactly the installer's own rewrite of the base
+/// instead ([`labels_block`], [`gitignore_additions`]).
+const LABELS: &str = ".github/labels.yml";
+/// The tag's labels file, whose block the resync splices in.
+const LABELS_DEFAULTS: &str = "defaults/.github/labels.yml";
+const GITIGNORE: &str = ".gitignore";
 
 /// The launcher every project-level Loom hook entry routes through
 /// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
@@ -249,7 +263,9 @@ impl Kind {
 
     /// Whether `file` is inside this kind's install set (#12945). Loom's is
     /// its three directory roots plus the single files ([`SINGLE_FILES`],
-    /// #16131): under `.github/` only `CONFIGURATION.md` is a surface.
+    /// #16131) and the two managed-block files ([`LABELS`], [`GITIGNORE`],
+    /// #16325), each proved on its own diff below: under `.github/`,
+    /// `CONFIGURATION.md` and `labels.yml` are surfaces.
     fn in_install_set(self, file: &str) -> bool {
         match self {
             Self::Loom => {
@@ -257,6 +273,8 @@ impl Kind {
                     || file.starts_with(".claude/")
                     || file.starts_with(".agents/skills/")
                     || SINGLE_FILES.iter().any(|(from, _)| *from == file)
+                    || file == LABELS
+                    || file == GITIGNORE
             }
             Self::RepoSkills => {
                 file.starts_with(".claude/skills/repo/")
@@ -317,6 +335,9 @@ pub trait Source {
     /// not a file there. A symlink's is its own, never its target's: see
     /// [`Source::upstream_symlink`].
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
+    /// a file there. `Err` on any other failure.
+    fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
     /// The target of `path` at `tag` in `kind.upstream()` when it is a
     /// symlink, as committed (the link's own text, unresolved); `None` when
     /// it is not a symlink there. `Err` on any failure to read.
@@ -544,6 +565,104 @@ fn parse_object(text: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+/// The `.github/labels.yml` carve-out (#16325). The file is co-owned, so no
+/// blob compare can vouch for it; instead the head must be exactly what the
+/// resync writes into the base: `labels_block::refresh`, the daemon's copy of
+/// `refresh_labels_block()` (a drift test keeps the two equal), applied to the
+/// base and the tag's `defaults/.github/labels.yml`. Only a base with one
+/// well-formed marker pair is proven: to such a file the resync replaces the
+/// block and nothing else, so a head passing here has every byte outside the
+/// pair unchanged and the tag's block between them. A base with no pair (the
+/// resync appends), a malformed one, a file the PR adds, or an unreadable
+/// base, head or tag file is `Err`: the caller holds the PR.
+fn labels_block(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
+    use crate::init::payload::labels_block::{self, Shape};
+    if base.is_empty() {
+        return Err(format!("{LABELS} unreadable at base"));
+    }
+    let at_base = src
+        .repo_text(LABELS, base)
+        .map_err(|e| format!("{LABELS} unreadable at base: {e}"))?;
+    let at_head = src
+        .repo_text(LABELS, head)
+        .map_err(|e| format!("{LABELS} unreadable at head: {e}"))?;
+    let Some(base_text) = at_base else {
+        return Err(format!("{LABELS} is absent at base: a first-time label block is not waived"));
+    };
+    let Some(head_text) = at_head else {
+        return Err(format!("{LABELS} unreadable at head"));
+    };
+    let Some(source) = src
+        .upstream_text(Kind::Loom, LABELS_DEFAULTS, tag)
+        .map_err(|e| format!("{LABELS_DEFAULTS} unreadable at {tag}: {e}"))?
+    else {
+        return Err(format!("{LABELS_DEFAULTS} is not a file at {tag}"));
+    };
+    if !matches!(labels_block::classify(&base_text), Shape::Block { .. }) {
+        return Err(format!("{LABELS} at base has no single well-formed LOOM LABELS marker pair"));
+    }
+    let expected = labels_block::refresh(Some(&base_text), &source)
+        .map_err(|why| format!("{LABELS} cannot be refreshed from {tag}: {why}"))?;
+    if head_text == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{LABELS} is not the resync's label block: bytes outside the block changed, or the \
+             block is not {tag}'s"
+        ))
+    }
+}
+
+/// The `.gitignore` carve-out (#16325). Also co-owned, so the head must be the
+/// base plus added lines, every added line one of the running daemon's own
+/// [`EPHEMERAL_PATTERNS`]: what `update_gitignore` adds to the managed block.
+/// Every base line must recur in the head, in order; each head line that is
+/// not one of them must be a pattern. A dropped, moved or changed base line,
+/// any other added line, and an unreadable base or head are `Err`. The
+/// patterns are the daemon's, not the tag's: a daemon older than the tag
+/// cannot vouch for a pattern it does not know, and says so.
+fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
+    use crate::init::EPHEMERAL_PATTERNS;
+    if base.is_empty() {
+        return Err(format!("{GITIGNORE} unreadable at base"));
+    }
+    let at_base = src
+        .repo_text(GITIGNORE, base)
+        .map_err(|e| format!("{GITIGNORE} unreadable at base: {e}"))?;
+    let at_head = src
+        .repo_text(GITIGNORE, head)
+        .map_err(|e| format!("{GITIGNORE} unreadable at head: {e}"))?;
+    let Some(head_text) = at_head else {
+        return Err(format!("{GITIGNORE} unreadable at head"));
+    };
+    // A file the PR adds has no base: every line of it must be a pattern.
+    let base_text = at_base.unwrap_or_default();
+    let head_lines: Vec<&str> = head_text.split('\n').collect();
+    let mut kept = vec![false; head_lines.len()];
+    let mut cursor = 0;
+    for line in base_text.split('\n') {
+        match head_lines[cursor..].iter().position(|h| *h == line) {
+            Some(i) => {
+                kept[cursor + i] = true;
+                cursor += i + 1;
+            }
+            None => {
+                return Err(format!("{GITIGNORE} drops or moves a line of the base: {line:?}"));
+            }
+        }
+    }
+    for (line, kept) in head_lines.iter().zip(kept) {
+        if !kept && !EPHEMERAL_PATTERNS.contains(line) {
+            return Err(format!(
+                "{GITIGNORE} adds {line:?}, not a pattern of this daemon ({}); it may be older \
+                 than {tag}",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The upstream root a Loom symlink's target must stay under.
 const DEFAULTS: &str = "defaults/";
 
@@ -643,7 +762,9 @@ pub fn evaluate_strict(src: &dyn Source, number: u32) -> Verdict {
 /// The proof the daemon merges on alone (no Judge, no Champion): with `strict`
 /// set every changed file must be an added/modified byte-copy of its upstream
 /// counterpart at the tag, not only the kept-set files. A file with no upstream
-/// mapping fails it.
+/// mapping fails it, except the paths proved on their diff instead of a blob
+/// compare: [`SETTINGS`], [`LABELS`] and [`GITIGNORE`] (and the install
+/// metadata, which is skipped).
 fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let pr = match src.pr(number) {
         Ok(p) => p,
@@ -718,6 +839,28 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 return no(format!("{} is a merge-gate path", f.filename));
             }
             gate_paths_included = true;
+        }
+        // The two co-owned files have no upstream counterpart: each is proved
+        // to be the installer's own rewrite of the base, in both proofs. This
+        // comes before the kept-set skip below, since `.gitignore` is not
+        // kept-set: admitted to the install set alone, the non-strict proof
+        // would pass it with no content check at all (#16325).
+        if kind == Kind::Loom && (f.filename == LABELS || f.filename == GITIGNORE) {
+            if f.status != "added" && f.status != "modified" {
+                return no(format!("{} is {}", f.filename, f.status));
+            }
+            let proven = if f.filename == LABELS {
+                labels_block(src, &pr.head_sha, &pr.base_sha, &tag)
+            } else {
+                gitignore_additions(src, &pr.head_sha, &pr.base_sha, &tag)
+            };
+            if let Err(why) = proven {
+                return no(why);
+            }
+            if strict || matches_any(KEPT_SET, &f.filename) {
+                record.push((f.filename.clone(), f.sha.clone()));
+            }
+            continue;
         }
         // Every version-bumping resync rewrites the install metadata, which
         // has no `defaults/` counterpart. It is data, not code, and the proof
@@ -856,29 +999,55 @@ pub fn record_comment(
     gate_paths_included: bool,
     meta_admitted: Option<Kind>,
 ) -> String {
-    let mut except = Vec::new();
-    let mut proved = Vec::new();
-    if record.iter().any(|(p, _)| p == SETTINGS) {
-        except.push(format!("`{SETTINGS}`"));
-        proved.push(format!(
-            "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
-             installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-             and comparing the head with it as JSON, not by blob compare."
-        ));
-    }
+    // The paths proved on their diff, not by blob compare (#16202, #16325):
+    // each present one is carved out of the byte-identical claim and named
+    // with how it was proved.
+    let mut proofs: Vec<(&str, String)> = [
+        (
+            SETTINGS,
+            format!(
+                "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
+                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
+                 and comparing the head with it as JSON, not by blob compare. "
+            ),
+        ),
+        (
+            LABELS,
+            format!(
+                "`{LABELS}` is co-owned with the repo: it was proved by recomputing the \
+                 resync's rewrite of the base (only the block between the managed markers \
+                 replaced, with the tag's block) and comparing the head with it, not by blob \
+                 compare. "
+            ),
+        ),
+        (
+            GITIGNORE,
+            format!(
+                "`{GITIGNORE}` is co-owned with the repo: it was proved by checking the head is \
+                 the base with only Loom's own ignore patterns added, not by blob compare. "
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter(|(path, _)| record.iter().any(|(p, _)| p == path))
+    .collect();
     if let Some(kind) = meta_admitted {
         let (path, key) = (kind.meta_path(), kind.meta_key());
-        except.push(format!("`{path}`"));
-        proved.push(format!(
-            "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
-             equalling the title's version, not by blob compare."
+        proofs.push((
+            path,
+            format!(
+                "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
+                 equalling the title's version, not by blob compare. "
+            ),
         ));
     }
-    let (scope, wiring) = if except.is_empty() {
-        (String::new(), String::new())
-    } else {
-        (format!("except {} ", except.join(" and ")), format!("{} ", proved.join(" ")))
+    let names: Vec<String> = proofs.iter().map(|(path, _)| format!("`{path}`")).collect();
+    let scope = match names.as_slice() {
+        [] => String::new(),
+        [one] => format!("except {one} "),
+        [init @ .., last] => format!("except {} and {last} ", init.join(", ")),
     };
+    let wiring: String = proofs.iter().map(|(_, how)| how.as_str()).collect();
     format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
          (gate_paths_included={gate_paths_included}, files={}).\n\n\

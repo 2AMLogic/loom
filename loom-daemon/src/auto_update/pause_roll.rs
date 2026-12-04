@@ -184,8 +184,18 @@ impl RollTarget {
     /// supersedes it.
     #[must_use]
     pub fn config_restart(running_version: &str) -> Self {
+        Self::same_version(TargetSource::ConfigRestart, running_version)
+    }
+
+    /// Restart on the running version when the daemon exceeds its RSS threshold.
+    #[must_use]
+    pub fn rss_restart(running_version: &str) -> Self {
+        Self::same_version(TargetSource::RssRestart, running_version)
+    }
+
+    fn same_version(source: TargetSource, running_version: &str) -> Self {
         Self {
-            source: TargetSource::ConfigRestart,
+            source,
             to_version: Some(running_version.to_string()),
             to_artifact_sha256: None,
             label: None,

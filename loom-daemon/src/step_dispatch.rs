@@ -41,6 +41,7 @@ pub mod driver;
 pub mod gather;
 pub mod gather_budget;
 pub mod hold_release;
+pub mod input_fingerprint;
 pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;

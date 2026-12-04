@@ -123,16 +123,14 @@ simulate_loom_install() {
   # has no such path, so the uninstaller's marker branch was never exercised by
   # the simulator.
   if [[ -f "$DEFAULTS_DIR/.loom/CLAUDE.md" ]]; then
-    # Step 1: full guide -> .loom/CLAUDE.md. The real installer localizes
-    # link *targets* at write time (loom-daemon/src/init/templates.rs
-    # `localize_dotloom_doc_links`, issue #5975 / PR #6001) since the
-    # template is authored resolving from repo root but is installed one
-    # directory level deeper. Mirror that transform here too, or this
-    # simulator diverges from the real installer's output and produces a
-    # false "the installed .loom/CLAUDE.md has broken links" signal (#6321)
-    # for links that the real installer already rebases correctly.
-    sed -e 's/\](\.loom\//](/g' -e 's/\](\.github\//](..\/.github\//g' \
-      "$DEFAULTS_DIR/.loom/CLAUDE.md" > "$target/.loom/CLAUDE.md"
+    # Step 1: full guide -> .loom/CLAUDE.md, byte for byte. The template is
+    # authored in its installed form (link targets relative to `.loom/`, no
+    # placeholder, #16398) and the real installer writes it unchanged
+    # (loom-daemon/src/init/templates.rs `render_dotloom_guide`), so the
+    # simulator must too: a rewrite here would hide a root-relative link the
+    # real installer would ship as is (#6321's "broken links" signal is
+    # meant to fire on exactly that).
+    cp "$DEFAULTS_DIR/.loom/CLAUDE.md" "$target/.loom/CLAUDE.md"
 
     # Step 2: marker-wrapped pointer -> root CLAUDE.md (mirrors LOOM_ROOT_POINTER
     # wrapped by wrap_loom_content() in scaffolding.rs).
@@ -4045,6 +4043,151 @@ else
 fi
 echo ""
 
+# --- #16118: the install-time stamp shares the resync's remote normalizers ---
+# `loom_source_remote` is a TRACKED field that every host's install and resync
+# writes. resync-installed.sh normalizes the source clone's origin (#11680) and
+# canonicalizes a transferred one (#14222), but the install-time stamp wrote the
+# raw `git remote get-url origin`. A host installing from an SSH-cloned or
+# pre-transfer source therefore stamped `git@github.com:o/r.git` or a stale
+# owner into every consumer it installed, and the next host's resync flipped
+# it back -- a metadata-only commit per host per tick. The installer must go
+# through the SAME implementation as the resync, not a second copy, so feed
+# the real helper scratch clones carrying the offending origins and assert
+# the stamped value. Each case runs under the installers' own `set -euo
+# pipefail` (install.sh and install-loom.sh both set it): the helper must
+# return 0 there, never abort the install.
+echo "Test: the install-time loom_source_remote stamp is the canonical https form (#16118)"
+SOURCE_REMOTE_LIB="$LOOM_ROOT/defaults/scripts/lib/source-remote.sh"
+SOURCE_REMOTE_RESYNC_SRC='source "$(dirname "${BASH_SOURCE[0]}")/lib/source-remote.sh"'
+if [[ -f "$SOURCE_REMOTE_LIB" ]] && grep -qF 'source-remote.sh' "$LOOM_SOURCE_PATH_HELPER" \
+  && grep -qF "$SOURCE_REMOTE_RESYNC_SRC" "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$DEFAULTS_DIR/scripts/resync-installed.sh" \
+  && ! grep -q '^normalize_source_remote() {' "$LOOM_SOURCE_PATH_HELPER"; then
+  pass "the installer and the resync both source defaults/scripts/lib/source-remote.sh, and neither keeps its own copy (#16118)"
+else
+  fail "normalize_source_remote is not shared through defaults/scripts/lib/source-remote.sh by both writers (#16118)"
+fi
+
+# make_remote_gh_stub <dir> <stdout> <exit>: a `gh` that records its argv and
+# answers, so the install-time canonical lookup is exercised without network.
+make_remote_gh_stub() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/gh.calls"\n[ -n "%s" ] && echo "%s"\nexit %s\n' \
+    "$1" "$2" "$2" "$3" > "$1/gh"
+  chmod +x "$1/gh"
+}
+
+# remote_stamp_case <name> <origin|""> [gh-bin-dir]: what the install-time
+# stamp records for a fresh clone whose origin is <origin> (none when empty).
+# The subshell mirrors the installers' output helpers -- `warning`, no `warn`
+# -- including that they write to STDOUT (install.sh:65), so only the shared
+# helper's own stderr redirect keeps the stale-origin notice out of the
+# captured stamp (run_stamp_case reads it separately).
+# Runs in a FRESH `bash -O inherit_errexit` under the writers' own
+# `set -euo pipefail`: that is the strictest environment a caller can be in, and
+# the one where a bare status-3 return from canonicalize_source_remote (#16127)
+# kills a `$(...)` assignment before metadata is written. A function in this
+# (non-strict) shell would mask exactly that.
+REMOTE_STAMP_RUNNER_16118="$TEST_DIR/remote-stamp-runner-16118.sh"
+cat > "$REMOTE_STAMP_RUNNER_16118" <<'RUNNER'
+set -euo pipefail
+clone="$1" origin="$2" ghdir="${3:-}" helper="$4"
+mkdir -p "$clone"
+git -C "$clone" init -q
+if [[ -n "$origin" ]]; then
+  git -C "$clone" remote add origin "$origin"
+fi
+if [[ -n "$ghdir" ]]; then
+  export PATH="$ghdir:$PATH"
+fi
+warning() { echo -e "WARN: $*"; }
+# shellcheck source=/dev/null
+source "$helper"
+stamp="$(loom_source_remote_url "$clone")"
+printf '%s' "$stamp"
+RUNNER
+remote_stamp_case() {
+  bash -O inherit_errexit "$REMOTE_STAMP_RUNNER_16118" \
+    "$TEST_DIR/remote-origin-$1" "$2" "${3:-}" "$LOOM_SOURCE_PATH_HELPER"
+}
+
+# run_stamp_case <name> <origin|""> [gh-bin-dir]: sets GOT16118 (the stamp),
+# RC16118 and ERR16118 (stderr, where the stale-origin notice goes).
+run_stamp_case() {
+  GOT16118="" RC16118=0 ERR16118=""
+  GOT16118="$(remote_stamp_case "$@" 2>"$TEST_DIR/remote-stamp.err")" || RC16118=$?
+  ERR16118="$(cat "$TEST_DIR/remote-stamp.err" 2>/dev/null || true)"
+}
+
+# A `gh` that always fails: exercises the fail-open path and keeps every
+# non-transfer case off the network.
+GH_FAIL_16118="$TEST_DIR/gh-fail-16118"
+make_remote_gh_stub "$GH_FAIL_16118" "" 1
+
+i=0
+while IFS='|' read -r IN WANT; do
+  i=$((i + 1))
+  run_stamp_case "form-$i" "$IN" "$GH_FAIL_16118"
+  if [[ "$RC16118" -ne 0 ]]; then
+    fail "(#16118) origin '$IN': loom_source_remote_url exited $RC16118 under set -euo pipefail"
+  elif [[ "$GOT16118" == "$WANT" && -z "$ERR16118" ]]; then
+    pass "(#16118) origin '$IN' stamps '$WANT' at install time"
+  else
+    fail "(#16118) origin '$IN' stamps '$GOT16118' at install time (want '$WANT'; stderr: $ERR16118)"
+  fi
+done <<'EOF'
+git@github.com:2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+git@github.com:2AMLogic/loom|https://github.com/2AMLogic/loom.git
+ssh://git@github.com/2AMLogic/loom.git|https://github.com/2AMLogic/loom.git
+ssh://git@gitea.example:2222/o/r|https://gitea.example/o/r.git
+ssh://git@[2001:db8::1]/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+ssh://git@[2001:db8::1]:2222/owner/repo.git|https://[2001:db8::1]/owner/repo.git
+git@[2001:db8::1]:owner/repo.git|https://[2001:db8::1]/owner/repo.git
+https://x-access-token:SECRET@github.com/o/r.git|https://github.com/o/r.git
+/srv/local/loom|/srv/local/loom
+file:///srv/loom.git|file:///srv/loom.git
+|
+EOF
+
+# The stale-owner correction (#14222): a clone whose origin still names the
+# pre-transfer owner is stamped with the canonical one at install time, through
+# the same single lookup the resync makes.
+GH_MOVED_16118="$TEST_DIR/gh-moved-16118"
+make_remote_gh_stub "$GH_MOVED_16118" "NewOrg/loom" 0
+run_stamp_case moved "git@github.com:OldOrg/loom.git" "$GH_MOVED_16118"
+if [[ "$RC16118" -eq 0 && "$GOT16118" == "https://github.com/NewOrg/loom.git" ]]; then
+  pass "(#16118) a transferred origin is stamped with the canonical owner at install time (#14222 reused)"
+else
+  fail "(#16118) transferred origin stamps '$GOT16118' (rc=$RC16118; want https://github.com/NewOrg/loom.git)"
+fi
+if [[ "$(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)" == "api repos/OldOrg/loom --jq .full_name" ]]; then
+  pass "(#16118) the install-time stamp makes exactly one canonical remote lookup"
+else
+  fail "(#16118) unexpected gh calls at install time: $(cat "$GH_MOVED_16118/gh.calls" 2>/dev/null || true)"
+fi
+MOVED_CLONE_16118="$TEST_DIR/remote-origin-moved"
+if [[ "$(grep -c 'origin remote is stale' <<<"$ERR16118")" == 1 ]] \
+  && grep -qF "git -C \"$MOVED_CLONE_16118\" remote set-url origin https://github.com/NewOrg/loom.git" <<<"$ERR16118"; then
+  pass "(#16118) the install-time stale-origin warning names the clone to repoint, once"
+else
+  fail "(#16118) expected one stale-origin warning naming $MOVED_CLONE_16118; got: $ERR16118"
+fi
+# Normalization unavailable (shared lib missing): never stamp the raw origin,
+# which can carry HTTPS userinfo into the tracked metadata (#16118 review).
+NOLIB_HELPER_16118="$TEST_DIR/nolib-helper-16118/scripts/install/loom-source-path.sh"
+mkdir -p "${NOLIB_HELPER_16118%/*}"
+cp "$LOOM_SOURCE_PATH_HELPER" "$NOLIB_HELPER_16118"
+NOLIB_CLONE_16118="$TEST_DIR/remote-origin-nolib"
+create_temp_repo "$NOLIB_CLONE_16118"
+git -C "$NOLIB_CLONE_16118" remote add origin "https://fixture-user:fixture-secret@github.com/o/r.git"
+NOLIB_GOT_16118="$(bash -c 'source "$1"; loom_source_remote_url "$2"' _ "$NOLIB_HELPER_16118" "$NOLIB_CLONE_16118" 2>/dev/null || true)"
+if [[ -z "$NOLIB_GOT_16118" ]]; then
+  pass "(#16118) without the shared lib the install-time stamp is empty, not the raw origin"
+else
+  fail "(#16118) without the shared lib the install-time stamp is '$NOLIB_GOT_16118'"
+fi
+echo ""
+
 # Run the installers' actual metadata writers on fresh targets without running
 # dependency builds, host provisioning, or Full Install's forge workflow.
 echo "Test: Quick Install, Full Install and resync record the source compatibility floor (#14740)"
@@ -4103,6 +4246,68 @@ if command -v jq >/dev/null 2>&1; then
   git -C "$resync_target" add -f .loom/install-metadata.json
   git -C "$resync_target" commit -qm "Install before resync"
   (cd "$resync_target" && bash "$DEFAULTS_DIR/scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync.log" 2>&1)
+
+  # (#16118 review) A resync whose shared lib is missing must keep the recorded
+  # remote on a real update, not blank it.
+  nolib_scripts="$TEST_DIR/resync-nolib-scripts"
+  mkdir -p "$nolib_scripts"
+  cp -R "$DEFAULTS_DIR/scripts/lib" "$nolib_scripts/lib"
+  rm -f "$nolib_scripts/lib/source-remote.sh"
+  cp "$DEFAULTS_DIR/scripts/resync-installed.sh" "$nolib_scripts/"
+  nolib_target="$TEST_DIR/stamp-resync-nolib"
+  create_temp_repo "$nolib_target"
+  mkdir -p "$nolib_target/.loom"
+  jq '.loom_version = "0.0.1" | .loom_source_remote = "https://github.com/Kept/loom.git"' \
+    "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json"
+  printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+  git -C "$nolib_target" add -f .loom/install-metadata.json
+  git -C "$nolib_target" commit -qm "Install before resync"
+  (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib.log" 2>&1) || true
+  if jq -e --arg v "$stamp_version" '.loom_version == $v and .loom_source_remote == "https://github.com/Kept/loom.git"' \
+    "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+    pass "(#16118) resync without lib/source-remote.sh updates the stamp and keeps the recorded remote"
+  else
+    fail "(#16118) resync without lib/source-remote.sh changed the recorded remote: $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+  fi
+
+  # (#16118 review 3) The field must survive when its value sits on the line
+  # after its key, and when it holds a double quote (no sed line-scraping).
+  for nolib_case in multiline quoted; do
+    nolib_target="$TEST_DIR/stamp-resync-nolib-$nolib_case"
+    create_temp_repo "$nolib_target"
+    mkdir -p "$nolib_target/.loom"
+    if [[ "$nolib_case" == multiline ]]; then nolib_val='https://github.com/Kept/loom.git'; else nolib_val='/tmp/we"ird/loom'; fi
+    jq --arg r "$nolib_val" '.loom_version = "0.0.1" | .loom_source_remote = $r' \
+      "$full_target/.loom/install-metadata.json" > "$nolib_target/.loom/install-metadata.json.tmp"
+    if [[ "$nolib_case" == multiline ]]; then
+      jq -r '.loom_source_remote' "$nolib_target/.loom/install-metadata.json.tmp" >/dev/null
+      # jq's pretty output already puts the value on the same line; force the next-line shape.
+      sed 's/"loom_source_remote": /"loom_source_remote":\n    /' "$nolib_target/.loom/install-metadata.json.tmp" > "$nolib_target/.loom/install-metadata.json"
+    else
+      cp "$nolib_target/.loom/install-metadata.json.tmp" "$nolib_target/.loom/install-metadata.json"
+    fi
+    rm -f "$nolib_target/.loom/install-metadata.json.tmp"
+    printf '%s\n' "$stamp_source" > "$nolib_target/.loom/loom-source-path"
+    git -C "$nolib_target" add -f .loom/install-metadata.json
+    git -C "$nolib_target" commit -qm "Install before resync"
+    (cd "$nolib_target" && bash "$nolib_scripts/resync-installed.sh" > "$TEST_DIR/stamp-resync-nolib-$nolib_case.log" 2>&1) || true
+    if jq -e --arg v "$stamp_version" --arg r "$nolib_val" '.loom_version == $v and .loom_source_remote == $r' \
+      "$nolib_target/.loom/install-metadata.json" >/dev/null; then
+      pass "(#16118) resync without lib keeps loom_source_remote ($nolib_case)"
+    else
+      fail "(#16118) resync without lib changed loom_source_remote ($nolib_case): $(jq -c '[.loom_version,.loom_source_remote]' "$nolib_target/.loom/install-metadata.json" 2>&1)"
+    fi
+  done
+
+  # (#16118 review 3) Host-root HTTPS URLs with userinfo never reach the stamp.
+  for userinfo_url in 'https://user:s3cret@example.com' 'https://user:s3cret@example.com/'; do
+    got="$(bash -c 'source "$1"; normalize_source_remote "$2"' _ "$DEFAULTS_DIR/scripts/lib/source-remote.sh" "$userinfo_url")"
+    if [[ -z "$got" ]]; then
+      pass "(#16118) normalize_source_remote drops host-root userinfo URL ($userinfo_url)"
+    else
+      fail "(#16118) normalize_source_remote leaked userinfo for $userinfo_url: $got"
+    fi
+  done
 
   for target in "$quick_target" "$full_target" "$resync_target"; do
     if jq -e --arg floor "$stamp_floor" '$floor != "" and .requires_daemon == $floor' \

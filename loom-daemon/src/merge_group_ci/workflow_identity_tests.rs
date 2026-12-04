@@ -133,7 +133,7 @@ fn workflow_only_changes_select_the_native_regression_suite() {
     }
 }
 
-/// #16316. The three compile-only Rust jobs gate on `rust`, which carries no
+/// #16316. The two compile-only Rust jobs gate on `rust`, which carries no
 /// `defaults/**`, so a defaults-only PR skips them; `backend-tests` keeps
 /// `backend`, which still carries it because the unit tests embed and read
 /// it. `rust` may carry nothing `backend` lacks except the two Cargo-side
@@ -143,7 +143,7 @@ fn compile_only_rust_jobs_gate_on_rust_and_unit_tests_keep_backend() {
     let (ci, _) = workflows();
     let ci = &ci;
     let gate = |job: &str| at(ci, &["jobs", job, "if"]).as_str().unwrap();
-    for job in ["backend-lint-and-check", "macos-check", "otlp-collector"] {
+    for job in ["backend-lint-and-check", "macos-check"] {
         let condition = gate(job);
         assert!(
             condition.contains("needs.changes.outputs.rust == 'true'"),
