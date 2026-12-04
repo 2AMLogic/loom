@@ -398,6 +398,7 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
             statuses: 0,
             pending_rows: 1,
             cache_hit: false,
+            ..crate::pr_planning::CiGateFacts::default()
         },
     };
     let request = StepSpawnRequest::new(9_104, StepRole::Judge);
