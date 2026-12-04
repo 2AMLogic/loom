@@ -462,14 +462,15 @@ fn stage_passthrough_stdin(
 /// through the forge; an unresolvable one records nothing.
 fn record_passthrough_outputs(entity: &str, args: &[String], stdout: Option<&str>) {
     use crate::telemetry::trace::journal::forge_output;
-    let resolve = |selector: &str| -> Option<u64> {
-        let mut inv = crate::gh_invocation::GhInvocation::new(
-            crate::gh_invocation::Operation::new("forge.passthrough_resolve"),
-            crate::gh_invocation::AccessIntent::Read,
-            crate::gh_invocation::GhTarget::None,
-            FORGE_CMD_TIMEOUT,
-        )
-        .args(["pr", "view"]);
+    let (Some(_), Some(_)) = crate::gh_invocation::telemetry::ambient_journal() else {
+        return;
+    };
+    let resolve = |selector: &str, repo: Option<&str>| -> Option<u64> {
+        let mut inv = forge_inv("forge.passthrough_resolve", AccessIntent::Read, &gh_bin())
+            .args(["pr", "view"]);
+        if let Some(repo) = repo {
+            inv = inv.args(["--repo", repo]);
+        }
         if !selector.is_empty() {
             inv = inv.arg(selector);
         }

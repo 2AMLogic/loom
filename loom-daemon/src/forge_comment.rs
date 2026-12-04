@@ -707,6 +707,8 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
 /// When the reference does not parse as a created GitHub object, or the fetch
 /// or PATCH fails.
 fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
+    use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+
     let trimmed = created_ref.trim();
     // A GitHub URL is the shape `gh`/`forge dashboard-link` emit; a bare
     // `owner/repo#N` is accepted for tests.
@@ -732,24 +734,19 @@ fn patch_created_entrypoint(created_ref: &str) -> anyhow::Result<()> {
         // unchanged body would burn the PATCH for nothing.
         return Ok(());
     }
-    // #16653: `create-pr.sh` / `create-issue.sh` call `--patch-created` right
-    // after creating the object, so a body still lacking the footer is the
-    // fresh creation; an already-footered object (a retry, or another
-    // attempt's) is not credited to this attempt.
-    {
-        use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput};
-        forge_output::record_ambient(&if is_pr {
-            ForgeOutput::PrOpened(number)
-        } else {
-            ForgeOutput::IssueCreated(number)
-        });
-    }
     gh_api_patch(
         gh.as_str(),
         &format!("repos/{nwo}/issues/{number}"),
         &serde_json::json!({ "body": updated }).to_string(),
     )
     .map_err(anyhow::Error::msg)?;
+    // The create scripts patch the new object's footer. Credit creation once
+    // that write succeeds, so a failed PATCH can be retried by another attempt.
+    record_ambient(&if is_pr {
+        ForgeOutput::PrOpened(number)
+    } else {
+        ForgeOutput::IssueCreated(number)
+    });
     Ok(())
 }
 

@@ -484,7 +484,7 @@ fn passthrough_parser_and_is_gh_write_cover_flag_shapes() {
 #[test]
 fn passthrough_outputs_keep_every_target_and_skip_auto_merge_settings() {
     let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_owned()).collect() };
-    let none = |_: &str| None;
+    let none = |_: &str, _: Option<&str>| None;
     let labels = |item: u64| ForgeOutput::Labels {
         item,
         added: vec!["ready".into()],
@@ -499,7 +499,7 @@ fn passthrough_outputs_keep_every_target_and_skip_auto_merge_settings() {
         ),
         vec![labels(23), labels(24)]
     );
-    let resolve = |sel: &str| match sel {
+    let resolve = |sel: &str, _: Option<&str>| match sel {
         "" => Some(31),
         "fixture-branch" => Some(32),
         _ => None,
@@ -522,6 +522,29 @@ fn passthrough_outputs_keep_every_target_and_skip_auto_merge_settings() {
     }
 }
 
+#[test]
+fn branch_resolution_uses_only_the_repository_option_of_the_write() {
+    for flags in [
+        vec!["-R", "host/owner/repo"],
+        vec!["--repo", "host/owner/repo"],
+        vec!["--repo=host/owner/repo"],
+        vec!["-Rhost/owner/repo"],
+        vec!["-R=host/owner/repo"],
+    ] {
+        let args = ["comment"]
+            .into_iter()
+            .chain(flags)
+            .chain(["--body", "--repo=comment-text", "--", "topic"])
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let outputs = parse_passthrough_outputs("pr", &args, None, &|branch, repo| {
+            assert_eq!((branch, repo), ("topic", Some("host/owner/repo")));
+            Some(32)
+        });
+        assert_eq!(outputs, vec![ForgeOutput::Comment(32)]);
+    }
+}
+
 /// Review finding 4: global flags classify the same before or after the verb.
 #[test]
 fn is_gh_write_normalizes_global_repo_flags() {
@@ -530,6 +553,8 @@ fn is_gh_write_normalizes_global_repo_flags() {
     assert!(is_gh_write(&s(&["-R", "o/r", "issue", "edit", "42", "--add-label", "ready"])));
     assert!(is_gh_write(&s(&["--repo=o/r", "pr", "merge", "1"])));
     assert!(!is_gh_write(&s(&["-R", "o/r", "issue", "view", "42"])));
+    assert!(is_gh_write(&s(&["-Ro/r", "pr", "merge", "1"])));
+    assert!(is_gh_write(&s(&["pr", "-R=o/r", "comment", "42"])));
 }
 
 /// Review finding 5: recording outputs re-appends `Started`, which must not

@@ -375,33 +375,34 @@ pub fn parse_passthrough_output(
     args: &[String],
     stdout: Option<&str>,
 ) -> Option<ForgeOutput> {
-    parse_passthrough_outputs(entity, args, stdout, &|_| None)
+    parse_passthrough_outputs(entity, args, stdout, &|_, _| None)
         .into_iter()
         .next()
 }
 
 /// Parse a successful `gh issue|pr <op> …` passthrough write into one
 /// [`ForgeOutput`] per confirmed target. `resolve_pr` maps a non-numeric PR
-/// selector (a branch name, or `""` for the current branch) to its number.
+/// selector (a branch name, or `""` for the current branch) to its number
+/// in the repository named by `-R` / `--repo`, if supplied.
 #[must_use]
 pub fn parse_passthrough_outputs(
     entity: &str,
     args: &[String],
     stdout: Option<&str>,
-    resolve_pr: &dyn Fn(&str) -> Option<u64>,
+    resolve_pr: &dyn Fn(&str, Option<&str>) -> Option<u64>,
 ) -> Vec<ForgeOutput> {
     let Some(op) = args.first().map(String::as_str) else {
         return Vec::new();
     };
     let rest = &args[1..];
     let targets = |rest: &[String]| -> Vec<u64> {
-        let positionals = positional_args(rest);
+        let (positionals, repo) = passthrough_selectors(rest);
         if entity == "pr" {
             // One optional selector: number/URL, else a branch (or none =
             // the current branch) resolved through the forge.
             let numeric = positionals.first().and_then(|a| parse_item_selector(a));
             return numeric
-                .or_else(|| resolve_pr(positionals.first().map_or("", String::as_str)))
+                .or_else(|| resolve_pr(positionals.first().copied().unwrap_or(""), repo))
                 .into_iter()
                 .collect();
         }
@@ -465,8 +466,6 @@ pub fn parse_passthrough_outputs(
 
 /// Flags of `gh issue|pr <op>` that take a separate value.
 const VALUED_FLAGS: &[&str] = &[
-    "-R",
-    "--repo",
     "-b",
     "--body",
     "-F",
@@ -490,29 +489,31 @@ const VALUED_FLAGS: &[&str] = &[
     "--author-email",
 ];
 
-/// Positional arguments of `gh issue|pr <op>` args, skipping flags and their
-/// values (`--` ends flag parsing).
-fn positional_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            out.extend(args[i + 1..].iter().cloned());
+/// Selectors and repository override for the same write. Skip flag values
+/// (including comment text) and treat everything after `--` as positional.
+fn passthrough_selectors(args: &[String]) -> (Vec<&str>, Option<&str>) {
+    let mut positionals = Vec::new();
+    let mut repo = None;
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            positionals.extend(words);
             break;
         }
-        if a.starts_with('-') {
-            i += if !a.contains('=') && VALUED_FLAGS.contains(&a) {
-                2
-            } else {
-                1
-            };
-            continue;
+        if matches!(word, "-R" | "--repo") {
+            repo = words.next();
+        } else if let Some(value) = word
+            .strip_prefix("--repo=")
+            .or_else(|| word.strip_prefix("-R"))
+        {
+            repo = Some(value.strip_prefix('=').unwrap_or(value));
+        } else if VALUED_FLAGS.contains(&word) {
+            words.next();
+        } else if !word.starts_with('-') {
+            positionals.push(word);
         }
-        out.push(a.to_owned());
-        i += 1;
     }
-    out
+    (positionals, repo)
 }
 
 fn parse_item_selector(raw: &str) -> Option<u64> {
@@ -625,7 +626,9 @@ fn strip_leading_globals(args: &[String]) -> Vec<String> {
             i += 2;
             continue;
         }
-        if words < 2 && (a.starts_with("--repo=") || a.starts_with("--hostname=")) {
+        if words < 2
+            && (a.starts_with("-R") || a.starts_with("--repo=") || a.starts_with("--hostname="))
+        {
             i += 1;
             continue;
         }

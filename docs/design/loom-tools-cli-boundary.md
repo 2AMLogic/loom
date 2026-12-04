@@ -1386,7 +1386,7 @@ contract-tested). Every key is absent when empty/zero.
 | `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `forge comment --patch-created` (PRs, called by `create-pr.sh`) |
 | `loom.output.comments` | Comma-separated item numbers (no body text) | `forge comment`, `forge issue\|pr comment`, `notify-cleared-blockers` |
 | `loom.output.labels` | `<item>:+<add>,-<remove>;…` (merged per item) | `forge verdict-labels`, `forge doctor-handback`, `forge issue\|pr edit`, `curation-complete`, `park-record apply`, `operator-decision apply`, `notify-cleared-blockers` |
-| `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge`, `notify-cleared-blockers --pr`, `merge-pr post-merge-cleanup --pr` |
+| `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge` (direct merge), `merge-pr merge-exec` (verified merge) |
 | `loom.output.unattributed_writes` | Integer count (absent when `0`) | Direct `gh` forge writes observed by `agent_gh` without `LOOM_GH_BOOKED=1` (writes bypassing the shared dispatcher) |
 
 ### 18.2 Journal compatibility and bypass accounting
