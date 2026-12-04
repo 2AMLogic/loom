@@ -120,8 +120,8 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   learn a new one. Only `episode` reads the doctor line, to answer `routed`
   — quiet, but **not** `none` — on a repeat tick at that head: nothing may
   merge a head the ee key rejected. A moved head re-arms with a fresh hold
-  for the keys to review. A failed label edit posts no comment, so a retry
-  repeats the whole handoff rather than half of it.
+  for the keys to review. If the routing comment fails, Champion restores
+  the verdict labels. It records a pending handoff and restores the park with `park-record apply`.
 - **The release decision's gates are kept.** 2am's `release` never routes on
   a key that does not count, and neither does the verb: a reviewer session in
   the PR's author set (2am#388 — the PR author, `Design-Author:` trailers,
@@ -135,9 +135,9 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
 - **Another hold sharing the label is protected.** A merge-risk or
   critical-file hold on the same PR keeps `loom:blocked`: the comment still
   links the ee review and says the findings are fixed under that hold, which
-  Doctor's held-PR rule (#11861) admits. An unreadable other-holds read
-  writes no comment and moves no label (#14307): the PR stays held and
-  reachable, and the next tick retries the handoff at the same head.
+  Doctor's held-PR rule (#11861) admits. An unreadable other-holds check or a
+  failed verdict-label edit leaves the handoff pending. Champion posts one retry notice per head and keeps the
+  PR parked. The notice lets the next tick retry even at the same head.
 
 A market `escalate` / `uncompetitive` under an approving ee key stays with
 the operator. The handoff preserves `loom:operator` and the park record in

@@ -721,6 +721,29 @@ fn an_ee_request_changes_at_this_head_goes_to_doctor() {
     assert_eq!(Action::Doctor.as_str(), "doctor");
 }
 
+#[test]
+fn a_pending_handoff_retries_or_returns_to_an_ordinary_hold() {
+    let mut pending = hold_note(HEAD);
+    pending
+        .body
+        .push_str("\n<!-- champion:ratification-doctor-pending -->");
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    let comments = &[pending];
+    assert_eq!(
+        decide(
+            &verdict,
+            comments,
+            HEAD,
+            Keys {
+                pass: false,
+                request_changes: true
+            }
+        ),
+        Action::Doctor
+    );
+    assert_eq!(decide(&verdict, comments, HEAD, Keys::NONE), Action::Hold);
+}
+
 /// #16715: the routing notice is a released marker carrying the doctor line.
 /// At the head it records, a repeat tick is quiet and stops the pass — never
 /// `None`, which would let the other criteria merge a head the ee key

@@ -185,6 +185,10 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     let at = trusted
         .iter()
         .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
+    let body = trusted[at].as_ref();
+    if ratification::handoff_pending(body) {
+        return None;
+    }
     let released = trusted[at + 1..].iter().any(|c| {
         let c = c.as_ref();
         is_operator_release(c)
@@ -198,7 +202,6 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     if released {
         return None;
     }
-    let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }

@@ -66,7 +66,8 @@ pub enum ChampionHoldCommand {
     /// action=<none|hold|stands|release|keys|doctor|routed|clear> pr=<N>
     /// head=<sha> files=<a,b|-> keys=<pass|hold> ee=<v|legacy|-|unreadable>
     /// market=<…> ee_url=<url|-> market_url=<url|-> gate=<-|self-author|
-    /// same-session>`. `keys=pass` when both trusted reviewer keys approve
+    /// same-session> retry_pending=<true|false>`. A pending notice at this
+    /// head makes a repeated failure quiet. `keys=pass` when both trusted reviewer keys approve
     /// the head (#16711), which ratifies without a person's release. The ee /
     /// market columns are each key's effective trusted verdict at the head
     /// (`-` not posted, `legacy` a marker without one, `unreadable` a
@@ -269,7 +270,8 @@ impl ChampionHoldCommand {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, scan, unreadable_candidates, ChangedFile, Comment, Config, Verdict,
+        decide, episode, scan, unreadable_candidates, ChangedFile, Comment, Config, Episode,
+        Verdict,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
@@ -319,6 +321,10 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     let verdict = scan(&files, &cfg);
     let cols = key_cols(&pull, &head, t.pr, &records, |status| doctor_gate(&pull, status, t, root));
+    let retry_pending = matches!(
+        episode(&comments),
+        Episode::Held { head: Some(h), retry_pending: true } if h == head
+    );
     let action = decide(&verdict, &comments, &head, cols.keys);
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
@@ -335,7 +341,7 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     };
     format!(
         "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
-         keys={} ee={} market={} ee_url={} market_url={} gate={}",
+         keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending}",
         action.as_str(),
         t.pr,
         if cols.keys.pass { "pass" } else { "hold" },

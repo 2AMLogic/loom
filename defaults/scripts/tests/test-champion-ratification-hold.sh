@@ -63,11 +63,7 @@ case "\$1 \$2" in
         *) shift ;;
       esac
     done ;;
-  "pr view") # run the tick's own --jq over the fixture comments, as gh does
-    case "\$*" in *comments*) # the failure modes cover the comment reads; the head read still answers
-      [ -e "\$S/read_fail" ] && exit 1
-      [ -e "\$S/read_silent" ] && exit 0 ;;
-    esac
+  "pr view") # return the current head
     while [ \$# -gt 0 ]; do [ "\$1" = --jq ] && { jq -r "\$2" "\$S/pr_json"; break; }; shift; done ;;
 esac
 exit 0
@@ -78,6 +74,10 @@ S="$T"
 case "\$1 \$2" in
   "champion-hold ratification")
     cat "\$S/verb_out"; exit "\$(cat "\$S/verb_rc")" ;;
+  "forge trusted-comments")
+    [ -e "\$S/read_fail" ] && exit 1
+    [ -e "\$S/read_silent" ] && exit 0
+    jq '.comments | map(select(.untrusted != true))' "\$S/pr_json" ;;
   "park-record apply")
     echo "PARK:\$*" | sed 's/--pr [0-9]* //' >>"\$S/writes" ;;
 esac
@@ -96,10 +96,15 @@ tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting 
     if [[ "$1" == "-" ]]; then : >"$T/verb_out"; elif [ "${BARE:-}" = 1 ]; then # a daemon older than #16715: no key columns
         echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold}" >"$T/verb_out"
     else
-        echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold} ee=${EE:--} market=${MARKET:--} ee_url=${EE_URL:--} market_url=${MARKET_URL:--} gate=${GATE:--}" >"$T/verb_out"
+        echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold} ee=${EE:--} market=${MARKET:--} ee_url=${EE_URL:--} market_url=${MARKET_URL:--} gate=${GATE:--} retry_pending=${RETRY_PENDING:-false}" >"$T/verb_out"
     fi
     echo "$2" >"$T/verb_rc"
-    jq -cn --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {body: ("<!-- champion:" + . + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody")})]}' >"$T/pr_json"
+    if [ "${4:-}" = previous ]; then
+        jq --rawfile body "$T/last_body" '.comments += [{body: $body}]' "$T/pr_json" >"$T/next_json"
+        mv "$T/next_json" "$T/pr_json"
+    else
+        jq -cn --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {untrusted: startswith("untrusted/"), body: ("<!-- champion:" + ltrimstr("untrusted/") + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody")})]}' >"$T/pr_json"
+    fi
     case "${5:-}" in # other-holds read mode: fail = exit non-zero; silent = exit 0 with no stdout
       fail) : >"$T/read_fail"; rm -f "$T/read_silent" ;;
       silent) : >"$T/read_silent"; rm -f "$T/read_fail" ;;
@@ -254,10 +259,13 @@ check 1 "$(grep -c 'other-holds check is unreadable; kept held, handoff retried 
 check 1 "$(grep -c 'Handoff pending' "$T/last_body" || true)" "doctor: the notice tells the operator the handoff is pending"
 EE=request-changes EE_URL=$EE_URL tick doctor 0 - "" silent
 check "$RETRY_W" "$WRITES" "doctor: an empty other-holds read routes nothing — retry notice and park record"
-# The notice already stands at this head: a repeat failure writes no second one.
-EDIT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0 - "ratification-hold"; unset EDIT_FAIL
-check "$PARK" "$WRITES" "doctor: a standing notice at this head is not posted twice on a repeat failure"
-EE=request-changes EE_URL=$EE_URL tick doctor 0 - "ratification-hold"
+# The pending notice written at this head is the next tick's input.
+check 1 "$(grep -cx '<!-- champion:ratification-doctor-pending -->' "$T/last_body" || true)" "doctor: the retry notice asks dispatch to redraw Champion"
+RETRY_PENDING=true EDIT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0 - previous
+check "$PARK" "$WRITES" "doctor: a repeated failure with a pending notice only reapplies the park"
+EDIT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0 - "ratification-hold"
+check "$RETRY_W" "$WRITES" "doctor: an ordinary hold needs a pending notice after a failed late handoff"
+RETRY_PENDING=true EE=request-changes EE_URL=$EE_URL tick doctor 0 - previous
 check "$DOCTOR_W" "$WRITES" "doctor: the next tick, from the notice actually written, completes the handoff once"
 EE=request-changes EE_URL=$EE_URL tick doctor 0
 check "$DOCTOR_W" "$WRITES" "doctor: a successful retry routes the same head"
@@ -269,13 +277,17 @@ check 1 "$(grep -c 'label edit failed; kept held, handoff retried next tick' <<<
 # A routing comment that cannot be posted after the edit restores the labels
 # and leaves the retry notice, never a half-moved PR with no routing record.
 COMMENT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;LABEL+:loom:blocked;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
-check 1 "$(grep -c 'routing comment failed; labels restored' <<<"$OUT" || true)" "doctor: the failed comment is reported"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
+check 1 "$(grep -c 'routing comment failed; verdict labels restored' <<<"$OUT" || true)" "doctor: the failed comment is reported"
 # The head moved after the keys were read: nothing is written.
 LIVE_HEAD=fedcba9876543210fedcba9876543210fedcba98 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset LIVE_HEAD
 check "" "$WRITES" "doctor: a live head that is not the keys' head writes nothing"
 check 1 "$(grep -c 'is not the head the keys were read at' <<<"$OUT" || true)" "doctor: the moved head is reported"
 check true "$SKIP" "doctor: a moved head still ends the pass"
+LIVE_HEAD=${HEAD_SHA:0:7} EE=request-changes EE_URL=$EE_URL tick doctor 0
+check "" "$WRITES" "doctor: a partial live head cannot authorize the handoff"
+EE=request-changes EE_URL=$EE_URL tick doctor 0 - "critical-file-hold,untrusted/critical-file-release-respected"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;COMMENT:ratification-release-respected" "$WRITES" "doctor: an untrusted release keeps the standing critical-file hold"
 # A released critical-file hold does not keep the shared label (#16715).
 EE=request-changes EE_URL=$EE_URL tick doctor 0 - "critical-file-hold,critical-file-release-respected"
 check "$DOCTOR_W" "$WRITES" "doctor: a released critical-file hold no longer keeps loom:blocked"

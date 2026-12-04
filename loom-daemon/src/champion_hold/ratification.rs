@@ -443,7 +443,10 @@ pub enum Episode {
     /// No open episode (never held, or cleared).
     None,
     /// A hold notice stands; `head` is the head it recorded.
-    Held { head: Option<String> },
+    Held {
+        head: Option<String>,
+        retry_pending: bool,
+    },
     /// A person or the keys released it at `head`.
     Released { head: Option<String> },
     /// The ee key requested changes at `head` (#16715): Doctor owns the next
@@ -467,6 +470,7 @@ pub fn episode(comments: &[Comment]) -> Episode {
     if c.body.starts_with(HOLD_MARKER) {
         Episode::Held {
             head: recorded_head(&c.body),
+            retry_pending: handoff_pending(&c.body),
         }
     } else if c.body.starts_with(RELEASED_MARKER) && routed_to_doctor(&c.body) {
         Episode::Routed {
@@ -479,6 +483,15 @@ pub fn episode(comments: &[Comment]) -> Episode {
     } else {
         Episode::None
     }
+}
+
+/// A retry notice keeps the ratification hold standing and asks the dispatcher
+/// to draw Champion again even though the held head has not moved.
+pub(super) fn handoff_pending(body: &str) -> bool {
+    body.starts_with(HOLD_MARKER)
+        && body
+            .lines()
+            .any(|l| l == "<!-- champion:ratification-doctor-pending -->")
 }
 
 /// Whether a [`RELEASED_MARKER`] notice is the Doctor routing (#16715): it
@@ -620,7 +633,13 @@ pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys: Keys) -
         (Verdict::Hold(_), _) if keys.pass => Action::Keys,
         (Verdict::Hold(_), _) if keys.request_changes => Action::Doctor,
         // A repeat tick is quiet only at the head the standing notice records.
-        (_, Episode::Held { head: Some(h) }) if h == head => Action::Stands,
+        (
+            _,
+            Episode::Held {
+                head: Some(h),
+                retry_pending: false,
+            },
+        ) if h == head => Action::Stands,
         // A moved head (or a legacy notice with none): re-arm with a fresh
         // notice that records this head (#14833).
         (_, Episode::Held { .. }) => Action::Hold,

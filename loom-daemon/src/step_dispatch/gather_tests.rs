@@ -649,6 +649,63 @@ mod held_at_head {
     }
 
     #[test]
+    fn a_late_ratification_review_and_a_failed_handoff_reach_champion_at_the_held_head() {
+        use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
+        use crate::comment_trust::TrustPolicy;
+
+        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->");
+        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
+        let routed = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-doctor head={HEAD} -->");
+        fn draw(labels: &[&str], comments: &[&str]) -> Verdict {
+            let records = comments
+                .iter()
+                .map(|body| {
+                    serde_json::json!({
+                        "body": body,
+                        "user": {"login": "maintainer"},
+                        "author_association": "MEMBER",
+                    })
+                })
+                .collect();
+            let trusted = TrustedComments::filtered(&TrustPolicy::default(), records);
+            let markers = PullMarkers::from_trusted(&trusted);
+            let hold_heads = markers.hold_head.as_deref().map(map).unwrap_or_default();
+            let rows = vec![row(5, labels, "", true)];
+            let pulls = vec![pull_from_row(&rows[0], markers)];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &hold_heads,
+                &HashMap::new(),
+                None,
+                &HashSet::new(),
+            );
+            items[0].verdict
+        }
+        let held = &["loom:pr", "loom:blocked"];
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw(held, &[&hold, &key]), champion);
+        // A first-tick rejection can precede every hold record. The newly
+        // posted retry notice must not suppress the next attempt at this SHA.
+        assert_eq!(draw(held, &[&key, &pending]), champion);
+        assert_eq!(draw(held, &[&hold, &key, &pending]), champion);
+        assert_eq!(
+            draw(&["loom:changes-requested"], &[&key, &pending, &routed]),
+            Verdict::Step(Step::Doctor)
+        );
+    }
+
+    #[test]
     fn an_unchanged_digest_keeps_the_hold() {
         assert_eq!(run_auth(Some("aa11"), Some("aa11")), 1);
     }
