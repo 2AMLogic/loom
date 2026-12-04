@@ -170,15 +170,83 @@ fn equal_inputs_after_the_hold_ends_climb_the_ladder_to_its_cap_across_hosts() {
     run(&mut t, 100, A, 9, "champion_merge", "noop", Some(inp.clone()));
     let mut now = 100 + RUNGS[0];
     // Each later draw, from whichever host, finds the hold over and the
-    // inputs unchanged: no grant, and the next rung, capped at 24 h.
-    for (host, rung) in [(B, RUNGS[1]), (C, RUNGS[2]), (A, RUNGS[3]), (B, RUNGS[3])] {
+    // inputs unchanged: no grant, and the next rung, up to the 24 h cap.
+    for (host, rung) in [(B, RUNGS[1]), (C, RUNGS[2]), (A, RUNGS[3])] {
         let (reason, retry) =
             refused_as(&claim(&mut t, now, host, 9, "champion_merge", Some(&inp)));
         assert_eq!((reason, retry), (RefusalReason::Unchanged, rung), "{host} at {now}");
         assert!(t.row(R, 9).is_none(), "nothing was granted");
         now += rung;
     }
-    assert_eq!(stored(&t, 9, "champion_merge").unwrap().streak, 5);
+    assert_eq!(stored(&t, 9, "champion_merge").unwrap().streak, 4);
+}
+
+/// The backoff is bounded: once the hold at the last rung ends, an
+/// unchanged item gets its run, one per last rung, as the time-only ladder
+/// gives it there. An input the fingerprint cannot see delays a run by the
+/// ladder at most, never forever.
+#[test]
+fn an_unchanged_item_at_the_cap_is_granted_once_per_last_rung() {
+    let mut t = table(100);
+    let inp = inputs("judge", fp());
+    run(&mut t, 100, A, 9, "judge", "noop", Some(inp.clone()));
+    let mut now = 100;
+    for rung in RUNGS {
+        now += rung;
+        t.heartbeat(at(now), B, &hb(B));
+        if rung == RUNGS[3] {
+            break;
+        }
+        refused_as(&claim(&mut t, now, B, 9, "judge", Some(&inp)));
+    }
+    assert_eq!(stored(&t, 9, "judge").unwrap().streak, 4);
+    // The 24 h hold ended with the inputs still equal: granted.
+    let id = granted(&claim(&mut t, now, B, 9, "judge", Some(&inp)));
+    assert!(
+        t.release_with_inputs(at(now), B, &id, "noop", Some(inp.clone()))
+            .known
+    );
+    // The run found nothing again: held for the last rung, then granted.
+    let c = stored(&t, 9, "judge").unwrap();
+    assert_eq!((c.streak, c.until), (5, at(now + RUNGS[3])));
+    t.heartbeat(at(now + 60), C, &hb(C));
+    let (reason, retry) = refused_as(&claim(&mut t, now + 60, C, 9, "judge", Some(&inp)));
+    assert_eq!((reason, retry), (RefusalReason::Unchanged, RUNGS[3] - 60));
+    now += RUNGS[3];
+    t.heartbeat(at(now), C, &hb(C));
+    granted(&claim(&mut t, now, C, 9, "judge", Some(&inp)));
+}
+
+/// A `ci_wait` release behind a longer hold a failure set leaves that hold
+/// time-only: equal inputs never re-arm a hold the item did not earn by a
+/// clean no-progress run (the #16725 review).
+#[test]
+fn a_ci_wait_release_never_gives_a_failure_hold_inputs() {
+    let mut t = table(100);
+    // A failure's hold, time-only, then a `ci_wait` release (from a grant
+    // made while it stood, e.g. through the captain's own row) arrives.
+    run(&mut t, 100, A, 9, "judge", "failed", None);
+    let failed = stored(&t, 9, "judge").unwrap();
+    assert_eq!(failed.inputs, None);
+    t.arm_ci_wait(
+        at(150),
+        (R.to_string(), 9, "judge".to_string()),
+        "a-x",
+        Some(inputs("judge", fp())),
+    );
+    let after = stored(&t, 9, "judge").unwrap();
+    assert_eq!((after.inputs, after.set_by_outcome), (None, "failed".to_string()));
+
+    // A longer no-progress hold does take them.
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, "judge", "noop", None);
+    t.arm_ci_wait(
+        at(150),
+        (R.to_string(), 9, "judge".to_string()),
+        "a-x",
+        Some(inputs("judge", fp())),
+    );
+    assert_eq!(stored(&t, 9, "judge").unwrap().inputs, Some(inputs("judge", fp())));
 }
 
 #[test]
@@ -280,6 +348,53 @@ fn a_ci_wait_hold_rearms_flat_on_unchanged_inputs_so_green_ci_is_seen_within_it(
     t.heartbeat(at(now), B, &hb(B));
     granted(&claim(&mut t, now, B, 9, "judge", Some(&inputs("judge", fp()))));
     assert!(stored(&t, 9, "judge").is_none());
+}
+
+/// A wait that ends on time, not on an input (2am#6467: a head whose CI never
+/// starts keeps the same summary forever, and the Judge only re-triggers or
+/// parks it past two hours): the same host's claims on unchanged inputs are
+/// refused at the flat wait until [`CI_WAIT_INPUT_CAP`] has passed since the
+/// release armed the hold, then granted, so the hold never stands forever.
+/// The next `ci_wait` release starts a fresh bound.
+#[test]
+fn a_ci_wait_hold_on_unchanged_inputs_is_granted_once_its_total_cap_passes() {
+    const CI_WAIT: u64 = 300;
+    let cap = CI_WAIT_INPUT_CAP.as_secs();
+    assert_eq!(cap, 2 * HOUR);
+    let mut t = table(100);
+    let stuck = inputs(
+        "judge",
+        InputFingerprint {
+            checks: Some("s0:none".into()),
+            ..fp()
+        },
+    );
+    run(&mut t, 100, A, 9, "judge", CI_WAIT_OUTCOME, Some(stuck.clone()));
+    assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(100));
+    let mut now = 100 + CI_WAIT;
+    let mut refusals = 0;
+    while now < 100 + cap {
+        t.heartbeat(at(now), A, &hb(A));
+        let (reason, retry) = refused_as(&claim(&mut t, now, A, 9, "judge", Some(&stuck)));
+        assert_eq!((reason, retry), (RefusalReason::Unchanged, CI_WAIT), "at {now}");
+        // Re-arming keeps the stamp of the release that armed the hold.
+        assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(100), "at {now}");
+        refusals += 1;
+        now += retry;
+    }
+    assert_eq!(refusals, cap / CI_WAIT - 1);
+    t.heartbeat(at(now), A, &hb(A));
+    let id = granted(&claim(&mut t, now, A, 9, "judge", Some(&stuck)));
+    // The run ends waiting on CI again: a fresh hold, a fresh bound.
+    assert!(
+        t.release_with_inputs(at(now), A, &id, CI_WAIT_OUTCOME, Some(stuck.clone()))
+            .known
+    );
+    assert_eq!(stored(&t, 9, "judge").unwrap().armed_at, at(now));
+    let next = now + CI_WAIT;
+    t.heartbeat(at(next), A, &hb(A));
+    let (reason, _) = refused_as(&claim(&mut t, next, A, 9, "judge", Some(&stuck)));
+    assert_eq!(reason, RefusalReason::Unchanged);
 }
 
 /// A `ci_wait` hold re-arms flat even after no-progress runs: it keeps the

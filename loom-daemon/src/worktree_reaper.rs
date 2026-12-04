@@ -1140,14 +1140,11 @@ pub fn spawn_multi_worktree_reaper_task(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "worktree_reaper: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "worktree_reaper",
+                module_path!(),
+                &fallback_root,
+            );
 
             for root in roots.clone() {
                 // Orphaned *process* trees first (#5110): a runaway driver

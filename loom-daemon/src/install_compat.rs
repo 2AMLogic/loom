@@ -66,12 +66,33 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.20.62 is the first with `forge pr-stack`, which the Guide and Champion
 /// prompts call (#15970). 0.20.83 is the first release with `forge
 /// grant-widening` and `forge revert-safety`, which the Champion protected-merge
-/// prompts call (#16712).
+/// prompts call (#16712). 0.20.84 is the first with `forge verdict-proof`,
+/// which the Judge prompt's independent second review reads (#16709). It was
+/// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
+/// from the commit before #16723 merged, so it lacks the verb.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.83";
+pub const REQUIRES_DAEMON: &str = "0.20.84";
+
+/// Installed scripts advertise this contract so a daemon can reject an old
+/// Builder recipe and helper before dispatch, without executing workspace code.
+pub(crate) const STRICT_BUILDER_CAPABILITY: &str = "# loom:capability strict-builder-ownership";
+
+pub(crate) fn require_builder_worktree(script: &Path) -> Result<(), String> {
+    let source = std::fs::read_to_string(script).map_err(|err| {
+        format!("cannot read Builder worktree helper {}: {err}", script.display())
+    })?;
+    if source.lines().any(|line| line == STRICT_BUILDER_CAPABILITY) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} lacks strict Builder ownership support; resync the installed Loom scripts before dispatch",
+            script.display()
+        ))
+    }
+}
 
 // compat:invoked-files:begin
 /// The installed files this daemon executes in a workspace. An installed tree

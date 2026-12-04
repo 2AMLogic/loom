@@ -239,6 +239,7 @@ mod tests {
             host: host.to_string(),
             sweep: sweep.to_string(),
             step: None,
+            runtime: None,
         }
     }
 
