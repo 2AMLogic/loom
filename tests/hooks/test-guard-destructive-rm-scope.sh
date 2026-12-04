@@ -446,6 +446,15 @@ assert_deny_reason_matches "#16365: an installer in the final stage can update t
     'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 # The final stage installs a binding only when the parent has enabled lastpipe.
 pipeline_setup='g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; };'
+# A wrapper looks up each callee when it runs. The replacement may install a
+# new function, change pipeline options, or do neither.
+for job in 'run() { configure; }; configure() { :; }; run; g' \
+    'configure() { configure; }; run() { configure; }; configure() { :; }; run; g' \
+    'run() { configure; }; forward() { run; }; configure() { :; }; forward; g' \
+    'enable() { shopt -s lastpipe; }; run() { enable; }; enable() { :; }; run; : | configure; g'; do
+    assert_allow "#16365: the wrapper calls the current harmless definition in $job" \
+        "$pipeline_setup $job" "$REPO_ROOT"
+done
 lastpipe_fixture="$pipeline_setup : | configure; g"
 for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
     'echo shopt -s lastpipe >/dev/null;' 'printf "%s\n" shopt -s lastpipe >/dev/null;' \
@@ -454,6 +463,7 @@ for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;' \
     'unused() { shopt -s lastpipe; };' '(shopt -s lastpipe; :);' \
     'shopt -s lastpipe & wait;' '{ shopt -s lastpipe; } | cat;' \
     'enable() { shopt -s lastpipe; }; enable & wait;' \
+    'enable() { shopt -s lastpipe; }; run() { sudo enable; }; run;' \
     ': | shopt -s lastpipe;' 'shopt -s lastpipe; : | shopt -u lastpipe;' \
     'settings() { : | shopt -u lastpipe; }; shopt -s lastpipe; settings;' \
     'shopt -s lastpipe; settings() { : | shopt -s lastpipe; }; shopt -u lastpipe; settings;'; do
@@ -476,6 +486,13 @@ for job in 'shopt -s lastpipe; run() { : | configure; }; shopt -u lastpipe; run'
 done
 # Reverse the fixture so an executed installation leaves a harmless function.
 clear_binding='g() { rm -f fixture-note; }; configure() { g() { :; }; };'
+# A late-bound call can also make a new binding or option take effect.
+for job in 'run() { install; }; install() { configure; }; run' \
+    'enable() { :; }; run() { enable; }; enable() { shopt -s lastpipe; }; run; : | configure' \
+    'run() { install; install() { configure; }; install; }; install() { :; }; run'; do
+    assert_allow "#16365: the wrapper installs the current harmless replacement in $job" \
+        "$clear_binding $job; cd /usr && g" "$REPO_ROOT"
+done
 for job in 'run() { : | configure; }; shopt -s lastpipe; run' \
     'shopt -s lastpipe; set -m; run() { : | configure; }; set +m; run' \
     'shopt -s lastpipe; set -o monitor; set +o monitor; : | configure' \
