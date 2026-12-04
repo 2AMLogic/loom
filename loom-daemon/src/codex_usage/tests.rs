@@ -310,7 +310,7 @@ fn read_rollout_refuses_an_unauthorized_path_even_when_handed_one_directly() {
         home.join(SESSIONS_DIR).join("auth.json"),
     ] {
         assert!(path.is_file(), "fixture must exist: {}", path.display());
-        assert!(read_rollout(&home, &path, u64::MAX).is_none(), "{}", path.display());
+        assert!(read_rollout(&home, &path, 0, None, u64::MAX).is_none(), "{}", path.display());
     }
 }
 
@@ -1425,8 +1425,107 @@ fn a_partial_byte_read_refuses_to_print_partial_tokens() {
         .unwrap();
     file_handle.write_all(&[0xff, b'\n']).unwrap();
     drop(file_handle);
-    let read = read_rollout(&home, &file, u64::MAX).unwrap();
+    let read = read_rollout(&home, &file, 0, None, u64::MAX).unwrap();
     assert!(!read.complete);
     assert!(!read.lines.is_empty());
     assert_eq!(with_codex_home(&home, || lookup_ids(&id, window, None)), IdLookup::NoStore);
+}
+
+#[test]
+fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let initial_lines =
+        rollout("/w", "2026-09-21T02:06:31Z", "sess-inc", "gpt-5.6-sol", &[(500, 100, 40, 0)]);
+    let home = seed_codex_home(
+        tmp.path(),
+        &[(
+            "2026/09/20",
+            "rollout-2026-09-20T02-06-31-sess-inc.jsonl",
+            initial_lines.clone(),
+        )],
+    );
+    let file = home
+        .join(SESSIONS_DIR)
+        .join("2026/09/20/rollout-2026-09-20T02-06-31-sess-inc.jsonl");
+    let initial_len = std::fs::metadata(&file).unwrap().len();
+    let filter = SessionFilter::directories(&["/w".into()]);
+    let cache = Mutex::new(RolloutCursorCache::default());
+
+    // 1. Initial read populates the cursor.
+    let first = read_cached_rollout_in(&cache, &home, &file)
+        .unwrap()
+        .select(&filter, None)
+        .rows;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].input, 400);
+    assert_eq!(first[0].output, 40);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.bytes_read, initial_len);
+    }
+
+    // 2. Unchanged file: never opened (verified both by open count and chmod 000).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let unchanged = read_cached_rollout_in(&cache, &home, &file)
+        .unwrap()
+        .select(&filter, None)
+        .rows;
+    assert_eq!(unchanged, first);
+    assert_eq!(cache.lock().unwrap().opens, 1, "unchanged file must not be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 3. Appended file: only newly appended bytes are read, matching a full parse.
+    let extra_line = token_count(1200, 200, 90, 0);
+    let appended_bytes = (extra_line.len() + 1) as u64;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{extra_line}").unwrap();
+    }
+    let after_append = read_cached_rollout_in(&cache, &home, &file)
+        .unwrap()
+        .select(&filter, None)
+        .rows;
+    let mut full_lines = initial_lines;
+    full_lines.push(extra_line);
+    let expected_full = fold_rollout(&full_lines, &filter, None);
+    assert_eq!(after_append, expected_full);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(
+            guard.bytes_read,
+            initial_len + appended_bytes,
+            "append must read only new bytes"
+        );
+    }
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let shorter_lines =
+        rollout("/w", "2026-09-21T02:06:31Z", "sess-inc", "gpt-5.6-sol", &[(200, 50, 15, 0)]);
+    let shorter_text = format!("{}\n", shorter_lines.join("\n"));
+    assert!((shorter_text.len() as u64) < initial_len);
+    std::fs::write(&file, &shorter_text).unwrap();
+    let after_truncate = read_cached_rollout_in(&cache, &home, &file)
+        .unwrap()
+        .select(&filter, None)
+        .rows;
+    let expected_truncated = fold_rollout(&shorter_lines, &filter, None);
+    assert_eq!(after_truncate, expected_truncated);
+    assert_eq!(after_truncate[0].input, 150);
+    assert_eq!(after_truncate[0].output, 15);
+    assert_eq!(cache.lock().unwrap().opens, 3);
 }

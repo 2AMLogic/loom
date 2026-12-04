@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Utc};
 
-use super::{read_lines_from, TailSet};
+use super::{read_lines_from, CursorAction, FileCursor, TailSet};
 
 fn append(path: &Path, text: &str) {
     let mut file = std::fs::OpenOptions::new()
@@ -105,4 +105,53 @@ fn an_over_long_line_is_skipped_through_its_newline() {
     read_lines_from(&path, &mut offset, 16, |line| lines.push(line.to_string())).unwrap();
     assert_eq!(lines, vec!["short".to_string(), "after".to_string()]);
     assert_eq!(offset, std::fs::metadata(&path).unwrap().len());
+}
+
+#[test]
+fn file_cursor_classifies_unchanged_appended_truncated_and_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    append(&path, "line1\n");
+    let meta1 = std::fs::metadata(&path).unwrap();
+
+    // Uninitialized cursor always resets.
+    assert_eq!(FileCursor::default().classify(&meta1), CursorAction::Reset);
+
+    let cursor = FileCursor::from_meta(meta1.len(), &meta1);
+    // Unchanged file skips opening.
+    assert_eq!(cursor.classify(&meta1), CursorAction::Unchanged);
+
+    // Appended file seeks to previous offset.
+    append(&path, "line2\n");
+    let meta2 = std::fs::metadata(&path).unwrap();
+    assert_eq!(cursor.classify(&meta2), CursorAction::Append(meta1.len()));
+
+    // Truncated file resets to byte 0.
+    let cursor2 = FileCursor::from_meta(meta2.len(), &meta2);
+    std::fs::write(&path, "x\n").unwrap();
+    let meta3 = std::fs::metadata(&path).unwrap();
+    assert_eq!(cursor2.classify(&meta3), CursorAction::Reset);
+
+    // Same-size overwrite with newer mtime resets to byte 0.
+    let cursor3 = FileCursor::from_meta(meta3.len(), &meta3);
+    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(bumped)
+        .unwrap();
+    let meta4 = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta4.len(), cursor3.size);
+    assert_eq!(cursor3.classify(&meta4), CursorAction::Reset);
+
+    // Rename replacement (new inode) resets even when longer.
+    let cursor4 = FileCursor::from_meta(meta4.len(), &meta4);
+    let replacement = dir.path().join("other.jsonl");
+    std::fs::write(&replacement, "longer replacement content\n").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let meta5 = std::fs::metadata(&path).unwrap();
+    if cfg!(unix) {
+        assert_eq!(cursor4.classify(&meta5), CursorAction::Reset);
+    }
 }

@@ -1104,3 +1104,86 @@ fn reset_credit_keys_are_absent_when_unknown_and_on_the_rollout_path() {
         assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
     }
 }
+
+#[test]
+fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("alpha");
+    let first_line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(&profile, "rollout-cursor.jsonl", std::slice::from_ref(&first_line));
+    let initial_len = std::fs::metadata(&path).unwrap().len();
+    let mtime = at(1_789_984_800);
+    let cache = Mutex::new(SnapshotCursorCache::default());
+
+    // 1. First read populates the cursor.
+    let s1 = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert!((s1.primary.unwrap().used_fraction - 0.15).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.bytes_read, initial_len);
+    }
+
+    // 2. Unchanged file: never opened (chmod 000 + open count check).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let s_unchanged = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_unchanged, s1);
+    assert_eq!(cache.lock().unwrap().opens, 1, "unchanged rollout must not be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // 3a. Appended non-rate-limit line: reads only new bytes, preserves prior snapshot.
+    let noise = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n";
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(noise.as_bytes()).unwrap();
+    }
+    let s_after_noise = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_noise, s1);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(guard.bytes_read, initial_len + noise.len() as u64);
+    }
+
+    // 3b. Appended newer rate_limits line: reads only new bytes, matches full parse.
+    let second_line = rollout_line("2026-09-21T11:00:00Z", 62.5, 9.0);
+    let second_bytes = format!("{second_line}\n");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(second_bytes.as_bytes()).unwrap();
+    }
+    let s_after_append = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    let full_text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(s_after_append, extract_usage_snapshot(&full_text, mtime).unwrap());
+    assert!((s_after_append.primary.unwrap().used_fraction - 0.625).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 3);
+        assert_eq!(guard.bytes_read, initial_len + noise.len() as u64 + second_bytes.len() as u64);
+    }
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let shorter = format!("{}\n", rollout_line("2026-09-21T12:00:00Z", 5.0, 1.0));
+    assert!((shorter.len() as u64) < std::fs::metadata(&path).unwrap().len());
+    std::fs::write(&path, &shorter).unwrap();
+    let s_after_trunc = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_trunc, extract_usage_snapshot(&shorter, mtime).unwrap());
+    assert!((s_after_trunc.primary.unwrap().used_fraction - 0.05).abs() < 1e-9);
+    assert_eq!(cache.lock().unwrap().opens, 4);
+}

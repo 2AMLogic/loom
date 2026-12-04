@@ -1135,19 +1135,75 @@ pub(crate) fn terminate_timed_out(
     }
 }
 
-/// Read the full contents of `path` (a role's own log file), for failure-
-/// detail construction that needs more than the retained tail — e.g.
-/// [`find_failure_sentinel`]'s full-file search (issues #6757, #8123). Empty string
-/// if unreadable, never panics — mirrors [`tail_of_file`]'s existing
-/// fail-safe read (the same underlying read this function factors out of).
+/// Read only the bytes appended to `path` after `cursor`, falling back to a
+/// full read from byte 0 if the file was truncated, replaced, or overwritten
+/// (`CursorAction::Reset`). Returns an empty string without opening `path`
+/// when the file is unchanged (`CursorAction::Unchanged`).
+#[must_use]
+fn read_role_log_since(
+    path: &Path,
+    cursor: &crate::observability::ops::quota::tail::FileCursor,
+) -> String {
+    use crate::observability::ops::quota::tail::CursorAction;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let start = match cursor.classify(&meta) {
+        CursorAction::Unchanged => return String::new(),
+        CursorAction::Append(offset) => offset,
+        CursorAction::Reset => 0,
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Read the full contents of `path` (a role's own log file) for unit tests
+/// that drive file-path wrappers directly.
+#[cfg(test)]
 #[must_use]
 fn read_role_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line.
+/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line
+/// by seeking near EOF instead of reading the entire append-only role log.
 fn tail_of_file(path: &Path) -> String {
-    truncate_tail(&read_role_log(path))
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    // +4 bytes covers any broken multi-byte UTF-8 sequence at the seek point
+    // while keeping `len - MAX_OUTPUT_TAIL_BYTES` at the exact same offset as
+    // a full-file read.
+    let window = (MAX_OUTPUT_TAIL_BYTES + 4) as u64;
+    let start = len.saturating_sub(window);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(window).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    truncate_tail(&String::from_utf8_lossy(&buf))
 }
 
 /// Truncate captured output to the last [`MAX_OUTPUT_TAIL_BYTES`] bytes (the

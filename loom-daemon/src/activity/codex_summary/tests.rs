@@ -273,3 +273,148 @@ fn the_capped_reader_refuses_a_file_over_the_ceiling() {
     assert!(rollouts[0].read_capped(len - 1).is_none());
     assert_eq!(rollouts[0].read_capped(len).unwrap().len(), rollout().len());
 }
+
+#[test]
+fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let day = tmp.path().join(".codex/sessions/2026/09/21");
+    std::fs::create_dir_all(&day).unwrap();
+    let path = day.join("rollout-2026-09-21T02-06-31-sess-1.jsonl");
+    // Drop the trailing corrupt line from `rollout()` so appending clean lines
+    // keeps every line valid JSONL.
+    let initial_lines: Vec<String> = rollout().into_iter().take(9).collect();
+    {
+        let mut file = std::fs::File::create(&path).unwrap();
+        for l in &initial_lines {
+            writeln!(file, "{l}").unwrap();
+        }
+    }
+    let initial_len = std::fs::metadata(&path).unwrap().len();
+    let db = ActivityDb::new(tmp.path().join("activity.db")).unwrap();
+    let queue_path = tmp.path().join("queue.jsonl");
+    let sink = SessionSummarySink::new(
+        std::sync::Arc::new(DurableQueue::open(queue_path.clone(), 100)),
+        "host-test",
+    );
+    let opts = IngestOptions {
+        summary_sink: Some(sink),
+        include_codex: true,
+        codex_home_dir: Some(tmp.path().to_path_buf()),
+        ..IngestOptions::default()
+    };
+    let cache = Mutex::new(SummaryCursorCache::default());
+
+    // 1. Initial ingest reads the whole file once.
+    let mut stats = IngestStats::default();
+    ingest_codex_in(&db, &opts, &mut stats, &cache).unwrap();
+    assert_eq!(stats.session_summaries, 1);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.bytes_read, initial_len);
+    }
+
+    // 2. Unchanged file: no open.
+    let mut stats2 = IngestStats::default();
+    ingest_codex_in(&db, &opts, &mut stats2, &cache).unwrap();
+    assert_eq!(stats2.skipped_unchanged, 1);
+    assert_eq!(cache.lock().unwrap().opens, 1);
+
+    // 3. Appended file: only new bytes read, summary matches full parse.
+    let extra_tool = line(
+        "2026-09-21T02:11:00.000Z",
+        "response_item",
+        serde_json::json!({"type": "web_search_call"}),
+    );
+    let extra_usage = line(
+        "2026-09-21T02:12:00.000Z",
+        "event_msg",
+        serde_json::json!({"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 2100, "cached_input_tokens": 200,
+            "output_tokens": 90, "reasoning_output_tokens": 5, "total_tokens": 2190,
+        }}}),
+    );
+    let appended_bytes = (extra_tool.len() + 1 + extra_usage.len() + 1) as u64;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{extra_tool}").unwrap();
+        writeln!(f, "{extra_usage}").unwrap();
+    }
+    let mut stats3 = IngestStats::default();
+    ingest_codex_in(&db, &opts, &mut stats3, &cache).unwrap();
+    assert_eq!(stats3.session_summaries, 1);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(
+            guard.bytes_read,
+            initial_len + appended_bytes,
+            "append must read only newly appended bytes"
+        );
+    }
+    let mut full_lines = initial_lines;
+    full_lines.push(extra_tool);
+    full_lines.push(extra_usage);
+    let expected = parse_rollout(&full_lines).unwrap();
+    let envelopes = DurableQueue::open(queue_path.clone(), 100).peek_batch(50);
+    let crate::telemetry::TelemetryRecord::SessionSummary(after_append) =
+        &envelopes.last().unwrap().record
+    else {
+        panic!("expected SessionSummary");
+    };
+    assert_eq!(after_append.tokens_input, expected.buckets[0].tokens_input);
+    assert_eq!(after_append.tokens_cache_read, expected.buckets[0].tokens_cache_read);
+    assert_eq!(after_append.tokens_output, expected.buckets[0].tokens_output);
+    assert!(
+        after_append
+            .tool_calls
+            .iter()
+            .any(|c| c.tool == "web_search" && c.count == 1),
+        "appended tool call must appear in summary: {:?}",
+        after_append.tool_calls
+    );
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let truncated_lines = [
+        line(
+            "2026-09-21T02:06:31.000Z",
+            "session_meta",
+            serde_json::json!({
+                "id": "sess-trunc", "cwd": CWD, "timestamp": "2026-09-21T02:06:31Z",
+            }),
+        ),
+        line(
+            "2026-09-21T02:06:32.000Z",
+            "turn_context",
+            serde_json::json!({"cwd": CWD, "model": "gpt-5.6-sol"}),
+        ),
+        line(
+            "2026-09-21T02:06:35.000Z",
+            "event_msg",
+            serde_json::json!({"type": "token_count", "info": {"total_token_usage": {
+                "input_tokens": 300, "cached_input_tokens": 50,
+                "output_tokens": 20, "total_tokens": 320,
+            }}}),
+        ),
+    ];
+    let truncated_body = format!("{}\n", truncated_lines.join("\n"));
+    assert!((truncated_body.len() as u64) < initial_len);
+    std::fs::write(&path, &truncated_body).unwrap();
+    let mut stats4 = IngestStats::default();
+    ingest_codex_in(&db, &opts, &mut stats4, &cache).unwrap();
+    assert_eq!(stats4.session_summaries, 1);
+    assert_eq!(cache.lock().unwrap().opens, 3);
+    let envelopes = DurableQueue::open(queue_path, 100).peek_batch(50);
+    let crate::telemetry::TelemetryRecord::SessionSummary(after_trunc) =
+        &envelopes.last().unwrap().record
+    else {
+        panic!("expected SessionSummary");
+    };
+    assert_eq!(after_trunc.session_id, "sess-trunc");
+    assert_eq!(after_trunc.tokens_input, 250);
+    assert_eq!(after_trunc.tokens_cache_read, 50);
+    assert_eq!(after_trunc.tokens_output, 20);
+}

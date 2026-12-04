@@ -66,7 +66,9 @@
 //! Proactive availability may only ever *add* information; a probe that cannot
 //! read the signal must never take a working subscription out of rotation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
@@ -76,6 +78,7 @@ use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
 use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor};
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -461,25 +464,196 @@ fn system_time_to_utc(at: std::time::SystemTime) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, 0).single().unwrap_or_else(Utc::now)
 }
 
-/// Read the tail of `path` (at most [`MAX_TAIL_BYTES`]), dropping a leading
-/// partial line so the caller only ever parses whole records.
-fn read_tail(path: &Path) -> Option<String> {
+/// Upper bound on cached rollout snapshot cursors kept in memory.
+const MAX_CACHED_SNAPSHOTS: usize = 4_096;
+
+#[derive(Debug, Clone, Default)]
+struct CachedSnapshot {
+    cursor: FileCursor,
+    snapshot: Option<UsageSnapshot>,
+}
+
+#[derive(Debug, Default)]
+struct SnapshotCursorCache {
+    entries: HashMap<PathBuf, CachedSnapshot>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    bytes_read: u64,
+}
+
+impl SnapshotCursorCache {
+    fn evict_if_full(&mut self) {
+        if self.entries.len() <= MAX_CACHED_SNAPSHOTS {
+            return;
+        }
+        let target = MAX_CACHED_SNAPSHOTS / 2;
+        let mut by_age: Vec<(Option<std::time::SystemTime>, PathBuf)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.cursor.mtime, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(mtime, _)| *mtime);
+        let drop_count = self.entries.len().saturating_sub(target);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<SnapshotCursorCache>> = OnceLock::new();
+
+fn snapshot_cache() -> &'static Mutex<SnapshotCursorCache> {
+    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(SnapshotCursorCache::default()))
+}
+
+struct SnapshotRead {
+    text: String,
+    next_offset: u64,
+    post_meta: std::fs::Metadata,
+    bytes_read: u64,
+    was_reset: bool,
+}
+
+/// Read newly appended bytes from `from_offset` (or the tail of `path`, at
+/// most [`MAX_TAIL_BYTES`], when `from_offset` is `None` or the file shrank),
+/// dropping a leading partial line whenever the read did not start on a known
+/// line boundary.
+fn read_snapshot_range(path: &Path, from_offset: Option<u64>) -> Option<SnapshotRead> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    let post_meta = file.metadata().ok()?;
+    let len = post_meta.len();
+    let tail_floor = len.saturating_sub(MAX_TAIL_BYTES);
+    let (start, drop_leading_partial, was_reset) = match from_offset {
+        Some(offset) if offset <= len => {
+            if offset >= tail_floor {
+                (offset, false, false)
+            } else {
+                (tail_floor, true, false)
+            }
+        }
+        Some(_) => (tail_floor, tail_floor > 0, true),
+        None => (tail_floor, tail_floor > 0, true),
+    };
     file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+    let mut buf = Vec::with_capacity(usize::try_from(len.saturating_sub(start)).unwrap_or(0));
     file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    if start == 0 {
-        return Some(text);
+    let bytes_read = buf.len() as u64;
+    let next_offset = buf
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(start, |idx| start + idx as u64 + 1);
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let text = if drop_leading_partial {
+        raw.split_once('\n')
+            .map_or(String::new(), |(_, rest)| rest.to_string())
+    } else {
+        raw
+    };
+    Some(SnapshotRead {
+        text,
+        next_offset,
+        post_meta,
+        bytes_read,
+        was_reset,
+    })
+}
+
+/// Read the latest `rate_limits` snapshot from one rollout file using a
+/// per-file [`FileCursor`] cache: unchanged files are never opened, appends
+/// read only newly appended bytes, and truncations/replacements reset to a
+/// fresh tail read.
+fn snapshot_for_rollout_in(
+    cache_mutex: &Mutex<SnapshotCursorCache>,
+    path: &Path,
+    mtime: DateTime<Utc>,
+) -> Option<UsageSnapshot> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let from_offset = {
+        let cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.entries.get(&key) {
+            Some(entry) => match entry.cursor.classify(&meta) {
+                CursorAction::Unchanged => return entry.snapshot.clone(),
+                CursorAction::Append(offset) => Some(offset),
+                CursorAction::Reset => None,
+            },
+            None => None,
+        }
+    };
+
+    let Some(read) = read_snapshot_range(path, from_offset) else {
+        if from_offset.is_none() {
+            let mut cache = cache_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.entries.remove(&key);
+        }
+        return None;
+    };
+    let newly_found = extract_usage_snapshot(&read.text, mtime);
+
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.bytes_read += read.bytes_read;
     }
-    Some(
-        text.split_once('\n')
-            .map_or(String::new(), |(_, rest)| rest.to_string()),
-    )
+    #[cfg(not(test))]
+    let _ = read.bytes_read;
+
+    if from_offset.is_none() || read.was_reset {
+        let entry = CachedSnapshot {
+            cursor: FileCursor::from_meta(read.next_offset, &read.post_meta),
+            snapshot: newly_found.clone(),
+        };
+        cache.entries.insert(key, entry);
+        cache.evict_if_full();
+        return newly_found;
+    }
+
+    let expected_offset = from_offset.unwrap_or(0);
+    let new_id = FileCursor::from_meta(0, &read.post_meta).identity;
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        if entry.cursor.offset == expected_offset
+            && (entry.cursor.identity.is_none() || entry.cursor.identity == new_id)
+        {
+            if newly_found.is_some() {
+                entry.snapshot = newly_found;
+            }
+            entry.cursor.offset = read.next_offset;
+            entry.cursor.update_meta(&read.post_meta);
+        }
+        return entry.snapshot.clone();
+    }
+
+    // Entry was evicted while we read: fall back to a fresh tail read.
+    drop(cache);
+    let full = read_snapshot_range(path, None)?;
+    let snapshot = extract_usage_snapshot(&full.text, mtime);
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.bytes_read += full.bytes_read;
+    }
+    cache.entries.insert(
+        key,
+        CachedSnapshot {
+            cursor: FileCursor::from_meta(full.next_offset, &full.post_meta),
+            snapshot: snapshot.clone(),
+        },
+    );
+    cache.evict_if_full();
+    snapshot
 }
 
 /// The freshest availability reading from the account's own session files.
@@ -492,9 +666,7 @@ pub fn latest_usage_snapshot(profile: &Path) -> Option<UsageSnapshot> {
     rollout_logs_newest_first(profile)
         .into_iter()
         .take(MAX_ROLLOUT_FILES_EXAMINED)
-        .find_map(|(path, mtime)| {
-            read_tail(&path).and_then(|text| extract_usage_snapshot(&text, mtime))
-        })
+        .find_map(|(path, mtime)| snapshot_for_rollout_in(snapshot_cache(), &path, mtime))
 }
 
 /// How many rollout files, newest first, `latest_usage_snapshot` examines.

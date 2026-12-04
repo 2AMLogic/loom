@@ -193,6 +193,15 @@ pub(super) fn run_role_with_timeout(
         admission.map(|a| a.runtime.as_str()),
     );
 
+    // Snapshot the append-only role log cursor right before writing this
+    // tick's header so post-exit classifiers read only this tick's newly
+    // appended bytes (falling back to byte 0 on truncation/rotation).
+    let log_cursor = std::fs::metadata(&log_path)
+        .map(|meta| {
+            crate::observability::ops::quota::tail::FileCursor::from_meta(meta.len(), &meta)
+        })
+        .unwrap_or_default();
+
     {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -478,13 +487,18 @@ pub(super) fn run_role_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
                 crate::observability::lifecycle::role_child_exited("success");
+                // Read only the bytes appended to `role-<role>.log` during
+                // this tick once, and share that slice across every post-exit
+                // classifier instead of re-reading the entire append-only log
+                // from byte 0 per check.
+                let tick_log = read_role_log_since(&log_path, &log_cursor);
                 // Issue #8443: feed this tick's own terminal record back into
                 // account health BEFORE reporting success — mirrors the
                 // sweep reaper calling `apply_provider_health_feedback`
                 // ahead of any re-dispatch decision.
-                provider_health_feedback::apply_role_tick_provider_health_feedback(
+                provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
-                    &log_path,
+                    &tick_log,
                     admission,
                     &tick_anchor,
                     status.code(),
@@ -497,7 +511,8 @@ pub(super) fn run_role_with_timeout(
                 // runtime, an unreadable log, an unparseable stream) leaves
                 // the pre-#8448 behaviour byte-identical — see
                 // `toolless_launch`'s module doc for the four conditions.
-                if let Some(detail) = toolless_launch::detect(&log_path, admission, &tick_anchor) {
+                if let Some(detail) = toolless_launch::detect_in(&tick_log, admission, &tick_anchor)
+                {
                     log::warn!("role_runner: {detail}");
                     hold.failure(failure_class::toolless_launch());
                     return RoleTickOutcome::Failure(detail);
@@ -509,7 +524,8 @@ pub(super) fn run_role_with_timeout(
                 // next preference tap; a record of SUCCESS clears that hold.
                 if let Some(admitted) = admission {
                     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-                    let verdict = sandbox_noop::detect(&log_path, admission, &tick_anchor);
+                    let verdict =
+                        sandbox_noop::verdict_in(&tick_log, &admitted.runtime, &tick_anchor);
                     if let Some(detail) = sandbox_noop::apply(verdict, &admitted.runtime, now) {
                         log::warn!("role_runner: role={role} {detail}");
                         hold.failure(failure_class::sandbox_unavailable());
@@ -519,7 +535,7 @@ pub(super) fn run_role_with_timeout(
                 // Issue #11727: likewise when a guard hook denied every tool
                 // call (role-tool-policy `check` could not answer). The class
                 // is deterministic, so the launch-failure hold skips the tap.
-                if let Some(detail) = hook_denied::detect(&log_path, &tick_anchor) {
+                if let Some(detail) = hook_denied::detect_in(&tick_log, &tick_anchor) {
                     log::warn!("role_runner: role={role} {detail}");
                     hold.failure(failure_class::hook_denied());
                     return RoleTickOutcome::Failure(detail);
@@ -539,9 +555,10 @@ pub(super) fn run_role_with_timeout(
                 // Issues #6757/#8123: prefer a purpose-built failure sentinel
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
-                // present — see `describe_role_failure`.
-                let full_log = read_role_log(&log_path);
-                let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
+                // present — see `describe_role_failure`. Read only this tick's
+                // appended slice once (falls back to byte 0 on truncation).
+                let tick_log = read_role_log_since(&log_path, &log_cursor);
+                let detail = describe_role_failure(&tick_log, &log_path, &tick_anchor);
                 // #16273: a SIGKILL-shaped death reads its scope's memory
                 // facts (the cgroup, else the last sample) before it is
                 // classified, so a kill at the scope's MemoryMax is
@@ -556,22 +573,22 @@ pub(super) fn run_role_with_timeout(
                     .flatten();
                 hold.failure(failure_class::exited_with_memory(
                     status,
-                    &full_log,
+                    &tick_log,
                     &tick_anchor,
                     scope_memory.as_ref(),
                 ));
                 // Issue #8443: same terminal-record feedback on a non-zero
                 // exit — this is the path a `TOKEN_EXHAUSTED` death actually
                 // takes.
-                provider_health_feedback::apply_role_tick_provider_health_feedback(
+                provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
-                    &log_path,
+                    &tick_log,
                     admission,
                     &tick_anchor,
                     status.code(),
                 );
-                if let Some(reason) = session_down::reason_in(&full_log, &tick_anchor)
-                    .or_else(|| session_mount_stale::reason_in(&full_log, &tick_anchor))
+                if let Some(reason) = session_down::reason_in(&tick_log, &tick_anchor)
+                    .or_else(|| session_mount_stale::reason_in(&tick_log, &tick_anchor))
                 {
                     // No per-tick WARN here (#10455 N2): the failure goes
                     // through the per-root edge/repeat machine like any other,
