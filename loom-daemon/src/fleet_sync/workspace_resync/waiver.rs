@@ -619,10 +619,14 @@ fn labels_block(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(
 /// base plus added lines, every added line one of the running daemon's own
 /// [`EPHEMERAL_PATTERNS`]: what `update_gitignore` adds to the managed block.
 /// Every base line must recur in the head, in order; each head line that is
-/// not one of them must be a pattern. A dropped, moved or changed base line,
-/// any other added line, and an unreadable base or head are `Err`. The
-/// patterns are the daemon's, not the tag's: a daemon older than the tag
-/// cannot vouch for a pattern it does not know, and says so.
+/// not one of them must be a pattern, and one the base does not already carry
+/// (#16427): `.gitignore` is last-match-wins, so a base line inserted again
+/// after a later `!` rule undoes that negation. A dropped, moved or changed
+/// base line, a repeated or any other added line, and an unreadable base or
+/// head are `Err`. The patterns are the daemon's, not the tag's: a daemon
+/// older than the tag cannot vouch for a pattern it does not know, and says
+/// so. Blank lines are never a repeat: the base's final newline is one, and
+/// the matching may keep either of two equal lines.
 fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
     use crate::init::EPHEMERAL_PATTERNS;
     if base.is_empty() {
@@ -639,10 +643,11 @@ fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> R
     };
     // A file the PR adds has no base: every line of it must be a pattern.
     let base_text = at_base.unwrap_or_default();
+    let base_lines: Vec<&str> = base_text.split('\n').collect();
     let head_lines: Vec<&str> = head_text.split('\n').collect();
     let mut kept = vec![false; head_lines.len()];
     let mut cursor = 0;
-    for line in base_text.split('\n') {
+    for line in base_lines.iter().copied() {
         match head_lines[cursor..].iter().position(|h| *h == line) {
             Some(i) => {
                 kept[cursor + i] = true;
@@ -654,7 +659,16 @@ fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> R
         }
     }
     for (line, kept) in head_lines.iter().zip(kept) {
-        if !kept && !EPHEMERAL_PATTERNS.contains(line) {
+        if kept {
+            continue;
+        }
+        if !line.is_empty() && base_lines.contains(line) {
+            return Err(format!(
+                "{GITIGNORE} adds {line:?} a second time: a base line inserted again can undo a \
+                 rule that comes after the first"
+            ));
+        }
+        if !EPHEMERAL_PATTERNS.contains(line) {
             return Err(format!(
                 "{GITIGNORE} adds {line:?}, not a pattern of this daemon ({}); it may be older \
                  than {tag}",
