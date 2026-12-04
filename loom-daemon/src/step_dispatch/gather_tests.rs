@@ -963,6 +963,18 @@ mod judge_inputs {
         items
     }
 
+    /// The worklist's CI source alone (no direct facts).
+    fn worklist(
+        summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+    ) -> JudgeChecks<'_> {
+        JudgeChecks {
+            summaries,
+            ci_facts: None,
+            since: std::time::Instant::now(),
+            now: now(),
+        }
+    }
+
     fn fill(
         rows: &[RestIssue],
         summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
@@ -970,7 +982,7 @@ mod judge_inputs {
     ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
         let mut items = items();
         let heads = HashMap::from([(5, HEAD.to_string())]);
-        fill_judge_inputs(&mut items, &heads, rows, summaries, now(), |_| {
+        fill_judge_inputs(&mut items, &heads, rows, &worklist(summaries), |_| {
             listing.clone().map(|l| {
                 let n = u32::try_from(l.len()).unwrap();
                 (l, n)
@@ -1036,15 +1048,16 @@ mod judge_inputs {
         assert_eq!(fill(&rows(3), Some(&summaries("success")), Some(listing())), None);
         // No head.
         let mut items = items();
-        fill_judge_inputs(
+        let summaries = summaries("success");
+        let stats = fill_judge_inputs(
             &mut items,
             &HashMap::new(),
             &rows(2),
-            Some(&summaries("success")),
-            now(),
+            &worklist(Some(&summaries)),
             |_| Some((listing(), 2)),
         );
         assert!(items.iter().all(|i| i.inputs.is_none()));
+        assert_eq!(stats.skipped(JudgeInputSkip::NoHead), 1);
     }
 
     /// #16709: a Judge step drawn as an independent second review sends no
@@ -1063,14 +1076,15 @@ mod judge_inputs {
                 });
             }
             let heads = HashMap::from([(5, HEAD.to_string())]);
-            let set = fill_judge_inputs(
+            let summaries = summaries("success");
+            let stats = fill_judge_inputs(
                 &mut items,
                 &heads,
                 &rows(2),
-                Some(&summaries("success")),
-                now(),
+                &worklist(Some(&summaries)),
                 |_| Some((listing(), 2)),
             );
+            let set = stats.set;
             let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
             assert_eq!(judge.step(), Some(Step::Judge));
             (set, judge.inputs)
@@ -1099,5 +1113,275 @@ mod judge_inputs {
         }
         // A pending summary still sends them.
         assert!(fill(&rows(2), Some(&summaries("pending")), Some(listing())).is_some());
+    }
+
+    /// #16781: the direct backend's CI input, as the draw's Judge CI hold
+    /// left it in the per-head cache this pass.
+    mod direct {
+        use super::*;
+        use crate::judge_backstop::CiState;
+        use crate::pr_planning::CiGateFacts;
+        use crate::step_dispatch::input_fingerprint::{
+            checks_field, checks_field_direct, Comparison, InputFingerprint, JudgeInputStats,
+        };
+        use std::time::{Duration, Instant};
+
+        fn settled(digest: u64) -> CiGateFacts {
+            CiGateFacts {
+                state: Some(CiState::Settled),
+                check_runs: 3,
+                statuses: 1,
+                rows_digest: digest,
+                complete: true,
+                ..CiGateFacts::default()
+            }
+        }
+
+        struct Case {
+            facts: Option<(CiGateFacts, Instant)>,
+            since: Instant,
+            heads: HashMap<u32, String>,
+            listing: Option<(Vec<Value>, u32)>,
+            second: bool,
+        }
+
+        impl Case {
+            /// A fresh, settled, whole read made after the pass began, and
+            /// a listing that agrees with the row.
+            fn good() -> Self {
+                let since = Instant::now();
+                Self {
+                    facts: Some((settled(0x1234), since + Duration::from_millis(5))),
+                    since,
+                    heads: HashMap::from([(5, HEAD.to_string())]),
+                    listing: Some((listing(), 2)),
+                    second: false,
+                }
+            }
+
+            fn run(self) -> (JudgeInputStats, Option<InputFingerprint>) {
+                let mut items = items();
+                if self.second {
+                    let judge = items.iter_mut().find(|i| i.pr == Some(5)).unwrap();
+                    judge.second_review = Some(step_item::SecondReview {
+                        head: HEAD.to_string(),
+                        exclude_runtimes: vec!["claude".to_string()],
+                    });
+                }
+                let facts = self.facts;
+                let peek = move |sha: &str| facts.filter(|_| sha == HEAD);
+                let checks = JudgeChecks {
+                    summaries: None,
+                    ci_facts: Some(&peek),
+                    since: self.since,
+                    now: now(),
+                };
+                let listing = self.listing;
+                let stats = fill_judge_inputs(&mut items, &self.heads, &rows(2), &checks, |_| {
+                    listing.clone()
+                });
+                let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
+                (stats, judge.inputs)
+            }
+        }
+
+        #[test]
+        fn a_direct_judge_step_read_this_pass_carries_complete_inputs() {
+            let (stats, fp) = Case::good().run();
+            let fp = fp.unwrap();
+            assert!(fp.is_complete_for("judge"));
+            assert_eq!(stats.set, 1);
+            assert!(JudgeInputSkip::ALL.iter().all(|r| stats.skipped(*r) == 0));
+            assert_eq!(fp.checks, checks_field_direct(&settled(0x1234)));
+            // The same reads give the same value; a flipped conclusion at
+            // the same counts does not.
+            assert_eq!(Case::good().run().1.as_ref(), Some(&fp));
+            let mut red = Case::good();
+            red.facts = red.facts.map(|(_, at)| (settled(0x9999), at));
+            let red = red.run().1.unwrap();
+            assert_eq!(fp.compare(&red, "judge"), Comparison::Changed);
+        }
+
+        #[test]
+        fn each_missing_or_stale_direct_input_names_its_reason() {
+            let cases: Vec<(&str, Case, JudgeInputSkip)> = vec![
+                (
+                    "no cache entry",
+                    Case {
+                        facts: None,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "read before this pass",
+                    {
+                        let c = Case::good();
+                        let since = c.since;
+                        Case {
+                            facts: Some((settled(1), since)),
+                            since: since + Duration::from_millis(1),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "pages cut short",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            complete: false,
+                            ..settled(1)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::NoChecks,
+                ),
+                (
+                    "stuck",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            state: Some(CiState::Stuck),
+                            ..settled(1)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::ChecksUndecided,
+                ),
+                (
+                    "no rows",
+                    {
+                        let c = Case::good();
+                        let at = c.facts.unwrap().1;
+                        let facts = CiGateFacts {
+                            check_runs: 0,
+                            statuses: 0,
+                            ..settled(0)
+                        };
+                        Case {
+                            facts: Some((facts, at)),
+                            ..c
+                        }
+                    },
+                    JudgeInputSkip::ChecksUndecided,
+                ),
+                (
+                    "no head",
+                    Case {
+                        heads: HashMap::new(),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoHead,
+                ),
+                (
+                    "no listing",
+                    Case {
+                        listing: None,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::NoListing,
+                ),
+                (
+                    "listing short of the row's count",
+                    Case {
+                        listing: Some((listing(), 1)),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::CountMismatch,
+                ),
+                (
+                    "a comment with no id",
+                    Case {
+                        listing: Some((vec![json!({"body": "x"}), json!({"body": "y"})], 2)),
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::UntrustedListing,
+                ),
+                (
+                    "second review",
+                    Case {
+                        second: true,
+                        ..Case::good()
+                    },
+                    JudgeInputSkip::SecondReview,
+                ),
+            ];
+            for (what, case, reason) in cases {
+                let (stats, fp) = case.run();
+                assert_eq!(fp, None, "{what}");
+                assert_eq!(stats.set, 0, "{what}");
+                assert_eq!(stats.skipped(reason), 1, "{what}: {stats:?}");
+                let total: u64 = JudgeInputSkip::ALL.iter().map(|r| stats.skipped(*r)).sum();
+                assert_eq!(total, 1, "{what}: one reason per step");
+            }
+        }
+
+        /// A worklist summary for the PR still answers first; with no CI
+        /// source at all the reason is `backend_direct`.
+        #[test]
+        fn the_worklist_summary_answers_first_and_no_source_is_backend_direct() {
+            let summaries = summaries("success");
+            let c = Case::good();
+            let facts = c.facts;
+            let peek = move |_: &str| facts;
+            let mut drawn = items();
+            let stats = fill_judge_inputs(
+                &mut drawn,
+                &c.heads,
+                &rows(2),
+                &JudgeChecks {
+                    summaries: Some(&summaries),
+                    ci_facts: Some(&peek),
+                    since: c.since,
+                    now: now(),
+                },
+                |_| Some((listing(), 2)),
+            );
+            assert_eq!(stats.set, 1);
+            let fp = drawn
+                .into_iter()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+                .inputs
+                .unwrap();
+            assert!(fp.checks.as_deref().unwrap().starts_with('s'), "{fp:?}");
+
+            let mut drawn = items();
+            let stats = fill_judge_inputs(&mut drawn, &c.heads, &rows(2), &worklist(None), |_| {
+                Some((listing(), 2))
+            });
+            assert_eq!(stats.skipped(JudgeInputSkip::BackendDirect), 1);
+        }
+
+        /// A host that changes backend reads `Changed`, never `Equal`: the
+        /// two encodings of one state never match.
+        #[test]
+        fn direct_and_worklist_encodings_never_compare_equal() {
+            let direct = checks_field_direct(&settled(0)).unwrap();
+            for holds in [false, true] {
+                for state in ["success", "failure", "pending"] {
+                    let worklist = checks_field(state, holds, None);
+                    assert_ne!(direct, worklist);
+                    let fp = |checks: &str| InputFingerprint {
+                        head: Some(HEAD.into()),
+                        labels: Some("l0:x".into()),
+                        checks: Some(checks.into()),
+                        trusted: Some("t0:x".into()),
+                        ..InputFingerprint::default()
+                    };
+                    assert_eq!(fp(&direct).compare(&fp(&worklist), "judge"), Comparison::Changed);
+                }
+            }
+        }
     }
 }

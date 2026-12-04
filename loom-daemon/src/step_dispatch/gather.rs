@@ -65,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use super::input_fingerprint::{JudgeInputSkip, JudgeInputStats};
 use super::item_draw::DrawInput;
 use super::stage_entry::{GhEventsReader, StageEntry, StageEntryProvider};
 use crate::discovery::{Target, TickSnapshot};
@@ -555,99 +556,176 @@ pub fn summary_verdicts(
 }
 
 /// The input fingerprint of a Judge step (#16722,
-/// [`super::input_fingerprint`]) from what the draw already read, or `None`
-/// when any input is missing: the PR's `head` from the open-PR listing, its
-/// issue-listing `row` (labels, comment count), the snapshot's check
-/// `summary` at the head (a worklist repo only), and the no-verdict
-/// backstop's cached comment `listing` for the row's `updated_at` (the
-/// trusted comments, and the listing's total count). The listing counts only
-/// when its total equals the row's own comment count: a listing read before
-/// a comment the row already counts (a 30 s read cache, a lagging gateway)
-/// is stale, and a stale input must never compare equal. A summary whose
-/// state is `none` (no deciding check rows at the head, e.g. every run ended
-/// `startup_failure`) or empty sends nothing either: the Judge's answer
-/// there turns on the head's age (`judge.md` §"Pending is not always
-/// running"), which no input records, so equal inputs would hold it past the
-/// point where it re-triggers or parks. No forge read. Pure.
-#[must_use]
+/// [`super::input_fingerprint`]) from what the draw already read, or the
+/// reason it could not be built ([`JudgeInputSkip`]): the PR's `head` from
+/// the open-PR listing, its issue-listing `row` (labels, comment count), the
+/// `checks` field at the head ([`summary_checks`] on the worklist,
+/// [`direct_checks`] on the direct backend), and the no-verdict backstop's
+/// cached comment `listing` for the row's `updated_at` (the trusted
+/// comments, and the listing's total count). The listing counts only when
+/// its total equals the row's own comment count: a listing read before a
+/// comment the row already counts (a 30 s read cache, a lagging gateway) is
+/// stale, and a stale input must never compare equal. No forge read. Pure.
+///
+/// # Errors
+/// The first input that is missing, stale or undecided.
 pub fn judge_fingerprint(
     head: Option<&str>,
     row: &RestIssue,
-    summary: Option<&crate::discovery::Checks>,
+    checks: Result<String, JudgeInputSkip>,
     listing: Option<(&[serde_json::Value], u32)>,
-    now: DateTime<Utc>,
-) -> Option<super::input_fingerprint::InputFingerprint> {
-    use super::input_fingerprint::{checks_field, labels_field, trusted_from_comments};
-    let head = head.filter(|h| !h.is_empty())?;
-    let summary = summary.filter(|s| {
-        let state = s.state.trim();
-        !state.is_empty() && !state.eq_ignore_ascii_case("none")
-    })?;
-    let (comments, _) = listing.filter(|(_, total)| *total == row.comments)?;
+) -> Result<super::input_fingerprint::InputFingerprint, JudgeInputSkip> {
+    use super::input_fingerprint::{labels_field, trusted_from_comments};
+    let head = head
+        .filter(|h| !h.is_empty())
+        .ok_or(JudgeInputSkip::NoHead)?;
+    let checks = checks?;
+    let (comments, total) = listing.ok_or(JudgeInputSkip::NoListing)?;
+    if total != row.comments {
+        return Err(JudgeInputSkip::CountMismatch);
+    }
     let fingerprint = super::input_fingerprint::InputFingerprint {
         head: Some(head.to_string()),
         base: None,
         labels: Some(labels_field(row.labels.iter().map(String::as_str))),
-        checks: Some(checks_field(
-            &summary.state,
-            summary_pending(summary, now),
-            summary.started_at.as_deref(),
-        )),
-        trusted: Some(trusted_from_comments(comments)?),
+        checks: Some(checks),
+        trusted: Some(trusted_from_comments(comments).ok_or(JudgeInputSkip::UntrustedListing)?),
     };
-    fingerprint
-        .is_complete_for(Step::Judge.as_str())
-        .then_some(fingerprint)
+    if fingerprint.is_complete_for(Step::Judge.as_str()) {
+        Ok(fingerprint)
+    } else {
+        Err(JudgeInputSkip::Incomplete)
+    }
+}
+
+/// The `checks` field from a worklist snapshot's check `summary` at the head
+/// ([`super::input_fingerprint::checks_field`]). A summary whose state is
+/// `none` (no deciding check rows at the head, e.g. every run ended
+/// `startup_failure`) or empty is [`JudgeInputSkip::ChecksUndecided`]: the
+/// Judge's answer there turns on the head's age (`judge.md` §"Pending is
+/// not always running"), which no input records, so equal inputs would hold
+/// it past the point where it re-triggers or parks. Pure.
+///
+/// # Errors
+/// [`JudgeInputSkip::ChecksUndecided`], as above.
+pub fn summary_checks(
+    summary: &crate::discovery::Checks,
+    now: DateTime<Utc>,
+) -> Result<String, JudgeInputSkip> {
+    let state = summary.state.trim();
+    if state.is_empty() || state.eq_ignore_ascii_case("none") {
+        return Err(JudgeInputSkip::ChecksUndecided);
+    }
+    Ok(super::input_fingerprint::checks_field(
+        &summary.state,
+        summary_pending(summary, now),
+        summary.started_at.as_deref(),
+    ))
+}
+
+/// The `checks` field on the direct backend (#16781) from the CI facts the
+/// draw's own Judge CI hold left in the per-head cache
+/// ([`crate::pr_planning::ci_gate_cached_facts`]) with their read instant.
+/// Only a read made in this gather pass (at or after `since`) and read
+/// whole counts: an earlier pass's answer, or one cut short, is
+/// [`JudgeInputSkip::NoChecks`], never a guess that could compare equal.
+/// Settled-and-whole facts with no rows, or stuck CI, are
+/// [`JudgeInputSkip::ChecksUndecided`]
+/// ([`super::input_fingerprint::checks_field_direct`]). Pure.
+///
+/// # Errors
+/// As above.
+pub fn direct_checks(
+    facts: Option<(crate::pr_planning::CiGateFacts, Instant)>,
+    since: Instant,
+) -> Result<String, JudgeInputSkip> {
+    let (facts, at) = facts.ok_or(JudgeInputSkip::NoChecks)?;
+    if at < since || !facts.complete {
+        return Err(JudgeInputSkip::NoChecks);
+    }
+    super::input_fingerprint::checks_field_direct(&facts).ok_or(JudgeInputSkip::ChecksUndecided)
+}
+
+/// The per-head CI facts on the direct backend, with their read instant.
+pub type CiFacts<'a> = &'a dyn Fn(&str) -> Option<(crate::pr_planning::CiGateFacts, Instant)>;
+
+/// Where [`fill_judge_inputs`] finds the `checks` field at a Judge head.
+pub struct JudgeChecks<'a> {
+    /// The snapshot's per-PR check summaries (`None` off the worklist).
+    pub summaries: Option<&'a std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+    /// The draw's own CI facts at a head ([`direct_checks`]), for a PR the
+    /// snapshot has no summary for; `None` when there is no such source.
+    pub ci_facts: Option<CiFacts<'a>>,
+    /// When this gather pass began: a CI read before it is an earlier
+    /// pass's.
+    pub since: Instant,
+    pub now: DateTime<Utc>,
 }
 
 /// Set [`Item::inputs`] on every drawn Judge step whose inputs the draw
-/// read whole ([`judge_fingerprint`]), and return how many it set. `rows`
-/// are the issue-listing rows, `summaries` the snapshot's per-PR check
-/// summaries (`None` off the worklist), `listing` the cached comment
-/// listing for a row. Every other step keeps `None` and its captain hold
-/// stays time-only. So does a Judge step drawn as an independent second
-/// review (#16709, [`Item::second_review`]): at the head the first Judge
-/// approved, with nothing else moved, its inputs would equal the first
-/// review's, and an input-equal captain hold would suppress the very review
-/// the second-runtime proof waits for. Pure.
+/// read whole ([`judge_fingerprint`]), and return how many it set and why
+/// the rest got none ([`JudgeInputStats`], #16781). `rows` are the
+/// issue-listing rows, `checks` where the CI input comes from (the worklist
+/// summary when the snapshot has one for the PR, else the draw's own CI
+/// read at the head), `listing` the cached comment listing for a row. Every
+/// other step keeps `None` and its captain hold stays time-only. So does a
+/// Judge step drawn as an independent second review (#16709,
+/// [`Item::second_review`]): at the head the first Judge approved, with
+/// nothing else moved, its inputs would equal the first review's, and an
+/// input-equal captain hold would suppress the very review the
+/// second-runtime proof waits for. Pure.
 pub fn fill_judge_inputs(
     items: &mut [Item],
     heads: &HashMap<u32, String>,
     rows: &[RestIssue],
-    summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
-    now: DateTime<Utc>,
+    checks: &JudgeChecks<'_>,
     mut listing: impl FnMut(&RestIssue) -> Option<(Vec<serde_json::Value>, u32)>,
-) -> usize {
-    let Some(summaries) = summaries else { return 0 };
+) -> JudgeInputStats {
     let by_number: HashMap<u32, &RestIssue> = rows
         .iter()
         .filter(|r| r.is_pull_request)
         .map(|r| (r.number, r))
         .collect();
-    let mut set = 0usize;
+    let mut stats = JudgeInputStats::default();
     for item in items.iter_mut() {
-        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
+        if item.step() != Some(Step::Judge) {
             continue;
         }
-        let Some(pr) = item.target() else { continue };
-        let Some(row) = by_number.get(&pr) else {
-            continue;
-        };
-        let summary = summaries.get(&pr).and_then(|e| e.checks.as_ref());
-        if summary.is_none() {
-            continue;
+        let built = (|| {
+            if item.second_review.is_some() {
+                return Err(JudgeInputSkip::SecondReview);
+            }
+            let pr = item.target().ok_or(JudgeInputSkip::NoRow)?;
+            let row = by_number.get(&pr).ok_or(JudgeInputSkip::NoRow)?;
+            let head = heads.get(&pr).map(String::as_str);
+            let summary = checks
+                .summaries
+                .and_then(|s| s.get(&pr))
+                .and_then(|e| e.checks.as_ref());
+            let field = match (summary, checks.ci_facts) {
+                (Some(summary), _) => summary_checks(summary, checks.now),
+                (None, Some(facts)) => match head.filter(|h| !h.is_empty()) {
+                    Some(h) => direct_checks(facts(h), checks.since),
+                    None => Err(JudgeInputSkip::NoHead),
+                },
+                (None, None) if checks.summaries.is_some() => Err(JudgeInputSkip::NoChecks),
+                (None, None) => Err(JudgeInputSkip::BackendDirect),
+            };
+            let cached = listing(row);
+            judge_fingerprint(head, row, field, cached.as_ref().map(|(c, n)| (c.as_slice(), *n)))
+        })();
+        match built {
+            Ok(fp) => {
+                item.inputs = Some(fp);
+                stats.set += 1;
+            }
+            Err(reason) => {
+                item.inputs = None;
+                stats.note_skip(reason);
+            }
         }
-        let cached = listing(row);
-        item.inputs = judge_fingerprint(
-            heads.get(&pr).map(String::as_str),
-            row,
-            summary,
-            cached.as_ref().map(|(c, n)| (c.as_slice(), *n)),
-            now,
-        );
-        set += usize::from(item.inputs.is_some());
     }
-    set
+    stats
 }
 
 /// #16709: a Judge step drawn as an independent second review
@@ -1062,6 +1140,9 @@ pub fn list(
     let Some((gh_bin, root_dir, slug)) = target else {
         return Ok(None);
     };
+    // #16781: a CI read at a Judge head before this instant is an earlier
+    // pass's, never this draw's input.
+    let gather_start = Instant::now();
     // The tick's one snapshot is the only place the items come from (#12306).
     // #12310: the open-PR listing is discovery.
     let repo_snapshot = {
@@ -1307,13 +1388,25 @@ pub fn list(
         log::debug!("work_finder: {slug}: {at_head} held PR(s) unchanged since their hold");
     }
     // #16722: what each drawn Judge step's PR looks like, from the reads
-    // above (no read of its own), for the captain to compare.
-    let fingerprinted =
-        fill_judge_inputs(&mut items, &heads, &rows, summaries.as_ref(), Utc::now(), |row| {
-            backstop_listing_cached(&slug, row.number, &row.updated_at)
-        });
-    if fingerprinted > 0 {
-        log::debug!("work_finder: {slug}: {fingerprinted} Judge step(s) carry their inputs");
+    // above (no read of its own), for the captain to compare. #16781: off
+    // the worklist the CI input is the Judge CI hold's own read at the head
+    // this pass (the per-head cache, never a new read).
+    let ci_facts = |sha: &str| crate::pr_planning::ci_gate_cached_facts(&root_dir, sha);
+    let judge_inputs = fill_judge_inputs(
+        &mut items,
+        &heads,
+        &rows,
+        &JudgeChecks {
+            summaries: summaries.as_ref(),
+            ci_facts: Some(&ci_facts),
+            since: gather_start,
+            now: Utc::now(),
+        },
+        |row| backstop_listing_cached(&slug, row.number, &row.updated_at),
+    );
+    snapshot.note_judge_inputs(&judge_inputs);
+    if judge_inputs.set > 0 {
+        log::debug!("work_finder: {slug}: {} Judge step(s) carry their inputs", judge_inputs.set);
     }
     let promote: Vec<u32> = items
         .iter()
