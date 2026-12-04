@@ -1949,12 +1949,22 @@ _wt_lock_has_live_writer() {
 # the checkout handed over is usable (`git add` works), keep a live writer's
 # lock, and refuse -- actionably -- when the lock cannot safely be cleared.
 _wt_reuse_recover_locks() {
-    local _admin _lock _present=false
+    local _admin _common _lock _present=false
     _admin="$(git -C "$WORKTREE_PATH" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
     for _lock in index.lock HEAD.lock gitdir.lock; do
         [[ ! -e "$_admin/$_lock" ]] || _present=true
     done
     [[ "$_present" == "true" ]] || return 0
+    # worktree-cleanup takes a numeric issue and addresses its unsuffixed
+    # admin directory. Git adds a suffix when another checkout has the same
+    # basename, and the daemon drops leading zeros from the issue number.
+    # Delegate only when both names identify the same directory.
+    if [[ "$ISSUE_NUMBER" == 0?* ]] || ! _common="$(git rev-parse --git-common-dir)" ||
+        [[ ! "$_admin" -ef "$_common/worktrees/issue-$ISSUE_NUMBER" ]]; then
+        _wt_reuse_refusal WORKTREE_LOCK_UNRECOVERED \
+            "Builder reuse refused: issue-number cleanup cannot safely target the locks in $_admin." \
+            "Check for active Git commands in $WORKTREE_PATH before clearing any abandoned lock in $_admin, then retry."
+    fi
     if _wt_lock_has_live_writer "$_admin"; then
         _wt_reuse_refusal WORKTREE_LOCK_HELD \
             "Builder reuse refused: a git lock in $_admin may belong to a live writer (or liveness could not be checked); it was left in place." \

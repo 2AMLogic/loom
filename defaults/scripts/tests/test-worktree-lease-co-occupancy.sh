@@ -21,6 +21,9 @@
 #   6. Two fresh leases but NO uncommitted changes: not consulted, proceeds.
 #   7. A refused strict Builder leaves the owner's in-progress commit usable.
 #   8. Strict fresh creation still recovers an interrupted add.
+#   9. Owned reuse recovers an abandoned lock when liveness can be checked.
+#  10. Owned reuse preserves a live commit through a symlinked root.
+#  11. Same-basename worktrees keep their locks on refused recovery.
 #
 # Needs a BUILT loom-daemon (wired in the "Native Port Suites" CI job, which
 # downloads the shared build first); FAILS rather than skips without one.
@@ -232,13 +235,23 @@ for mode in ordinary sparse full; do
     touch "$lock"
     case "$mode" in sparse) margs=(--sparse docs) ;; full) margs=(--full) ;; *) margs=() ;; esac
     echo "$mode" > "$wt/lock-$mode.txt"
-    if ./.loom/scripts/worktree.sh 404 --require-ownership ${margs[@]+"${margs[@]}"} >"$TMP/out9" 2>&1 \
-        && [[ ! -e "$lock" ]] && git -C "$wt" add "lock-$mode.txt"; then
+    rc=0
+    ./.loom/scripts/worktree.sh --json 404 --require-ownership ${margs[@]+"${margs[@]}"} \
+        >"$TMP/out9" 2>"$TMP/err9" || rc=$?
+    if [[ ! -d /proc/self/fd ]]; then
+        if [[ "$rc" == 1 && -f "$lock" ]] \
+            && jq -e '.success == false and .error == "WORKTREE_LOCK_HELD"' "$TMP/out9" >/dev/null \
+            && grep -q 'Let the running git command finish and retry' "$TMP/err9"; then
+            pass "$mode reuse preserved the lock and explained how to retry without /proc"
+        else
+            fail "$mode reuse failed to protect the lock without /proc (rc=$rc): $(cat "$TMP/out9" "$TMP/err9")"
+        fi
+    elif [[ "$rc" == 0 && ! -e "$lock" ]] && git -C "$wt" add "lock-$mode.txt"; then
         pass "$mode reuse cleared the abandoned lock; git add works"
     else
-        fail "$mode reuse left the owner without a usable index: $(cat "$TMP/out9")"
-        rm -f -- "$lock"
+        fail "$mode reuse left the owner without a usable index (rc=$rc): $(cat "$TMP/out9" "$TMP/err9")"
     fi
+    rm -f -- "$lock"
 done
 # A live writer: a process holding the lock file open.
 touch "$lock"
@@ -280,6 +293,37 @@ if git -C "$wt" -c core.hooksPath="$TMP/hooks10" commit -qam live \
 else
     fail "symlinked-root reuse removed a live writer's lock: $(cat "$TMP/out10" 2>/dev/null)"
 fi
+
+echo "Test 11: owned reuse preserves both worktrees' locks when their basenames match"
+# Register the sibling first so Git gives the managed checkout a suffixed
+# administrative name. The issue-number cleanup would act on the sibling.
+git worktree add -q --detach "$TMP/sibling/issue-406" main
+./.loom/scripts/worktree.sh 406 >/dev/null 2>&1
+wt=.loom/worktrees/issue-406
+sibling_admin="$(git -C "$TMP/sibling/issue-406" rev-parse --absolute-git-dir)"
+target_admin="$(git -C "$wt" rev-parse --absolute-git-dir)"
+[[ "$sibling_admin" -ef .git/worktrees/issue-406 && ! "$target_admin" -ef "$sibling_admin" ]]
+for mode in ordinary sparse full; do
+    for lock in index.lock HEAD.lock gitdir.lock; do
+        echo sibling > "$sibling_admin/$lock"
+        echo target > "$target_admin/$lock"
+    done
+    case "$mode" in sparse) margs=(--sparse docs) ;; full) margs=(--full) ;; *) margs=() ;; esac
+    rc=0
+    ./.loom/scripts/worktree.sh --json 406 --require-ownership ${margs[@]+"${margs[@]}"} \
+        >"$TMP/out11" 2>"$TMP/err11" || rc=$?
+    intact=true
+    for lock in index.lock HEAD.lock gitdir.lock; do
+        grep -qx sibling "$sibling_admin/$lock" && grep -qx target "$target_admin/$lock" || intact=false
+    done
+    if [[ "$rc" == 1 && "$intact" == true ]] \
+        && jq -e '.success == false and .error == "WORKTREE_LOCK_UNRECOVERED"' "$TMP/out11" >/dev/null \
+        && grep -Fq "$target_admin" "$TMP/err11"; then
+        pass "$mode reuse identified the locked target and preserved both sets of locks"
+    else
+        fail "$mode reuse mishandled locks in same-basename worktrees (rc=$rc): $(cat "$TMP/out11" "$TMP/err11")"
+    fi
+done
 
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
