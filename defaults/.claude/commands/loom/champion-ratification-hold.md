@@ -209,7 +209,7 @@ rt_post_hold() {
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-hold -->
 <!-- champion:hold-state head=$RT_HEAD -->
 <!-- champion:ratification-reviews ${RT_REVIEWS:-unknown} -->
-**Champion: Holding for Ratification — merging ratifies; the reviewer keys approve**
+**Champion: Awaiting ratification**
 
 This PR adds or changes a spec or decision record that declares it is ratified by merging:
 

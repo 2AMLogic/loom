@@ -79,6 +79,18 @@ endpoint = next(
     "",
 )
 path, _, query = endpoint.partition("?")
+# Optional REST responses for read-only scenarios. Match only this repository.
+responses = root / "api-responses"
+if responses.exists() and path.startswith(prefix + "/"):
+    records = json.loads(responses.read_text())
+    resource = path.removeprefix(prefix + "/")
+    if resource in records:
+        assert not any(flag in args for flag in ("-X", "--method", "-f", "-F"))
+        if "Accept: application/vnd.github.raw" in args:
+            print(records[resource])
+            sys.exit(0)
+        reply(records[resource])
+
 paginated_ratification = (root / "paginated-ratification").exists()
 
 

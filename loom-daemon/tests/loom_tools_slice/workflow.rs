@@ -211,22 +211,23 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("PR #170: merge commit unreadable"));
 }
 
+const RATIFICATION: &[&str] = &[
+    "champion-hold",
+    "ratification",
+    "--pr",
+    "12",
+    "--repo",
+    "acme/role-probe",
+];
+
 #[test]
 fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() {
-    const ARGV: &[&str] = &[
-        "champion-hold",
-        "ratification",
-        "--pr",
-        "12",
-        "--repo",
-        "acme/role-probe",
-    ];
     const WALK: &[(&str, &str)] = &[("LOOM_GH_PAGE_WALK", "1")];
     const NOTICE: &str =
         "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->";
     compare(|f, bin| {
         f.set("paginated-ratification", NOTICE);
-        let refresh = f.call(bin, ARGV, WALK);
+        let refresh = f.call(bin, RATIFICATION, WALK);
         assert!(refresh.status.success(), "{refresh:?}");
         let stdout = String::from_utf8_lossy(&refresh.stdout);
         assert!(
@@ -243,9 +244,9 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
             "paginated-ratification",
             &format!("{NOTICE}\n<!-- champion:ratification-reviews {stamp} -->"),
         );
-        let paginated = f.call(bin, ARGV, &[]);
+        let paginated = f.call(bin, RATIFICATION, &[]);
         f.set("calls", "");
-        let walked = f.call(bin, ARGV, WALK);
+        let walked = f.call(bin, RATIFICATION, WALK);
         assert_eq!(walked, paginated);
         assert!(walked.status.success(), "{walked:?}");
         let stdout = String::from_utf8_lossy(&walked.stdout);
@@ -261,7 +262,7 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
             ("fail-comments", "trusted comments"),
         ] {
             f.set(failure, "");
-            let out = f.call(bin, ARGV, WALK);
+            let out = f.call(bin, RATIFICATION, WALK);
             assert_eq!(out.status.code(), Some(3), "{out:?}");
             assert!(out.stdout.is_empty());
             assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{out:?}");
@@ -270,6 +271,67 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
         }
         outputs
     });
+}
+
+#[test]
+fn ratification_reads_authors_only_for_a_pending_doctor_handoff() {
+    use serde_json::json;
+    let f = Forge::new();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let hold =
+        format!("<!-- champion:ratification-hold -->\n<!-- champion:hold-state head={head} -->");
+    let released = format!("<!-- champion:ratification-release-respected -->\n<!-- champion:hold-state head={head} -->");
+    let routed = format!("{released}\n<!-- champion:ratification-doctor head={head} -->");
+    let rejection = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/role-probe#12 sha={head} reviewer=ratification-ee date=2026-12-03T12:00:00Z -->");
+
+    let tick = |declares: bool, history: &[&str], commit_count: u64| {
+        let comments: Vec<_> = history
+            .iter()
+            .enumerate()
+            .map(|(id, body)| {
+                json!({
+                    "id": id + 1, "body": body, "user": {"login": "maintainer"},
+                    "author_association": "OWNER", "created_at": "2026-12-03T12:00:00Z",
+                    "html_url": format!("https://example/pull/12#issuecomment-{}", id + 1),
+                })
+            })
+            .collect();
+        let responses = json!({
+            "pulls/12": {"head": {"sha": head}, "base": {"repo": {"full_name": "acme/role-probe"}},
+                         "user": {"login": "author"}, "commits": commit_count},
+            "pulls/12/files": [{"filename": "spec/workflow.md", "status": "modified"}],
+            "contents/spec/workflow.md": if declares { "Ratified only by the operator." } else { "Draft." },
+            "issues/12/comments": comments,
+            "pulls/12/commits": [{"author": {"login": "author"}}],
+        });
+        f.set("api-responses", &responses.to_string());
+        f.set("calls", "");
+        f.call(DAEMON, RATIFICATION, &[])
+    };
+    let assert_action = |out: &Output, action: &str| {
+        assert!(out.status.success(), "{action}: {out:?}");
+        let line = String::from_utf8_lossy(&out.stdout);
+        assert!(line.contains(&format!(" action={action} ")), "{line}");
+        assert!(line.contains(" ee=request-changes "), "{line}");
+    };
+    let standing = [hold.as_str(), rejection.as_str()];
+    for (declares, history, action) in [
+        (true, &[hold.as_str(), &rejection, "clear the hold"][..], "release"),
+        (true, &[rejection.as_str(), &released], "none"),
+        (true, &[rejection.as_str(), &routed], "routed"),
+        (false, &[rejection.as_str()][..], "none"),
+        (false, standing.as_slice(), "clear"),
+    ] {
+        assert_action(&tick(declares, history, 251), action);
+        assert!(!f.get("calls").contains("/pulls/12/commits"), "{action}");
+    }
+
+    assert_action(&tick(true, &standing, 1), "doctor");
+    assert!(f.get("calls").contains("/pulls/12/commits"));
+    let refused = tick(true, &standing, 251);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("author set could not be read"));
 }
 
 #[test]

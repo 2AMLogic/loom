@@ -135,8 +135,8 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   authors of the issues the body closes or ratifies) or two keys from one
   session (2am#378) withholds the routing (`gate=self-author`,
   `gate=same-session`): the PR stays held for the operator and the notice
-  says why. The author set is read only when the ee key rejected the head;
-  an unreadable one exits 3, so the tick defers and retries — 2am's
+  says why. Champion reads the author set only when it would otherwise hand
+  the PR to Doctor. If that read fails, the verb exits 3 and the tick retries — 2am's
   "refusing to certify non-authorship".
 - **Another hold sharing the label is protected.** A merge-risk or
   critical-file hold on the same PR keeps `loom:blocked`: the comment still

@@ -320,14 +320,26 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let records = trusted_comments(repo, t.pr, root).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     let verdict = scan(&files, &cfg);
-    let cols = key_cols(&pull, &head, t.pr, &records, |status| doctor_gate(&pull, status, t, root));
+    let action_for = |keys| decide(&verdict, &comments, &head, keys);
+    let cols = key_cols(&pull, &head, t.pr, &records, |status| {
+        // Check authors only if this rejection would otherwise route to Doctor.
+        let rejected = Keys {
+            pass: false,
+            request_changes: true,
+        };
+        if action_for(rejected) == Action::Doctor {
+            doctor_gate(&pull, status, t, root)
+        } else {
+            None
+        }
+    });
     let ep = episode(&comments);
     let held = matches!(ep, Episode::Held { .. });
     let retry_pending = matches!(
         ep,
         Episode::Held { head: Some(h), retry_pending: true } if h == head
     );
-    let mut action = decide(&verdict, &comments, &head, cols.keys);
+    let mut action = action_for(cols.keys);
     if action == Action::Stands
         && comments
             .iter()
@@ -448,7 +460,7 @@ fn key_cols(
 /// #16715: the gate on routing this head's ee `request-changes` to Doctor —
 /// the release decision's self-author and same-session checks (2am#388,
 /// 2am#378) over the PR's author set ([`author_set`]), which mirrors 2am's
-/// `resolve_authors`. Read only when the ee key rejected this head. Any
+/// `resolve_authors`. Read only for a pending Doctor handoff. Any
 /// unreadable input exits 3: an author set that cannot be read never routes
 /// a PR (2am's "refusing to certify non-authorship").
 fn doctor_gate(pull: &Value, status: &LaneStatus, t: &TargetArgs, root: &Path) -> Option<Gate> {
