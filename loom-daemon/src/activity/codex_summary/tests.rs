@@ -275,7 +275,7 @@ fn the_capped_reader_refuses_a_file_over_the_ceiling() {
 }
 
 #[test]
-fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+fn ingest_codex_parses_only_appended_records_skips_unchanged_and_resets_on_truncation() {
     let tmp = tempfile::tempdir().unwrap();
     let day = tmp.path().join(".codex/sessions/2026/09/21");
     std::fs::create_dir_all(&day).unwrap();
@@ -311,7 +311,7 @@ fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 1);
-        assert_eq!(guard.bytes_read, initial_len);
+        assert_eq!(guard.bytes_parsed, initial_len);
     }
 
     // 2. Unchanged file: no open.
@@ -320,7 +320,7 @@ fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     assert_eq!(stats2.skipped_unchanged, 1);
     assert_eq!(cache.lock().unwrap().opens, 1);
 
-    // 3. Appended file: only new bytes read, summary matches full parse.
+    // 3. Appended file: only new bytes parsed, summary matches full parse.
     let extra_tool = line(
         "2026-09-21T02:11:00.000Z",
         "response_item",
@@ -350,9 +350,9 @@ fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 2);
         assert_eq!(
-            guard.bytes_read,
+            guard.bytes_parsed,
             initial_len + appended_bytes,
-            "append must read only newly appended bytes"
+            "append must parse only newly appended bytes"
         );
     }
     let mut full_lines = initial_lines;
@@ -407,7 +407,7 @@ fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     ingest_codex_in(&db, &opts, &mut stats4, &cache).unwrap();
     assert_eq!(stats4.session_summaries, 1);
     assert_eq!(cache.lock().unwrap().opens, 3);
-    let envelopes = DurableQueue::open(queue_path, 100).peek_batch(50);
+    let envelopes = DurableQueue::open(queue_path.clone(), 100).peek_batch(50);
     let crate::telemetry::TelemetryRecord::SessionSummary(after_trunc) =
         &envelopes.last().unwrap().record
     else {
@@ -417,4 +417,16 @@ fn ingest_codex_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     assert_eq!(after_trunc.tokens_input, 250);
     assert_eq!(after_trunc.tokens_cache_read, 50);
     assert_eq!(after_trunc.tokens_output, 20);
+
+    // A different session header before the same final records invalidates the fold.
+    let rewritten = truncated_body.replace("sess-trunc", "sess-other") + "{}\n";
+    std::fs::write(&path, rewritten).unwrap();
+    ingest_codex_in(&db, &opts, &mut IngestStats::default(), &cache).unwrap();
+    let envelopes = DurableQueue::open(queue_path, 100).peek_batch(50);
+    let crate::telemetry::TelemetryRecord::SessionSummary(summary) =
+        &envelopes.last().unwrap().record
+    else {
+        panic!("expected rewritten SessionSummary");
+    };
+    assert_eq!(summary.session_id, "sess-other");
 }

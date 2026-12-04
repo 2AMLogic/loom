@@ -491,7 +491,7 @@ pub(super) fn run_role_with_timeout(
                 // this tick once, and share that slice across every post-exit
                 // classifier instead of re-reading the entire append-only log
                 // from byte 0 per check.
-                let tick_log = read_role_log_since(&log_path, &log_cursor);
+                let tick_log = read_role_log_since(&log_path, &log_cursor, &tick_anchor);
                 // Issue #8443: feed this tick's own terminal record back into
                 // account health BEFORE reporting success — mirrors the
                 // sweep reaper calling `apply_provider_health_feedback`
@@ -557,7 +557,7 @@ pub(super) fn run_role_with_timeout(
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`. Read only this tick's
                 // appended slice once (falls back to byte 0 on truncation).
-                let tick_log = read_role_log_since(&log_path, &log_cursor);
+                let tick_log = read_role_log_since(&log_path, &log_cursor, &tick_anchor);
                 let detail = describe_role_failure(&tick_log, &log_path, &tick_anchor);
                 // #16273: a SIGKILL-shaped death reads its scope's memory
                 // facts (the cgroup, else the last sample) before it is

@@ -78,7 +78,8 @@ use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
 use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
-use crate::observability::ops::quota::tail::{BoundaryFingerprint, CursorAction, FileCursor};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
+use sha2::{Digest, Sha256};
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -373,35 +374,37 @@ pub fn extract_usage_snapshot(
     text: &str,
     fallback_observed_at: DateTime<Utc>,
 ) -> Option<UsageSnapshot> {
-    for line in text.lines().rev() {
-        let line = line.trim();
-        if line.is_empty() || !line.contains("rate_limits") {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(limits) = find_rate_limits(&value) else {
-            continue;
-        };
-        let observed_at = line_timestamp(&value).unwrap_or(fallback_observed_at);
-        let primary = limits
-            .get("primary")
-            .and_then(|w| parse_window(w, observed_at));
-        let secondary = limits
-            .get("secondary")
-            .and_then(|w| parse_window(w, observed_at));
-        if primary.is_none() && secondary.is_none() {
-            continue;
-        }
-        let (primary, secondary) = slot_by_duration(primary, secondary);
-        return Some(UsageSnapshot {
+    text.lines()
+        .rev()
+        .find_map(|line| snapshot_line(line, fallback_observed_at).map(|(s, _)| s))
+}
+
+fn snapshot_line(line: &str, fallback_observed_at: DateTime<Utc>) -> Option<(UsageSnapshot, bool)> {
+    if !line.contains("rate_limits") {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let limits = find_rate_limits(&value)?;
+    let timestamp = line_timestamp(&value);
+    let observed_at = timestamp.unwrap_or(fallback_observed_at);
+    let primary = limits
+        .get("primary")
+        .and_then(|w| parse_window(w, observed_at));
+    let secondary = limits
+        .get("secondary")
+        .and_then(|w| parse_window(w, observed_at));
+    if primary.is_none() && secondary.is_none() {
+        return None;
+    }
+    let (primary, secondary) = slot_by_duration(primary, secondary);
+    Some((
+        UsageSnapshot {
             observed_at,
             primary,
             secondary,
-        });
-    }
-    None
+        },
+        timestamp.is_none(),
+    ))
 }
 
 /// Every `rollout-*.jsonl` under `<profile>/sessions/`, newest first, as
@@ -467,10 +470,14 @@ fn system_time_to_utc(at: std::time::SystemTime) -> DateTime<Utc> {
 /// Upper bound on cached rollout snapshot cursors kept in memory.
 const MAX_CACHED_SNAPSHOTS: usize = 4_096;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct CachedSnapshot {
     cursor: FileCursor,
-    boundary: BoundaryFingerprint,
+    // From the delimiter before the winning record (or the window start if
+    // none) to EOF. Changes before a surviving winner cannot supersede it.
+    range: RangeDigest,
+    ends_with_newline: bool,
+    fallback_mtime: Option<DateTime<Utc>>,
     snapshot: Option<UsageSnapshot>,
 }
 
@@ -508,8 +515,9 @@ fn snapshot_cache() -> &'static Mutex<SnapshotCursorCache> {
     SNAPSHOT_CACHE.get_or_init(|| Mutex::new(SnapshotCursorCache::default()))
 }
 
-/// Read at most one tail window. Only carry the cached reading forward if the
-/// opened file still matches both the cursor metadata and its saved boundary.
+/// Read the suffix first. A new winning record supersedes the entire cache.
+/// Otherwise verify the bytes that could affect the old winner, or take a
+/// fresh bounded tail when that winner expired, moved or changed.
 fn read_snapshot_range(
     path: &Path,
     previous: Option<&CachedSnapshot>,
@@ -519,44 +527,87 @@ fn read_snapshot_range(
 
     let mut file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    let mut next = previous.cloned().unwrap_or_default();
-    if !matches!(next.cursor.classify(&meta), CursorAction::Append(_))
-        || !next
-            .boundary
-            .verify_before_offset(&mut file, next.cursor.offset)
-            .ok()?
-    {
-        next = CachedSnapshot::default();
-    }
-
-    let start = next
-        .cursor
-        .offset
-        .max(meta.len().saturating_sub(MAX_TAIL_BYTES));
-    let skipped_prefix = start > next.cursor.offset;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0; usize::try_from(meta.len() - start).ok()?];
-    file.read_exact(&mut buf).ok()?;
-    if let Some(last_newline) = buf.iter().rposition(|&b| b == b'\n') {
-        if skipped_prefix {
-            next.boundary = BoundaryFingerprint::default();
+    let mtime = meta.modified().map(system_time_to_utc).unwrap_or(mtime);
+    let end = meta.len();
+    let window = end.saturating_sub(MAX_TAIL_BYTES);
+    let prior = previous.filter(|p| {
+        p.ends_with_newline
+            && matches!(p.cursor.classify(&meta), CursorAction::Append(offset) if offset > window)
+    });
+    let mut start = prior.map_or(window, |p| p.cursor.offset);
+    let mut parsed = 0;
+    loop {
+        // Include the delimiter at the old EOF. It may have been rewritten
+        // into the middle of a line. At the tail-window cut the cold reader
+        // always skips the first (possibly partial) line.
+        let base = if start > window { start - 1 } else { start };
+        file.seek(SeekFrom::Start(base)).ok()?;
+        let mut bytes = vec![0; usize::try_from(end - base).ok()?];
+        file.read_exact(&mut bytes).ok()?;
+        let skip = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |n| n + 1)
+        };
+        parsed += bytes.len() - skip;
+        let mut pos = bytes.len();
+        let winner = bytes[skip..].rsplit(|b| *b == b'\n').find_map(|line| {
+            pos -= line.len();
+            let at = pos;
+            pos = pos.saturating_sub(1);
+            let (reading, fallback) = snapshot_line(&String::from_utf8_lossy(line), mtime)?;
+            Some((at, reading, fallback))
+        });
+        let cursor = FileCursor::from_meta(end, &meta);
+        let ends_with_newline = bytes.last() == Some(&b'\n');
+        if let Some((at, reading, fallback)) = winner {
+            let from = at.saturating_sub(1);
+            return Some((
+                CachedSnapshot {
+                    cursor,
+                    ends_with_newline,
+                    range: RangeDigest::new(
+                        base + from as u64,
+                        Sha256::new_with_prefix(&bytes[from..]),
+                    ),
+                    fallback_mtime: fallback.then_some(mtime),
+                    snapshot: Some(reading),
+                },
+                parsed,
+            ));
         }
-        let consumed = &buf[..=last_newline];
-        next.boundary.push(consumed);
-        next.cursor.offset = start + consumed.len() as u64;
+        if start == window {
+            return Some((
+                CachedSnapshot {
+                    cursor,
+                    ends_with_newline,
+                    range: RangeDigest::new(window, Sha256::new_with_prefix(&bytes)),
+                    fallback_mtime: None,
+                    snapshot: None,
+                },
+                parsed,
+            ));
+        }
+        let prior = prior?;
+        if prior.range.start >= window && prior.fallback_mtime.is_none_or(|time| time == mtime) {
+            if let Some(mut hash) = prior.range.verify(&mut file, start).ok()? {
+                hash.update(&bytes[1..]);
+                return Some((
+                    CachedSnapshot {
+                        cursor,
+                        ends_with_newline,
+                        range: RangeDigest::new(prior.range.start, hash),
+                        ..prior.clone()
+                    },
+                    parsed,
+                ));
+            }
+        }
+        start = window;
     }
-    next.cursor.update_meta(&meta);
-
-    let raw = String::from_utf8_lossy(&buf);
-    let text = if skipped_prefix {
-        raw.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        &raw
-    };
-    if let Some(snapshot) = extract_usage_snapshot(text, mtime) {
-        next.snapshot = Some(snapshot);
-    }
-    Some((next, buf.len()))
 }
 
 /// Unchanged files need only a stat. Appends are parsed from the saved line

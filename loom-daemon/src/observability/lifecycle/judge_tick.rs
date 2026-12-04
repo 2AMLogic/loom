@@ -8,13 +8,14 @@
 //! tail of the role's own log. No forge call, no label read.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::super::pick_journal::{self, JournalEntry};
-use crate::observability::ops::quota::tail::{CursorAction, FileCursor};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
 use crate::telemetry::JudgeVerdictRecord;
+use sha2::{Digest, Sha256};
 
 /// `loom.found_work`.
 pub const FOUND_WORK: &str = "loom.found_work";
@@ -171,10 +172,11 @@ impl JudgeLogState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CachedJudgeLog {
     cursor: FileCursor,
     state: JudgeLogState,
+    range: RangeDigest,
     trailing: Option<(u64, String)>,
 }
 
@@ -196,7 +198,7 @@ struct JudgeLogCursorCache {
     #[cfg(test)]
     opens: u64,
     #[cfg(test)]
-    bytes_read: u64,
+    bytes_parsed: u64,
 }
 
 static JUDGE_LOG_CACHE: OnceLock<Mutex<JudgeLogCursorCache>> = OnceLock::new();
@@ -205,55 +207,67 @@ fn judge_log_cache() -> &'static Mutex<JudgeLogCursorCache> {
     JUDGE_LOG_CACHE.get_or_init(|| Mutex::new(JudgeLogCursorCache::default()))
 }
 
-struct JudgeLogChunk {
-    lines: Vec<(u64, String)>,
-    trailing: Option<(u64, String)>,
-    next_offset: u64,
-    post_meta: Option<std::fs::Metadata>,
-    bytes_read: u64,
-}
-
-fn read_judge_log_from(path: &Path, offset: u64) -> Option<JudgeLogChunk> {
+fn read_judge_log(path: &Path, prior: Option<&CachedJudgeLog>) -> Option<(CachedJudgeLog, u64)> {
     let mut file = std::fs::File::open(path).ok()?;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut position = 0;
+    let mut start = 0;
+    let mut hash = Sha256::new();
+    let mut state = JudgeLogState::default();
+    if let Some(old) = prior {
+        if let CursorAction::Append(offset) = old.cursor.classify(&meta) {
+            if let Some(verified) = old.range.verify(&mut file, offset).ok()? {
+                start = old.range.start;
+                position = offset;
+                hash = verified;
+                state = old.state.clone();
+            }
+        }
     }
-    let mut reader = BufReader::new(file);
-    let mut lines = Vec::new();
-    let mut trailing = None;
-    let mut position = offset;
-    let mut bytes_read = 0u64;
+    if position == 0 {
+        file.rewind().ok()?;
+    }
+    let length = meta.len() - position;
+    let mut reader = BufReader::new(file.take(length));
     let mut buf = Vec::new();
+    let mut trailing = None;
+    let mut parsed = 0;
     loop {
         buf.clear();
-        let line_offset = position;
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
         if n == 0 {
             break;
         }
-        bytes_read += n as u64;
-        let ends_with_newline = buf.last() == Some(&b'\n');
-        let line = String::from_utf8_lossy(&buf)
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_string();
-        if ends_with_newline {
-            position += n as u64;
-            lines.push((line_offset, line));
-        } else {
-            trailing = Some((line_offset, line));
+        parsed += n as u64;
+        let line = String::from_utf8_lossy(&buf);
+        if buf.last() != Some(&b'\n') {
+            trailing = Some((position, line.into_owned()));
             break;
         }
+        state.fold_line(position, line.trim_end_matches(['\r', '\n']));
+        if state.marker_offset == Some(position) {
+            // The latest runtime marker supersedes every earlier tick.
+            start = position.saturating_sub(1);
+            hash = Sha256::new();
+            if start < position {
+                hash.update(b"\n");
+            }
+        }
+        hash.update(&buf);
+        position += n as u64;
     }
-    let post_meta = reader.into_inner().metadata().ok();
-    Some(JudgeLogChunk {
-        lines,
-        trailing,
-        next_offset: position,
-        post_meta,
-        bytes_read,
-    })
+    if parsed != length {
+        return None;
+    }
+    Some((
+        CachedJudgeLog {
+            cursor: FileCursor::from_meta(position, &meta),
+            state,
+            trailing,
+            range: RangeDigest::new(start, hash),
+        },
+        parsed,
+    ))
 }
 
 fn session_reason_for_log_in(
@@ -262,56 +276,32 @@ fn session_reason_for_log_in(
 ) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let (offset, is_reset) = {
+    let prior = {
         let cache = cache_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.entries.get(&key) {
-            Some(entry) => match entry.cursor.classify(&meta) {
-                CursorAction::Unchanged => return entry.effective_reason(),
-                CursorAction::Append(offset) => (offset, false),
-                CursorAction::Reset => (0, true),
-            },
-            None => (0, true),
+        let entry = cache.entries.get(&key);
+        if let Some(old) = entry {
+            if old.cursor.classify(&meta) == CursorAction::Unchanged {
+                return old.effective_reason();
+            }
         }
+        entry.cloned()
     };
-
-    let Some(chunk) = read_judge_log_from(path, offset) else {
-        if is_reset {
-            let mut cache = cache_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.entries.remove(&key);
-        }
-        return None;
-    };
-    let final_meta = chunk.post_meta.as_ref().unwrap_or(&meta);
-
+    let (entry, _parsed) = read_judge_log(path, prior.as_ref())?;
+    let reason = entry.effective_reason();
     let mut cache = cache_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(test)]
     {
         cache.opens += 1;
-        cache.bytes_read += chunk.bytes_read;
+        cache.bytes_parsed += _parsed;
     }
-    #[cfg(not(test))]
-    let _ = chunk.bytes_read;
-
-    if is_reset {
-        let mut state = JudgeLogState::default();
-        for (line_offset, line) in &chunk.lines {
-            state.fold_line(*line_offset, line);
-        }
-        let entry = CachedJudgeLog {
-            cursor: FileCursor::from_meta(chunk.next_offset, final_meta),
-            state,
-            trailing: chunk.trailing,
-        };
-        let reason = entry.effective_reason();
+    if cache.entries.get(&key).map(|p| p.cursor) == prior.as_ref().map(|p| p.cursor) {
         cache.entries.insert(key, entry);
         if cache.entries.len() > MAX_CACHED_JUDGE_LOGS {
-            let mut by_age: Vec<(Option<std::time::SystemTime>, PathBuf)> = cache
+            let mut by_age: Vec<_> = cache
                 .entries
                 .iter()
                 .map(|(k, v)| (v.cursor.mtime, k.clone()))
@@ -322,46 +312,7 @@ fn session_reason_for_log_in(
                 cache.entries.remove(&old_key);
             }
         }
-        return reason;
     }
-
-    let new_id = FileCursor::from_meta(0, final_meta).identity;
-    if let Some(entry) = cache.entries.get_mut(&key) {
-        if entry.cursor.offset == offset
-            && (entry.cursor.identity.is_none() || entry.cursor.identity == new_id)
-        {
-            for (line_offset, line) in &chunk.lines {
-                entry.state.fold_line(*line_offset, line);
-            }
-            entry.cursor.offset = chunk.next_offset;
-            entry.cursor.update_meta(final_meta);
-            entry.trailing = chunk.trailing;
-        }
-        return entry.effective_reason();
-    }
-
-    drop(cache);
-    let full = read_judge_log_from(path, 0)?;
-    let full_meta = full.post_meta.as_ref().unwrap_or(&meta);
-    let mut state = JudgeLogState::default();
-    for (line_offset, line) in &full.lines {
-        state.fold_line(*line_offset, line);
-    }
-    let entry = CachedJudgeLog {
-        cursor: FileCursor::from_meta(full.next_offset, full_meta),
-        state,
-        trailing: full.trailing,
-    };
-    let reason = entry.effective_reason();
-    let mut cache = cache_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(test)]
-    {
-        cache.opens += 1;
-        cache.bytes_read += full.bytes_read;
-    }
-    cache.entries.insert(key, entry);
     reason
 }
 

@@ -1432,7 +1432,7 @@ fn a_partial_byte_read_refuses_to_print_partial_tokens() {
 }
 
 #[test]
-fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+fn cursor_cache_parses_only_appended_records_skips_unchanged_and_resets_on_truncation() {
     use std::io::Write as _;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1464,7 +1464,7 @@ fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 1);
-        assert_eq!(guard.bytes_read, initial_len);
+        assert_eq!(guard.bytes_parsed, initial_len);
     }
 
     // 2. Unchanged file: never opened (verified both by open count and chmod 000).
@@ -1485,7 +1485,7 @@ fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
-    // 3. Appended file: only newly appended bytes are read, matching a full parse.
+    // 3. Appended file: only newly appended bytes are parsed, matching a full parse.
     let extra_line = token_count(1200, 200, 90, 0);
     let appended_bytes = (extra_line.len() + 1) as u64;
     {
@@ -1507,9 +1507,9 @@ fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 2);
         assert_eq!(
-            guard.bytes_read,
+            guard.bytes_parsed,
             initial_len + appended_bytes,
-            "append must read only new bytes"
+            "append must parse only new bytes"
         );
     }
 
@@ -1528,4 +1528,62 @@ fn cursor_cache_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncati
     assert_eq!(after_truncate[0].input, 150);
     assert_eq!(after_truncate[0].output, 15);
     assert_eq!(cache.lock().unwrap().opens, 3);
+
+    let rewritten = shorter_text.replace("gpt-5.6-sol", "gpt-5.6-new") + "{}\n";
+    std::fs::write(&file, rewritten).unwrap();
+    let rows = read_cached_rollout_in(&cache, &home, &file)
+        .unwrap()
+        .select(&filter, None)
+        .rows;
+    assert_eq!(rows[0].model, "gpt-5.6-new");
+}
+
+#[serial_test::serial(codex_home_env)]
+#[test]
+fn completing_a_split_utf8_character_restores_id_lookup() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let id = ["utf8-session".to_string()];
+    let lines = rollout("/w", "2026-09-21T02:06:31Z", &id[0], "gpt-5", &[(7, 0, 2, 0)]);
+    let home = seed_codex_home(tmp.path(), &[("2026/09/20", "rollout-utf8.jsonl", lines)]);
+    let path = home.join("sessions/2026/09/20/rollout-utf8.jsonl");
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(b"{\"text\":\"\xc3").unwrap();
+    let window = (instant("2026-09-21T01:00:00Z"), instant("2026-09-21T03:00:00Z"));
+    with_codex_home(&home, || {
+        assert_eq!(lookup_ids(&id, window, None), IdLookup::NoStore);
+        f.write_all(b"\xa9\"}\n").unwrap();
+        let IdLookup::Found(rows) = lookup_ids(&id, window, None) else {
+            panic!("completed rollout must be readable");
+        };
+        assert_eq!((rows[0].input, rows[0].output), (7, 2));
+    });
+}
+
+#[test]
+fn append_after_descriptor_stat_is_left_for_the_next_read() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("rollout.jsonl");
+    std::fs::write(&file, b"{}\n").unwrap();
+    let fd = File::open(&file).unwrap();
+    let captured = fd.metadata().unwrap();
+    let last = token_count(42, 0, 5, 0);
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap(),
+        "{last}"
+    )
+    .unwrap();
+    let first = read_open_rollout(fd, captured, 0, None, u64::MAX).unwrap();
+    assert_eq!(first.lines, ["{}"]);
+    let fd = File::open(file).unwrap();
+    let now = fd.metadata().unwrap();
+    let CursorAction::Append(offset) = first.cursor.classify(&now) else {
+        panic!("the final record was marked read");
+    };
+    let second = read_open_rollout(fd, now, offset, Some(first.prefix), u64::MAX).unwrap();
+    assert_eq!(second.lines, [last]);
 }

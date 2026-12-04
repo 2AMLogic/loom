@@ -114,13 +114,14 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
     let meta1 = std::fs::metadata(&path).unwrap();
     let cursor = FileCursor::from_meta(meta1.len(), &meta1);
 
+    let anchor = "2026-12-03T01:00:00Z";
     // 1. Unchanged file: returns empty without opening (chmod 000 proves no open).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
-    assert_eq!(read_role_log_since(&path, &cursor), "");
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), "");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -129,7 +130,6 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
 
     // 2. Appended tick: reads only the newly appended bytes, and parsing
     // `role_log_section` yields the identical body as a full-file read.
-    let anchor = "2026-12-03T01:00:00Z";
     let new_tick = format!(
         "\n==== loom-daemon role_runner: {anchor} role=ratification-market model=x ====\n\
          # AUTH_PREFLIGHT_FAILED\nfinished\n"
@@ -141,7 +141,7 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
             .unwrap();
         f.write_all(new_tick.as_bytes()).unwrap();
     }
-    let slice = read_role_log_since(&path, &cursor);
+    let slice = read_role_log_since(&path, &cursor, anchor);
     assert_eq!(slice, new_tick, "must read only the newly appended bytes");
     let full = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
@@ -162,7 +162,11 @@ fn read_role_log_since_reads_only_appended_bytes_skips_unchanged_and_resets_on_t
     );
     assert!((rotated.len() as u64) < cursor.size);
     std::fs::write(&path, &rotated).unwrap();
-    assert_eq!(read_role_log_since(&path, &cursor), rotated);
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), rotated);
+
+    let regrown = format!("{rotated}{}\n", "padding".repeat(old_tick.len()));
+    std::fs::write(&path, &regrown).unwrap();
+    assert_eq!(read_role_log_since(&path, &cursor, anchor), regrown);
 }
 
 // `find_failure_sentinel` / `describe_role_failure` (#6757 AC1/AC2, #8123)

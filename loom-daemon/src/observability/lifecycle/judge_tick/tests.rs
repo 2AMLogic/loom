@@ -115,7 +115,7 @@ fn observe_reads_the_live_journal_without_consuming_it() {
 }
 
 #[test]
-fn judge_log_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+fn judge_log_cursor_parses_only_appended_records_skips_unchanged_and_resets_on_truncation() {
     use std::io::Write as _;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -133,7 +133,7 @@ fn judge_log_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trun
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 1);
-        assert_eq!(guard.bytes_read, first_len);
+        assert_eq!(guard.bytes_parsed, first_len);
     }
 
     // 2. Unchanged file: never opened (chmod 000 + open count check).
@@ -160,10 +160,10 @@ fn judge_log_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trun
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 2);
-        assert_eq!(guard.bytes_read, first_len + second.len() as u64);
+        assert_eq!(guard.bytes_parsed, first_len + second.len() as u64);
     }
 
-    // 3b. Appended outcome line reads only new bytes and matches full parse.
+    // 3b. Appended outcome line parses only new bytes and matches full parse.
     let third = "LOOM_STEP_OUTCOME role=judge target=2 class=noop reason=already_judged\n";
     {
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
@@ -176,7 +176,7 @@ fn judge_log_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trun
     {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.opens, 3);
-        assert_eq!(guard.bytes_read, first_len + second.len() as u64 + third.len() as u64);
+        assert_eq!(guard.bytes_parsed, first_len + second.len() as u64 + third.len() as u64);
     }
 
     // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
@@ -189,4 +189,24 @@ fn judge_log_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_trun
     assert_eq!(got_trunc, session_reason(&rotated));
     assert_eq!(got_trunc.as_deref(), Some("rotated"));
     assert_eq!(cache.lock().unwrap().opens, 4);
+}
+
+#[test]
+fn regrown_judge_log_uses_current_outcome_before_unchanged_padding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("role-judge.log");
+    let cache = Mutex::new(JudgeLogCursorCache::default());
+    let marker = crate::launch_record::RUNTIME_RESOLVED_MARKER;
+    let body = |reason| {
+        format!(
+            "{marker}codex\nLOOM_STEP_OUTCOME role=judge reason={reason}\n{}\n",
+            "p".repeat(100)
+        )
+    };
+    std::fs::write(&path, body("old")).unwrap();
+    assert_eq!(session_reason_for_log_in(&cache, &path).as_deref(), Some("old"));
+    let rewritten = body("new") + "done\n";
+    std::fs::write(&path, &rewritten).unwrap();
+    assert_eq!(session_reason_for_log_in(&cache, &path), session_reason(&rewritten));
+    assert_eq!(session_reason_for_log_in(&cache, &path).as_deref(), Some("new"));
 }

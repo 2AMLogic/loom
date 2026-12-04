@@ -25,84 +25,46 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 /// Longest line decoded. A usage record is small; a transcript line holding a
 /// huge tool result is not usage and is skipped rather than buffered.
 pub const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Rolling 64-byte fingerprint of the bytes immediately preceding a
-/// [`FileCursor`]'s `offset`.
-///
-/// On an [`CursorAction::Append`] read, verifying these bytes immediately
-/// before `offset` catches an in-place `O_TRUNC` + longer-write rewrite (same
-/// inode, `new_len > old_len`) inside the already-open file descriptor.
+/// Digest of the bytes on which a cached result depends. A longer file with
+/// the same inode may have been rewritten anywhere before the resume offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundaryFingerprint {
-    bytes: [u8; 64],
-    len: u8,
+pub(crate) struct RangeDigest {
+    pub(crate) start: u64,
+    digest: [u8; 32],
 }
 
-impl Default for BoundaryFingerprint {
-    fn default() -> Self {
+impl RangeDigest {
+    pub(crate) fn new(start: u64, hash: Sha256) -> Self {
         Self {
-            bytes: [0; 64],
-            len: 0,
-        }
-    }
-}
-
-impl BoundaryFingerprint {
-    /// Update the rolling tail with newly consumed bytes.
-    pub fn push(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        if data.len() >= self.bytes.len() {
-            let start = data.len() - self.bytes.len();
-            self.bytes.copy_from_slice(&data[start..]);
-            self.len = self.bytes.len() as u8;
-            return;
-        }
-        let cur = usize::from(self.len);
-        let total = cur + data.len();
-        if total <= self.bytes.len() {
-            self.bytes[cur..total].copy_from_slice(data);
-            self.len = total as u8;
-        } else {
-            let drop = total - self.bytes.len();
-            self.bytes.copy_within(drop..cur, 0);
-            let kept = cur - drop;
-            self.bytes[kept..kept + data.len()].copy_from_slice(data);
-            self.len = self.bytes.len() as u8;
+            start,
+            digest: hash.finalize().into(),
         }
     }
 
-    /// Whether this fingerprint holds any bytes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Verify that the bytes immediately before `offset` in `file` match this
-    /// fingerprint, leaving `file` positioned at `offset` on success.
-    pub fn verify_before_offset(&self, file: &mut File, offset: u64) -> std::io::Result<bool> {
-        let len = usize::from(self.len);
-        if len == 0 {
-            if offset > 0 {
-                file.seek(SeekFrom::Start(offset))?;
-            }
-            return Ok(true);
-        }
-        let Some(start) = offset.checked_sub(len as u64) else {
-            return Ok(false);
+    /// Verify the saved range against the open descriptor. On success the
+    /// descriptor is positioned at `end` and the hash can absorb a suffix.
+    pub(crate) fn verify(&self, file: &mut File, end: u64) -> std::io::Result<Option<Sha256>> {
+        let Some(len) = end.checked_sub(self.start) else {
+            return Ok(None);
         };
-        file.seek(SeekFrom::Start(start))?;
-        let mut actual = [0u8; 64];
-        match file.read_exact(&mut actual[..len]) {
-            Ok(()) => Ok(actual[..len] == self.bytes[..len]),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(e) => Err(e),
+        file.seek(SeekFrom::Start(self.start))?;
+        let mut range = file.take(len);
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16 * 1024];
+        while range.limit() > 0 {
+            let n = range.read(&mut buf)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            hash.update(&buf[..n]);
         }
+        Ok((Self::new(self.start, hash.clone()) == *self).then_some(hash))
     }
 }
 

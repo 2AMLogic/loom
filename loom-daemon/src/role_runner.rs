@@ -1143,6 +1143,7 @@ pub(crate) fn terminate_timed_out(
 fn read_role_log_since(
     path: &Path,
     cursor: &crate::observability::ops::quota::tail::FileCursor,
+    tick_anchor: &str,
 ) -> String {
     use crate::observability::ops::quota::tail::CursorAction;
     use std::io::{Read, Seek, SeekFrom};
@@ -1150,16 +1151,31 @@ fn read_role_log_since(
     let Ok(meta) = std::fs::metadata(path) else {
         return String::new();
     };
-    let start = match cursor.classify(&meta) {
-        CursorAction::Unchanged => return String::new(),
-        CursorAction::Append(offset) => offset,
-        CursorAction::Reset => 0,
-    };
+    if cursor.classify(&meta) == CursorAction::Unchanged {
+        return String::new();
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
-    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+    let Ok(meta) = file.metadata() else {
         return String::new();
+    };
+    if let CursorAction::Append(offset) = cursor.classify(&meta) {
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        let section = String::from_utf8_lossy(&buf);
+        if model_resolution::role_log_section(&section, tick_anchor).is_some() {
+            return section.into_owned();
+        }
+        // Truncation and regrowth may put this tick's header before the old EOF.
+        if file.rewind().is_err() {
+            return String::new();
+        }
     }
     let mut buf = Vec::new();
     if file.read_to_end(&mut buf).is_err() {

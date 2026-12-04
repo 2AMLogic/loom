@@ -145,14 +145,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 
-use crate::observability::ops::quota::tail::{BoundaryFingerprint, CursorAction, FileCursor};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
+use sha2::{Digest, Sha256};
 
 /// The `speed`/`service_tier` bucket every Codex row is grouped under — see
 /// the module doc's "Mapping" section for why.
@@ -523,33 +524,16 @@ impl Counters {
     }
 }
 
-/// Incremental chunk returned by [`RolloutPath::read_capped_from`].
-pub(crate) struct RolloutChunk {
-    /// Complete `\n`-terminated lines read starting from the caller's offset.
+/// A bounded read of one open rollout. The cursor describes the descriptor
+/// as it was when opened, even if a writer appended during the read.
+pub(crate) struct RolloutRead {
     pub(crate) lines: Vec<String>,
-    /// Trailing unterminated final line (if the file did not end in `\n`).
     pub(crate) trailing: Option<String>,
-    /// Byte offset just past the last complete `\n`-terminated line.
-    pub(crate) next_offset: u64,
-    /// Rolling 64-byte fingerprint ending at `next_offset`.
-    pub(crate) tail: BoundaryFingerprint,
-    /// `true` when the read started from byte 0 (either requested or because
-    /// the boundary fingerprint detected an in-place rewrite).
+    pub(crate) cursor: FileCursor,
+    pub(crate) prefix: RangeDigest,
     pub(crate) was_reset: bool,
-    /// Post-read file metadata from the open descriptor, when available.
-    pub(crate) post_meta: Option<std::fs::Metadata>,
-    /// Total raw bytes read in this call (for diagnostics/tests).
-    pub(crate) bytes_read: u64,
-}
-
-struct RolloutRead {
-    lines: Vec<String>,
-    trailing: Option<String>,
-    next_offset: u64,
-    tail: BoundaryFingerprint,
-    was_reset: bool,
-    post_meta: Option<std::fs::Metadata>,
-    bytes_read: u64,
+    #[cfg(test)]
+    pub(crate) bytes_parsed: u64,
     complete: bool,
 }
 
@@ -561,40 +545,48 @@ struct RolloutRead {
 ///
 /// `None` when the path is not an authorized rollout or cannot be opened.
 ///
-/// `max_bytes` is a ceiling on the total file size read: at most
-/// `max_bytes.saturating_sub(start_offset) + 1` bytes are read from
-/// `start_offset`, and a file larger than `max_bytes` yields `None`, so a
-/// rollout that grew past a caller's size check between its `stat` and this
-/// read is still never loaded whole. `u64::MAX` is no ceiling (the usage path,
-/// which streams one file at a time).
+/// `max_bytes` caps the size of the open file. Reading through that size
+/// leaves any concurrent append for the next pass.
 fn read_rollout(
     codex_home: &Path,
     path: &Path,
     offset: u64,
-    expected_tail: Option<BoundaryFingerprint>,
+    expected_prefix: Option<RangeDigest>,
     max_bytes: u64,
 ) -> Option<RolloutRead> {
     if !is_rollout_path(codex_home, path) {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let (start_offset, was_reset, mut tail) = if offset > 0 {
-        let fp = expected_tail.unwrap_or_default();
-        if fp.verify_before_offset(&mut file, offset).ok()? {
-            (offset, false, fp)
-        } else {
-            file.seek(SeekFrom::Start(0)).ok()?;
-            (0, true, BoundaryFingerprint::default())
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    read_open_rollout(file, meta, offset, expected_prefix, max_bytes)
+}
+
+fn read_open_rollout(
+    mut file: File,
+    meta: std::fs::Metadata,
+    offset: u64,
+    expected_prefix: Option<RangeDigest>,
+    max_bytes: u64,
+) -> Option<RolloutRead> {
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let verified = match expected_prefix {
+        Some(prefix) if offset > 0 && offset <= meta.len() => {
+            prefix.verify(&mut file, offset).ok()?
         }
-    } else {
-        (0, true, BoundaryFingerprint::default())
+        _ => None,
     };
-    let remaining_limit = if max_bytes == u64::MAX {
-        u64::MAX
-    } else {
-        max_bytes.saturating_sub(start_offset).saturating_add(1)
+    let (start_offset, mut hash) = match verified {
+        Some(hash) => (offset, hash),
+        None => {
+            file.rewind().ok()?;
+            (0, Sha256::new())
+        }
     };
-    let mut reader = BufReader::new(file.take(remaining_limit));
+    let length = meta.len() - start_offset;
+    let mut reader = BufReader::new(file.take(length));
     let mut lines = Vec::new();
     let mut trailing = None;
     let mut complete = true;
@@ -622,7 +614,7 @@ fn read_rollout(
                     Ok(line) => {
                         if ends_with_newline {
                             position += n as u64;
-                            tail.push(&buf);
+                            hash.update(&buf);
                             lines.push(line.to_string());
                         } else {
                             trailing = Some(line.to_string());
@@ -641,20 +633,18 @@ fn read_rollout(
             }
         }
     }
-    let limited = reader.into_inner();
-    if max_bytes != u64::MAX && limited.limit() == 0 {
-        // `max_bytes + 1` total bytes were reached: the file is over the ceiling.
+    if complete && bytes_read != length {
+        // A truncation raced the read. Retry from fresh metadata next time.
         return None;
     }
-    let post_meta = limited.into_inner().metadata().ok();
     Some(RolloutRead {
         lines,
         trailing,
-        next_offset: position,
-        tail,
-        was_reset,
-        post_meta,
-        bytes_read,
+        cursor: FileCursor::from_meta(position, &meta),
+        prefix: RangeDigest::new(0, hash),
+        was_reset: start_offset == 0,
+        #[cfg(test)]
+        bytes_parsed: bytes_read,
         complete,
     })
 }
@@ -694,20 +684,10 @@ impl RolloutPath {
     pub(crate) fn read_capped_from(
         &self,
         offset: u64,
-        expected_tail: Option<BoundaryFingerprint>,
+        expected_prefix: Option<RangeDigest>,
         max_bytes: u64,
-    ) -> Option<RolloutChunk> {
-        read_rollout(&self.home, &self.path, offset, expected_tail, max_bytes).map(|read| {
-            RolloutChunk {
-                lines: read.lines,
-                trailing: read.trailing,
-                next_offset: read.next_offset,
-                tail: read.tail,
-                was_reset: read.was_reset,
-                post_meta: read.post_meta,
-                bytes_read: read.bytes_read,
-            }
-        })
+    ) -> Option<RolloutRead> {
+        read_rollout(&self.home, &self.path, offset, expected_prefix, max_bytes)
     }
 }
 
@@ -921,10 +901,10 @@ fn fold_rollout_selected(
 /// Upper bound on cached rollout cursors kept in memory.
 const MAX_CACHED_ROLLOUTS: usize = 16_384;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CachedRollout {
     cursor: FileCursor,
-    tail: BoundaryFingerprint,
+    prefix: RangeDigest,
     state: RolloutFoldState,
     trailing: Option<String>,
 }
@@ -945,7 +925,7 @@ struct RolloutCursorCache {
     #[cfg(test)]
     opens: u64,
     #[cfg(test)]
-    bytes_read: u64,
+    bytes_parsed: u64,
 }
 
 impl RolloutCursorCache {
@@ -974,9 +954,8 @@ fn rollout_cache() -> &'static Mutex<RolloutCursorCache> {
 }
 
 /// Read and incrementally fold one rollout through the process-global
-/// [`FileCursor`] cache: unchanged files are never opened, appended files read
-/// only bytes after `cursor.offset`, and truncated/replaced files reset to
-/// byte 0.
+/// [`FileCursor`] cache: unchanged files are never opened. On growth the cached fold
+/// is reused only after verifying its prefix, then only the suffix is parsed.
 fn read_cached_rollout(codex_home: &Path, path: &Path) -> Option<RolloutFoldState> {
     read_cached_rollout_in(rollout_cache(), codex_home, path)
 }
@@ -992,104 +971,52 @@ fn read_cached_rollout_in(
     let meta = std::fs::metadata(path).ok()?;
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
 
-    let (offset, expected_tail, is_reset) = {
+    let prior = {
         let cache = cache_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.entries.get(&key) {
-            Some(entry) => match entry.cursor.classify(&meta) {
-                CursorAction::Unchanged => return Some(entry.effective_state()),
-                CursorAction::Append(offset) => (offset, Some(entry.tail), false),
-                CursorAction::Reset => (0, None, true),
-            },
-            None => (0, None, true),
+        let entry = cache.entries.get(&key);
+        if let Some(old) = entry {
+            if old.cursor.classify(&meta) == CursorAction::Unchanged {
+                return Some(old.effective_state());
+            }
         }
+        entry.cloned()
     };
-
-    let Some(read) = read_rollout(codex_home, path, offset, expected_tail, u64::MAX) else {
-        if is_reset {
-            let mut cache = cache_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.entries.remove(&key);
-        }
-        return None;
+    let previous_cursor = prior.as_ref().map(|p| p.cursor);
+    let resume = prior.filter(|p| matches!(p.cursor.classify(&meta), CursorAction::Append(_)));
+    let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
+    let prefix = resume.as_ref().map(|p| p.prefix);
+    let read = read_rollout(codex_home, path, offset, prefix, u64::MAX)?;
+    let mut state = resume
+        .filter(|_| !read.was_reset)
+        .map(|p| p.state)
+        .unwrap_or_default();
+    for line in &read.lines {
+        state.fold_line(line);
+    }
+    // A bad or incomplete line was left at the resume offset and just retried.
+    state.incomplete = !read.complete;
+    let entry = CachedRollout {
+        cursor: read.cursor,
+        prefix: read.prefix,
+        state,
+        trailing: read.trailing,
     };
-    let final_meta = read.post_meta.as_ref().unwrap_or(&meta);
-
+    let result = entry.effective_state();
     let mut cache = cache_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(test)]
     {
         cache.opens += 1;
-        cache.bytes_read += read.bytes_read;
+        cache.bytes_parsed += read.bytes_parsed;
     }
-    #[cfg(not(test))]
-    let _ = read.bytes_read;
-
-    if is_reset || read.was_reset {
-        let mut state = RolloutFoldState::default();
-        for line in &read.lines {
-            state.fold_line(line);
-        }
-        state.incomplete = !read.complete;
-        let entry = CachedRollout {
-            cursor: FileCursor::from_meta(read.next_offset, final_meta),
-            tail: read.tail,
-            state,
-            trailing: read.trailing,
-        };
-        let out = entry.effective_state();
+    if cache.entries.get(&key).map(|p| p.cursor) == previous_cursor {
         cache.entries.insert(key, entry);
         cache.evict_if_full();
-        Some(out)
-    } else {
-        let new_id = FileCursor::from_meta(0, final_meta).identity;
-        if let Some(entry) = cache.entries.get_mut(&key) {
-            if entry.cursor.offset == offset
-                && (entry.cursor.identity.is_none() || entry.cursor.identity == new_id)
-            {
-                for line in &read.lines {
-                    entry.state.fold_line(line);
-                }
-                entry.state.incomplete |= !read.complete;
-                entry.cursor.offset = read.next_offset;
-                entry.cursor.update_meta(final_meta);
-                entry.tail = read.tail;
-                entry.trailing = read.trailing;
-            }
-            return Some(entry.effective_state());
-        }
-        // Entry was evicted while we read: fall back to a full read so no
-        // prefix lines are lost.
-        drop(cache);
-        let full = read_rollout(codex_home, path, 0, None, u64::MAX)?;
-        let full_meta = full.post_meta.as_ref().unwrap_or(&meta);
-        let mut state = RolloutFoldState::default();
-        for line in &full.lines {
-            state.fold_line(line);
-        }
-        state.incomplete = !full.complete;
-        let entry = CachedRollout {
-            cursor: FileCursor::from_meta(full.next_offset, full_meta),
-            tail: full.tail,
-            state,
-            trailing: full.trailing,
-        };
-        let out = entry.effective_state();
-        let mut cache = cache_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(test)]
-        {
-            cache.opens += 1;
-            cache.bytes_read += full.bytes_read;
-        }
-        cache.entries.insert(key, entry);
-        cache.evict_if_full();
-        Some(out)
     }
+    Some(result)
 }
 
 /// A non-empty, trimmed string field, or `None` — the "omit rather than guess"

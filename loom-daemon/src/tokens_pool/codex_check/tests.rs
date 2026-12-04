@@ -1213,3 +1213,46 @@ fn longer_rewrites_replace_or_clear_the_cached_snapshot() {
     assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
     assert_eq!(cache.lock().unwrap().opens, 3);
 }
+
+#[test]
+fn rewrite_before_unchanged_padding_refreshes_weekly_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path();
+    let ts = "2026-09-21T10:00:00Z";
+    let padding = format!(r#"{{"message":"{}"}}"#, "x".repeat(100));
+    let path = write_rollout(
+        profile,
+        "rollout-padded.jsonl",
+        &[rollout_line(ts, 0., 14.), padding.clone()],
+    );
+    let now = 1_789_984_800;
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+    fs::write(path, format!("{}\n{padding}\n{{}}\n", rollout_line(ts, 0., 94.))).unwrap();
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.94));
+}
+
+#[test]
+fn weekly_reading_expires_at_the_tail_cut_for_large_and_small_appends() {
+    use std::io::Write as _;
+    for chunks in [1, 9] {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path();
+        let ts = "2026-09-21T10:00:00Z";
+        let now = 1_789_984_800;
+        let older = write_rollout(profile, "rollout-older.jsonl", &[rollout_line(ts, 0., 36.)]);
+        set_mtime(&older, now - 60);
+        let newer = write_rollout(profile, "rollout-newer.jsonl", &[rollout_line(ts, 0., 14.)]);
+        let mut f = fs::OpenOptions::new().append(true).open(newer).unwrap();
+        assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+        let noise = "{}\n".repeat(90_000 / chunks);
+        for _ in 0..chunks {
+            f.write_all(noise.as_bytes()).unwrap();
+            let expected = if f.metadata().unwrap().len() > MAX_TAIL_BYTES {
+                0.36
+            } else {
+                0.14
+            };
+            assert_eq!(weekly_utilization_at(profile, now), Some(expected));
+        }
+    }
+}

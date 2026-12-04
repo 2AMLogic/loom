@@ -43,7 +43,7 @@ use super::transcript_ingest::{
 };
 use super::transcript_parse::{ParsedTranscript, UsageBucket};
 use crate::codex_usage::{parse_instant, string_field, RolloutFoldState};
-use crate::observability::ops::quota::tail::{BoundaryFingerprint, CursorAction, FileCursor};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeDigest};
 
 /// Runtime label stamped on Codex records (#8664's `loom.runtime` vocabulary).
 const RUNTIME: &str = "codex";
@@ -138,10 +138,10 @@ impl RolloutSummaryState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CachedSummary {
     cursor: FileCursor,
-    tail: BoundaryFingerprint,
+    prefix: RangeDigest,
     state: RolloutSummaryState,
     trailing: Option<String>,
 }
@@ -164,7 +164,7 @@ struct SummaryCursorCache {
     #[cfg(test)]
     opens: u64,
     #[cfg(test)]
-    bytes_read: u64,
+    bytes_parsed: u64,
 }
 
 impl SummaryCursorCache {
@@ -204,8 +204,8 @@ pub fn parse_rollout(lines: &[String]) -> Option<ParsedTranscript> {
 }
 
 /// Summarize every changed Codex rollout in the pass window, once per file
-/// version (the same size+mtime ledger the Claude pass uses), reading only
-/// appended bytes for active rollouts via a per-file [`FileCursor`]. Codex
+/// version (the same size+mtime ledger the Claude pass uses). On growth the
+/// reader verifies the consumed prefix and folds new records into the summary. Codex
 /// rollouts count into the pass's shared `skipped_by_window` /
 /// `skipped_unchanged` / `skipped_oversize` counters.
 ///
@@ -239,15 +239,24 @@ fn ingest_codex_in(
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
         let mtime = modified.timestamp();
         let key = ledger_key(path);
-        let previous = lookup_ledger(db, &key)?;
-        if !opts.force
-            && previous
-                .as_ref()
-                .is_some_and(|p| p.file_size == size && p.file_mtime == mtime)
-        {
-            stats.skipped_unchanged += 1;
-            continue;
-        }
+        let cache_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let ledger_current =
+            lookup_ledger(db, &key)?.is_some_and(|p| p.file_size == size && p.file_mtime == mtime);
+        let (prior, action) = {
+            let cache = cache_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = cache.entries.get(&cache_key);
+            let action = entry.map_or(CursorAction::Reset, |p| p.cursor.classify(&meta));
+            if !opts.force
+                && ledger_current
+                && (entry.is_none() || action == CursorAction::Unchanged)
+            {
+                stats.skipped_unchanged += 1;
+                continue;
+            }
+            (entry.cloned(), action)
+        };
         if meta.len() > opts.max_transcript_bytes {
             log::warn!(
                 "transcript-ingest: skipping oversized Codex rollout {} ({} bytes)",
@@ -257,116 +266,54 @@ fn ingest_codex_in(
             stats.skipped_oversize += 1;
             continue;
         }
-        let cache_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let (cached_unchanged, offset, expected_tail, is_reset) = {
-            let cache = cache_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if opts.force {
-                (None, 0, None, true)
-            } else {
-                match cache.entries.get(&cache_key) {
-                    Some(entry) => match entry.cursor.classify(&meta) {
-                        CursorAction::Unchanged => (Some(entry.effective_parsed()), 0, None, false),
-                        CursorAction::Append(offset) => (None, offset, Some(entry.tail), false),
-                        CursorAction::Reset => (None, 0, None, true),
-                    },
-                    None => (None, 0, None, true),
-                }
-            }
-        };
-
-        let parsed = if let Some(cached) = cached_unchanged {
-            cached
+        let previous_cursor = prior.as_ref().map(|p| p.cursor);
+        let (parsed, cursor) = if let Some(entry) = prior
+            .as_ref()
+            .filter(|_| !opts.force && action == CursorAction::Unchanged)
+        {
+            (entry.effective_parsed(), entry.cursor)
         } else {
-            // Bounded by the same ceiling, so a rollout that grew past it since
-            // the stat above is still not loaded whole.
-            let Some(chunk) =
-                rollout.read_capped_from(offset, expected_tail, opts.max_transcript_bytes)
+            let resume = prior.filter(|_| !opts.force && matches!(action, CursorAction::Append(_)));
+            let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
+            let prefix = resume.as_ref().map(|p| p.prefix);
+            let Some(chunk) = rollout.read_capped_from(offset, prefix, opts.max_transcript_bytes)
             else {
                 log::warn!(
                     "transcript-ingest: skipping Codex rollout {} (unreadable or over {} bytes)",
                     path.display(),
                     opts.max_transcript_bytes
                 );
-                if is_reset {
-                    let mut cache = cache_mutex
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.entries.remove(&cache_key);
-                }
                 stats.skipped_oversize += 1;
                 continue;
             };
-            let final_meta = chunk.post_meta.as_ref().unwrap_or(&meta);
+            let mut state = resume
+                .filter(|_| !chunk.was_reset)
+                .map(|p| p.state)
+                .unwrap_or_default();
+            for line in &chunk.lines {
+                state.fold_line(line);
+            }
+            let cursor = chunk.cursor;
+            let entry = CachedSummary {
+                cursor,
+                prefix: chunk.prefix,
+                state,
+                trailing: chunk.trailing,
+            };
+            let parsed = entry.effective_parsed();
             let mut cache = cache_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(test)]
             {
                 cache.opens += 1;
-                cache.bytes_read += chunk.bytes_read;
+                cache.bytes_parsed += chunk.bytes_parsed;
             }
-            #[cfg(not(test))]
-            let _ = chunk.bytes_read;
-
-            if is_reset || chunk.was_reset {
-                let mut state = RolloutSummaryState::default();
-                for line in &chunk.lines {
-                    state.fold_line(line);
-                }
-                let entry = CachedSummary {
-                    cursor: FileCursor::from_meta(chunk.next_offset, final_meta),
-                    tail: chunk.tail,
-                    state,
-                    trailing: chunk.trailing,
-                };
-                let parsed = entry.effective_parsed();
+            if cache.entries.get(&cache_key).map(|p| p.cursor) == previous_cursor {
                 cache.entries.insert(cache_key, entry);
                 cache.evict_if_full();
-                parsed
-            } else if let Some(entry) = cache.entries.get_mut(&cache_key) {
-                if entry.cursor.offset == offset {
-                    for line in &chunk.lines {
-                        entry.state.fold_line(line);
-                    }
-                    entry.cursor.offset = chunk.next_offset;
-                    entry.cursor.update_meta(final_meta);
-                    entry.tail = chunk.tail;
-                    entry.trailing = chunk.trailing;
-                }
-                entry.effective_parsed()
-            } else {
-                drop(cache);
-                let Some(full) = rollout.read_capped_from(0, None, opts.max_transcript_bytes)
-                else {
-                    stats.skipped_oversize += 1;
-                    continue;
-                };
-                let full_meta = full.post_meta.as_ref().unwrap_or(&meta);
-                let mut state = RolloutSummaryState::default();
-                for line in &full.lines {
-                    state.fold_line(line);
-                }
-                let entry = CachedSummary {
-                    cursor: FileCursor::from_meta(full.next_offset, full_meta),
-                    tail: full.tail,
-                    state,
-                    trailing: full.trailing,
-                };
-                let parsed = entry.effective_parsed();
-                let mut cache = cache_mutex
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                #[cfg(test)]
-                {
-                    cache.opens += 1;
-                    cache.bytes_read += full.bytes_read;
-                }
-                cache.entries.insert(cache_key, entry);
-                cache.evict_if_full();
-                parsed
             }
+            (parsed, cursor)
         };
 
         let session = match parsed {
@@ -379,6 +326,11 @@ fn ingest_codex_in(
             // pass; it is re-read once it changes.
             None => key.clone(),
         };
+        let size = i64::try_from(cursor.size).unwrap_or(i64::MAX);
+        let mtime = cursor
+            .mtime
+            .map(DateTime::<Utc>::from)
+            .map_or(mtime, |m| m.timestamp());
         upsert_ledger(&db.conn, &key, &session, None, size, mtime, 0)?;
     }
     Ok(())
