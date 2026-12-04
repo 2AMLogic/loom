@@ -2700,8 +2700,11 @@ jobs:
       # --- end binary staging seam ------------------------------------------
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # No step-level `timeout-minutes` here (#16783): a 10-minute cap failed
+      # this step twice (#16640, #16783) while apt was still downloading from
+      # the mirror, turning `CI Result` red on PRs unrelated to the image. The
+      # job's 30-minute limit bounds setup, build and upload together.
       - name: Build the loom-worker base image
-        timeout-minutes: 10
         run: |
           set -euo pipefail
           docker buildx build -f docker/worker/Dockerfile \
