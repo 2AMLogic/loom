@@ -309,6 +309,9 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
+    /// Champion must inspect a legacy hold or retry its same-head safeguards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_protected: bool,
     /// The Doctor-cycle cap was hit after the latest hold
     /// ([`crate::champion_hold::doctor_cycle_capped`]).
     #[serde(default)]
@@ -1254,14 +1257,21 @@ impl PullMarkers {
     pub fn from_trusted(trusted: &TrustedComments) -> Self {
         let bodies = trusted.bodies();
         let (hold_head, hold_auth) = crate::champion_hold::unreleased_hold(bodies).unzip();
+        use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+        let hold = standing_hold(bodies);
+        let protected = hold.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
         Self {
-            champion_hold: crate::champion_hold::standing_hold(bodies).is_some(),
+            champion_hold: hold.is_some(),
+            retry_protected: protected != ProtectedHold::Bound,
             doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
             hold_head,
             hold_auth: hold_auth.flatten(),
-            second_review: crate::verdict_gate::independent::second_review_wanted(
-                trusted.records(),
-            ),
+            second_review: match protected {
+                ProtectedHold::Waiting(head) => {
+                    crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
+                }
+                _ => None,
+            },
         }
     }
 }

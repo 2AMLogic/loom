@@ -168,7 +168,7 @@ fn repository_selection_and_lists_widen() {
     let b = config_grants(base).unwrap();
     assert_eq!(
         widenings(&b, &config_grants(all).unwrap()),
-        vec!["cfg/token/repository_selection:selection: read -> write"]
+        vec!["repository access at /token/ widens to all repositories"]
     );
     assert_eq!(
         widenings(&b, &config_grants(more).unwrap()),
@@ -402,7 +402,7 @@ fn removing_a_structural_restriction_widens() {
     let no_perms = widenings(&g(base), &g(r#"{"repositories":["loom"]}"#));
     assert_eq!(no_perms, vec!["removed restriction /permissions"]);
     let no_repos = widenings(&g(base), &g(r#"{"permissions":{"contents":"read"}}"#));
-    assert_eq!(no_repos, vec!["removed restriction /repositories"]);
+    assert_eq!(no_repos, vec!["repository access at / widens to all repositories"]);
     assert!(widenings(&g(base), &g(base)).is_empty());
     // The map that held the restriction going away entirely is not a removed restriction.
     assert!(widenings(&g(base), &g(r#"[1]"#)).is_empty());
@@ -461,9 +461,57 @@ fn equivalent_app_token_repository_targets_do_not_widen() {
 }
 
 #[test]
+fn restricting_one_installation_to_selected_repositories_narrows() {
+    let all = mint("          owner: Sample\n          permission-contents: read\n");
+    let one = format!("{all}          repositories: Project\n");
+    assert_eq!(decide_workflow(&all, &one), Verdict::NoWidening);
+    assert_eq!(decide_workflow(&one, &one.replace("Sample", "SAMPLE")), Verdict::NoWidening);
+    assert!(matches!(decide_workflow(&one, &all), Verdict::Widening(_)));
+    let config = |s| config_grants(s).unwrap();
+    let all = config("token: {repository_selection: all}");
+    let one = config("token: {repository_selection: selected, repositories: [Project]}");
+    assert!(widenings(&all, &one).is_empty());
+    assert!(!widenings(&one, &all).is_empty());
+    let unknown = config("token: {repository_selection: selected}");
+    assert!(matches!(
+        compare(&[one.clone(), one.clone()], &[unknown.clone(), unknown]),
+        Cmp::Unknown(_)
+    ));
+    let scoped = config("token: {owner: Sample, repository_selection: all}");
+    let subset =
+        config("token: {owner: SAMPLE, repository_selection: selected, repositories: [project]}");
+    assert!(widenings(&scoped, &subset).is_empty());
+    let elsewhere = config("token: {owner: elsewhere, repository_selection: all}");
+    assert!(!widenings(&scoped, &elsewhere).is_empty());
+}
+
+#[test]
+fn each_minted_token_keeps_its_permissions_and_targets() {
+    let base = "jobs: {build: {steps: [
+        {id: lint, uses: actions/create-github-app-token@v2, with: {owner: org, repositories: lint, permission-contents: read}},
+        {id: deploy, uses: actions/create-github-app-token@v2, with: {owner: org, repositories: deploy, permission-contents: write}}
+    ]}}";
+    for head in [
+        base.replace("repositories: lint", "repositories: deploy"),
+        base.replace("permission-contents: read", "permission-contents: write"),
+    ] {
+        assert!(matches!(decide_workflow(base, &head), Verdict::Widening(_)));
+    }
+    assert_eq!(
+        decide_workflow(base, &base.replace("id: lint", "id: lint_again")),
+        Verdict::NoWidening
+    );
+    let inherits = base.replace(", permission-contents: write", "");
+    assert!(matches!(
+        decide_workflow(&inherits, &inherits.replace(", permission-contents: read", "")),
+        Verdict::Unreadable(_)
+    ));
+}
+
+#[test]
 fn an_app_token_that_stops_stating_permissions_inherits_the_installation() {
     let explicit = mint("          permission-contents: read\n");
-    let inherited = mint("          app-id: 1\n");
+    let inherited = mint("          repositories: ${{ github.event.repository.name }}\n");
     // Explicit -> inherited: the installation's permissions are unavailable.
     let v = decide_workflow(&explicit, &inherited);
     assert!(matches!(&v, Verdict::Unreadable(why) if why.contains("installation")), "{v:?}");

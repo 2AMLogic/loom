@@ -17,9 +17,9 @@
 //! - **The label schema** (`.github/labels.yml`, `defaults/labels.json`, `*labels_migrate*`):
 //!   additive only (a new file, or a patch that removes no line). Removing or renaming a live
 //!   label relabels the forge, which a revert does not restore.
-//! - **Workflows** (`.github/workflows/`): not a publishing workflow at the head (or, for a
-//!   removed file, in its removed lines). A release, a package publish, a deploy or a protected
-//!   `environment:` leaves an artifact or a deployment a revert cannot withdraw.
+//! - **Workflows**: compare complete blobs at the merge base and pinned head. An identical YAML
+//!   event stream proves the executable definition survived a presentation-only edit. Other changes can trigger
+//!   external actions with lasting effects, including a publisher behind a script or reusable job.
 //! - **Anything else** is revertible: `git revert -m 1` restores the file, and nothing in it
 //!   runs one-way on merge. A file added, or a patch that removes no line, is reported as
 //!   `additive`; any other status as `revertible`.
@@ -35,12 +35,10 @@
 //!   read (a forge error, a truncated list, a missing patch, a head that moved).
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use anyhow::Result;
-use regex::Regex;
 
-use crate::forge_pr_diff::{self, FileEntry, ListError, PrHeadReader, RepoError};
+use crate::forge_pr_diff::{self, FileEntry, ListError, RepoError};
 
 /// The `forge_call_stats` operation label of this verb's forge reads.
 const OP: &str = "forge.revert_safety";
@@ -93,33 +91,29 @@ fn is_workflow(path: &str) -> bool {
     path.contains(".github/workflows/")
 }
 
-/// Lines that make a workflow publish or deploy.
-fn publish_patterns() -> &'static [Regex] {
-    static RE: OnceLock<Vec<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        [
-            r"^\s*release:",
-            r"^\s*registry_package:",
-            r"^\s*environment:",
-            r"types:.*\b(?:released|published)\b",
-            r"\b(?:npm|cargo|pnpm|yarn)\s+publish\b",
-            r"\bgh\s+release\b",
-            r"\bwrangler\s+(?:deploy|publish|pages\s+deploy)\b",
-            r"\bdocker\s+push\b",
-            r"\btwine\s+upload\b",
-            r"pypa/gh-action-pypi-publish|softprops/action-gh-release|docker/build-push-action",
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    })
-}
-
-fn publishing_line(text: &str) -> Option<String> {
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .find(|l| publish_patterns().iter().any(|re| re.is_match(l)))
-        .map(|l| l.trim().chars().take(100).collect())
+/// Compare the parsed definitions rather than looking for names of publishers.
+/// A comment in a `run: |` block is part of the shell scalar and remains in the comparison.
+fn same_workflow(base: &str, head: &str) -> Result<bool, String> {
+    use serde_saphyr::granit_parser::{Options, Parser};
+    let mut options = Options::default();
+    options.set_emit_comments(false);
+    let mut old = Parser::new_from_str_with_options(base, options.clone());
+    let mut new = Parser::new_from_str_with_options(head, options);
+    loop {
+        let left = old
+            .next()
+            .transpose()
+            .map_err(|_| "unparseable workflow at merge base")?;
+        let right = new
+            .next()
+            .transpose()
+            .map_err(|_| "unparseable workflow at head")?;
+        match (left, right) {
+            (Some((a, _)), Some((b, _))) if a == b => {}
+            (None, None) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Additive: a new file, or a patch that removes no line.
@@ -135,8 +129,14 @@ fn additive(e: &FileEntry) -> Option<bool> {
 /// Decide over the file list. `only` restricts the decision to the named files (matched on
 /// `filename` or `previous_filename`); empty means every changed file. `read_head` returns a
 /// file's text at the PR head.
-pub(crate) fn decide_files<R>(entries: &[FileEntry], only: &[String], mut read_head: R) -> Verdict
+pub(crate) fn decide_files<B, R>(
+    entries: &[FileEntry],
+    only: &[String],
+    mut read_base: B,
+    mut read_head: R,
+) -> Verdict
 where
+    B: FnMut(&str) -> Result<String, String>,
     R: FnMut(&str) -> Result<String, String>,
 {
     let in_scope = |e: &FileEntry| {
@@ -185,30 +185,33 @@ where
             continue;
         }
         if any(is_workflow) {
-            let text = if e.status == "removed" {
-                match e.patch.as_deref() {
-                    Some(p) => p
-                        .lines()
-                        .filter_map(|l| l.strip_prefix('-'))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    None => return Verdict::Unreadable(format!("{}: no patch", e.filename)),
-                }
-            } else {
-                match read_head(&e.filename) {
-                    Ok(t) => t,
+            if e.status == "modified" && prev.is_none() {
+                let base = match read_base(&e.filename) {
+                    Ok(text) => text,
                     Err(why) => {
-                        return Verdict::Unreadable(format!("{} at the head: {why}", e.filename))
+                        return Verdict::Unreadable(format!("{} at merge base: {why}", e.filename))
                     }
+                };
+                let head = match read_head(&e.filename) {
+                    Ok(text) => text,
+                    Err(why) => {
+                        return Verdict::Unreadable(format!("{} at head: {why}", e.filename))
+                    }
+                };
+                match same_workflow(&base, &head) {
+                    Ok(true) => {
+                        safe.push((e.filename.clone(), Proof::Revertible));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(why) => return Verdict::Unreadable(format!("{}: {why}", e.filename)),
                 }
-            };
-            if let Some(line) = publishing_line(&text) {
-                unproven.push(format!(
-                    "{}: a publishing or deploying workflow (`{line}`); a revert cannot withdraw what it published",
-                    e.filename
-                ));
-                continue;
             }
+            unproven.push(format!(
+                "{}: workflow execution may change; reversal of its external effects is unproven",
+                e.filename
+            ));
+            continue;
         }
         let proof = if additive(e) == Some(true) {
             Proof::Additive
@@ -241,7 +244,7 @@ fn is_sha(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn head_sha(gh: &Path, repo: &str, pr: u32) -> Result<String, String> {
+fn pr_refs(gh: &Path, repo: &str, pr: u32) -> Result<(String, String), String> {
     let body = crate::verdict_equivalence::gh_api_checked(
         OP,
         gh,
@@ -249,16 +252,19 @@ fn head_sha(gh: &Path, repo: &str, pr: u32) -> Result<String, String> {
         &format!("repos/{repo}/pulls/{pr}"),
     )?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    v.pointer("/head/sha")
-        .and_then(|s| s.as_str())
-        .filter(|s| is_sha(s))
-        .map(str::to_string)
-        .ok_or_else(|| "PR head sha missing".into())
+    let sha = |pointer| {
+        v.pointer(pointer)
+            .and_then(|v| v.as_str())
+            .filter(|s| is_sha(s))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing PR {pointer}"))
+    };
+    Ok((sha("/head/sha")?, sha("/base/sha")?))
 }
 
 fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     let pr = args.pr;
-    let head = match head_sha(gh, repo, pr) {
+    let (head, base) = match pr_refs(gh, repo, pr) {
         Ok(h) => h,
         Err(why) => return Verdict::Unreadable(format!("could not read the PR: {why}")),
     };
@@ -278,11 +284,20 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
             return Verdict::Unreadable("the PR's file list may be truncated".into())
         }
     };
-    let mut reader = PrHeadReader::new(OP, gh, repo, pr);
-    let verdict = decide_files(&entries, &args.files, |f| reader.read(f));
-    match head_sha(gh, repo, pr) {
-        Ok(now) if now == head => verdict,
-        Ok(now) => Verdict::Unreadable(format!("the PR head moved while reading: {now}")),
+    let mut merge_base = None;
+    let verdict = decide_files(
+        &entries,
+        &args.files,
+        |f| {
+            let sha = merge_base
+                .get_or_insert_with(|| forge_pr_diff::merge_base(OP, gh, repo, &base, &head));
+            forge_pr_diff::read_at(OP, gh, repo, f, sha.as_ref().map_err(Clone::clone)?)
+        },
+        |f| forge_pr_diff::read_at(OP, gh, repo, f, &head),
+    );
+    match pr_refs(gh, repo, pr) {
+        Ok((h, b)) if h == head && b == base => verdict,
+        Ok(_) => Verdict::Unreadable("the PR head or base moved while reading".into()),
         Err(why) => Verdict::Unreadable(format!("could not re-read the PR head: {why}")),
     }
 }
@@ -347,7 +362,7 @@ mod tests {
             {"filename": "old.sh", "status": "removed", "patch": "@@\n-x\n"}
         ]));
         assert_eq!(
-            decide_files(&list, &[], no_read),
+            decide_files(&list, &[], no_read, no_read),
             Verdict::Safe(vec![
                 ("defaults/hooks/guard-x.sh".into(), Proof::Revertible),
                 ("loom-daemon/src/new.rs".into(), Proof::Additive),
@@ -363,13 +378,13 @@ mod tests {
             {"filename": "db/migrations/0002.sql", "status": "added", "patch": "@@\n+x\n"}
         ]));
         let read = |_: &str| Ok("CREATE TABLE IF NOT EXISTS t (a int);".to_string());
-        assert!(matches!(decide_files(&ok, &[], read), Verdict::Safe(_)));
+        assert!(matches!(decide_files(&ok, &[], no_read, read), Verdict::Safe(_)));
         let drop = |_: &str| Ok("DROP TABLE t;".to_string());
-        assert!(matches!(decide_files(&ok, &[], drop), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&ok, &[], no_read, drop), Verdict::Unproven(_)));
         let edited = entries(serde_json::json!([
             {"filename": "db/migrations/0001.sql", "status": "modified", "patch": "@@\n-x\n+y\n"}
         ]));
-        assert!(matches!(decide_files(&edited, &[], no_read), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&edited, &[], no_read, no_read), Verdict::Unproven(_)));
     }
 
     #[test]
@@ -377,12 +392,12 @@ mod tests {
         let added = entries(serde_json::json!([
             {"filename": ".github/labels.yml", "status": "modified", "patch": "@@\n+- name: loom:new\n"}
         ]));
-        assert!(matches!(decide_files(&added, &[], no_read), Verdict::Safe(_)));
+        assert!(matches!(decide_files(&added, &[], no_read, no_read), Verdict::Safe(_)));
         let renamed = entries(serde_json::json!([
             {"filename": ".github/labels.yml", "status": "modified",
              "patch": "@@\n-- name: loom:old\n+- name: loom:new\n"}
         ]));
-        assert!(matches!(decide_files(&renamed, &[], no_read), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&renamed, &[], no_read, no_read), Verdict::Unproven(_)));
     }
 
     #[test]
@@ -390,23 +405,22 @@ mod tests {
         let list = entries(serde_json::json!([
             {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
         ]));
-        let ci = |_: &str| Ok("on: push\njobs: {t: {steps: [{run: cargo test}]}}\n".to_string());
-        assert!(matches!(decide_files(&list, &[], ci), Verdict::Safe(_)));
-        for text in [
-            "on:\n  release:\n    types: [published]\n",
-            "jobs:\n  d:\n    environment: production\n",
-            "jobs: {p: {steps: [{run: npm publish}]}}\n",
-            "jobs: {p: {steps: [{run: npx wrangler deploy}]}}\n",
+        let script = "jobs:\n  a:\n    steps:\n      - run: |\n          echo 1\n";
+        assert!(!same_workflow(script, &script.replace("echo 1", "echo 2")).unwrap());
+        let publisher = include_str!("../../.github/workflows/version-bump-on-merge.yml");
+        let plain = |_: &str| Ok("on: push\njobs: {}\n".into());
+        for head in [
+            publisher,
+            "jobs: {release: {uses: org/publisher/.github/workflows/run.yml@v1}}",
+            "jobs: {ci: {steps: [{run: ./check.sh}]}}",
         ] {
-            let read = |_: &str| Ok(text.to_string());
-            assert!(matches!(decide_files(&list, &[], read), Verdict::Unproven(_)), "{text}");
+            let changed = |_: &str| Ok(head.to_string());
+            assert!(matches!(decide_files(&list, &[], plain, changed), Verdict::Unproven(_)));
         }
-        // A comment naming a publish step does not publish.
-        let comment = |_: &str| Ok("# no npm publish here\non: push\njobs: {}\n".to_string());
-        assert!(matches!(decide_files(&list, &[], comment), Verdict::Safe(_)));
-        // Unreadable head content defers.
-        let fail = |_: &str| Err("HTTP 404".to_string());
-        assert!(matches!(decide_files(&list, &[], fail), Verdict::Unreadable(_)));
+        let comment = |_: &str| Ok("on: push  # updated instructions\njobs: {}\n".into());
+        assert!(matches!(decide_files(&list, &[], plain, comment), Verdict::Safe(_)));
+        assert!(matches!(decide_files(&list, &[], plain, no_read), Verdict::Unreadable(_)));
+        assert!(matches!(decide_files(&list, &[], no_read, plain), Verdict::Unreadable(_)));
     }
 
     #[test]
@@ -416,12 +430,12 @@ mod tests {
             {"filename": ".github/labels.yml", "status": "modified", "patch": "@@\n-x\n"}
         ]));
         assert_eq!(
-            decide_files(&list, &["package.json".into()], no_read),
+            decide_files(&list, &["package.json".into()], no_read, no_read),
             Verdict::Safe(vec![("package.json".into(), Proof::Revertible)])
         );
-        assert!(matches!(decide_files(&list, &[], no_read), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&list, &[], no_read, no_read), Verdict::Unproven(_)));
         assert!(matches!(
-            decide_files(&list, &["nope.txt".into()], no_read),
+            decide_files(&list, &["nope.txt".into()], no_read, no_read),
             Verdict::Unreadable(_)
         ));
     }

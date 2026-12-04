@@ -130,20 +130,47 @@ pub struct Grants {
     /// Every map path of a structural config, so a removed restriction is only read as one when
     /// the map that held it still exists.
     containers: BTreeSet<String>,
-    /// App-token steps that state their permissions (`permission-<scope>` inputs).
-    mint_explicit: u32,
-    /// App-token steps that state none, so the token inherits every permission of the App's
-    /// installation, which is not readable here.
-    mint_inherit: u32,
+    /// A separate credential for each mint step. Stable step IDs survive reordering.
+    mints: BTreeMap<(String, String), Mint>,
+    /// App or token repository selection by enclosing configuration object.
+    config_repos: BTreeMap<String, ConfigRepos>,
     /// Set when a grant-keyword-free config did not parse. Harmless when the other side declares
     /// nothing, but it cannot show that a restriction the other side declared survived.
     unparsed: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepoTargets {
+    All,
+    Selected(BTreeSet<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigRepos {
+    owner: Option<String>,
+    targets: RepoTargets,
+    /// An explicit all-repository selection declares a grant even without a permission map.
+    explicit_all: bool,
+    /// `selected` without a list refers to an installation setting outside this file.
+    installation_selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mint {
+    owner: String,
+    app: Option<String>,
+    repos: RepoTargets,
+    /// No inputs means the installation's (unreadable) full permissions.
+    permissions: Option<BTreeMap<String, Level>>,
+}
+
 impl Grants {
     /// Whether the text declared any grant, restriction or resource.
     fn is_grant_bearing(&self) -> bool {
-        !self.scopes.is_empty() || !self.resources.is_empty() || !self.restrictions.is_empty()
+        !self.scopes.is_empty()
+            || !self.resources.is_empty()
+            || !self.restrictions.is_empty()
+            || !self.config_repos.is_empty()
     }
 
     fn raise(&mut self, scope: String, level: Level) {
@@ -169,11 +196,6 @@ impl Grants {
 pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
     let mut out = Vec::new();
     for (scope, &level) in &head.scopes {
-        // A base token that inherits the whole installation already holds whatever an explicit
-        // `permission-*` request can name.
-        if scope.starts_with("mint:") && base.mint_inherit > 0 {
-            continue;
-        }
         let before = base.effective(scope);
         if level > before {
             out.push(format!("{scope}: {} -> {}", before.name(), level.name()));
@@ -200,11 +222,8 @@ pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
     for resource in head.resources.difference(&base.resources) {
         out.push(format!("new {resource}"));
     }
-    // A minted token with no stated permissions inherits the whole installation; with no token
-    // minted before, that is a new credential of unstated width.
-    if head.mint_inherit > 0 && base.mint_inherit == 0 && base.mint_explicit == 0 {
-        out.push("new App token inheriting the installation's permissions".into());
-    }
+    config_repo_widenings(base, head, &mut out);
+    mint_widenings(base, head, &mut out);
     for (path, parent) in &base.restrictions {
         if !head.restrictions.contains_key(path) && head.containers.contains(parent) {
             out.push(format!("removed restriction {path}"));
@@ -213,13 +232,108 @@ pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
     out
 }
 
-/// Whether the head's App tokens may inherit more than the base stated: a token stopped stating
-/// its permissions (an explicit one was converted), or one was added beside explicit-only tokens.
-fn inherits_unknown_installation(base: &Grants, head: &Grants) -> bool {
-    let converted =
-        head.mint_inherit > base.mint_inherit && head.mint_explicit < base.mint_explicit;
-    let added_beside = base.mint_inherit == 0 && base.mint_explicit > 0 && head.mint_inherit > 0;
-    converted || added_beside
+fn config_repo_widenings(base: &Grants, head: &Grants, out: &mut Vec<String>) {
+    for (path, repos) in &head.config_repos {
+        let previous = base.config_repos.get(path);
+        if previous.map(|old| &old.owner) != Some(&repos.owner)
+            && (previous.is_some() || repos.owner.is_some())
+        {
+            out.push(format!(
+                "new repository owner at {path}/: {}",
+                repos.owner.as_deref().unwrap_or("@current")
+            ));
+        }
+        match (previous.map(|old| &old.targets), &repos.targets) {
+            (Some(RepoTargets::All), _) => {}
+            (Some(RepoTargets::Selected(_)), RepoTargets::All) => {
+                out.push(format!("repository access at {path}/ widens to all repositories"));
+            }
+            (_, RepoTargets::Selected(_)) if previous.is_some_and(|p| p.installation_selected) => {}
+            (_, RepoTargets::Selected(names)) => {
+                for name in names {
+                    if !matches!(previous.map(|p| &p.targets), Some(RepoTargets::Selected(old)) if old.contains(name))
+                    {
+                        out.push(format!("new cfg{path}/{name}"));
+                    }
+                }
+            }
+            (None, RepoTargets::All) if repos.explicit_all => {
+                out.push(format!("new all-repository selection at {path}/"));
+            }
+            (None, RepoTargets::All) => {}
+        }
+    }
+    for (path, previous) in &base.config_repos {
+        if matches!(previous.targets, RepoTargets::Selected(_))
+            && head.containers.contains(path)
+            && !head.config_repos.contains_key(path)
+        {
+            out.push(format!("removed repository restriction at {path}/"));
+        }
+    }
+}
+
+fn mint_widenings(base: &Grants, head: &Grants, out: &mut Vec<String>) {
+    let mut removed: Vec<_> = base
+        .mints
+        .iter()
+        .filter(|(key, _)| !head.mints.contains_key(*key))
+        .map(|(_, token)| token)
+        .collect();
+    for (key, token) in &head.mints {
+        let previous = base.mints.get(key);
+        if previous.is_none() {
+            if let Some(i) = removed.iter().position(|old| *old == token) {
+                removed.swap_remove(i);
+                continue;
+            }
+        }
+        if previous.is_some_and(|old| old.owner != token.owner)
+            || (previous.is_none() && !token.owner.is_empty())
+        {
+            out.push(format!(
+                "new mint-owner:{}",
+                if token.owner.is_empty() {
+                    "@current"
+                } else {
+                    &token.owner
+                }
+            ));
+        }
+        let old_repos = previous.map(|old| &old.repos);
+        match (old_repos, &token.repos) {
+            (Some(RepoTargets::All), _) if previous.is_some_and(|old| old.owner == token.owner) => {
+            }
+            (_, RepoTargets::All) => {
+                out.push(format!("new mint-repository:@all-of:{}", token.owner))
+            }
+            (_, RepoTargets::Selected(names)) => {
+                for name in names {
+                    if !matches!(old_repos, Some(RepoTargets::Selected(old)) if old.contains(name))
+                    {
+                        out.push(format!("new mint-repository:{name}"));
+                    }
+                }
+            }
+        }
+        if let Some(levels) = &token.permissions {
+            if previous.is_some_and(|old| old.permissions.is_none()) {
+                continue;
+            }
+            for (scope, level) in levels {
+                let before = previous
+                    .and_then(|old| old.permissions.as_ref())
+                    .and_then(|p| p.get(scope))
+                    .copied()
+                    .unwrap_or(Level::None);
+                if *level > before {
+                    out.push(format!("mint:{scope}: {} -> {}", before.name(), level.name()));
+                }
+            }
+        } else if previous.is_none() {
+            out.push("new App token inheriting the installation's permissions".into());
+        }
+    }
 }
 
 /// The result of comparing two files' grants across every unavailable default.
@@ -262,12 +376,29 @@ fn compare(base: &[Grants; 2], head: &[Grants; 2]) -> Cmp {
             shown(&restrictive)
         ));
     }
+    for (path, repos) in &head[0].config_repos {
+        if let Some(old) = base[0].config_repos.get(path) {
+            if matches!(
+                (&old.targets, &repos.targets),
+                (RepoTargets::Selected(_), RepoTargets::Selected(_))
+            ) && old.installation_selected != repos.installation_selected
+            {
+                return Cmp::Unknown(format!(
+                    "the selected repositories of the installation at {path}/ are unavailable"
+                ));
+            }
+        }
+    }
     // An App token that stopped stating its permissions inherits the installation's, which may
     // exceed what the base stated.
-    if inherits_unknown_installation(&base[0], &head[0]) {
+    if head[0].mints.iter().any(|(key, token)| {
+        base[0].mints.get(key).is_some_and(|old| {
+            old.app != token.app || (token.permissions.is_none() && old.permissions.is_some())
+        })
+    }) {
         return Cmp::Unknown(
-            "a minted App token now inherits the installation's permissions, which are \
-             unavailable, and the base stated its own"
+            "a minted App token changed installation or now inherits its permissions, which are \
+             unavailable"
                 .into(),
         );
     }
@@ -508,7 +639,7 @@ pub fn workflow_grants_under(text: &str, default: RepoDefault) -> Result<Grants,
         grants
             .jobs
             .insert(scalar(job_key).unwrap_or_else(|| "?".into()), job_grants);
-        collect_token_minting(job, &mut grants);
+        collect_token_minting(job, &scalar(job_key).ok_or("invalid job ID")?, &mut grants)?;
         match job.get("environment") {
             None => {}
             Some(Y::Str(name)) => {
@@ -537,10 +668,11 @@ pub fn workflow_grants_under(text: &str, default: RepoDefault) -> Result<Grants,
 /// A step that mints a GitHub App installation token states that token's grant in its `with:`
 /// inputs: `permission-<scope>` levels, and the `repositories` / `owner` it spans. A token that
 /// loses `repositories` spans every repository of the installation.
-fn collect_token_minting(job: &Y, grants: &mut Grants) {
+fn collect_token_minting(job: &Y, job_id: &str, grants: &mut Grants) -> Result<(), String> {
     let Some(Y::Seq(steps)) = job.get("steps") else {
-        return;
+        return Ok(());
     };
+    let mut unnamed = 0;
     for step in steps {
         let Some(Y::Str(uses)) = step.get("uses") else {
             continue;
@@ -549,51 +681,71 @@ fn collect_token_minting(job: &Y, grants: &mut Grants) {
         if !(uses.contains("app-token") || uses.contains("github-app")) {
             continue;
         }
-        let mut states_permissions = false;
-        let mut repositories: BTreeSet<String> = BTreeSet::new();
-        let mut owner: Option<String> = None;
-        if let Some(Y::Map(inputs)) = step.get("with") {
+        let id = step.get("id").and_then(scalar).unwrap_or_else(|| {
+            unnamed += 1;
+            format!("#{unnamed}")
+        });
+        let mut permissions = BTreeMap::new();
+        let mut names = BTreeSet::new();
+        let mut owner = String::new();
+        let mut app = None;
+        if let Some(with) = step.get("with") {
+            let Y::Map(inputs) = with else {
+                return Err("invalid App-token inputs".into());
+            };
             for (k, v) in inputs {
-                let (Y::Str(key), Some(value)) = (k, scalar(v)) else {
-                    continue;
-                };
-                let key = key.trim().to_ascii_lowercase().replace('_', "-");
+                let key = scalar(k)
+                    .ok_or("invalid App-token input name")?
+                    .to_ascii_lowercase()
+                    .replace('_', "-");
+                let value = scalar(v).ok_or("invalid App-token input value")?;
                 if let Some(name) = key.strip_prefix("permission-") {
-                    states_permissions = true;
-                    if let Some(level) = Level::parse(&value) {
-                        grants.raise(format!("mint:{name}"), level);
-                    }
+                    permissions.insert(
+                        name.to_string(),
+                        Level::parse(&value).ok_or("unknown App-token permission")?,
+                    );
                 } else if matches!(key.as_str(), "repositories" | "repository") {
-                    repositories.extend(
+                    names.extend(
                         collapse_expressions(&value)
                             .split(|c: char| c.is_whitespace() || c == ',')
                             .filter(|r| !r.is_empty())
                             .map(mint_repository_name),
                     );
-                } else if key == "owner" && !value.is_empty() {
-                    grants.resources.insert(format!("mint-owner:{value}"));
-                    owner = Some(value.to_ascii_lowercase());
+                } else if key == "owner" {
+                    owner = collapse_expressions(&value).to_ascii_lowercase();
+                } else if matches!(key.as_str(), "app-id" | "client-id") {
+                    app = Some(value);
                 }
             }
         }
-        // With no permission inputs the token carries every permission of the installation.
-        if states_permissions {
-            grants.mint_explicit += 1;
+        let repos = if names.is_empty() && !owner.is_empty() {
+            RepoTargets::All
         } else {
-            grants.mint_inherit += 1;
+            if names.is_empty() {
+                names.insert(CURRENT_REPOSITORY.into());
+            }
+            RepoTargets::Selected(names)
+        };
+        // The workflow owner expression denotes the default owner. Its presence above
+        // still distinguishes an all-repository request from a current-repository request.
+        if owner == "${{github.repository_owner}}" {
+            owner.clear();
         }
-        // With no `repositories` input the token spans the current repository, or, when an
-        // `owner` is named, every repository of that owner's installation: two different targets.
-        if repositories.is_empty() {
-            repositories.insert(match owner {
-                Some(o) => format!("@all-of:{o}"),
-                None => CURRENT_REPOSITORY.to_string(),
-            });
-        }
-        for repo in repositories {
-            grants.resources.insert(format!("mint-repository:{repo}"));
+        let mint = Mint {
+            owner,
+            app,
+            repos,
+            permissions: (!permissions.is_empty()).then_some(permissions),
+        };
+        if grants
+            .mints
+            .insert((job_id.to_string(), id), mint)
+            .is_some()
+        {
+            return Err("ambiguous App-token step identity".into());
         }
     }
+    Ok(())
 }
 
 /// `text` with the whitespace inside each `${{ … }}` removed, so a list split on whitespace keeps
@@ -743,13 +895,13 @@ pub fn config_grants(text: &str) -> Result<Grants, String> {
         // decides. An unparseable keyword-free file declares nothing, but the failure is
         // recorded: `compare` needs it when the other side declared a restriction.
         match parse_yaml(text) {
-            Ok(root) => walk_config(&root, "", &mut grants),
+            Ok(root) => walk_config(&root, "", &mut grants)?,
             Err(why) => grants.unparsed = Some(why),
         }
         return Ok(grants);
     }
     let root = parse_yaml(text)?;
-    walk_config(&root, "", &mut grants);
+    walk_config(&root, "", &mut grants)?;
     Ok(grants)
 }
 
@@ -771,10 +923,14 @@ fn element_id(node: &Y, index: usize) -> String {
     index.to_string()
 }
 
-fn walk_config(node: &Y, path: &str, grants: &mut Grants) {
+fn walk_config(node: &Y, path: &str, grants: &mut Grants) -> Result<(), String> {
     match node {
         Y::Map(pairs) => {
             grants.containers.insert(path.to_string());
+            let mut repo_names = BTreeSet::new();
+            let mut has_repo_list = false;
+            let mut selection = None;
+            let mut has_permissions = false;
             for (k, v) in pairs {
                 let key = scalar(k).unwrap_or_else(|| "?".into());
                 let here = format!("{path}/{key}");
@@ -782,36 +938,82 @@ fn walk_config(node: &Y, path: &str, grants: &mut Grants) {
                     "permissions" | "default_permissions" => {
                         let before = grants.scopes.len();
                         grant_map(v, &here, grants);
-                        if grants.scopes.len() > before {
+                        if grants.scopes.len() > before
+                            || matches!(v, Y::Map(entries) if entries.is_empty())
+                        {
+                            has_permissions = true;
                             grants.restrictions.insert(here.clone(), path.to_string());
                         }
                     }
                     "repository_selection" => {
-                        if let Some(value) = scalar(v) {
-                            let level = match value.to_ascii_lowercase().as_str() {
-                                "selected" | "none" => Level::Read,
-                                _ => Level::Write, // `all`, or a value not known to be narrower
-                            };
-                            grants.raise(format!("cfg{here}:selection"), level);
+                        let value = scalar(v)
+                            .ok_or("invalid repository_selection")?
+                            .to_ascii_lowercase();
+                        if !matches!(value.as_str(), "all" | "selected" | "none") {
+                            return Err(format!("unknown repository_selection at {here}"));
+                        }
+                        selection = Some(value);
+                    }
+                    "repositories" | "repository_ids" | "repository_names" => {
+                        has_repo_list = true;
+                        let canonical = if key.eq_ignore_ascii_case("repository_ids") {
+                            "repository_ids"
+                        } else {
+                            "repositories"
+                        };
+                        if !matches!(v, Y::Str(_) | Y::Seq(_))
+                            || matches!(v, Y::Seq(items) if items.iter().any(|i| scalar(i).is_none()))
+                        {
+                            return Err(format!("unreadable repository list at {here}"));
+                        }
+                        for value in list_values(v) {
+                            repo_names
+                                .insert(format!("{canonical}:{}", value.to_ascii_lowercase()));
                         }
                     }
-                    "repositories" | "repository_ids" | "repository_names" | "scopes"
-                    | "oauth_scopes" | "token_scopes" => {
+                    "scopes" | "oauth_scopes" | "token_scopes" => {
                         list_resources(v, &here, grants);
                         grants.restrictions.insert(here.clone(), path.to_string());
                     }
                     _ => {}
                 }
-                walk_config(v, &here, grants);
+                walk_config(v, &here, grants)?;
+            }
+            if has_permissions || has_repo_list || selection.is_some() {
+                let all =
+                    selection.as_deref() == Some("all") || (!has_repo_list && selection.is_none());
+                let owner = node
+                    .get("owner")
+                    .map(|v| {
+                        scalar(v)
+                            .map(|s| s.to_ascii_lowercase())
+                            .ok_or_else(|| format!("unreadable repository owner at {path}/owner"))
+                    })
+                    .transpose()?;
+                grants.config_repos.insert(
+                    path.into(),
+                    ConfigRepos {
+                        owner,
+                        explicit_all: selection.as_deref() == Some("all"),
+                        installation_selected: !has_repo_list
+                            && selection.as_deref() == Some("selected"),
+                        targets: if all {
+                            RepoTargets::All
+                        } else {
+                            RepoTargets::Selected(repo_names)
+                        },
+                    },
+                );
             }
         }
         Y::Seq(items) => {
             for (i, item) in items.iter().enumerate() {
-                walk_config(item, &format!("{path}[{}]", element_id(item, i)), grants);
+                walk_config(item, &format!("{path}[{}]", element_id(item, i)), grants)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn grant_map(node: &Y, path: &str, grants: &mut Grants) {
@@ -840,24 +1042,21 @@ fn grant_map(node: &Y, path: &str, grants: &mut Grants) {
     }
 }
 
-fn list_resources(node: &Y, path: &str, grants: &mut Grants) {
+fn list_values(node: &Y) -> Vec<String> {
     match node {
-        Y::Seq(items) => {
-            for item in items {
-                if let Some(v) = scalar(item) {
-                    grants.resources.insert(format!("cfg{path}:{v}"));
-                }
-            }
-        }
-        Y::Str(s) => {
-            for v in s
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .filter(|v| !v.is_empty())
-            {
-                grants.resources.insert(format!("cfg{path}:{v}"));
-            }
-        }
-        _ => {}
+        Y::Seq(items) => items.iter().filter_map(scalar).collect(),
+        Y::Str(s) => s
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn list_resources(node: &Y, path: &str, grants: &mut Grants) {
+    for value in list_values(node) {
+        grants.resources.insert(format!("cfg{path}:{value}"));
     }
 }
 
@@ -1159,16 +1358,6 @@ fn json_field(body: &[u8], pointer: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{pointer} missing"))
 }
 
-fn read_at(gh: &Path, repo: &str, file: &str, sha: &str) -> Result<String, String> {
-    if !forge_pr_diff::safe_path(file) {
-        return Err("unsafe file path".into());
-    }
-    let path = format!("repos/{repo}/contents/{file}?ref={sha}");
-    forge_pr_diff::decode_contents(&crate::verdict_equivalence::gh_api_checked(
-        OP, gh, None, &path,
-    )?)
-}
-
 fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     let pr = args.pr;
     let pr_path = format!("repos/{repo}/pulls/{pr}");
@@ -1189,14 +1378,7 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
         Ok(b) => b,
         Err(why) => return Verdict::Unreadable(format!("could not read the PR base: {why}")),
     };
-    let merge_base = match crate::verdict_equivalence::gh_api_checked(
-        OP,
-        gh,
-        None,
-        &format!("repos/{repo}/compare/{base}...{head}"),
-    )
-    .and_then(|b| json_field(&b, "/merge_base_commit/sha"))
-    {
+    let merge_base = match forge_pr_diff::merge_base(OP, gh, repo, &base, &head) {
         Ok(m) => m,
         Err(why) => return Verdict::Unreadable(format!("could not read the merge base: {why}")),
     };
@@ -1213,8 +1395,8 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     };
     let verdict = decide_files(
         &entries,
-        |f| read_at(gh, repo, f, &merge_base),
-        |f| read_at(gh, repo, f, &head),
+        |f| forge_pr_diff::read_at(OP, gh, repo, f, &merge_base),
+        |f| forge_pr_diff::read_at(OP, gh, repo, f, &head),
     );
     // The file list is read live; a push while it was read makes it a different PR.
     match head_sha() {

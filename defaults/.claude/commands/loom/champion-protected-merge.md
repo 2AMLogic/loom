@@ -6,8 +6,7 @@ disable-model-invocation: true
 A sub-step of [`champion-pr-merge.md`](champion-pr-merge.md), asked from two places:
 the `merge-risk` criterion's "Self-release" step 1, when the PR touches the kept set, and the
 `critical-files` criterion's check-loop, for a critical-file hit no carve-out or class cleared.
-Define the functions below once per pass, before the criteria run. It never merges, never
-writes a label and never posts a comment: it returns a decision the two criteria act on.
+Define the functions below once per pass, before the criteria run. The evaluation returns a decision for the two criteria. The hold recorder updates the dispatcher when an existing hold changes disposition.
 
 ## The ruling
 
@@ -43,10 +42,9 @@ hold (its own keys, `champion-ratification-hold.md`) are not touched by it. `jud
    without the verb) or anything else defers: `WAIT`.
 3. **Reversal established.** `loom-daemon forge revert-safety <pr> --head <sha>` over every
    changed file. Anything but exit 0 waits, naming the file and why (a non-additive migration,
-   a label-schema removal, a publishing workflow, unreadable evidence).
-4. **All required CI green on the head.** `gh pr checks <pr> --required`: at least one
-   required check, every one `pass` or `skipping`. Pending waits (incomplete checks); failing
-   or cancelled waits; an empty or unreadable read waits.
+   a label-schema removal, a workflow with changed execution, unreadable evidence).
+4. **All required CI green on the head.** At least one CI context must be required by the base branch.
+   A missing, pending, failed or cancelled result waits. Queue authorization is issued after admission.
 5. **Two runtime-attributed Judge approvals** of this head (#16709), through the seam below.
    Missing waits; #16709 owns dispatching the second Judge.
 6. **Head re-read.** CI and approvals were read against the live PR; a head that moved since
@@ -84,20 +82,36 @@ protected_merge_register_watch() {
 ## The evaluation
 
 ```bash
-# protected_merge_required_ci_green <pr>: 0 only when the PR's required checks exist and every
-# one passed or was skipped. Sets PM_CI_WHY otherwise. `gh pr checks` exits non-zero for a
-# pending or failing check, so the JSON is read, never the exit code.
+# One snapshot at the PR's head. wait-checks reconciles the configured CI contexts
+# with their reported results and excludes the queue authorization issued after admission.
 protected_merge_required_ci_green() {
-  local out pending failing
-  PM_CI_WHY=""
-  out=$(gh pr checks "$1" --required --json bucket,name 2>/dev/null)
-  if [ -z "$out" ] || ! printf '%s\n' "$out" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
-    PM_CI_WHY="no required checks reported, or the read failed"; return 1
+  local out
+  if out=$(loom-daemon forge wait-checks "$1" --required-only --require-configured --timeout 0) &&
+     [ "$out" = "LOOM-CHECKS-GREEN $2" ]; then
+    return 0
   fi
-  failing=$(printf '%s\n' "$out" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
-  pending=$(printf '%s\n' "$out" | jq -r '[.[] | select(.bucket != "pass" and .bucket != "skipping" and .bucket != "fail" and .bucket != "cancel") | .name] | join(", ")')
-  [ -z "$failing" ] || { PM_CI_WHY="required checks failing: $failing"; return 1; }
-  [ -z "$pending" ] || { PM_CI_WHY="required checks incomplete: $pending"; return 1; }
+  PM_CI_WHY="required CI incomplete: ${out:-unreadable}"
+  return 1
+}
+
+# A same-head hold notice predating these safeguards needs one assessment. Record
+# the current disposition once per change within that hold episode. The dispatcher
+# may retry a waiting hold; only the normal merge criteria can release it.
+protected_merge_record_hold() {
+  local pr="$1" kind="$2" head="$3" result="$4" facts="$5" state marker update prior
+  case "$result" in WAIT) state=waiting ;; OPERATOR) state=operator ;; *) state=independent ;; esac
+  marker="<!-- champion:protected-merge state=$state head=$head -->"
+  update="<!-- champion:protected-assessment kind=$kind -->"
+  prior=$(jq -er --arg start "<!-- champion:$kind-hold -->" --arg update "$update" '
+    [.comments[].body] as $b
+    | ([$b | to_entries[] | select(.value | startswith($start)) | .key] | last) as $i
+    | select($i != null)
+    | [$b[$i:][] | select(startswith($start) or ((split("\n") | first) == $update))
+         | split("\n")[] | select(startswith("<!-- champion:protected-merge state="))]
+    | last // "legacy"' <<<"$facts") || return 1
+  [ "$prior" = "$marker" ] || ./.loom/scripts/post-comment.sh "$pr" --pr --body "$update
+$marker
+Champion rechecked the $kind hold at \`$head\`. Its protected-merge status is $state."
 }
 
 # protected_merge_eval <pr> <head>: sets PROTECTED_MERGE_RESULT (ADMIT | OPERATOR | WAIT),
@@ -128,7 +142,7 @@ protected_merge_eval() {
     PROTECTED_MERGE_WHY="reversal not established (forge revert-safety exit $rc${reasons:+: $reasons})"; return 0
   fi
 
-  protected_merge_required_ci_green "$pr" || { PROTECTED_MERGE_WHY="$PM_CI_WHY"; return 0; }
+  protected_merge_required_ci_green "$pr" "$head" || { PROTECTED_MERGE_WHY="$PM_CI_WHY"; return 0; }
 
   protected_merge_judge_evidence "$pr" "$head" ||
     { PROTECTED_MERGE_WHY="awaiting two Judge approvals of $head from different runtimes (#16709)"; return 0; }
@@ -163,16 +177,18 @@ protected_merge_admits_critical() {
 |---|---|---|
 | `ADMIT` | **PASS**, like a self-release: on a held PR set `RELEASE_REASON="protected-merge safeguards (#16712)"`, `MERGE_BLOCKED_BY_HOLD=false` and the reversal block; Step 2 carries `PROTECTED_MERGE_BLOCK` | **PASS** for that file, `PASS (protected-merge safeguards, #16712): <file>`; an open hold episode closes through the ordinary PASS row |
 | `OPERATOR` | hold as today; the hold bullet is `Permission increase (human approval, #16712): $PROTECTED_MERGE_WHY` and the notice carries `<!-- champion:protected-merge state=operator head=<sha> -->` | FAIL and the durable hold as today; the notice carries the same line and marker |
-| `WAIT` | hold as today; the bullet is `Awaiting automatic safeguards (#16712): $PROTECTED_MERGE_WHY — no operator action is needed; Champion re-checks every pass`, marker `state=waiting` | FAIL and the durable hold; the notice carries the same line and marker |
+| `WAIT` | hold as today; the bullet is `Awaiting automatic safeguards (#16712): $PROTECTED_MERGE_WHY — Champion rechecks for evidence or rework that establishes safe reversal`, marker `state=waiting` | FAIL and the durable hold; the notice carries the same line and marker |
 
 The markers let the census count the two kinds apart: `state=operator` is the human class,
 `state=waiting` is a PR the automatic safeguards will admit once their evidence exists. Both
 keep the existing `--release-hold` path: an operator may still release either by hand.
 
-A held PR is re-evaluated every pass: the merge-risk sticky hold runs "Self-release" for a
-held PR with no durable release signal, and the critical-file tick re-runs its criterion on
-every tick, so a PR held before this file existed is admitted the first pass its evidence is
-complete, and only then. On `ADMIT`, record the decision like a pass
+The daemon sends an unclassified legacy merge-risk or critical-file hold to Champion to
+assess it. While its trusted notice records `waiting`, CI and watch availability can change
+at the same head, so the dispatcher keeps re-evaluation eligible. If the current approval
+lacks runtime attribution, it requests the first bound Judge review, then excludes that
+runtime when requesting the second. Ratification and independent holds retain their own
+release conditions. On `ADMIT`, record the decision like a pass
 (`loom-daemon park-record decision --pr <pr> --outcome pass --confidence 1`) and build the
 Step 2 block:
 

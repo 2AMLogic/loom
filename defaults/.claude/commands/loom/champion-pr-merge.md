@@ -402,7 +402,7 @@ Full convention and rationale: `.loom/docs/untrusted-external-content.md`. A mar
 
 For each `loom:pr` PR, verify ALL of the safety criteria (`judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency`, `ci-green`), plus the `ratification` hold. If ANY criterion fails, do NOT merge.
 
-**Load the protected-merge functions first (#16712).** Before the first PR's criteria run, once per pass, read [`champion-protected-merge.md`](champion-protected-merge.md) and define its functions in the shell the criteria run in. `merge-risk` and `critical-files` call them; an undefined function holds the PR, so skipping this step is safe but leaves the kept-set path inert.
+**Load the protected-merge functions first (#16712).** Before the first PR's criteria run, once per pass, read [`champion-protected-merge.md`](champion-protected-merge.md) and define the functions from both “Seams to the sibling slices” and “The evaluation” in the shell the criteria run in. `merge-risk` and `critical-files` call them; an undefined function holds the PR, so skipping this step is safe but leaves the kept-set path inert.
 
 ### 0. PR facts: one read for every criterion (#12242)
 
@@ -1730,6 +1730,7 @@ kept_set_hit() {
 }
 
 # Only when the axes are red/unsure and no durable release signal fired:
+MERGE_RISK_PROTECTED_RESULT=""
 if [ "$OPEN_CONDITION" = true ] && kept_set_hit "$PR_NUMBER"; then
   loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold >/dev/null 2>&1 || true
   : # an operator-named release condition (#12594) is the hold, kept set or not
@@ -1738,6 +1739,7 @@ elif kept_set_hit "$PR_NUMBER"; then
   # (champion-protected-merge.md) admit it, or say why not: OPERATOR only for a grant
   # widening, WAIT for missing evidence. Both hold exactly as today.
   protected_merge_eval "$PR_NUMBER" "$(jq -r '.headRefOid' <<<"$PR_JSON")"
+  MERGE_RISK_PROTECTED_RESULT="$PROTECTED_MERGE_RESULT"
   if [ "$PROTECTED_MERGE_RESULT" = ADMIT ]; then
     if [ "$PRIOR_HOLD" = true ] && [ -z "$RELEASE_REASON" ]; then
       RELEASE_REASON="protected-merge safeguards (#16712)"
@@ -1802,6 +1804,10 @@ else
     loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold --confidence "$SELF_CONF" >/dev/null 2>&1 || true
     : # below threshold or disabled: hold as today
   fi
+fi
+if [ "$PRIOR_HOLD" = true ] && [ "$MERGE_BLOCKED_BY_HOLD" = true ]; then
+  protected_merge_record_hold "$PR_NUMBER" merge-risk "$(jq -r '.headRefOid' <<<"$PR_JSON")" \
+    "${MERGE_RISK_PROTECTED_RESULT:-}" "$PR_JSON"
 fi
 ```
 
@@ -2499,6 +2505,7 @@ extra_critical_hit() {
   return 1
 }
 
+CRITERION3_PROTECTED_RESULT=""
 extra_critical_paths_load
 if [ "${#EXTRA_CRITICAL_PATHS[@]}" -gt 0 ]; then
   # Fresh paginated read, names only (filename + previous_filename). A failed or empty read fails closed.
@@ -2567,6 +2574,7 @@ while IFS= read -r file; do
         CRITERION3_PROTECTED_FILES="${CRITERION3_PROTECTED_FILES:+$CRITERION3_PROTECTED_FILES, }$file"
         echo "PASS (protected-merge safeguards, #16712): $file -- $PROTECTED_MERGE_RECORD"
       else
+        CRITERION3_PROTECTED_RESULT="${PROTECTED_MERGE_RESULT:-WAIT}"
         echo "FAIL: Critical file modified: $file${CRITERION3_SUSPECT_LINE:+ -- suspect line [$CRITERION3_SUSPECT_SECTION]: $CRITERION3_SUSPECT_LINE}"
         exit 1
       fi
@@ -2603,7 +2611,7 @@ exactly a version-string line change.
 
 **Declared critical paths (#13542)**: `champion.extraCriticalPaths` in `.loom/config.json` (read via `loom-daemon config get champion.extraCriticalPaths --json`, committed file as the fallback) lets a repo add its own critical paths without editing Loom-managed files. Entries are bash globs matched against the full repo path (`*` crosses `/`; anchored, not substring), for both `filename` and `previous_filename`, so a rename out of a declared path holds. The check runs before `standing_auth_eval critical` and holds on **any** edit: no `standingAuthorizations` class, carve-out (version-only, suspect-line, `WF_BLAST`) or `merge-risk` self-release clears it, and declared paths are never added to `CRITICAL_PATTERNS` or the kept set. It can only add: a built-in pattern still holds with the key set. A non-array value, or an empty or non-string entry, is skipped with a `WARN` line and adds nothing. The FAIL line and the hold comment name the matched glob (`$CRITERION3_DECLARED_PATH`).
 
-**Protected-merge safeguards (#16712)**: a critical-file hit that the version-only, suspect-line and `WF_BLAST` carve-outs and every standing class left uncleared is asked of `protected_merge_admits_critical` ([`champion-protected-merge.md`](champion-protected-merge.md)) before it can FAIL. It passes (`PASS (protected-merge safeguards, #16712)`) only when the whole PR widens no grant (`forge grant-widening`), every changed file is additive or cleanly revertible (`forge revert-safety`: additive SQL migrations only, no label-schema removal, no publishing workflow), all required CI is green on the pinned head, two Judges on different runtimes approved that head (#16709) and the post-merge revert watch is registered for it (#16710). Anything else FAILs into the durable hold below, whose notice says whether the PR waits for the operator (`state=operator`, a grant widening) or for evidence (`state=waiting`). A repo-declared path (`champion.extraCriticalPaths`) exits before the loop and never reaches this check.
+**Protected-merge safeguards (#16712)**: a critical-file hit that the version-only, suspect-line and `WF_BLAST` carve-outs and every standing class left uncleared is asked of `protected_merge_admits_critical` ([`champion-protected-merge.md`](champion-protected-merge.md)) before it can FAIL. It passes (`PASS (protected-merge safeguards, #16712)`) only when the whole PR widens no grant (`forge grant-widening`), every changed file is additive or cleanly revertible (`forge revert-safety`: additive SQL migrations only, no label-schema removal, and the executable workflow definition preserved), all required CI is green on the pinned head, two Judges on different runtimes approved that head (#16709) and the post-merge revert watch is registered for it (#16710). Anything else FAILs into the durable hold below, whose notice says whether the PR waits for the operator (`state=operator`, a grant widening) or for evidence (`state=waiting`). A repo-declared path (`champion.extraCriticalPaths`) exits before the loop and never reaches this check.
 
 **Rationale**: Changes to these files have high impact; since #16712 the review that impact needs is two Judges on different runtimes plus a post-merge revert watch, and a human only for a grant widening.
 
@@ -3046,7 +3054,7 @@ whose `loom:blocked` a human removed is released (precheck (e)) and merges
 next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
 protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
 (`champion-critical-file-hold.md`, #9016, #16712); a ratification
-one is released only by the operator's own `clear the hold —` comment
+one is released when both trusted reviewer keys approve the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being
 `champion:ratification-release-respected` (a still-standing marker gets the

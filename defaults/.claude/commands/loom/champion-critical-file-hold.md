@@ -241,6 +241,9 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
       ;;
     defer) echo "#$PR_NUMBER: untrusted markers, no release honored (#10875)" ;;
     stands)
+      if [ "$CF_TRUST" = ok ]; then
+        protected_merge_record_hold "$PR_NUMBER" critical-file "$HEAD_SHA" "${CRITERION3_PROTECTED_RESULT:-}" "$CF_JSON"
+      fi
       # Idempotent; this and hold|rearm alone assert the hold.
       echo "Critical-file hold already posted for #$PR_NUMBER — hold stands, no comment"
       # #12933: the daemon drew this hold because the standing-authorization
@@ -283,7 +286,7 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
       # #16712: the protected-merge safeguards did not admit this PR. Say whether it waits for
       # the operator (a grant widening) or for evidence; the marker lets the census tell them apart.
       CF_PROTECTED_NOTE=""
-      case "${PROTECTED_MERGE_RESULT:-}" in
+      case "${CRITERION3_PROTECTED_RESULT:-}" in
         OPERATOR) CF_PROTECTED_NOTE="
 <!-- champion:protected-merge state=operator head=$HEAD_SHA -->
 - **Permission increase (human approval, #16712)**: ${PROTECTED_MERGE_WHY}" ;;

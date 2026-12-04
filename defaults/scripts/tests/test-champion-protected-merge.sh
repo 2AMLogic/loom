@@ -38,7 +38,7 @@ STUB_DIR="$(mktemp -d)"
 trap 'rm -f "$SRC"; rm -rf "$STUB_DIR"' EXIT
 
 for fn in protected_merge_judge_evidence protected_merge_register_watch \
-    protected_merge_required_ci_green protected_merge_eval protected_merge_admits_critical; do
+    protected_merge_required_ci_green protected_merge_record_hold protected_merge_eval protected_merge_admits_critical; do
     awk -v fn="$fn" '$0 ~ "^"fn"\\(\\) \\{"{f=1} f{print} f&&/^}/{exit}' "$PROTECTED_MD" >>"$SRC"
     grep -q "^$fn() {" "$SRC" && pass "$fn is shipped in champion-protected-merge.md" \
         || fail "$fn is shipped in champion-protected-merge.md"
@@ -46,13 +46,14 @@ done
 
 HEAD=0123456789abcdef0123456789abcdef01234567
 OTHER=fedcba9876543210fedcba9876543210fedcba98
-GREEN_CHECKS='[{"name":"ci","bucket":"pass"},{"name":"lint","bucket":"skipping"}]'
+GREEN_CHECKS="LOOM-CHECKS-GREEN $HEAD"
 
 # Stubs read their behaviour from the environment and log every call.
 cat >"$STUB_DIR/loom-daemon" <<'EOF'
 #!/usr/bin/env bash
 echo "loom-daemon $*" >>"$STUB_LOG"
 case "$1 $2" in
+  "forge wait-checks") [[ "$*" == "forge wait-checks 7 --required-only --require-configured --timeout 0" ]] || exit 2; printf '%s\n' "${STUB_CHECKS-}"; exit "${STUB_CHECKS_RC:-0}" ;;
   "forge grant-widening") printf '%s\n' "${STUB_GRANT_OUT:-GRANT_WIDENING=0}"; exit "${STUB_GRANT_RC:-0}" ;;
   "forge revert-safety") printf '%s\n' "${STUB_REVERT_OUT:-REVERT_SAFETY=1}"; exit "${STUB_REVERT_RC:-0}" ;;
   # Before #16709 / #16710 land, clap rejects the unknown subcommand with 2.
@@ -65,7 +66,6 @@ cat >"$STUB_DIR/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >>"$STUB_LOG"
 case "$1 $2" in
-  "pr checks") printf '%s' "${STUB_CHECKS-}"; exit "${STUB_CHECKS_RC:-0}" ;;
   "pr view") printf '%s\n' "${STUB_LIVE_HEAD-}"; exit 0 ;;
 esac
 exit 1
@@ -124,15 +124,18 @@ assert_eq WAIT "$(result "$out")" "unproven reversal -> WAIT (rework or evidence
 assert_contains "$(why "$out")" "db/migrations/0002.sql" "the reason names the file"
 
 echo "--- required CI must be complete and green on the head ---"
-out=$(decide "$HEAD" STUB_CHECKS='[{"name":"ci","bucket":"pending"}]' STUB_CHECKS_RC=8)
+out=$(decide "$HEAD" STUB_CHECKS="LOOM-CHECKS-TIMEOUT $HEAD ci" STUB_CHECKS_RC=8)
 assert_eq WAIT "$(result "$out")" "incomplete required checks -> WAIT"
-assert_contains "$(why "$out")" "incomplete: ci" "the reason names the pending check"
-out=$(decide "$HEAD" STUB_CHECKS='[{"name":"ci","bucket":"fail"}]' STUB_CHECKS_RC=1)
+assert_contains "$(why "$out")" "$HEAD ci" "the reason names the pending check"
+out=$(decide "$HEAD" STUB_CHECKS="LOOM-CHECKS-RED $HEAD ci" STUB_CHECKS_RC=1)
 assert_eq WAIT "$(result "$out")" "a failing required check -> WAIT"
-out=$(decide "$HEAD" STUB_CHECKS='[{"name":"ci","bucket":"cancel"}]' STUB_CHECKS_RC=1)
+out=$(decide "$HEAD" STUB_CHECKS="LOOM-CHECKS-TIMEOUT $HEAD ci" STUB_CHECKS_RC=1)
 assert_eq WAIT "$(result "$out")" "a cancelled required check -> WAIT"
 out=$(decide "$HEAD" STUB_CHECKS= STUB_CHECKS_RC=1)
 assert_eq WAIT "$(result "$out")" "no required checks, or an unreadable read -> WAIT"
+
+out=$(decide "$HEAD" STUB_CHECKS="LOOM-CHECKS-GREEN $OTHER")
+assert_eq WAIT "$(result "$out")" "green on a different head waits"
 
 echo "--- a moved head waits, and registers nothing ---"
 out=$(decide "$HEAD" STUB_LIVE_HEAD="$OTHER")
@@ -179,11 +182,33 @@ exit 0
 EOF
 chmod +x "$WORK/.loom/scripts/merge-pr.sh"
 
+# A standing legacy hold gets one assessment, then no duplicate comment on a repeat.
+cat >"$WORK/.loom/scripts/post-comment.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$4" >>"$STUB_LOG"
+EOF
+chmod +x "$WORK/.loom/scripts/post-comment.sh"
+assess() {
+  (cd "$WORK" && env STUB_LOG="$STUB_DIR/assess" bash -c "$(cat "$SRC")"'
+    protected_merge_record_hold 7 merge-risk "$1" "$2" "$3"' _ "$HEAD" "$1" "$2")
+}
+legacy=$(jq -n --arg h "$HEAD" '{comments:[{body:("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head="+$h+" -->")}]}')
+assess WAIT "$legacy"
+notice=$(cat "$STUB_DIR/assess")
+assert_contains "$notice" "state=waiting head=$HEAD" "the legacy hold records a same-head retry"
+waiting=$(jq --arg notice "$notice" '.comments += [{body:$notice}]' <<<"$legacy")
+: >"$STUB_DIR/assess"
+assess WAIT "$waiting"
+assert_eq "" "$(cat "$STUB_DIR/assess")" "an unchanged waiting disposition is silent"
+assess OPERATOR "$waiting"
+assert_contains "$(cat "$STUB_DIR/assess")" "state=operator head=$HEAD" "a widening stops the retry"
+
 # The stubs above only knew the decision verbs: teach them the calls the two real blocks make.
 cat >"$STUB_DIR/loom-daemon" <<'EOF'
 #!/usr/bin/env bash
 echo "loom-daemon $*" >>"$STUB_LOG"
 case "$1 $2" in
+  "forge wait-checks") [[ "$*" == "forge wait-checks 7 --required-only --require-configured --timeout 0" ]] || exit 2; printf '%s\n' "${STUB_CHECKS-}"; exit "${STUB_CHECKS_RC:-0}" ;;
   "forge grant-widening") printf '%s\n' "${STUB_GRANT_OUT:-GRANT_WIDENING=0}"; exit "${STUB_GRANT_RC:-0}" ;;
   "forge revert-safety") printf '%s\n' "${STUB_REVERT_OUT:-REVERT_SAFETY=1}"; exit "${STUB_REVERT_RC:-0}" ;;
   "forge distinct-runtime-approvals") exit "${STUB_JUDGE_RC:-2}" ;;
@@ -200,7 +225,6 @@ cat >"$STUB_DIR/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >>"$STUB_LOG"
 case "$1 $2" in
-  "pr checks") printf '%s' "${STUB_CHECKS-}"; exit "${STUB_CHECKS_RC:-0}" ;;
   "pr view") printf '%s\n' "${STUB_LIVE_HEAD-}"; exit 0 ;;
   "api "*) printf '%s\n' "${STUB_FILES-}"; exit "${STUB_FILES_RC:-0}" ;;
 esac

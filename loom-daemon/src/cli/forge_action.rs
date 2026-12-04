@@ -312,6 +312,10 @@ pub(crate) enum ForgeAction {
         #[arg(long)]
         required_only: bool,
 
+        /// Require at least one configured CI context (excluding queue authorization).
+        #[arg(long, requires = "required_only")]
+        require_configured: bool,
+
         /// No early RED (#12011): a failing check waits only while its job
         /// log cannot be read — a non-Actions failure waits until nothing is
         /// still pending; an Actions failure is RED at once, its completed
@@ -709,7 +713,7 @@ pub(crate) enum ForgeAction {
 
     /// `forge revert-safety <pr> [--head SHA] [--repo OWNER/REPO] [FILE...]` (#16712) — is every
     /// changed file (or every named one) additive or cleanly revertible? Migrations must be
-    /// additive SQL, the label schema may only add, and a workflow must not publish or deploy;
+    /// additive SQL, the label schema may only add, and workflow execution must stay unchanged;
     /// any other file is revertible. Backs Champion's protected-merge path.
     ///
     /// Exits 0 (`REVERT_SAFETY=1`), 1 (`REVERT_SAFETY=0` plus one `REVERT_SAFETY_UNPROVEN=` line
@@ -1529,6 +1533,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,
@@ -1538,6 +1543,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,

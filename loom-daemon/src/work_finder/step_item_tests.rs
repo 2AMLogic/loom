@@ -642,7 +642,7 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
             ),
         })
     };
-    let hold = serde_json::json!({"id": 30, "body": format!("{MERGE_RISK_HOLD_MARKER}\nheld")});
+    let hold = serde_json::json!({"id": 30, "body": format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")});
     let markers = |records: Vec<serde_json::Value>| {
         let bodies = records
             .iter()
@@ -690,7 +690,23 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
     assert_eq!(item.second_review, None);
 
-    // An approval no daemon dispatch binds asks for nothing.
-    let item = item_for(markers(vec![approval(10, "step-judge-20-1", "claude"), hold]));
-    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    // Two approvals already present before the hold still redraw Champion as CI/watch change.
+    let marked = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        lease(2, "step-judge-20-2", "codex"),
+        approval(10, "step-judge-20-1", "claude"),
+        approval(20, "step-judge-20-2", "codex"),
+        hold.clone(),
+    ]);
+    assert!(marked.retry_protected);
+    assert_eq!(item_for(marked).step(), Some(Step::ChampionHoldReevaluate));
+    let legacy = approval(10, "step-judge-20-1", "claude");
+    let request = item_for(markers(vec![legacy.clone(), hold.clone()]));
+    assert_eq!(request.step(), Some(Step::Judge));
+    assert!(request.second_review.unwrap().exclude_runtimes.is_empty());
+    let independent = serde_json::json!({"id": 35, "body": format!(
+        "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=independent head={HEAD} -->")});
+    let marked = markers(vec![legacy, hold, independent]);
+    assert!(!marked.retry_protected);
+    assert!(marked.second_review.is_none());
 }
