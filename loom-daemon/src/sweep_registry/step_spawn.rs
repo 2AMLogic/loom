@@ -93,6 +93,7 @@
 use super::*;
 use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
+use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
@@ -148,6 +149,11 @@ pub struct StepSpawnRequest {
     /// (#13029): read at the step's end for `champion.run`'s `auth_before`.
     /// `None` for a legacy hold or an item with no hold.
     pub hold_auth: Option<String>,
+    /// The step's kind and what the draw saw of its PR (#16722): sent with
+    /// the captain claim, kept on the grant, and sent again with a
+    /// no-progress release. `None` for a step not compared by input or one
+    /// whose inputs the draw could not read whole.
+    pub inputs: Option<crate::fleet_dispatch::table::Inputs>,
     /// #16709: the runtimes an independent second-review Judge step must
     /// not run on (those that already approved the head). Empty for every
     /// other step, which leaves the launch unchanged.
@@ -167,6 +173,7 @@ impl StepSpawnRequest {
             draw: None,
             story_points: None,
             hold_auth: None,
+            inputs: None,
             exclude_runtimes: Vec::new(),
         }
     }
@@ -202,6 +209,7 @@ pub struct StepRefusal {
     /// The runtime reported no usable seat. The captain and the local draw
     /// both use this signal to back off after a launch refusal.
     pub(crate) seat_unavailable: bool,
+    pub ci_gate: Option<Box<CiGateReading>>,
 }
 
 impl StepRefusal {
@@ -215,11 +223,17 @@ impl StepRefusal {
             hold_secs: None,
             writer_limit: None,
             seat_unavailable: false,
+            ci_gate: None,
         }
     }
 
     fn with_seat_unavailable(mut self, seat_unavailable: bool) -> Self {
         self.seat_unavailable |= seat_unavailable;
+        self
+    }
+
+    fn with_ci_gate(mut self, reading: Option<Box<CiGateReading>>) -> Self {
+        self.ci_gate = self.ci_gate.or(reading);
         self
     }
 
@@ -249,9 +263,10 @@ pub(crate) fn captain_claim(
     root: &Path,
     item: u32,
     role: StepRole,
+    inputs: Option<&crate::fleet_dispatch::table::Inputs>,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role) {
+    match crate::fleet_dispatch::worker::claim(root, item, role, inputs) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
@@ -355,6 +370,7 @@ pub struct PreparedStep {
     claim: Option<lease::ClaimFacts>,
     /// The captain's grant, when it gave one (#12450).
     assignment: Option<crate::fleet_dispatch::worker::Grant>,
+    ci_gate: Option<Box<CiGateReading>>,
     _mid_spawn: roll_gate::MidSpawn,
 }
 
@@ -385,15 +401,13 @@ pub(crate) fn landed_refusal(item: u32, pr: u32) -> StepRefusal {
 /// asked once per cooldown, not once per tick.
 pub const CI_PENDING_REASON: &str = "ci_pending";
 
-/// The head of PR `item` while CI is still running young at it, asked of
-/// the forge right before a Judge step claims it (#15972): the one moment
-/// pending CI costs a model session, so one read per spawn like
-/// [`landed_at_spawn`]'s, where the draw's per-tick hold is budgeted.
-/// `target` is the registry's `(gh, root, slug)`.
-pub(crate) fn ci_pending_at_spawn(
-    target: &(PathBuf, PathBuf, String),
-    item: u32,
-) -> Option<String> {
+/// The head of PR `item` with the gate's reading of it, asked of the forge
+/// right before a Judge step claims it (#15972): the one moment pending CI
+/// costs a model session, so one read per spawn like
+/// [`landed_at_spawn`]'s, where the draw's per-tick hold is budgeted. What
+/// was read rides to the step's span (#16728). `target` is the registry's
+/// `(gh, root, slug)`.
+pub(crate) fn ci_pending_at_spawn(target: &(PathBuf, PathBuf, String), item: u32) -> CiGateReading {
     let (gh_bin, root, _) = target;
     crate::pr_planning::ci_pending_head(root, gh_bin, item)
 }
@@ -480,6 +494,7 @@ impl SweepRegistry {
                 refusal.claim.as_deref(),
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
+                refusal.ci_gate.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -499,7 +514,8 @@ impl SweepRegistry {
         self.roll_gate
             .admit(&kind)
             .map_err(|e| StepRefusal::new("roll_paused", e))?;
-        let grant = captain_claim(&self.config.workspace_root, item, role)?;
+        let grant =
+            captain_claim(&self.config.workspace_root, item, role, request.inputs.as_ref())?;
         match self.begin_granted_step(request) {
             Ok(mut prepared) => {
                 prepared.assignment = grant;
@@ -530,28 +546,45 @@ impl SweepRegistry {
         }
         // After the launch admission (a busy seat refuses with no forge call),
         // before any lock, claim or session.
-        if role == StepRole::Judge {
-            let target = self.open_pr_listing_target();
-            if let Some(head) = target.as_ref().and_then(|t| ci_pending_at_spawn(t, item)) {
-                return Err(ci_pending_refusal(item, &head));
-            }
+        let ci_gate = (role == StepRole::Judge).then(|| {
+            Box::new(
+                self.open_pr_listing_target()
+                    .map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item)),
+            )
+        });
+        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
+            return Err(ci_pending_refusal(item, head).with_ci_gate(ci_gate));
         }
-        let sweep_id = generate_sweep_id(&kind);
+        self.claim_and_launch_step(request, launch, ci_gate)
+    }
+
+    fn claim_and_launch_step(
+        &mut self,
+        request: &StepSpawnRequest,
+        launch: StepLaunch,
+        ci_gate: Option<Box<CiGateReading>>,
+    ) -> std::result::Result<PreparedStep, StepRefusal> {
+        let (item, role) = (request.item, request.role);
+        let sweep_id = generate_sweep_id(&request.kind());
+        let gated = |refusal: StepRefusal| refusal.with_ci_gate(ci_gate.clone());
         let locked = if role.acts_on_pr() {
             self.acquire_pr_lock(item, &sweep_id)
         } else {
             self.acquire_lock(item, &sweep_id)
         };
-        locked.map_err(|e| StepRefusal::new("claimed", format!("{e:#}")))?;
+        locked.map_err(|e| gated(StepRefusal::new("claimed", format!("{e:#}"))))?;
         let claim = match self.pre_claim_step(item, role, &sweep_id, launch.runtime()) {
             Ok(claim) => claim,
             Err(refusal) => {
                 self.unwind_step_claim(item, role, &sweep_id, false);
-                return Err(refusal);
+                return Err(gated(refusal));
             }
         };
-        let mut prepared = self.spawn_prepared_step(request, &sweep_id, launch, false)?;
+        let mut prepared = self
+            .spawn_prepared_step(request, &sweep_id, launch, false)
+            .map_err(gated)?;
         prepared.claim = claim;
+        prepared.ci_gate = ci_gate;
         Ok(prepared)
     }
 
@@ -639,6 +672,7 @@ impl SweepRegistry {
                 launch,
                 claim: None,
                 assignment: None,
+                ci_gate: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
             Err(e) => {
@@ -831,6 +865,7 @@ impl SweepRegistry {
             mut launch,
             claim,
             assignment,
+            ci_gate,
             ..
         } = prepared;
         let (item, role) = (request.item, request.role);
@@ -852,6 +887,7 @@ impl SweepRegistry {
                 claim.as_ref(),
                 refusal.assignment_id.as_deref(),
                 None,
+                ci_gate.as_deref(),
             );
             return Err(refusal.into());
         }
@@ -953,6 +989,7 @@ impl SweepRegistry {
             admitted
                 .and_then(|a| a.preference.as_ref())
                 .and_then(|p| p.draw.as_deref()),
+            ci_gate.as_deref(),
         );
         if let Some(grant) = assignment {
             crate::fleet_dispatch::worker::note_spawned(
@@ -987,6 +1024,7 @@ impl SweepRegistry {
         claim: Option<&lease::ClaimFacts>,
         assignment_id: Option<&str>,
         captain: Option<&crate::fleet_dispatch::worker::Refusal>,
+        ci_gate: Option<&CiGateReading>,
     ) {
         self.record_step_dispatch_with(
             request,
@@ -1001,6 +1039,7 @@ impl SweepRegistry {
             None,
             None,
             None,
+            ci_gate,
         );
     }
 
@@ -1022,6 +1061,7 @@ impl SweepRegistry {
         runtime: Option<&str>,
         effort: Option<&str>,
         role_draw: Option<&RoleDrawRecord>,
+        ci_gate: Option<&CiGateReading>,
     ) {
         dispatch_step::record(
             &self.config.workspace_root,
@@ -1044,6 +1084,7 @@ impl SweepRegistry {
                 runtime,
                 effort,
                 role_draw,
+                ci_gate,
             },
         );
     }

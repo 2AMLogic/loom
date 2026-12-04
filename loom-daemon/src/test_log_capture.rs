@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::sync::Once;
 
 thread_local! {
-    static RECORDS: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    static RECORDS: RefCell<Vec<(Level, String, String)>> = const { RefCell::new(Vec::new()) };
     static ACTIVE: RefCell<bool> = const { RefCell::new(false) };
 }
 
@@ -36,8 +36,11 @@ impl Log for CaptureLogger {
         ACTIVE.with(|a| {
             if *a.borrow() {
                 RECORDS.with(|r| {
-                    r.borrow_mut()
-                        .push((record.level(), record.args().to_string()));
+                    r.borrow_mut().push((
+                        record.level(),
+                        record.target().to_owned(),
+                        record.args().to_string(),
+                    ));
                 });
             }
         });
@@ -49,6 +52,14 @@ static INIT: Once = Once::new();
 
 /// Run `f`, returning every `(Level, message)` it logged on this thread.
 pub fn capture_logs<F: FnOnce()>(f: F) -> Vec<(Level, String)> {
+    capture_logs_with_targets(f)
+        .into_iter()
+        .map(|(level, _, message)| (level, message))
+        .collect()
+}
+
+/// Run `f`, returning every `(Level, target, message)` it logged on this thread.
+pub fn capture_logs_with_targets<F: FnOnce()>(f: F) -> Vec<(Level, String, String)> {
     INIT.call_once(|| {
         // `set_max_level(Trace)` is required — without it the log macros
         // short-circuit before reaching the logger. Because it is set to the
@@ -62,5 +73,5 @@ pub fn capture_logs<F: FnOnce()>(f: F) -> Vec<(Level, String)> {
     ACTIVE.with(|a| *a.borrow_mut() = true);
     f();
     ACTIVE.with(|a| *a.borrow_mut() = false);
-    RECORDS.with(|r| r.borrow_mut().clone())
+    RECORDS.with(|r| r.take())
 }
