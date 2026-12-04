@@ -372,6 +372,11 @@ fn migrate_repo_owned_files(
                     .migration_kept
                     .push(format!("{entry}: kept the relative layout under .loom"));
             }
+            Migrated::KeptMarkdown(references) => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: check Markdown links before moving: {references}"));
+            }
             Migrated::KeptRegistered => {
                 report
                     .migration_kept

@@ -63,9 +63,17 @@ This preserves library imports and calls to siblings such as
 its managed paths entirely at runtime, pin it in `.loom/resync-ignore`
 until you update its imports.
 
-Role prompts used by a legacy symlink alias stay in place. Staged resync
-checks the invoking and primary checkouts for local helpers and aliases,
-including Git-ignored ones.
+Init and resync check inline Markdown links, images and reference definitions
+in tracked and non-ignored working files (`.md` and `.markdown`). A role file
+stays in place when a link points to it or a link in its prompt depends on
+its current directory. The report names the document, line and target so you
+can update the references when moving the role. A hook linked from a role
+prompt also keeps its path. Prompts used by a legacy symlink alias keep their paths too.
+
+Staged resync checks destination entries and Git ignore rules in the invoking
+and primary checkouts before proposing a move. This preserves local overrides
+when you apply the staging commit. It also checks both checkouts for Markdown
+references, local helpers and aliases.
 
 `.loom-project/` is not a resync surface: a move shows up as the repo's own
 change to commit. Under `resync-installed.sh --output`, the staged recipe's

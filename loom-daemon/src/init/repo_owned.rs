@@ -31,7 +31,7 @@
 //! sweeps in `scripts/install-loom.sh` / `scripts/uninstall-loom.sh` still
 //! clean up, whereas a wrongly-deleted repo file is unrecoverable data loss.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -50,7 +50,7 @@ pub(crate) fn project_owned_dir(workspace: &Path, dir: &str) -> PathBuf {
 }
 
 /// What [`migrate_repo_owned_to_project`] did with one repo-owned file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Migrated {
     /// The consumer-owned location held no copy, so the file was moved there.
     Moved,
@@ -72,6 +72,8 @@ pub(crate) enum Migrated {
     KeptReferenced,
     /// A Claude slash command is a symlink to this legacy prompt.
     KeptRegistered,
+    /// A Markdown link needs the role file at its current path.
+    KeptMarkdown(String),
     /// This untracked file is local to the checkout.
     KeptIgnoredSource,
     /// Git would omit the replacement for a tracked source.
@@ -116,6 +118,7 @@ pub(crate) fn migrate_repo_owned_to_project(
         return Ok(out);
     };
     let command_targets = std::cell::LazyCell::new(|| command_targets(workspace));
+    let markdown_links = std::cell::LazyCell::new(|| role_markdown_links(workspace));
     for &dir in PROJECT_OWNED_DIRS {
         // An incomplete defaults tree cannot establish that an absent file is repo-owned.
         let prefix = format!("{dir}/");
@@ -219,6 +222,16 @@ pub(crate) fn migrate_repo_owned_to_project(
                         .map_err(|e| format!("Failed to inspect {to_rel}: {e}"))?,
                 },
             };
+            let outcome = if matches!(outcome, Migrated::Moved | Migrated::Deduplicated) {
+                match &*markdown_links {
+                    Ok(links) => links
+                        .get(Path::new(&from_rel))
+                        .map_or(outcome, |locations| Migrated::KeptMarkdown(locations.join(", "))),
+                    Err(reason) => Migrated::KeptMarkdown(reason.clone()),
+                }
+            } else {
+                outcome
+            };
             if dir == "hooks" && !matches!(outcome, Migrated::Moved | Migrated::Deduplicated) {
                 keep_layout = true;
             }
@@ -270,6 +283,99 @@ fn hook_needs_managed_layout(path: &Path, shipped: &[&str]) -> bool {
                     && shipped.iter().any(|name| line.contains(name))
             })
     })
+}
+
+/// Index the Markdown links that would lose their source directory or target.
+/// Read the working files (including untracked documentation) before any role
+/// moves. Git's NUL separators keep punctuation in a filename unambiguous.
+fn role_markdown_links(workspace: &Path) -> Result<HashMap<PathBuf, Vec<String>>, String> {
+    let mut args = vec![
+        "grep",
+        "--no-color",
+        "--no-column",
+        "--no-heading",
+        "--no-break",
+        "--full-name",
+        "-z",
+        "-InoE",
+    ];
+    if crate::git_utils::is_git_repo(workspace) {
+        args.push("--untracked");
+    } else {
+        args.extend(["--no-index", "--exclude-standard"]);
+    }
+    // Inline links/images and reference definitions, including angle-bracket destinations.
+    const LINK: &str = r"(\]\(|^[[:space:]]*\[[^]]+\]:)[[:space:]]*(<[^>]+>|([^()[:space:]]|\([^()[:space:]]*\))+)";
+    args.extend(["-e", LINK, "--", ":(icase)*.md", ":(icase)*.markdown"]);
+    let output = crate::git_utils::git_run(workspace, &args).map_err(|e| e.to_string())?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err("could not inspect Markdown links".into());
+    }
+    let records = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    let mut records = records.as_str();
+    let canonical_workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+    let legacy = Path::new(".loom/roles");
+    let project = project_owned_dir(workspace, "roles");
+    let mut links: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    while !records.is_empty() {
+        let (doc, rest) = records.split_once('\0').ok_or("missing Markdown path")?;
+        let (line, rest) = rest
+            .split_once('\0')
+            .ok_or("missing Markdown line number")?;
+        let (matched, rest) = rest
+            .split_once('\n')
+            .ok_or("missing Markdown destination")?;
+        records = rest;
+        let Some(target) = matched
+            .strip_prefix("](")
+            .or_else(|| matched.split_once("]:").map(|(_, v)| v))
+        else {
+            continue;
+        };
+        let target = target.trim().trim_start_matches('<').trim_end_matches('>');
+        let target = target.split(['#', '?']).next().unwrap_or_default();
+        if target.is_empty()
+            || target.starts_with("//")
+            || target.contains("://")
+            || target.starts_with("mailto:")
+        {
+            continue;
+        }
+        let source = workspace.join(doc);
+        let Some(parent) = source.parent() else {
+            continue;
+        };
+        let destination = match target.strip_prefix('/') {
+            Some(repo_relative) => workspace.join(repo_relative),
+            None => parent.join(target),
+        };
+        let Ok(resolved) = destination.canonicalize() else {
+            continue;
+        };
+        let location = format!("{doc}:{line} -> {target}");
+        let doc = Path::new(doc);
+        let in_role = doc.parent() == Some(legacy);
+        if let Some(rel) = resolved
+            .strip_prefix(&canonical_workspace)
+            .ok()
+            .filter(|p| {
+                p.parent() == Some(legacy)
+                    || (in_role && p.parent() == Some(Path::new(".loom/hooks")))
+            })
+        {
+            links
+                .entry(rel.to_owned())
+                .or_default()
+                .push(location.clone());
+        }
+        if in_role
+            && !target.starts_with('/')
+            && project.join(target).canonicalize().ok().as_ref() != Some(&resolved)
+        {
+            links.entry(doc.to_owned()).or_default().push(location);
+        }
+    }
+    Ok(links)
 }
 
 fn destination_outcome(from: &Path, to: &Path) -> std::io::Result<Migrated> {
@@ -851,6 +957,36 @@ mod tests {
         let replacement = git(&["show", ":.loom-project/roles/team.md"]);
         assert!(replacement.status.success());
         assert_eq!(replacement.stdout, b"public");
+    }
+
+    #[test]
+    fn migration_preserves_markdown_links_into_and_out_of_role_prompts() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let git = |args: &[&str]| crate::git_utils::git_run(ws, args).unwrap();
+        assert!(git(&["init", "-q"]).status.success());
+        put(&ws.join("guide/README.md"), "[Runbook](../.loom/roles/incoming.md#team)");
+        put(&ws.join(".loom/roles/incoming.md"), "team instructions");
+        put(&ws.join(".loom/roles/builder.md"), "managed");
+        put(&ws.join(".loom/docs/handbook.md"), "handbook");
+        put(&ws.join(".loom/hooks/team.sh"), "team hook");
+        put(
+            &ws.join(".loom/roles/outgoing.md"),
+            "[Builder](builder.md), [handbook](../docs/handbook.md), [hook](../hooks/team.sh)",
+        );
+        put(
+            &ws.join(".loom/roles/mobile.md"),
+            "[external](https://example.org/) and [anchor](#here)",
+        );
+        assert!(git(&["add", "."]).status.success());
+
+        for _ in 0..2 {
+            let done = migrate(ws, &defaults);
+            assert!(ws.join(".loom/roles/incoming.md").is_file(), "{done:?}");
+            assert!(ws.join(".loom/roles/outgoing.md").is_file(), "{done:?}");
+            assert!(ws.join(".loom/hooks/team.sh").is_file(), "{done:?}");
+            assert!(ws.join(".loom-project/roles/mobile.md").is_file());
+        }
     }
 
     #[test]

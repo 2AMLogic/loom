@@ -694,6 +694,78 @@ else
     fail "in-place resync broke the wrapper"
 fi
 
+echo "Test group 21: applying staged resync preserves checkout-local destinations"
+REPO="$(make_fixture)"
+printf '#!/bin/sh\necho tracked-hook\n' > "$REPO/.loom/hooks/team.sh"
+chmod +x "$REPO/.loom/hooks/team.sh"
+printf 'tracked-role\n' > "$REPO/.loom/roles/team.md"
+printf 'unrelated\n' > "$REPO/.loom/roles/mobile.md"
+printf 'tracked prompt\n' > "$REPO/.loom/roles/alternate.md"
+printf 'tracked prompt\n' > "$REPO/.loom/roles/future.md"
+printf 'locally documented\n' > "$REPO/.loom/roles/manual.md"
+git -C "$REPO" add .loom
+git -C "$REPO" commit -qm 'Track team extensions'
+invoker="$WORKDIR/destination-invoker"
+git -C "$REPO" worktree add -qb destination-test "$invoker"
+mkdir -p "$REPO/.loom-project/hooks" "$invoker/.loom-project/roles"
+printf '*\n' > "$REPO/.loom-project/hooks/.gitignore"
+printf '#!/bin/sh\necho local-hook\n' > "$REPO/.loom-project/hooks/team.sh"
+chmod +x "$REPO/.loom-project/hooks/team.sh"
+printf 'team.md\nfuture.md\n' > "$invoker/.loom-project/roles/.gitignore"
+printf 'other local prompt\n' > "$invoker/.loom-project/roles/alternate.md"
+printf 'local-role\n' > "$invoker/.loom-project/roles/team.md"
+printf '[manual]: </.loom/roles/manual.md>\nUse the [manual].\n' > "$invoker/LOCAL.markdown"
+stage="$WORKDIR/destination-stage"
+OUT="$(cd "$invoker" && bash "$SCRIPT" --output "$stage" 2>&1)"
+recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Apply staged resync') &&
+   commit="$(git -C "$stage" rev-parse HEAD)" &&
+   git -C "$REPO" merge --ff-only "$commit" >/dev/null && git -C "$invoker" merge --ff-only "$commit" >/dev/null &&
+   [[ "$("$REPO/.loom-project/hooks/team.sh")" == local-hook &&
+      "$(cat "$invoker/.loom-project/roles/team.md")" == local-role &&
+      -f "$REPO/.loom/hooks/team.sh" && -f "$invoker/.loom/roles/team.md" &&
+      "$(cat "$invoker/.loom-project/roles/alternate.md")" == "other local prompt" &&
+      -f "$invoker/.loom/roles/alternate.md" && -f "$invoker/.loom/roles/future.md" &&
+      -f "$invoker/.loom/roles/manual.md" && "$OUT" == *"LOCAL.markdown:1"* &&
+      ! -e "$invoker/.loom-project/roles/future.md" && -f "$REPO/.loom-project/roles/mobile.md" ]]; then
+    pass "fast-forwarding both checkouts preserves local overrides and migrates the independent role"
+else
+    fail "applying the staged commit lost a local override or its tracked legacy file"
+fi
+
+echo "Test group 22: Markdown links into and out of role prompts survive resync"
+for mode in output in-place; do
+    REPO="$(make_fixture)"
+    mkdir -p "$REPO/.loom/docs" "$REPO/guide"
+    printf '[team](../.loom/roles/incoming.md#team)\n' > "$REPO/guide/README.md"
+    printf 'team instructions\n' > "$REPO/.loom/roles/incoming.md"
+    printf '[builder](builder.md), [handbook](../docs/handbook.md), [hook](../hooks/team.sh)\n' > "$REPO/.loom/roles/outgoing.md"
+    printf 'team hook\n' > "$REPO/.loom/hooks/team.sh"
+    printf 'handbook\n' > "$REPO/.loom/docs/handbook.md"
+    printf '[external](https://example.org/) and [local](#local)\n' > "$REPO/.loom/roles/mobile.md"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -qm 'Link to and from custom role prompts'
+    git -C "$REPO" config grep.column true
+    target="$REPO"
+    args=()
+    if [[ "$mode" == output ]]; then
+        target="$WORKDIR/markdown-stage"
+        args=(--output "$target")
+    fi
+    checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
+    if bash "$checker" "$REPO" >/dev/null &&
+       OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" &&
+       recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")" && [[ -n "$recipe" ]] &&
+       (cd "$target" && bash -c "$recipe" && git commit -qm 'Resync with Markdown links') &&
+       git -C "$REPO" merge --ff-only "$(git -C "$target" rev-parse HEAD)" >/dev/null &&
+       bash "$checker" "$REPO" >/dev/null && [[ -f "$REPO/.loom-project/roles/mobile.md" &&
+       "$OUT" == *"guide/README.md"* && "$OUT" == *"builder.md"* && "$OUT" == *"handbook.md"* ]]; then
+        pass "$mode: keeps and reports the working Markdown links and moves the independent prompt"
+    else
+        fail "$mode: migration broke a Markdown link or omitted its location"
+    fi
+done
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

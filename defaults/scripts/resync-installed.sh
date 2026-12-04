@@ -3031,6 +3031,46 @@ migration_layout_hold() {
     done
 }
 
+# Report repository Markdown links whose source or target depends on this role
+# file's legacy path. Git enumerates working files, including untracked docs,
+# while excluding ignored build trees. NULs delimit filenames and line numbers.
+migration_role_links() {
+    local root="$1" rel="$2" doc line match target parent resolved
+    local -a docs=(':(icase)*.md' ':(icase)*.markdown')
+    if [[ "$rel" == .loom/hooks/* ]]; then
+        # Hooks migrate first. A role's link must keep its hook target too.
+        docs=(':(icase).loom/roles/*.md' ':(icase).loom/roles/*.markdown')
+    fi
+    local link_re='(\]\(|^[[:space:]]*\[[^]]+\]:)[[:space:]]*(<[^>]+>|([^()[:space:]]|\([^()[:space:]]*\))+)'
+    git -C "$root" grep --untracked --no-color --no-column --no-heading --no-break --full-name \
+        -z -InoE -e "$link_re" -- "${docs[@]}" |
+        while IFS= read -r -d '' doc && IFS= read -r -d '' line && IFS= read -r match; do
+            if [[ "$match" == ']('* ]]; then
+                target="${match:2}"
+            else
+                target="${match#*\]:}"
+            fi
+            target="${target#"${target%%[![:space:]]*}"}"
+            target="${target#<}"
+            target="${target%>}"
+            target="${target%%[#?]*}"
+            case "$target" in ''|//*|*://*|mailto:*) continue ;; esac
+            parent="${doc%/*}"
+            [[ "$parent" != "$doc" ]] || parent=.
+            if [[ "$target" == /* ]]; then
+                resolved="$root$target"
+            else
+                resolved="$root/$parent/$target"
+            fi
+            if [[ "$resolved" -ef "$root/$rel" ||
+                  ( "$doc" == "$rel" && "$target" != /* && -e "$resolved" && ! "$resolved" -ef "$root/.loom-project/roles/$target" ) ]]; then
+                printf '%s:%s -> %s\n' "$doc" "$line" "$target"
+            fi
+        done
+    local -a status=("${PIPESTATUS[@]}")
+    [[ "${status[0]}" -le 1 && "${status[1]}" == 0 ]]
+}
+
 migration_duplicate() {
     local from="$1" to="$2" mode
     [[ ! -L "$to" && -f "$to" ]] &&
@@ -3066,7 +3106,7 @@ migration_duplicate() {
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
     local dir legacy name target rel settings root registration inventory tracked ignore_path ignore_reason ignore_rc installed="" split_reason link
-    local count index action
+    local count index action dest parent links
     local -a names actions tracked_sources
     local -a reference_roots=("$WRITE_ROOT")
     if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
@@ -3124,16 +3164,29 @@ migrate_repo_owned_to_project() {
                 warn "Could not read the Git index for $rel; left it in place."
                 continue
             fi
-            ignore_rc=0
-            git -C "$WRITE_ROOT" check-ignore -q -- "$ignore_path" || ignore_rc=$?
-            case "$ignore_rc" in
-                0) note "  skipped   $rel ($ignore_reason)"; continue ;;
-                1) ;; # Safe to continue planning the move.
-                *) warn "Could not check Git ignore rules for $ignore_path; kept $rel."; continue ;;
-            esac
-            # --output starts from Git, so read local registrations, aliases
-            # and pins in the invoking and primary checkouts as well.
+            # The staged commit can replace an ignored file when fast-forwarded.
+            # Check what Git and the filesystem see in each receiving checkout.
             for root in "${reference_roots[@]}"; do
+                ignore_rc=0
+                git -C "$root" check-ignore -q -- "$ignore_path" || ignore_rc=$?
+                case "$ignore_rc" in
+                    0) note "  skipped   $rel ($ignore_reason in $root)"; continue 2 ;;
+                    1) ;;
+                    *) warn "Could not check Git ignore rules for $ignore_path in $root; kept $rel."; continue 2 ;;
+                esac
+                if [[ "$root" != "$WRITE_ROOT" ]]; then
+                    dest="$root/.loom-project/$dir/$name"
+                    for parent in "$root/.loom-project" "$root/.loom-project/$dir"; do
+                        if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
+                            note "  skipped   $rel (cannot migrate through $parent)"
+                            continue 3
+                        fi
+                    done
+                    if [[ -e "$dest" || -L "$dest" ]] && ! migration_duplicate "$legacy/$name" "$dest"; then
+                        warn "$rel: a different entry exists at $dest; kept the legacy file."
+                        continue 2
+                    fi
+                fi
                 if [[ "$root" != "$WRITE_ROOT" ]] && (IGNORE_FILE="$root/.loom/resync-ignore"; is_ignored "$dir/$name"); then
                     note "  skipped   $rel (pinned in $root/.loom/resync-ignore — left in place)"
                     continue 2
@@ -3157,6 +3210,13 @@ migrate_repo_owned_to_project() {
                             continue 3
                         fi
                     done < <(find -L "$root/.claude/commands" -type f -name '*.md' -print0 2>/dev/null)
+                fi
+                if ! links="$(migration_role_links "$root" "$rel")"; then
+                    warn "Could not check Markdown links in $root; kept $rel."
+                    continue 2
+                elif [[ -n "$links" ]]; then
+                    note "  skipped   $rel (update Markdown links before moving: $links)"
+                    continue 2
                 fi
             done
             if [[ ! -e "$target" && ! -L "$target" ]]; then
