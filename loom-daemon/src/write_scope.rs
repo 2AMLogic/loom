@@ -242,22 +242,38 @@ fn origin_of(root: &Path) -> Option<String> {
     v
 }
 
-/// A root's remotes, re-read at most once a minute: [`gate_root`] runs on
-/// every dispatch tick for every workspace.
-fn remotes_cached(root: &Path) -> Vec<target::Remote> {
-    type Entry = (Vec<target::Remote>, std::time::Instant);
-    static M: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
-    let m = M.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((r, at)) = m.lock().ok().and_then(|m| m.get(root).cloned()) {
-        if at.elapsed() < std::time::Duration::from_secs(60) {
-            return r;
+/// Cache the remotes for one minute between dispatch ticks. A new writer
+/// can mean that the path was registered again under a different owner, so
+/// its first probe must also resolve a fresh target.
+fn remotes_cached(root: &Path, writer: Option<&Path>) -> Vec<target::Remote> {
+    struct Entry {
+        remotes: Vec<target::Remote>,
+        writer: Option<PathBuf>,
+        read_at: std::time::Instant,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(entry) = map.get(root) {
+            if entry.writer.as_deref() == writer
+                && entry.read_at.elapsed() < std::time::Duration::from_secs(60)
+            {
+                return entry.remotes.clone();
+            }
         }
     }
-    let r = target::read_remotes(root);
-    if let Ok(mut m) = m.lock() {
-        m.insert(root.to_path_buf(), (r.clone(), std::time::Instant::now()));
+    let remotes = target::read_remotes(root);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(
+            root.to_path_buf(),
+            Entry {
+                remotes: remotes.clone(),
+                writer: writer.map(Path::to_path_buf),
+                read_at: std::time::Instant::now(),
+            },
+        );
     }
-    r
+    remotes
 }
 
 /// Is `repo` the origin of a registered workspace, or of `checkout` when that
@@ -266,10 +282,17 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
     if checkout.join(".loom").is_dir() && checkout_origin.is_some_and(|o| eq(o, repo)) {
         return true;
     }
-    crate::workspace_registry::WorkspaceRegistry::load_effective_roots(checkout)
-        .iter()
-        .filter_map(|r| origin_of(r))
-        .any(|o| eq(&o, repo))
+    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
+    let checkout = crate::workspace_registry::normalize_path(checkout);
+    registry.effective_roots(&checkout).iter().any(|root| {
+        // For the current checkout use the origin the gate just resolved.
+        // The path may have belonged to another repository before registration.
+        if root == &checkout {
+            checkout_origin.is_some_and(|origin| eq(origin, repo))
+        } else {
+            origin_of(root).is_some_and(|origin| eq(&origin, repo))
+        }
+    })
 }
 
 /// The Loom checkout containing `dir` (a linked worktree resolves to its main
@@ -564,9 +587,13 @@ fn probe_for_conn(
     )
 }
 
-/// [`probe_for`] under `root`'s own credential, run through `gh`.
-fn probe_for_root(root: &Path, gh: &Path) -> Box<dyn PermissionProbe> {
-    probe_for(root, crate::credential_preflight::gh_config_dir_for_root(root), gh)
+/// Resolve the target remotes and permission probe under the same writer.
+fn root_remotes_and_probe(
+    root: &Path,
+    gh: &Path,
+) -> (Vec<target::Remote>, Box<dyn PermissionProbe>) {
+    let writer = crate::credential_preflight::gh_config_dir_for_root(root);
+    (remotes_cached(root, writer.as_deref()), probe_for(root, writer, gh))
 }
 
 /// May the daemon's per-workspace passes write from `root`? The target is
@@ -599,9 +626,8 @@ pub fn root_writable_with_at(root: &Path, gh: &Path, what: &str) -> Verdict {
 
 /// [`root_writable_with`], keeping the refusal class for [`gate`].
 fn root_decision_with(root: &Path, gh: &Path) -> Decision {
-    let remotes = remotes_cached(root);
+    let (remotes, probe) = root_remotes_and_probe(root, gh);
     let origin = target::origin_nwo(&remotes);
-    let probe = probe_for_root(root, gh);
     let managed = |r: &str| is_managed(root, origin.as_deref(), r);
     let gh_repo = std::env::var("GH_REPO").ok();
     let decision = decide_classified(
@@ -657,7 +683,8 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
             format!("`{repo}` is not an OWNER/REPO"),
         );
     };
-    let origin = target::origin_nwo(&remotes_cached(root));
+    let (remotes, probe) = root_remotes_and_probe(root, gh);
+    let origin = target::origin_nwo(&remotes);
     let managed = |r: &str| is_managed(root, origin.as_deref(), r);
     decide_classified(
         &Inputs {
@@ -669,7 +696,7 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
             origin: origin.as_deref(),
             managed: &managed,
         },
-        probe_for_root(root, gh).as_ref(),
+        probe.as_ref(),
     )
 }
 
@@ -737,7 +764,7 @@ fn emit_refused(root: &Path, credential_dir: Option<&Path>, decision: &Decision,
 fn gate(key: String, root: &Path, decision: &Decision, what: &str) -> bool {
     let verdict = &decision.verdict;
     if !verdict.is_allowed() {
-        // The gates probe the root's own credential (`probe_for_root`).
+        // The gates probe the root's own credential (`root_remotes_and_probe`).
         let dir = crate::credential_preflight::gh_config_dir_for_root(root);
         emit_refused(root, dir.as_deref(), decision, what);
     }
