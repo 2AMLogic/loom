@@ -227,37 +227,43 @@ fn not_in_installation_hint(nwo: &str) -> String {
     )
 }
 
-/// `origin`'s `owner/repo` for each root, cached for the process (remotes
-/// do not move under a running daemon often enough to re-read per call).
-fn origin_of(root: &Path) -> Option<String> {
-    static M: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
-    let m = M.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = m.lock().ok().and_then(|m| m.get(root).cloned()) {
-        return v;
-    }
-    let v = target::origin_nwo(&target::read_remotes(root));
-    if let Ok(mut m) = m.lock() {
-        m.insert(root.to_path_buf(), v.clone());
-    }
-    v
-}
-
-/// A root's remotes, re-read at most once a minute: [`gate_root`] runs on
-/// every dispatch tick for every workspace.
+/// Reuse remotes across dispatch ticks while the checkout and its Git config
+/// are current. Re-registering the same path can keep the same owner and writer.
 fn remotes_cached(root: &Path) -> Vec<target::Remote> {
-    type Entry = (Vec<target::Remote>, std::time::Instant);
-    static M: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
-    let m = M.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((r, at)) = m.lock().ok().and_then(|m| m.get(root).cloned()) {
-        if at.elapsed() < std::time::Duration::from_secs(60) {
-            return r;
+    use crate::git_utils::checkout_facts::ConfigWatch;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct Entry {
+        remotes: Vec<target::Remote>,
+        config: Arc<ConfigWatch>,
+        read_at: Instant,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Entry>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = cache.lock().ok().and_then(|m| m.get(root).cloned());
+    let config = if let Some(entry) = cached.filter(|e| e.config.still_valid(root)) {
+        if entry.read_at.elapsed() < Duration::from_secs(60) {
+            return entry.remotes.clone();
         }
+        // The periodic reread can reuse the same set of watched config files.
+        Some(Arc::clone(&entry.config))
+    } else {
+        ConfigWatch::capture(root, Duration::from_secs(10)).map(Arc::new)
+    };
+    let remotes = target::read_remotes(root);
+    if let (Some(config), Ok(mut map)) = (config, cache.lock()) {
+        map.insert(
+            root.to_owned(),
+            Arc::new(Entry {
+                remotes: remotes.clone(),
+                config,
+                read_at: Instant::now(),
+            }),
+        );
     }
-    let r = target::read_remotes(root);
-    if let Ok(mut m) = m.lock() {
-        m.insert(root.to_path_buf(), (r.clone(), std::time::Instant::now()));
-    }
-    r
+    remotes
 }
 
 /// Is `repo` the origin of a registered workspace, or of `checkout` when that
@@ -268,7 +274,7 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
     }
     crate::workspace_registry::WorkspaceRegistry::load_effective_roots(checkout)
         .iter()
-        .filter_map(|r| origin_of(r))
+        .filter_map(|r| target::origin_nwo(&remotes_cached(r)))
         .any(|o| eq(&o, repo))
 }
 

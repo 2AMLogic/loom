@@ -33,7 +33,7 @@ use crate::env_test_support::EnvGuard;
 /// The two-owner host: A's writer as the process credential, B's checkout
 /// registered against B's writer, and the fake `gh`.
 struct TwoOwners {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     _env: EnvGuard,
     root_b: PathBuf,
     repo_b: String,
@@ -85,6 +85,7 @@ impl TwoOwners {
              if [ \"$GH_CONFIG_DIR\" = '{b}' ]; then\n\
                case \"$*\" in\n\
                  *installation/repositories*) echo '{listing}'; exit 0;;\n\
+                 'api repos/{repo}-read-only --jq'*) echo '{{\"pull\":true}}'; exit 0;;\n\
                  'api repos/{repo} --jq'*) echo '{{}}'; exit 0;;\n\
                  'api repos/{repo}/issues/7') echo '{{\"body\":\"held\",\"labels\":[]}}'; exit 0;;\n\
                  'api -X PATCH repos/{repo}/issues/7'*) echo '{{}}'; exit 0;;\n\
@@ -111,7 +112,7 @@ impl TwoOwners {
             .and_set("GH_REPO", None)
             .and_set("LOOM_REPO", None);
         Self {
-            _tmp: tmp,
+            tmp,
             _env: env,
             root_b,
             repo_b,
@@ -243,6 +244,62 @@ fn may_write_from_probes_the_credential_the_write_carries_body() {
     let (d, dir) = may_write_decision(&h.root_b, None, &default_gh());
     assert_eq!(d.verdict, Verdict::Allow(h.repo_b.clone()));
     assert_eq!(dir.as_deref(), Some(h.b_cfg.as_path()));
+}
+
+/// Re-registering a checkout can change its repository without changing its writer.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo() {
+    first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body();
+}
+
+#[serial_test::serial]
+fn first_dispatch_after_same_owner_reregistration_checks_the_new_repo_body() {
+    use crate::workspace_registry::WorkspaceRegistry;
+
+    let h = TwoOwners::new(true, true);
+    let _registry_path =
+        EnvGuard::set("LOOM_WORKSPACES_PATH", h.tmp.path().join("workspaces.json"));
+    // Exercise the registered-workspace path through is_managed as well.
+    std::fs::remove_dir(h.root_b.join(".loom")).unwrap();
+    let mut registry = WorkspaceRegistry::default();
+    let set_origin = |repo: &str| {
+        git(
+            &h.root_b,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("https://github.com/{repo}.git"),
+            ],
+        );
+    };
+    let read_only = format!("{}-read-only", h.repo_b);
+    set_origin(&read_only);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(!gate_root(&h.root_b, "dispatch"));
+
+    assert!(registry.remove(&h.root_b));
+    registry.save_default().unwrap();
+    set_origin(&h.repo_b);
+    registry.add(&h.root_b, None).unwrap();
+    registry.save_default().unwrap();
+    assert!(gate_root(&h.root_b, "dispatch"));
+
+    let probes: Vec<_> = h
+        .calls()
+        .into_iter()
+        .filter(|(_, args)| args.starts_with("api repos/"))
+        .collect();
+    let b = TwoOwners::dir(&h.b_cfg);
+    assert_eq!(
+        probes,
+        vec![
+            (b.clone(), format!("api repos/{read_only} --jq .permissions // {{}}")),
+            (b, format!("api repos/{} --jq .permissions // {{}}", h.repo_b)),
+        ]
+    );
 }
 
 /// Nothing registered (a CLI process, a single-owner host): the gate keeps
