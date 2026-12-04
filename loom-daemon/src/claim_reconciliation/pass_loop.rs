@@ -138,6 +138,12 @@ pub(super) fn run_reconciliation_pass_over_roots(
         // returns early there). The merged-stack pass below reads only the
         // merge records this wrote, not any state it mutated.
         merge_observation::reconcile(gh_bin, root);
+        // #16710: after the observation pass, so a merge it just confirmed is
+        // judged this tick. Returns before any forge call when the workspace
+        // holds no open watch; each watch ties its registered head to the
+        // commit it landed as, judges that commit's required checks, and
+        // lands a revert through the repository's own protections on red.
+        crate::main_ci_watch::reconcile(gh_bin, root);
         // #14903: stacked children of a parent that merged outside
         // merge-pr.sh — still based on the merged parent's branch, or
         // already retargeted onto the default branch by GitHub's

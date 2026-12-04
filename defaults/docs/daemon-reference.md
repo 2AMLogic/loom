@@ -2968,6 +2968,43 @@ enables it. With it off, the red-main-fix lane reads CI on `main` instead.
 Each run emits a `build_gate.run` span (`stage=main_health`). See
 [`build-gate.md` → Where the gate runs](build-gate.md#where-the-gate-runs-11690).
 
+### Main-branch CI watch for protected merges (#16710)
+
+The gate above reacts to any red `main`. A merge Champion landed through the
+protected path (#16708) gets one more thing: a **watch** that reverts it
+automatically when the commit it landed as fails a *required* check.
+
+- `loom-daemon main-ci-watch register --pr N --head <sha>` is Champion's one
+  call before the merge. Exit 0 means a watch for `(PR, head)` is on disk in
+  the canonical checkout's `.loom/state/main-ci-watch/`; anything else keeps
+  the PR on hold. Idempotent for the same head.
+- The claim-reconciliation tick steps every open watch. It ties the merge to
+  the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
+  merge-queue group commit) only when the PR merged at exactly the registered
+  head, then reads that commit's required contexts until they conclude:
+  `green`, or `reverting` on a completed failure. A cancelled, missing or
+  still-running check is not a verdict; past a bounded window the watch ends
+  `unresolved` and says why — on the PR, in the log and in telemetry.
+- A revert is the reverse of the PR's **own** diff applied on top of the
+  current default branch, so later commits — including other PRs in the same
+  merge-queue group — are preserved. It is opened as a PR on
+  `loom/revert/pr-<N>-<sha>`. In a direct-merge repository it lands once the
+  revert head's required checks are green, through the same `forge_merge_pr`
+  call `merge-pr.sh` makes, pinned to that head. In a merge-queue repository
+  the PR is offered to review (`loom:review-requested`) instead, because the
+  queue's own authorization check requires a Judge. A conflicting or refused
+  revert is never forced.
+- `loom-daemon main-ci-watch list` prints every watch of the checkout;
+  `loom-daemon main-ci-watch tick` runs one pass by hand.
+  `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
+  unsettled CI or an unlanded revert is waited on.
+- Telemetry: one `main_ci_watch.event` record per landing, revert or
+  unresolved watch, emitted once per workspace across restarts
+  ([`telemetry-schema.md`](telemetry-schema.md#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch)).
+
+A red `main` that no registered merge explains is still the gate's to
+surface: this watch reverts registered protected merges only.
+
 ## Gate verdicts: VERIFIED_RED vs UNEVALUATED (#3974)
 
 A safety gate that fails closed on **its own** infrastructure failures converts

@@ -203,6 +203,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`champion.run`](#championrun--what-one-champion-merge-or-hold-reevaluate-run-decided) | log, OTLP only | `observability/step_verdict.rs` (`emit_drain`), `observability/champion_run.rs` |
 | [`merge.queue.observed`](#mergequeueobserved--the-merge-queue-as-an-existing-read-saw-it) | log, OTLP only | `forge_merge_queue/group_github.rs` (`GroupForge::groups`) |
 | [`merge.queue.regime`](#mergequeueregime--the-merge-queue-settings-on-change-only) | log, OTLP only | `forge_merge_queue/group_run.rs` (`tick_groups`, from `preflight::github_preflight`) |
+| [`main_ci_watch.event`](#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch) | log, OTLP only | `main_ci_watch/telemetry.rs` (the daemon's claim-reconciliation tick) |
 | [`eta.dispatch_eligibility`](#etadispatch_eligibility--why-a-ready-item-is-or-is-not-schedulable) | log, OTLP only | `observability/dispatch_eligibility.rs` (collector sample of the last work-finder tick) |
 | [`eta.dispatch_state`](#etadispatch_state--each-classified-items-dispatch-gate-and-when-it-lifts) | log, OTLP only | `observability/dispatch_state.rs` (called from the step driver's tick with `step_dispatch/state_rows.rs` rows) |
 | [`eta.stage_occupancy`](#etastage_occupancy--items-still-waiting-in-a-pre-ready-stage) | log, OTLP only | `observability/stage_occupancy.rs` (collector sample of the open-issue queues) |
@@ -4564,6 +4565,68 @@ Attributes: `loom.merge_queue.check_response_timeout_minutes` /
 `regime_ambiguous` / `version` / `revision` / `provenance_complete`
 (`MERGE_QUEUE_REGIME_LOG_ATTRIBUTE_KEYS`, kept by the collector's
 `transform/privacy` `keep_keys`, contract-tested).
+
+
+### `main_ci_watch.event` — a protected merge landing, its revert, or an unresolved watch
+
+One OTLP log per event in the life of a protected merge's post-merge CI watch
+(Issue #16710): `landed` (INFO) when Champion's protected merge is tied to
+the commit it became on the default branch, `reverted` (WARN) when a
+required check failed on that commit and the revert landed, and `unresolved`
+(WARN) when the watch ended without a verdict or without a revert. This is
+the auto-merge record #16708 asked for — repository, PR and landed SHA — and
+the revert record linked back to it. OTLP-only; a record whose provenance
+does not validate is not exported.
+
+**At most one record per event per watch.** The producer writes a `seen/`
+marker under the workspace's `.loom/state/main-ci-watch/` with `create_new`
+before it emits, so a replayed tick or a daemon restart never exports a
+second record for the same event. **No forge call is added**: everything is
+already on the watch record.
+
+| Field | Type | Notes |
+|---|---|---|
+| `event` | string | `landed`, `reverted` or `unresolved` (`loom.main_ci_watch.event`) |
+| `repo` | string | `owner/repo`, lower-cased (`loom.repo`) |
+| `pr` | number | the PR merged through the protected path (`loom.pr_number`) |
+| `head` | string | the admitted PR head the watch was registered for (`loom.main_ci_watch.head_sha`) |
+| `landed_sha` | string | the commit the PR became on the default branch: a squash, merge or merge-queue group commit (`loom.main_ci_watch.landed_sha`) |
+| `reason` | string? | `unresolved`: the reason token — `ci_never_settled`, `required_lookup_failed`, `no_required_checks`, `revert_conflict`, `revert_ci_red`, `revert_merge_refused`, `revert_not_landed`, … (`loom.main_ci_watch.reason`) |
+| `failed` | string[]? | the required contexts that concluded failing, once the verdict is red; body only |
+| `revert_pr` | number? | the revert PR, when one was opened (`loom.main_ci_watch.revert_pr`) |
+| `revert_sha` | string? | `reverted`: the commit the revert landed as (`loom.main_ci_watch.revert_sha`) |
+| `secs_since_landing` | number? | `at` minus the PR's `merged_at` (`loom.main_ci_watch.secs_since_landing`) |
+| `at` | RFC3339 | when the watch reached the event; both clocks |
+| `loom` | object | the emitting build's provenance (required) |
+
+Attributes: `loom.repo`, `loom.pr_number` and the `loom.main_ci_watch.*`
+keys (`MAIN_CI_WATCH_LOG_ATTRIBUTE_KEYS`, kept by the collector's
+`transform/privacy` `keep_keys`, contract-tested). A merge and its revert
+are one query away from each other: join on `loom.repo`, `loom.pr_number`
+and `loom.main_ci_watch.landed_sha`.
+
+```sql
+SELECT timestamp,
+       attributes_string['loom.main_ci_watch.event'] AS event,
+       attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.main_ci_watch.landed_sha'] AS landed_sha,
+       attributes_string['loom.main_ci_watch.reason'] AS reason
+FROM signoz_logs.logs_v2
+WHERE attributes_string['loom.kind'] = 'main_ci_watch.event'
+  AND timestamp >= now() - INTERVAL 7 DAY
+ORDER BY timestamp
+```
+
+**Zero rows on a host with no protected merges is expected**, so the kind is
+exempt from the export-silence watch (`kind_silence.rs`). **Limits.** The
+record covers only merges Champion registered before merging
+(`loom-daemon main-ci-watch register`): a protected merge that landed at
+another head than its registration is recorded once, as `unresolved` with
+reason `landed_head_mismatch`, and an ordinary merge has no record at all —
+a red `main` it explains is the main-health gate's to surface. The watch
+lives in one workspace's state, so a host lost before its watch concluded
+takes the unconcluded record with it.
 
 
 ### `merge.lane_wait` — a merge step held behind another PR's merge

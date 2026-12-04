@@ -36,6 +36,12 @@
 //! facts) leaves its pass unmarked and is retried on a later tick; a
 //! completed record is never revisited.
 //!
+//! A protected merge's post-merge CI watch ([`crate::main_ci_watch`], #16710)
+//! reads the same `merge_commit_sha` — the squash, merge or merge-queue group
+//! commit the PR became — for itself, from the PR, rather than through this
+//! record: a registered head must be judged even when its merge falls out of
+//! this window. It runs right after this pass on the same tick.
+//!
 //! # Ordering and hold semantics (AC: preserved from the shell/Champion)
 //!
 //! The three shell passes keep their load-bearing order — partial-reset (a

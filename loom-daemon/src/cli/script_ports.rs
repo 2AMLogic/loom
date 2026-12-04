@@ -456,6 +456,16 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     ParkRecord(super::park_record::ParkRecordCommand),
 
+    /// The post-merge main-CI watch for protected merges (#16710):
+    /// `register --pr N --head SHA` pins an admitted head before Champion
+    /// merges it (exit 0 once the watch is on disk), `list` prints the
+    /// workspace's watches, and `tick` runs one pass by hand. The daemon's
+    /// claim-reconciliation tick ties each registered merge to the commit it
+    /// lands as, judges that commit's required checks, and lands a revert
+    /// through the repository's own protections when they fail.
+    #[command(subcommand)]
+    MainCiWatch(super::main_ci_watch_cmd::MainCiWatchCommand),
+
     /// Classify a PR for Champion's Verdict-State Janitor and merge step
     /// (#11932): Champion's own hold, another actor's `loom:blocked` park, a
     /// verdict contradiction, or clear; and the once-per-head "Merge Failed"
@@ -653,6 +663,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::ParkRecord(cmd) => {
                 cmd.run(crate::operator_decision::cli::WorkflowWriter::Gh)
             }
+            ScriptPortCommand::MainCiWatch(cmd) => cmd.run(),
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
