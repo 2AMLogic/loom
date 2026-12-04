@@ -21,7 +21,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 - **Issue #16546** (closed): Consolidate 26 duplicated WorkspaceRegistry::load_default + effective_roots chains in loom-daemon
 - **PR #16595**: refactor: add WorkspaceRegistry load_effective_roots helpers
-- **Issue #16651** (closed): Gemini (OpenCode) polling roles skip the no-work early exit: Hermit runs 11-26 min where Claude/Codex exit in ~1 min
 - **PR #16676**: feat: gate champion and guide role ticks on empty work queues
 - **Issue #16467** (closed): Port Loom's masking and --body @path evasion fixes upstream to Repo Skills
 - **Issue #16709** (closed): Judge: collect and verify two runtime-attributed approvals for one protected PR head
