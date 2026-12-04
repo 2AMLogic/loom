@@ -338,6 +338,8 @@ mod live_gh_guard;
 /// Test-only gate for the `loom_config_env` outer-lock invariant (#14404).
 #[cfg(test)]
 mod lock_order_tests;
+/// The main-branch CI watch behind Champion's protected-merge path (#16710).
+pub mod main_ci_watch;
 pub mod main_health_gate;
 pub mod mcp_tool_guard;
 pub mod merge_group_ci;

@@ -1509,6 +1509,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `champion.run` | observability/step_verdict.rs | daemon | logs |  |
 | `merge.queue.observed` | forge_merge_queue/group_github.rs | daemon | logs |  |
 | `merge.queue.regime` | forge_merge_queue/group_run.rs | daemon | logs |  |
+| `main_ci_watch.event` | main_ci_watch/telemetry.rs | daemon | logs | One record per protected-merge landing, revert or unresolved watch (#16710); emitted once per event per workspace. |
 | `eta.dispatch_eligibility` | observability/dispatch_eligibility.rs | daemon | logs |  |
 | `eta.dispatch_state` | observability/dispatch_state.rs | daemon | logs |  |
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
