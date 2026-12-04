@@ -626,8 +626,7 @@ fn two_approving_keys_at_this_head_release_without_the_operator() {
     // An already-held PR at this head, and one held at an older head.
     assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, Keys::PASS), Action::Keys);
     assert_eq!(decide(&verdict, &[hold_note("def5678")], HEAD, Keys::PASS), Action::Keys);
-    // The recorded release is the ordinary released state at this head: the
-    // next tick is quiet and the merge may proceed.
+    // The next tick stays quiet while the effective keys still approve.
     let keys_note = Comment::new(
         "fleet[bot]",
         &format!(
@@ -637,7 +636,7 @@ fn two_approving_keys_at_this_head_release_without_the_operator() {
     let c = [hold_note(HEAD), keys_note];
     assert_eq!(
         episode(&c),
-        Episode::Released {
+        Episode::KeysReleased {
             head: Some(HEAD.into())
         }
     );

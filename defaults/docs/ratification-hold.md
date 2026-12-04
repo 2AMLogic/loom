@@ -68,7 +68,10 @@ the other criteria — for a new PR and one already held alike. The release
 reuses the existing marker on purpose: every reader of the released state
 (`standing_hold`, `merge-pr.sh`, the merge-queue clear gate, Doctor's and the
 digest's selectors) already honours it, so nothing else had to learn a new
-marker; the extra line tells a keys' release from a person's when auditing.
+marker. While the PR is open, Champion rechecks a release bearing the keys
+line against the effective reviews. A later eligible EE rejection routes the
+same head to Doctor. A later market `escalate` or `uncompetitive` restores
+the operator hold. An explicit operator release covers the head it names.
 
 What still holds: a missing, negative, untrusted or stale key (a push moves
 the head off the keys), an unreadable candidate file, and any **other**

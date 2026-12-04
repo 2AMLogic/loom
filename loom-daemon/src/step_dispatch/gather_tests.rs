@@ -746,6 +746,26 @@ mod held_at_head {
         );
     }
 
+    #[test]
+    fn a_separate_hold_wakes_champion_when_a_keys_release_loses_approval() {
+        use crate::champion_hold::ratification::{KEYS_LINE, RELEASED_MARKER};
+        let held = &["loom:pr", "loom:blocked"];
+        let state = format!("<!-- champion:hold-state head={HEAD} -->");
+        let ee = format!("<!-- RATIFY-KEY: ee verdict=approve block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let market = format!("<!-- RATIFY-KEY: market verdict=competitive block=example-org/tool-repo#5 sha={HEAD} reviewer=market-1 date=2026-12-03 -->");
+        let released = format!("{RELEASED_MARKER}\n{state}\n{KEYS_LINE} head={HEAD} -->");
+        let other = format!("{}\n{state}", crate::champion_hold::MERGE_RISK_HOLD_MARKER);
+        let quiet = Verdict::Pass(PassReason::HeldAtHead);
+        let wake = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other]), quiet);
+        let revised = market.replace("competitive", "escalate");
+        // A new review and an in-place edit both change the effective decision.
+        assert_eq!(draw_ratification(held, &[&ee, &market, &released, &other, &revised]), wake);
+        assert_eq!(draw_ratification(held, &[&ee, &revised, &released, &other]), wake);
+        let operator = format!("{RELEASED_MARKER}\n{state}");
+        assert_eq!(draw_ratification(held, &[&ee, &market, &operator, &other, &revised]), quiet);
+    }
+
     #[cfg(unix)]
     #[test]
     fn ratification_dispatch_after_the_tick_writes_its_notice_or_rolls_back() {

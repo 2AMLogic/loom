@@ -97,7 +97,7 @@ The verb folds the state, the detector and the release comment into one
 | `hold` | post the notice (it shows what each key said at this head, #16715), add `loom:blocked`, write the park record; **stop** |
 | `stands` | the standing notice records this head and the current effective reviews: re-assert the park, then **stop**. Changed reviews cause one fresh `hold` notice or the applicable release or handoff. At any other head the verb answers `hold` (a fresh notice re-records it, #14833) |
 | `release` | post the released marker, remove `loom:blocked` only if the other-holds read succeeded and said none stands; continue (a later tick sees `none` at this head) |
-| `keys` | both trusted keys approve this head (#16711): post the released marker with the `ratification-keys-pass` line, remove `loom:blocked` on the same rule as `release`; continue |
+| `keys` | Both trusted keys approve this head (#16711). Record the release with the `ratification-keys-pass` line and apply the same label rule as `release`. Later ticks stay quiet while the effective keys approve. An eligible EE rejection routes to Doctor. A revised market `escalate` or `uncompetitive` restores the hold. |
 | `doctor` | the ee key's effective trusted marker says `request-changes` at THIS head and no gate withholds it (#16715): one `gh pr edit` adds `loom:changes-requested` and removes `loom:pr`, removing `loom:blocked` too only when the other-holds read said none stands; then one comment linking the ee review; **stop**. A failed handoff reapplies the park once Champion has a hold or retry notice. If the first notice fails, the PR stays in the ordinary Champion queue. Champion retries at the same head |
 | `routed` | this head is already in Doctor's queue: nothing to write; **stop** (never `none` — nothing may merge a head the ee key rejected). A moved head answers `hold` again |
 | `clear` | the head no longer declares it: post the cleared marker, remove `loom:blocked` unless the other-holds read says another Champion hold stands (an unreadable read keeps the label, #14307); continue |
@@ -304,7 +304,7 @@ case "$RT_ACTION" in
 <!-- champion:ratification-keys-pass head=$RT_HEAD -->
 **Champion: Ratified by the EE and Market Keys**
 
-Both reviewer keys approve \`$RT_HEAD\`, so this ratification needs no operator sign-off (#16708). Champion continues to its other criteria; any other standing hold still applies. A push that still declares ratification re-arms the hold.
+Both reviewer keys approve \`$RT_HEAD\`, so this ratification needs no operator sign-off (#16708). Champion continues to its other criteria. Any other standing hold still applies. Until merge, Champion rechecks revised reviews on this head. A push that still declares ratification re-arms the hold.
 
 **Operator veto:** within 24 hours of the merge, revert it or reopen the decision (\`.loom/docs/ratification-lane.md\`, \"The post-merge veto\").
 

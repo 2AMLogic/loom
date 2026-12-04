@@ -478,42 +478,46 @@ pub enum Episode {
         head: Option<String>,
         retry_pending: bool,
     },
-    /// A person or the keys released it at `head`.
+    /// A person released it at `head`.
     Released { head: Option<String> },
+    /// The keys released it at `head` while both effective reviews approved.
+    KeysReleased { head: Option<String> },
     /// The ee key requested changes at `head` (#16715): Doctor owns the next
     /// step. Released-shaped, so every reader ends the episode; distinct, so
     /// a repeat tick at that head stops rather than continues.
     Routed { head: Option<String> },
 }
 
-/// The latest of the three markers (`starts_with`: a quote is prose, #5371).
-/// A released marker that carries [`DOCTOR_LINE`] on a line of its own is
-/// `Routed`, not `Released`.
+/// Read the latest trusted notice and the decision it recorded.
 #[must_use]
 pub fn episode(comments: &[Comment]) -> Episode {
-    let Some(c) = comments.iter().rev().find(|c| {
+    latest_episode(comments.iter().map(|c| c.body.as_str())).map_or(Episode::None, |(ep, _)| ep)
+}
+
+pub(super) fn latest_episode<'a>(
+    mut bodies: impl DoubleEndedIterator<Item = &'a str>,
+) -> Option<(Episode, &'a str)> {
+    let notice = bodies.rfind(|body| {
         [HOLD_MARKER, CLEARED_MARKER, RELEASED_MARKER]
             .iter()
-            .any(|m| c.body.starts_with(m))
-    }) else {
-        return Episode::None;
-    };
-    if c.body.starts_with(HOLD_MARKER) {
+            .any(|m| body.starts_with(m))
+    })?;
+    let head = recorded_head(notice);
+    let ep = if notice.starts_with(HOLD_MARKER) {
         Episode::Held {
-            head: recorded_head(&c.body),
-            retry_pending: handoff_pending(&c.body),
+            head,
+            retry_pending: handoff_pending(notice),
         }
-    } else if c.body.starts_with(RELEASED_MARKER) && routed_to_doctor(&c.body) {
-        Episode::Routed {
-            head: recorded_head(&c.body),
-        }
-    } else if c.body.starts_with(RELEASED_MARKER) {
-        Episode::Released {
-            head: recorded_head(&c.body),
-        }
-    } else {
+    } else if notice.starts_with(CLEARED_MARKER) {
         Episode::None
-    }
+    } else if has_head_line(notice, DOCTOR_LINE) {
+        Episode::Routed { head }
+    } else if has_head_line(notice, KEYS_LINE) {
+        Episode::KeysReleased { head }
+    } else {
+        Episode::Released { head }
+    };
+    Some((ep, notice))
 }
 
 /// A retry notice keeps the ratification hold standing and asks the dispatcher
@@ -525,13 +529,11 @@ pub(super) fn handoff_pending(body: &str) -> bool {
             .any(|l| l == "<!-- champion:ratification-doctor-pending -->")
 }
 
-/// Whether a [`RELEASED_MARKER`] notice is the Doctor routing (#16715): it
-/// carries [`DOCTOR_LINE`] as the start of a line of its own — prose that
-/// merely quotes the marker does not make a notice a routing record (#5371).
-fn routed_to_doctor(body: &str) -> bool {
+/// A release records its source on a dedicated line. Ignore prose quoting it.
+fn has_head_line(body: &str, marker: &str) -> bool {
     body.lines().any(|l| {
         l.trim_end()
-            .strip_prefix(DOCTOR_LINE)
+            .strip_prefix(marker)
             .is_some_and(|rest| rest.starts_with(" head="))
     })
 }
@@ -648,16 +650,20 @@ impl Keys {
 /// to `Hold`/`Stands` — fail closed, never a silent pass, whatever the keys.
 #[must_use]
 pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys: Keys) -> Action {
-    let ep = episode(comments);
-    match &ep {
-        Episode::Released { head: Some(h) } if h == head => return Action::None,
+    match (verdict, episode(comments)) {
+        (_, Episode::Released { head: Some(h) })
+        | (Verdict::Clear, Episode::KeysReleased { head: Some(h) })
+            if h == head =>
+        {
+            Action::None
+        }
+        (Verdict::Hold(_), Episode::KeysReleased { head: Some(h) }) if h == head && keys.pass => {
+            Action::None
+        }
         // A repeat tick at a head already routed is quiet as well, but it
         // stops the pass: Doctor owns the next step, and nothing here may
         // merge a head the ee key rejected.
-        Episode::Routed { head: Some(h) } if h == head => return Action::Routed,
-        _ => {}
-    }
-    match (verdict, ep) {
+        (_, Episode::Routed { head: Some(h) }) if h == head => Action::Routed,
         (Verdict::Clear, Episode::None) => Action::None,
         (Verdict::Clear, _) => Action::Clear,
         (_, Episode::Held { .. }) if release_due(comments) => Action::Release,
@@ -673,8 +679,7 @@ pub fn decide(verdict: &Verdict, comments: &[Comment], head: &str, keys: Keys) -
         ) if h == head => Action::Stands,
         // A moved head (or a legacy notice with none): re-arm with a fresh
         // notice that records this head (#14833).
-        (_, Episode::Held { .. }) => Action::Hold,
-        (_, Episode::None | Episode::Released { .. } | Episode::Routed { .. }) => Action::Hold,
+        _ => Action::Hold,
     }
 }
 

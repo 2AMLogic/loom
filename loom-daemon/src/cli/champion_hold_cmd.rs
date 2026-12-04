@@ -845,6 +845,38 @@ mod key_cols_tests {
         assert!(!key_cols(&json!({}), HEAD, 7, &both, NO_GATE).keys.pass);
     }
 
+    #[test]
+    fn a_keys_release_follows_the_effective_reviews_until_merge() {
+        use crate::champion_hold::ratification::{
+            decide, Action, Comment, Verdict, KEYS_LINE, RELEASED_MARKER,
+        };
+        let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+        let approvals = [
+            rec(1, "ee", "approve", HEAD, "o/r#7"),
+            rec(2, "market", "competitive", HEAD, "o/r#7"),
+        ];
+        let release = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->");
+        let operator = [Comment::new("champion", &release)];
+        let automatic = [Comment::new(
+            "champion",
+            &format!("{release}\n{KEYS_LINE} head={HEAD} -->"),
+        )];
+        let keys = cols(&approvals, NO_GATE).keys;
+        assert_eq!(decide(&verdict, &[], HEAD, keys), Action::Keys);
+        assert_eq!(decide(&verdict, &automatic, HEAD, keys), Action::None);
+        for (key, revised, expected) in [
+            ("ee", "request-changes", Action::Doctor),
+            ("market", "escalate", Action::Hold),
+            ("market", "uncompetitive", Action::Hold),
+        ] {
+            let mut reviews = approvals.to_vec();
+            reviews.push(rec(4, key, revised, HEAD, "o/r#7"));
+            let keys = cols(&reviews, NO_GATE).keys;
+            assert_eq!(decide(&verdict, &automatic, HEAD, keys), expected, "{revised}");
+            assert_eq!(decide(&verdict, &operator, HEAD, keys), Action::None, "{revised}");
+        }
+    }
+
     /// #16715: two readable approving keys followed by an unreadable trusted
     /// record cannot establish the effective verdict (the unreadable one may
     /// be a rejection): hold, with both columns `unreadable`.

@@ -182,59 +182,57 @@ pub fn unreleased_hold_head<C: AsRef<str>>(trusted: &[C]) -> Option<String> {
 /// supplies neither.
 #[must_use]
 pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<String>)> {
-    let at = unreleased_record(trusted)?;
-    if trusted[at + 1..]
+    let at = trusted
         .iter()
-        .any(|c| !crate::role_runner::ratification_lane::scan_markers(c.as_ref()).is_empty())
-    {
+        .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
+    let released = trusted[at + 1..].iter().any(|c| {
+        let c = c.as_ref();
+        is_operator_release(c) || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
+    });
+    let body = trusted[at].as_ref();
+    if released || ratification::handoff_pending(body) {
         return None;
     }
-    recorded_state(trusted[at].as_ref())
+    let head = crate::merge_pr::hold_state::recorded_head(body)?;
+    Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
-/// A ratification notice acknowledges the reviews read when constructing it.
-pub(crate) fn ratification_hold_at_reviewed_head(
+/// Champion may skip a held head while its ratification notice still covers
+/// the effective reviews. Doctor's repair intent only needs the recorded hold.
+pub(crate) fn hold_at_reviewed_head(
     bodies: &[String],
     records: &[serde_json::Value],
     nwo: &str,
     pr: u32,
 ) -> Option<(String, Option<String>)> {
-    let notice = bodies
-        .iter()
-        .rev()
-        .find(|b| b.starts_with(ratification::HOLD_MARKER))?;
-    let head = crate::merge_pr::hold_state::recorded_head(notice)?;
-    if ratification::handoff_pending(notice) {
-        return None;
-    }
-    let record = recorded_state(&bodies[unreleased_record(bodies)?])?;
-    if record.0 != head {
-        return None;
-    }
-    let status = ratification::trusted_key_status(nwo, u64::from(pr), &head, records);
-    ratification::notice_covers_reviews(notice, &ratification::review_stamp(status.as_ref()))
-        .then_some(record)
-}
-
-/// Last hold-state record, unless a pending handoff or later release requires a redraw.
-fn unreleased_record<C: AsRef<str>>(trusted: &[C]) -> Option<usize> {
-    let at = trusted
-        .iter()
-        .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
-    let body = trusted[at].as_ref();
-    if ratification::handoff_pending(body) {
-        return None;
-    }
-    let released = trusted[at + 1..].iter().any(|c| {
-        let c = c.as_ref();
-        is_operator_release(c) || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
-    });
-    (!released).then_some(at)
-}
-
-fn recorded_state(body: &str) -> Option<(String, Option<String>)> {
-    let head = crate::merge_pr::hold_state::recorded_head(body)?;
-    Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
+    use ratification::Episode;
+    let record = unreleased_hold(bodies)?;
+    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
+    else {
+        return Some(record);
+    };
+    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
+    let current = match episode {
+        Episode::Held {
+            head,
+            retry_pending,
+        } => {
+            !retry_pending
+                && head.as_ref() == Some(&record.0)
+                && ratification::notice_covers_reviews(
+                    notice,
+                    &ratification::review_stamp(current_keys().as_ref()),
+                )
+        }
+        Episode::KeysReleased { head } => {
+            head.as_ref() == Some(&record.0)
+                && current_keys().is_some_and(|keys| {
+                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+                })
+        }
+        _ => true,
+    };
+    current.then_some(record)
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the
@@ -775,24 +773,6 @@ mod tests {
             unreleased_hold_head(&[hold.as_str(), "clear the hold", fresh.as_str()]),
             Some("def5678".into())
         );
-    }
-
-    #[test]
-    fn a_late_reviewer_key_after_the_hold_releases_it_for_one_redraw() {
-        // #16715: the ee key's `request-changes` lands at the held head after
-        // the notice; dispatch must draw Champion instead of holding at head.
-        let hold =
-            format!("{}\n<!-- champion:hold-state head=abc1234 -->", ratification::HOLD_MARKER);
-        let sha = "a".repeat(40);
-        let key = format!(
-            "**ee review**\n<!-- RATIFY-KEY: ee verdict=request-changes block=2AMLogic/loom#7 sha={sha} reviewer=ee-1 date=2026-12-03 -->"
-        );
-        assert_eq!(unreleased_hold_head(&[hold.as_str(), key.as_str()]), None);
-        // A key that predates the notice does not release it.
-        assert_eq!(unreleased_hold_head(&[key.as_str(), hold.as_str()]), Some("abc1234".into()));
-        // A quoted marker (indented) is prose.
-        let quoted = format!("    <!-- RATIFY-KEY: ee verdict=request-changes block=2AMLogic/loom#7 sha={sha} reviewer=ee-1 date=2026-12-03 -->");
-        assert_eq!(unreleased_hold_head(&[hold.as_str(), quoted.as_str()]), Some("abc1234".into()));
     }
 
     #[test]
