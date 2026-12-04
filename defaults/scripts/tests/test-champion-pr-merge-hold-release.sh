@@ -400,6 +400,13 @@ if [[ -z "$RELEASE_DAEMON" || ! -x "$RELEASE_DAEMON" ]]; then
     echo "  SKIP: no loom-daemon build for this checkout - the real release-decision leg does not run"
 else
     VERDICT_B="<!-- loom:verdict-sha sha=$B verdict=approved -->"
+    # #16144: the verb also runs the stale-check guard, whose rows arrive in
+    # the --from-stdin document beside the comments. This suite is about the
+    # markers, so the rows describe a fresh head.
+    release_doc() { jq -cn --arg c "$1" '{comments: $c, required: ["ci"],
+      check_runs: [{name: "ci", status: "completed", conclusion: "success", started_at: "2026-11-28T10:00:00Z", completed_at: "2026-11-28T10:00:00Z"}],
+      statuses: null, base_tip: {sha: "0123456789abcdef0123456789abcdef01234567", committed_at: "2026-11-26T09:00:00Z"},
+      merge_queue: false, base_ref: "main"}'; }
     for digest in "" "1c4b2a6d"; do
         DIGEST_STUB="$digest"
         FIX_PR=$(pr_json "$B" loom:pr loom:blocked)
@@ -412,7 +419,7 @@ else
 $NOTICE
 $VERDICT_B"
         RC=0
-        REL_OUT="$(printf '%s\n' "$HISTORY" | "$RELEASE_DAEMON" merge-pr release-hold --pr 10280 --head-sha "$B" --operator alice --labels $'loom:pr\nloom:blocked' 2>/dev/null)" || RC=$?
+        REL_OUT="$(printf '%s\n' "$(release_doc "$HISTORY")" | "$RELEASE_DAEMON" merge-pr release-hold --pr 10280 --head-sha "$B" --operator alice --labels $'loom:pr\nloom:blocked' --from-stdin 2>/dev/null)" || RC=$?
         assert_eq 0 "$RC" "digest='${digest:-none}': the emitted history authorizes the audited release at B"
         assert_contains "$REL_OUT" "LOOM-HOLD-RELEASE-OK" "digest='${digest:-none}': the release decision prints its sentinel"
     done
@@ -422,7 +429,7 @@ $VERDICT_B"
     STALE_HISTORY="$(jq -r '.body' <<<"$HOLD_COMMENT")
 $VERDICT_B"
     RC=0
-    REL_OUT="$(printf '%s\n' "$STALE_HISTORY" | "$RELEASE_DAEMON" merge-pr release-hold --pr 10280 --head-sha "$B" --operator alice --labels $'loom:pr\nloom:blocked' 2>/dev/null)" || RC=$?
+    REL_OUT="$(printf '%s\n' "$(release_doc "$STALE_HISTORY")" | "$RELEASE_DAEMON" merge-pr release-hold --pr 10280 --head-sha "$B" --operator alice --labels $'loom:pr\nloom:blocked' --from-stdin 2>/dev/null)" || RC=$?
     assert_eq 1 "$RC" "only the A marker and B approval: refused"
     assert_contains "$REL_OUT" "hold-state head=$HOLD_HEAD" "refusal names the stale marker's head"
     assert_contains "$REL_OUT" "current head=$B" "refusal names the current head"
