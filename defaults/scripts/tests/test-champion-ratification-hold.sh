@@ -29,7 +29,10 @@ MERGE_MD="$PROMPT_DIR/champion-pr-merge.md"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 PR=4242
+if [[ ${1:-} == --dispatch-fixture ]]; then PR=5; fi
 HEAD_SHA=0123456789abcdef0123456789abcdef01234567
+MARKET_REVIEW="<!-- RATIFY-KEY: market verdict=escalate block=example-org/tool-repo#$PR sha=$HEAD_SHA reviewer=market date=2026-12-04 -->"
+EE_REJECTION="<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#$PR sha=$HEAD_SHA reviewer=someone date=2026-12-04 -->"
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -86,6 +89,11 @@ cat >"$T/w/.loom/scripts/post-comment.sh" <<EOF
 #!/usr/bin/env bash
 S="$T"
 body=\$4
+if [ -f "\$S/late_review" ]; then
+    jq --rawfile review "\$S/late_review" '.comments += [{body: \$review}]' "\$S/pr_json" >"\$S/next_json" || exit 1
+    mv "\$S/next_json" "\$S/pr_json"
+    rm "\$S/late_review"
+fi
 [ -e "\$S/comment_fail" ] && [ "\$(cat "\$S/comment_fail")" = all ] && exit 1
 [ -e "\$S/comment_fail" ] && case "\$body" in *ratification-release-respected*) exit 1 ;; esac
 echo "COMMENT:\$(printf '%s\n' "\$body" | head -1 | sed 's/<!-- champion:\(.*\) -->/\1/')" >>"\$S/writes"
@@ -97,14 +105,14 @@ tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting 
     if [[ "$1" == "-" ]]; then : >"$T/verb_out"; elif [ "${BARE:-}" = 1 ]; then # a daemon older than #16715: no key columns
         echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold}" >"$T/verb_out"
     else
-        echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold} ee=${EE:--} market=${MARKET:--} ee_url=${EE_URL:--} market_url=${MARKET_URL:--} gate=${GATE:--} retry_pending=${RETRY_PENDING:-false}" >"$T/verb_out"
+        echo "LOOM-CHAMPION-RATIFICATION verdict=hold action=$1 pr=$PR head=$HEAD_SHA files=${3:-spec/spec.md,spec/decisions/0001.md} keys=${KEYS:-hold} ee=${EE:--} market=${MARKET:--} ee_url=${EE_URL:--} market_url=${MARKET_URL:--} gate=${GATE:--} retry_pending=${RETRY_PENDING:-false} held=${HELD:-false} reviews=${REVIEWS:-empty}" >"$T/verb_out"
     fi
     echo "$2" >"$T/verb_rc"
     if [ "${4:-}" = previous ]; then
         jq --rawfile body "$T/last_body" '.comments += [{body: $body}]' "$T/pr_json" >"$T/next_json"
         mv "$T/next_json" "$T/pr_json"
-    else
-        jq -cn --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {untrusted: startswith("untrusted/"), body: (if . == "key-late" then "<!-- RATIFY-KEY: ee verdict=approve block=none sha=" + $h + " reviewer=someone date=2026-12-04 -->" else "<!-- champion:" + ltrimstr("untrusted/") + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody" end)})]}' >"$T/pr_json"
+    elif [[ ${4:-} != fixture ]]; then
+        jq -cn --arg rejection "$EE_REJECTION" --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {untrusted: startswith("untrusted/"), body: (if . == "ee-rejection" then $rejection else "<!-- champion:" + ltrimstr("untrusted/") + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody" end)})]}' >"$T/pr_json"
     fi
     case "${5:-}" in # other-holds read mode: fail = exit non-zero; silent = exit 0 with no stdout
       fail) : >"$T/read_fail"; rm -f "$T/read_silent" ;;
@@ -118,6 +126,45 @@ tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting 
     WRITES=$(paste -sd';' "$T/writes")
 }
 PARK='PARK:park-record apply --reason champion ratification hold --by champion'
+
+# The dispatch regression feeds these forge states directly to the Rust classifier.
+# Apply the tick's successful writes to the labels and comments it started with.
+dispatch_fixture() {
+    local labels='["loom:pr"]' held=false prior="" market="" ee=""
+    case "$1" in
+      held-outage|refresh-race)
+        labels='["loom:pr","loom:blocked"]'; held=true
+        REVIEWS=$2 tick hold 0
+        prior=$(cat "$T/last_body") || return 1 ;;
+    esac
+    case "$1" in
+      first-outage|held-outage) ee=$EE_REJECTION ;;
+      first-race|refresh-race)
+        # post-comment.sh inserts the EE review after the verb read its status.
+        echo "$EE_REJECTION" >"$T/late_review"
+        if [[ $1 == refresh-race ]]; then market=$MARKET_REVIEW; fi ;;
+      *) return 1 ;;
+    esac
+    jq -cn --arg h "$HEAD_SHA" --arg prior "$prior" --arg market "$market" --arg ee "$ee" \
+        '{headRefOid:$h, comments: ([$prior, $market, $ee] | map(select(length > 0) | {body:.}))}' >"$T/pr_json"
+    if [[ -n $ee ]]; then
+        HELD=$held COMMENT_FAIL=all EE=request-changes tick doctor 0 - fixture
+    elif [[ -n $market ]]; then
+        HELD=$held REVIEWS=$3 MARKET=escalate tick hold 0 - fixture
+    else
+        HELD=$held REVIEWS=$2 tick hold 0 - fixture
+    fi
+    local body=""
+    if [[ -f "$T/last_body" ]]; then body=$(cat "$T/last_body"); fi
+    jq -c --argjson labels "$labels" --rawfile ops "$T/writes" --arg body "$body" '
+      {labels: (reduce ($ops | split("\n")[]) as $op ($labels;
+        if $op | startswith("LABEL+:") then . + [$op | ltrimstr("LABEL+:")]
+        elif $op | startswith("LABEL-:") then . - [$op | ltrimstr("LABEL-:")]
+        elif $op | startswith("PARK:") then . + ["loom:blocked"]
+        else . end) | unique),
+       comments: ([.comments[].body] + (if $body == "" then [] else [$body] end))}' "$T/pr_json"
+}
+if [[ ${1:-} == --dispatch-fixture ]]; then dispatch_fixture "$2" "$3" "$4"; exit $?; fi
 
 echo "--- every action's forge writes ---"
 tick none 0;    check "" "$WRITES" "none: no writes";                       check false "$SKIP" "none: the other criteria run"
@@ -278,22 +325,21 @@ check 1 "$(grep -c 'label edit failed; kept held, handoff retried next tick' <<<
 # A routing comment that cannot be posted after the edit restores the labels
 # and leaves the retry notice, never a half-moved PR with no routing record.
 COMMENT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;$PARK;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
 check 1 "$(grep -c 'routing comment failed; verdict labels restored' <<<"$OUT" || true)" "doctor: the failed comment is reported"
-# A full comment outage on an already-held PR (#16715): the rollback restores
-# `loom:blocked` (via park-record) with `loom:pr`, so the rejected PR is never left with `loom:pr`
-# alone (the park record re-applies it). The retry notice cannot be posted either.
-COMMENT_FAIL=all EE=request-changes EE_URL=$EE_URL tick doctor 0 ratification-hold; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;$PARK" "$WRITES" "doctor: a total comment outage on a held PR restores loom:blocked with loom:pr"
-# A non-routing late key (ee approve + market escalate, or a gated
-# request-changes) refreshes the stale hold notice once (#16715), so dispatch
-# reads the hold as held at its head instead of redrawing it every tick.
-EE=approve MARKET=escalate tick stands 0 - "ratification-hold,key-late"
-check "COMMENT:ratification-hold;$PARK" "$WRITES" "stands: a late key after the notice refreshes the hold notice once"
-EE=approve MARKET=escalate tick stands 0 - "key-late,ratification-hold"
-check "$PARK" "$WRITES" "stands: a key before the newest notice needs no refresh"
-tick stands 0 - "ratification-hold"
-check "$PARK" "$WRITES" "stands: no key marker, no comment"
+# Distinguish a failed first handoff from an existing, trusted Champion hold.
+ROLLBACK="LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested"
+COMMENT_FAIL=all EE=request-changes tick doctor 0 - ee-rejection
+check "$ROLLBACK" "$WRITES" "doctor: a total outage on the first handoff returns the PR to Champion without an ownerless park"
+HELD=true COMMENT_FAIL=all EE=request-changes tick doctor 0 - "ratification-hold,ee-rejection"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;$PARK;LABEL+:loom:pr;LABEL-:loom:changes-requested" "$WRITES" "doctor: a total outage restores the standing Champion park"
+COMMENT_FAIL=all tick hold 0
+check "" "$WRITES" "hold: a failed first notice leaves the PR reachable"
+REVIEWS=1234 EE=approve MARKET=escalate tick hold 0 - ratification-hold
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "hold: a changed review snapshot refreshes the notice"
+check "<!-- champion:ratification-reviews 1234 -->" "$(sed -n 3p "$T/last_body")" "hold: the notice records the reviews from the verb's read"
+tick stands 0 - ratification-hold
+check "$PARK" "$WRITES" "stands: matching review snapshot needs no new notice"
 # The head moved after the keys were read: nothing is written.
 LIVE_HEAD=fedcba9876543210fedcba9876543210fedcba98 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset LIVE_HEAD
 check "" "$WRITES" "doctor: a live head that is not the keys' head writes nothing"

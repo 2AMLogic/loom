@@ -98,10 +98,11 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   comments to decide `keys=pass`; it now reports each key's effective verdict
   and review link at the head (`ee=`, `market=`, `ee_url=`, `market_url=`)
   from the same `resolve_status` the `ratification-lane status` report
-  prints, and the hold notice renders them as a table with the decision for
-  that head. `-` is not posted; `legacy` is a marker that carries no verdict;
-  `unreadable` is a trusted record the verb could not identify — shown as
-  that, never as "not posted".
+  prints. The notice displays both reviews and records a fingerprint of their
+  comment IDs, verdicts and reviewers. Dispatch compares it with the current
+  effective reviews, including a review posted while Champion wrote the notice.
+  `-` means the review is pending. A `legacy` marker omits the verdict.
+  `unreadable` means a trusted record lacks the identity needed to select a review.
 - **An ee `request-changes` is routed, on the tick that sees it.** The verb
   answers `action=doctor` when the ee key's effective trusted marker at the
   **current head** says `request-changes` — instead of `hold` on a first
@@ -121,7 +122,9 @@ could not release it (the keys do not approve), in a queue Doctor never lists.
   — quiet, but **not** `none` — on a repeat tick at that head: nothing may
   merge a head the ee key rejected. A moved head re-arms with a fresh hold
   for the keys to review. If the routing comment fails, Champion restores
-  the verdict labels. It records a pending handoff and restores the park with `park-record apply`.
+  the verdict labels and attempts a pending notice. During a total comment
+  outage it restores an existing Champion hold with `park-record apply`. A
+  first handoff stays on the ordinary Champion queue until a notice can be posted.
 - **The release decision's gates are kept.** 2am's `release` never routes on
   a key that does not count, and neither does the verb: a reviewer session in
   the PR's author set (2am#388 — the PR author, `Design-Author:` trailers,

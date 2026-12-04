@@ -182,6 +182,42 @@ pub fn unreleased_hold_head<C: AsRef<str>>(trusted: &[C]) -> Option<String> {
 /// supplies neither.
 #[must_use]
 pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<String>)> {
+    let at = unreleased_record(trusted)?;
+    if trusted[at + 1..]
+        .iter()
+        .any(|c| !crate::role_runner::ratification_lane::scan_markers(c.as_ref()).is_empty())
+    {
+        return None;
+    }
+    recorded_state(trusted[at].as_ref())
+}
+
+/// A ratification notice acknowledges the reviews read when constructing it.
+pub(crate) fn ratification_hold_at_reviewed_head(
+    bodies: &[String],
+    records: &[serde_json::Value],
+    nwo: &str,
+    pr: u32,
+) -> Option<(String, Option<String>)> {
+    let notice = bodies
+        .iter()
+        .rev()
+        .find(|b| b.starts_with(ratification::HOLD_MARKER))?;
+    let head = crate::merge_pr::hold_state::recorded_head(notice)?;
+    if ratification::handoff_pending(notice) {
+        return None;
+    }
+    let record = recorded_state(&bodies[unreleased_record(bodies)?])?;
+    if record.0 != head {
+        return None;
+    }
+    let status = ratification::trusted_key_status(nwo, u64::from(pr), &head, records);
+    ratification::notice_covers_reviews(notice, &ratification::review_stamp(status.as_ref()))
+        .then_some(record)
+}
+
+/// Last hold-state record, unless a pending handoff or later release requires a redraw.
+fn unreleased_record<C: AsRef<str>>(trusted: &[C]) -> Option<usize> {
     let at = trusted
         .iter()
         .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())?;
@@ -191,17 +227,12 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     }
     let released = trusted[at + 1..].iter().any(|c| {
         let c = c.as_ref();
-        is_operator_release(c)
-            || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
-            // #16715: a reviewer key posted after the hold notice (a late ee
-            // `request-changes`, or the second approving key) moves the
-            // ratification decision at this very head, so the hold must be
-            // redrawn once rather than held at its recorded head.
-            || !crate::role_runner::ratification_lane::scan_markers(c).is_empty()
+        is_operator_release(c) || c.contains(crate::claim_reconciliation::VERDICT_MARKER_PREFIX)
     });
-    if released {
-        return None;
-    }
+    (!released).then_some(at)
+}
+
+fn recorded_state(body: &str) -> Option<(String, Option<String>)> {
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }

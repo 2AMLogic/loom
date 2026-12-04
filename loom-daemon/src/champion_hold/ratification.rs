@@ -90,6 +90,37 @@ pub const DOCTOR_LINE: &str = "<!-- champion:ratification-doctor";
 /// The park record `reason` of the hold.
 pub const HOLD_REASON: &str = "champion ratification hold";
 
+/// Resolve both keys from the same complete, trusted REST listing that a hold
+/// notice or a dispatch decision sees. A malformed record makes the status unknown.
+pub fn trusted_key_status(nwo: &str, pr: u64, head: &str, records: &[Value]) -> Option<LaneStatus> {
+    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
+    let comments = records
+        .iter()
+        .map(MarkerComment::from_record)
+        .collect::<Option<Vec<_>>>()?;
+    Some(resolve_status(head, nwo, pr, &comments))
+}
+
+/// Bind a notice to the two reviews it actually considered. Include the
+/// verdict and reviewer so editing a marker in place also wakes Champion.
+pub fn review_stamp(status: Option<&LaneStatus>) -> String {
+    let Some(status) = status else {
+        return "unreadable".into();
+    };
+    let reviews = [&status.ee, &status.market].map(|key| {
+        key.effective
+            .as_ref()
+            .map(|m| (m.comment_id, &m.verdict, &m.reviewer))
+    });
+    crate::short_hash::short_sha16(&serde_json::json!(reviews).to_string())
+}
+
+/// Whether this notice recorded the current effective review pair.
+pub fn notice_covers_reviews(body: &str, stamp: &str) -> bool {
+    let marker = format!("<!-- champion:ratification-reviews {stamp} -->");
+    body.lines().any(|line| line == marker)
+}
+
 /// Path globs of the files that can declare ratification. A pattern with a `/`
 /// matches the whole path; one without matches the basename
 /// ([`crate::main_health_gate::glob_matches`]).

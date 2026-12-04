@@ -648,66 +648,148 @@ mod held_at_head {
         hold_at_recorded_head(&mut items, &map(HEAD), &map(HEAD), &auths, current, &HashSet::new())
     }
 
+    fn review_records(comments: &[&str]) -> TrustedComments {
+        let records = comments
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                serde_json::json!({
+                    "body": body,
+                    "id": idx + 1,
+                    "html_url": format!("https://example.org/review/{idx}"),
+                    "created_at": "2026-12-03T12:00:00Z",
+                    "user": {"login": "maintainer"},
+                    "author_association": "MEMBER",
+                })
+            })
+            .collect();
+        TrustedComments::filtered(&crate::comment_trust::TrustPolicy::default(), records)
+    }
+
+    fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
+        let markers =
+            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5);
+        let hold_heads = markers.hold_head.as_deref().map(map).unwrap_or_default();
+        let rows = vec![row(5, labels, "", true)];
+        let pulls = vec![pull_from_row(&rows[0], markers)];
+        let inputs = build_inputs(
+            &rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let mut items = step_item::classify(&inputs);
+        hold_at_recorded_head(
+            &mut items,
+            &map(HEAD),
+            &hold_heads,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        );
+        items[0].verdict
+    }
+
+    fn stamp(comments: &[&str]) -> String {
+        use crate::champion_hold::ratification::{review_stamp, trusted_key_status};
+        let keys = trusted_key_status(
+            "example-org/tool-repo",
+            5,
+            HEAD,
+            review_records(comments).records(),
+        )
+        .unwrap();
+        review_stamp(Some(&keys))
+    }
+
     #[test]
     fn a_late_ratification_review_and_a_failed_handoff_reach_champion_at_the_held_head() {
         use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
-        use crate::comment_trust::TrustPolicy;
-
-        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->");
-        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let notice = |reviews: &str| {
+            format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {reviews} -->")
+        };
+        let hold = notice(&stamp(&[]));
+        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
         let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
         let routed = format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-doctor head={HEAD} -->");
-        fn draw(labels: &[&str], comments: &[&str]) -> Verdict {
-            let records = comments
-                .iter()
-                .map(|body| {
-                    serde_json::json!({
-                        "body": body,
-                        "user": {"login": "maintainer"},
-                        "author_association": "MEMBER",
-                    })
-                })
-                .collect();
-            let trusted = TrustedComments::filtered(&TrustPolicy::default(), records);
-            let markers = PullMarkers::from_trusted(&trusted);
-            let hold_heads = markers.hold_head.as_deref().map(map).unwrap_or_default();
-            let rows = vec![row(5, labels, "", true)];
-            let pulls = vec![pull_from_row(&rows[0], markers)];
-            let inputs = build_inputs(
-                &rows,
-                pulls,
-                &IssueFacts::default(),
-                RepoInput::default(),
-                HostInput::default(),
-            );
-            let mut items = step_item::classify(&inputs);
-            hold_at_recorded_head(
-                &mut items,
-                &map(HEAD),
-                &hold_heads,
-                &HashMap::new(),
-                None,
-                &HashSet::new(),
-            );
-            items[0].verdict
-        }
         let held = &["loom:pr", "loom:blocked"];
         let champion = Verdict::Step(Step::ChampionHoldReevaluate);
-        assert_eq!(draw(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
-        assert_eq!(draw(held, &[&hold, &key]), champion);
+        assert_eq!(draw_ratification(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw_ratification(held, &[&hold, &key]), champion);
         // A late key that routes nowhere (ee approve + market escalate, a gated
         // request-changes) is answered by a refreshed hold notice, which
         // follows the key: the hold is held at its head again, not redrawn
         // every tick.
-        assert_eq!(draw(held, &[&hold, &key, &hold]), Verdict::Pass(PassReason::HeldAtHead));
+        let seen = notice(&stamp(&[&hold, &key]));
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key, &seen]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // Editing the same comment changes its verdict without moving it in the thread.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("request-changes", "approve"), &seen]),
+            champion
+        );
+        // A marker for another PR cannot change the effective reviews.
+        assert_eq!(
+            draw_ratification(held, &[&hold, &key.replace("#5", "#6")]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
         // A first-tick rejection can precede every hold record. The newly
         // posted retry notice must not suppress the next attempt at this SHA.
-        assert_eq!(draw(held, &[&key, &pending]), champion);
-        assert_eq!(draw(held, &[&hold, &key, &pending]), champion);
+        assert_eq!(draw_ratification(held, &[&key, &pending]), champion);
+        assert_eq!(draw_ratification(held, &[&hold, &key, &pending]), champion);
         assert_eq!(
-            draw(&["loom:changes-requested"], &[&key, &pending, &routed]),
+            draw_ratification(&["loom:changes-requested"], &[&key, &pending, &routed]),
             Verdict::Step(Step::Doctor)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ratification_dispatch_after_the_tick_writes_its_notice_or_rolls_back() {
+        use crate::champion_hold::classify::{classify, PrClass};
+        let suite = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+        );
+        let champion = Verdict::Step(Step::ChampionHoldReevaluate);
+        let held = PrClass::ChampionHold(crate::champion_hold::HoldKind::Ratification);
+        let market = format!("<!-- RATIFY-KEY: market verdict=escalate block=example-org/tool-repo#5 sha={HEAD} reviewer=market date=2026-12-04 -->");
+        let market_stamp = stamp(&["prior hold", &market]);
+        for (scenario, class, next) in [
+            ("first-race", &held, champion),
+            ("refresh-race", &held, champion),
+            ("held-outage", &held, champion),
+            ("first-outage", &PrClass::Clear, Verdict::Step(Step::ChampionMerge)),
+        ] {
+            let result = std::process::Command::new("bash")
+                .args([
+                    suite,
+                    "--dispatch-fixture",
+                    scenario,
+                    &stamp(&[]),
+                    &market_stamp,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{scenario}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            #[derive(serde::Deserialize)]
+            struct State {
+                labels: Vec<String>,
+                comments: Vec<String>,
+            }
+            let state: State = serde_json::from_slice(&result.stdout).unwrap();
+            let labels: Vec<_> = state.labels.iter().map(String::as_str).collect();
+            let comments: Vec<_> = state.comments.iter().map(String::as_str).collect();
+            assert_eq!(&classify(&labels, &comments), class, "{scenario}");
+            assert_eq!(draw_ratification(&labels, &comments), next, "{scenario}");
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
     stray_operator_candidate, with_stacked_base, PrClass,
 };
-use crate::champion_hold::ratification::{Gate, Keys};
+use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
 use crate::comment_trust::records::parse_records;
 use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
@@ -66,7 +66,7 @@ pub enum ChampionHoldCommand {
     /// action=<none|hold|stands|release|keys|doctor|routed|clear> pr=<N>
     /// head=<sha> files=<a,b|-> keys=<pass|hold> ee=<v|legacy|-|unreadable>
     /// market=<…> ee_url=<url|-> market_url=<url|-> gate=<-|self-author|
-    /// same-session> retry_pending=<true|false>`. A pending notice at this
+    /// same-session> retry_pending=<true|false> held=<true|false> reviews=<stamp>`. A pending notice at this
     /// head makes a repeated failure quiet. `keys=pass` when both trusted reviewer keys approve
     /// the head (#16711), which ratifies without a person's release. The ee /
     /// market columns are each key's effective trusted verdict at the head
@@ -270,8 +270,8 @@ impl ChampionHoldCommand {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, episode, scan, unreadable_candidates, ChangedFile, Comment, Config, Episode,
-        Verdict,
+        decide, episode, notice_covers_reviews, scan, unreadable_candidates, Action, ChangedFile,
+        Comment, Config, Episode, Verdict, HOLD_MARKER,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
@@ -321,11 +321,22 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     let verdict = scan(&files, &cfg);
     let cols = key_cols(&pull, &head, t.pr, &records, |status| doctor_gate(&pull, status, t, root));
+    let ep = episode(&comments);
+    let held = matches!(ep, Episode::Held { .. });
     let retry_pending = matches!(
-        episode(&comments),
+        ep,
         Episode::Held { head: Some(h), retry_pending: true } if h == head
     );
-    let action = decide(&verdict, &comments, &head, cols.keys);
+    let mut action = decide(&verdict, &comments, &head, cols.keys);
+    if action == Action::Stands
+        && comments
+            .iter()
+            .rev()
+            .find(|c| c.body.starts_with(HOLD_MARKER))
+            .is_some_and(|notice| !notice_covers_reviews(&notice.body, &cols.reviews))
+    {
+        action = Action::Hold;
+    }
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
         Verdict::Hold(h) => ("hold", h.clone()),
@@ -341,7 +352,7 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     };
     format!(
         "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
-         keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending}",
+         keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending} held={held} reviews={}",
         action.as_str(),
         t.pr,
         if cols.keys.pass { "pass" } else { "hold" },
@@ -350,6 +361,7 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         cols.ee_url,
         cols.market_url,
         cols.gate,
+        cols.reviews,
     )
 }
 
@@ -363,12 +375,13 @@ struct KeyCols {
     ee_url: String,
     market_url: String,
     gate: &'static str,
+    reviews: String,
 }
 
 /// The keys' columns from the PR record and the trusted comment records.
 /// `pass` is whether both trusted reviewer keys approve `head` (#16711): the
 /// ratification gate ([`crate::role_runner::ratification_gate::evaluate_gate`])
-/// read off the status [`key_status`] resolves — the same resolution the
+/// read off the status [`trusted_key_status`] resolves — the same resolution the
 /// `ratification-lane status` report prints. A marker is bound to its PR by
 /// `block=<owner/name>#<N>`, so the PR record's own `base.repo.full_name`
 /// names it — never the `{owner}/{repo}` placeholder. Anything unreadable
@@ -387,12 +400,12 @@ fn key_cols(
     gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
 ) -> KeyCols {
     use crate::role_runner::ratification_gate::evaluate_gate;
-    use crate::role_runner::ratification_lane::MarkerComment;
-    let status = key_status(pull, head, pr, trusted);
-    let readable = trusted
-        .iter()
-        .all(|r| MarkerComment::from_record(r).is_some());
-    let Some(status) = status.filter(|_| readable) else {
+    let status = pull
+        .pointer("/base/repo/full_name")
+        .and_then(Value::as_str)
+        .and_then(|nwo| trusted_key_status(nwo, pr, head, trusted));
+    let reviews = review_stamp(status.as_ref());
+    let Some(status) = status else {
         // An unreadable trusted record leaves the effective verdict unknown
         // (a later one may reject): hold, never a `pass` computed from the
         // readable subset (#16715).
@@ -406,6 +419,7 @@ fn key_cols(
             ee_url: "-".into(),
             market_url: "-".into(),
             gate: "-",
+            reviews,
         };
     };
     let col = |k: &KeyStatus| match &k.effective {
@@ -427,23 +441,8 @@ fn key_cols(
         ee_url,
         market_url,
         gate: gate.map_or("-", Gate::as_str),
+        reviews,
     }
-}
-
-/// The resolved status of the reviewer keys at `head` of this PR: each key's
-/// effective trusted marker, from the records the verb already treats as
-/// trusted. `None` when the PR record names no repository to bind a marker
-/// to (#15870).
-fn key_status(pull: &Value, head: &str, pr: u64, trusted: &[Value]) -> Option<LaneStatus> {
-    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
-    let nwo = pull
-        .pointer("/base/repo/full_name")
-        .and_then(Value::as_str)?;
-    let markers: Vec<MarkerComment> = trusted
-        .iter()
-        .filter_map(MarkerComment::from_record)
-        .collect();
-    Some(resolve_status(head, nwo, pr, &markers))
 }
 
 /// #16715: the gate on routing this head's ee `request-changes` to Doctor —

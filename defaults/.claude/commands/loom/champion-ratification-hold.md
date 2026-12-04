@@ -95,10 +95,10 @@ The verb folds the state, the detector and the release comment into one
 |---|---|
 | `none` | nothing; continue to the other criteria |
 | `hold` | post the notice (it shows what each key said at this head, #16715), add `loom:blocked`, write the park record; **stop** |
-| `stands` | the standing notice records THIS head: re-assert `loom:blocked` + park record; **stop**. No comment, unless a reviewer key landed after the notice (#16715): then one refreshed notice, so the hold reads as held at its head again. At any other head the verb answers `hold` (a fresh notice re-records it, #14833) |
+| `stands` | the standing notice records this head and the current effective reviews: re-assert the park, then **stop**. Changed reviews cause one fresh `hold` notice or the applicable release or handoff. At any other head the verb answers `hold` (a fresh notice re-records it, #14833) |
 | `release` | post the released marker, remove `loom:blocked` only if the other-holds read succeeded and said none stands; continue (a later tick sees `none` at this head) |
 | `keys` | both trusted keys approve this head (#16711): post the released marker with the `ratification-keys-pass` line, remove `loom:blocked` on the same rule as `release`; continue |
-| `doctor` | the ee key's effective trusted marker says `request-changes` at THIS head and no gate withholds it (#16715): one `gh pr edit` adds `loom:changes-requested` and removes `loom:pr`, removing `loom:blocked` too only when the other-holds read said none stands; then one comment linking the ee review; **stop**. A failed handoff records a pending retry and reapplies the park. Champion retries at the same head |
+| `doctor` | the ee key's effective trusted marker says `request-changes` at THIS head and no gate withholds it (#16715): one `gh pr edit` adds `loom:changes-requested` and removes `loom:pr`, removing `loom:blocked` too only when the other-holds read said none stands; then one comment linking the ee review; **stop**. A failed handoff reapplies the park once Champion has a hold or retry notice. If the first notice fails, the PR stays in the ordinary Champion queue. Champion retries at the same head |
 | `routed` | this head is already in Doctor's queue: nothing to write; **stop** (never `none` — nothing may merge a head the ee key rejected). A moved head answers `hold` again |
 | `clear` | the head no longer declares it: post the cleared marker, remove `loom:blocked` unless the other-holds read says another Champion hold stands (an unreadable read keeps the label, #14307); continue |
 | `defer` | unreadable candidate or key status: do not merge this tick, write nothing (a read-failure tick does not re-assert `loom:blocked` or the park record); **stop** |
@@ -125,6 +125,8 @@ RT_EE=$(rt_field ee); RT_MARKET=$(rt_field market)
 RT_EE_URL=$(rt_field ee_url); RT_MARKET_URL=$(rt_field market_url)
 RT_GATE=$(rt_field gate)
 RT_RETRY=$(rt_field retry_pending)
+RT_HELD=$(rt_field held)
+RT_REVIEWS=$(rt_field reviews)
 [ -n "$RT_EE" ] || RT_EE=unreadable
 [ -n "$RT_MARKET" ] || RT_MARKET=unreadable
 [ -n "$RT_GATE" ] || RT_GATE=-
@@ -132,7 +134,10 @@ case "$RT_RC" in 0) ;; 2) RT_ACTION=none ;; *) RT_ACTION=defer ;; esac
 [ -n "$RT_ACTION" ] || RT_ACTION=defer
 
 rt_park() {
-  loom-daemon park-record apply --pr "$PR_NUMBER" --reason "champion ratification hold" --by champion >/dev/null || echo "#$PR_NUMBER: could not apply the ratification park" >&2
+  loom-daemon park-record apply --pr "$PR_NUMBER" --reason "champion ratification hold" --by champion >/dev/null || {
+    echo "#$PR_NUMBER: could not apply the ratification park" >&2
+    return 1
+  }
 }
 
 # One row of the notice's key table (#16715): <label> <verdict|-> <url|->
@@ -192,16 +197,6 @@ other_holds_standing() {
   fi
 }
 
-# Whether a trusted reviewer-key marker follows the newest `hold-state` record
-# (#16715). A failed or unreadable read is "no": nothing is refreshed.
-rt_key_after_hold() {
-  local comments
-  comments=$(loom-daemon forge trusted-comments --fetch "$PR_NUMBER") || return 1
-  jq -e 'select(type == "array") | map(.body) as $b
-    | ($b | map(contains("<!-- champion:hold-state head=")) | rindex(true)) as $h
-    | $h != null and ($b[$h + 1:] | any(.[]; test("(^|\n) *<!-- *(RATIFY-KEY:|ratify:key=)")))' <<<"$comments" >/dev/null 2>&1
-}
-
 # The hold notice (also the retry notice of a handoff that could not finish,
 # #16715): $1 is an optional extra paragraph shown under the decision line.
 rt_post_hold() {
@@ -213,6 +208,7 @@ rt_post_hold() {
   fi
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-hold -->
 <!-- champion:hold-state head=$RT_HEAD -->
+<!-- champion:ratification-reviews ${RT_REVIEWS:-unknown} -->
 **Champion: Holding for Ratification — merging ratifies; the reviewer keys approve**
 
 This PR adds or changes a spec or decision record that declares it is ratified by merging:
@@ -255,9 +251,19 @@ rt_retry_hold() { # <why>
   if [ "$RT_RETRY" != true ]; then
     rt_post_hold "<!-- champion:ratification-doctor-pending -->
 **Handoff pending:** the EE key requested changes at this head, but Champion could not finish routing it to Doctor ($1). Nothing was routed; Champion retries on the next tick at this head." \
-      || { echo "#$PR_NUMBER: the retry notice could not be posted either; the PR is left as it was"; return 0; }
+      || {
+        echo "#$PR_NUMBER: could not post the retry notice"
+        return
+      }
   fi
   rt_park
+}
+
+# Put an existing park back before restoring the approval. On a first handoff
+# Champion can only park after it successfully posts the retry notice.
+rt_restore_verdict() {
+  if [ "$RT_HELD" = true ] && [ "$RT_OTHER" = false ]; then rt_park || return 1; fi
+  gh pr edit "$PR_NUMBER" --add-label "loom:pr" --remove-label "loom:changes-requested" >/dev/null 2>&1
 }
 
 # The routing notice: the released marker (every reader ends the episode on
@@ -284,23 +290,13 @@ case "$RT_ACTION" in
   none) echo "#$PR_NUMBER: no ratification hold" ;;
   defer) echo "#$PR_NUMBER: ratification check or key status unreadable — not merging this tick, nothing written" ;;
   stands)
-    # #16715: a reviewer key that landed after the notice and routed nowhere
-    # (first of two keys, a gated request-changes, ee approve + market
-    # escalate) leaves the notice stale, and dispatch keeps redrawing the PR
-    # because that key follows the newest `hold-state` record. Re-record the
-    # notice once (it shows the arrived verdicts and the decision); it then
-    # follows the key, so the next dispatch reads the hold as held at its head.
-    if rt_key_after_hold; then
-      echo "Ratification hold stands for #$PR_NUMBER — a reviewer key landed after the notice; refreshing it once"
-      rt_post_hold ""
-    else
-      echo "Ratification hold already posted for #$PR_NUMBER — hold stands, no comment"
-    fi
+    echo "Ratification hold already posted for #$PR_NUMBER — hold stands, no comment"
     rt_park
     ;;
   hold)
-    rt_post_hold ""
-    rt_park
+    # The notice records the review snapshot used for this decision. A review
+    # arriving before the post completes will wake Champion at the same SHA.
+    if rt_post_hold "" || [ "$RT_HELD" = true ]; then rt_park; fi
     ;;
   keys)
     ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:ratification-release-respected -->
@@ -346,12 +342,7 @@ Both reviewer keys approve \`$RT_HEAD\`, so this ratification needs no operator 
         rt_retry_hold "the label edit failed"
       elif rt_post_routing "$RT_BLOCKED" || rt_post_routing "$RT_BLOCKED"; then
         :
-      elif gh pr edit "$PR_NUMBER" --add-label "loom:pr" --remove-label "loom:changes-requested" >/dev/null 2>&1; then
-        # `loom:blocked` is restored through the park record (#10152) right away:
-        # the handoff may have taken it off, and a PR must never be left with
-        # `loom:pr` alone (merge-pr.sh gates on `loom:blocked`) when the retry
-        # notice cannot be posted either.
-        rt_park
+      elif rt_restore_verdict; then
         echo "#$PR_NUMBER: EE key requested changes — the routing comment failed; verdict labels restored, handoff retried next tick"
         rt_retry_hold "the routing comment could not be posted"
       else
