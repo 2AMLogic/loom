@@ -596,13 +596,13 @@ The operator owns publisher enrollment, ruleset changes and activation. Keep
 
 Direct mode is always available. To roll back:
 
-1. Set the mode back to direct (remove `champion.mergeMode` or set it to
-   `direct`, or `LOOM_MERGE_MODE=direct`) and confirm:
-   `loom-daemon forge merge-queue mode`. The Champion then returns to
-   `merge-pr.sh`.
-2. Drain or dequeue in-flight entries:
-   `loom-daemon forge merge-queue status --pr <N>` and
-   `loom-daemon forge merge-queue dequeue --pr <N>` per queued PR.
+1. Pause new Champion merge dispatches and manual enqueues. Let any
+   in-flight admissions finish. Keep the daemon running in queue mode so it
+   can publish authorization for groups already in the queue.
+2. Drain the queue or remove the remaining entries while queue mode is
+   active. Inspect each queued PR with `loom-daemon forge merge-queue status <N>`
+   and use `loom-daemon forge merge-queue dequeue <N>` to remove it.
+   Confirm the queue is empty.
 3. Have the operator disable or remove the `merge_queue` rule and restore
    the pilot's pre-cutover required checks by removing the separate
    `loom/merge-authorization` entry. Before resuming direct merges, read the
@@ -610,7 +610,10 @@ Direct mode is always available. To roll back:
    Confirm that there is no active `merge_queue` rule and the required status
    checks list contains only `CI Result`. A remaining authorization entry can
    hold a direct PR pending even after CI passes.
-4. Leave `ci.yml`'s `merge_group` trigger and the retired
+4. Set `champion.mergeMode` to `direct` (the default), or set
+   `LOOM_MERGE_MODE=direct`. Confirm that `loom-daemon forge merge-queue mode`
+   reports `direct`, then resume Champion merges.
+5. Leave `ci.yml`'s `merge_group` trigger and the retired
    `merge-group-check.yml` in place. Both are inert without a queue, and the
    latter publishes nothing in any mode (#16590).
 

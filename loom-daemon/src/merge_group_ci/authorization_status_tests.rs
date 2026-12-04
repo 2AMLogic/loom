@@ -122,14 +122,16 @@ fn live_eligibility_checks_the_registered_targets_broker_against_fresh_rules() {
     let registered = [target.path().to_path_buf()];
     std::fs::write(target.path().join("broker-enrollment"), "").unwrap();
     for (id, failure) in [
-        (json!(WRITER), None),
-        (json!(OTHER), Some(Prereq::AuthorizationSourceMismatch)),
-        (json!(null), Some(Prereq::AuthorizationSourceUnknown)),
+        (Some(WRITER), None),
+        (Some(OTHER), Some(Prereq::AuthorizationSourceMismatch)),
+        (None, Some(Prereq::AuthorizationSourceUnknown)),
     ] {
-        let cfg = json!({"forge":{"mergeQueue":{
-            "statusCommand":["sh", "-c", "test -f ./broker-enrollment"],
-            "statusCommandAppId":id
+        let mut cfg = json!({"forge":{"mergeQueue":{
+            "statusCommand":["sh", "-c", "test -f ./broker-enrollment"]
         }}});
+        if let Some(id) = id {
+            cfg["forge"]["mergeQueue"]["statusCommandAppId"] = json!(id);
+        }
         std::fs::write(target.path().join(".loom/config.json"), cfg.to_string()).unwrap();
         let facts =
             probe_with_registry(&gh, invocation.path(), "acme/widgets", None, Some(&registered));

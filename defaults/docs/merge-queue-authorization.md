@@ -103,11 +103,8 @@ an assumption, which the Phase C live pilot must confirm. A group-discovery
 read that wrongly returns no groups counts as "withdrawn", so discovery must
 fail closed (an `Err`), never return an empty list on error.
 
-**Not wired yet:** the GitHub adapters (group discovery from
-`gh-readonly-queue/<base>/pr-<N>-<sha>` refs plus queue order, and the
-commit-status write), the `merge_group` workflow or daemon pass that runs
-`group_check` and posts its status, and switching `revoke_for_transition` and
-`reconcile_pr` from `revoke_then_dequeue` to `revoke_refail_dequeue`.
+Phases B5 and B6 below describe the GitHub adapters, revocation wiring and
+the queue-mode daemon pass that publishes the group verdict.
 
 ## Phase B2 (#10256): lifecycle, delivered dormant
 
@@ -163,12 +160,15 @@ Phase C qualification (`merge-queue-ci.md`).
 `loom/merge-authorization` commit status: it finds the live group for the
 commit, reads the ruleset's other required contexts (newest run per name,
 `success`/`neutral`/`skipped` only, truncated listings are errors), evaluates
-every member, and posts `success`/`pending`/`failure`. Exit 0 = success posted,
-1 = failure, 6 = pending, 3 = nothing confirmed posted; every non-zero exit
-leaves the context unsatisfied, so the merge stays blocked. A commit that is
-not a live group posts `failure`; a group-discovery outage posts nothing. The
-daemon tick evaluates every live group (queue mode only, `tick_groups`); that
-pass is the publisher.
+every member, and reports the status on that SHA. Exit 0 confirms `success`.
+Exit 1 confirms `failure` and exit 6 confirms `pending`, both of which block
+the merge. Exit 3 means Loom could not confirm the status. A missing first
+publication leaves the required context pending. After an earlier success on
+the same SHA, an unconfirmed withdrawal can leave the group mergeable.
+A commit outside the live groups receives `failure` if the write succeeds.
+A group-discovery outage skips the write. In queue mode, the daemon's
+`tick_groups` pass evaluates every live group and publishes through the
+trusted writer App or its enrolled broker.
 
 `loom/merge-authorization` is an authorization context, separate from test
 success: it is a commit status (not a CI job) that turns `success` only while
@@ -218,8 +218,10 @@ An unattributed response leaves the write unconfirmed on both group and PR heads
 Under `forge.mergeQueue.statusCommand` the broker's own credential is the
 publisher. Record the App ID verified with the broker operator as a positive
 integer in `forge.mergeQueue.statusCommandAppId` in the registered target's
-configuration. Live eligibility compares it with the effective rules. An
-unenrolled broker reports `AUTHORIZATION_SOURCE_UNKNOWN` for a bound rule.
+configuration. Live eligibility compares it with the effective rules.
+Omitting the ID keeps the existing broker route but reports
+`AUTHORIZATION_SOURCE_UNKNOWN` for a bound rule. An explicitly invalid ID
+refuses the route before Loom probes the broker or requests a status write.
 
 ## External status poster (`forge.mergeQueue.statusCommand`, #12679)
 

@@ -37,7 +37,7 @@ pub enum RunOutcome {
     /// The writer's existing status on this commit confirms the same decision.
     Unchanged(GroupConclusion),
     /// The conclusion was reached but the status write was not confirmed.
-    /// Without a posted `success` GitHub cannot merge the group.
+    /// An earlier `success` on this group SHA may still satisfy the ruleset.
     PostFailed(GroupConclusion, String),
     /// The merge groups could not be read; nothing was posted.
     Unreadable(String),
@@ -447,11 +447,9 @@ pub(super) fn signal_rules_unreadable(nwo: &str, err: Option<&str>) {
     }
 }
 
-/// Daemon pass: evaluate every live merge group so a group whose other
-/// checks finished since the last look gets its verdict without waiting for
-/// a workflow. Queue mode only. This is an accelerator: the enforcement is
-/// the required context itself, which stays unreported (blocking) if this
-/// never runs.
+/// The queue-mode daemon evaluates every live group and publishes the
+/// authorization status through the trusted writer or broker. The ruleset
+/// requires this App's status on the group SHA alongside the independent CI checks.
 pub fn tick_groups(gh: &str, forge: &GhLifecycleForge) {
     use super::grants::CommentGrantStore;
     let nwo = forge.nwo();

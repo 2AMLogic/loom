@@ -64,9 +64,8 @@ pub struct StatusPost<'a> {
 ///
 /// # Errors
 ///
-/// The setting is present but is not a non-empty array of non-empty strings.
-/// The caller must treat that as "configured but unusable" (refuse), not as
-/// unset, so a typo cannot silently route posts back to the writer token.
+/// A configured command must be a non-empty array of non-empty strings.
+/// If supplied, its `statusCommandAppId` must be a positive integer.
 pub fn parse(effective: &serde_json::Value) -> Result<Option<StatusCommand>, String> {
     let bad =
         || format!("{CONFIG_KEY} must be a non-empty array of non-empty strings (argv, no shell)");
@@ -77,16 +76,17 @@ pub fn parse(effective: &serde_json::Value) -> Result<Option<StatusCommand>, Str
                 .iter()
                 .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
                 .collect();
-            match argv {
-                Some(argv) if !argv.is_empty() => Ok(Some(StatusCommand {
-                    argv,
-                    app_id: effective
-                        .pointer("/forge/mergeQueue/statusCommandAppId")
-                        .and_then(serde_json::Value::as_u64)
-                        .filter(|id| *id > 0),
-                })),
-                _ => Err(bad()),
-            }
+            let argv = argv.filter(|args| !args.is_empty()).ok_or_else(bad)?;
+            let app_id = match effective.pointer("/forge/mergeQueue/statusCommandAppId") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|id| *id > 0)
+                        .ok_or("forge.mergeQueue.statusCommandAppId must be a positive integer")?,
+                ),
+            };
+            Ok(Some(StatusCommand { argv, app_id }))
         }
         Some(_) => Err(bad()),
     }

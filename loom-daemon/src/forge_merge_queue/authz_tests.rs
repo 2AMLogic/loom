@@ -723,6 +723,39 @@ mod status_command_route {
     }
 
     #[test]
+    fn malformed_broker_app_id_refuses_probes_and_withdrawals_before_running_the_broker() {
+        use serde_json::json;
+
+        let dir = checkout_of("o/r");
+        for id in [
+            json!("42"),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(null),
+            json!(true),
+        ] {
+            let config = json!({"forge": {"mergeQueue": {
+                "statusCommand": broker_argv(dir.path(), 0),
+                "statusCommandAppId": id
+            }}});
+            std::fs::write(dir.path().join(".loom/config.json"), config.to_string()).unwrap();
+            let forge =
+                GhLifecycleForge::new_with_registered("/nonexistent/gh", dir.path(), "o/r", &[])
+                    .unwrap();
+            for result in [
+                forge.can_post_statuses(),
+                forge.post_status(SHA2, StatusState::Failure, "group withdrawn"),
+                forge.post_pr_status(PR, SHA1, StatusState::Failure, "head withdrawn"),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.contains("forge.mergeQueue.statusCommandAppId"), "{id}: {error}");
+            }
+            assert!(!dir.path().join("calls.log").exists(), "broker ran with {id}");
+        }
+    }
+
+    #[test]
     fn malformed_setting_fails_closed_instead_of_falling_back_to_the_writer() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".loom")).unwrap();

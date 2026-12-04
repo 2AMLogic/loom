@@ -327,9 +327,10 @@ organization-owned repository, push permission, an active `merge_queue` rule,
 required checks, and a workflow audit proving that every required suite
 validates the combined merge-group tree. The switch also needs operator
 authorization, because a ruleset change is a protected-settings change. To
-roll back, set the mode back to direct and have the operator remove the
-`merge_queue` rule. The `merge_group` workflow trigger can stay, because it is
-inert without a queue. Full checklist, evidence and rollback steps:
+roll back, pause new admissions and drain or dequeue existing entries in
+queue mode. Have the operator remove the `merge_queue` rule and the
+`loom/merge-authorization` requirement and verify the pre-cutover CI checks.
+Then switch to direct mode and resume merges. The full checklist is in
 [merge-queue-ci](merge-queue-ci.md).
 
 ### The setting: `champion.mergeMode` (#10255)
