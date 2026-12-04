@@ -58,7 +58,32 @@ const VALUE_FLAGS: &[&str] = &[
     "--pattern",
     "-A",
     "--archive",
+    "-H",
+    "--head",
+    "-F",
+    "--body-file",
+    "--notes-file",
+    "--field",
+    "--raw-field",
+    "--env-file",
 ];
+
+fn porcelain_positionals(args: &[String]) -> Vec<&str> {
+    let (pos, flags) = super::route::split_with(args, VALUE_FLAGS);
+    if flags.iter().any(|flag| flag.name == "-f") {
+        // Options may precede the command. Only accept the valued reading
+        // of -f for a command that takes an input or env file this way.
+        let valued = [VALUE_FLAGS, &["-f"]].concat();
+        let (with_input, _) = super::route::split_with(args, &valued);
+        if matches!(
+            with_input.as_slice(),
+            ["workflow", "run", ..] | ["secret" | "variable", "set", ..]
+        ) {
+            return with_input;
+        }
+    }
+    pos
+}
 
 /// Classify a `gh` argument vector (without the `gh` program itself).
 #[must_use]
@@ -72,7 +97,7 @@ pub fn classify(args: &[String]) -> ApiKind {
             ApiKind::Unknown
         };
     }
-    let (pos, _) = super::route::split_with(args, VALUE_FLAGS);
+    let pos = porcelain_positionals(args);
     let sub = pos.get(1).copied();
     match pos.first().copied() {
         // Actions, settings and search families are REST-only in `gh`.
@@ -143,6 +168,28 @@ mod tests {
         assert_eq!(kind(&["--repo", "api", "pr", "diff"]), "mixed");
         assert_eq!(kind(&["--dir", "api", "release", "download", "v1"]), "mixed");
         assert_eq!(kind(&["--hostname=github.com", "api"]), "unknown");
+    }
+
+    #[test]
+    fn porcelain_option_values_before_the_command_or_verb_are_not_positionals() {
+        for (args, expected) in [
+            (&["-H", "main", "pr", "list"][..], "graphql"),
+            (&["pr", "-H", "diff", "list"], "graphql"),
+            (&["--field", "Status", "project", "item-list"], "graphql"),
+            (&["-F", "notes.md", "release", "edit", "v1"], "mixed"),
+            (&["release", "edit", "-F", "notes.md"], "unknown"),
+            (&["-H", "main", "search", "prs"], "rest"),
+            (&["-F", "api", "issue", "comment", "7"], "graphql"),
+            (&["pr", "-F", "diff", "create"], "graphql"),
+            (&["-f", "flag=yes", "workflow", "run"], "rest"),
+            (&["--raw-field", "flag=yes", "workflow", "run"], "rest"),
+            (&["-f", "values.env", "secret", "set"], "rest"),
+            (&["-f", "pr", "variable", "set"], "rest"),
+            (&["pr", "-f", "create"], "graphql"),
+            (&["-f", "label", "clone", "owner/repo"], "mixed"),
+        ] {
+            assert_eq!(kind(args), expected, "{args:?}");
+        }
     }
 
     /// Regression (#10344 review): these were labelled `graphql`.

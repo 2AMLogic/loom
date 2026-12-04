@@ -246,6 +246,9 @@ const PORCELAIN_VALUED: &[&str] = &[
     "-m",
     "--milestone",
     "--mention",
+    "--type",
+    "-b",
+    "--branch",
 ];
 
 /// How `gh` resolves the repository for `args`.

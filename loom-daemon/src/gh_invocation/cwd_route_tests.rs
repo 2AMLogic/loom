@@ -94,6 +94,27 @@ fn only_parsed_flags_steer_reader_routing() {
 }
 
 #[test]
+fn issue_type_and_repo_branch_values_do_not_select_the_repository() {
+    let env = DeriveEnv {
+        gh_repo: Some("acme/env".into()),
+        ..env()
+    };
+    for (args, expected) in [
+        (&["issue", "list", "--type", "-R"][..], "acme/env"),
+        (&["repo", "view", "--branch", "feature/issue-15583"], "acme/checkout"),
+        (&["repo", "view", "-b", "feature/issue-15583"], "acme/checkout"),
+        (&["repo", "view", "-b", "feature/topic", "acme/explicit"], "acme/explicit"),
+    ] {
+        let inv = read_in(Path::new("/checkout"), args);
+        assert_eq!(
+            slug_of(&derive_with(&inv, &env, &sole("acme/checkout"))),
+            Some(expected),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn loom_repo_wins_over_the_checkout_for_a_placeholder_read() {
     // The claim_reconciliation `issue_is_confirmed_closed` shape: gh_call::read
     // (GhTarget::None, cwd = root) of a placeholder path, on a host whose
