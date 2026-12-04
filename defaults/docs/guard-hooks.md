@@ -2083,7 +2083,8 @@ outside the repo".
 precedence every other knob in this file uses:
 
 1. **`LOOM_GUARD_SCRATCH_ROOT`** env var (absolute path).
-2. **`.loom/config.json` → `guards.scratchRoot`** (absolute path):
+2. Inside a Git worktree, **`guards.scratchRoot`** from the Loom config tiers
+   (including machine defaults). An example `.loom/config.json` follows.
    ```json
    { "guards": { "scratchRoot": "/mnt/fast-nvme/loom-scratch" } }
    ```
@@ -2214,24 +2215,24 @@ receive.
 If your hook supplies no session identity, build into your worktree's
 `target/` directory. **The fallback, by hand** requires knowing the id your
 hook receives (under Claude Code, `$CLAUDE_CODE_SESSION_ID`). If the helper
-is unavailable and you know that id, follow these four steps.
+is unavailable and you know that id, use a child name unique to this build.
+If `guards.scratchRoot` supplies the root, substitute that path in step 1.
 
 ```bash
-# 1. Read-only: print this session's scratch dir. (Steps 2-4 need the value
-#    spelled out literally — see step 2 of the recipe above.)
-echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID"
+# 1. Print the child path and use its literal value in the commands below.
+echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID/cargo-target"
 
-# 2. Create it, plus the ownership marker the guard reads.
-mkdir -p /home/you/.cache/loom/session-scratch/<session-id>
+# 2. Create the child and place the ownership marker in its parent.
+mkdir -p /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
 printf 'session=%s\n' '<session-id>' \
   > /home/you/.cache/loom/session-scratch/<session-id>/.loom-session-scratch
 
-# 3. Build hermetically into it.
-CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id> \
+# 3. Build into the named child.
+CARGO_TARGET_DIR=/home/you/.cache/loom/session-scratch/<session-id>/cargo-target \
   cargo test --workspace
 
-# 4. Clean up — admitted by the carve-out, and by nothing else.
-rm -rf /home/you/.cache/loom/session-scratch/<session-id>
+# 4. Remove the finished build. Sibling builds keep their directories.
+rm -rf /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
 ```
 
 If the cleanup is denied anyway, the denial says which of the conditions above

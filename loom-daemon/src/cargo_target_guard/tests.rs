@@ -399,7 +399,7 @@ fn scratch_fixture() -> (tempfile::TempDir, Context, PathBuf) {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let scratch = crate::session_scratch::create(
-        &repo,
+        Some(&repo),
         Some(&home),
         None,
         Some(std::ffi::OsStr::new(SID)),
@@ -466,7 +466,7 @@ fn a_peer_session_cannot_build_into_ours() {
     // Its own dir is admitted.
     let repo = tmp.path().join("repo");
     let theirs = crate::session_scratch::create(
-        &repo,
+        Some(&repo),
         c.home.as_deref(),
         None,
         Some(std::ffi::OsStr::new(PEER)),
@@ -537,7 +537,7 @@ fn the_scratch_root_env_and_config_tier_are_honoured() {
     let env_root = tmp.path().join("env-root/scratch");
     let sid = std::ffi::OsStr::new(SID);
     let child = crate::session_scratch::create(
-        &repo,
+        Some(&repo),
         Some(&home),
         Some(env_root.as_os_str()),
         Some(sid),
@@ -566,7 +566,8 @@ fn the_scratch_root_env_and_config_tier_are_honoured() {
     )
     .unwrap();
     std::fs::create_dir_all(repo.join(".git")).unwrap();
-    let child = crate::session_scratch::create(&repo, Some(&home), None, Some(sid), "t").unwrap();
+    let child =
+        crate::session_scratch::create(Some(&repo), Some(&home), None, Some(sid), "t").unwrap();
     assert_eq!(child, cfg_root.join(SID).join("t"));
     let c = Context {
         cwd: repo.clone(),

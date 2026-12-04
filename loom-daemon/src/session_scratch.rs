@@ -208,25 +208,29 @@ pub struct ResolvedRoot {
 /// Resolve the scratch root the way the hook does: `env_value` (non-empty)
 /// beats `guards.scratchRoot` (a non-empty string) beats the default under
 /// `home`; then [`screen_root`]. `repo_root` is where the config tiers are
-/// read from and what the screen checks against.
+/// read from and what the screen checks against. Outside Git the hook skips
+/// the config tiers, including machine defaults.
 #[must_use]
 pub fn resolve_root(
-    repo_root: &Path,
+    repo_root: Option<&Path>,
     home: Option<&Path>,
     env_value: Option<&OsStr>,
 ) -> ResolvedRoot {
     let home = usable_home(home);
     if let Some(v) = env_value.filter(|v| !v.is_empty()) {
-        return screened(PathBuf::from(v), RootSource::Env, None, home, Some(repo_root));
+        return screened(PathBuf::from(v), RootSource::Env, None, home, repo_root);
     }
-    let effective = config_resolver::resolve_effective_config(repo_root);
+    let Some(repo) = repo_root else {
+        return default_root_or_no_home(home, None);
+    };
+    let effective = config_resolver::resolve_effective_config(repo);
     match config_resolver::get_path(&effective, ROOT_CONFIG_KEY) {
         Some(Value::String(s)) if !s.is_empty() => screened(
             PathBuf::from(s),
             RootSource::Config,
-            config_resolver::source_of(repo_root, ROOT_CONFIG_KEY),
+            config_resolver::source_of(repo, ROOT_CONFIG_KEY),
             home,
-            Some(repo_root),
+            repo_root,
         ),
         // An empty string is "unset" for the hook's getter, so the default
         // applies beneath it.
@@ -237,16 +241,16 @@ pub fn resolve_root(
         // a bare word: not a root, so the carve-out goes inert.
         Some(_) => ResolvedRoot {
             source: RootSource::Config,
-            origin: config_resolver::source_of(repo_root, ROOT_CONFIG_KEY),
+            origin: config_resolver::source_of(repo, ROOT_CONFIG_KEY),
             value: None,
             root: Err(RootRejection::Relative),
         },
     }
 }
 
-fn default_root_or_no_home(home: Option<&Path>, repo_root: &Path) -> ResolvedRoot {
+fn default_root_or_no_home(home: Option<&Path>, repo_root: Option<&Path>) -> ResolvedRoot {
     match home {
-        Some(h) => screened(default_root(h), RootSource::Default, None, home, Some(repo_root)),
+        Some(h) => screened(default_root(h), RootSource::Default, None, home, repo_root),
         None => ResolvedRoot {
             source: RootSource::Default,
             origin: None,
@@ -387,7 +391,7 @@ impl fmt::Display for CreateError {
 /// than followed, because the hook refuses to admit a symlinked session dir
 /// and anything built through one could never be removed.
 pub fn create(
-    repo_root: &Path,
+    repo_root: Option<&Path>,
     home: Option<&Path>,
     env_root: Option<&OsStr>,
     session: Option<&OsStr>,
@@ -492,11 +496,11 @@ fn write_marker(dir: &Path, sid: &str) -> Result<(), CreateError> {
 
 /// The repo the hook reads `guards.scratchRoot` from and screens the root
 /// against: `git rev-parse --show-toplevel` of `cwd`, the same call
-/// `guard-destructive-generic.sh` makes, else `cwd` itself. For callers off
+/// `guard-destructive-generic.sh` makes, or `None` outside a Git worktree. For callers off
 /// the hook's hot path; [`crate::cargo_target_guard`] uses its own
 /// subprocess-free walk for the same directory.
 #[must_use]
-pub fn repo_root_for(cwd: &Path) -> PathBuf {
+pub fn repo_root_for(cwd: &Path) -> Option<PathBuf> {
     std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -505,9 +509,8 @@ pub fn repo_root_for(cwd: &Path) -> PathBuf {
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| PathBuf::from(s.trim()))
+        .map(|s| PathBuf::from(s.strip_suffix('\n').unwrap_or(&s)))
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 #[cfg(test)]
@@ -527,7 +530,7 @@ mod tests {
         name: &str,
     ) -> Result<PathBuf, CreateError> {
         let repo = tempfile::tempdir().unwrap();
-        create(repo.path(), Some(home), NO_ROOT, session, name)
+        create(Some(repo.path()), Some(home), NO_ROOT, session, name)
     }
 
     // ---- the two shape gates -----------------------------------------------
@@ -644,7 +647,7 @@ mod tests {
     fn default_root_when_nothing_is_set() {
         let repo = tempfile::tempdir().unwrap();
         let home = Path::new("/home/agent");
-        let r = resolve_root(repo.path(), Some(home), None);
+        let r = resolve_root(Some(repo.path()), Some(home), None);
         assert_eq!(r.source, RootSource::Default);
         assert_eq!(r.origin, None);
         assert_eq!(r.root, Ok(default_root(home)));
@@ -660,7 +663,7 @@ mod tests {
             format!(r#"{{"guards":{{"scratchRoot":"{}"}}}}"#, root.display()),
         )
         .unwrap();
-        let r = resolve_root(repo.path(), Some(Path::new("/home/agent")), None);
+        let r = resolve_root(Some(repo.path()), Some(Path::new("/home/agent")), None);
         assert_eq!(r.source, RootSource::Config);
         assert_eq!(r.origin, Some(repo.path().join(".loom/config.json")));
         assert_eq!(r.root, Ok(root));
@@ -677,10 +680,10 @@ mod tests {
         )
         .unwrap();
         let env = PathBuf::from("/mnt/env/scratch");
-        let r = resolve_root(repo.path(), None, Some(env.as_os_str()));
+        let r = resolve_root(Some(repo.path()), None, Some(env.as_os_str()));
         assert_eq!((r.source, r.root.clone()), (RootSource::Env, Ok(env)));
 
-        let r = resolve_root(repo.path(), None, Some(OsStr::new("")));
+        let r = resolve_root(Some(repo.path()), None, Some(OsStr::new("")));
         assert_eq!((r.source, r.root), (RootSource::Config, Ok(cfg)));
     }
 
@@ -691,7 +694,7 @@ mod tests {
         std::fs::create_dir_all(repo.path().join(".loom")).unwrap();
         let put = |body: &str| {
             std::fs::write(repo.path().join(".loom/config.json"), body).unwrap();
-            resolve_root(repo.path(), Some(home), None)
+            resolve_root(Some(repo.path()), Some(home), None)
         };
         // A non-empty string that is not absolute is used, then screened out:
         // the carve-out goes inert, exactly as in the hook.
@@ -733,7 +736,7 @@ mod tests {
             r#"{"guards":{"scratchRoot":"/tmp"}}"#,
         )
         .unwrap();
-        let r = resolve_root(repo.path(), Some(Path::new("/home/agent")), None);
+        let r = resolve_root(Some(repo.path()), Some(Path::new("/home/agent")), None);
         assert_eq!(r.source, RootSource::Config);
         assert_eq!(r.root, Err(RootRejection::SingleSegment));
     }
@@ -741,9 +744,9 @@ mod tests {
     #[test]
     fn no_home_and_no_root_is_refused_not_defaulted() {
         let repo = tempfile::tempdir().unwrap();
-        let r = resolve_root(repo.path(), None, None);
+        let r = resolve_root(Some(repo.path()), None, None);
         assert_eq!(r.root, Err(RootRejection::NoHome));
-        let r = resolve_root(repo.path(), Some(Path::new("")), None);
+        let r = resolve_root(Some(repo.path()), Some(Path::new("")), None);
         assert_eq!(r.root, Err(RootRejection::NoHome));
     }
 
@@ -840,13 +843,14 @@ mod tests {
         .unwrap();
         let sid = Some(OsStr::new(SID));
         let child =
-            create(repo.path(), Some(Path::new("/nonexistent-home")), NO_ROOT, sid, "t").unwrap();
+            create(Some(repo.path()), Some(Path::new("/nonexistent-home")), NO_ROOT, sid, "t")
+                .unwrap();
         assert_eq!(child, root.join(SID).join("t"));
         assert!(child.is_dir());
         // And env beats it.
         let env_base = tempfile::tempdir().unwrap();
         let env_root = env_base.path().join("env-scratch");
-        let child = create(repo.path(), None, Some(env_root.as_os_str()), sid, "t").unwrap();
+        let child = create(Some(repo.path()), None, Some(env_root.as_os_str()), sid, "t").unwrap();
         assert_eq!(child, env_root.join(SID).join("t"));
         assert!(child.is_dir());
     }
@@ -924,7 +928,13 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let allocate = |name: &str| {
-            create(repo.path(), None, Some(root.path().as_os_str()), Some(OsStr::new(SID)), name)
+            create(
+                Some(repo.path()),
+                None,
+                Some(root.path().as_os_str()),
+                Some(OsStr::new(SID)),
+                name,
+            )
         };
         // Distinct children in an unmarked session, then contenders for one new
         // child in the now-marked session.
@@ -1013,7 +1023,7 @@ mod tests {
             ("relative", RootRejection::Relative),
         ] {
             let err = create(
-                repo.path(),
+                Some(repo.path()),
                 Some(home.path()),
                 Some(OsStr::new(root)),
                 Some(OsStr::new(SID)),
@@ -1045,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_root_for_is_the_git_toplevel_else_cwd() {
+    fn repo_root_for_is_the_git_toplevel_or_none() {
         let repo = tempfile::tempdir().unwrap();
         assert!(std::process::Command::new("git")
             .args(["init", "-q"])
@@ -1055,8 +1065,8 @@ mod tests {
             .success());
         let nested = repo.path().join("a/b");
         std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(repo_root_for(&nested), repo.path());
+        assert_eq!(repo_root_for(&nested), Some(repo.path().canonicalize().unwrap()));
         let outside = tempfile::tempdir().unwrap();
-        assert_eq!(repo_root_for(outside.path()), outside.path());
+        assert_eq!(repo_root_for(outside.path()), None);
     }
 }

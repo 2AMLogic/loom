@@ -75,11 +75,12 @@ impl GuardsCommand {
 
 impl StatusArgs {
     fn run(self) -> Result<()> {
+        let directory = self
+            .repo
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let inputs = Inputs {
-            repo_root: self.repo.unwrap_or_else(|| {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                crate::session_scratch::repo_root_for(&cwd)
-            }),
+            git_root: crate::session_scratch::repo_root_for(&directory),
+            directory,
             home: std::env::var_os("HOME").map(PathBuf::from),
             now: chrono::Utc::now(),
             ask_threshold: self.ask_threshold,

@@ -76,7 +76,7 @@ const HERMETIC_UNSET: &[&str] = &[
 
 struct Fixture {
     root: tempfile::TempDir,
-    /// A git repo with no Loom config: every guard at its shipped default.
+    /// Working directory, initialized as a Git checkout by `new`.
     repo: PathBuf,
     /// A private `$HOME` for every child process; the default scratch root
     /// lives under it, so the real one is never touched.
@@ -85,6 +85,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let fixture = Self::plain();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&fixture.repo)
+            .status()
+            .unwrap()
+            .success());
+        fixture
+    }
+
+    fn plain() -> Self {
         let real_home = dirs::home_dir().expect("a home directory");
         let root = tempfile::Builder::new()
             .prefix(".loom-session-scratch-e2e-")
@@ -95,12 +106,6 @@ impl Fixture {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(root.path().join("tmpdir")).unwrap();
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .arg(&repo)
-            .status()
-            .unwrap()
-            .success());
         Self { root, repo, home }
     }
 
@@ -115,7 +120,7 @@ impl Fixture {
         cmd.current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("TMPDIR", self.root.path().join("tmpdir"))
-            .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+            .env("LOOM_CONFIG_DEFAULTS_FILE", self.root.path().join("defaults.json"))
             .env("LOOM_GUARD_DECISION_LOG", "0")
             .env_remove("RUSTC_WRAPPER")
             .env_remove("LOOM_DAEMON_SELF_BIN")
@@ -362,6 +367,92 @@ fn chain_under_a_config_tier_root() {
     // Neither the helper nor the hooks are told the root by env: all three
     // read the same tier file.
     exercise_chain(&f, None, &root);
+}
+
+#[test]
+fn machine_scratch_config_applies_only_inside_a_git_worktree() {
+    for (f, in_git) in [(Fixture::new(), true), (Fixture::plain(), false)] {
+        let configured = f.external_root();
+        let default = f.home.join(".cache/loom/session-scratch");
+        let env_root = f.home.join(".cache/overridden");
+        let config = json!({"guards": {"scratchRoot": configured}});
+        std::fs::write(f.root.path().join("defaults.json"), config.to_string()).unwrap();
+        let (root, source) = if in_git {
+            (&configured, "config")
+        } else {
+            (&default, "default")
+        };
+        for (override_root, expected, source) in [
+            (None, root, source),
+            (Some(env_root.as_path()), &env_root, "env"),
+        ] {
+            let child = f.scratch_dir_ok(SID, override_root, "cargo-target");
+            assert_eq!(child, expected.join(SID).join("cargo-target"));
+
+            let mut status = f.command(DAEMON);
+            status.args(["guards", "status", "--json"]);
+            if let Some(dir) = override_root {
+                status.env("LOOM_GUARD_SCRATCH_ROOT", dir);
+            }
+            let out = Fixture::output(&mut status);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["scratch"]["root"], json!(expected));
+            assert_eq!(report["scratch"]["source"], source);
+
+            let build = format!("CARGO_TARGET_DIR={} cargo build", child.display());
+            assert_eq!(f.cargo_hook(&build, Some(SID), override_root).0, "allow");
+            let cleanup = format!("rm -rf {}", child.display());
+            assert_eq!(f.rm_hook(&cleanup, Some(SID), override_root).0, "allow");
+            assert_eq!(f.rm_hook(&cleanup, Some(PEER), override_root).0, "deny");
+        }
+    }
+}
+
+#[test]
+fn guards_status_screens_the_same_root_for_every_repo_spelling() {
+    let f = Fixture::new();
+    let nested = f.repo.join("src");
+    let alias = f.root.path().join("repo-link");
+    std::fs::create_dir(&nested).unwrap();
+    std::os::unix::fs::symlink(&f.repo, &alias).unwrap();
+    std::fs::create_dir(f.repo.join(".loom")).unwrap();
+
+    for (root, rejected) in [
+        (f.repo.canonicalize().unwrap(), true),
+        (f.external_root(), false),
+    ] {
+        let config = json!({"guards": {"scratchRoot": root}});
+        std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
+        for (cwd, arg) in [
+            (&f.repo, None),
+            (&f.repo, Some(f.repo.as_path())),
+            (&f.repo, Some(Path::new("."))),
+            (&nested, Some(Path::new(".."))),
+            (&nested, Some(alias.as_path())),
+        ] {
+            let mut cmd = f.command(DAEMON);
+            cmd.current_dir(cwd).args(["guards", "status", "--json"]);
+            if let Some(arg) = arg {
+                cmd.arg("--repo").arg(arg);
+            }
+            let out = Fixture::output(&mut cmd);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let scratch = &report["scratch"];
+            assert_eq!(scratch["source"], "config");
+            assert_eq!(scratch["rejected"].is_string(), rejected, "{arg:?}: {scratch}");
+            let warned = report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["headline"] == "SCRATCH-ROOT-REJECTED");
+            assert_eq!(warned, rejected, "{arg:?}: {scratch}");
+            if !rejected {
+                assert_eq!(scratch["root"], json!(root));
+            }
+        }
+    }
 }
 
 #[test]

@@ -637,10 +637,7 @@ impl State {
         // allow path, and only with the session id the hook read off ITS stdin
         // (`LOOM_GUARD_SESSION_ID`), the identity the rm-scope half trusts.
         let scratch = crate::session_scratch::resolve_root(
-            &hook_ctx
-                .worktree
-                .clone()
-                .unwrap_or_else(|| hook_ctx.cwd.clone()),
+            hook_ctx.worktree.as_deref(),
             hook_ctx.home.as_deref(),
             hook_ctx.scratch_root_env.as_deref(),
         );

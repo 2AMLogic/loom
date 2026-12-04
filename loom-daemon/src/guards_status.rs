@@ -334,7 +334,10 @@ pub struct Report {
 
 /// Everything the report depends on, injected so tests control it.
 pub struct Inputs {
-    pub repo_root: PathBuf,
+    /// Directory selected for the report, also used for settings outside Git.
+    pub directory: PathBuf,
+    /// Physical Git toplevel, when the selected directory is in a worktree.
+    pub git_root: Option<PathBuf>,
     /// `$HOME`; `None` skips global settings and shell rc checks.
     pub home: Option<PathBuf>,
     pub now: DateTime<Utc>,
@@ -663,7 +666,7 @@ fn scratch_section(
 /// Build the full report.
 #[must_use]
 pub fn collect(inputs: &Inputs) -> Report {
-    let repo = &inputs.repo_root;
+    let repo = inputs.git_root.as_deref().unwrap_or(&inputs.directory);
     let repo_settings = repo.join(".claude/settings.json");
     let repo_local = repo.join(".claude/settings.local.json");
     let global_settings = inputs
@@ -718,7 +721,8 @@ pub fn collect(inputs: &Inputs) -> Report {
     let env_root = setting
         .map(|(_, v)| std::ffi::OsStr::new(v))
         .or(inputs.inherited_scratch_root.as_deref());
-    let resolved = session_scratch::resolve_root(repo, inputs.home.as_deref(), env_root);
+    let resolved =
+        session_scratch::resolve_root(inputs.git_root.as_deref(), inputs.home.as_deref(), env_root);
     let warn_free_gb = crate::worktree_reaper::resolve_disk_warn_free_gb(
         &crate::worktree_reaper::read_worktree_reaper_config(repo),
     );
@@ -926,7 +930,8 @@ mod tests {
 
     fn inputs(repo: &Path, home: &Path) -> Inputs {
         Inputs {
-            repo_root: repo.into(),
+            directory: repo.into(),
+            git_root: Some(repo.into()),
             home: Some(home.into()),
             now: now(),
             ask_threshold: DEFAULT_ASK_THRESHOLD,
@@ -1349,7 +1354,7 @@ mod tests {
     #[test]
     fn scratch_free_space_warns_below_the_floor_only() {
         let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let resolved = session_scratch::resolve_root(repo.path(), Some(home.path()), None);
+        let resolved = session_scratch::resolve_root(Some(repo.path()), Some(home.path()), None);
 
         // Below the floor: one warning, with both numbers.
         let (s, w) = scratch_section(repo.path(), &resolved, Some(3), 20);

@@ -28,7 +28,7 @@ pub(crate) enum ScratchCommand {
     /// `<scratch-root>/<session-id>/<NAME>` and print its absolute path.
     ///
     /// The session is the one `CLAUDE_CODE_SESSION_ID` names; the root is
-    /// `LOOM_GUARD_SCRATCH_ROOT`, else `guards.scratchRoot`, else
+    /// `LOOM_GUARD_SCRATCH_ROOT`, else `guards.scratchRoot` inside a Git worktree, else
     /// `$HOME/.cache/loom/session-scratch`. The ownership marker the rm-scope
     /// guard requires is written for the session dir. Nothing here deletes:
     /// removing the printed path stays the guard's decision, from the hook's
@@ -45,8 +45,8 @@ pub(crate) struct DirArgs {
     name: String,
 
     /// Reference directory for `guards.scratchRoot` and the root's sanity
-    /// screen: its git working tree, else itself. Defaults to the current
-    /// directory.
+    /// screen. Defaults to the current directory. Outside Git, the root
+    /// comes from the environment or the default under HOME.
     #[arg(long, value_name = "PATH")]
     cwd: Option<PathBuf>,
 }
@@ -70,7 +70,7 @@ impl DirArgs {
         let env_root = std::env::var_os(session_scratch::ROOT_ENV);
         let session = std::env::var_os(session_scratch::SESSION_ENV);
         match session_scratch::create(
-            &repo,
+            repo.as_deref(),
             home.as_deref(),
             env_root.as_deref(),
             session.as_deref(),
