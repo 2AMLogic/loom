@@ -83,6 +83,7 @@ fn only_parsed_flags_steer_reader_routing() {
         (&["issue", "list", "--search", "-R"], Some("acme/checkout")),
         (&["pr", "list", "--", "-R", "acme/other"], Some("acme/checkout")),
         (&["issue", "view", "-c", "-R=acme/widget"], Some("acme/widget")),
+        (&["issue", "view", "-cR", "acme/widget"], Some("acme/widget")),
     ] {
         let inv = read_in(Path::new("/checkout"), args);
         assert_eq!(

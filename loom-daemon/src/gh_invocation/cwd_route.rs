@@ -291,7 +291,8 @@ fn shape(args: &[OsString]) -> Shape {
         "issue" | "pr" | "repo" => {
             let sub = rest.first().map(String::as_str).unwrap_or_default();
             let after = rest.get(1..).unwrap_or_default();
-            let (pos, flags) = super::route::split_with(after, PORCELAIN_VALUED);
+            let (pos, flags) =
+                super::route::split_with(after, PORCELAIN_VALUED, &["-c", "-d", "-w"]);
             // A URL argument names its own repo (gh ignores `-R` / GH_REPO
             // for it): not modelled, so the writer keeps it.
             if pos.iter().any(|p| p.contains("://")) {

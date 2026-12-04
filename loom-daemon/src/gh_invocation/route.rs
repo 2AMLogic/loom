@@ -84,13 +84,16 @@ const API_FIELD_FLAGS: &[&str] = &["-f", "--raw-field", "-F", "--field"];
 /// is `-i -X POST`, pflag's rule); a cluster is walked so a flag bundled
 /// behind the valueless `-i` is never lost (#16076).
 fn split(args: &[impl AsRef<str>]) -> (Vec<&str>, Vec<Flag<'_>>) {
-    split_with(args, VALUE_FLAGS)
+    // Boolean shorthands outside the shim's cross-command VALUE_FLAGS table.
+    split_with(args, VALUE_FLAGS, &["-h", "-i", "-v", "-y"])
 }
 
-/// Split argv using the valued flags for the command being parsed.
+/// Only known boolean shorthands can introduce another flag in a cluster.
+/// An unrecognized shorthand may have a value glued to it.
 pub(super) fn split_with<'a>(
     args: &'a [impl AsRef<str>],
     value_flags: &[&str],
+    bool_flags: &[&str],
 ) -> (Vec<&'a str>, Vec<Flag<'a>>) {
     let mut pos = Vec::new();
     let mut flags = Vec::new();
@@ -157,7 +160,11 @@ pub(super) fn split_with<'a>(
                 });
                 break;
             }
+            let continues_cluster = bool_flags.contains(&name.as_ref());
             flags.push(Flag { name, value: None });
+            if !continues_cluster {
+                break;
+            }
             at += 1;
         }
     }
@@ -237,7 +244,7 @@ pub(crate) struct ApiRequest<'a> {
 
 /// Parse the same option forms as the facade's route and method telemetry.
 pub(crate) fn api_request(args: &[impl AsRef<str>]) -> ApiRequest<'_> {
-    let (pos, flags) = split_with(args, API_VALUE_FLAGS);
+    let (pos, flags) = split_with(args, API_VALUE_FLAGS, API_BOOL_FLAGS);
     request_from_parts(pos.first().copied(), &flags)
 }
 
@@ -247,8 +254,8 @@ pub(super) fn api_invocation(args: &[impl AsRef<str>]) -> Option<ApiRequest<'_>>
     let (first, rest) = args.split_first()?;
     match first.as_ref() {
         "api" => Some(api_request(rest)),
-        opt if opt.starts_with('-') => {
-            let (pos, flags) = split_with(args, API_VALUE_FLAGS);
+        opt if opt != "--" && opt.starts_with('-') => {
+            let (pos, flags) = split_with(args, API_VALUE_FLAGS, API_BOOL_FLAGS);
             let ["api", rest @ ..] = pos.as_slice() else {
                 return None;
             };

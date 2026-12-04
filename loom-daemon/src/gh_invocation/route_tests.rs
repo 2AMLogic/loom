@@ -95,6 +95,7 @@ fn flag_values_are_never_read_as_the_endpoint() {
 
 #[test]
 fn api_options_on_either_side_of_the_command_keep_their_order() {
+    assert!(api_invocation(&["--", "api", "user"]).is_none());
     let request = api_invocation(&["-XPOST", "--include", "api", "-XGET", "user"])
         .expect("api command after options");
     assert_eq!(request.method, "GET");
