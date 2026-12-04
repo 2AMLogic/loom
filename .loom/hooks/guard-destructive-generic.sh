@@ -2779,6 +2779,50 @@ function cwd_word_list_re(   literal, variable, expansion, quoted) {
     quoted = "\047[^\047]*\047|\"([^\"$`\\\\]|\\\\.|" expansion ")*\""
     return "^(" literal "|\\\\.|" quoted "|" expansion ")*$"
 }
+# Return the segment with quoted words, escaped bytes and complete literal
+# parameter expansions replaced by word characters. Only the delimiter probe
+# reads this text. A newline cannot occur in a qsplit segment and signals
+# that its boundary is uncertain (for example, a split inside a substitution).
+function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
+    sq = sprintf("%c", 39)
+    n = split(s, C, "")
+    run = 1
+    ob_reset()
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        nextc = C[i + 1]
+        if (q && c == q) { q = ""; run = i + 1; continue }
+        if (q == sq) continue
+        if (c == "`" || (c == "$" && nextc == "(")) return "\n"
+        if (!q && (c == "#" || (c == "$" && nextc == sq) ||
+                   ((c == "<" || c == ">") && nextc == "(") ||
+                   (c == "<" && nextc == "<"))) return "\n"
+
+        start = i
+        if (c == "\\") {
+            if (++i > n) return "\n"
+        } else if (c == "$" && nextc == "{") {
+            # Braced operands may contain array subscripts, lengths, defaults
+            # and patterns. Leave nested shell syntax to the conservative scan.
+            i += 2
+            while (i <= n && C[i] !~ /[{}$\047"`\\();&|<>]/) i++
+            if (C[i] != "}") return "\n"
+        } else if (!q && (c == sq || c == "\"")) {
+            q = c
+            ob_run(s, C, run, start)
+            ob_lit("w")
+            continue
+        } else continue
+        if (!q) {
+            ob_run(s, C, run, start)
+            ob_lit("w")
+            run = i + 1
+        }
+    }
+    if (q) return "\n"
+    ob_run(s, C, run, n + 1)
+    return ob_done()
+}
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
 function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
@@ -2808,14 +2852,8 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
         # Require an unambiguous command boundary. qsplit deliberately also
         # splits escaped operators and live substitutions. Leave such input,
         # comments, heredocs and unfinished quotes to the conservative scan.
-        # A named parameter with an empty or literal default is one operand.
-        # Mask it only in the probe for test boundaries. The cwd trackers
-        # still classify command words from the original segments.
-        # A prefix or suffix strip (${path##*/}, ${file%.sh}) is also one operand.
-        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*(:?-[[:alnum:][:blank:]_.\/:,%@=+-]*|(##?|%%?)[[:alnum:]_.\/:,@=+*?-]*)?\}/, "var", p)
-        if (p ~ /[\\`]|\$[({]|[<>]\(|<</) break
-        gsub(/"[^"]*"|\047[^\047]*\047/, "word", p)
-        if (p ~ /["\047#]/) break
+        p = cwd_boundary_text(p)
+        if (p == "\n") break
         if (!first) {
             if (i > 1 && qsplit_op[i - 1] !~ /^(;|&&|\|\||\n)$/) continue
             sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*/, "", p)
@@ -2827,9 +2865,10 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
         }
         endpos = 0
         if (kind == "test") {
-            j = index(p, "]]")
-            if (j && (j == 1 || substr(p, j - 1, 1) ~ /[ \t()]/)) endpos = j + 2
-            else if (j) first = 0
+            # A regex character class can itself end in ]]. Only a separate
+            # shell token closes the conditional.
+            if (match(p, /(^|[ \t()])\]\]([ \t();&|<>]|$)/))
+                endpos = RSTART + (substr(p, RSTART, 1) == "]" ? 2 : 3)
         } else if (p ~ /[()]/) {
             # A single unmatched close can be a subshell. Require both
             # arithmetic closers together, after balancing interior parens.

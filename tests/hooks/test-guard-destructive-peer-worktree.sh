@@ -389,6 +389,9 @@ for condition in \
     '[[ "${mode-build}" == build || "${mode:-test}" == test ]]' \
     'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
     'mode=build; [[ -n "$mode" && "$mode" =~ ^(build|test)$ ]]' \
+    'warnings=(one); [[ ${#warnings[@]} -gt 0 && "${warnings[0]}" != "" ]]' \
+    'v=1.0; [[ -z "$v" || "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]' \
+    'v=1; [[ $v =~ ^[[:digit:]]$ && "$v" == 1 ]]' \
     'path=bin/loom; [[ "${path##*/}" == loom && "$path" == bin/* ]]' \
     'count=1; (( 1 && $count ))' \
     'count=1; (( ($count + 1) && ($count || 0) ))' \
@@ -417,6 +420,12 @@ assert_allow_env "a condition with its own redirection preserves cwd for the nex
     "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt && printf ok > second.txt' "$PEER_WT1"
 assert_deny_env "a condition still checks its own redirection in the main checkout" \
     "$PEER_PIN" 'count=1; (( 1 && $count )) > first.txt' "$PEER_REPO"
+assert_deny_reason_matches_env "an array condition checks its own redirection in the main checkout" \
+    "$PEER_PIN" 'warnings=(one); [[ ${#warnings[@]} -gt 0 && "${warnings[0]}" != "" ]] > notes.txt' \
+    'resolves to the main repository checkout' "$PEER_REPO"
+assert_deny_reason_matches_env "a cd following a regex condition determines the next write directory" \
+    "$PEER_PIN" 'v=1.0; [[ -z "$v" || "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]'" && cd $PEER_REPO && printf ok > notes.txt" \
+    'resolves to the main repository checkout' "$PEER_WT1"
 mkdir -p "$PEER_WT1/Tool Suite" && ln -sf /usr/bin/true "$PEER_WT1/Tool Suite/check"
 assert_allow_env "a quoted executable path with a space preserves the working directory for a write" \
     "$PEER_PIN" '"./Tool Suite/check" && printf ok > notes.txt' "$PEER_WT1"
