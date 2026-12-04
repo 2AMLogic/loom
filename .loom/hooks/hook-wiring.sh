@@ -307,13 +307,13 @@ fi
 # of that guard exists anywhere, never in place of one.
 PROJECT_HOOK="$ROOT/.loom-project/hooks/$NAME"
 if [[ -x "$PROJECT_HOOK" ]]; then
-    exec "$PROJECT_HOOK"
+    LOOM_PROJECT_ROOT="$ROOT" exec "$PROJECT_HOOK"
 fi
 if [[ -r "$PROJECT_HOOK" ]]; then
     # Not report(): a lost +x on the repo's own hook is not a broken LOOM
     # install. Say only what the repo needs to make it executable.
     echo "[loom] $PROJECT_HOOK is not executable; running it via 'bash'. Repair: chmod +x '$PROJECT_HOOK'." >&2
-    exec bash "$PROJECT_HOOK"
+    LOOM_PROJECT_ROOT="$ROOT" exec bash "$PROJECT_HOOK"
 fi
 
 # ---------- rung 6: nothing anywhere ----------

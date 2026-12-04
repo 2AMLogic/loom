@@ -172,6 +172,14 @@ chmod -x "$WS/.loom/hooks/probe.sh"
 R="$(run_launcher "$WS" PreToolUse probe.sh)"
 assert_eq "rung 3: exports LOOM_PROJECT_ROOT=<consumer root> to the hook" "ROOT=$WS" "$(field "$R" 2)"
 
+mkdir -p "$WS/.loom-project/hooks"
+mv "$WS/.loom/hooks/probe.sh" "$WS/.loom-project/hooks/probe.sh"
+R="$(run_launcher "$WS" PreToolUse probe.sh)"
+assert_eq "project hook run through bash receives the consumer root" "ROOT=$WS" "$(field "$R" 2)"
+chmod +x "$WS/.loom-project/hooks/probe.sh"
+R="$(run_launcher "$WS" PreToolUse probe.sh)"
+assert_eq "executable project hook receives the consumer root" "ROOT=$WS" "$(field "$R" 2)"
+
 # --- rung 4a: machine-level fallback runs when no user-scope entry wires it --
 WS="$(new_workspace ws-machine)"
 MACHINE="$TMPROOT/machine-checkout"
