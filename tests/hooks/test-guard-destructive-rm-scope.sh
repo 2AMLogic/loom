@@ -430,12 +430,38 @@ assert_deny_reason_matches "#16365: calling the installer replaces the builtin" 
     'configure() { cd /usr && true() { rm -f fixture-note; }; }; configure; true' '/usr/fixture-note$' "$REPO_ROOT"
 assert_allow "#16365: calling an installer inside a subshell preserves the parent binding" \
     'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; ( configure; : ); g' "$REPO_ROOT"
+# Pipelines isolate each stage. Backgrounding isolates the whole AND-OR list.
+for job in 'configure | cat' ': | configure' 'configure |& cat' 'configure & wait' \
+    'configure && : & wait' '{ configure; :; } | cat' $': |\nconfigure' $'configure &&\n: & wait'; do
+    assert_allow "#16365: the parent keeps its binding after $job" \
+        "g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; $job; g" "$REPO_ROOT"
+done
+assert_deny_reason_matches "#16365: a later call in the same background job sees the installed binding" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; configure && g & wait' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: calls in a grouped pipeline stage share bindings inside that stage" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; { configure; g; } | cat' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a redirected foreground installer still updates the parent" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; configure 2>&1; g' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: an installer in the final stage can update the parent with lastpipe" \
+    'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a background installer cannot retire the original parent binding" \
+    'g() { rm -f fixture-note; }; configure() { g() { :; }; }; configure & wait; cd /usr && g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_allow "#16365: restoring an installer restores its own pending definitions" \
     'g() { :; }; configure() { g() { :; }; }; ( configure() { cd /usr && g() { rm -f fixture-note; }; }; : ); configure; g' "$REPO_ROOT"
 assert_allow "#16365: a later cd in the installer body decides the call directory" \
     'f() { cd /usr && g() { rm -f judge-fixture; } && cd /tmp; } && f && g' "$REPO_ROOT"
 assert_allow "#16365: a cd in a plain group at the end of the installer body decides the call directory" \
     'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; }; } && f && g' "$REPO_ROOT"
+assert_allow "#16365: nested group closes preserve the final directory" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && { { cd /tmp; }; }; } && f && g' "$REPO_ROOT"
+assert_allow "#16365: a following successful pwd preserves the final group directory" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; } && pwd >/dev/null; } && f && g' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: nested groups and a following pwd keep the protected directory" \
+    'f() { cd /tmp && g() { rm -f judge-fixture; } && { { cd /usr; }; } && pwd >/dev/null; } && f && g' '/usr/judge-fixture$' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: a later unresolved cd supersedes the successful group cd" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; } && cd "$next"; } && f && g' 'could not resolve' "$REPO_ROOT"
+assert_deny_reason_matches "#16365: pushd after a group invalidates its directory" \
+    'f() { cd /usr && g() { rm -f judge-fixture; } && { cd /tmp; } && pushd /opt; } && f && g' 'could not resolve' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: a group cd that is not last leaves the later directory judged" \
     'f() { cd /tmp && g() { rm -f a; } && { cd /usr; }; } && f && g' '/usr/a$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: the directory the installer leaves active is the one judged" \

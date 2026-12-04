@@ -9072,6 +9072,16 @@ extract_rm_targets() {
 }
 
 _extract_rm_targets_scan() {
+    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 0 || return $?
+    # A shell using lastpipe can execute its final foreground pipeline stage
+    # in the parent. When the option is in play, check both possible bindings.
+    if [[ "$1" == *'|'* && ( "$1" == *lastpipe* || ":${BASHOPTS:-}:" == *:lastpipe:* ) ]]; then
+        _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 1 || return $?
+    fi
+    return 0
+}
+
+_extract_rm_targets_awk() {
     # Emit one rm-target token per line for every local `rm -r/-f` invocation.
     # Portable awk only (no GNU/BSD-specific escapes); replaces the shell
     # separators with newlines, then inspects each simple command.
@@ -9102,7 +9112,7 @@ _extract_rm_targets_scan() {
     # base is left UNRESOLVED, which the caller fails closed on rather than
     # guessing. A later resolvable ABSOLUTE `cd` makes the directory known again.
     printf '%s' "$1" | _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        -v lastpipe="$5" -v builtin_names="$(compgen -b)" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
     BEGIN {
         curcwd = startcwd; cdseen = 0; cdunres = 0; cdlink = 0; argbad = 0; brokebase = 0; cdwhy = ""
         if (startunres == 1) { cdseen = 1; cdunres = 1; cdlink = 1; cdwhy = "h" }
@@ -9123,6 +9133,9 @@ _extract_rm_targets_scan() {
     }
     function push_cwd() {
         sdepth++
+        st_bind[sdepth] = binding_count
+        start_fn_list()
+        st_group_link[sdepth] = group_link
         st_cwd[sdepth] = curcwd; st_seen[sdepth] = cdseen; st_unres[sdepth] = cdunres
         st_link[sdepth] = cdlink; st_why[sdepth] = cdwhy; st_off[sdepth] = off
     }
@@ -9145,7 +9158,7 @@ _extract_rm_targets_scan() {
     #        runs its body in the current shell, so pop_fn() restores only
     #        when no cd ran inside it
     # fn_sd is the subshell depth of the shell the frame body runs in (the
-    # `lead` pushes of the header strip follow, so `lead` levels in already).
+    # subshell of a subshell-bodied function opens just after its frame).
     #
     # `off` counts the cds that have run in the shell ancestry of the current
     # position since the innermost definition header: push_fn() zeroes it for
@@ -9165,14 +9178,17 @@ _extract_rm_targets_scan() {
         fn_cwd[fdepth] = curcwd; fn_seen[fdepth] = cdseen; fn_unres[fdepth] = cdunres
         fn_link[fdepth] = cdlink; fn_why[fdepth] = cdwhy
         fn_kind[fdepth] = kind; fn_off[fdepth] = off
-        fn_sd[fdepth] = sdepth + lead
+        fn_bind[fdepth] = binding_count
+        start_fn_list()
+        fn_group_link[fdepth] = group_link
+        fn_sd[fdepth] = sdepth + (kind == "s")
         if (kind != "g") off = 0
     }
     # Operands, directory and pending children belong to one definition.
     # Rebinding a name only changes which definition a call will use.
     function define_fn(name,   frame, depth, body_off, id) {
         id = ++next_fn
-        bind_fn(def_scope(sdepth + lead), name, id)
+        bind_fn(name, id)
 
         # Plain groups share the enclosing shell. Only a brace-bodied
         # function can leave its new definition and directory in the caller.
@@ -9185,7 +9201,7 @@ _extract_rm_targets_scan() {
         # before the subshell opened (#16365).
         depth = fn_sd[frame]
         body_off = (sdepth > depth ? st_off[depth + 1] : off)
-        if (body_off && cdlink && !cdunres && curcwd ~ /^\//) {
+        if (body_off && (cdlink || group_link) && !cdunres && curcwd ~ /^\//) {
             fn_base[id] = curcwd
             # A later cd in the body shell moves the directory the caller
             # is left in; pop_fn() re-reads it at the closing brace.
@@ -9193,51 +9209,56 @@ _extract_rm_targets_scan() {
         }
         return id
     }
-    # Scope a definition made here takes effect in, or "" for the top-level
-    # shell. "F:<n>": the body of brace frame n. "S:<n>": subshell level n
-    # (a subshell-bodied function, or a ( ) group, even inside a body).
-    function def_scope(esd,   frame) {
-        frame = fdepth
-        while (frame > 0 && fn_kind[frame] == "g") frame--
-        if (frame > 0 && fn_kind[frame] == "b" && esd == fn_sd[frame]) return "F:" frame
-        if (esd > 0) return "S:" esd
-        return ""
-    }
-    # Save the binding on entry to each scope, including an unbound name (0).
-    function bind_fn(sc, name, id) {
-        if (sc != "" && !((sc, name) in saved_fn)) {
-            saved_fn[sc, name] = active_fn[name] + 0
-            sh_list[sc] = sh_list[sc] " " name
-        }
+    # Keep an undo log of rebindings. A scope boundary is its entry offset:
+    # a pipe restores one command, & the entire AND-OR list, and a subshell
+    # its whole body. Calls inside each scope still see changes as they occur.
+    function bind_fn(name, id) {
+        binding_count++
+        changed_name[binding_count] = name
+        old_binding[binding_count] = active_fn[name] + 0
         active_fn[name] = id
     }
-    # Close a scope: put back every binding it shadowed. A brace body keeps
-    # what it defined as pending on its particular definition (owner).
-    function shadow_restore(sc, owner,   n, arr, i, nm) {
-        n = split(sh_list[sc], arr, " ")
-        if (owner && n) pend_list[owner] = sh_list[sc]
-        for (i = 1; i <= n; i++) {
-            nm = arr[i]
-            if (owner) {
-                pending[owner, nm] = active_fn[nm]
-                nested_name[nm] = 1
+    function restore_bindings(offset, owner,   name) {
+        while (binding_count > offset) {
+            name = changed_name[binding_count]
+            # The last binding of each name is what a brace body installs.
+            if (owner && !((owner, name) in pending)) {
+                pending[owner, name] = active_fn[name]
+                pend_list[owner] = pend_list[owner] " " name
+                nested_name[name] = 1
             }
-            if (saved_fn[sc, nm]) active_fn[nm] = saved_fn[sc, nm]
-            else delete active_fn[nm]
-            delete saved_fn[sc, nm]
+            if (old_binding[binding_count]) active_fn[name] = old_binding[binding_count]
+            else delete active_fn[name]
+            delete old_binding[binding_count]
+            delete changed_name[binding_count]
+            binding_count--
         }
-        delete sh_list[sc]
+    }
+    function start_fn_list() {
+        list_bind[fdepth,sdepth] = cmd_bind[fdepth,sdepth] = binding_count
+        pipe_rhs[fdepth,sdepth] = 0
+    }
+    function end_fn_command(op) {
+        if (op == "|" || (pipe_rhs[fdepth,sdepth] && !lastpipe)) {
+            restore_bindings(cmd_bind[fdepth,sdepth], 0)
+            group_link = 0
+        }
+        if (op == "&") {
+            restore_bindings(list_bind[fdepth,sdepth], 0)
+            group_link = 0
+        }
+        pipe_rhs[fdepth,sdepth] = (op == "|")
+        cmd_bind[fdepth,sdepth] = binding_count
+        if (op == ";" || op == "&") list_bind[fdepth,sdepth] = binding_count
     }
     # A call installs its pending definitions in the current shell and
     # replays the operands of the binding that was active on entry.
-    function call_fn(name,   id, n, arr, i, sc, installer) {
+    function call_fn(name,   id, n, arr, i, installer) {
         if (name in active_fn) {
             id = active_fn[name]
             if (id in pend_list) {
-                # The leading parentheses have already pushed the call scope.
-                sc = def_scope(sdepth)
                 n = split(pend_list[id], arr, " ")
-                for (i = 1; i <= n; i++) bind_fn(sc, arr[i], pending[id, arr[i]])
+                for (i = 1; i <= n; i++) bind_fn(arr[i], pending[id, arr[i]])
             }
             if (id in fn_tok) replay_fn(id)
         } else if (cdlink && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n")) {
@@ -9251,19 +9272,24 @@ _extract_rm_targets_scan() {
             }
         }
     }
-    function pop_fn(   n, arr, i, lk) {
-        if (fn_kind[fdepth] == "b") shadow_restore("F:" fdepth, fn_body[fdepth])
+    # A shell function or a builtin that executes shell code can change cwd.
+    # Carry a grouped cd through ordinary external commands and known
+    # directory-neutral builtins. Redirections may touch the command word.
+    function keeps_group_cwd(text,   word) {
+        word = text; sub(/[ \t<>].*$/, "", word)
+        if (word in active_fn) return 0
+        if (word ~ /^(pwd|echo|printf|:|true|false|test|\[)$/) return 1
+        return word ~ /^[[:alnum:]_.\/-]+$/ && !index("\n" builtin_names "\n", "\n" word "\n")
+    }
+    function pop_fn(   n, arr, i) {
+        if (fn_kind[fdepth] == "b") restore_bindings(fn_bind[fdepth], fn_body[fdepth])
         # A call of a nested definition starts in the directory the
         # enclosing body leaves active, not the one at the definition (#16365).
         # prevlink is the link before the `;` that precedes the closing brace.
         if (fn_kind[fdepth] == "b" && (fdepth in fn_defs)) {
             n = split(fn_defs[fdepth], arr, " ")
-            # A plain group closed just before this brace ran a literal cd in
-            # this shell: the `;` before this `}` cleared cdlink, so carry the
-            # link the close of the group saw (grp_carry_fd/grp_carry_link).
-            lk = prevlink || (grp_carry_fd == fdepth && grp_carry_link)
             for (i = 1; i <= n; i++) {
-                if (lk && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
+                if (prevlink && !cdunres && curcwd ~ /^\//) fn_base[arr[i]] = curcwd
                 else { delete fn_base[arr[i]]; fn_baseunres[arr[i]] = 1 }
             }
             delete fn_defs[fdepth]
@@ -9273,8 +9299,12 @@ _extract_rm_targets_scan() {
         if (fn_kind[fdepth] != "g" || off == fn_off[fdepth]) {
             curcwd = fn_cwd[fdepth]; cdseen = fn_seen[fdepth]; cdunres = fn_unres[fdepth]; cdlink = fn_link[fdepth]; cdwhy = fn_why[fdepth]
             off = fn_off[fdepth]
+            group_link = fn_group_link[fdepth] && (fn_kind[fdepth] != "g" || prevlink)
         } else {
-            grp_carry_fd = fdepth - 1; grp_carry_link = prevlink
+            # A brace group shares its shell. Its final status carries the
+            # directory through another brace close or a following &&.
+            # Keep this separate from the #15169 top-level rm link.
+            group_link = prevlink
         }
         fdepth--
     }
@@ -9331,12 +9361,13 @@ _extract_rm_targets_scan() {
         nlines = split(buf, lines, "\n")
         for (ln = 1; ln <= nlines; ln++) scan_rm_line(lines[ln])
     }
-    function scan_rm_line(line) {
+    function scan_rm_line(line,   op) {
         # An uncontinued newline breaks the link to an earlier cd (#15169).
         if (startunres != 1) cdlink = 0
         # Only frames opened on THIS line are closed on it (see pop_fn()): a
         # body spanning lines is attributed per line, never across the reset.
-        fdepth = 0; grp_carry_fd = 0
+        fdepth = 0; group_link = 0
+        if (!continued_list) start_fn_list()
         n = split(qsplit(line), segs, "\n")
         # qsplit_op[k] is the operator between segments k and k+1, but a literal
         # newline records none: when the counts disagree the operators cannot be
@@ -9347,11 +9378,10 @@ _extract_rm_targets_scan() {
             # Only `&&` guarantees the previous segment (and so any cd in it)
             # succeeded and ran in this shell; any other separator drops the
             # cd link and the target falls back to the session-cwd verdict.
-            prevlink = cdlink
+            prevlink = opsok && i > 1 && qsplit_op[i - 1] == ";" && (cdlink || group_link)
             if (i > 1 && startunres != 1 && (!opsok || (qsplit_op[i - 1] != "&&" &&
-                !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = 0
+                !(qsplit_op[i - 1] == "&" && segs[i - 1] ~ /[<>][ \t]*$/)))) cdlink = group_link = 0
             sub(/^[ \t]+/, "", seg)
-            if (seg !~ /^\}/) grp_carry_fd = 0
             # THE `}` OF A BRACE FRAME (#15463, #16191). Bash requires `;`
             # (or a newline) before it, and qsplit() makes that `;` a segment
             # separator, so the operator test above zeroed cdlink for it: a
@@ -9411,7 +9441,7 @@ _extract_rm_targets_scan() {
                 if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(]/) {
                     fname = seg; sub(/[ \t]*\([ \t]*\).*$/, "", fname)
                     body_id = define_fn(fname)
-                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) { lead++; push_fn("s", body_id) }
+                    if (seg ~ /^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*\(/) { push_fn("s", body_id); lead++; push_cwd() }
                     else push_fn("b", body_id)
                     fhdr = 1
                     sub(/^[^ \t;&|()<>]+[ \t]*\([ \t]*\)[ \t]*[\{(][ \t]*/, "", seg)
@@ -9424,7 +9454,7 @@ _extract_rm_targets_scan() {
                     # optional `()` and matches the `(` of `()` itself, reading
                     # the brace body as a subshell (#15463).
                     if (seg ~ /^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*\{/) push_fn("b", body_id)
-                    else { lead++; push_fn("s", body_id) }
+                    else { push_fn("s", body_id); lead++; push_cwd() }
                     fhdr = 1
                     sub(/^function[ \t]+[^ \t;&|()<>]+([ \t]*\([ \t]*\))?[ \t]*[\{(][ \t]*/, "", seg)
                 }
@@ -9435,7 +9465,7 @@ _extract_rm_targets_scan() {
                     sub(/^\{[ \t]+/, "", seg)
                 }
                 else if (seg ~ /^\(/ && seg !~ /^\(\(/) {
-                    lead++
+                    lead++; push_cwd()
                     sub(/^\([ \t]*/, "", seg)
                 }
                 else break
@@ -9460,10 +9490,10 @@ _extract_rm_targets_scan() {
             if (npush > popen) npush = popen
             npop = pclose - (popen - npush)
             if (lead > npush) lead = npush
-            for (q = 0; q < lead; q++) push_cwd()
             while (seg ~ /^\([ \t]*/ && seg !~ /^\(\(/) sub(/^\([ \t]*/, "", seg)
             if (!sudo && seg ~ /^cd([ \t]|$)/) {
                 m = split(seg, toks, /[ \t]+/)
+                group_link = 0
                 track_cd()
                 # Literal args but an untrusted base: unlink so the emit falls
                 # back to the bare token (the main-branch verdict), not a false deny.
@@ -9489,19 +9519,33 @@ _extract_rm_targets_scan() {
                 # relative rm operands resolve in THIS directory, not the one
                 # in effect where the body was written.
                 wd = seg; sub(/[ \t].*$/, "", wd)
+                if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
                 if (wd != "") call_fn(wd)
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
                 curcwd = st_cwd[sdepth]; cdseen = st_seen[sdepth]; cdunres = st_unres[sdepth]; cdlink = st_link[sdepth]; cdwhy = st_why[sdepth]
                 off = st_off[sdepth]
-                shadow_restore("S:" sdepth, "")
+                group_link = st_group_link[sdepth]
+                restore_bindings(st_bind[sdepth], 0)
                 sdepth--
             }
             # A subshell-bodied definition closes with the `)` of the subshell
             # its header opened: once the stack is back below that level, the
             # body is over and its frame goes with it (#16191).
             while (fdepth > 0 && fn_kind[fdepth] == "s" && sdepth < fn_sd[fdepth]) pop_fn()
+            if (opsok) {
+                op = (i < n ? qsplit_op[i] : ";")
+                # A pipeline or AND-OR list can continue on the next line.
+                if (i == n && continued_list && segs[i] ~ /^[ \t]*$/) continue
+                # qsplit also cuts at an escaped separator, fd duplication,
+                # >|file, and twice at |&. None ends an extra shell command.
+                if (i < n && match(segs[i], /\\+$/) && RLENGTH % 2) continue
+                if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) continue
+                if (op == "&" && segs[i] == "" && i > 1 && qsplit_op[i - 1] == "|") continue
+                end_fn_command(op)
+                continued_list = (op == "|" || op == "&&" || op == "||")
+            }
         }
     }
     # The grouping openers have already been removed from s. Keep parens
