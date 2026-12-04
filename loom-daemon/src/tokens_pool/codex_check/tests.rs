@@ -1256,3 +1256,22 @@ fn weekly_reading_expires_at_the_tail_cut_for_large_and_small_appends() {
         }
     }
 }
+
+#[test]
+fn growing_rollout_refreshes_a_reading_timed_by_the_file() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let epoch = 1_789_984_800;
+    let line = rollout_line("no timestamp", 2., 14.);
+    let path = write_rollout(tmp.path(), "rollout-mtime.jsonl", &[line]);
+    set_mtime(&path, epoch);
+    let before = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(before.observed_at, at(epoch as i64));
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{{}}").unwrap();
+    set_mtime(&path, epoch + 60);
+    let after = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(
+        after,
+        extract_usage_snapshot(&fs::read_to_string(path).unwrap(), at(epoch as i64 + 60)).unwrap()
+    );
+}

@@ -383,7 +383,7 @@ fn snapshot_line(line: &str, fallback_observed_at: DateTime<Utc>) -> Option<(Usa
     if !line.contains("rate_limits") {
         return None;
     }
-    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
     let limits = find_rate_limits(&value)?;
     let timestamp = line_timestamp(&value);
     let observed_at = timestamp.unwrap_or(fallback_observed_at);
