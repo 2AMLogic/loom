@@ -2703,15 +2703,15 @@ blocker is Loom-owned:
   which the rescue ref does not hold (it pins HEAD only). The patch file
   beside them (`<git dir>/loom-rescue-<ts>.patch`) is not pruned: it is the
   copy that outlives the stash.
-- **Drifted `origin` URL (#16000).** When the fleet roster names a registered
-  forge remote for a workspace, `checkout_ff` checks the checkout's local
-  `remote.origin.url` at the start of the attempt (comparing canonical host and
-  `owner/repo`, so SSH vs HTTPS for the same repository is never rewritten). A
-  mismatched or container-only path such as `/ingress-origin` is repaired via
-  `git remote set-url origin <registered_url>` (respecting the write gates and
-  live-`git` check, kind `origin-repaired`) and bypasses any stale
-  `workspace_resync` backoff so the checkout fetches and fast-forwards on the
-  same pass.
+- **Drifted `origin` URL (#16000).** A successful live roster read supplies
+  the registered forge URL. The checkout pass compares Git’s effective fetch
+  URL with that endpoint, including non-default ports. SSH and HTTPS can name
+  the same repository. Repairs respect the checkout write gates and live Git
+  check, preserve additional URLs, and omit URLs and Git stderr from repair
+  diagnostics. Roster URLs containing credentials are ineligible for repair.
+  After changing the URL, the pass fetches the registered branch before
+  self-heal or fast-forward can use it. A marker in the Git directory keeps
+  that requirement across offline passes, fetch failures, and daemon restarts.
 - **Escalation.** A hold in `mid-operation`, `fetch-failed`, `ahead`, `diverged`,
   `dirty` or `would-overwrite` that stays for 120 minutes
   (`LOOM_CHECKOUT_ESCALATE_AFTER_MINUTES`) produces one `escalated` event and an

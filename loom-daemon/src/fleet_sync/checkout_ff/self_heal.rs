@@ -49,6 +49,7 @@
 
 mod classify;
 mod managed;
+pub(super) mod origin;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -130,135 +131,6 @@ fn writable(env: &Env<'_>, root: &Path) -> Option<super::MoveHold> {
         return None;
     }
     (env.hold)(root)
-}
-
-/// Whether `actual` points to the same forge repository as `expected` (#16000).
-///
-/// When both parse as forge URLs (`host`, two-segment `owner/repo`), they match
-/// case-insensitively regardless of SSH vs HTTPS scheme or `.git` suffix so a
-/// host using SSH for the right repo is never churned. A container path like
-/// `/ingress-origin` or a wrong host/repo fails to match a forge URL. When
-/// neither parses as a forge URL (local bare remotes in tests), exact string
-/// equality decides.
-pub(super) fn origin_matches(actual: &str, expected: &str) -> bool {
-    let parse = |u: &str| {
-        crate::forge_etag_store::parse_remote_url(u)
-            .filter(|(_, repo)| repo.split('/').count() == 2)
-    };
-    match (parse(actual), parse(expected)) {
-        (Some((ah, ar)), Some((eh, er))) => {
-            ah.eq_ignore_ascii_case(&eh) && ar.eq_ignore_ascii_case(&er)
-        }
-        (None, None) => actual.trim() == expected.trim(),
-        _ => false,
-    }
-}
-
-/// `text` with the userinfo of every `scheme://user:pass@host` URL blanked
-/// (#16000): an authenticated HTTPS `origin` must never reach the warning log
-/// or the published checkout transition, whether the URL is quoted directly or
-/// echoed back inside a Git error message.
-pub(super) fn redact_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '`')
-            .unwrap_or(tail.len());
-        match tail[..end].rfind('@') {
-            Some(at) => {
-                out.push_str("[redacted]@");
-                rest = &tail[at + 1..];
-            }
-            None => rest = tail,
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Verify that `root`'s `origin` URL matches the registered forge URL, and
-/// repair it when it does not (#16000: a container path such as
-/// `/ingress-origin` leaked into a primary checkout's config froze fetches for
-/// days). Does nothing when no expected URL is known for `root`.
-pub(super) fn repair_origin(env: &Env<'_>, root: &Path, net: &mut Net) {
-    let Some(expected) = (env.expected_origin)(root) else {
-        return;
-    };
-    let actual = git::ok(
-        root,
-        &["config", "--local", "--get", "remote.origin.url"],
-        env.bound(git::LOCAL_TIMEOUT),
-    )
-    .ok()
-    .filter(|u| !u.is_empty());
-    if actual
-        .as_deref()
-        .is_some_and(|have| origin_matches(have, &expected))
-    {
-        return;
-    }
-    if classify::live_git(root) {
-        let why = "origin URL mismatch left alone: a git process is running in the repository";
-        log::debug!("checkout_ff: {}: self-heal: {why}", root.display());
-        net.self_heal_left
-            .push(format!("{}: {why}", root.display()));
-        return;
-    }
-    let Some(_hold) = writable(env, root) else {
-        let why = "origin URL mismatch left alone: writes are disabled or held";
-        log::debug!("checkout_ff: {}: self-heal: {why}", root.display());
-        net.self_heal_left
-            .push(format!("{}: {why}", root.display()));
-        return;
-    };
-    let args: [&str; 4] = if actual.is_some() {
-        ["remote", "set-url", "origin", expected.as_str()]
-    } else {
-        ["remote", "add", "origin", expected.as_str()]
-    };
-    match git::run(root, &["core.hooksPath=/dev/null"], &args, env.bound(git::LOCAL_TIMEOUT)) {
-        Ok(out) if out.status.success() => {
-            net.origin_repaired = true;
-            let was = redact_urls(actual.as_deref().unwrap_or("<missing>"));
-            let expected = redact_urls(&expected);
-            say(
-                net,
-                root,
-                "origin-repaired",
-                Level::Warn,
-                format!("repaired `origin` URL from `{was}` to `{expected}`"),
-            );
-        }
-        Ok(out) => {
-            say(
-                net,
-                root,
-                "repair-failed",
-                Level::Warn,
-                format!(
-                    "could not repair `origin` URL to `{}`: {}",
-                    redact_urls(&expected),
-                    redact_urls(&git::stderr(&out))
-                ),
-            );
-        }
-        Err(e) => {
-            say(
-                net,
-                root,
-                "repair-failed",
-                Level::Warn,
-                format!(
-                    "could not repair `origin` URL to `{}`: {}",
-                    redact_urls(&expected),
-                    redact_urls(&e.to_string())
-                ),
-            );
-        }
-    }
 }
 
 /// Repair `root` if everything blocking its fast-forward is Loom's, or is a

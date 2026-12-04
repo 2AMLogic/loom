@@ -478,6 +478,9 @@ pub fn describe_drift(drift: &Drift) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RosterPass {
+    /// Origin repair authority from this live roster read only. Never restored from disk.
+    #[serde(skip)]
+    expected_origins: std::collections::HashMap<PathBuf, String>,
     /// One line per planned change, in apply order.
     pub drift: Vec<String>,
     /// Changes this pass actually applied.
@@ -1116,8 +1119,14 @@ fn run_pass(inputs: &PassInputs, pass: &str, mode: Mode, now: DateTime<Utc>) -> 
     };
     // #11218: only a timer pass on a host free to dispatch clones.
     let clone = pass == "timer" && enforced == Enforcement::Proceed;
-    let (roster, repo_config) =
-        roster_half(inputs, &transport, &config, (mode, config_mode, clone), now);
+    let (roster, repo_config) = roster_half(
+        inputs,
+        &transport,
+        &config,
+        (mode, config_mode, clone),
+        now,
+        crate::workspace_registry::default_registry_path,
+    );
     // #10711: the floor, from the snapshot the halves above just refreshed,
     // into the process-wide value — never the config tiers, whose
     // `autonomous.autoUpdate` changes need a restart.
@@ -1170,6 +1179,7 @@ fn roster_half(
     config: &ConfigPass,
     (mode, config_mode, clone): (Mode, Mode, bool),
     now: DateTime<Utc>,
+    registry_path: impl FnOnce() -> Result<PathBuf>,
 ) -> (RosterPass, repo_config::RepoConfigPass) {
     let failed = |error: String| {
         let roster = RosterPass {
@@ -1189,7 +1199,7 @@ fn roster_half(
         };
         return (roster, repo_config::RepoConfigPass::default());
     }
-    let registry_path = match crate::workspace_registry::default_registry_path() {
+    let registry_path = match registry_path() {
         Ok(p) => p,
         Err(e) => return failed(format!("{e:#}")),
     };
@@ -1233,7 +1243,6 @@ fn roster_half(
             Some((normalize(&parsed.root.join(&r.dir)), url))
         })
         .collect();
-    checkout_ff::note_expected_origins(expected_origins);
     let plan = roster::plan(&parsed, &registered, &normalize, &is_cloned);
     let clones = if clone {
         let memory = roster_clone::memory::global();
@@ -1242,8 +1251,9 @@ fn roster_half(
         roster_clone::Clones::off()
     };
     let write = mode == Mode::Write && inputs.auto_apply.roster;
-    let roster =
+    let mut roster =
         roster_clone::summarize(&plan, write, &clones, &mut |c| apply_change(&registry_path, c));
+    roster.expected_origins = expected_origins;
     // After the roster, so a repo cloned this pass gets its tier this pass.
     let repos = repo_config::pass(&loaded.snapshot, &home, &is_cloned, config_mode, now);
     (roster, repos)

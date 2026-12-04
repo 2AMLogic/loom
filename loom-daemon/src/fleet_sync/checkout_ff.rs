@@ -213,13 +213,12 @@ pub(in crate::fleet_sync) use host::note_remote_head_at;
 #[cfg(test)]
 pub(in crate::fleet_sync) use host::with_daemon_root;
 pub use host::BUSY_NOTE;
-pub(super) use host::{
-    after_resync, announce, canonical_origin_url, note_expected_origins, note_remote_head, startup,
-};
+pub(super) use host::{after_resync, announce, note_remote_head, startup};
 #[cfg(test)]
 pub(in crate::fleet_sync) use host::{boot_step, online_at_boot, timer_step, Stepped};
 pub use host::{health_states, hold_for_move, GateProbe, MoveHold};
 pub(crate) use host::{heard_within, heard_within_aged, hold_for_self_update};
+pub(super) use self_heal::origin::canonical_origin_url;
 
 /// Event-bus topic a checkout state transition is published on.
 pub const TOPIC: &str = "fleet_sync.checkout";
@@ -750,10 +749,8 @@ struct Net {
     /// non-default branch with unpushed commits (#16000). Reset before each
     /// attempt.
     parked_branch: Option<CheckoutBranchParkedRecord>,
-    /// True when `self_heal::repair_origin` repaired this checkout's `origin`
-    /// URL in this attempt, so `refresh` probes immediately even if
-    /// `workspace_resync` backed off the old broken URL (#16000). Reset before
-    /// each attempt.
+    /// A repair invalidated the workspace probe. A successful repair fetches
+    /// the registered tip before either self-heal or fast-forward may run.
     origin_repaired: bool,
     /// True when `refresh` skipped probing this root because
     /// `workspace_resync` is backing it off while online (#16000). Reset
@@ -840,10 +837,11 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], memory: &mut Memory) -> CheckoutPas
         }
         if exporting {
             let branch = report.branch.as_deref();
-            let head = net
-                .last_head
-                .take()
-                .or_else(|| branch.and_then(|b| (env.confirmed)(root, b)));
+            let head = net.last_head.take().or_else(|| {
+                branch
+                    .filter(|_| !net.origin_repaired)
+                    .and_then(|b| (env.confirmed)(root, b))
+            });
             let low_disk = net.low_disk > low_before;
             freshness::publish(freshness::reached(
                 env,
@@ -959,10 +957,10 @@ fn refresh(
     backed_off_since: Option<DateTime<Utc>>,
     net: &mut Net,
 ) -> Result<Option<String>, String> {
-    if !env.network {
+    if !env.network || net.origin_repaired {
         return Ok(None);
     }
-    if (env.backing_off)(root) && !net.origin_repaired {
+    if (env.backing_off)(root) {
         net.backed_off = true;
         if let Some(since) = backed_off_since {
             if let Ok(stood) = (env.clock)().signed_duration_since(since).to_std() {
@@ -1032,7 +1030,15 @@ fn attempt(
 
     // 0. Verify and repair `origin` URL when the fleet roster names one
     // (#16000: a leaked container path like `/ingress-origin` freezes fetches).
-    self_heal::repair_origin(env, root, net);
+    let low_before = net.low_disk;
+    if let Err(why) = self_heal::origin::prepare(env, root, net) {
+        let state = if net.low_disk > low_before {
+            S::LowDisk
+        } else {
+            S::FetchFailed
+        };
+        return found.end(state, why.to_owned());
+    }
 
     // 1. The default branch, from the clone's own `origin/HEAD`: no remote is
     // asked, and `main` is never guessed.

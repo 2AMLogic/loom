@@ -178,38 +178,17 @@ pub(in crate::fleet_sync) fn note_remote_head_at(
 // Expected origin URLs from the fleet roster (#16000)
 // ============================================================================
 
-fn expected_origins() -> &'static Mutex<HashMap<PathBuf, String>> {
-    static ORIGINS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-    ORIGINS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Normalize a fleet-roster `remote` string into the canonical HTTPS/forge URL
-/// `checkout_ff` repairs drifted `origin` remotes to (#16000). Local paths
-/// (e.g. `/ingress-origin`) and malformed values return `None`.
-#[must_use]
-pub(in crate::fleet_sync) fn canonical_origin_url(remote: &str) -> Option<String> {
-    if let Some(slug) = crate::fleet_sync::roster_clone::github_slug(remote) {
-        return Some(format!("https://github.com/{slug}.git"));
-    }
-    let trimmed = remote.trim();
-    crate::forge_etag_store::parse_remote_url(trimmed)
-        .filter(|(_, repo)| repo.split('/').count() == 2)
-        .map(|_| trimmed.to_string())
-}
-
-/// Record the latest fail-closed roster's normalized-root -> expected forge
-/// `origin` URL map (#16000).
-pub(in crate::fleet_sync) fn note_expected_origins(origins: HashMap<PathBuf, String>) {
-    if let Ok(mut guard) = expected_origins().lock() {
-        *guard = origins;
+/// Drop a workspace probe that predates an origin change.
+pub(super) fn forget_remote_head(root: &Path) {
+    if let Ok(mut heads) = remote_heads().lock() {
+        heads.remove(root);
     }
 }
 
-/// The registered forge `origin` URL for `root`, when the fleet roster named
-/// one.
-pub(super) fn expected_origin(root: &Path) -> Option<String> {
+fn expected_origin(root: &Path) -> Option<String> {
     let key = crate::workspace_registry::normalize_path(root);
-    expected_origins().lock().ok()?.get(&key).cloned()
+    let status = crate::fleet_sync::cell().lock().ok()?;
+    status.as_ref()?.roster.expected_origins.get(&key).cloned()
 }
 
 // ============================================================================
@@ -268,6 +247,7 @@ struct Live<'a> {
     backing_off: &'a [PathBuf],
     budget: Duration,
     gate: Option<&'a GateProbe>,
+    expected_origin: &'a dyn Fn(&Path) -> Option<String>,
     /// When the workspace pass this follows began: a head it heard after
     /// that is trusted. `None` at startup, before any workspace pass.
     since: Option<DateTime<Utc>>,
@@ -295,7 +275,7 @@ fn run_live(live: &Live<'_>, roots: &[PathBuf], memory: &mut Memory) -> Checkout
             }
             pr_head(root, sha)
         },
-        expected_origin: &expected_origin,
+        expected_origin: live.expected_origin,
     };
     super::run(&env, roots, memory)
 }
@@ -408,7 +388,7 @@ pub(in crate::fleet_sync) fn startup(
         &inputs.workspace,
     );
     let mut guard = memory().lock().unwrap_or_else(PoisonError::into_inner);
-    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate);
+    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate, &status.roster);
     status.checkouts = pass.checkouts;
     pass.transitions
 }
@@ -426,6 +406,7 @@ pub(in crate::fleet_sync) fn boot_step(
     roots: &[PathBuf],
     auto_apply: bool,
     gate: &dyn Fn() -> HostGateInputs,
+    roster: &crate::fleet_sync::RosterPass,
 ) -> CheckoutPass {
     let live = Live {
         write: auto_apply,
@@ -434,6 +415,12 @@ pub(in crate::fleet_sync) fn boot_step(
         backing_off: &[],
         budget: STARTUP_BUDGET,
         gate: None,
+        expected_origin: &|root| {
+            roster
+                .expected_origins
+                .get(&crate::workspace_registry::normalize_path(root))
+                .cloned()
+        },
         since: None,
     };
     run_live(&live, roots, memory)
@@ -512,6 +499,7 @@ pub(in crate::fleet_sync) fn timer_step(
         backing_off: &resync.backing_off,
         budget: PASS_BUDGET.min(left),
         gate,
+        expected_origin: &expected_origin,
         since: Some(Utc::now() - chrono::Duration::from_std(spent).unwrap_or_default()),
     };
     Stepped::Ran(run_live(&live, &roots(), &mut guard))

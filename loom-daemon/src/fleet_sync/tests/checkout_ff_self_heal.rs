@@ -1921,7 +1921,7 @@ fn a_drifted_origin_url_is_repaired_and_fast_forwarded_in_one_pass() {
     let repaired = only_repair(&found, "origin-repaired");
     assert_eq!(repaired.level, Level::Warn);
     assert!(
-        repaired.line.contains("/ingress-origin") && repaired.line.contains(&real_origin),
+        !repaired.line.contains("/ingress-origin") && !repaired.line.contains(&real_origin),
         "{}",
         repaired.line
     );
@@ -1940,7 +1940,7 @@ fn a_repaired_origin_url_never_logs_the_embedded_credential() {
             "remote",
             "set-url",
             "origin",
-            &format!("https://x-access-token:{secret}@example.invalid/other/repo.git"),
+            &format!("https://x-access-token:quote'{secret}@example.invalid/other/repo.git"),
         ],
     );
 
@@ -1952,7 +1952,7 @@ fn a_repaired_origin_url_never_logs_the_embedded_credential() {
 
     assert_eq!(git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]), real_origin);
     let repaired = only_repair(&found, "origin-repaired");
-    assert!(repaired.line.contains("example.invalid/other/repo.git"), "{}", repaired.line);
+    assert!(!repaired.line.contains("example.invalid/other/repo.git"), "{}", repaired.line);
     for r in &found.transitions {
         assert!(!r.line.contains(secret), "credential leaked: {}", r.line);
     }
@@ -1960,15 +1960,136 @@ fn a_repaired_origin_url_never_logs_the_embedded_credential() {
 }
 
 #[test]
-fn redact_urls_blanks_userinfo_wherever_a_url_appears() {
-    use super::super::self_heal::redact_urls;
-    assert_eq!(redact_urls("https://u:p@h/o/r.git"), "https://[redacted]@h/o/r.git");
-    assert_eq!(
-        redact_urls("fatal: unable to access 'https://tok@h/o/r.git/': nope"),
-        "fatal: unable to access 'https://[redacted]@h/o/r.git/': nope"
+fn failed_origin_repair_omits_git_stderr_and_urls() {
+    let fx = loom_fixture();
+    let secret = "FAKE-ONLY-REPAIR-ERROR";
+    let old = format!("https://user:quote'{secret}@example.invalid/other/repo.git");
+    git(&fx.host, &["remote", "set-url", "origin", &old]);
+    // Git rejects set-url while its configuration is locked.
+    write(&fx.host.join(".git/config.lock"), "");
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(fx.origin.to_string_lossy().into_owned()),
+            ..Knobs::default()
+        },
     );
-    assert_eq!(redact_urls("/ingress-origin"), "/ingress-origin");
-    assert_eq!(redact_urls("git@github.com:o/r.git"), "git@github.com:o/r.git");
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    let repair = only_repair(&found, "repair-failed");
+    assert!(!repair.line.contains("config.lock"));
+    assert!(!format!("{found:?}").contains(secret));
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), old);
+}
+
+#[test]
+fn credential_bearing_expected_origin_never_reaches_git_or_the_transition() {
+    use crate::fleet_sync::git_spawn_log;
+    let fx = loom_fixture();
+    let secret = "FAKE-EXPECTED-PASSWORD";
+    let url = format!("https://user:quote'{secret}@forge.invalid/acme/app.git");
+    assert!(super::super::canonical_origin_url(&url).is_none());
+    let before = git(&fx.host, &["remote", "get-url", "origin"]);
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(url),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    assert!(!format!("{found:?}").contains(secret));
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), before);
+    assert!(!git_spawn_log::snapshot()
+        .iter()
+        .any(|r| r.root == fx.host.to_string_lossy()
+            && r.argv.iter().any(|arg| arg.contains(secret))));
+}
+
+#[test]
+fn repaired_origin_fetches_its_own_tip_before_using_a_cached_confirmation() {
+    let fx = loom_fixture();
+    let other = fx.base().join("other.git");
+    git(&fx.base(), &["clone", "--bare", fx.origin.to_str().unwrap(), "other.git"]);
+    let other_seed = fx.clone_as("other-seed");
+    git(&other_seed, &["remote", "set-url", "origin", other.to_str().unwrap()]);
+    write(&other_seed.join("other"), "from the previous repository");
+    git(&other_seed, &["add", "other"]);
+    git(&other_seed, &["commit", "-qm", "other tip"]);
+    git(&other_seed, &["push", "origin", "main"]);
+    let wrong = git(&other_seed, &["rev-parse", "HEAD"]);
+    git(&fx.host, &["remote", "set-url", "origin", other.to_str().unwrap()]);
+    git(&fx.host, &["fetch", "origin"]);
+    let base = fx.head();
+    let registered = fx.push("registered", "from the registered repository");
+    let mut knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        confirmed: Some(wrong.clone()),
+        network: false,
+        ..Knobs::default()
+    };
+    let offline = pass(&fx, &knobs);
+    assert_eq!(only(&offline).state, CheckoutState::FetchFailed);
+    assert_eq!(fx.head(), base);
+    assert_eq!(offline.fetches, 0);
+    knobs.network = true;
+    // Fresh pass memory simulates a restart with the repaired URL already on disk.
+    let online = pass(&fx, &knobs);
+    assert_eq!(only(&online).state, CheckoutState::FastForwarded, "{online:?}");
+    assert_eq!(online.fetches, 1);
+    assert_eq!(fx.head(), registered);
+    assert_ne!(fx.head(), wrong);
+}
+
+#[test]
+fn repair_replaces_only_the_effective_fetch_url_and_preserves_mirrors() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+    git(&fx.host, &["remote", "set-url", "--add", "origin", expected]);
+    git(
+        &fx.host,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "/push-mirror",
+        ],
+    );
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    only_repair(&found, "origin-repaired");
+    assert_eq!(
+        git(&fx.host, &["remote", "get-url", "--all", "origin"]),
+        format!("{expected}\n{expected}")
+    );
+    assert_eq!(git(&fx.host, &["remote", "get-url", "--push", "origin"]), "/push-mirror");
+}
+
+#[test]
+fn an_instead_of_rewrite_that_still_fetches_elsewhere_holds_the_checkout() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    git(&fx.host, &["config", "url./other-origin.insteadOf", expected]);
+    let before = fx.head();
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    only_repair(&found, "repair-failed");
+    assert!(!kinds(&found).contains(&"origin-repaired"));
+    assert_eq!(found.fetches, 0);
+    assert_eq!(fx.head(), before);
 }
 
 #[test]
@@ -2011,7 +2132,7 @@ fn a_drifted_origin_url_is_left_alone_when_writes_are_disabled_or_held() {
 #[test]
 fn origin_matching_accepts_ssh_and_https_for_the_same_repo_and_rejects_container_paths() {
     use super::super::canonical_origin_url;
-    use super::super::self_heal::origin_matches;
+    use super::super::self_heal::origin::origin_matches;
 
     assert_eq!(
         canonical_origin_url("git@github.com:2AMLogic/2am.git").as_deref(),
@@ -2028,6 +2149,14 @@ fn origin_matching_accepts_ssh_and_https_for_the_same_repo_and_rejects_container
     assert!(origin_matches("git@github.com:2AMLogic/2am.git", expected));
     assert!(origin_matches("https://github.com/2amlogic/2am", expected));
     assert!(origin_matches("ssh://git@github.com/2AMLogic/2am.git", expected));
+    assert!(!origin_matches(
+        "https://forge.invalid:8443/acme/app",
+        "https://forge.invalid:9443/acme/app"
+    ));
+    assert!(origin_matches(
+        "https://forge.invalid:443/acme/app",
+        "https://forge.invalid/acme/app"
+    ));
     assert!(!origin_matches("/ingress-origin", expected));
     assert!(!origin_matches("https://github.com/2AMLogic/other.git", expected));
     assert!(!origin_matches("https://gitlab.example.com/2AMLogic/2am.git", expected));
