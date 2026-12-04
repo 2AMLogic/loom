@@ -189,7 +189,7 @@ stateDiagram-v2
 
 ## Forge Support
 
-Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, `forge_parser.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
+Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
 
 | Feature | GitHub | Gitea |
 |---------|--------|-------|
@@ -314,12 +314,12 @@ Sweep is self-contained — there is no separate daemon to start. Checkpoints un
 For autonomous multi-account batches, run the Rust `loom-daemon` and enqueue sweeps against it from any Claude Code session:
 
 ```text
-mcp__loom__dispatch_sweep    # detach one token-rotated sweep per issue
+mcp__loom__dispatch_sweep    # dispatch one sweep per issue
 mcp__loom__list_sweeps       # inspect running sweeps
 mcp__loom__cancel_sweep      # cancel a running sweep
 ```
 
-Each dispatched sweep runs in its own detached process and picks its own OAuth token via `spawn-claude.sh` for multi-account rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
+Each dispatched sweep runs in its own detached process. A native worker runs the lifecycle phases in sequence. Claude sweeps use `spawn-claude.sh` for multi-account OAuth rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
 
 > The legacy `spawn-loop.sh` was **removed in v0.11.0** — use `loom-daemon` + `mcp__loom__dispatch_sweep` instead. See the [migration guide](docs/migration/v0.10.0-shepherd-deprecation.md).
 

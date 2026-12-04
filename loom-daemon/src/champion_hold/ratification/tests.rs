@@ -323,7 +323,7 @@ fn a_record_requiring_the_reviewer_keys_before_its_merge_is_held() {
     ] {
         let verdict = scan(&[file(path, "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
-        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{body}");
     }
 }
 
@@ -342,7 +342,7 @@ fn soft_wrapping_does_not_change_the_verdict() {
             let body = soft_wrapped(policy, width);
             let verdict = scan(&[file(path, "added", Some(&body))], &cfg);
             assert_eq!(verdict, Verdict::Hold(vec![path.to_string()]), "{body}");
-            assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{body}");
+            assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{body}");
         }
     }
 }
@@ -361,7 +361,7 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
     ] {
         let verdict = scan(&[file("spec/decision-records/DR-0009.md", "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Clear, "{body}");
-        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, false), Action::None, "{body}");
     }
 }
 
@@ -399,7 +399,7 @@ fn the_reviewer_pair_spellings_that_hold() {
     ] {
         let verdict = scan_pair(&pair_record(phrase));
         assert_eq!(verdict, Verdict::Hold(vec![PAIR_PATH.to_string()]), "{phrase}");
-        assert_eq!(decide(&verdict, &[], HEAD), Action::Hold, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold, "{phrase}");
     }
 }
 
@@ -408,7 +408,7 @@ fn an_ordinary_review_request_is_not_the_reviewer_pair() {
     for phrase in ["two reviews", "two code reviews"] {
         let verdict = scan_pair(&pair_record(phrase));
         assert_eq!(verdict, Verdict::Clear, "{phrase}");
-        assert_eq!(decide(&verdict, &[], HEAD), Action::None, "{phrase}");
+        assert_eq!(decide(&verdict, &[], HEAD, false), Action::None, "{phrase}");
     }
 }
 
@@ -447,7 +447,10 @@ const RELEASE: &str = "clear the hold \u{2014} I read the spec and approve it";
 fn a_trusted_persons_comment_releases_the_hold() {
     let c = [hold_note(HEAD), Comment::new("rjwalters", RELEASE)];
     assert!(release_due(&c));
-    assert_eq!(decide(&Verdict::Hold(vec!["spec/a.md".into()]), &c, HEAD), Action::Release);
+    assert_eq!(
+        decide(&Verdict::Hold(vec!["spec/a.md".into()]), &c, HEAD, false),
+        Action::Release
+    );
     // Leading courtesy and mention are tolerated.
     assert!(is_release_instruction("@champion please clear the hold \u{2014} ok"));
 }
@@ -461,7 +464,7 @@ fn a_bot_or_champion_comment_does_not_release_it() {
     ] {
         let c = [hold_note(HEAD), who];
         assert!(!release_due(&c));
-        assert_eq!(decide(&verdict, &c, HEAD), Action::Stands);
+        assert_eq!(decide(&verdict, &c, HEAD, false), Action::Stands);
     }
     // Champion's own markers are never a person's release, whoever posts them.
     let own = Comment::new("rjwalters", &format!("<!-- champion:note -->\n{RELEASE}"));
@@ -498,17 +501,17 @@ fn a_hand_removed_label_is_not_a_release() {
     // comment, whatever the label state, the answer is "stands" (the tick
     // re-asserts `loom:blocked`).
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
-    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD), Action::Stands);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, false), Action::Stands);
 }
 
 #[test]
 fn the_state_machine_walks_hold_release_rearm_clear() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
     // Fresh.
-    assert_eq!(decide(&verdict, &[], HEAD), Action::Hold);
+    assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold);
     // A quote of the marker is prose, not state.
     let quote = Comment::new("x", &format!("see {HOLD_MARKER}"));
-    assert_eq!(decide(&verdict, &[quote], HEAD), Action::Hold);
+    assert_eq!(decide(&verdict, &[quote], HEAD, false), Action::Hold);
     // Released at this head: nothing more, and the merge may proceed.
     let released = Comment::new(
         "fleet[bot]",
@@ -525,14 +528,14 @@ fn the_state_machine_walks_hold_release_rearm_clear() {
             head: Some(HEAD.into())
         }
     );
-    assert_eq!(decide(&verdict, &c, HEAD), Action::None);
+    assert_eq!(decide(&verdict, &c, HEAD, false), Action::None);
     // A push after the release that still declares it re-arms.
-    assert_eq!(decide(&verdict, &c, "def5678"), Action::Hold);
+    assert_eq!(decide(&verdict, &c, "def5678", false), Action::Hold);
     // The head stopped declaring it: close the episode, once.
-    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD), Action::Clear);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, false), Action::Clear);
     let cleared = Comment::new("fleet[bot]", CLEARED_MARKER);
-    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD), cleared], HEAD), Action::None);
-    assert_eq!(decide(&Verdict::Clear, &[], HEAD), Action::None);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD), cleared], HEAD, false), Action::None);
+    assert_eq!(decide(&Verdict::Clear, &[], HEAD, false), Action::None);
 }
 
 /// #14833: `stands` is same-head only. A Doctor push that still declares
@@ -545,16 +548,16 @@ fn a_hold_at_an_older_head_re_arms_with_a_fresh_notice() {
     let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
     let moved = "def5678def5678def5678def5678def5678";
     let c = [hold_note(HEAD)];
-    assert_eq!(decide(&verdict, &c, HEAD), Action::Stands);
-    assert_eq!(decide(&verdict, &c, moved), Action::Hold);
+    assert_eq!(decide(&verdict, &c, HEAD, false), Action::Stands);
+    assert_eq!(decide(&verdict, &c, moved, false), Action::Hold);
     // A legacy notice with no recorded head cannot prove the head either:
     // re-arm once so the fresh notice records it.
     let legacy = Comment::new("fleet[bot]", HOLD_MARKER);
-    assert_eq!(decide(&verdict, &[legacy], HEAD), Action::Hold);
+    assert_eq!(decide(&verdict, &[legacy], HEAD, false), Action::Hold);
     // Once the re-arm's notice lands at the new head, a repeat tick is quiet
     // — exactly one notice per held head.
     let c2 = [hold_note(HEAD), hold_note(moved)];
-    assert_eq!(decide(&verdict, &c2, moved), Action::Stands);
+    assert_eq!(decide(&verdict, &c2, moved, false), Action::Stands);
 }
 
 #[test]
@@ -562,8 +565,8 @@ fn an_unreadable_candidate_never_merges_and_never_drops_a_hold() {
     let unreadable = Verdict::Unreadable(vec!["spec/a.md".into()]);
     // Unreachable from the CLI (#13932 fails closed first); if one arrives
     // anyway it opens or keeps a hold, never a silent pass.
-    assert_eq!(decide(&unreadable, &[], HEAD), Action::Hold);
-    assert_eq!(decide(&unreadable, &[hold_note(HEAD)], HEAD), Action::Stands);
+    assert_eq!(decide(&unreadable, &[], HEAD, false), Action::Hold);
+    assert_eq!(decide(&unreadable, &[hold_note(HEAD)], HEAD, false), Action::Stands);
 }
 
 /// #13932: a candidate whose head content could not be read is named by
@@ -608,4 +611,71 @@ fn readable_removed_and_non_candidates_leave_the_unreadable_list_empty() {
     assert!(unreadable_candidates(&files, &cfg).is_empty());
     assert_eq!(scan(&[], &cfg), Verdict::Clear);
     assert!(unreadable_candidates(&[], &cfg).is_empty());
+}
+
+/// #16711: both trusted keys approving the current head ratify without a
+/// person's release, for a never-held PR and an already-held one alike.
+#[test]
+fn two_approving_keys_at_this_head_release_without_the_operator() {
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    // A new PR: no hold is ever posted; the keys' release is recorded.
+    assert_eq!(decide(&verdict, &[], HEAD, true), Action::Keys);
+    // An already-held PR at this head, and one held at an older head.
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, true), Action::Keys);
+    assert_eq!(decide(&verdict, &[hold_note("def5678")], HEAD, true), Action::Keys);
+    // The recorded release is the ordinary released state at this head: the
+    // next tick is quiet and the merge may proceed.
+    let keys_note = Comment::new(
+        "fleet[bot]",
+        &format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n{KEYS_LINE} head={HEAD} -->"
+        ),
+    );
+    let c = [hold_note(HEAD), keys_note];
+    assert_eq!(
+        episode(&c),
+        Episode::Released {
+            head: Some(HEAD.into())
+        }
+    );
+    assert_eq!(decide(&verdict, &c, HEAD, true), Action::None);
+    assert!(crate::champion_hold::standing_hold(&[c[0].body.clone(), c[1].body.clone()]).is_none());
+    // Overlapping holds: the keys release only the ratification hold. A
+    // standing merge-risk or critical-file hold (e.g. a permission increase)
+    // still holds the PR on its own.
+    for other in [
+        crate::champion_hold::MERGE_RISK_HOLD_MARKER,
+        crate::champion_hold::CRITICAL_FILE_HOLD_MARKER,
+    ] {
+        let thread = [other.to_string(), c[0].body.clone(), c[1].body.clone()];
+        assert!(crate::champion_hold::standing_hold(&thread).is_some(), "{other}");
+    }
+    // A person's pending release is still recorded as theirs.
+    let c = [hold_note(HEAD), Comment::new("rjwalters", RELEASE)];
+    assert_eq!(decide(&verdict, &c, HEAD, true), Action::Release);
+    assert_eq!(Action::Keys.as_str(), "keys");
+}
+
+/// #16711: keys that do not pass at this head — a changed head (the keys
+/// name the old one), a missing, negative or untrusted key — change nothing:
+/// the hold opens or stands exactly as before. The verb computes `keys_pass`
+/// from trusted markers at the current head only, so each of those reaches
+/// `decide` as `false`.
+#[test]
+fn keys_that_do_not_pass_at_this_head_still_hold() {
+    let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+    assert_eq!(decide(&verdict, &[], HEAD, false), Action::Hold);
+    assert_eq!(decide(&verdict, &[hold_note(HEAD)], HEAD, false), Action::Stands);
+    // Released by the keys at an older head, pushed since: re-arm.
+    let keys_note = Comment::new(
+        "fleet[bot]",
+        &format!("{RELEASED_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n{KEYS_LINE} head={HEAD} -->"),
+    );
+    assert_eq!(decide(&verdict, &[hold_note(HEAD), keys_note], "def5678", false), Action::Hold);
+    // An unreadable candidate never passes on keys.
+    let unreadable = Verdict::Unreadable(vec!["spec/a.md".into()]);
+    assert_eq!(decide(&unreadable, &[], HEAD, true), Action::Hold);
+    // A clear verdict is unaffected by keys.
+    assert_eq!(decide(&Verdict::Clear, &[], HEAD, true), Action::None);
+    assert_eq!(decide(&Verdict::Clear, &[hold_note(HEAD)], HEAD, true), Action::Clear);
 }

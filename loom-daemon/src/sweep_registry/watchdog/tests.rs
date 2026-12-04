@@ -1501,26 +1501,17 @@ fn watchdog_latch_pruned_on_entry_gc() {
     reg.entries.insert(
         sid.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sid.clone(),
-            kind: SweepKind::Issue(6001),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: ws.join(".loom/logs/sweep-issue-6001.log"),
-            idempotency_key: None,
             started_at: old,
             state: SweepState::Exited {
                 code: Some(0),
                 at: old,
             },
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sid.clone(),
+                SweepKind::Issue(6001),
+                2_147_483_640,
+                ws.join(".loom/logs/sweep-issue-6001.log"),
+            )
         },
     );
     reg.watchdog_progressed.insert(sid.clone());

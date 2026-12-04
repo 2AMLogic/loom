@@ -11,7 +11,7 @@
 //! # What it keeps
 //!
 //! - **Fail closed.** It acts only on a [`Plan`] built by the fail-closed
-//!   roster pass ([`super::roster_pass`]), so a firewall record, a both-flags
+//!   roster pass (`super::roster_half`), so a firewall record, a both-flags
 //!   roster or an unconfirmable snapshot never reaches it. With `autoApply`
 //!   off ([`summarize`]'s `auto_apply == false`) it does nothing at all, and
 //!   the report is byte-identical to the pre-#11218 one.
@@ -354,7 +354,6 @@ pub fn https_url(slug: &str) -> String {
 
 /// Turn a [`Plan`] into a [`RosterPass`], applying it through `apply` when
 /// `auto_apply` is set and cloning a missing clone through `clones` first.
-/// [`super::summarize_roster`] is this with [`Clones::off`].
 pub fn summarize(
     plan: &Plan,
     auto_apply: bool,

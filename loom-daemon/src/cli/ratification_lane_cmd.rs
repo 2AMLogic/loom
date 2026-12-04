@@ -1,15 +1,12 @@
 //! `loom-daemon ratification-lane status <PR>` — the read-only report that
 //! names, for a PR's current head, the **effective** ee- and market-key
 //! review markers and flags the superseded duplicates the pre-#14800 retry
-//! bug piled up (#14834), then reads the **gate** off them (#15870): whether
-//! both keys approve at this head and an operator other than the author
-//! approved it with a GitHub review — and, when the PR's author is an
-//! operator, says so before anyone asks GitHub for a review it will refuse
-//! (HTTP 422 on the author's own PR) and names the path to an independently
-//! opened PR at the same commit. Only reads: no dispatch, no post, no edit,
-//! no hold release. The report explains; the human retains the ratification
-//! decision, and a HOLD is not an error (the command exits non-zero only
-//! when the head, the comment history or the review history cannot be read).
+//! bug piled up (#14834), then reads the **gate** off them (#15870, #16711):
+//! whether both keys approve at this head. No operator sign-off is a gate
+//! fact (#16708); a PASS names the post-merge veto instead. Only reads: no
+//! dispatch, no post, no edit, no hold release. A HOLD is not an error (the
+//! command exits non-zero only when the head or the comment history cannot
+//! be read).
 //!
 //! It also prints this host's attempt bound for that head (#15315): per key,
 //! the counted attempts in the trailing window from the workspace's attempt
@@ -28,7 +25,7 @@ use std::path::{Path, PathBuf};
 use crate::role_runner::ratification_attempts::{
     key_attempts, ledger_path, Ledger, ATTEMPT_WINDOW_HOURS, MAX_COUNTED_ATTEMPTS_PER_WINDOW,
 };
-use crate::role_runner::ratification_gate::{evaluate_gate, GateReport, GateVerdict, WaitingOn};
+use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
     resolve_status, GhPrSource, Key, KeyStatus, LaneStatus, MarkerLink,
 };
@@ -42,15 +39,12 @@ pub(crate) enum Action {
     /// Prints the reviewed head SHA and the PR's author, then one row per key
     /// linking the effective review (with its verdict and reviewer) and its
     /// superseded duplicates; a key a complete read finds no marker for is
-    /// printed as MISSING. Then the operator approval the gate counts on
-    /// this head (a GitHub review, never a comment), the gate's answer —
-    /// PASS when both keys approve and an operator other than the author
-    /// approved this head, else HOLD with what it waits on — and, when the
-    /// author is an operator, the collision and the path to ratify the same
-    /// commit through an independently opened PR. Then this host's attempt
-    /// bound for that head (#15315): each key's counted attempts in the
-    /// window, and CAPPED until the time the lane may dispatch it again.
-    /// Exits non-zero when the PR head, the comment history or the review
+    /// printed as MISSING. Then the gate's answer — PASS when both keys
+    /// approve this head (no operator sign-off is needed; the operator may
+    /// veto after the merge), else HOLD with what it waits on. Then this
+    /// host's attempt bound for that head (#15315): each key's counted
+    /// attempts in the window, and CAPPED until the time the lane may
+    /// dispatch it again. Exits non-zero when the PR head or the comment
     /// history cannot be read; an unreadable attempt ledger is reported, not
     /// an error.
     Status {
@@ -101,11 +95,8 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
     let comments = source
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
-    let reviews = source
-        .pr_reviews(pr)
-        .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let status = resolve_status(&record.head_sha, nwo, pr, &comments);
-    let gate = evaluate_gate(&status, &record.author, &reviews, &policy);
+    let gate = evaluate_gate(&status);
     let path = ledger_path(root);
     let ledger = crate::role_runner::ratification_attempts::load(&path);
     let view = AttemptsView {
@@ -122,7 +113,8 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
     out.push('\n');
     out.push_str(&key_row(&status.market));
     out.push('\n');
-    out.push_str(&gate_block(&gate, &status, nwo, pr));
+    out.push_str(&verdict_row(&gate, &status));
+    out.push('\n');
     out.push_str(&attempts_block(ledger.as_ref().map_err(String::as_str), &view));
     out.push('\n');
     Ok(out)
@@ -137,61 +129,14 @@ fn author_label(author: &crate::comment_trust::Author) -> String {
         .unwrap_or_else(|| "unknown (the PR record named no author)".to_string())
 }
 
-/// The operator approval, the gate's answer and — when the author is an
-/// operator — the collision with its path, as one block.
-fn gate_block(gate: &GateReport, status: &LaneStatus, nwo: &str, pr: u64) -> String {
-    let mut out = String::new();
-    out.push_str(&operator_row(gate));
-    out.push('\n');
-    out.push_str(&verdict_row(gate, status));
-    out.push('\n');
-    if let Some(collision) = &gate.collision {
-        out.push_str(&collision_block(collision, &status.head_sha, nwo, pr));
-    }
-    out
-}
-
-/// Who approved: the review the gate counts, or why there is none. With a
-/// collision the lack is explained as the collision it is, not left as a
-/// silence the operator would break by asking GitHub for a review it
-/// refuses.
-fn operator_row(gate: &GateReport) -> String {
-    match (&gate.operator, &gate.collision) {
-        (Some(a), _) => {
-            let link = a
-                .url
-                .as_deref()
-                .map(|u| format!(" {u}"))
-                .unwrap_or_default();
-            format!(
-                "Operator approval: @{} APPROVED this head{link}",
-                a.login
-            )
-        }
-        (None, Some(c)) => format!(
-            "Operator approval: none on this head — @{author} is this PR's author and an operator, and GitHub \
-             rejects an approving review on your own pull request (HTTP 422), so that account cannot record \
-             it here.",
-            author = c.author
-        ),
-        (None, None) => {
-            "Operator approval: none on this head — no operator other than the author has a standing APPROVED \
-             review here."
-                .to_string()
-        }
-    }
-}
-
 /// The gate's answer, with what it waits on when it holds.
-fn verdict_row(gate: &GateReport, status: &LaneStatus) -> String {
-    match &gate.verdict {
+fn verdict_row(gate: &GateVerdict, status: &LaneStatus) -> String {
+    match gate {
         GateVerdict::Pass => {
-            let who = gate
-                .operator
-                .as_ref()
-                .map(|a| format!("@{}", a.login))
-                .unwrap_or_default();
-            format!("GATE: PASS — both keys approve and {who} approved this head.")
+            "GATE: PASS — both keys approve this head. No operator sign-off is needed \
+                              (#16708): the operator may veto within 24 hours of the merge \
+                              (ratification-lane.md, \"The post-merge veto\")."
+                .to_string()
         }
         GateVerdict::Hold(waiting) => {
             let parts: Vec<String> = waiting.iter().map(|w| waiting_text(w, status)).collect();
@@ -210,34 +155,7 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
             format!("{} key (its marker is legacy and carries no verdict)", key.wire())
         }
         WaitingOn::Key { key, verdict: None } => format!("{} key", key.wire()),
-        WaitingOn::OperatorApproval => "operator approval".to_string(),
     }
-}
-
-/// The collision, and the audited path to ratify the same commit without
-/// it. Nothing here touches the original PR: it stays open, unedited, as the
-/// evidence trail, and the operator's approval stays a GitHub review on the
-/// companion's head.
-fn collision_block(
-    c: &crate::role_runner::ratification_gate::IdentityCollision,
-    head: &str,
-    nwo: &str,
-    pr: u64,
-) -> String {
-    let author = &c.author;
-    format!(
-        "Author/operator collision: this PR was opened by @{author}, who is an operator. GitHub refuses an\n\
-         approving review on the author's own pull request (HTTP 422), so @{author} can never record the\n\
-         operator approval on this PR, whatever the keys say. Another operator may approve this head here\n\
-         instead. With a sole operator, ratify the same commit through a companion PR:\n\
-         \x20 1. Open a companion PR at the same commit {head} from a non-operator identity — the Builder\n\
-         \x20    lane opens PRs as the fleet App. Name {nwo}#{pr} and {head} in its body, and keep this PR\n\
-         \x20    open and unedited as the evidence trail.\n\
-         \x20 2. Let the lane apply both keys on the companion: a marker is bound to its PR by block=, so\n\
-         \x20    this PR's keys do not carry over.\n\
-         \x20 3. Approve the companion's head with a GitHub review (Approve), not a comment. The gate counts\n\
-         \x20    it only while it names {head}: a new commit invalidates the keys and the approval alike.\n"
-    )
 }
 
 /// What the attempt block reports on.
@@ -343,7 +261,6 @@ fn stamp(m: &crate::role_runner::ratification_lane::MarkerLink) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::role_runner::ratification_gate::{GateReport, IdentityCollision};
     use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink};
 
     fn link(id: u64, at: &str) -> MarkerLink {
@@ -426,118 +343,28 @@ mod tests {
     }
 
     #[test]
-    fn gate_block_explains_the_collision_and_the_path_to_a_companion_pr() {
-        let status = status(
-            Some(ratify_key(1, "2026-11-28T10:00:00", "approve", "ratification-ee")),
-            Some(ratify_key(2, "2026-11-28T10:01:00", "competitive", "ratification-market")),
-        );
-        let gate = GateReport {
-            operator: None,
-            collision: Some(IdentityCollision {
-                author: "rjwalters".into(),
-            }),
-            verdict: GateVerdict::Hold(vec![WaitingOn::OperatorApproval]),
-        };
-        let block = gate_block(&gate, &status, "o/r", 9);
-        assert!(
-            block.starts_with(
-                "Operator approval: none on this head — @rjwalters is this PR's author and an operator, \
-                 and GitHub rejects an approving review on your own pull request (HTTP 422), so that \
-                 account cannot record it here.\n"
-            ),
-            "{block}"
-        );
-        assert!(block.contains("GATE: HOLD — waiting on: operator approval.\n"), "{block}");
-        assert!(
-            block.contains(
-                "Author/operator collision: this PR was opened by @rjwalters, who is an operator."
-            ),
-            "{block}"
-        );
-        // Actionable and audited: the same commit, from a non-operator
-        // identity, this PR named and kept as evidence, approval as a review.
-        assert!(
-            block.contains(&format!(
-                "companion PR at the same commit {HEAD} from a non-operator identity"
-            )),
-            "{block}"
-        );
-        assert!(block.contains("Builder"), "{block}");
-        assert!(block.contains("o/r#9"), "{block}");
-        assert!(block.contains("keep this PR"), "{block}");
-        assert!(block.contains("do not carry over"), "{block}");
-        assert!(
-            block.contains(
-                "Approve the companion's head with a GitHub review (Approve), not a comment"
-            ),
-            "{block}"
-        );
-        assert!(
-            block.contains("a new commit invalidates the keys and the approval alike"),
-            "{block}"
-        );
-        assert!(block.ends_with('\n'), "{block}");
-        assert_eq!(block.matches("Author/operator collision").count(), 1, "{block}");
-    }
-
-    #[test]
-    fn gate_block_without_a_collision_names_what_it_waits_on() {
-        use crate::role_runner::ratification_gate::OperatorApproval;
+    fn verdict_row_names_what_it_waits_on_and_the_veto_on_a_pass() {
         // EE approves; market's only marker is legacy, so it carries no verdict.
         let status = status(
             Some(ratify_key(1, "2026-11-28T10:00:00", "approve", "ratification-ee")),
             Some(link(2, "2026-11-28T10:01:00")),
         );
-        let hold = GateReport {
-            operator: None,
-            collision: None,
-            verdict: GateVerdict::Hold(vec![
-                WaitingOn::Key {
-                    key: Key::Market,
-                    verdict: None,
-                },
-                WaitingOn::OperatorApproval,
-            ]),
-        };
-        let block = gate_block(&hold, &status, "o/r", 10);
-        assert!(
-            block.starts_with(
-                "Operator approval: none on this head — no operator other than the author has a standing \
-                 APPROVED review here.\n"
-            ),
-            "{block}"
+        let hold = GateVerdict::Hold(vec![WaitingOn::Key {
+            key: Key::Market,
+            verdict: None,
+        }]);
+        let row = verdict_row(&hold, &status);
+        assert_eq!(
+            row,
+            "GATE: HOLD — waiting on: market key (its marker is legacy and carries no verdict)."
         );
-        assert!(
-            block.contains(
-                "GATE: HOLD — waiting on: market key (its marker is legacy and carries no verdict), \
-                 operator approval.\n"
-            ),
-            "{block}"
-        );
-        assert!(!block.contains("collision"), "{block}");
-        assert!(block.ends_with('\n'), "{block}");
+        assert!(!row.contains("operator"), "{row}");
 
-        let pass = GateReport {
-            operator: Some(OperatorApproval {
-                login: "rjwalters".into(),
-                review_id: Some(5),
-                url: Some("https://example/pull/10#pullrequestreview-5".into()),
-            }),
-            collision: None,
-            verdict: GateVerdict::Pass,
-        };
-        let block = gate_block(&pass, &status, "o/r", 10);
-        assert!(
-            block.contains(
-                "Operator approval: @rjwalters APPROVED this head https://example/pull/10#pullrequestreview-5\n"
-            ),
-            "{block}"
-        );
-        assert!(
-            block.contains("GATE: PASS — both keys approve and @rjwalters approved this head.\n"),
-            "{block}"
-        );
-        assert!(!block.contains("HOLD"), "{block}");
+        // #16711: a pass needs no operator sign-off and names the veto.
+        let row = verdict_row(&GateVerdict::Pass, &status);
+        assert!(row.starts_with("GATE: PASS — both keys approve this head."), "{row}");
+        assert!(row.contains("No operator sign-off is needed"), "{row}");
+        assert!(row.contains("veto within 24 hours of the merge"), "{row}");
     }
 
     fn at(s: &str) -> chrono::DateTime<chrono::Utc> {

@@ -76,6 +76,7 @@ pub(crate) mod codex_home_env;
 pub mod codex_hooks;
 pub mod codex_probe;
 pub mod codex_reset;
+pub mod codex_reset_credit;
 pub mod docker_cli;
 pub mod failure_counts;
 pub mod fleet_probe;
@@ -119,8 +120,8 @@ pub mod session_state;
 pub mod status_order;
 
 pub use account_registry::{
-    account_inventory, account_inventory_quiet, select_account, AccountBinding, AccountDescriptor,
-    AccountId, AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
+    account_inventory, account_inventory_quiet, AccountBinding, AccountDescriptor, AccountId,
+    AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
 };
 pub use health::{
     account_health, clear_reauth, health_snapshot, provider_capacity_at, record_availability_at,

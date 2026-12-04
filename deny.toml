@@ -1,9 +1,10 @@
 # Configuration for cargo-deny
 # https://embarkstudios.github.io/cargo-deny/
 #
-# Run by `.github/workflows/ci-daily.yml` (#9085), as four separate
-# `cargo deny check <which>` steps so an advisory and a licence regression
-# cannot hide behind each other.
+# Run by `.github/workflows/ci-daily.yml` (#9085), as three separate
+# `cargo deny check <which>` steps (`bans`, `licenses`, `sources`) so failures
+# cannot hide behind each other. Scheduled Rust advisory scanning runs
+# centrally for the fleet (2AMLogic/2am#9189).
 #
 # Until #9085 this file existed but NO job ran it (found in the #9065
 # supply-chain audit, 2026-09-26), so it had quietly kept the pre-0.14

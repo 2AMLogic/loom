@@ -61,6 +61,12 @@ pub const REASON_LAUNCH_REJECTED: &str = "launch_rejected";
 /// exhausted (#13966, #14951): the run died on the provider, not on the PR.
 pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 
+/// The reap reason of a step whose launch ended on its provider's rate
+/// limit (#16599): like an exhausted seat (#13966), the run died on the
+/// provider, not on the PR — whether or not the model was reached first.
+/// The ledger's own token, so the release and the reap never disagree.
+pub const REASON_RATE_LIMITED: &str = crate::step_dispatch::outcome_ledger::RATE_LIMITED;
+
 /// The reap reason of a step whose own terminal record said its seat's
 /// sandbox refused every tool call (#14455, #16163): the session exited 0
 /// having run nothing, so the PR was never reviewed. The ledger's own token,
@@ -68,11 +74,12 @@ pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 pub const REASON_SANDBOX_UNAVAILABLE: &str =
     crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
 
-/// Whether a reap `reason` says the run never reached a review: the seat
-/// refused it (`seat_busy`), its launch was rejected, the provider was
-/// exhausted, or its sandbox refused every tool call. Such a pass reviewed
-/// nothing, so a Judge's reap writes no no-verdict record for it (#14951,
-/// #16163); the backstop bounds re-runs of a Judge that *ran* and ended
+/// Whether a reap `reason` says the run ended on a fault that is not the
+/// PR's: the seat refused it (`seat_busy`), its launch was rejected, the
+/// provider was exhausted or rate-limited, or its sandbox refused every
+/// tool call. Such a pass reviewed nothing the PR is answerable for, so a
+/// Judge's reap writes no no-verdict record for it (#14951, #16163,
+/// #16599); the backstop bounds re-runs of a Judge that *ran* and ended
 /// without a verdict (`exited`, `timeout`), not a runtime fault that is
 /// unrelated to the PR.
 #[must_use]
@@ -81,6 +88,7 @@ pub fn reason_never_reviewed(reason: &str) -> bool {
         reason,
         REASON_LAUNCH_REJECTED
             | REASON_PROVIDER_EXHAUSTED
+            | REASON_RATE_LIMITED
             | REASON_SANDBOX_UNAVAILABLE
             | crate::session_exec::refusal::SEAT_BUSY_REASON
     )

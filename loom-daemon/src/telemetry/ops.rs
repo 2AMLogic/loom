@@ -94,6 +94,9 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #12957: `loom.dispatch.running_by_points`' `points` class
     // (`1|2|3|5|8|13|unsized`, a closed set of seven).
     "points",
+    // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
+    // (`1|5|20|60|+inf`, a closed set of five).
+    "le",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -241,6 +244,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.step.model_configured",
     "loom.step.model_fallback_from",
     "loom.step.model_fallback_reason",
+    "loom.step.ci_head_sha",
+    "loom.step.ci_state",
+    "loom.step.ci_settled_red",
+    "loom.step.ci_check_runs",
+    "loom.step.ci_statuses",
+    "loom.step.ci_pending_rows",
+    "loom.step.ci_cache_hit",
     // #12957: the item's story points, on `loom.dispatch.step` and on the
     // step's `loom.sweep` close (the key `sweep.started` already exports).
     "loom.story_points",
@@ -395,6 +405,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.fleet_dispatch.holder_assignment_id",
     "loom.fleet_dispatch.merge_slot_holder",
     "loom.fleet_dispatch.hold_ms",
+    "loom.fleet_dispatch.hold_kind",
     "loom.dispatch.held_by",
     "loom.dispatch.retry_after_s",
     "loom.dispatch.hold_until",
@@ -758,6 +769,21 @@ macro_rules! metric_name_table {
             /// ratio.
             DaemonIpcStatusBuilds = "loom.daemon.ipc.status_builds",
 
+            // ---- OpenCode start path (Issue #16377) -------------------------------
+            /// OpenCode bootstraps that reached `init` since the previous point with
+            /// `bootstrapping`→`init` at most `le` seconds (`1`, `5`, `20`, `60`,
+            /// `+inf` — a closed set), read from `opencode.log`. Cumulative: a
+            /// bootstrap counts in every bucket it fits, so `+inf` is the total
+            /// and each lower bucket the part of it that was that fast.
+            NativeOpencodeBootstrapBucket = "loom.native.opencode_bootstrap_bucket",
+
+            /// Summed `bootstrapping`→`init` seconds since the previous point; with
+            /// the `+inf` bucket count that gives the mean.
+            NativeOpencodeBootstrapSeconds = "loom.native.opencode_bootstrap_seconds",
+
+            /// Slowest `bootstrapping`→`init` of the interval, seconds.
+            NativeOpencodeBootstrapSecondsMax = "loom.native.opencode_bootstrap_seconds_max",
+
             // ---- Codex session containers (Issue #10455) ---------------------------
             /// Per session-managed Codex account, one point per `state` ∈ `running`,
             /// `stopped`, `restarting`, `missing`, `stale_mounts`: 1 for the container's current
@@ -814,6 +840,12 @@ macro_rules! metric_name_table {
             /// seconds). Absent when no credit is available, the Codex CLI reports
             /// no expiry for one, or no live reading was possible (#16308).
             CodexSessionResetCreditExpiresAt = "loom.codex_session.reset_credit_expires_at",
+
+            /// `accounts reset-credit consume` attempts per account, by `outcome`
+            /// (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`,
+            /// `unknown`, `unsupported`, `refused`, or the probe detail for an attempt
+            /// that sent nothing): one point per invocation (#16348).
+            CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
 
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
@@ -991,6 +1023,8 @@ impl MetricName {
             | Self::DaemonIpcLatency
             | Self::DaemonIpcRequests
             | Self::DaemonIpcStatusBuilds
+            | Self::NativeOpencodeBootstrapBucket
+            | Self::NativeOpencodeBootstrapSeconds
             | Self::ForgeMirrorReads
             | Self::ForgeMirrorChanges
             | Self::DiscoveryRecheck
@@ -1004,7 +1038,8 @@ impl MetricName {
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
             | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems => MetricKind::DeltaCounter,
+            | Self::CiTelemetryCycleItems
+            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1068,6 +1103,8 @@ impl MetricName {
             Self::DaemonIpcLatencyMax | Self::DaemonIpcLatency => "s",
             Self::DaemonIpcRequests => "{request}",
             Self::DaemonIpcStatusBuilds => "{build}",
+            Self::NativeOpencodeBootstrapBucket => "{bootstrap}",
+            Self::NativeOpencodeBootstrapSeconds | Self::NativeOpencodeBootstrapSecondsMax => "s",
             Self::CodexSessionState => "1",
             Self::CodexSessionRecord => "1",
             Self::CodexSessionMountDrift => "{path}",
@@ -1079,6 +1116,7 @@ impl MetricName {
             | Self::CodexSessionQuotaObservedAt
             | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
+            Self::CodexSessionResetCreditConsumes => "{attempt}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1215,6 +1253,13 @@ impl MetricName {
             Self::DaemonIpcLatency => "Summed IPC request latency, by request kind.",
             Self::DaemonIpcRequests => "IPC requests answered, by request kind.",
             Self::DaemonIpcStatusBuilds => "DaemonStatus builds finished, by outcome.",
+            Self::NativeOpencodeBootstrapBucket => {
+                "OpenCode bootstraps that reached init, by upper bound in seconds (cumulative)."
+            }
+            Self::NativeOpencodeBootstrapSeconds => "Summed OpenCode bootstrapping-to-init seconds.",
+            Self::NativeOpencodeBootstrapSecondsMax => {
+                "Slowest OpenCode bootstrapping-to-init of the interval."
+            }
             Self::CodexSessionState => {
                 "Codex session container state per account: 1 for the current state \
                  (running, stopped, restarting, missing, stale_mounts), 0 for the others."
@@ -1256,6 +1301,10 @@ impl MetricName {
             Self::CodexSessionResetCreditExpiresAt => {
                 "When a Codex session account's earliest available rate-limit reset expires \
                  (Unix seconds)."
+            }
+            Self::CodexSessionResetCreditConsumes => {
+                "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
+                 one per invocation, by account and outcome."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."

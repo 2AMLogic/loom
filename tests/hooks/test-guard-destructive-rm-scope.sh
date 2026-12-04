@@ -398,6 +398,15 @@ assert_allow "#16365: a cd inside a closed subshell of the enclosing body does n
     'f() { (cd /usr) && g() { rm -f x; }; }; f; g' "$REPO_ROOT"
 assert_allow "#16365: same with a top-level cd the subshell cd must not be mistaken for a body cd" \
     "cd /usr && f() { (cd /usr) && g() { rm -f x; }; }; cd $REPO_ROOT && f; g" "$REPO_ROOT"
+# Plain groups share their enclosing frame; a subshell has its own directory.
+assert_deny_reason_matches "#16365+#16191: a plain group inside the body preserves the nested definition directory" \
+    'f() { cd /usr && { g() { rm -f x; }; }; }; f; g' '/usr/x$' "$REPO_ROOT"
+assert_allow "#16365+#16191: a top-level plain group does not supply a function-body directory" \
+    "cd /usr && { g() { rm -f x; }; }; cd \"$REPO_ROOT\"; g" "$REPO_ROOT"
+assert_allow "#16365+#16191: a subshell-bodied function does not move the caller directory" \
+    'g() { :; }; f() ( cd /usr && g() { rm -f x; }; ); f; g' "$REPO_ROOT"
+assert_allow "#16365+#16191: a cd confined to a nested subshell does not move the enclosing body" \
+    'g() { :; }; f() { (cd /usr && g() { rm -f x; }; :); }; f; g' "$REPO_ROOT"
 # Row 2 (false deny): a second `name() { … }` header resets the record.
 assert_allow "#16365: a redefined function does not replay the operands of its first body" \
     'f() { rm -f local-note; }; f() { echo x; }; cd /usr && f' "$REPO_ROOT"
@@ -435,16 +444,183 @@ assert_allow "#15463: semicolon call after a function keyword brace body still a
     'cd /usr && function finish { rm -f local-note; }; finish' "$REPO_ROOT"
 assert_allow "#15463: semicolon call after a brace body with a redirection still allows" \
     'cd /usr && finish() { rm -f local-note; } 2>/dev/null; finish' "$REPO_ROOT"
-# Known gaps of the same family, tracked in #16191 (documented, not asserted
-# as correct — pinned so a future fix flips them deliberately, like the #9323
-# pins below). A multi-statement body loses `fname` after its first `;`, so its
-# rm is neither attributed to the function nor recorded for the call site; a
-# `}` closing a plain { …; } GROUP is not a restore point, so that `;` keeps
-# the #15169 rule.
-assert_allow "#15463 (out-of-scope pin, #16191): multi-statement brace body still allows today" \
-    'cd /usr && finish() { echo hi; rm -f local-note; } && finish' "$REPO_ROOT"
-assert_allow "#15463 (out-of-scope pin, #16191): brace GROUP close still drops the cd link (#15169 rule unchanged)" \
-    'cd /usr && { echo hi; } && finish() { rm -f local-note; } && finish' "$REPO_ROOT"
+# ---- #16191: the remaining shapes of the #15463 family, measured on main @
+# ---- 00988ec2f and on the #15463 fix (dry run: each command piped to the
+# ---- hook as tool_input.command JSON). (1) A body with more than one
+# ---- statement: qsplit() makes `f() { echo hi; rm -f local-note; }` separate
+# ---- segments and `fname` was reset per segment, so every statement after
+# ---- the first was scanned as top-level text — neither attributed to the
+# ---- function nor recorded in fn_tok for the call site — and a call after a
+# ---- cd replayed nothing (allow) while `cd /usr && rm -f local-note` denied.
+# ---- A frame per opener (push_fn/pop_fn) now carries `fname` across the
+# ---- body's segments, for the brace and the subshell spelling alike. (3) A
+# ---- `}` closing a plain `{ …; }` group is a restore point too unless a cd
+# ---- ran inside it: `{ echo hi; }` cannot have moved the shell, so the `;`
+# ---- before its `}` must not drop the link before a following `&&` (a group
+# ---- that does cd keeps the #15169 rule). (Judge note on PR #16196) A
+# ---- redirection may touch the brace: bash requires the space only when an
+# ---- fd number or `{varname}` precedes the operator (`}2>/dev/null` and
+# ---- `}{logfd}>x` are syntax errors), so only the bare-operator spellings
+# ---- (`}>/dev/null`, `}>>log`, `} &>file`) gain the restore. Table rows 3-4
+# ---- of the issue (`&>` after the body) went to #16203 for the qsplit()
+# ---- half; the brace-body spelling is a restore-point question, covered
+# ---- here. Item (2) of the issue is #16203's; see its block below.
+# Rows 1-2: a multi-statement body, brace and subshell spelling.
+assert_deny_reason_matches "#16191: multi-statement brace body called under /usr resolves its relative operand there" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: multi-statement subshell body called under /usr resolves its relative operand there" \
+    'cd /usr && finish() ( echo hi; rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: same for the function keyword form" \
+    'cd /usr && function finish { echo hi; rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: same for the function keyword + parens form" \
+    'cd /usr && function finish() { echo hi; rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: same for the function keyword + parens subshell body" \
+    'cd /usr && function finish() ( echo hi; rm -f local-note ) && finish' '/usr/local-note$' "$REPO_ROOT"
+# Every operand of every statement is recorded and replayed at the call.
+assert_deny_reason_matches "#16191: a second rm statement in the body is replayed too" \
+    'cd /usr && finish() { echo hi; rm -f first-note; rm -f local-note; } && finish' '/usr/first-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: an rm after sudo in a later statement is replayed" \
+    'cd /usr && finish() { echo hi; sudo rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a redirected rm in a later statement is replayed without its redirection" \
+    'cd /usr && finish() { echo hi; rm -f local-note 2>/dev/null; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a quoted-space operand in a later statement stays one word" \
+    'cd /usr && finish() { echo hi; rm -f "local note"; } && finish' '/usr/local note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a ./-prefixed operand in a later statement is replayed" \
+    'cd /usr && finish() { echo hi; rm -rf ./local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: an rm in a nested subshell of the body runs in the call directory too" \
+    'cd /usr && finish() { (echo hi; rm -f local-note); } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: nested definition in a multi-statement body keeps the call directory" \
+    'cd /usr && outer() { echo a; finish() { echo hi; rm -f local-note; }; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a redirection on the multi-statement subshell body keeps the restore" \
+    'cd /usr && finish() ( echo hi; rm -f local-note ) >/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a redirection touching the multi-statement subshell body keeps the restore" \
+    'cd /usr && finish() ( echo hi; rm -f local-note )>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a combined redirection on the multi-statement subshell body keeps the restore" \
+    'cd /usr && finish() ( echo hi; rm -f local-note ) &>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_allow "#16191: an ephemeral operand in a multi-statement subshell body still allows" \
+    'cd /usr && finish() ( echo hi; rm -f /tmp/x/foo ) &>/dev/null && finish' "$REPO_ROOT"
+# A body defined without a cd is recorded all the same: the directory that
+# matters is the one at the CALL (the #15221 rule, now for every statement).
+assert_deny_reason_matches "#16191: multi-statement body defined without a cd, called under /usr" \
+    'finish() { echo hi; rm -f local-note; }; cd /usr && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a call through another function replays in the calling directory" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && run() { finish; } && run' '/usr/local-note$' "$REPO_ROOT"
+assert_allow "#16191: multi-statement body called from inside the repo still allows" \
+    "finish() { echo hi; rm -f local-note; }; cd $REPO_ROOT && finish" "$REPO_ROOT"
+assert_allow "#16191: multi-statement body defined under /usr but called after cd /tmp resolves in /tmp" \
+    'cd /usr && finish() { echo hi; rm -f local-note; } && cd /tmp && finish' "$REPO_ROOT"
+assert_allow "#16191: an ephemeral operand in a later statement still allows" \
+    'cd /usr && finish() { echo hi; rm -f /tmp/x/foo; } && finish' "$REPO_ROOT"
+# The `;`-call rows keep their verdicts (#15169): the `;` AFTER the
+# definition still drops the cd link before the call.
+assert_allow "#16191: semicolon call after a multi-statement brace body still allows" \
+    'cd /usr && finish() { echo hi; rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "#16191: semicolon call after a multi-statement subshell body still allows" \
+    'cd /usr && finish() ( echo hi; rm -f local-note ); finish' "$REPO_ROOT"
+# A cd INSIDE the body decides where an rm after it lands, and the call site
+# knows nothing about that: such an rm keeps its definition-time judgment
+# alone (where the cd points, as for top-level text) and is never replayed.
+# These are the verdicts main gave the same statements as top-level text.
+assert_deny_reason_matches "#16191: a non-subshell body cd still moves a later rm (true positive)" \
+    'cd /usr && finish() { cd /opt/vendor && echo hi && rm -f important; } && finish' '/opt/vendor/important$' "$REPO_ROOT"
+assert_allow "#16191: a body cd to an ephemeral directory keeps the later rm allowed" \
+    'cd /usr && finish() { cd /tmp && echo hi && rm -f local-note; } && finish' "$REPO_ROOT"
+assert_allow "#16191: the same from a call inside the repo: the body cd, not the call, decides" \
+    'finish() { cd /tmp && echo hi && rm -f local-note; }; finish' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a subshell body cd still moves a later rm" \
+    'cd /usr && finish() ( echo hi; cd /opt/vendor && rm -f important ) && finish' '/opt/vendor/important$' "$REPO_ROOT"
+assert_allow "#16191: a cd inside a nested subshell that encloses the rm decides it (no replay at the call)" \
+    'cd /usr && finish() { (cd /tmp && rm -f local-note); } && finish' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a nested subshell cd that does NOT enclose the rm leaves it a call-directory one" \
+    'cd /usr && finish() { (cd /tmp); rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+# Row 5: a plain `{ …; }` group. Its `}` is a restore point like a
+# definition's: the group ran no cd, so the directory is exactly what its `{`
+# saw, and the `&&` after it carries the earlier cd to the next command.
+assert_deny_reason_matches "#16191: brace group before a brace-bodied definition keeps the call directory" \
+    'cd /usr && { echo hi; } && finish() { rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a plain group before a top-level rm keeps the cd link" \
+    'cd /opt/vendor && { echo hi; } && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: nested plain groups keep the cd link" \
+    'cd /opt/vendor && { { echo hi; }; } && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: an operator between non-cd statements inside the group does not break the link" \
+    'cd /opt/vendor && { echo hi | cat; } && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a cd inside a nested subshell of the group does not leak, the link holds" \
+    'cd /opt/vendor && { (cd /tmp); echo hi; } && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a redirected group close is a restore point" \
+    'cd /opt/vendor && { echo hi; } >/dev/null && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a combined-redirect group close is a restore point" \
+    'cd /opt/vendor && { echo hi; } &>/dev/null && rm -rf important' '/opt/vendor/important$' "$REPO_ROOT"
+# A group that DID cd keeps the #15169 rule: its `}` is a `;` that breaks the
+# link, exactly as before (the rm falls back to the session-cwd verdict), and
+# the `;` / `||` / `&` / `|` after a group still drop the link as before.
+assert_allow "#16191: a cd inside the group keeps the #15169 rule (link dropped at its close)" \
+    'cd /opt/vendor && { cd /usr; } && rm -rf important' "$REPO_ROOT"
+assert_allow "#16191: a cd inside a nested group keeps the #15169 rule" \
+    'cd /opt/vendor && { { cd /usr; }; } && rm -rf important' "$REPO_ROOT"
+assert_allow "#16191: semicolon after a group still drops the cd link" \
+    'cd /opt/vendor && { echo hi; }; rm -rf important' "$REPO_ROOT"
+assert_allow "#16191: background & after a group still drops the cd link" \
+    'cd /opt/vendor && { echo hi; } & rm -rf important' "$REPO_ROOT"
+assert_allow "#16191: || after a group still drops the cd link" \
+    'cd /opt/vendor && { echo hi; } || rm -rf important' "$REPO_ROOT"
+assert_allow "#16191: pipe after a group still drops the cd link" \
+    'cd /opt/vendor && { echo hi; } | rm -rf important' "$REPO_ROOT"
+# A group INSIDE a body: its `}` closes the group, not the enclosing
+# definition. Before, that `}` popped the definition frame (#15463 accepted
+# any `}` while a definition was open), so the statements after an inner
+# group were judged against the header directory instead of the one the body
+# had cd'd to — a false DENY when that cd went to an ephemeral directory and
+# a false ALLOW when it went outside the repo. Measured on main @ 52299fb59:
+# the first row denied (as /usr/local-note) and the second allowed; both now
+# name the directory the rm really lands in.
+assert_allow "#16191: an inner group does not reset a body cd to an ephemeral directory (was a false deny)" \
+    'cd /usr && finish() { cd /tmp && { echo hi; } && rm -f local-note; } && finish' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: an inner group does not hide a body cd out of the repo (was a false allow)" \
+    'finish() { cd /opt/vendor && { echo hi; } && rm -f important; }; finish' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: after an inner group the body cd directory is the one named" \
+    'cd /usr && finish() { cd /opt/vendor && { echo hi; } && rm -f important; } && finish' '/opt/vendor/important$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: a statement after an inner group in a body without a cd is replayed" \
+    'cd /usr && finish() { { echo hi; }; rm -f local-note; } && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: an rm inside an inner group of a body is replayed" \
+    'cd /usr && finish() { { echo hi; rm -f local-note; }; } && finish' '/usr/local-note$' "$REPO_ROOT"
+# The redirection may touch the closing brace (Judge note on PR #16196). The
+# spaced fd-number / {varname} forms are the #15463 rows above and unchanged.
+assert_deny_reason_matches "#16191: redirection touching the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; }>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: appending redirection touching the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; }>>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: combined redirection touching the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; }&>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: input redirection touching the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; }</dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: combined redirection after the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; } &>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: appending combined redirection after the brace body is a restore point" \
+    'cd /usr && finish() { rm -f local-note; } &>>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_deny_reason_matches "#16191: function keyword form with the redirection touching the brace" \
+    'cd /usr && function finish { rm -f local-note; }>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
+assert_allow "#16191: an ephemeral operand before a touching redirection still allows" \
+    'cd /usr && finish() { rm -f /tmp/x/foo; }>/dev/null && finish' "$REPO_ROOT"
+assert_allow "#16191: semicolon call after a touching redirection still allows (#15169)" \
+    'cd /usr && finish() { rm -f local-note; }>/dev/null; finish' "$REPO_ROOT"
+# Documented allows that stay as they are: a `then`/`do` opener is still not
+# stripped (#9323 family), so an rm written directly after one inside a body
+# is invisible to the scan exactly as at top level.
+assert_allow "#16191 (documented allow, #9323 family): a then-opener rm inside a multi-statement body" \
+    'cd /usr && finish() { if true; then rm -f local-note; fi; } && finish' "$REPO_ROOT"
+assert_allow "#16191 (documented allow, #9323 family): a do-opener rm inside a multi-statement body" \
+    'cd /usr && finish() { for d in a; do rm -f local-note; done; } && finish' "$REPO_ROOT"
+# Out of scope, pinned (issue acceptance criterion 5): a body that spans
+# LINES. fdepth resets per line (#15463), so the statements of a multi-line
+# body are attributed to no function — the rm is judged as top-level text on
+# its own line, with the link broken by the newline (#15169), and nothing is
+# recorded for the call. Covering it means carrying the frames across
+# scan_rm_line() calls, which also makes a `}` on a later line a restore
+# point across the newline; deliberately left for its own measurement.
+assert_allow "#16191 (out-of-scope pin): multi-line brace body still allows today" \
+    $'cd /usr && finish() {\n  rm -f local-note\n} && finish' "$REPO_ROOT"
+assert_allow "#16191 (out-of-scope pin): multi-line subshell body still allows today" \
+    $'cd /usr && finish() (\n  rm -f local-note\n) && finish' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: redirection after a quoted-space operand does not hide the real target" \
     'cd /usr && rm -f "local note" 2>/dev/null' '/usr/local note$' "$REPO_ROOT"
 assert_deny_reason_matches "#15221: continued AND-list keeps the outer directory for the next rm" \
@@ -489,9 +665,9 @@ assert_allow "rmScope default (#15221, out-of-scope pin): do-opener rm still all
 # ---- against the session cwd, while the same command with a plain `>` redirect
 # ---- denied. Both spellings (`&>`, `&>>`) are pinned for the subshell-bodied
 # ---- definition (the `&&` twin of the #15221 deny row above) and the
-# ---- plain-command shape. The brace-bodied `{ rm -f x; }` spelling is
-# ---- governed by #16191 / #15463 (the `;` before `}` drops the link on its
-# ---- own) and is deliberately not pinned here.
+# ---- plain-command shape. The brace-bodied `{ rm -f x; }` spelling is a
+# ---- restore-point question (the `;` before `}` drops the link on its own),
+# ---- pinned in the #16191 block above.
 assert_deny_reason_matches "#16203: function definition redirected with &> keeps the cd link to the call site" \
     'cd /usr && finish() ( rm -f local-note ) &>/dev/null && finish' '/usr/local-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#16203: function definition redirected with &>> keeps the cd link to the call site" \

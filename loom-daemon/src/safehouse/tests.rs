@@ -104,6 +104,8 @@ async fn serve(stream: tokio::net::UnixStream, room: Arc<Room>) {
             }
             "read" => {
                 room.reads.fetch_add(1, Ordering::SeqCst);
+                // test fake: the arm only edits the cloned reply; the else arms lock other fields
+                #[allow(clippy::significant_drop_in_scrutinee)]
                 if let Some(mut reply) = room.read_reply.lock().unwrap().clone() {
                     reply["id"] = id;
                     reply

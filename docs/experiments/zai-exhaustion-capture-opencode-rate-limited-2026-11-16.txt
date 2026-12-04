@@ -1,0 +1,16 @@
+# Sanitized OpenCode Z.ai rate-limit capture: a committed fixture, not a live run.
+#
+# Runtime:  opencode 1.18.31
+# Command:  opencode run --format json
+# Provider: zai-coding-plan (https://api.z.ai/api/coding/paas/v4)
+# Observed: 2026-11-16T11:33:36Z, in a fleet Builder/Doctor step
+#           provider code 1302, request rate limit (no reset time stated)
+# Source:   CAPTURED_ZAI_RATE_LIMIT_EVENT in classify.rs, commit 723c26e09
+#           (issue #12395). The JSON line below is byte-for-byte identical to its
+#           source constant.
+# Redacted: sessionID, ga-traceid, x-log-id suffix, x-request-id, set-cookie.
+#           Every other byte is as emitted.
+# Confirmation: trimmed launch-log excerpts from 2026-12-02 (#12395 comment
+#           7358848214) independently show the terminal 1302 rate limit. Its
+#           retry handling is tracked separately by #16562.
+{"type":"error","timestamp":1794828816841,"sessionID":"ses_REDACTED","error":{"name":"APIError","data":{"message":"Rate limit reached for requests","statusCode":429,"isRetryable":true,"responseHeaders":{"alt-svc":"h3=\":443\"; ma=3600","connection":"keep-alive","date":"Mon, 16 Nov 2026 11:33:36 GMT","ga-traceid":"REDACTED","transfer-encoding":"chunked","vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Origin","x-log-id":"20261116193336REDACTED","x-request-id":"REDACTED","set-cookie":"REDACTED"},"responseBody":"{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}","metadata":{"url":"https://api.z.ai/api/coding/paas/v4/chat/completions"}}}}

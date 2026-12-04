@@ -391,6 +391,8 @@ mod tests {
             repo: "o/r".into(),
             item: 9,
             step: "judge".into(),
+            fingerprint: None,
+            kind: None,
         };
         let answer: ClaimResponse = post_blocking(&server.url(), CLAIM_PATH, &req).unwrap();
         assert_eq!(answer.assignment_id.as_deref(), Some("a-9"));

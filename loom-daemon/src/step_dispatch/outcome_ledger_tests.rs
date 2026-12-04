@@ -230,6 +230,27 @@ fn each_class_maps_to_one_effect() {
             Effect::Cooldown(cfg.refusal_cooldown),
         ),
         (StepRole::Judge, out(OutcomeClass::Refused, "claim_lost"), SLOW, Effect::Redraw),
+        // #13966 / #16599: a launch the provider refused — exhausted, or
+        // rate-limited past recovery — is uncharged however long it ran, and
+        // is never a state refusal (which would feed the refusal streak).
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, PROVIDER_EXHAUSTED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            fast,
+            Effect::Uncharged,
+        ),
+        (
+            StepRole::Builder,
+            out(OutcomeClass::Refused, RATE_LIMITED),
+            SLOW,
+            Effect::Uncharged,
+        ),
         (
             StepRole::Builder,
             out(OutcomeClass::Refused, "open_pr"),
@@ -385,6 +406,45 @@ fn a_ci_pending_noop_takes_the_short_window() {
     let rec =
         l.record(9, StepRole::Builder, &out(OutcomeClass::Noop, "no_changes_needed"), SLOW, now);
     assert_eq!(rec.cooling_until, Some(now + chrono::Duration::hours(1)));
+}
+
+/// #16588: a Champion merge stop that names `reason=broker_unavailable` — on
+/// either stop word — parses to that typed token: a no-write stop (kept with
+/// no post-state to read), an external wait (the short window, never a
+/// repeat-cap run, never the no-op hour), and a spawn refused for it cools
+/// the pair the same way. Any other `reason=` on the same word is untouched.
+#[test]
+fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
+    let cfg = LedgerConfig::default();
+    let typed = out(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    for word in ["requeued", "skipped"] {
+        let line = format!("CHAMPION-STEP mode=pr item=7 outcome={word} reason=broker_unavailable");
+        let parsed = parse_outcome_line(&line, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed, typed, "{word}");
+        assert_eq!(classify(Some(&parsed), None), typed, "{word}");
+        assert_eq!(classify(Some(&parsed), Some(PostState::default())), typed, "{word}");
+    }
+    let other = parse_outcome_line(
+        "CHAMPION-STEP mode=pr item=7 outcome=requeued reason=merge_rc7",
+        StepRole::ChampionMerge,
+        7,
+    )
+    .unwrap();
+    assert_eq!(other, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &typed, SLOW, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert!(!counts_as_run(&typed));
+    let spawn_refused = out(OutcomeClass::Refused, BROKER_UNAVAILABLE);
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &spawn_refused, Duration::ZERO, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert_eq!(
+        crate::step_dispatch::step_end::ledger_reason(BROKER_UNAVAILABLE),
+        Some(BROKER_UNAVAILABLE)
+    );
 }
 
 #[test]
