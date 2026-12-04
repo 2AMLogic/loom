@@ -278,13 +278,13 @@ check 1 "$(grep -c 'label edit failed; kept held, handoff retried next tick' <<<
 # A routing comment that cannot be posted after the edit restores the labels
 # and leaves the retry notice, never a half-moved PR with no routing record.
 COMMENT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL+:loom:blocked;LABEL-:loom:changes-requested;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;$PARK;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
 check 1 "$(grep -c 'routing comment failed; verdict labels restored' <<<"$OUT" || true)" "doctor: the failed comment is reported"
 # A full comment outage on an already-held PR (#16715): the rollback restores
-# `loom:blocked` with `loom:pr`, so the rejected PR is never left with `loom:pr`
-# alone. The retry notice cannot be posted either, so no park is written.
+# `loom:blocked` (via park-record) with `loom:pr`, so the rejected PR is never left with `loom:pr`
+# alone (the park record re-applies it). The retry notice cannot be posted either.
 COMMENT_FAIL=all EE=request-changes EE_URL=$EE_URL tick doctor 0 ratification-hold; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL+:loom:blocked;LABEL-:loom:changes-requested" "$WRITES" "doctor: a total comment outage on a held PR restores loom:blocked with loom:pr"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;$PARK" "$WRITES" "doctor: a total comment outage on a held PR restores loom:blocked with loom:pr"
 # A non-routing late key (ee approve + market escalate, or a gated
 # request-changes) refreshes the stale hold notice once (#16715), so dispatch
 # reads the hold as held at its head instead of redrawing it every tick.

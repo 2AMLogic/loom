@@ -346,10 +346,12 @@ Both reviewer keys approve \`$RT_HEAD\`, so this ratification needs no operator 
         rt_retry_hold "the label edit failed"
       elif rt_post_routing "$RT_BLOCKED" || rt_post_routing "$RT_BLOCKED"; then
         :
-      elif gh pr edit "$PR_NUMBER" --add-label "loom:pr" --add-label "loom:blocked" --remove-label "loom:changes-requested" >/dev/null 2>&1; then
-        # `loom:blocked` is restored with `loom:pr`: the handoff may have taken it
-        # off, and a PR must never be left with `loom:pr` alone (merge-pr.sh
-        # gates on `loom:blocked`) when the retry notice cannot be posted either.
+      elif gh pr edit "$PR_NUMBER" --add-label "loom:pr" --remove-label "loom:changes-requested" >/dev/null 2>&1; then
+        # `loom:blocked` is restored through the park record (#10152) right away:
+        # the handoff may have taken it off, and a PR must never be left with
+        # `loom:pr` alone (merge-pr.sh gates on `loom:blocked`) when the retry
+        # notice cannot be posted either.
+        rt_park
         echo "#$PR_NUMBER: EE key requested changes — the routing comment failed; verdict labels restored, handoff retried next tick"
         rt_retry_hold "the routing comment could not be posted"
       else
