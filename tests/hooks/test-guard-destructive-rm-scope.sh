@@ -444,6 +444,18 @@ assert_deny_reason_matches "#16365: a redirected foreground installer still upda
     'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; configure 2>&1; g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: an installer in the final stage can update the parent with lastpipe" \
     'shopt -s lastpipe; g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g' '/usr/fixture-note$' "$REPO_ROOT"
+# Disabled or merely mentioned lastpipe keeps ordinary pipeline isolation.
+for pre in 'shopt -u lastpipe;' 'printf %s lastpipe >/dev/null;'; do
+    assert_allow "#16365: '$pre' does not make the final stage update the parent" \
+        "$pre g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; : | configure; g" "$REPO_ROOT"
+done
+# A call that a short-circuit operator provably skips installs nothing.
+for job in 'false && configure' 'true || configure' ': || configure' 'false && : && configure'; do
+    assert_allow "#16365: the parent keeps its binding after skipped '$job'" \
+        "g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; $job; g" "$REPO_ROOT"
+done
+assert_deny_reason_matches "#16365: a call that short-circuit may run still installs" \
+    'g() { :; }; configure() { cd /usr && g() { rm -f fixture-note; }; }; true && configure; g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_deny_reason_matches "#16365: a background installer cannot retire the original parent binding" \
     'g() { rm -f fixture-note; }; configure() { g() { :; }; }; configure & wait; cd /usr && g' '/usr/fixture-note$' "$REPO_ROOT"
 assert_allow "#16365: restoring an installer restores its own pending definitions" \

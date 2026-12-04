@@ -9075,8 +9075,19 @@ _extract_rm_targets_scan() {
     _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 0 || return $?
     # A shell using lastpipe can execute its final foreground pipeline stage
     # in the parent. When the option is in play, check both possible bindings.
-    if [[ "$1" == *'|'* && ( "$1" == *lastpipe* || ":${BASHOPTS:-}:" == *:lastpipe:* ) ]]; then
-        _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 1 || return $?
+    # Only an actual enabling counts: `shopt -s ... lastpipe` in the command,
+    # or the option already on in BASHOPTS unless the command disables it.
+    # A bare mention of the word, or `shopt -u lastpipe`, is an ordinary argument.
+    if [[ "$1" == *'|'* ]]; then
+        local _lp=0
+        local _lp_on='shopt[[:space:]]+-[a-tv-z]*s[a-tv-z]*[[:space:]]+([^;&|]*[[:space:]])?lastpipe([[:space:]]|;|&|\||$)'
+        local _lp_off='shopt[[:space:]]+-[a-rt-z]*u[a-rt-z]*[[:space:]]+([^;&|]*[[:space:]])?lastpipe([[:space:]]|;|&|\||$)'
+        if [[ "$1" =~ $_lp_on ]]; then _lp=1
+        elif [[ ":${BASHOPTS:-}:" == *:lastpipe:* && ! "$1" =~ $_lp_off ]]; then _lp=1
+        fi
+        if [[ "$_lp" == 1 ]]; then
+            _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" 1 || return $?
+        fi
     fi
     return 0
 }
@@ -9520,7 +9531,8 @@ _extract_rm_targets_awk() {
                 # in effect where the body was written.
                 wd = seg; sub(/[ \t].*$/, "", wd)
                 if (group_link && seg !~ /^\}/ && !keeps_group_cwd(seg)) group_link = 0
-                if (wd != "") call_fn(wd)
+                # A call that `false &&` / `true ||` provably skips installs nothing.
+                if (wd != "" && !(skip_on && skip_depth == fdepth)) call_fn(wd)
             }
             for (q = lead; q < npush; q++) push_cwd()
             for (q = 0; q < npop && sdepth > 0; q++) {
@@ -9543,6 +9555,14 @@ _extract_rm_targets_awk() {
                 if (i < n && match(segs[i], /\\+$/) && RLENGTH % 2) continue
                 if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) continue
                 if (op == "&" && segs[i] == "" && i > 1 && qsplit_op[i - 1] == "|") continue
+                # Short-circuit tracking: a literal `false &&` or `true ||`
+                # (or `:`) skips the rest of the chain joined by the same operator.
+                if ((op == "&&" || op == "||") && !(("false" in active_fn) || ("true" in active_fn) || (":" in active_fn)) &&
+                    ((skip_on && skip_op == op && skip_depth == fdepth) ||
+                     (op == "&&" && seg ~ /^false[ \t]*$/) ||
+                     (op == "||" && seg ~ /^(true|:)[ \t]*$/))) {
+                    skip_on = 1; skip_op = op; skip_depth = fdepth
+                } else skip_on = 0
                 end_fn_command(op)
                 continued_list = (op == "|" || op == "&&" || op == "||")
             }
