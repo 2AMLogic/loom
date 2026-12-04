@@ -3037,10 +3037,6 @@ migration_layout_hold() {
 migration_role_links() {
     local root="$1" rel="$2" doc line match target parent resolved
     local -a docs=(':(icase)*.md' ':(icase)*.markdown')
-    if [[ "$rel" == .loom/hooks/* ]]; then
-        # Hooks migrate first. A role's link must keep its hook target too.
-        docs=(':(icase).loom/roles/*.md' ':(icase).loom/roles/*.markdown')
-    fi
     local link_re='(\]\(|^[[:space:]]*\[[^]]+\]:)[[:space:]]*(<[^>]+>|([^()[:space:]]|\([^()[:space:]]*\))+)'
     git -C "$root" grep --untracked --no-color --no-column --no-heading --no-break --full-name \
         -z -InoE -e "$link_re" -- "${docs[@]}" |
@@ -3211,6 +3207,13 @@ migrate_repo_owned_to_project() {
                         fi
                     done < <(find -L "$root/.claude/commands" -type f -name '*.md' -print0 2>/dev/null)
                 fi
+                # A tracked or untracked symlink anywhere (a skill entry, a
+                # hooks path) that resolves to this file would dangle.
+                while IFS= read -r -d '' link; do
+                    [[ -L "$root/$link" && "$root/$link" -ef "$root/$rel" ]] || continue
+                    note "  skipped   $rel (symlink $link points at it — left in place)"
+                    continue 3
+                done < <(git -C "$root" ls-files -z --cached --others --exclude-standard 2>/dev/null)
                 if ! links="$(migration_role_links "$root" "$rel")"; then
                     warn "Could not check Markdown links in $root; kept $rel."
                     continue 2

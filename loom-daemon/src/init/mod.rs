@@ -378,9 +378,9 @@ fn migrate_repo_owned_files(
                     .push(format!("{entry}: check Markdown links before moving: {references}"));
             }
             Migrated::KeptRegistered => {
-                report
-                    .migration_kept
-                    .push(format!("{entry}: registered by a Claude slash command"));
+                report.migration_kept.push(format!(
+                    "{entry}: registered by a Claude slash command or a repository symlink"
+                ));
             }
             kept @ (Migrated::KeptPinned | Migrated::KeptReferenced) => {
                 let why = if kept == Migrated::KeptPinned {

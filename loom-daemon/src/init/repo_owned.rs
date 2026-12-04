@@ -119,6 +119,7 @@ pub(crate) fn migrate_repo_owned_to_project(
     };
     let command_targets = std::cell::LazyCell::new(|| command_targets(workspace));
     let markdown_links = std::cell::LazyCell::new(|| role_markdown_links(workspace));
+    let symlink_targets = std::cell::LazyCell::new(|| repo_symlink_targets(workspace));
     for &dir in PROJECT_OWNED_DIRS {
         // An incomplete defaults tree cannot establish that an absent file is repo-owned.
         let prefix = format!("{dir}/");
@@ -210,6 +211,18 @@ pub(crate) fn migrate_repo_owned_to_project(
                         .is_ok_and(|path| alias_targets.contains(&path)) =>
                 {
                     Migrated::KeptLayout
+                }
+                Ownership::Unknown
+                    if from.canonicalize().is_ok_and(|path| {
+                        // The destination's own link is a conflict, reported below.
+                        symlink_targets
+                            .iter()
+                            .any(|(link, target)| *target == path && *link != to)
+                    }) =>
+                {
+                    // A repository symlink (a skill entry, a hooks path, ...)
+                    // resolves to this file by its current location.
+                    Migrated::KeptRegistered
                 }
                 Ownership::Unknown
                     if dir == "hooks" && hook_needs_managed_layout(&from, &shipped) =>
@@ -358,10 +371,7 @@ fn role_markdown_links(workspace: &Path) -> Result<HashMap<PathBuf, Vec<String>>
         if let Some(rel) = resolved
             .strip_prefix(&canonical_workspace)
             .ok()
-            .filter(|p| {
-                p.parent() == Some(legacy)
-                    || (in_role && p.parent() == Some(Path::new(".loom/hooks")))
-            })
+            .filter(|p| p.parent() == Some(legacy) || p.parent() == Some(Path::new(".loom/hooks")))
         {
             links
                 .entry(rel.to_owned())
@@ -406,6 +416,58 @@ fn relocate(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     fs::remove_file(from)
+}
+
+/// Canonical targets of every symlink in the working tree (tracked or
+/// untracked, not ignored), wherever it lives: a skill entry, a hooks path, a
+/// docs alias. Moving a target would leave each of them dangling.
+fn repo_symlink_targets(workspace: &Path) -> HashSet<(PathBuf, PathBuf)> {
+    let mut targets = HashSet::new();
+    let listed = crate::git_utils::is_git_repo(workspace)
+        .then(|| {
+            crate::git_utils::git_run(
+                workspace,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ],
+            )
+            .ok()
+            .filter(|out| out.status.success())
+        })
+        .flatten();
+    if let Some(out) = listed {
+        for rel in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let path = workspace.join(String::from_utf8_lossy(rel).as_ref());
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+                targets.extend(path.canonicalize().ok().map(|t| (path, t)));
+            }
+        }
+        return targets;
+    }
+    let mut dirs = vec![workspace.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                targets.extend(path.canonicalize().ok().map(|t| (path, t)));
+            } else if kind.is_dir()
+                && !matches!(entry.file_name().to_str(), Some(".git" | "node_modules" | "target"))
+            {
+                dirs.push(path);
+            }
+        }
+    }
+    targets
 }
 
 /// Collect command targets once, following linked namespaces without revisiting cycles.
@@ -986,6 +1048,40 @@ mod tests {
             assert!(ws.join(".loom/roles/outgoing.md").is_file(), "{done:?}");
             assert!(ws.join(".loom/hooks/team.sh").is_file(), "{done:?}");
             assert!(ws.join(".loom-project/roles/mobile.md").is_file());
+        }
+    }
+
+    #[test]
+    fn migration_preserves_repository_symlinks_and_readme_links_to_hooks() {
+        let (tmp, defaults) = workspace_with_shipped();
+        let ws = tmp.path();
+        let git = |args: &[&str]| crate::git_utils::git_run(ws, args).unwrap();
+        assert!(git(&["init", "-q"]).status.success());
+        put(&ws.join(".loom/roles/team.md"), "team prompt");
+        put(&ws.join(".loom/roles/mobile.md"), "independent");
+        put(&ws.join(".loom/hooks/post-commit.sh"), "team hook");
+        put(&ws.join(".loom/hooks/post-worktree.sh"), "docs hook");
+        put(&ws.join("README.md"), "[hook](.loom/hooks/post-worktree.sh)");
+        fs::create_dir_all(ws.join(".agents/skills/team")).unwrap();
+        fs::create_dir_all(ws.join(".githooks")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../.loom/roles/team.md",
+            ws.join(".agents/skills/team/SKILL.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../.loom/hooks/post-commit.sh",
+            ws.join(".githooks/post-commit"),
+        )
+        .unwrap();
+        assert!(git(&["add", "."]).status.success());
+
+        for _ in 0..2 {
+            let done = migrate(ws, &defaults);
+            assert!(ws.join(".agents/skills/team/SKILL.md").exists(), "{done:?}");
+            assert!(ws.join(".githooks/post-commit").exists(), "{done:?}");
+            assert!(ws.join(".loom/hooks/post-worktree.sh").is_file(), "{done:?}");
+            assert!(ws.join(".loom-project/roles/mobile.md").is_file(), "{done:?}");
         }
     }
 

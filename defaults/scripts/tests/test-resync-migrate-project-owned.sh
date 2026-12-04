@@ -766,6 +766,45 @@ for mode in output in-place; do
     fi
 done
 
+echo "Test group 23: repository symlinks and README links to hooks and roles survive resync"
+for mode in output in-place; do
+    REPO="$(make_fixture)"
+    mkdir -p "$REPO/.agents/skills/team" "$REPO/.claude/skills/team" "$REPO/.githooks"
+    printf 'team prompt\n' > "$REPO/.loom/roles/team.md"
+    printf '#!/bin/sh\necho team-update\n' > "$REPO/.loom/hooks/post-commit.sh"
+    chmod +x "$REPO/.loom/hooks/post-commit.sh"
+    printf 'docs hook\n' > "$REPO/.loom/hooks/post-worktree.sh"
+    printf 'independent prompt\n' > "$REPO/.loom/roles/mobile.md"
+    ln -s ../../../.loom/roles/team.md "$REPO/.agents/skills/team/SKILL.md"
+    ln -s ../../../.loom/roles/team.md "$REPO/.claude/skills/team/SKILL.md"
+    ln -s ../.loom/hooks/post-commit.sh "$REPO/.githooks/post-commit"
+    printf '[hook](.loom/hooks/post-worktree.sh)\n' > "$REPO/README.md"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -qm 'Register roles and hooks through repository symlinks'
+    target="$REPO"
+    args=()
+    if [[ "$mode" == output ]]; then
+        target="$WORKDIR/symlink-stage"
+        rm -rf "$target"
+        args=(--output "$target")
+    fi
+    checker="$HELPERS_DIR/../../scripts/check-dangling-links.sh"
+    if bash "$checker" "$REPO" >/dev/null &&
+       OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" &&
+       recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")" && [[ -n "$recipe" ]] &&
+       (cd "$target" && bash -c "$recipe" && git commit -qm 'Resync with registrations') &&
+       git -C "$REPO" merge --ff-only "$(git -C "$target" rev-parse HEAD)" >/dev/null &&
+       bash "$checker" "$REPO" >/dev/null &&
+       [[ "$(cat "$REPO/.agents/skills/team/SKILL.md")" == "team prompt" &&
+          "$(cat "$REPO/.claude/skills/team/SKILL.md")" == "team prompt" &&
+          "$(git -C "$REPO" -c core.hooksPath=.githooks hook run post-commit 2>&1)" == team-update &&
+          -f "$REPO/.loom-project/roles/mobile.md" ]]; then
+        pass "$mode: keeps symlink-registered targets and linked hooks, and moves the independent prompt"
+    else
+        fail "$mode: migration dangled a skill or hook symlink or a README link to a hook"
+    fi
+done
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
