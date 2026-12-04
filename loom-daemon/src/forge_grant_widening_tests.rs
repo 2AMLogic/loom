@@ -549,3 +549,69 @@ fn a_grant_removed_from_a_skipped_file_does_not_excuse_adding_it_elsewhere() {
     ]));
     assert!(matches!(decide_files(&list, no_read, no_read), Verdict::Widening(_)));
 }
+
+// ---- the detector's own parser is not a grant (#16717)
+
+#[test]
+fn lines_that_interpret_or_define_grants_are_not_grants() {
+    for line in [
+        r#"+        "write-all" => Ok(Perm::All(Level::Write)),"#,
+        r#"+        "write-all" => grants.raise(format!("cfg{path}:*"), Level::Write),"#,
+        r#"+                    "scopes" | "oauth_scopes" | "token_scopes" => {"#,
+        r##"+            r#"(?i)\b(?:oauth|token)[_-]scopes\b|x-oauth-scopes|["']scopes["']\s*:"#.to_string(),"##,
+        r#"+            r"(?i)\bwrite-all\b".to_string(),"#,
+    ] {
+        assert!(
+            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).is_empty(),
+            "{line}"
+        );
+    }
+    // A match arm whose body requests a grant, or a plain line, is still one.
+    for line in [
+        r#"+        "x" => request("contents: write"),"#,
+        r#"+        "x" | "y" => "write-all","#,
+        r#"+write-all"#,
+    ] {
+        assert_eq!(
+            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).len(),
+            1,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn this_detectors_own_source_does_not_widen() {
+    let source = include_str!("forge_grant_widening.rs");
+    let patch: String = std::iter::once("@@\n".to_string())
+        .chain(source.lines().map(|l| format!("+{l}\n")))
+        .collect();
+    assert!(line_widenings(&patch, &set(&[]), &set(&[])).is_empty());
+}
+
+// ---- OAuth scope lists compare by effective scope (#16717)
+
+#[test]
+fn oauth_scope_lists_compare_by_normalized_scope() {
+    let cfg = |scopes: &str| config_grants(&format!(r#"{{"oauth_scopes": {scopes}}}"#)).unwrap();
+    let widen = |base: &str, head: &str| widenings(&cfg(base), &cfg(head));
+    // Narrowing: `user` already includes `user:email`.
+    assert!(widen(r#"["user"]"#, r#"["user:email"]"#).is_empty());
+    assert!(widen(r#"["repo"]"#, r#"["public_repo", "repo:status"]"#).is_empty());
+    assert!(widen(r#"["admin:org"]"#, r#"["read:org"]"#).is_empty());
+    // Equivalent normalized lists.
+    assert!(widen(r#"["user"]"#, r#"["user", "user:email", "read:user"]"#).is_empty());
+    assert!(widen(r#"["USER"]"#, r#"["user:email"]"#).is_empty());
+    // Expansion.
+    assert!(!widen(r#"["user:email"]"#, r#"["user"]"#).is_empty());
+    assert!(!widen(r#"["user"]"#, r#"["user", "repo"]"#).is_empty());
+    assert!(!widen(r#"["read:org"]"#, r#"["write:org"]"#).is_empty());
+    assert!(!widen(r#"["user"]"#, r#"["admin:org"]"#).is_empty());
+    // The implication is per list, not across fields.
+    let two = |a: &str, b: &str| {
+        config_grants(&format!(r#"{{"a": {{"scopes": {a}}}, "b": {{"scopes": {b}}}}}"#)).unwrap()
+    };
+    assert!(
+        !widenings(&two(r#"["user"]"#, "[]"), &two(r#"["user"]"#, r#"["user:email"]"#)).is_empty()
+    );
+}

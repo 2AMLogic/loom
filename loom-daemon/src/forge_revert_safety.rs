@@ -87,6 +87,30 @@ fn is_label_schema(path: &str) -> bool {
         || path.contains("labels_migrate")
 }
 
+fn is_label_registry(path: &str) -> bool {
+    path == "defaults/labels.json" || path.ends_with("/defaults/labels.json")
+}
+
+/// Count the `retired` records at head that are not byte-for-byte present at the merge base
+/// (`None`: the file is new, so every record counts). A missing `retired` key is empty.
+fn new_retirements(base: Option<&str>, head: &str) -> Result<usize, String> {
+    fn records(text: &str, side: &str) -> Result<Vec<serde_json::Value>, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| format!("unparseable registry {side}"))?;
+        match v.get("retired") {
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(serde_json::Value::Array(a)) => Ok(a.clone()),
+            Some(_) => Err(format!("`retired` is not a list {side}")),
+        }
+    }
+    let old = match base {
+        Some(text) => records(text, "at merge base")?,
+        None => Vec::new(),
+    };
+    let new = records(head, "at head")?;
+    Ok(new.iter().filter(|r| !old.contains(r)).count())
+}
+
 fn is_workflow(path: &str) -> bool {
     path.contains(".github/workflows/")
 }
@@ -175,6 +199,37 @@ where
         }
         if any(is_label_schema) {
             match additive(e) {
+                Some(true) if is_label_registry(&e.filename) => {
+                    // A purely additive patch can still add a retirement record, and applying
+                    // one relabels live issues and PRs, which a revert does not restore.
+                    let base = if e.status == "modified" && prev.is_none() {
+                        match read_base(&e.filename) {
+                            Ok(text) => Some(text),
+                            Err(why) => {
+                                return Verdict::Unreadable(format!(
+                                    "{} at merge base: {why}",
+                                    e.filename
+                                ))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let head = match read_head(&e.filename) {
+                        Ok(text) => text,
+                        Err(why) => {
+                            return Verdict::Unreadable(format!("{} at head: {why}", e.filename))
+                        }
+                    };
+                    match new_retirements(base.as_deref(), &head) {
+                        Ok(0) => safe.push((e.filename.clone(), Proof::Additive)),
+                        Ok(n) => unproven.push(format!(
+                            "{}: adds or changes {n} retirement record(s); applying them relabels live forge state, which a revert does not restore",
+                            e.filename
+                        )),
+                        Err(why) => return Verdict::Unreadable(format!("{}: {why}", e.filename)),
+                    }
+                }
                 Some(true) => safe.push((e.filename.clone(), Proof::Additive)),
                 Some(false) => unproven.push(format!(
                     "{}: removes or renames label-schema lines; a revert does not restore relabelled forge state",
@@ -421,6 +476,36 @@ mod tests {
         assert!(matches!(decide_files(&list, &[], plain, comment), Verdict::Safe(_)));
         assert!(matches!(decide_files(&list, &[], plain, no_read), Verdict::Unreadable(_)));
         assert!(matches!(decide_files(&list, &[], no_read, plain), Verdict::Unreadable(_)));
+    }
+
+    #[test]
+    fn retirement_records_are_unproven_but_new_active_labels_are_safe() {
+        let list = entries(serde_json::json!([
+            {"filename": "defaults/labels.json", "status": "modified", "patch": "@@\n+x\n"}
+        ]));
+        let base =
+            |_: &str| Ok(r#"{"labels":[],"retired":[{"name":"a","owned":true}]}"#.to_string());
+        let retire = |_: &str| {
+            Ok(
+                r#"{"labels":[],"retired":[{"name":"a","owned":true},{"name":"b","owned":true}]}"#
+                    .to_string(),
+            )
+        };
+        let new_label = |_: &str| {
+            Ok(r#"{"labels":[{"name":"loom:new"}],"retired":[{"name":"a","owned":true}]}"#
+                .to_string())
+        };
+        let edited =
+            |_: &str| Ok(r#"{"labels":[],"retired":[{"name":"a","owned":false}]}"#.to_string());
+        assert!(matches!(decide_files(&list, &[], base, retire), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&list, &[], base, edited), Verdict::Unproven(_)));
+        assert!(matches!(decide_files(&list, &[], base, new_label), Verdict::Safe(_)));
+        let broken = |_: &str| Ok("{".to_string());
+        assert!(matches!(decide_files(&list, &[], base, broken), Verdict::Unreadable(_)));
+        let added = entries(serde_json::json!([
+            {"filename": "defaults/labels.json", "status": "added", "patch": "@@\n+x\n"}
+        ]));
+        assert!(matches!(decide_files(&added, &[], no_read, retire), Verdict::Unproven(_)));
     }
 
     #[test]

@@ -220,6 +220,9 @@ pub fn widenings(base: &Grants, head: &Grants) -> Vec<String> {
         }
     }
     for resource in head.resources.difference(&base.resources) {
+        if scope_list_resource_implied(resource, &base.resources) {
+            continue;
+        }
         out.push(format!("new {resource}"));
     }
     config_repo_widenings(base, head, &mut out);
@@ -1054,6 +1057,63 @@ fn list_values(node: &Y) -> Vec<String> {
     }
 }
 
+/// GitHub's normalized OAuth scopes: each scope on the left already includes those on the right.
+const IMPLIED_SCOPES: &[(&str, &[&str])] = &[
+    ("user", &["read:user", "user:email", "user:follow"]),
+    (
+        "repo",
+        &[
+            "repo:status",
+            "repo_deployment",
+            "public_repo",
+            "repo:invite",
+            "security_events",
+        ],
+    ),
+    ("admin:org", &["write:org", "read:org"]),
+    ("write:org", &["read:org"]),
+    ("admin:public_key", &["write:public_key", "read:public_key"]),
+    ("write:public_key", &["read:public_key"]),
+    ("admin:repo_hook", &["write:repo_hook", "read:repo_hook"]),
+    ("write:repo_hook", &["read:repo_hook"]),
+    ("admin:gpg_key", &["write:gpg_key", "read:gpg_key"]),
+    ("write:gpg_key", &["read:gpg_key"]),
+    ("write:discussion", &["read:discussion"]),
+    ("write:packages", &["read:packages"]),
+    ("project", &["read:project"]),
+    ("admin:enterprise", &["manage_billing:enterprise", "read:enterprise"]),
+];
+
+fn scope_implies(have: &str, want: &str) -> bool {
+    have == want
+        || IMPLIED_SCOPES
+            .iter()
+            .any(|(scope, included)| *scope == have && included.contains(&want))
+}
+
+/// A `scopes` / `oauth_scopes` / `token_scopes` list entry (`cfg<path>/<key>:<value>`) that the
+/// same list already granted under GitHub's scope normalization (`user` includes `user:email`),
+/// so it adds no effective grant. Any other resource, or an unrecognized shape, is not implied.
+fn scope_list_resource_implied(resource: &str, base: &BTreeSet<String>) -> bool {
+    let Some(slash) = resource.rfind('/') else {
+        return false;
+    };
+    let (prefix, tail) = resource.split_at(slash + 1);
+    let Some((key, value)) = tail.split_once(':') else {
+        return false;
+    };
+    match key {
+        "scopes" | "oauth_scopes" | "token_scopes" => {}
+        _ => return false,
+    }
+    let want = value.to_ascii_lowercase();
+    let head_of_list = format!("{prefix}{key}:");
+    base.iter().any(|b| {
+        b.strip_prefix(&head_of_list)
+            .is_some_and(|have| scope_implies(&have.to_ascii_lowercase(), &want))
+    })
+}
+
 fn list_resources(node: &Y, path: &str, grants: &mut Grants) {
     for value in list_values(node) {
         grants.resources.insert(format!("cfg{path}:{value}"));
@@ -1128,6 +1188,33 @@ fn patch_lines(patch: &str, sign: char) -> Vec<&str> {
         .collect()
 }
 
+/// The part of a line that can issue a grant. A Rust match arm (`"write-all" => body`) only
+/// *interprets* the quoted value on its left, so only its body is searched; the key it matches
+/// is not a grant. Any other line is searched whole.
+fn grant_text(line: &str) -> &str {
+    if line.starts_with('"') {
+        if let Some((pattern, body)) = line.split_once("=>") {
+            let alternatives = pattern
+                .split('|')
+                .map(str::trim)
+                .map(|p| p.trim_end_matches(','))
+                .all(|p| p.len() >= 2 && p.starts_with('"') && p.ends_with('"'));
+            if alternatives {
+                return body;
+            }
+        }
+    }
+    line
+}
+
+/// A line that defines a detection regex (a Rust raw-string literal opening `(?i)`) rather than
+/// requesting anything: it names grants to find them. A literal that also runs `gh auth` is not
+/// excused.
+fn is_pattern_definition(line: &str) -> bool {
+    let literal = ["r\"(?i)", "r#\"(?i)", "format!(r\"(?i)", "format!(r#\"(?i)"];
+    literal.iter().any(|p| line.starts_with(p)) && !line.contains("gh auth ")
+}
+
 /// Line-pattern widenings of one file's patch. `removed_anywhere` / `added_anywhere` are the
 /// PR-wide trimmed removed/added lines, so a line that only moved is not a change.
 fn line_widenings(
@@ -1138,7 +1225,11 @@ fn line_widenings(
     let added = patch_lines(patch, '+');
     let mut out = Vec::new();
     for line in &added {
-        if grant_patterns().iter().any(|re| re.is_match(line)) && !removed_anywhere.contains(*line)
+        if grant_patterns()
+            .iter()
+            .any(|re| re.is_match(grant_text(line)))
+            && !is_pattern_definition(line)
+            && !removed_anywhere.contains(*line)
         {
             out.push(format!("added grant: {}", short(line)));
         }
