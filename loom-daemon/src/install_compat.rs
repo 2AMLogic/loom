@@ -68,16 +68,15 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
 /// from the commit before #16723 merged, so it lacks the verb.
-/// 0.20.89 is `VERSION` + 1 at the time #15851 lands (`v0.20.88` was cut from
-/// a `main` without it; provisional until that release publishes, see
-/// `release-cadence.md`): the first with `guide create-docs-pr`, which is all
-/// of the Guide role's Step 5 — a daemon without it ends the
-/// document-maintenance phase at an unrecognized subcommand.
+/// The Guide role's Step 5 requires `guide create-docs-pr` (#15851).
+/// Published v0.20.89 lacks that verb. 0.20.90 is the earliest release
+/// that can include it (`VERSION` + 1). Recheck the published releases
+/// before merge if another release is cut first.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.89";
+pub const REQUIRES_DAEMON: &str = "0.20.90";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

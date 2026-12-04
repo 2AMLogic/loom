@@ -42,7 +42,7 @@
 #   guide_docs_pr_hook <body>
 #       Installs an executable .loom/docs-post-stage.sh with <body> as its code.
 #
-#   guide_docs_pr_run
+#   guide_docs_pr_run [docs-worktree]
 #       Runs the verb from the workspace root, as the role runner starts a
 #       tick. Captures stdout+stderr in GDP_OUT and the exit status in GDP_RC.
 #
@@ -205,7 +205,7 @@ guide_docs_pr_run() {
             env -u LOOM_REPO -u GH_REPO LOOM_GH_BIN="$GDP_WT/.git/loom-write-scope/gh" \
                 LOOM_INSTALLATION_SNAPSHOT=0 LOOM_WRITE_SCOPE_CACHE_DIR="$GDP_WT/.git/loom-write-scope/cache" \
                 LOOM_SHARED_TOKENS_DIR="$GDP_SANDBOX/pool" \
-                "$LOOM_DAEMON_SELF_BIN" guide create-docs-pr --docs-worktree "$GDP_WT" 2>&1
+                "$LOOM_DAEMON_SELF_BIN" guide create-docs-pr --docs-worktree "${1:-$GDP_WT}" 2>&1
     )" || GDP_RC=$?
 }
 

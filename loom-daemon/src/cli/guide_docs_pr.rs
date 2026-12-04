@@ -2,7 +2,7 @@
 //! as one command (issue #15851).
 //!
 //! Step 5 used to be a 274-line inline bash function in the role prompt
-//! (`create_docs_pr()` and five helpers). A runtime that pasts a block
+//! (`create_docs_pr()` and five helpers). A runtime that pastes a block
 //! verbatim ran it. The Codex runtime read it as a specification and
 //! hand-wrote the tail instead: its own commit subject, and a `gh pr create`
 //! body reduced to the fast-path marker plus free prose — no
@@ -169,17 +169,21 @@ pub(crate) struct CreateDocsPrArgs {
 impl CreateDocsPrArgs {
     pub(crate) fn run(self) -> Result<()> {
         let root = std::env::current_dir().context("resolve the working directory")?;
-        let config = DocsMaintenanceConfig::load(&root);
-        let pressure = pool_pressure(&root);
-        let knobs = Knobs::resolve(|key| std::env::var(key).ok(), &config)?;
-        let env = DocsPrEnv {
-            root,
-            docs_worktree: self.wt.docs_worktree,
-            gh_program: crate::write_scope::default_gh(),
-            knobs,
-            pressure,
-        };
-        create_docs_pr(&env, &mut std::io::stdout().lock())
+        with_lock_release(&root, &mut std::io::stdout().lock(), |log| {
+            let config = DocsMaintenanceConfig::load(&root);
+            let knobs = Knobs::resolve(|key| std::env::var(key).ok(), &config)?;
+            let docs_worktree = self.wt.docs_worktree.canonicalize().with_context(|| {
+                format!("resolve --docs-worktree {}", self.wt.docs_worktree.display())
+            })?;
+            let env = DocsPrEnv {
+                root: root.clone(),
+                docs_worktree,
+                gh_program: crate::write_scope::default_gh(),
+                knobs,
+                pressure: pool_pressure(&root),
+            };
+            run_steps(&env, log)
+        })
     }
 }
 
@@ -470,9 +474,13 @@ fn newest_docs_merge_epoch(rows: &[PrRow]) -> i64 {
 ///
 /// When the worktree is not a Loom-managed one, the post-stage hook fails
 /// closed, or a `git`/`gh` step fails. The lock is released first.
-pub(crate) fn create_docs_pr(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
-    let outcome = run_steps(env, log);
-    release_lock(env, log);
+fn with_lock_release(
+    root: &Path,
+    log: &mut dyn Write,
+    tick: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let outcome = tick(log);
+    release_lock(root, log);
     outcome
 }
 
@@ -925,13 +933,13 @@ fn record_telemetry(
     pr_number: u64,
     changed: &[String],
 ) -> Result<()> {
-    let duration = env
-        .script(LOCK_SCRIPT, &["age"])
+    let duration = run_script(&env.root, LOCK_SCRIPT, &["age"])
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .unwrap_or_default();
-    let recorded = env.script(
+    let recorded = run_script(
+        &env.root,
         TELEMETRY_SCRIPT,
         &[
             "record",
@@ -1021,8 +1029,8 @@ fn closing_reference_backstop(
     Ok(())
 }
 
-fn release_lock(env: &DocsPrEnv, log: &mut dyn Write) {
-    match env.script(LOCK_SCRIPT, &["release"]) {
+fn release_lock(root: &Path, log: &mut dyn Write) {
+    match run_script(root, LOCK_SCRIPT, &["release"]) {
         Ok(out) => {
             echo(&out, log);
             if !out.status.success() {
@@ -1087,14 +1095,13 @@ impl DocsPrEnv {
             CmdOutcome::Ran(out) if out.status.success()
         )
     }
+}
 
-    /// Run one of the workspace's `.loom/scripts/`, from the workspace root
-    /// as the shell's `./.loom/scripts/<name>` did.
-    fn script(&self, name: &str, args: &[&str]) -> Result<Output> {
-        let mut cmd = Command::new(self.root.join(name));
-        cmd.current_dir(&self.root).args(args);
-        run_bounded(cmd, SCRIPT_TIMEOUT)
-    }
+/// Run one of the workspace's scripts from the workspace root.
+fn run_script(root: &Path, name: &str, args: &[&str]) -> Result<Output> {
+    let mut cmd = Command::new(root.join(name));
+    cmd.current_dir(root).args(args);
+    run_bounded(cmd, SCRIPT_TIMEOUT)
 }
 
 /// One row of `GET repos/{owner}/{repo}/pulls`: the REST shape, not `gh pr

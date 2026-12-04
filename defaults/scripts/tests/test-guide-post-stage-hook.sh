@@ -19,7 +19,8 @@
 #   8. hook that exists but is not an executable regular file -> fail-closed;
 #   9. hook that prints an absolute path -> fail-closed, not staged;
 #  10. hook that prints a `..` path -> fail-closed, nothing outside staged;
-#  11. hook that prints a path that cannot be staged -> fail-closed.
+#  11. hook that prints a path that cannot be staged -> fail-closed;
+#  12. invalid pressure overrides release the real docs-guide lock.
 #
 # #15851 moved the block this suite used to extract from guide.md into the
 # verb. The eleven cases and their fixtures are unchanged; what changed is
@@ -120,13 +121,16 @@ assert_eq "0" "$GDP_RC" "blank lines do not fail the staging loop"
 assert_eq "WORK_LOG.md,envelope.json" "$(staged)" "the real path still lands"
 
 echo "Test 6: hook runs with cwd = \$DOCS_WT and \$DOCS_WT exported"
-rearm
-guide_docs_pr_hook '[[ "$PWD" == "$DOCS_WT" ]] && [[ -n "$DOCS_WT" ]] && [[ -d "$DOCS_WT/.git" ]] || exit 7
+ln -s "$GDP_WT" "$GDP_ROOT/docs" || exit 1
+for worktree in "$GDP_WT" docs; do
+    rearm
+    guide_docs_pr_hook '[[ "$DOCS_WT" == "$(pwd -P)" && "$PWD" == "$DOCS_WT" && -d "$DOCS_WT/.git" ]] || exit 7
 printf "{\"ok\": true}" > contract.json
 echo contract.json'
-guide_docs_pr_run
-assert_eq "0" "$GDP_RC" "contract check (cwd, env) holds"
-assert_eq "WORK_LOG.md,contract.json" "$(staged)" "hook output staged after the contract check"
+    guide_docs_pr_run "$worktree"
+    assert_eq "0" "$GDP_RC" "hook sees its resolved working directory with --docs-worktree $worktree"
+    assert_eq "WORK_LOG.md,contract.json" "$(staged)" "document and hook output committed with --docs-worktree $worktree"
+done
 
 echo "Test 7: hook exits non-zero -> fail-closed"
 rearm
@@ -181,6 +185,27 @@ assert_eq "1" "$GDP_RC" "an unstagedable path aborts with exit 1"
 assert_eq "yes" "$(index_clean)" "staged diff discarded"
 assert_eq "1" "$(releases)" "lock released"
 assert_contains "$GDP_OUT" "could not be staged" "tick output names the unstagedable path"
+
+echo "Test 12: invalid pressure settings release the Step 1 lock before the next tick"
+git init -q "$GDP_ROOT" || exit 1
+mkdir -p "$GDP_ROOT/.loom/scripts/lib"
+cp "$SCRIPTS_DIR/lib/atomic-mkdir.sh" "$GDP_ROOT/.loom/scripts/lib/" || exit 1
+cp "$SCRIPTS_DIR/docs-guide-lock.sh" "$GDP_ROOT/.loom/scripts/" || exit 1
+lock() { (cd "$GDP_ROOT" && ./.loom/scripts/docs-guide-lock.sh "$1"); }
+for knob in LOOM_GUIDE_POOL_PRESSURE_THRESHOLD LOOM_GUIDE_POOL_PRESSURE_MAX_DEFER_SECS LOOM_GUIDE_POOL_PRESSURE_NOW; do
+    lock acquire || exit 1
+    export "$knob=invalid"
+    guide_docs_pr_run
+    unset "$knob"
+    assert_eq "1" "$GDP_RC" "$knob fails the tick"
+    assert_contains "$GDP_OUT" "$knob" "the error names the invalid setting"
+    if lock acquire; then
+        pass "another tick can acquire the lock after invalid $knob"
+    else
+        fail "another tick could not acquire the lock after invalid $knob"
+    fi
+    lock release || exit 1
+done
 
 echo ""
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"

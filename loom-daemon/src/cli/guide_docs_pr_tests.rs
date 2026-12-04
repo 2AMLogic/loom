@@ -464,7 +464,7 @@ impl Fixture {
 
 fn run(env: &DocsPrEnv) -> (anyhow::Result<()>, String) {
     let mut out = Vec::new();
-    let result = create_docs_pr(env, &mut out);
+    let result = with_lock_release(&env.root, &mut out, |log| run_steps(env, log));
     (result, String::from_utf8(out).unwrap())
 }
 
