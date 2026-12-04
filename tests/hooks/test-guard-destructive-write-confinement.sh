@@ -2700,6 +2700,134 @@ assert_deny "write-confinement (#13814 control): plain > MAIN path still denies"
 assert_allow "write-confinement (#13814 control): read-only <(cmd) allows" \
     "cat <(printf x)" "$WT_REPO"
 
+# --- #16766: awk program argv size ratchet, temp-file cleanup, and fail-closed
+# propagation when _extract_write_targets_scan loads its program via `-f`.
+#
+# Linux caps a single argv string at MAX_ARG_STRLEN = 32 * PAGE_SIZE (131,072 B
+# on 4 KiB-page hosts). Concatenating all seven shared snippets plus the write-
+# target scanner inline crossed 133 KB and failed with E2BIG ("Argument list too
+# long"), turning every guarded redirect/heredoc/cp/mv/mkdir/sed/tee into
+# BLOCKED [masker-failed]. _run_awk_prog loads large programs via `awk -f` so
+# argv stays tiny regardless of future snippet growth (e.g. #16442 _CDWORD_AWK).
+#
+# Ratchet bound: 32,768 bytes (32 KiB = 1/4 of Linux's 128 KiB MAX_ARG_STRLEN).
+# Any regression that puts _extract_write_targets_scan (~133 KB) or a heredoc
+# masker (~51 KB) back into argv fails this check on BOTH Linux and macOS.
+_C16766_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t loom-16766)
+_C16766_TMP="$_C16766_DIR/tmp"
+mkdir -p "$_C16766_TMP"
+_C16766_LOG="$_C16766_DIR/awk-argv.log"
+_C16766_ENV="$_C16766_DIR/measure-awk.bash"
+cat >"$_C16766_ENV" <<'EOF'
+awk() {
+    local _a _len _max=0 _has_f=0
+    for _a in "$@"; do
+        [[ "$_a" == "-f" ]] && _has_f=1
+        _len=$(LC_ALL=C printf '%s' "$_a" | wc -c | tr -d ' ')
+        if (( _len > _max )); then
+            _max=$_len
+        fi
+    done
+    printf '%s %s\n' "$_max" "$_has_f" >> "$LOOM_16766_LOG"
+    command awk "$@"
+}
+EOF
+_C16766_MAX_BOUND=32768
+
+# 1. Plain redirect + heredoc redirect: deny with worktree-isolation bypass
+#    (not masker-failed), every awk argv strictly <= 32 KiB, `-f` used, and
+#    no loom-guard-awk.* temp files leaked into TMPDIR.
+: > "$_C16766_LOG"
+_C16766_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_ENV" "LOOM_16766_LOG=$_C16766_LOG" "$GUARD" 2>&1) || true
+_C16766_OUT_HD=$(make_input "cat > $WT_REPO/defaults/hooks/f.sh <<'EOF'
+hello
+EOF" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_ENV" "LOOM_16766_LOG=$_C16766_LOG" "$GUARD" 2>&1) || true
+
+_C16766_OBSERVED_MAX=0
+_C16766_SAW_F=0
+_C16766_CALLS=0
+while read -r _c_len _c_f; do
+    [[ -n "$_c_len" ]] || continue
+    _C16766_CALLS=$((_C16766_CALLS + 1))
+    if (( _c_len > _C16766_OBSERVED_MAX )); then
+        _C16766_OBSERVED_MAX=$_c_len
+    fi
+    [[ "$_c_f" == "1" ]] && _C16766_SAW_F=1
+done < "$_C16766_LOG"
+
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -q 'worktree-isolation bypass' && \
+   echo "$_C16766_OUT_HD" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_OUT_HD" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -q 'worktree-isolation bypass'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): redirect and heredoc scans produce worktree-isolation deny (not masker-failed / E2BIG)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): redirect/heredoc scans did not produce worktree-isolation deny"
+    echo "       Redirect: $_C16766_OUT"
+    echo "       Heredoc:  $_C16766_OUT_HD"
+fi
+
+TOTAL=$((TOTAL + 1))
+if (( _C16766_CALLS > 0 && _C16766_SAW_F == 1 && _C16766_OBSERVED_MAX <= _C16766_MAX_BOUND )); then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766 ratchet): max awk argv=${_C16766_OBSERVED_MAX} B <= ${_C16766_MAX_BOUND} B across ${_C16766_CALLS} calls (with -f loading)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766 ratchet): expected calls>0, -f used, max argv <= ${_C16766_MAX_BOUND} B; got calls=${_C16766_CALLS}, saw_f=${_C16766_SAW_F}, max=${_C16766_OBSERVED_MAX} B"
+fi
+
+_C16766_LEAKED=$(find "$_C16766_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_C16766_LEAKED" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): no loom-guard-awk.* temp files leaked after normal runs"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): leaked temp files after normal runs: $_C16766_LEAKED"
+fi
+
+# 2. Failing `-f` awk invocation: exit status propagates to extract_write_targets,
+#    hook fails closed with BLOCKED [masker-failed], and temp file is still removed.
+_C16766_FAIL_ENV="$_C16766_DIR/fail-f-awk.bash"
+cat >"$_C16766_FAIL_ENV" <<'EOF'
+awk() {
+    local _a
+    for _a in "$@"; do
+        [[ "$_a" == "-f" ]] && return 2
+    done
+    command awk "$@"
+}
+EOF
+_C16766_FAIL_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_TMP" "BASH_ENV=$_C16766_FAIL_ENV" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_FAIL_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_FAIL_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -qE 'BLOCKED \[masker-failed\].*extract_write_targets'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766/#16331): failing -f awk emits BLOCKED [masker-failed] naming extract_write_targets"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766/#16331): expected BLOCKED [masker-failed] naming extract_write_targets; got: $_C16766_FAIL_OUT"
+fi
+
+_C16766_LEAKED_FAIL=$(find "$_C16766_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_C16766_LEAKED_FAIL" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766): no loom-guard-awk.* temp files leaked after failing awk run"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766): leaked temp files after failing awk run: $_C16766_LEAKED_FAIL"
+fi
+
+# 3. Unwritable TMPDIR (mktemp fails): _run_awk_prog exits non-zero and hook
+#    still fails closed with BLOCKED [masker-failed] naming extract_write_targets.
+_C16766_BADTMP_OUT=$(make_input "echo x > $WT_REPO/defaults/hooks/f.sh" "$WT_REPO" \
+    | env "TMPDIR=$_C16766_DIR/does-not-exist" "$GUARD" 2>&1) || true
+TOTAL=$((TOTAL + 1))
+if echo "$_C16766_BADTMP_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+   echo "$_C16766_BADTMP_OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' | grep -qE 'BLOCKED \[masker-failed\].*extract_write_targets'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: write-confinement (#16766/#16331): unwritable TMPDIR fails closed with BLOCKED [masker-failed] naming extract_write_targets"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: write-confinement (#16766/#16331): expected BLOCKED [masker-failed] on unwritable TMPDIR; got: $_C16766_BADTMP_OUT"
+fi
+
+rm -rf "$_C16766_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
