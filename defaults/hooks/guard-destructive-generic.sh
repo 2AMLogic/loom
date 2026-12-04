@@ -9183,6 +9183,9 @@ _extract_rm_targets_awk() {
             # scan. Its recorded operations will use the actual caller later.
             parent_env[binding] = scan_env
             options[binding] = options[scan_env]
+            # No directory change yet. gawk 5.3.2 can abort when an OR list
+            # compares two snapshots of an uninitialized array element.
+            moved_dir[binding] = ""
             scan_env = binding
             start_fn_list(scan_env)
         }
