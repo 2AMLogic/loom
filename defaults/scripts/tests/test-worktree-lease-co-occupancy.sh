@@ -19,6 +19,8 @@
 #   4. A failing forge read: fails OPEN, proceeds.
 #   5. --json refusal: a parseable success=false document on stdout.
 #   6. Two fresh leases but NO uncommitted changes: not consulted, proceeds.
+#   7. A refused strict Builder leaves the owner's in-progress commit usable.
+#   8. Strict fresh creation still recovers an interrupted add.
 #
 # Needs a BUILT loom-daemon (wired in the "Native Port Suites" CI job, which
 # downloads the shared build first); FAILS rather than skips without one.
@@ -34,13 +36,13 @@ SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source=lib/require-daemon-bin.sh
 source "$SCRIPT_DIR/lib/require-daemon-bin.sh"
-loom_test_require_daemon_bin "$SCRIPTS_DIR" "lease"
+loom_test_require_daemon_bin "$SCRIPTS_DIR" lease worktree-cleanup
 
 WORKTREE_SH="$SCRIPTS_DIR/worktree.sh"
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
-TMP=$(mktemp -d /tmp/loom-lease-cooc-test.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/loom-lease-cooc-test.XXXXXX")
 trap 'rm -rf "$TMP"; cd "$SCRIPTS_DIR" 2>/dev/null || true' EXIT
 
 git init -q -b main "$TMP/origin.git" --bare
@@ -143,6 +145,74 @@ if ./.loom/scripts/worktree.sh 402 >"$TMP/out6" 2>&1; then
     pass "a committed-only worktree is preserved without the lease read"
 else
     fail "a worktree with no uncommitted changes was refused: $(cat "$TMP/out6")"
+fi
+
+echo "Test 7: strict reuse while the owner's git commit holds index.lock"
+# Only lease arbitration is synthetic. Both cleanup calls go through the
+# production binary if reached. Run the competing request from pre-commit so
+# Git itself holds the index lock throughout, without sleeps or polling.
+cat > "$TMP/peer-lease" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "lease ensure" ]]; then
+    if [[ "$3" == 403 ]]; then
+        echo OWNED
+        exit 0
+    fi
+    echo PEER_OWNED
+    exit 4
+fi
+exec "$LOOM_DAEMON_BIN" "$@"
+EOF
+mkdir "$TMP/hooks"
+cat > "$TMP/hooks/pre-commit" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ -f "$(git rev-parse --absolute-git-dir)/index.lock" ]]
+# Clear the committing worktree's Git environment before entering the primary.
+while read -r var; do unset "$var"; done < <(git rev-parse --local-env-vars)
+cd "$TEST_REPO"
+case "$REUSE_MODE" in
+    sparse) set -- --sparse docs ;;
+    full) set -- --full ;;
+    *) set -- ;;
+esac
+rc=0
+./.loom/scripts/worktree.sh --json 401 --require-ownership "$@" >refusal.json || rc=$?
+[[ "$rc" == 1 ]]
+EOF
+chmod +x "$TMP/peer-lease" "$TMP/hooks/pre-commit"
+export TEST_REPO="$PWD" LOOM_DAEMON_SELF_BIN="$TMP/peer-lease"
+wt=.loom/worktrees/issue-401
+git -C "$wt" add wip.txt
+for mode in ordinary sparse full co-occupied; do
+    if [[ "$mode" == co-occupied ]]; then
+        two_leases
+        error=WORKTREE_ALLOW_SHARED_LEASE
+    else
+        lease_line host-x sweep-a > "$TMP/leases.ndjson"
+        error=PEER_OWNED
+    fi
+    echo "$mode" >> "$wt/wip.txt"
+    rm -f refusal.json
+    if REUSE_MODE="$mode" git -C "$wt" -c core.hooksPath="$TMP/hooks" commit -qam "$mode" \
+        && jq -e --arg error "$error" '.success == false and (.error | contains($error))' refusal.json >/dev/null \
+        && [[ "$(git -C "$wt" show HEAD:wip.txt | tail -1)" == "$mode" ]]; then
+        pass "$mode reuse refused while the owner's commit completed"
+    else
+        fail "$mode reuse interrupted the owner's commit or returned the wrong refusal"
+    fi
+done
+
+echo "Test 8: strict creation recovers an unregistered directory and stale index lock"
+wt=.loom/worktrees/issue-403
+mkdir -p "$wt" .git/worktrees/issue-403
+touch "$wt/interrupted-add" .git/worktrees/issue-403/index.lock
+git branch feature/issue-403 feature/issue-401
+if ./.loom/scripts/worktree.sh 403 --require-ownership >"$TMP/out8" 2>&1 \
+    && [[ -f "$wt/.loom-managed" && ! -e "$wt/interrupted-add" && ! -e .git/worktrees/issue-403/index.lock ]]; then
+    pass "owned Builder recovered crash debris and created a managed checkout"
+else
+    fail "strict creation failed to recover the interrupted add: $(cat "$TMP/out8")"
 fi
 
 echo ""
