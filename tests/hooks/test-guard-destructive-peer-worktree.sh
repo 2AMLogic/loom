@@ -385,6 +385,8 @@ for condition in \
     'printf "%s\n" "$message"; mode="$(printf build)"; '"$compound_test" \
     "$multiline_echo; mode=build; $compound_test" \
     "mode=build; $compound_test" \
+    'mode=build; [[ -n "${mode:-}" && "$mode" == build ]]' \
+    '[[ "${mode-build}" == build || "${mode:-test}" == test ]]' \
     'mode=build; [[ -z "$mode" || "$mode" == build ]]' \
     'count=1; (( 1 && $count ))' \
     'count=1; (( ($count + 1) && ($count || 0) ))' \
@@ -396,6 +398,9 @@ for condition in \
     LOOM_FORCE_SCOPE=protected assert_allow_env "own-branch push after $condition" \
         "$PEER_PIN" "$condition && git push --force-with-lease origin feature/issue-1" "$PEER_WT1"
 done
+assert_deny_reason_matches_env "an optional-variable test preserves the main checkout as the write directory" \
+    "$PEER_PIN" 'mode=build; [[ -n "${mode:-}" && "$mode" == build ]] && printf ok > notes.txt' \
+    'resolves to the main repository checkout' "$PEER_REPO"
 assert_deny_reason_matches_env "logging and a compound test preserve an earlier unknown cwd" \
     "$PEER_PIN" '$cmd /tmp; printf "%s\n" ready; mode=build; '"$compound_test && printf ok > notes.txt" \
     'repo#600' "$PEER_WT1"

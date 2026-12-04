@@ -2808,7 +2808,10 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
         # Require an unambiguous command boundary. qsplit deliberately also
         # splits escaped operators and live substitutions. Leave such input,
         # comments, heredocs and unfinished quotes to the conservative scan.
-        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "var", p)
+        # A named parameter with an empty or literal default is one operand.
+        # Mask it only in the probe for test boundaries. The cwd trackers
+        # still classify command words from the original segments.
+        gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*(:?-[[:alnum:][:blank:]_.\/:,%@=+-]*)?\}/, "var", p)
         if (p ~ /[\\`]|\$[({]|[<>]\(|<</) break
         gsub(/"[^"]*"|\047[^\047]*\047/, "word", p)
         if (p ~ /["\047#]/) break
