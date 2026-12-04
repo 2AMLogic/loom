@@ -209,6 +209,37 @@ fn failure_evidence_must_explain_a_missing_signoff() {
 }
 
 #[test]
+fn only_failure_annotations_can_report_a_trailer_defect_in_the_title() {
+    let f = Forge::new();
+    f.runs(SHA, &[actions("failure")]);
+    f.put(JOB, job("Validate commit metadata"));
+    for (level, verdict) in [
+        ("warning", "DCO_GATE=proceed"),
+        ("notice", "DCO_GATE=proceed"),
+        ("failure", "DCO_GATE=operator"),
+    ] {
+        f.put(
+            ANNOTATIONS,
+            json!([{
+                "annotation_level": level,
+                "title": "Missing Signed-off-by trailer",
+                "message": "Commit abc1234."
+            }]),
+        );
+        f.check(verdict);
+    }
+    f.put(
+        ANNOTATIONS,
+        json!([{
+            "annotation_level": "failure",
+            "title": "Missing GPG signature",
+            "message": "Signed-off-by trailer is valid."
+        }]),
+    );
+    f.check("DCO_GATE=proceed");
+}
+
+#[test]
 fn ambiguous_step_names_require_trailer_failure_evidence() {
     let f = Forge::new();
     f.runs(SHA, &[actions("failure")]);

@@ -223,6 +223,7 @@ struct Step {
 struct Annotation {
     annotation_level: String,
     message: String,
+    title: Option<String>,
 }
 
 const SIGNOFF: &str = r"(?:signed-off-by|(?:dco|commit)\s+sign[-\s]?off|sign[-\s]?off\s+trailers?)";
@@ -287,10 +288,13 @@ fn failure_reason(reads: &mut GhReads, run: &Run) -> Result<Option<String>> {
     for index in 1.. {
         let annotations: Vec<Annotation> = page(reads, &path, index, ops::CI_CHECK_RUNS_FOR_SHA)?;
         let more = annotations.len() == 100;
-        if let Some(failure) = annotations.into_iter().find(|a| {
-            a.annotation_level == "failure" && a.message.lines().any(reports_trailer_defect)
-        }) {
-            return Ok(Some(failure.message));
+        if let Some(reason) = annotations
+            .into_iter()
+            .filter(|annotation| annotation.annotation_level == "failure")
+            .flat_map(|annotation| std::iter::once(annotation.message).chain(annotation.title))
+            .find(|text| text.lines().any(reports_trailer_defect))
+        {
+            return Ok(Some(reason));
         }
         if !more {
             break;
