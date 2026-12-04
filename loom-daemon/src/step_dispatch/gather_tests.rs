@@ -695,6 +695,11 @@ mod held_at_head {
         let champion = Verdict::Step(Step::ChampionHoldReevaluate);
         assert_eq!(draw(held, &[&hold]), Verdict::Pass(PassReason::HeldAtHead));
         assert_eq!(draw(held, &[&hold, &key]), champion);
+        // A late key that routes nowhere (ee approve + market escalate, a gated
+        // request-changes) is answered by a refreshed hold notice, which
+        // follows the key: the hold is held at its head again, not redrawn
+        // every tick.
+        assert_eq!(draw(held, &[&hold, &key, &hold]), Verdict::Pass(PassReason::HeldAtHead));
         // A first-tick rejection can precede every hold record. The newly
         // posted retry notice must not suppress the next attempt at this SHA.
         assert_eq!(draw(held, &[&key, &pending]), champion);

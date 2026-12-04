@@ -86,6 +86,7 @@ cat >"$T/w/.loom/scripts/post-comment.sh" <<EOF
 #!/usr/bin/env bash
 S="$T"
 body=\$4
+[ -e "\$S/comment_fail" ] && [ "\$(cat "\$S/comment_fail")" = all ] && exit 1
 [ -e "\$S/comment_fail" ] && case "\$body" in *ratification-release-respected*) exit 1 ;; esac
 echo "COMMENT:\$(printf '%s\n' "\$body" | head -1 | sed 's/<!-- champion:\(.*\) -->/\1/')" >>"\$S/writes"
 printf '%s\n' "\$body" >"\$S/last_body"
@@ -103,14 +104,14 @@ tick() { # <action|-> <rc> [files] [comment markers, comma-separated in posting 
         jq --rawfile body "$T/last_body" '.comments += [{body: $body}]' "$T/pr_json" >"$T/next_json"
         mv "$T/next_json" "$T/pr_json"
     else
-        jq -cn --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {untrusted: startswith("untrusted/"), body: ("<!-- champion:" + ltrimstr("untrusted/") + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody")})]}' >"$T/pr_json"
+        jq -cn --arg m "${4:-}" --arg h "$HEAD_SHA" --arg live "${LIVE_HEAD:-$HEAD_SHA}" '{headRefOid: $live, comments: [($m | split(",") | map(select(. != "")) | .[] | {untrusted: startswith("untrusted/"), body: (if . == "key-late" then "<!-- RATIFY-KEY: ee verdict=approve block=none sha=" + $h + " reviewer=someone date=2026-12-04 -->" else "<!-- champion:" + ltrimstr("untrusted/") + " -->\n<!-- champion:hold-state head=" + $h + " -->\nbody" end)})]}' >"$T/pr_json"
     fi
     case "${5:-}" in # other-holds read mode: fail = exit non-zero; silent = exit 0 with no stdout
       fail) : >"$T/read_fail"; rm -f "$T/read_silent" ;;
       silent) : >"$T/read_silent"; rm -f "$T/read_fail" ;;
       *) rm -f "$T/read_fail" "$T/read_silent" ;;
     esac
-    rm -f "$T/edit_fail" "$T/comment_fail"; [ "${EDIT_FAIL:-}" = 1 ] && : >"$T/edit_fail"; [ "${COMMENT_FAIL:-}" = 1 ] && : >"$T/comment_fail"
+    rm -f "$T/edit_fail" "$T/comment_fail"; [ "${EDIT_FAIL:-}" = 1 ] && : >"$T/edit_fail"; [ -n "${COMMENT_FAIL:-}" ] && echo "$COMMENT_FAIL" >"$T/comment_fail"
     : >"$T/writes"; rm -f "$T/last_body"
     OUT=$(cd "$T/w" && env -u LOOM_DAEMON_BIN PATH="$T/bin:$PATH" bash -c 'source "$1"; echo "SKIP=${SKIP_REMAINING:-false}"' _ "$T/tick.sh" 2>&1)
     SKIP=$(sed -n 's/^SKIP=//p' <<<"$OUT")
@@ -277,8 +278,22 @@ check 1 "$(grep -c 'label edit failed; kept held, handoff retried next tick' <<<
 # A routing comment that cannot be posted after the edit restores the labels
 # and leaves the retry notice, never a half-moved PR with no routing record.
 COMMENT_FAIL=1 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset COMMENT_FAIL
-check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL-:loom:changes-requested;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL+:loom:blocked;LABEL-:loom:changes-requested;COMMENT:ratification-hold;$PARK" "$WRITES" "doctor: a failed routing comment undoes the edit and leaves the retry notice"
 check 1 "$(grep -c 'routing comment failed; verdict labels restored' <<<"$OUT" || true)" "doctor: the failed comment is reported"
+# A full comment outage on an already-held PR (#16715): the rollback restores
+# `loom:blocked` with `loom:pr`, so the rejected PR is never left with `loom:pr`
+# alone. The retry notice cannot be posted either, so no park is written.
+COMMENT_FAIL=all EE=request-changes EE_URL=$EE_URL tick doctor 0 ratification-hold; unset COMMENT_FAIL
+check "LABEL+:loom:changes-requested;LABEL-:loom:pr;LABEL-:loom:blocked;LABEL+:loom:pr;LABEL+:loom:blocked;LABEL-:loom:changes-requested" "$WRITES" "doctor: a total comment outage on a held PR restores loom:blocked with loom:pr"
+# A non-routing late key (ee approve + market escalate, or a gated
+# request-changes) refreshes the stale hold notice once (#16715), so dispatch
+# reads the hold as held at its head instead of redrawing it every tick.
+EE=approve MARKET=escalate tick stands 0 - "ratification-hold,key-late"
+check "COMMENT:ratification-hold;$PARK" "$WRITES" "stands: a late key after the notice refreshes the hold notice once"
+EE=approve MARKET=escalate tick stands 0 - "key-late,ratification-hold"
+check "$PARK" "$WRITES" "stands: a key before the newest notice needs no refresh"
+tick stands 0 - "ratification-hold"
+check "$PARK" "$WRITES" "stands: no key marker, no comment"
 # The head moved after the keys were read: nothing is written.
 LIVE_HEAD=fedcba9876543210fedcba9876543210fedcba98 EE=request-changes EE_URL=$EE_URL tick doctor 0; unset LIVE_HEAD
 check "" "$WRITES" "doctor: a live head that is not the keys' head writes nothing"
