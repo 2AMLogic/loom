@@ -548,9 +548,7 @@ fn run_steps(env: &DocsPrEnv, log: &mut dyn Write) -> Result<()> {
         }
     }
     push(env, log, &branch)?;
-    let Some(pr_number) = create_pr(env, &target, log, &body)? else {
-        return Ok(());
-    };
+    let pr_number = create_pr(env, &target, log, &branch, &body)?;
     record_telemetry(env, log, pr_number, &changed)?;
     closing_reference_backstop(env, &target, log, pr_number)
 }
@@ -917,14 +915,13 @@ fn push(env: &DocsPrEnv, log: &mut dyn Write, branch: &str) -> Result<()> {
 
 /// `gh pr create` from inside the docs worktree, so `gh` infers the head
 /// branch from the working directory. Prints the PR URL, as the shell did.
-/// `None` when the URL does not end in a number: there is then nothing to
-/// record telemetry against or to check for closing references.
 fn create_pr(
     env: &DocsPrEnv,
     target: &GhTarget,
     log: &mut dyn Write,
+    branch: &str,
     body: &str,
-) -> Result<Option<u64>> {
+) -> Result<u64> {
     let outcome = env.gh(
         "pr.create",
         ops::PR_CREATE,
@@ -946,12 +943,70 @@ fn create_pr(
         .map_err(|unavailable| anyhow!("gh pr create {unavailable}"))?;
     echo_stderr(&out);
     let out = checked(out, "gh pr create:")?;
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    writeln!(log, "{url}")?;
-    Ok(url
-        .rsplit('/')
-        .next()
-        .and_then(|tail| tail.parse::<u64>().ok()))
+    let output = String::from_utf8_lossy(&out.stdout);
+    let url = output.trim();
+    let host = crate::forge_etag_store::host_scope(&Default::default());
+    if let Some(number) = target
+        .slug()
+        .and_then(|repo| created_pr_number(url, &host, &repo))
+    {
+        writeln!(log, "{url}")?;
+        return Ok(number);
+    }
+
+    // Creation may have succeeded. Recover the PR from this branch before
+    // running the closing-reference check, without issuing a second create.
+    let outcome = env.gh(
+        "pr.list",
+        ops::PR_LIST_BY_HEAD,
+        AccessIntent::Read,
+        &[
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--limit",
+            "2",
+            "--json",
+            "number,headRefName,isCrossRepository",
+        ],
+        target,
+    );
+    let rows = match decode_json::<Vec<CreatedPr>, _>(forwarded(outcome), Vec::is_empty) {
+        Query::Populated(rows) => rows,
+        other => bail!("could not identify the docs PR for pushed branch {branch} ({}). The closing-reference check could not run", unanswered(&other)),
+    };
+    match rows.as_slice() {
+        [pr] if pr.number > 0 && !pr.is_cross_repository && pr.head_ref_name == branch => {
+            writeln!(log, "Found docs PR #{} for pushed branch {branch}", pr.number)?;
+            Ok(pr.number)
+        }
+        _ => bail!("no unique same-repository docs PR for pushed branch {branch}. The closing-reference check could not run"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedPr {
+    number: u64,
+    head_ref_name: String,
+    is_cross_repository: bool,
+}
+
+/// Accept only the create command's PR URL for the repository it targeted.
+fn created_pr_number(url: &str, host: &str, repo: &str) -> Option<u64> {
+    let location = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (repository, number) = location.rsplit_once("/pull/")?;
+    if !repository.eq_ignore_ascii_case(&format!("{host}/{repo}"))
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    number.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 /// #6136: record the doc-maintenance telemetry BEFORE the lock is released,

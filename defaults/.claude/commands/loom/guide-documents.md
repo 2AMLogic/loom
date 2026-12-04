@@ -2208,12 +2208,10 @@ comparison mismatches until the file catches up). Adding a section means editing
 `render_plan_body` **and** the committed file in the same change.
 
 **Receipt (#14204, file-backed by #14259).** `update_work_plan()` records its
-outcome for Step 5 in two globals — machine-recorded state, never prose — and
-mirrors both into `$DOCS_WT/.loom-work-plan-receipt` (`receipt=` and
-`render_hash=` lines) through `record_work_plan_receipt`, because shell globals
-do not survive when Step 3 and Step 5 run as separate shell invocations (the
-usual shape for an LLM-driven multi-step bash phase). The file itself is owned
-by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
+outcome and render hash in `$DOCS_WT/.loom-work-plan-receipt` through
+`record_work_plan_receipt`. Step 5 reads the file’s `receipt=` and
+`render_hash=` lines, including when both steps run in the same shell.
+The file itself is owned by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
 the verb's `record` / `read` / `reset` subcommands with the literal
 `--docs-worktree` path, because the inline `rm` and `>` shapes on the
 variable-built `$DOCS_WT` path are denied by the default guard before they
@@ -2230,11 +2228,10 @@ resets the file on entry, before any early return (the `skipDocs` one
 included), so a previous tick's file can never be read as this tick's outcome;
 the file is never staged (staging is by exact path, and the docs worktree reset
 removes it). Initialize `WORK_PLAN_RECEIPT="NOT RUN"` before calling the
-function: a tick that never reaches it must surface as NOT RUN in the docs PR
-body instead of silently reading as a successful no-op. Step 5 uses a global
-that carries a real outcome, otherwise the file, otherwise `NOT RUN` /
-`none`, and renders the result verbatim as the PR body's `WORK_PLAN check:`
-line; nothing else in that body may state WORK_PLAN's status (see Step 5).
+function. If Step 5 cannot read an outcome from the file, it renders
+`NOT RUN` with render hash `none`. A recorded outcome with a missing hash
+also uses `none`. The PR body reports WORK_PLAN’s status only on its
+`WORK_PLAN check:` line (see Step 5).
 
 ### Step 4: Check README.md Staleness
 

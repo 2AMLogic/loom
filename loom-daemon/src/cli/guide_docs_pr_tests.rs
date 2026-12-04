@@ -33,7 +33,6 @@ const BRANCH: &str = "docs/guide-update-20261128-000000";
 const NOW: i64 = 1_800_000_000;
 const NO_PRS: &str = "[]";
 const NO_CLOSING_REFS: &str = r#"{"closingIssuesReferences":[]}"#;
-const PR_URL: &str = "https://github.com/example/repo/pull/123";
 const COMMIT_MESSAGE: &str =
     "docs: update WORK_LOG, WORK_PLAN, and README\n\nAutomated document maintenance by Guide triage agent.";
 
@@ -117,6 +116,8 @@ struct GhAnswers {
     closing_refs: String,
     list_exit: i32,
     create_exit: i32,
+    create_url: &'static str,
+    prs_by_head: &'static str,
     view_exit: i32,
 }
 
@@ -128,6 +129,8 @@ impl GhAnswers {
             closing_refs: NO_CLOSING_REFS.to_string(),
             list_exit: 0,
             create_exit: 0,
+            create_url: "https://github.com/@@REPO@@/pull/123",
+            prs_by_head: NO_PRS,
             view_exit: 0,
         }
     }
@@ -188,6 +191,7 @@ case "$1 $2" in
   "pr list")
     [ @@LIST_EXIT@@ -eq 0 ] || { echo "stub gh: list failed" >&2; exit @@LIST_EXIT@@; }
     case "$*" in
+      *"--head "*) printf '%s\n' '@@BY_HEAD@@' ;;
       *"--state merged"*) printf '%s\n' '@@MERGED@@' ;;
       *) echo "stub gh: pr list --state open is retired (the recheck pages the REST listing)" >&2; exit 3 ;;
     esac
@@ -333,7 +337,10 @@ impl Fixture {
             .replace("@@OPEN@@", &answers.open_prs)
             .replace("@@MERGED@@", &answers.merged_prs)
             .replace("@@CLOSING@@", &answers.closing_refs)
-            .replace("@@URL@@", PR_URL);
+            .replace("@@BY_HEAD@@", answers.prs_by_head)
+            .replace("@@BRANCH@@", BRANCH)
+            .replace("@@URL@@", answers.create_url)
+            .replace("@@REPO@@", &self.writable.repo);
         write_exec(&self.gh, &script);
     }
 
@@ -954,7 +961,8 @@ fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendere
         vec!["- **WORK_PLAN check**: written (render-hash 6c47a827e98f".to_string()]
     );
     assert!(body.ends_with("*Automated by Guide role - document maintenance phase*"));
-    assert!(out.contains(PR_URL), "the PR URL is printed as the shell did: {out}");
+    let url = format!("https://github.com/{}/pull/123", fx.writable.repo);
+    assert!(out.lines().any(|line| line == url), "the created PR URL is printed: {out}");
 
     // #6136: telemetry carries the PR number and this tick's files, and is
     // recorded BEFORE the lock is released.
@@ -1543,6 +1551,76 @@ fn a_failed_pr_create_is_an_error_and_releases_the_lock() {
         "{error}"
     );
     fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn a_missing_create_url_recovers_only_an_unambiguous_open_pr_for_the_pushed_branch() {
+    for (prs_by_head, recover) in [
+        (r#"[{"number":456,"isCrossRepository":false,"headRefName":"@@BRANCH@@"}]"#, true),
+        (r#"[{"number":456,"isCrossRepository":true,"headRefName":"@@BRANCH@@"}]"#, false),
+        (r#"[{"number":456,"isCrossRepository":false,"headRefName":"unrelated"}]"#, false),
+        (
+            r#"[{"number":456,"isCrossRepository":false,"headRefName":"@@BRANCH@@"},{"number":789,"isCrossRepository":false,"headRefName":"@@BRANCH@@"}]"#,
+            false,
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.gh_answers(&GhAnswers {
+            create_url: "",
+            prs_by_head,
+            ..GhAnswers::answers()
+        });
+        fx.edit("WORK_LOG.md", edited_work_log());
+        let (result, _) = run(&fx.env());
+        assert_eq!(result.is_ok(), recover, "{result:?}");
+        let calls = fx.calls();
+        assert!(calls
+            .iter()
+            .any(|call| call.contains(&format!("pr list --head {BRANCH} --state open"))));
+        assert_eq!(
+            calls
+                .iter()
+                .any(|call| call.contains("pr view 456 --json closingIssuesReferences")),
+            recover
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .any(|call| call.contains("telemetry:record --pr 456")),
+            recover
+        );
+        fx.assert_lock_released_once();
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_create_without_a_valid_pr_url_names_the_pushed_branch_and_releases_the_lock() {
+    for create_url in [
+        "",
+        "created",
+        "https://github.com/@@REPO@@/issues/123",
+        "https://github.com/other/project/pull/123",
+        "https://other.example/@@REPO@@/pull/123",
+        "https://github.com/@@REPO@@/pull/0",
+    ] {
+        let fx = Fixture::new();
+        fx.gh_answers(&GhAnswers {
+            create_url,
+            ..GhAnswers::answers()
+        });
+        fx.edit("WORK_LOG.md", edited_work_log());
+        let (result, _) = run(&fx.env());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(BRANCH) && error.contains("closing-reference check"), "{error}");
+        let calls = fx.calls();
+        assert!(calls[fx.position("pr create")].ends_with("heads=2 commits=2"));
+        assert!(!calls
+            .iter()
+            .any(|call| call.contains("pr view") || call.contains("telemetry:record")));
+        fx.assert_lock_released_once();
+    }
 }
 
 #[test]

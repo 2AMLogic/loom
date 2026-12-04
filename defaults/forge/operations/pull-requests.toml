@@ -88,6 +88,9 @@ unknowns = [
 notes = "This is the OPEN_PR leg of the pre-claim guard: a false negative duplicates in-flight work."
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/forge_check_open_pr.rs"
 [[operation.callers]]
 kind = "script"
