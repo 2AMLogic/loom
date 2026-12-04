@@ -317,6 +317,9 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
     use crate::forge_call_stats::ops as inv;
     Some(match op {
         "trust.comment_listing" | "premise.graphql_comments" => inv::COMMENT_LIST,
+        "trust.review_listing" => inv::REVIEW_LIST_FORMAL,
+        // The step draw's base branch tip (`git/ref/heads/<base>`), #16722.
+        "step.base_tip" => inv::GIT_READ_OBJECTS,
         "trust.issue_object"
         | "dep.issue_view"
         | "dep.node_view"

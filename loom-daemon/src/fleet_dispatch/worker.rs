@@ -612,28 +612,38 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
 /// carries them ([`release_inputs`], #16722). A no-op for a step the captain
 /// never granted.
 pub fn release(sweep_id: &str, outcome: &str, reason: Option<&str>) {
+    release_with_gate(sweep_id, outcome, reason, None);
+}
+
+/// [`release`] for a Champion step whose outcome line named its gate beside
+/// the outcome word (#12715): `gate` decides whether a `requeued` wait sends
+/// the claim's inputs, since only a wait that ends on an input the
+/// fingerprint reads does ([`release_inputs`]).
+pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, gate: Option<&str>) {
     let Some(assigned) = state().assignments.remove(sweep_id) else {
         return;
     };
-    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason);
+    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason, gate);
     send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
 }
 
 /// The inputs a release of `outcome` / `reason` sends: the claim's, only for
 /// a no-progress ending its kind lists
-/// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]).
-/// Anything else (a verdict, a failure, a peer's claim, a moved head, an
-/// unknown reason) sends none, so its hold stays time-only. Pure.
+/// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]; a
+/// Champion wait only at a gate an input ends, `gate`). Anything else (a
+/// verdict, a failure, a peer's claim, a moved head, an unknown reason) sends
+/// none, so its hold stays time-only. Pure.
 #[must_use]
 pub fn release_inputs(
     claimed: Option<&Inputs>,
     outcome: &str,
     reason: Option<&str>,
+    gate: Option<&str>,
 ) -> Option<Inputs> {
     claimed
         .filter(|i| {
             crate::step_dispatch::input_fingerprint::release_carries_inputs(
-                &i.kind, outcome, reason,
+                &i.kind, outcome, reason, gate,
             )
         })
         .cloned()

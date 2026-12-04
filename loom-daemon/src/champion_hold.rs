@@ -195,6 +195,61 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
+/// Whether a trusted comment is Champion's own output (#16722): it carries a
+/// `champion:` marker or the role's `*Automated by Champion role*` signature,
+/// the same two tests `champion-pr-merge.md` ("Sticky holds") uses to keep
+/// Champion from releasing its own hold.
+#[must_use]
+pub fn is_champion_output(comment: &str) -> bool {
+    comment.contains("champion:") || comment.contains("Automated by Champion role")
+}
+
+/// #16722: whether a trusted comment after the newest hold record is a new
+/// input for the hold's re-read, so the draw does not skip the step as held
+/// at its head. `trusted` is the PR's trusted comment bodies, oldest first.
+/// The dispatch's own bookkeeping (a lease record, a claim notice, a
+/// stand-down: [`crate::step_dispatch::input_fingerprint::is_bookkeeping_comment`])
+/// and Champion's own output ([`is_champion_output`]) are not inputs: the
+/// first changes on every run, and the second must not release the hold its
+/// author placed. With no record on the PR the head-only rule draws the step
+/// anyway, so this answers `false`. The operator releases and Judge verdicts
+/// [`unreleased_hold`] already reads stay on their own path.
+#[must_use]
+pub fn newer_hold_input<C: AsRef<str>>(trusted: &[C]) -> bool {
+    let Some(at) = trusted
+        .iter()
+        .rposition(|c| crate::merge_pr::hold_state::recorded_head(c.as_ref()).is_some())
+    else {
+        return false;
+    };
+    trusted[at + 1..].iter().any(|c| {
+        let c = c.as_ref();
+        !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(c)
+            && !is_champion_output(c)
+    })
+}
+
+/// #16722: when the newest `champion:hold-state` record on the PR was posted
+/// (its comment's `created_at`, RFC 3339 as the forge sends it), for the draw
+/// to compare trusted reviews against. `records` are the PR's trusted
+/// comment objects, oldest first. `None` with no record, or a record comment
+/// that carries no timestamp.
+#[must_use]
+pub fn hold_recorded_at(records: &[serde_json::Value]) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .find(|r| {
+            r.get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|b| crate::merge_pr::hold_state::recorded_head(b).is_some())
+        })
+        .and_then(|r| r.get("created_at"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// A short digest of the effective `champion.standingAuthorizations` for the
 /// repo at `root` (#12933): the first 16 hex of the sha256 of its canonical
 /// JSON (object keys sorted; array order kept). Absent, null and non-array
@@ -733,6 +788,82 @@ mod tests {
             unreleased_hold_head(&[hold.as_str(), "clear the hold", fresh.as_str()]),
             Some("def5678".into())
         );
+    }
+
+    /// #16722: a trusted comment after the record that is neither the
+    /// dispatch's own bookkeeping nor Champion's own output is a new input
+    /// for the draw's re-read. `unreleased_hold_head`, the Doctor handback's
+    /// rule, is left as it was: chatter does not release a hold.
+    #[test]
+    fn a_newer_trusted_comment_is_a_new_hold_input() {
+        let hold = hold_note("abc1234");
+        let empty: [&str; 0] = [];
+        assert!(!newer_hold_input(&empty));
+        assert!(
+            !newer_hold_input(&["just prose"]),
+            "no record: the head-only rule draws it anyway"
+        );
+        assert!(!newer_hold_input(&[hold.as_str()]));
+        assert!(newer_hold_input(&[hold.as_str(), "do not clear the hold yet"]));
+        assert!(newer_hold_input(&[
+            hold.as_str(),
+            "<!-- loom:verdict-sha sha=abc1234 verdict=approved -->\n**Approved**",
+        ]));
+        // The dispatch's own bookkeeping changes on every run and is no input.
+        for bookkeeping in [
+            "<!-- loom:pr-lease role=champion host=h sweep=s -->",
+            "<!-- loom:pr-lease-released role=curator host=h -->",
+            "<!-- loom:claim-activity sweep=s -->",
+            "<!-- loom:lease host=h sweep=s -->",
+        ] {
+            assert!(!newer_hold_input(&[hold.as_str(), bookkeeping]), "{bookkeeping}");
+        }
+        // Nor is Champion's own output: it must not release its own hold.
+        for own in [
+            "<!-- champion:capped-hold-recommendation -->\nHeld for 7 days",
+            "Held-PR health: nothing changed.\n\n---\n*Automated by Champion role*",
+        ] {
+            assert!(is_champion_output(own), "{own}");
+            assert!(!newer_hold_input(&[hold.as_str(), own]), "{own}");
+        }
+        assert!(!is_champion_output("please look at this again"));
+        // A re-record moves the record past what came before it.
+        assert!(!newer_hold_input(&[
+            hold.as_str(),
+            "please look",
+            hold_note("abc1234").as_str(),
+        ]));
+        // The Doctor handback's rule is unchanged.
+        assert_eq!(unreleased_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
+    }
+
+    /// #16722: the draw compares trusted reviews with the newest record
+    /// comment's own `created_at`.
+    #[test]
+    fn the_record_time_is_the_newest_record_comment_s() {
+        let record =
+            |body: &str, at: &str| serde_json::json!({"id": 1, "body": body, "created_at": at});
+        let none: [serde_json::Value; 0] = [];
+        assert_eq!(hold_recorded_at(&none), None);
+        assert_eq!(hold_recorded_at(&[record("prose", "2026-12-03T09:00:00Z")]), None);
+        let hold = hold_note("abc1234");
+        let fresh = hold_note("def5678");
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record("please look", "2026-12-03T09:05:00Z"),
+            ]),
+            Some("2026-12-03T09:00:00Z".into())
+        );
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record(&fresh, "2026-12-03T10:00:00Z"),
+            ]),
+            Some("2026-12-03T10:00:00Z".into())
+        );
+        // A record comment that carries no timestamp names none.
+        assert_eq!(hold_recorded_at(&[serde_json::json!({"id": 1, "body": hold})]), None);
     }
 
     #[test]

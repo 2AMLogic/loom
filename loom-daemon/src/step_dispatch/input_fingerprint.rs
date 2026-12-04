@@ -30,11 +30,14 @@
 //! - `checks`: the required-check rollup at the head, as
 //!   [`crate::judge_backstop::HeadCi::fingerprint`] spells it (pending flag
 //!   plus a digest of the failing set).
-//! - `trusted`: [`trusted_field`] — the identity of the trusted comments and
-//!   reviews, with the dispatch's own bookkeeping comments (lease records,
-//!   claim activity, stand-downs) left out. Each identity folds in the
-//!   entry's last edit ([`trusted_from_comments`]), so an edited ruling reads
-//!   as a change, not only a new one.
+//! - `trusted`: [`trusted_field`] — the identity of the trusted comments,
+//!   with the dispatch's own bookkeeping comments (lease records, claim
+//!   activity, stand-downs) left out. Each identity folds in the entry's last
+//!   edit ([`trusted_from_comments`]), so an edited ruling reads as a change,
+//!   not only a new one.
+//! - `reviews`: [`reviews_field`] — the trusted formal PR reviews, each by
+//!   id and state ([`trusted_from_reviews`]), so a new review at the same
+//!   head, and a review dismissed or changed, read as changes.
 //!
 //! # Where the worker gets them
 //!
@@ -93,6 +96,10 @@ pub struct InputFingerprint {
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<String>,
+    /// The trusted formal reviews ([`trusted_from_reviews`]); `None` when
+    /// they were not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<String>,
 }
 
 /// How two fingerprints of one kind compare.
@@ -131,7 +138,17 @@ pub fn needs_base(kind: &str) -> bool {
 /// stopped because the linked issue changed under it) is deliberately absent:
 /// the next Judge dispatch must start after the change, and the linked
 /// issue's comments and body are not an input here.
-pub const INPUT_RELEASES: [(&str, &str, &str); 3] = [
+///
+/// The Doctor's `no_fix_needed` ending found nothing to repair in the
+/// feedback it read. The Champion kinds send on three endings: a `requeued`
+/// stop at a gate whose wait ends on an input the fingerprint reads
+/// ([`INPUT_GATES`]; the gate rides beside the outcome word, so
+/// [`release_carries_inputs`] takes it apart), and a hold re-evaluation that
+/// kept the hold (`held`: the notice already stands at that head, so the run
+/// posts nothing). A first hold, a `skipped` stop and a `requeued` stop at
+/// any other gate write to the PR or turn on a read, a placement or a wait
+/// no input records, so they send none.
+pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
     // CI was still running at the head (`ci_pending`): the captain's flat
     // `ci_wait` hold, lifted by the rollup changing.
     ("judge", "ci_wait", "ci_pending"),
@@ -139,16 +156,46 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 3] = [
     ("judge", "noop", "already_judged"),
     // `judge-fallback-guard.sh` declined the fallback review.
     ("judge", "noop", "fallback_skip"),
+    // The Judge feedback named nothing to repair.
+    ("doctor", "noop", "no_fix_needed"),
+    // `merge-pr.sh` waits on CI (`merge_rc5`), the Champion read CI still
+    // running (`ci_pending`), or a sequenced predecessor has not landed
+    // (`merge_rc7`, which moves the base when it does).
+    ("champion_merge", "ci_wait", "requeued"),
+    ("champion_hold_reevaluate", "ci_wait", "requeued"),
+    // The hold stands at its recorded head: no notice, no label change.
+    ("champion_hold_reevaluate", "noop", "held"),
 ];
 
+/// The Champion `requeued` gates whose wait ends on an input the fingerprint
+/// reads (#16722): CI still running at the head, a required context missing
+/// or pending there (`merge-pr.sh` exit 5), and a sequenced predecessor not
+/// landed yet (exit 7, which moves the base branch when it does). Every
+/// other gate is a read that failed (`facts_unread`), a placement or guard
+/// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
+/// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
+/// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
+/// failure does not establish an unchanged PR, so none of them sends inputs.
+pub const INPUT_GATES: [&str; 3] = ["ci_pending", "merge_rc5", "merge_rc7"];
+
 /// Whether a `kind` step that released `outcome` with outcome-line `reason`
-/// sends its inputs ([`INPUT_RELEASES`]). Pure.
+/// sends its inputs ([`INPUT_RELEASES`]). `gate` is the bounded gate a
+/// Champion `requeued` / `skipped` line named (`champion-targeted.md`), which
+/// decides for a Champion wait ([`INPUT_GATES`]); no other kind has one.
+/// Pure.
 #[must_use]
-pub fn release_carries_inputs(kind: &str, outcome: &str, reason: Option<&str>) -> bool {
+pub fn release_carries_inputs(
+    kind: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    gate: Option<&str>,
+) -> bool {
     let reason = reason.map(|r| r.trim().replace('-', "_"));
-    INPUT_RELEASES.iter().any(|(k, o, r)| {
+    let listed = INPUT_RELEASES.iter().any(|(k, o, r)| {
         *k == kind && *o == outcome.trim() && (*r == "*" || reason.as_deref() == Some(*r))
-    })
+    });
+    let champion_wait = kind.starts_with("champion_") && reason.as_deref() == Some("requeued");
+    listed && (!champion_wait || gate.is_some_and(|g| INPUT_GATES.contains(&g.trim())))
 }
 
 impl InputFingerprint {
@@ -159,6 +206,7 @@ impl InputFingerprint {
             self.labels.as_deref(),
             self.checks.as_deref(),
             self.trusted.as_deref(),
+            self.reviews.as_deref(),
         ];
         if needs_base(kind) {
             v.push(self.base.as_deref());
@@ -283,6 +331,39 @@ pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
+}
+
+/// The `reviews` field for the trusted formal reviews `entries`, each
+/// `(id, state)`: the caller has already kept only trusted authors. The
+/// entries are sorted by id, so a new review at the same head is a change,
+/// and so is one dismissed or changed in state, since the state is part of
+/// the entry. None at all is an observed value of its own.
+#[must_use]
+pub fn reviews_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut named: Vec<String> = entries
+        .into_iter()
+        .map(|(id, state)| format!("{id}@{}", state.trim().to_ascii_lowercase()))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    format!("r{}:{}", named.len(), digest(&named.join("\n")))
+}
+
+/// The `reviews` field for the trusted review objects `reviews` (REST
+/// `pulls/{n}/reviews` records, already filtered to trusted authors): each
+/// `r<id>` with its state. `None` (unread) when a review carries no id or
+/// state: a listing that cannot be read whole proves nothing. Pure.
+#[must_use]
+pub fn trusted_from_reviews(reviews: &[serde_json::Value]) -> Option<String> {
+    let entries = reviews
+        .iter()
+        .map(|r| {
+            let id = r.get("id")?.as_u64()?;
+            let state = r.get("state")?.as_str()?;
+            Some((format!("r{id}"), state))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(reviews_field(entries.iter().map(|(id, state)| (id.as_str(), *state))))
 }
 
 /// The `checks` field from a snapshot's check summary at the head: its

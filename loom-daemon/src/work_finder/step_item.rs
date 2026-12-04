@@ -322,6 +322,17 @@ pub struct PullMarkers {
     /// (#12933); `None` for a legacy hold, which is redrawn once.
     #[serde(default)]
     pub hold_auth: Option<String>,
+    /// #16722: a trusted comment after the newest hold record that is neither
+    /// the dispatch's own bookkeeping nor Champion's own output
+    /// ([`crate::champion_hold::newer_hold_input`]): a new input for the
+    /// hold's re-read, so the draw does not skip the step as held at its head.
+    #[serde(default)]
+    pub newer_hold_input: bool,
+    /// #16722: when the newest hold record was posted
+    /// ([`crate::champion_hold::hold_recorded_at`]), for the draw to compare
+    /// trusted reviews against; `None` with no record or no timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_at: Option<String>,
     /// The independent second review the verdict record still asks for
     /// (#16709, [`crate::verdict_gate::independent::second_review_wanted`]):
     /// the approved head and the runtimes that already approved it.
@@ -1259,6 +1270,8 @@ impl PullMarkers {
             doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            newer_hold_input: crate::champion_hold::newer_hold_input(bodies),
+            hold_at: crate::champion_hold::hold_recorded_at(trusted.records()),
             second_review: crate::verdict_gate::independent::second_review_wanted(
                 trusted.records(),
             ),

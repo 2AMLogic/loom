@@ -627,6 +627,15 @@ mod held_at_head {
         hold: &HashMap<u32, String>,
         released: &[u32],
     ) -> (usize, Verdict) {
+        run_newer(heads, hold, released, &[])
+    }
+
+    fn run_newer(
+        heads: &HashMap<u32, String>,
+        hold: &HashMap<u32, String>,
+        released: &[u32],
+        newer: &[u32],
+    ) -> (usize, Verdict) {
         let mut items = held_pr();
         let n = hold_at_recorded_head(
             &mut items,
@@ -635,6 +644,7 @@ mod held_at_head {
             &HashMap::new(),
             None,
             &released.iter().copied().collect(),
+            &newer.iter().copied().collect(),
         );
         (n, items[0].verdict)
     }
@@ -645,7 +655,15 @@ mod held_at_head {
         let mut items = held_pr();
         let auths: HashMap<u32, String> =
             recorded.map(|a| (5, a.to_string())).into_iter().collect();
-        hold_at_recorded_head(&mut items, &map(HEAD), &map(HEAD), &auths, current, &HashSet::new())
+        hold_at_recorded_head(
+            &mut items,
+            &map(HEAD),
+            &map(HEAD),
+            &auths,
+            current,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
     }
 
     #[test]
@@ -691,6 +709,17 @@ mod held_at_head {
     #[test]
     fn auto_merge_ok_makes_it_drawable() {
         assert_eq!(run(&map(HEAD), &map(HEAD), &[5]).0, 0);
+    }
+
+    /// #16722: a trusted comment or review newer than the hold's record is
+    /// a release signal: at the same head, with the same labels, the step is
+    /// drawn once for Champion to re-read it.
+    #[test]
+    fn a_newer_trusted_input_makes_it_drawable() {
+        let (n, v) = run_newer(&map(HEAD), &map(HEAD), &[], &[5]);
+        assert_eq!((n, v), (0, Verdict::Step(Step::ChampionHoldReevaluate)));
+        // Another PR's input releases nothing.
+        assert_eq!(run_newer(&map(HEAD), &map(HEAD), &[], &[6]).0, 1);
     }
 
     #[test]
@@ -838,36 +867,54 @@ fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
     );
 }
 
-/// #16722: a drawn Judge step's inputs, from the draw's own reads only.
-mod judge_inputs {
+/// #16722: a drawn scoped step's inputs, from the draw's own reads only.
+mod step_inputs {
     use super::*;
     use serde_json::{json, Value};
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const BASE: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
     fn now() -> DateTime<Utc> {
         "2026-12-03T12:00:00Z".parse().unwrap()
     }
 
-    fn pr_row(comments: u32) -> RestIssue {
+    fn pr_row(number: u32, labels: &[&str], comments: u32) -> RestIssue {
         RestIssue {
             comments,
-            ..row(5, &["loom:review-requested", "loom:reviewing"], "", true)
+            ..row(number, labels, "", true)
         }
     }
 
+    fn pr_row_judge(comments: u32) -> RestIssue {
+        pr_row(5, &["loom:review-requested", "loom:reviewing"], comments)
+    }
+
     fn rows(comments: u32) -> Vec<RestIssue> {
-        vec![pr_row(comments), row(2, &["loom:curated"], "", false)]
+        vec![pr_row_judge(comments), row(2, &["loom:curated"], "", false)]
+    }
+
+    /// PR 5 a Judge step, 6 a Doctor step, 7 an ordinary merge, 8 a held
+    /// merge (a hold re-evaluation), each with `comments` comments.
+    fn all_rows(comments: u32) -> Vec<RestIssue> {
+        vec![
+            pr_row(5, &["loom:review-requested"], comments),
+            pr_row(6, &["loom:changes-requested"], comments),
+            pr_row(7, &["loom:pr"], comments),
+            pr_row(8, &["loom:pr", "loom:blocked"], comments),
+            row(2, &["loom:curated"], "", false),
+        ]
     }
 
     fn summaries(state: &str) -> std::collections::BTreeMap<u32, crate::discovery::ItemExtras> {
+        let checks = Some(crate::discovery::Checks {
+            state: state.to_string(),
+            started_at: Some("2026-12-03T10:00:00Z".to_string()),
+        });
         std::collections::BTreeMap::from([(
             5,
             crate::discovery::ItemExtras {
-                checks: Some(crate::discovery::Checks {
-                    state: state.to_string(),
-                    started_at: Some("2026-12-03T10:00:00Z".to_string()),
-                }),
+                checks: checks.clone(),
                 ..Default::default()
             },
         )])
@@ -882,6 +929,11 @@ mod judge_inputs {
         ]
     }
 
+    /// One formal review on the PR.
+    fn reviews() -> Vec<Value> {
+        vec![json!({"id": 91, "state": "APPROVED", "submitted_at": "2026-12-03T09:30:00Z"})]
+    }
+
     /// The draw's items: a Judge step on PR 5 and a curated issue. The rows
     /// `fill` reads carry the step's own claim label on top.
     fn items() -> Vec<Item> {
@@ -894,23 +946,120 @@ mod judge_inputs {
         items
     }
 
+    /// One item of every scoped kind, as the classifier draws them.
+    fn all_items() -> Vec<Item> {
+        let plain = vec![
+            row(5, &["loom:review-requested"], "", true),
+            row(6, &["loom:changes-requested"], "", true),
+            row(7, &["loom:pr"], "", true),
+        ];
+        let mut items = classify_rows(&plain, &IssueFacts::default());
+        let held = row(8, &["loom:pr", "loom:blocked"], "", true);
+        let markers = PullMarkers {
+            champion_hold: true,
+            ..PullMarkers::default()
+        };
+        let inputs = build_inputs(
+            std::slice::from_ref(&held),
+            vec![pull_from_row(&held, markers)],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        items.extend(step_item::classify(&inputs));
+        for (pr, step) in [
+            (5, Step::Judge),
+            (6, Step::Doctor),
+            (7, Step::ChampionMerge),
+            (8, Step::ChampionHoldReevaluate),
+        ] {
+            assert!(
+                items
+                    .iter()
+                    .any(|i| i.pr == Some(pr) && i.step() == Some(step)),
+                "PR {pr} is not a {step:?} step: {items:?}"
+            );
+        }
+        items
+    }
+
+    /// What the draw holds for [`fill_with`]: absent unless set.
+    #[derive(Default)]
+    struct Reads {
+        summaries: Option<std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
+        listing: Option<Vec<Value>>,
+        reviews: Option<Vec<Value>>,
+        /// Every PR has its base branch's tip.
+        base: bool,
+        /// Every PR has its head.
+        head: bool,
+    }
+
+    /// [`fill_step_inputs`] over `items` with `reads`, every PR at `HEAD`
+    /// when it has one: how many steps got inputs, the items, and which PRs
+    /// the two listings were asked for.
+    fn fill_with(
+        items: Vec<Item>,
+        rows: &[RestIssue],
+        reads: Reads,
+    ) -> (usize, Vec<Item>, Vec<u32>, Vec<u32>) {
+        let mut items = items;
+        let numbers = [5u32, 6, 7, 8];
+        let heads: HashMap<u32, String> = if reads.head {
+            numbers.iter().map(|n| (*n, HEAD.to_string())).collect()
+        } else {
+            HashMap::new()
+        };
+        let bases: HashMap<u32, String> = if reads.base {
+            numbers.iter().map(|n| (*n, BASE.to_string())).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut asked_listing = Vec::new();
+        let mut asked_reviews = Vec::new();
+        let mut source = InputSource {
+            heads: &heads,
+            summaries: reads.summaries.as_ref(),
+            bases: &bases,
+            now: now(),
+            listing: &mut |row: &RestIssue| {
+                asked_listing.push(row.number);
+                reads.listing.clone().map(|l| {
+                    let n = u32::try_from(l.len()).unwrap();
+                    (l, n)
+                })
+            },
+            reviews: &mut |pr: u32| {
+                asked_reviews.push(pr);
+                reads.reviews.clone()
+            },
+        };
+        let set = fill_step_inputs(&mut items, rows, &mut source);
+        (set, items, asked_listing, asked_reviews)
+    }
+
+    /// The Judge step's inputs on PR 5, the way the gather reads them.
     fn fill(
         rows: &[RestIssue],
         summaries: Option<&std::collections::BTreeMap<u32, crate::discovery::ItemExtras>>,
         listing: Option<Vec<Value>>,
     ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
-        let mut items = items();
-        let heads = HashMap::from([(5, HEAD.to_string())]);
-        fill_judge_inputs(&mut items, &heads, rows, summaries, now(), |_| {
-            listing.clone().map(|l| {
-                let n = u32::try_from(l.len()).unwrap();
-                (l, n)
-            })
-        });
-        // Only the Judge step is ever given inputs.
+        let (_, items, _, _) = fill_with(
+            items(),
+            rows,
+            Reads {
+                summaries: summaries.cloned(),
+                listing,
+                reviews: Some(reviews()),
+                head: true,
+                ..Reads::default()
+            },
+        );
+        // Only the Judge step is ever given inputs here: the issue is no
+        // scoped step.
         assert!(items
             .iter()
-            .filter(|i| i.step() != Some(Step::Judge))
+            .filter(|i| i.pr != Some(5))
             .all(|i| i.inputs.is_none()));
         items.into_iter().find(|i| i.pr == Some(5)).unwrap().inputs
     }
@@ -965,17 +1114,85 @@ mod judge_inputs {
         // A listing that counts fewer comments than the row (read before the
         // newest one) is stale: never an input that could compare equal.
         assert_eq!(fill(&rows(3), Some(&summaries("success")), Some(listing())), None);
-        // No head.
-        let mut items = items();
-        fill_judge_inputs(
-            &mut items,
-            &HashMap::new(),
+        // No head: asked for no listing at all.
+        let (set, items, asked_listing, asked_reviews) = fill_with(
+            items(),
             &rows(2),
-            Some(&summaries("success")),
-            now(),
-            |_| Some((listing(), 2)),
+            Reads {
+                summaries: Some(summaries("success")),
+                listing: Some(listing()),
+                reviews: Some(reviews()),
+                ..Reads::default()
+            },
         );
+        assert_eq!(set, 0);
+        assert!(asked_listing.is_empty() && asked_reviews.is_empty());
         assert!(items.iter().all(|i| i.inputs.is_none()));
+    }
+
+    /// A new formal review at the same head moves the value, and so does one
+    /// dismissed; the reviews are asked for after the comments, and only for
+    /// a step the comments could complete.
+    #[test]
+    fn formal_reviews_move_the_value() {
+        let base = fill(&rows(2), Some(&summaries("success")), Some(listing())).unwrap();
+        let mut dismissed = reviews();
+        dismissed[0]["state"] = json!("DISMISSED");
+        let with = |formal: Vec<Value>| {
+            fill_with(
+                items(),
+                &rows(2),
+                Reads {
+                    summaries: Some(summaries("success")),
+                    listing: Some(listing()),
+                    reviews: Some(formal),
+                    head: true,
+                    ..Reads::default()
+                },
+            )
+            .1
+            .into_iter()
+            .find(|i| i.pr == Some(5))
+            .unwrap()
+            .inputs
+        };
+        let other = with(dismissed).unwrap();
+        assert_eq!(
+            base.compare(&other, "judge"),
+            crate::step_dispatch::input_fingerprint::Comparison::Changed
+        );
+        assert_eq!(with(reviews()), Some(base));
+        // No reviews read: no inputs, and no review asked for a stale listing.
+        assert_eq!(
+            fill_with(
+                items(),
+                &rows(2),
+                Reads {
+                    summaries: Some(summaries("success")),
+                    listing: Some(listing()),
+                    head: true,
+                    ..Reads::default()
+                },
+            )
+            .1
+            .into_iter()
+            .find(|i| i.pr == Some(5))
+            .unwrap()
+            .inputs,
+            None
+        );
+        let (_, _, asked_listing, asked_reviews) = fill_with(
+            items(),
+            &rows(3),
+            Reads {
+                summaries: Some(summaries("success")),
+                listing: Some(listing()),
+                reviews: Some(reviews()),
+                head: true,
+                ..Reads::default()
+            },
+        );
+        assert_eq!((asked_listing, asked_reviews), (vec![5], Vec::<u32>::new()));
     }
 
     /// #16709: a Judge step drawn as an independent second review sends no
@@ -984,7 +1201,7 @@ mod judge_inputs {
     /// the same head, with the same reads, still sends them.
     #[test]
     fn a_second_review_judge_step_sends_no_inputs() {
-        let fill_with = |second: bool| {
+        let fill_second = |second: bool| {
             let mut items = items();
             if second {
                 let judge = items.iter_mut().find(|i| i.pr == Some(5)).unwrap();
@@ -993,25 +1210,137 @@ mod judge_inputs {
                     exclude_runtimes: vec!["claude".to_string()],
                 });
             }
-            let heads = HashMap::from([(5, HEAD.to_string())]);
-            let set = fill_judge_inputs(
-                &mut items,
-                &heads,
+            let (_, items, _, asked_reviews) = fill_with(
+                items,
                 &rows(2),
-                Some(&summaries("success")),
-                now(),
-                |_| Some((listing(), 2)),
+                Reads {
+                    summaries: Some(summaries("success")),
+                    listing: Some(listing()),
+                    reviews: Some(reviews()),
+                    head: true,
+                    ..Reads::default()
+                },
             );
             let judge = items.into_iter().find(|i| i.pr == Some(5)).unwrap();
             assert_eq!(judge.step(), Some(Step::Judge));
-            (set, judge.inputs)
+            (judge.inputs, asked_reviews)
         };
-        let (set, inputs) = fill_with(true);
-        assert_eq!(set, 0);
-        assert_eq!(inputs, None);
-        let (set, inputs) = fill_with(false);
-        assert_eq!(set, 1);
+        let (inputs, asked) = fill_second(true);
+        assert_eq!((inputs, asked), (None, Vec::<u32>::new()));
+        let (inputs, asked) = fill_second(false);
+        assert_eq!(asked, vec![5]);
         assert!(inputs.is_some_and(|fp| fp.is_complete_for("judge")));
+    }
+
+    /// Every PR's check summary for [`all_items`].
+    fn all_summaries() -> std::collections::BTreeMap<u32, crate::discovery::ItemExtras> {
+        let checks = Some(crate::discovery::Checks {
+            state: "success".to_string(),
+            started_at: None,
+        });
+        [5u32, 6, 7, 8]
+            .into_iter()
+            .map(|pr| {
+                (
+                    pr,
+                    crate::discovery::ItemExtras {
+                        checks: checks.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn inputs_of(
+        items: &[Item],
+        pr: u32,
+    ) -> Option<crate::step_dispatch::input_fingerprint::InputFingerprint> {
+        items
+            .iter()
+            .find(|i| i.pr == Some(pr))
+            .unwrap_or_else(|| panic!("no item for PR {pr}"))
+            .inputs
+            .clone()
+    }
+
+    /// The Doctor and the two merge kinds read their base branch's tip too:
+    /// with it each is complete for its kind; without it each sends nothing
+    /// and is asked for no listing, while the Judge, which reads no base, is
+    /// complete either way. The issue is no scoped step and is asked for
+    /// nothing.
+    #[test]
+    fn the_doctor_and_the_merge_kinds_read_the_base_too() {
+        let read = |base: bool| {
+            fill_with(
+                all_items(),
+                &all_rows(2),
+                Reads {
+                    summaries: Some(all_summaries()),
+                    listing: Some(listing()),
+                    reviews: Some(reviews()),
+                    base,
+                    head: true,
+                },
+            )
+        };
+        let (set, items, asked_listing, asked_reviews) = read(true);
+        assert_eq!(set, 4);
+        for (pr, kind) in [
+            (5, "judge"),
+            (6, "doctor"),
+            (7, "champion_merge"),
+            (8, "champion_hold_reevaluate"),
+        ] {
+            let fp = inputs_of(&items, pr).unwrap_or_else(|| panic!("PR {pr} carries no inputs"));
+            assert!(fp.is_complete_for(kind), "{kind}");
+            assert_eq!(fp.base.as_deref(), (kind != "judge").then_some(BASE), "{kind}");
+        }
+        assert_eq!((asked_listing, asked_reviews), (vec![5, 6, 7, 8], vec![5, 6, 7, 8]));
+
+        let (set, items, asked_listing, asked_reviews) = read(false);
+        assert_eq!(set, 1);
+        assert!(inputs_of(&items, 5).is_some_and(|fp| fp.is_complete_for("judge")));
+        for pr in [6, 7, 8] {
+            assert_eq!(inputs_of(&items, pr), None, "PR {pr}");
+        }
+        assert_eq!((asked_listing, asked_reviews), (vec![5], vec![5]));
+    }
+
+    /// A step already passed for this tick is never spawned, so it is asked
+    /// for nothing: a held PR the draw keeps at its head costs no read.
+    #[test]
+    fn a_passed_step_is_asked_for_nothing() {
+        let mut items = all_items();
+        let held = items.iter_mut().find(|i| i.pr == Some(8)).unwrap();
+        held.verdict = Verdict::Pass(step_item::PassReason::HeldAtHead);
+        let (set, items, asked_listing, asked_reviews) = fill_with(
+            items,
+            &all_rows(2),
+            Reads {
+                summaries: Some(all_summaries()),
+                listing: Some(listing()),
+                reviews: Some(reviews()),
+                base: true,
+                head: true,
+            },
+        );
+        assert_eq!(set, 3);
+        assert_eq!((asked_listing, asked_reviews), (vec![5, 6, 7], vec![5, 6, 7]));
+        assert_eq!(inputs_of(&items, 8), None);
+    }
+
+    #[test]
+    fn a_review_counts_only_when_submitted_after_the_record() {
+        let review = |at: &str| json!({"id": 1, "state": "APPROVED", "submitted_at": at});
+        let record = "2026-12-03T10:00:00Z";
+        assert!(!review_after(&[review("2026-12-03T09:00:00Z")], record));
+        assert!(!review_after(&[review(record)], record));
+        assert!(review_after(&[review("2026-12-03T10:00:01Z")], record));
+        assert!(!review_after(&[], record));
+        // A stamp that does not parse proves nothing, on either side.
+        assert!(!review_after(&[review("soon")], record));
+        assert!(!review_after(&[review("2026-12-03T10:00:01Z")], ""));
     }
 
     /// A head with no deciding check rows (the mirror's `none`, e.g. every
