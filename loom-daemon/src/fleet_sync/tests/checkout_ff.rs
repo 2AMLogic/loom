@@ -178,6 +178,8 @@ struct Knobs {
     elapsed: Box<dyn Fn() -> Duration>,
     /// The forge's answer to "is this sha a PR's head, open or merged" (#13588, #14973).
     pr_head: Option<bool>,
+    /// The registered forge `origin` URL for the fixture's host checkout (#16000).
+    expected_origin: Option<String>,
 }
 
 impl Default for Knobs {
@@ -194,6 +196,7 @@ impl Default for Knobs {
             budget: None,
             elapsed: Box::new(|| Duration::ZERO),
             pr_head: None,
+            expected_origin: None,
         }
     }
 }
@@ -212,6 +215,7 @@ fn pass_over(roots: &[PathBuf], knobs: &Knobs, memory: &mut Memory) -> CheckoutP
         elapsed: &*knobs.elapsed,
         clock: &t0,
         pr_head: &|_, _| knobs.pr_head,
+        expected_origin: &|_| knobs.expected_origin.clone(),
     };
     run(&env, roots, memory)
 }

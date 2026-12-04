@@ -20,8 +20,10 @@
 //! [`Comparison::Incomparable`], which keeps the time-only behaviour.
 //!
 //! - `head`: the PR head SHA.
-//! - `base`: the base branch SHA. Used for the merge kinds only
-//!   ([`MERGE_KINDS`]): a new base can make a held or refused merge go.
+//! - `base`: the base branch SHA. Used for the kinds in [`BASE_KINDS`]: the
+//!   merge kinds, where a new base can make a held or refused merge go, and
+//!   the Doctor, whose no-op on an inherited-red base must see the fix land
+//!   there.
 //! - `labels`: [`labels_field`] — the PR's labels with retired names read as
 //!   their replacement and the claim labels (`kind: claim` in the label
 //!   registry: `loom:reviewing`, `loom:treating`, …) left out.
@@ -30,7 +32,20 @@
 //!   plus a digest of the failing set).
 //! - `trusted`: [`trusted_field`] — the identity of the trusted comments and
 //!   reviews, with the dispatch's own bookkeeping comments (lease records,
-//!   claim activity, stand-downs) left out.
+//!   claim activity, stand-downs) left out. Each identity folds in the
+//!   entry's last edit ([`trusted_from_comments`]), so an edited ruling reads
+//!   as a change, not only a new one.
+//!
+//! # Where the worker gets them
+//!
+//! A worker computes a fingerprint at claim time from what its draw already
+//! read ([`crate::step_dispatch::gather`]), and sends the **same** value
+//! with the run's no-progress release ([`release_carries_inputs`]). The run's
+//! own outputs on such a release are bookkeeping (a claim label, a lease
+//! record), which the fields leave out, so the next draw computes an equal
+//! value when nothing else moved, with the same rule from the same kind of
+//! read. An input that arrived while the run was going reads as a change at
+//! the next claim: the run never saw it, so the item is drawn again.
 //!
 //! Pure: no I/O.
 
@@ -47,8 +62,10 @@ pub const SCOPED_KINDS: [&str; 4] = [
     "champion_hold_reevaluate",
 ];
 
-/// The scoped kinds that decide a merge, for which the base SHA is an input.
-pub const MERGE_KINDS: [&str; 2] = ["champion_merge", "champion_hold_reevaluate"];
+/// The scoped kinds for which the base SHA is an input: the two that decide a
+/// merge, and the Doctor (a no-op on a red base it inherited waits for the
+/// fix to land on that base, #16722).
+pub const BASE_KINDS: [&str; 3] = ["doctor", "champion_merge", "champion_hold_reevaluate"];
 
 /// Comment markers the dispatch itself writes while it holds or gives back
 /// an item. A comment carrying one is the run's own bookkeeping, never a new
@@ -96,10 +113,42 @@ pub fn is_scoped(kind: &str) -> bool {
     SCOPED_KINDS.contains(&kind)
 }
 
-/// Whether `kind` decides a merge (its base SHA is an input).
+/// Whether `kind`'s base SHA is an input ([`BASE_KINDS`]).
 #[must_use]
-pub fn is_merge_kind(kind: &str) -> bool {
-    MERGE_KINDS.contains(&kind)
+pub fn needs_base(kind: &str) -> bool {
+    BASE_KINDS.contains(&kind)
+}
+
+/// The no-progress releases whose inputs a worker sends, per kind
+/// (`(kind, release outcome, outcome-line reason)`; `*` matches any reason).
+/// Only an outcome that ends a clean run which, by its role's contract, wrote
+/// nothing the fingerprint reads: a failure, a peer's claim, a moved head or
+/// any reason not listed sends none, and its hold stays time-only. The
+/// captain's [`crate::fleet_dispatch::table::INPUT_HOLD_OUTCOMES`] is the
+/// backstop for an older or misbehaving worker.
+///
+/// The Judge's Stale-Read Gate ending (`gate-refused:stale-read`, a run that
+/// stopped because the linked issue changed under it) is deliberately absent:
+/// the next Judge dispatch must start after the change, and the linked
+/// issue's comments and body are not an input here.
+pub const INPUT_RELEASES: [(&str, &str, &str); 3] = [
+    // CI was still running at the head (`ci_pending`): the captain's flat
+    // `ci_wait` hold, lifted by the rollup changing.
+    ("judge", "ci_wait", "ci_pending"),
+    // A verdict already stands at this head (gate 2).
+    ("judge", "noop", "already_judged"),
+    // `judge-fallback-guard.sh` declined the fallback review.
+    ("judge", "noop", "fallback_skip"),
+];
+
+/// Whether a `kind` step that released `outcome` with outcome-line `reason`
+/// sends its inputs ([`INPUT_RELEASES`]). Pure.
+#[must_use]
+pub fn release_carries_inputs(kind: &str, outcome: &str, reason: Option<&str>) -> bool {
+    let reason = reason.map(|r| r.trim().replace('-', "_"));
+    INPUT_RELEASES.iter().any(|(k, o, r)| {
+        *k == kind && *o == outcome.trim() && (*r == "*" || reason.as_deref() == Some(*r))
+    })
 }
 
 impl InputFingerprint {
@@ -111,7 +160,7 @@ impl InputFingerprint {
             self.checks.as_deref(),
             self.trusted.as_deref(),
         ];
-        if is_merge_kind(kind) {
+        if needs_base(kind) {
             v.push(self.base.as_deref());
         }
         v
@@ -122,7 +171,7 @@ impl InputFingerprint {
     #[must_use]
     pub fn is_complete_for(&self, kind: &str) -> bool {
         let shas_ok = self.head.as_deref().is_some_and(|h| !h.is_empty())
-            && (!is_merge_kind(kind) || self.base.as_deref().is_some_and(|b| !b.is_empty()));
+            && (!needs_base(kind) || self.base.as_deref().is_some_and(|b| !b.is_empty()));
         shas_ok && self.used(kind).iter().all(Option::is_some)
     }
 
@@ -177,11 +226,22 @@ pub fn labels_field<'a>(labels: impl IntoIterator<Item = &'a str>) -> String {
     format!("l{}:{}", names.len(), digest(&names.join("\n")))
 }
 
-/// Whether a comment `body` is the dispatch's own bookkeeping
-/// ([`BOOKKEEPING_MARKERS`]).
+/// Whether a comment `body` is the dispatch's own bookkeeping: it carries a
+/// [`BOOKKEEPING_MARKERS`] marker as markup. A marker a person quotes (inside
+/// a fenced code block, on a `>` quote line, or in an inline code span) does
+/// not count, so a human comment that quotes a lease record is still an
+/// input.
 #[must_use]
 pub fn is_bookkeeping_comment(body: &str) -> bool {
-    BOOKKEEPING_MARKERS.iter().any(|m| body.contains(m))
+    crate::merge_pr::refs::strip_fenced_code_blocks(body)
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .any(|line| {
+            BOOKKEEPING_MARKERS.iter().any(|m| {
+                line.match_indices(m)
+                    .any(|(at, _)| !line[..at].ends_with('`'))
+            })
+        })
 }
 
 /// The `trusted` field for the trusted comments and reviews `entries`, each
@@ -201,6 +261,165 @@ pub fn trusted_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
     ids.sort_unstable();
     ids.dedup();
     format!("t{}:{}", ids.len(), digest(&ids.join("\n")))
+}
+
+/// The `trusted` field for the trusted comment objects `comments` (REST
+/// issue comments, already filtered to trusted authors): each named
+/// `c<id>@<updated_at>`, so an edit is a change as well as a new comment.
+/// `None` (unread) when a comment carries no id or body: a listing that
+/// cannot be read whole proves nothing. Pure.
+#[must_use]
+pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
+    let entries = comments
+        .iter()
+        .map(|c| {
+            let id = c.get("id")?.as_u64()?;
+            let body = c.get("body")?.as_str()?;
+            let edited = c
+                .get("updated_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            Some((format!("c{id}@{edited}"), body))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
+}
+
+/// The `checks` field from a snapshot's check summary at the head: its
+/// state, whether it still holds a Judge step (pending and started inside
+/// the 6 h window, the draw's own rule), and the newest run's start stamp.
+/// The last two only distinguish anything when the worklist sends
+/// `started_at`; the mirror's worklist sends `checks` as `{state, runs}`
+/// today, so the stamp is empty and the hold bit is always clear. A re-run
+/// at the same head that ends in the state it started from, or CI going
+/// stale, therefore compares equal: none of the Judge endings that carry
+/// inputs turns on either, and a `ci_wait` hold on equal inputs is bounded
+/// by the captain (`fleet_dispatch::table::CI_WAIT_INPUT_CAP`). Pure.
+#[must_use]
+pub fn checks_field(state: &str, holds: bool, started_at: Option<&str>) -> String {
+    let state = state.trim().to_ascii_lowercase();
+    let started = started_at.unwrap_or_default();
+    format!("s{}:{}", u8::from(holds), digest(&format!("{state}\n{started}")))
+}
+
+/// The `checks` field on the direct backend (#16781), from the facts the
+/// draw's own Judge CI hold read at the head
+/// ([`crate::pr_planning::CiGateFacts`]): `None` unless CI there is
+/// settled, every row was read ([`CiGateFacts::complete`]) and there is at
+/// least one row. Stuck CI and a head with no rows are the worklist's `none`
+/// case ([`crate::step_dispatch::gather::judge_fingerprint`]): the Judge's
+/// answer there turns on the head's age, which no input records. The value
+/// carries the row count and the per-row conclusion digest, so a settled
+/// head that goes from green to red with the same counts reads as a change;
+/// its `d` prefix keeps it from ever equalling a worklist value
+/// ([`checks_field`], `s0:`/`s1:`), so a host that changes backend reads
+/// `Changed`, never `Equal`. Pure.
+///
+/// [`CiGateFacts::complete`]: crate::pr_planning::CiGateFacts::complete
+#[must_use]
+pub fn checks_field_direct(facts: &crate::pr_planning::CiGateFacts) -> Option<String> {
+    let rows = facts.check_runs + facts.statuses;
+    (facts.state == Some(crate::judge_backstop::CiState::Settled)
+        && !facts.settled_red
+        && facts.complete
+        && rows > 0)
+        .then(|| format!("d{rows}:{:016x}", facts.rows_digest))
+}
+
+/// Why a drawn Judge step got no inputs (#16781): a closed set, one
+/// counter each on the dispatch tick span
+/// (`loom.dispatch.judge_inputs.skip.<reason>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeInputSkip {
+    /// No CI source for the backend at all.
+    BackendDirect,
+    /// No check summary, and no fresh, whole CI read at the head this pass.
+    NoChecks,
+    /// CI there is `none`, empty or stuck: the answer turns on head age.
+    ChecksUndecided,
+    /// The PR has no issue-listing row.
+    NoRow,
+    /// The open-PR listing named no head.
+    NoHead,
+    /// No cached comment listing for the row's `updated_at`.
+    NoListing,
+    /// The cached listing's total differs from the row's comment count.
+    CountMismatch,
+    /// A trusted comment could not be read whole.
+    UntrustedListing,
+    /// The fingerprint misses an input the kind uses.
+    Incomplete,
+    /// An independent second review (#16709): time-only by design.
+    SecondReview,
+}
+
+impl JudgeInputSkip {
+    /// Every reason, in counter order.
+    pub const ALL: [Self; 10] = [
+        Self::BackendDirect,
+        Self::NoChecks,
+        Self::ChecksUndecided,
+        Self::NoRow,
+        Self::NoHead,
+        Self::NoListing,
+        Self::CountMismatch,
+        Self::UntrustedListing,
+        Self::Incomplete,
+        Self::SecondReview,
+    ];
+
+    /// The reason's wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendDirect => "backend_direct",
+            Self::NoChecks => "no_checks",
+            Self::ChecksUndecided => "checks_undecided",
+            Self::NoRow => "no_row",
+            Self::NoHead => "no_head",
+            Self::NoListing => "no_listing",
+            Self::CountMismatch => "count_mismatch",
+            Self::UntrustedListing => "untrusted_listing",
+            Self::Incomplete => "incomplete",
+            Self::SecondReview => "second_review",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|r| *r == self)
+            .unwrap_or_default()
+    }
+}
+
+/// How many drawn Judge steps got inputs, and why the rest did not
+/// ([`JudgeInputSkip`]), summed over a tick's repos (#16781).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JudgeInputStats {
+    pub set: u64,
+    skip: [u64; JudgeInputSkip::ALL.len()],
+}
+
+impl JudgeInputStats {
+    /// Count one Judge step that got no inputs, for `reason`.
+    pub fn note_skip(&mut self, reason: JudgeInputSkip) {
+        self.skip[reason.index()] += 1;
+    }
+
+    /// How many Judge steps got no inputs for `reason`.
+    #[must_use]
+    pub fn skipped(&self, reason: JudgeInputSkip) -> u64 {
+        self.skip[reason.index()]
+    }
+
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &Self) {
+        self.set += other.set;
+        for (a, b) in self.skip.iter_mut().zip(other.skip) {
+            *a += b;
+        }
+    }
 }
 
 #[cfg(test)]
